@@ -64,7 +64,7 @@ owner_surface:
   gate_override_label: "gate:override"
   status_issue: "123"
   weekly_cron: "0 14 * * 1"
-  gate_health_cron: "*/15 * * * *"
+  gate_health_cron: "7 * * * *"
   gate_health_max_wait_minutes: "30"
   gate_health_liveness_minutes: "45"
   local_audit_runner_label: code-mower-audit
@@ -522,6 +522,16 @@ unattended audits.
 audit lanes. The workflow runs on `owner_surface.gate_health_cron` and can also
 be launched with `workflow_dispatch` plus a temporary `max_wait_minutes`
 override.
+
+The default schedule is hourly at minute 7 (`"7 * * * *"`). Each run takes
+seconds, but on a private repository GitHub bills every hosted job as at least
+one minute. Hourly costs about 720 minutes a month per repository; every 15
+minutes costs about 2,900, nearly all of a Pro account's 3,000 included
+minutes. The stale and liveness thresholds are ages, not run counts, so a
+slower schedule only delays an alert by up to one interval. Public
+repositories, or owners with minutes to spare, can set `"*/15 * * * *"` for
+faster alerts. `code-mower init` renders the cron from this setting, so a
+schedule set here survives regeneration.
 
 The gate-health workflow calls `tools/code_mower gate-health`, which uses the
 pinned standalone package rather than embedded workflow Python. The alarm

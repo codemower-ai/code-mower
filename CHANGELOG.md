@@ -7,6 +7,13 @@ later entries are regular releases.
 
 ## Unreleased
 
+- Default the generated gate-health workflow to an hourly schedule
+  (`owner_surface.gate_health_cron: "7 * * * *"`) instead of every 15 minutes.
+  On private repositories each run bills a full hosted minute, so the old
+  default spent about 2,900 Actions minutes a month per repository. Repos that
+  set `gate_health_cron` keep their value; set `"*/15 * * * *"` to restore
+  faster alerting.
+
 ## 1.6.1 — runner and merge-authorization reliability
 
 Code Mower 1.6.1 is a focused maintenance release for self-hosted reviewer
