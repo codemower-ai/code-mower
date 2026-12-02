@@ -4579,6 +4579,42 @@ jobs:
         self.assertIn('CODE_MOWER_LOCAL_AUDIT_RUNNER_LABEL: ""', gate_health)
         self.assertIn("needs-gitar-audit", gate_health)
 
+    def test_gate_health_defaults_to_hourly_schedule(self) -> None:
+        # Each run bills a full hosted minute on private repos, so the default
+        # stays hourly; owners opt into faster alerting explicitly.
+        self.assertEqual(
+            code_mower_init.OWNER_SURFACE_DEFAULTS["gate_health_cron"],
+            "7 * * * *",
+        )
+        config_path = ROOT / "src/code_mower/templates/code-mower.example.yml"
+        config = copy.deepcopy(code_mower_config.load_config(config_path))
+        self.assertEqual(
+            config["owner_surface"]["gate_health_cron"],
+            code_mower_init.OWNER_SURFACE_DEFAULTS["gate_health_cron"],
+        )
+        del config["owner_surface"]["gate_health_cron"]
+        plan = code_mower_init.render_init_plan(
+            config,
+            package_mode=True,
+            package_command="code-mower",
+        )
+        gate_health_entry = next(
+            entry
+            for entry in plan.data["generated_files"]
+            if entry["path"] == ".github/workflows/code-mower-gate-health.yml"
+        )
+        self.assertEqual(gate_health_entry["gate_health_cron"], "7 * * * *")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / ".code-mower.generated"
+            code_mower_init.apply_init_plan(plan, output_dir)
+            gate_health = output_dir.joinpath(
+                ".github/workflows/code-mower-gate-health.yml"
+            ).read_text(encoding="utf-8")
+
+        self.assertIn('cron: "7 * * * *"', gate_health)
+        self.assertNotIn("*/15", gate_health)
+
     def test_status_report_template_summarizes_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

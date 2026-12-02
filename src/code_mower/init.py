@@ -284,7 +284,7 @@ OWNER_SURFACE_DEFAULTS = {
     "auto_merge_label": "code-mower:auto-merge",
     "status_issue": "TODO_STATUS_ISSUE",
     "weekly_cron": "0 14 * * 1",
-    "gate_health_cron": "*/15 * * * *",
+    "gate_health_cron": "7 * * * *",
     "gate_health_max_wait_minutes": "30",
     "gate_health_liveness_minutes": "45",
     "local_audit_runner_label": LOCAL_AUDIT_RUNNER_LABEL,
