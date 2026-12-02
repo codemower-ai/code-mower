@@ -892,7 +892,13 @@ class NetworkIsolationTests(unittest.TestCase):
         self.assertIsNone(lifecycle._trusted_launcher("/nonexistent/launcher"))
         if not os.path.isfile("/usr/bin/env"):  # pragma: no cover - platform
             self.skipTest("no system launcher to use as the positive control")
-        self.assertEqual(lifecycle._trusted_launcher("/usr/bin/env"), "/usr/bin/env")
+        # Some images ship /usr/bin/env as a link (Ubuntu's Rust coreutils,
+        # for one). A link is refused by design, so the positive control is
+        # the file it names, and the link itself must be refused.
+        system = os.path.realpath("/usr/bin/env")
+        self.assertEqual(lifecycle._trusted_launcher(system), system)
+        if system != "/usr/bin/env":
+            self.assertIsNone(lifecycle._trusted_launcher("/usr/bin/env"))
 
     def launcher(self, exit_code: int) -> str:
         """A stand-in launcher, so the classifier is pinned on every host.
