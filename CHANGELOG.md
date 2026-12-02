@@ -12,7 +12,9 @@ later entries are regular releases.
   On private repositories each run bills a full hosted minute, so the old
   default spent about 2,900 Actions minutes a month per repository. Repos that
   set `gate_health_cron` keep their value; set `"*/15 * * * *"` to restore
-  faster alerting.
+  faster alerting. Each run judges the state at that moment, so on the hourly
+  default a stall that runs past its threshold but clears before the next run
+  raises no alert.
 
 ## 1.6.1 — runner and merge-authorization reliability
 

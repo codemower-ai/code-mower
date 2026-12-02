@@ -528,9 +528,11 @@ seconds, but on a private repository GitHub bills every hosted job as at least
 one minute. Hourly costs about 720 minutes a month per repository; every 15
 minutes costs about 2,900, nearly all of a Pro account's 3,000 included
 minutes. The stale and liveness thresholds are ages, not run counts, so a
-slower schedule only delays an alert by up to one interval. Public
-repositories, or owners with minutes to spare, can set `"*/15 * * * *"` for
-faster alerts. `code-mower init` renders the cron from this setting, so a
+slower schedule delays an alert by up to one interval. Each run judges the
+state at that moment, so a stall that runs past its threshold but clears
+before the next run is never reported; hourly catches only stalls still in
+progress at a run. Public repositories, or owners with minutes to spare, can
+set `"*/15 * * * *"` for faster alerts that also catch those shorter stalls. `code-mower init` renders the cron from this setting, so a
 schedule set here survives regeneration.
 
 The gate-health workflow calls `tools/code_mower gate-health`, which uses the
