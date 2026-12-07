@@ -1860,7 +1860,7 @@ urllib.request.urlopen=response
         expected_group = (
             "code-mower-gate-${{ "
             "(github.event_name == 'pull_request_target' && github.event.action == 'synchronize' "
-            "&& format('sync-{0}', github.event.pull_request.number)) || "
+            "&& format('sync-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || "
             "(github.event_name == 'pull_request_target' "
             "&& format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || "
             "(github.event_name == 'workflow_dispatch' "
