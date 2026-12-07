@@ -46,7 +46,7 @@ jobs:
     name: publish Code Mower gate status
     if: >-
       (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name != 'issue_comment' || (github.event.issue.pull_request && startsWith(github.event.comment.body, 'Code Mower context input') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)))
+      (github.event_name != 'issue_comment' || (github.event.issue.pull_request && ((startsWith(github.event.comment.body, 'Code Mower context input') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) || ((contains(github.event.comment.body, 'CODE_MOWER_DECISION') || contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')) && (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) || contains(vars.CODE_MOWER_DECISION_AUTHORITIES || '', github.event.comment.user.login) || contains(',,', format(',{0},', github.event.comment.user.login)))))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -69,8 +69,15 @@ jobs:
           gh issue edit "${PR_NUMBER}" \
             --repo "${GITHUB_REPOSITORY}" \
             --remove-label "${CODE_MOWER_GATE_OVERRIDE_LABEL}" && exit 0
-          if gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" \
-            --jq '.[].name' | grep -Fxq -- "${CODE_MOWER_GATE_OVERRIDE_LABEL}"; then
+          override_labels_file="$(mktemp)"
+          trap 'rm -f "${override_labels_file}"' EXIT
+          if ! gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" \
+            --jq '.[].name' > "${override_labels_file}"; then
+            echo "::warning::Failed to verify whether stale ${CODE_MOWER_GATE_OVERRIDE_LABEL} label remains; publishing gate failure status."
+            echo "CODE_MOWER_GATE_OVERRIDE_CLEAR_FAILED=true" >> "${GITHUB_ENV}"
+            exit 0
+          fi
+          if grep -Fx -- "${CODE_MOWER_GATE_OVERRIDE_LABEL}" "${override_labels_file}" > /dev/null; then
             echo "::warning::Failed to remove stale ${CODE_MOWER_GATE_OVERRIDE_LABEL} label; publishing gate failure status."
             echo "CODE_MOWER_GATE_OVERRIDE_CLEAR_FAILED=true" >> "${GITHUB_ENV}"
             exit 0
@@ -126,7 +133,7 @@ jobs:
           pr_file="$(mktemp)"
           workflow_runs_file="$(mktemp)"
           audit_runs_file="$(mktemp)"
-          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" > "${labels_file}"
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" > "${labels_file}"
           python3 - "${comments_file}" <<'PY'
           import json
           import os
@@ -387,7 +394,7 @@ jobs:
 
           labels = {
               str(item.get("name") or "")
-              for item in labels_payload
+              for item in flatten_paginated_items(labels_payload)
               if isinstance(item, dict)
           }
           lanes = [lane for lane in lanes if isinstance(lane, dict)]

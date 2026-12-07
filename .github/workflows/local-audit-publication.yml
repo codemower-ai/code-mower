@@ -10,7 +10,7 @@ permissions:
   pull-requests: write
   issues: write
 concurrency:
-  group: code-mower-local-audit-publication
+  group: code-mower-local-audit-publication-${{ github.event.client_payload.digest || github.run_id }}
   cancel-in-progress: false
 jobs:
   publish:

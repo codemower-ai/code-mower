@@ -29,8 +29,13 @@ EXPECTED_GUARD = (
 EXPECTED_GATE_GUARD = (
     f"({EXPECTED_GUARD}) && "
     "(github.event_name != 'issue_comment' || (github.event.issue.pull_request && "
-    "startsWith(github.event.comment.body, 'Code Mower context input') && "
-    "contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association)))"
+    "((startsWith(github.event.comment.body, 'Code Mower context input') && "
+    "contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association)) || "
+    "((contains(github.event.comment.body, 'CODE_MOWER_DECISION') || "
+    "contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')) && "
+    "(contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association) || "
+    "contains(vars.CODE_MOWER_DECISION_AUTHORITIES || '', github.event.comment.user.login) || "
+    "contains(',,', format(',{0},', github.event.comment.user.login)))))))"
 )
 
 
@@ -39,13 +44,19 @@ def _workflow_on(workflow: dict) -> dict:
 
 
 def _guard_allows(condition: str, *, event_name: str, repository: str,
-                  head_repo: str | None, is_pr_comment=False, comment_body='', association='OWNER') -> bool:
+                  head_repo: str | None, is_pr_comment=False, comment_body='', previous_body='',
+                  association='OWNER', login='owner', decision_authorities_var='') -> bool:
     """Evaluate a two-branch ``A || B`` job guard against a synthetic event."""
 
     if condition == EXPECTED_GATE_GUARD:
+        in_trusted_assoc = association in ('OWNER', 'MEMBER', 'COLLABORATOR')
+        is_context_input = comment_body.startswith('Code Mower context input') and in_trusted_assoc
+        is_decision = (
+            ('CODE_MOWER_DECISION' in comment_body.upper() or 'CODE_MOWER_DECISION' in previous_body.upper())
+            and (in_trusted_assoc or (bool(login) and login.lower() in decision_authorities_var.lower()))
+        )
         return (_guard_allows(EXPECTED_GUARD, event_name=event_name, repository=repository, head_repo=head_repo)
-                and (event_name != 'issue_comment' or (is_pr_comment and comment_body.startswith('Code Mower context input')
-                     and association in ('OWNER', 'MEMBER', 'COLLABORATOR'))))
+                and (event_name != 'issue_comment' or (is_pr_comment and (is_context_input or is_decision))))
 
     def resolve(term: str) -> str | None:
         term = term.strip()
@@ -182,11 +193,18 @@ class ForkPrGuardTests(unittest.TestCase):
                           repository="owner/repo", head_repo=None))
         for is_pr, body, allowed in ((True, 'Code Mower context input\n', True),
                                     (False, 'Code Mower context input\n', False),
+                                    (True, '<!-- CODE_MOWER_DECISION: {} -->', True),
+                                    (False, '<!-- CODE_MOWER_DECISION: {} -->', False),
                                     (True, 'ordinary discussion', False)):
             self.assertEqual(_guard_allows(job['if'], event_name='issue_comment', repository='owner/repo',
                 head_repo=None, is_pr_comment=is_pr, comment_body=body), allowed)
         self.assertFalse(_guard_allows(job['if'], event_name='issue_comment', repository='owner/repo',
             head_repo=None, is_pr_comment=True, comment_body='Code Mower context input\n', association='NONE'))
+        self.assertFalse(_guard_allows(job['if'], event_name='issue_comment', repository='owner/repo',
+            head_repo=None, is_pr_comment=True, comment_body='<!-- CODE_MOWER_DECISION: {} -->', association='NONE'))
+        self.assertTrue(_guard_allows(job['if'], event_name='issue_comment', repository='owner/repo',
+            head_repo=None, is_pr_comment=True, comment_body='<!-- CODE_MOWER_DECISION: {} -->',
+            association='NONE', login='ext-authority', decision_authorities_var='ext-authority'))
 
 
 if __name__ == "__main__":
