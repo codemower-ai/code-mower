@@ -713,6 +713,7 @@ PACKAGE_FILES = (
     ("docs/public-release-checklist.md", "docs/public-release-checklist.md", "doc"),
     ("docs/operational-evidence.md", "docs/operational-evidence.md", "doc"),
     ("docs/operator-contract-v1.md", "docs/operator-contract-v1.md", "doc"),
+    ("docs/adr-1096-operator-rescope.md", "docs/adr-1096-operator-rescope.md", "doc"),
     ("docs/v2-strategy-synthesis.md", "docs/v2-strategy-synthesis.md", "doc"),
     ("docs/release-qualification.md", "docs/release-qualification.md", "doc"),
     ("docs/github-setup.md", "docs/github-setup.md", "doc"),
