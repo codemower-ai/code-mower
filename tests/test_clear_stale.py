@@ -397,7 +397,7 @@ class ClearStaleTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("contents: read", template_text)
         self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: ""', template_text)
-        self.assertIn("vars.__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", template_text)
+        self.assertIn("vars.__LOCAL_AUDIT_RUNNER_ENABLED_VAR__ == 'true'", template_text)
 
         rendered_hosted = cm_init._render_stale_workflow_template(
             template_text,
@@ -415,7 +415,7 @@ class ClearStaleTests(unittest.TestCase):
             local_audit_runner_enabled_var="CUSTOM_LOCAL_RUNNER_FLAG",
             local_review_dispatch=True,
         )
-        self.assertIn("vars.CUSTOM_LOCAL_RUNNER_FLAG", rendered_local)
+        self.assertIn("vars.CUSTOM_LOCAL_RUNNER_FLAG == 'true'", rendered_local)
         self.assertNotIn("__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", rendered_local)
         self.assertIn("contents: write", rendered_local)
         self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: "code-mower-local-review"', rendered_local)
@@ -441,7 +441,7 @@ class ClearStaleTests(unittest.TestCase):
         ):
             text = (root / rel_path).read_text(encoding="utf-8")
             self.assertIn("contents: write", text, rel_path)
-            self.assertIn("CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED", text, rel_path)
+            self.assertIn("vars.CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED == 'true'", text, rel_path)
             self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: "code-mower-local-review"', text, rel_path)
             self.assertIn('--repository-dispatch-event "${CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT}"', text, rel_path)
 
