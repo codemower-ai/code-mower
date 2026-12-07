@@ -205,6 +205,7 @@ def check_lane_runtime(
     lane: Mapping[str, Any],
     *,
     source_lane: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
     repo_root: Path | None = None,
     probe_runtime: bool,
     http_timeout: int,
@@ -228,7 +229,7 @@ def check_lane_runtime(
             )
         )
     try:
-        transport = lane_transport(lane_id, hygiene_source)
+        transport = lane_transport(lane_id, hygiene_source, config=config)
     except code_mower_config.ConfigError as exc:
         checks.append(DoctorCheck(
             name="provider.capabilities", status=STATUS_FAIL, lane=lane_id,

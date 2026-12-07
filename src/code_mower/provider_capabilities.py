@@ -158,7 +158,10 @@ def lane_transport(
 
 
 def devin_lane_transport_name(
-    lane_id: str, lane: Mapping[str, Any] | None = None
+    lane_id: str,
+    lane: Mapping[str, Any] | None = None,
+    *,
+    config: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Return the Devin transport a lane declares, or None for a non-Devin lane.
 
@@ -170,7 +173,7 @@ def devin_lane_transport_name(
     """
     if isinstance(lane, Mapping):
         try:
-            transport = lane_transport(lane_id, lane)
+            transport = lane_transport(lane_id, lane, config=config)
         except ConfigError:
             return None
         return transport.transport if transport else None

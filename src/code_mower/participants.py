@@ -278,6 +278,7 @@ def config_with_transport(
             if devin_lane_transport_name(
                 lane_id,
                 lanes[lane_id] if isinstance(lanes.get(lane_id), Mapping) else None,
+                config=config,
             )
             is not None
         ]
