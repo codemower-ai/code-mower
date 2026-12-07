@@ -607,17 +607,23 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
     assert decision.add_label == "codex-audit-blocked"
     assert reason == "label blocked"
 
-    # 5. Newer audit requeue ('needs') is preserved (for same SHA or changed-head SHA).
-    for requeue_sha in (HEAD_SHA, "1111111111111111111111111111111111111111"):
+    # 5. Newer audit requeue ('needs' or newer stale-head verdict) is preserved.
+    for requeue_body in (
+        f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n"
+        "HEAD_CHANGED_DURING_REVIEW: reviewed stale head\n"
+        "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->",
+        "## Codex audit\nHead SHA: `1111111111111111111111111111111111111111`\n"
+        "HEAD_CHANGED_DURING_REVIEW: reviewed stale head\n"
+        "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->",
+        "## Codex audit\nHead SHA: `1111111111111111111111111111111111111111`\n"
+        "Codex Audit: PASS\n"
+        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->",
+    ):
         requeue_comment = {
             "id": 1004,
             "created_at": "2026-12-06T00:02:00Z",
             "user": {"login": "codex-audit-bot"},
-            "body": (
-                f"## Codex audit\nHead SHA: `{requeue_sha}`\n"
-                "HEAD_CHANGED_DURING_REVIEW: reviewed stale head\n"
-                "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->"
-            ),
+            "body": requeue_body,
         }
         decision, reason = resolve_label_decision(
             _event("repo-owner", decision_body, action="created", comment_id=1002),
@@ -629,7 +635,7 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
         assert decision is None
         assert "requeue" in reason
 
-    # 5. Non-authority decision comment is ignored.
+    # 6. Non-authority decision comment is ignored.
     decision, reason = resolve_label_decision(
         _event("random-user", decision_body, action="created", comment_id=1003),
         current_head_sha=HEAD_SHA,

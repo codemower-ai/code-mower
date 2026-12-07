@@ -247,10 +247,12 @@ def _latest_current_audit_comment(
         if status not in allowed_statuses:
             continue
         reviewed_sha = extract_reviewed_sha(body)
-        if status != "needs" and (
-            not reviewed_sha or not sha_matches_reviewed_head(reviewed_sha, current_head_sha)
-        ):
+        if status != "needs" and not reviewed_sha:
             continue
+        if reviewed_sha and not sha_matches_reviewed_head(reviewed_sha, current_head_sha):
+            if not include_requeues:
+                continue
+            status = "needs"
         if latest is None or _comment_sort_key(comment) > _comment_sort_key(latest):
             latest = comment
             latest_status = status
