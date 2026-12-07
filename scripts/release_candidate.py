@@ -76,23 +76,36 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def _iter_workflow_runs(payload: object) -> list[dict]:
-    """Flatten single-page or gh api --paginate --slurp workflow-run payloads."""
+def _parse_workflow_runs(payload: object) -> tuple[list[dict], int]:
+    """Flatten single-page or gh api --paginate --slurp workflow-run payloads.
+
+    Requires every page to carry a non-negative integer ``total_count`` and
+    returns ``(runs, expected_total)`` where ``expected_total`` is the maximum
+    ``total_count`` reported across pages.
+    """
     if isinstance(payload, dict):
         pages = [payload]
     elif isinstance(payload, list):
         pages = payload
     else:
         raise ValueError("workflow runs payload must be a JSON object or list of pages")
+    require(len(pages) > 0, "workflow runs payload contains no pages")
     runs: list[dict] = []
+    total_counts: list[int] = []
     for page in pages:
         require(isinstance(page, dict), "workflow runs page must be a JSON object")
+        total_count = page.get("total_count")
+        require(
+            type(total_count) is int and total_count >= 0,
+            "workflow runs page missing integer total_count",
+        )
+        total_counts.append(total_count)
         page_runs = page.get("workflow_runs")
         require(isinstance(page_runs, list), "workflow runs page missing workflow_runs list")
         for run in page_runs:
             require(isinstance(run, dict), "workflow run entry must be a JSON object")
             runs.append(run)
-    return runs
+    return runs, max(total_counts)
 
 
 def is_eligible_candidate_run(
@@ -138,9 +151,10 @@ def resolve_candidate_run(
     """
     require(re.fullmatch(r"[0-9a-f]{40}", source_sha), "a full source SHA is required")
     require(isinstance(repository, str) and bool(repository.strip()), "repository is required")
+    runs, expected_total = _parse_workflow_runs(runs_payload)
     seen_ids: dict[int, tuple[object, object, object, object]] = {}
     matches_by_id: dict[int, dict] = {}
-    for run in _iter_workflow_runs(runs_payload):
+    for run in runs:
         run_id = run.get("id")
         if type(run_id) is int and run_id > 0:
             fingerprint = (
@@ -159,6 +173,11 @@ def resolve_candidate_run(
         if not is_eligible_candidate_run(run, source_sha, repository=repository):
             continue
         matches_by_id.setdefault(run["id"], run)
+    require(
+        len(seen_ids) == expected_total,
+        "incomplete or inconsistent workflow runs response: "
+        f"received {len(seen_ids)} distinct run(s), expected total_count={expected_total}",
+    )
     require(
         len(matches_by_id) > 0,
         f"no eligible attempt-1 immutable candidate run found for {source_sha}",

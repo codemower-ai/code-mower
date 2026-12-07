@@ -587,8 +587,8 @@ class WorkflowBindingTests(unittest.TestCase):
             source_sha=target_sha,
             input_candidate_run_id="",
             runs_pages=[
-                {"workflow_runs": [stale_run, failed_run, rerun_attempt2]},
-                {"workflow_runs": [target_run]},
+                {"total_count": 4, "workflow_runs": [stale_run, failed_run, rerun_attempt2]},
+                {"total_count": 4, "workflow_runs": [target_run]},
             ],
             runs_by_id={35679417608: stale_run, 40229873297: target_run},
             candidate_fixtures={40229873297: target_fixture},
@@ -615,7 +615,7 @@ class WorkflowBindingTests(unittest.TestCase):
             event_name="release",
             source_sha=target_sha,
             input_candidate_run_id="",
-            runs_pages=[{"workflow_runs": [stale_run, failed_run, rerun_attempt2]}],
+            runs_pages=[{"total_count": 3, "workflow_runs": [stale_run, failed_run, rerun_attempt2]}],
             runs_by_id={35679417608: stale_run},
             candidate_fixtures={},
             release_pr_sha=target_sha,
@@ -631,7 +631,7 @@ class WorkflowBindingTests(unittest.TestCase):
             event_name="release",
             source_sha=target_sha,
             input_candidate_run_id="",
-            runs_pages=[{"workflow_runs": [target_run, duplicate_target_run]}],
+            runs_pages=[{"total_count": 2, "workflow_runs": [target_run, duplicate_target_run]}],
             runs_by_id={40229873297: target_run, 40229873299: duplicate_target_run},
             candidate_fixtures={40229873297: target_fixture},
             release_pr_sha=target_sha,
@@ -640,6 +640,22 @@ class WorkflowBindingTests(unittest.TestCase):
         self.assertIn("ambiguous immutable candidate runs", result_ambig.stderr)
         self.assertFalse((workspace_ambig / "dist").exists())
         self.assertEqual([c for c in calls_ambig if c[:2] == ["run", "download"]], [])
+
+        # 3b. Release event with truncated/incomplete API pagination (total_count > returned runs)
+        #     fails closed before download even though page 1 contains one valid candidate.
+        result_trunc, workspace_trunc, calls_trunc = self._run_publish_step(
+            event_name="release",
+            source_sha=target_sha,
+            input_candidate_run_id="",
+            runs_pages=[{"total_count": 2, "workflow_runs": [target_run]}],
+            runs_by_id={40229873297: target_run},
+            candidate_fixtures={40229873297: target_fixture},
+            release_pr_sha=target_sha,
+        )
+        self.assertNotEqual(result_trunc.returncode, 0)
+        self.assertIn("incomplete or inconsistent workflow runs response", result_trunc.stderr)
+        self.assertFalse((workspace_trunc / "dist").exists())
+        self.assertEqual([c for c in calls_trunc if c[:2] == ["run", "download"]], [])
 
         # 4. Manual workflow_dispatch rejects a stale candidate_run_id before download.
         result_dispatch_stale, _, calls_dispatch_stale = self._run_publish_step(
@@ -659,7 +675,7 @@ class WorkflowBindingTests(unittest.TestCase):
             event_name="workflow_dispatch",
             source_sha=target_sha,
             input_candidate_run_id="",
-            runs_pages=[{"workflow_runs": [target_run]}],
+            runs_pages=[{"total_count": 1, "workflow_runs": [target_run]}],
             runs_by_id={40229873297: target_run},
             candidate_fixtures={40229873297: target_fixture},
             release_pr_sha=target_sha,
@@ -797,7 +813,7 @@ class WorkflowBindingTests(unittest.TestCase):
             candidate_dir=good_dir,
             candidate_run_id="40229873297",
             release_sha=target_sha,
-            runs_pages=[{"workflow_runs": [stale_run, target_run]}],
+            runs_pages=[{"total_count": 2, "workflow_runs": [stale_run, target_run]}],
         )
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertEqual(len([c for c in ok_calls if c[:2] == ["release", "create"]]), 1)
@@ -807,7 +823,7 @@ class WorkflowBindingTests(unittest.TestCase):
             candidate_dir=good_dir,
             candidate_run_id="40229873297",
             release_sha=target_sha,
-            runs_pages=[{"workflow_runs": [target_run, duplicate_run]}],
+            runs_pages=[{"total_count": 2, "workflow_runs": [target_run, duplicate_run]}],
         )
         self.assertNotEqual(ambig.returncode, 0)
         self.assertEqual([c for c in ambig_calls if c[:2] == ["release", "create"]], [])
@@ -817,7 +833,7 @@ class WorkflowBindingTests(unittest.TestCase):
             candidate_dir=good_dir,
             candidate_run_id="35679417608",
             release_sha=target_sha,
-            runs_pages=[{"workflow_runs": [stale_run, target_run]}],
+            runs_pages=[{"total_count": 2, "workflow_runs": [stale_run, target_run]}],
         )
         self.assertNotEqual(mismatch.returncode, 0)
         self.assertEqual([c for c in mismatch_calls if c[:2] == ["release", "create"]], [])
@@ -827,7 +843,7 @@ class WorkflowBindingTests(unittest.TestCase):
             candidate_dir=wrong_sha_dir,
             candidate_run_id="40229873297",
             release_sha=target_sha,
-            runs_pages=[{"workflow_runs": [target_run]}],
+            runs_pages=[{"total_count": 1, "workflow_runs": [target_run]}],
         )
         self.assertNotEqual(bad_dir.returncode, 0)
         self.assertEqual(bad_dir_calls, [])
@@ -838,7 +854,7 @@ class WorkflowBindingTests(unittest.TestCase):
             candidate_dir=good_dir,
             candidate_run_id="40229873297",
             release_sha=target_sha,
-            runs_pages=[{"workflow_runs": [target_run]}],
+            runs_pages=[{"total_count": 1, "workflow_runs": [target_run]}],
             api_exit_code=1,
         )
         self.assertNotEqual(partial_api.returncode, 0)
@@ -849,7 +865,7 @@ class WorkflowBindingTests(unittest.TestCase):
             candidate_dir=good_dir,
             candidate_run_id="40229873297",
             release_sha=target_sha,
-            runs_pages=[{"workflow_runs": [target_run]}],
+            runs_pages=[{"total_count": 1, "workflow_runs": [target_run]}],
             tag_commit_sha=other_sha,
         )
         self.assertNotEqual(tag_mismatch.returncode, 0)
@@ -860,12 +876,23 @@ class WorkflowBindingTests(unittest.TestCase):
             candidate_dir=good_dir,
             candidate_run_id="40229873297",
             release_sha=target_sha,
-            runs_pages=[{"workflow_runs": [target_run]}],
+            runs_pages=[{"total_count": 1, "workflow_runs": [target_run]}],
             tag_commit_sha=target_sha,
             tag_api_exit_code=1,
         )
         self.assertNotEqual(tag_err.returncode, 0)
         self.assertEqual([c for c in tag_err_calls if c[:2] == ["release", "create"]], [])
+
+        # 8. Truncated first-page-only JSON (exit 0 but total_count > distinct runs)
+        #    fails closed before gh release create.
+        trunc_json, trunc_calls = run_release_create(
+            candidate_dir=good_dir,
+            candidate_run_id="40229873297",
+            release_sha=target_sha,
+            runs_pages=[{"total_count": 2, "workflow_runs": [target_run]}],
+        )
+        self.assertNotEqual(trunc_json.returncode, 0)
+        self.assertEqual([c for c in trunc_calls if c[:2] == ["release", "create"]], [])
 
 
 class CandidateRunResolutionTests(unittest.TestCase):
@@ -889,6 +916,7 @@ class CandidateRunResolutionTests(unittest.TestCase):
         prior_sha = "b" * 40
         pages = [
             {
+                "total_count": 10,
                 "workflow_runs": [
                     self._run(101, head_sha=prior_sha),
                     self._run(102, run_attempt=2),
@@ -900,14 +928,15 @@ class CandidateRunResolutionTests(unittest.TestCase):
                     self._run(108, path=".github/workflows/other.yml"),
                     self._run(109, repository={"full_name": "someone/fork"}),
                     self._run(True),
-                ]
+                ],
             },
             {
+                "total_count": 10,
                 "workflow_runs": [
                     self._run(202, head_sha=SHA),
                     # Identical duplicate across page boundary deduplicates cleanly.
                     self._run(202, head_sha=SHA),
-                ]
+                ],
             },
         ]
         resolved = candidate.resolve_candidate_run(pages, SHA)
@@ -917,25 +946,91 @@ class CandidateRunResolutionTests(unittest.TestCase):
 
     def test_rejects_stale_only_ambiguous_conflicting_duplicate_and_bad_sha(self):
         with self.assertRaisesRegex(ValueError, "no eligible attempt-1"):
-            candidate.resolve_candidate_run({"workflow_runs": [self._run(101, head_sha="b" * 40)]}, SHA)
+            candidate.resolve_candidate_run(
+                {"total_count": 1, "workflow_runs": [self._run(101, head_sha="b" * 40)]},
+                SHA,
+            )
         with self.assertRaisesRegex(ValueError, "ambiguous"):
-            candidate.resolve_candidate_run({"workflow_runs": [self._run(201), self._run(202)]}, SHA)
+            candidate.resolve_candidate_run(
+                {"total_count": 2, "workflow_runs": [self._run(201), self._run(202)]},
+                SHA,
+            )
         with self.assertRaisesRegex(ValueError, "conflicting duplicate"):
             candidate.resolve_candidate_run(
                 [
-                    {"workflow_runs": [self._run(201, run_attempt=1)]},
-                    {"workflow_runs": [self._run(201, run_attempt=2)]},
+                    {"total_count": 1, "workflow_runs": [self._run(201, run_attempt=1)]},
+                    {"total_count": 1, "workflow_runs": [self._run(201, run_attempt=2)]},
                 ],
                 SHA,
             )
         with self.assertRaisesRegex(ValueError, "full source SHA"):
-            candidate.resolve_candidate_run({"workflow_runs": [self._run(201)]}, "not-a-sha")
+            candidate.resolve_candidate_run(
+                {"total_count": 1, "workflow_runs": [self._run(201)]},
+                "not-a-sha",
+            )
+
+    def test_rejects_incomplete_or_missing_total_count_responses(self):
+        # First page of a larger result set (valid JSON, omitted page 2).
+        with self.assertRaisesRegex(ValueError, "incomplete or inconsistent"):
+            candidate.resolve_candidate_run(
+                {"total_count": 2, "workflow_runs": [self._run(202)]},
+                SHA,
+            )
+        # Duplicate run ID cannot satisfy total_count > distinct run IDs.
+        with self.assertRaisesRegex(ValueError, "incomplete or inconsistent"):
+            candidate.resolve_candidate_run(
+                {"total_count": 2, "workflow_runs": [self._run(202), self._run(202)]},
+                SHA,
+            )
+        # Non-int/boolean run ID cannot satisfy total_count.
+        with self.assertRaisesRegex(ValueError, "incomplete or inconsistent"):
+            candidate.resolve_candidate_run(
+                {"total_count": 2, "workflow_runs": [self._run(202), self._run(True)]},
+                SHA,
+            )
+        # Multi-page shift where a later page reports a larger total_count than distinct IDs.
+        with self.assertRaisesRegex(ValueError, "incomplete or inconsistent"):
+            candidate.resolve_candidate_run(
+                [
+                    {"total_count": 1, "workflow_runs": [self._run(202)]},
+                    {"total_count": 2, "workflow_runs": [self._run(202)]},
+                ],
+                SHA,
+            )
+        # Inconsistent total_count smaller than returned distinct IDs.
+        with self.assertRaisesRegex(ValueError, "incomplete or inconsistent"):
+            candidate.resolve_candidate_run(
+                {"total_count": 0, "workflow_runs": [self._run(202)]},
+                SHA,
+            )
+        # Missing or non-integer total_count fails closed.
+        for bad_page in (
+            {"workflow_runs": [self._run(202)]},
+            {"total_count": None, "workflow_runs": [self._run(202)]},
+            {"total_count": True, "workflow_runs": [self._run(202)]},
+            {"total_count": "1", "workflow_runs": [self._run(202)]},
+            {"total_count": -1, "workflow_runs": [self._run(202)]},
+        ):
+            with self.subTest(bad_page=bad_page), self.assertRaisesRegex(
+                ValueError, "missing integer total_count"
+            ):
+                candidate.resolve_candidate_run(bad_page, SHA)
+        # Empty page list fails closed.
+        with self.assertRaisesRegex(ValueError, "contains no pages"):
+            candidate.resolve_candidate_run([], SHA)
 
     def test_cli_resolve_run_prints_id_only_and_fails_closed_on_stale_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             runs_path = Path(tmp) / "runs.json"
             runs_path.write_text(
-                json.dumps([{"workflow_runs": [self._run(101, head_sha="b" * 40), self._run(202)]}]),
+                json.dumps(
+                    [
+                        {
+                            "total_count": 2,
+                            "workflow_runs": [self._run(101, head_sha="b" * 40), self._run(202)],
+                        }
+                    ]
+                ),
                 encoding="utf-8",
             )
             ok = subprocess.run(
@@ -974,7 +1069,7 @@ class CandidateRunResolutionTests(unittest.TestCase):
             self.assertEqual(ok_stdin.stdout.strip(), "202")
 
             runs_path.write_text(
-                json.dumps([{"workflow_runs": [self._run(101, head_sha="b" * 40)]}]),
+                json.dumps([{"total_count": 1, "workflow_runs": [self._run(101, head_sha="b" * 40)]}]),
                 encoding="utf-8",
             )
             bad = subprocess.run(
