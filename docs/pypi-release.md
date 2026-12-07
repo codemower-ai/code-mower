@@ -139,11 +139,12 @@ GitHub Release creation cannot race a repository variable update because the
    matches, and ambiguous multiple attempt-1 matches for the same SHA all fail
    closed before any artifact download or upload.
 4. Before creating the GitHub Release, operators verify `$CANDIDATE_DIR`
-   against `$RELEASE_SHA`, capture a successful paginated `gh api` query and
-   confirm via `scripts/release_candidate.py resolve-run` that a unique
-   attempt-1 candidate run exists for `$RELEASE_SHA` and matches
-   `$CANDIDATE_RUN_ID` (catching missing, partial-pagination, or duplicate
-   candidates before the release is published), and keep
+   against `$RELEASE_SHA`, confirm that the remote release tag peels to
+   `$RELEASE_SHA`, capture a successful paginated `gh api` query and confirm
+   via `scripts/release_candidate.py resolve-run` that a unique attempt-1
+   candidate run exists for `$RELEASE_SHA` and matches `$CANDIDATE_RUN_ID`
+   (catching tag drift, missing, partial-pagination, or duplicate candidates
+   before the release is published), and keep
    `CODE_MOWER_TESTPYPI_PUBLISH` / `CODE_MOWER_PYPI_PUBLISH` set to `false`
    (disabled by default). No candidate-run repository variable update or
    cleanup is required.

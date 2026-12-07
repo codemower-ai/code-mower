@@ -694,6 +694,8 @@ class WorkflowBindingTests(unittest.TestCase):
             release_sha: str,
             runs_pages: list[dict],
             api_exit_code: int = 0,
+            tag_commit_sha: str | None = None,
+            tag_api_exit_code: int = 0,
         ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
             temp_dir = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, temp_dir, True)
@@ -710,6 +712,9 @@ class WorkflowBindingTests(unittest.TestCase):
                         "runs_pages": runs_pages,
                         "release_sha": release_sha,
                         "api_exit_code": api_exit_code,
+                        "tag_commit_sha": release_sha if tag_commit_sha is None else tag_commit_sha,
+                        "tag_api_exit_code": tag_api_exit_code,
+                        "release_tag": payload["release_tag"],
                     }
                 ),
                 encoding="utf-8",
@@ -730,6 +735,9 @@ class WorkflowBindingTests(unittest.TestCase):
                 "if args[:3] == ['api', '--paginate', '--slurp']:\n"
                 "    print(json.dumps(state['runs_pages']))\n"
                 "    sys.exit(state['api_exit_code'])\n"
+                "elif args[:1] == ['api'] and args[1] == f\"repos/codemower-ai/code-mower/commits/refs/tags/{state['release_tag']}\":\n"
+                "    print(state['tag_commit_sha'])\n"
+                "    sys.exit(state['tag_api_exit_code'])\n"
                 "elif args[:2] == ['variable', 'set']:\n"
                 "    pass\n"
                 "elif args[:2] == ['variable', 'get']:\n"
@@ -819,6 +827,29 @@ class WorkflowBindingTests(unittest.TestCase):
         )
         self.assertNotEqual(partial_api.returncode, 0)
         self.assertEqual([c for c in partial_calls if c[:2] == ["release", "create"]], [])
+
+        # 6. Remote release tag pointing to another commit SHA fails closed before gh release create.
+        tag_mismatch, tag_mismatch_calls = run_release_create(
+            candidate_dir=good_dir,
+            candidate_run_id="40229873297",
+            release_sha=target_sha,
+            runs_pages=[{"workflow_runs": [target_run]}],
+            tag_commit_sha=other_sha,
+        )
+        self.assertNotEqual(tag_mismatch.returncode, 0)
+        self.assertEqual([c for c in tag_mismatch_calls if c[:2] == ["release", "create"]], [])
+
+        # 7. Missing/unresolvable remote release tag fails closed before gh release create.
+        tag_err, tag_err_calls = run_release_create(
+            candidate_dir=good_dir,
+            candidate_run_id="40229873297",
+            release_sha=target_sha,
+            runs_pages=[{"workflow_runs": [target_run]}],
+            tag_commit_sha=target_sha,
+            tag_api_exit_code=1,
+        )
+        self.assertNotEqual(tag_err.returncode, 0)
+        self.assertEqual([c for c in tag_err_calls if c[:2] == ["release", "create"]], [])
 
 
 class CandidateRunResolutionTests(unittest.TestCase):
