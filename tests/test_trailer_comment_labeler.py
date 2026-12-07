@@ -744,27 +744,29 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
     assert fetch_mock.call_count == 2
     assert any(c.get("id") == 1002 for c in fetched)
 
-    # 5e. Edited decision event fails closed if fetched revision stays older after retries.
-    edited_event = _event("repo-owner", "retracted", action="edited", comment_id=1002)
-    edited_event["changes"] = {"body": {"from": decision_body}}
-    edited_event["comment"]["updated_at"] = "2026-12-06T00:05:00Z"
-    stale_snapshot = [audit_comment, {**decision_comment, "updated_at": "2026-12-06T00:01:00Z"}]
-    with mock.patch.object(labeler_mod, "fetch_issue_comments", return_value=stale_snapshot):
-        try:
-            labeler_mod._fetch_issue_comments_for_event(
-                "owner/repo",
-                42,
-                event=edited_event,
-                config=config,
-                tokens=(),
-                page_cap=5,
-                attempts=2,
-                delay_seconds=0,
-            )
-        except RuntimeError as exc:
-            assert "older than edited decision event" in str(exc)
-        else:  # pragma: no cover - assertion guard
-            raise AssertionError("expected RuntimeError on persistently stale edited snapshot")
+    # 5e. Edited decision event fails closed if fetched revision stays older or has
+    #     mismatched body at the same second after retries.
+    for event_ts in ("2026-12-06T00:05:00Z", "2026-12-06T00:01:00Z"):
+        edited_event = _event("repo-owner", "retracted", action="edited", comment_id=1002)
+        edited_event["changes"] = {"body": {"from": decision_body}}
+        edited_event["comment"]["updated_at"] = event_ts
+        stale_snapshot = [audit_comment, {**decision_comment, "updated_at": "2026-12-06T00:01:00Z"}]
+        with mock.patch.object(labeler_mod, "fetch_issue_comments", return_value=stale_snapshot):
+            try:
+                labeler_mod._fetch_issue_comments_for_event(
+                    "owner/repo",
+                    42,
+                    event=edited_event,
+                    config=config,
+                    tokens=(),
+                    page_cap=5,
+                    attempts=2,
+                    delay_seconds=0,
+                )
+            except RuntimeError as exc:
+                assert "older than edited decision event" in str(exc)
+            else:  # pragma: no cover - assertion guard
+                raise AssertionError("expected RuntimeError on persistently stale edited snapshot")
 
     # 6. Non-authority decision comment is ignored.
     decision, reason = resolve_label_decision(

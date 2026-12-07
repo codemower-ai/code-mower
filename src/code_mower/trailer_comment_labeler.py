@@ -225,6 +225,21 @@ DECISION_SNAPSHOT_ATTEMPTS = 3
 DECISION_SNAPSHOT_DELAY_SECONDS = 2.0
 
 
+def _snapshot_revision_is_stale(
+    fetched_comment: Mapping[str, Any],
+    event_comment: Mapping[str, Any],
+) -> bool:
+    event_updated = str(event_comment.get("updated_at") or event_comment.get("created_at") or "")
+    fetched_updated = str(fetched_comment.get("updated_at") or fetched_comment.get("created_at") or "")
+    if event_updated and fetched_updated < event_updated:
+        return True
+    if event_updated and fetched_updated > event_updated:
+        return False
+    event_body = event_comment.get("body")
+    fetched_body = fetched_comment.get("body")
+    return isinstance(event_body, str) and isinstance(fetched_body, str) and fetched_body != event_body
+
+
 def _decision_snapshot_matches_event(
     issue_comments: Sequence[Mapping[str, Any]],
     event_comment: Mapping[str, Any],
@@ -242,9 +257,7 @@ def _decision_snapshot_matches_event(
         return matched is None
     if matched is None:
         return False
-    event_updated = str(event_comment.get("updated_at") or event_comment.get("created_at") or "")
-    fetched_updated = str(matched.get("updated_at") or matched.get("created_at") or "")
-    return not event_updated or fetched_updated >= event_updated
+    return not _snapshot_revision_is_stale(matched, event_comment)
 
 
 def _fetch_issue_comments_for_event(
@@ -283,11 +296,8 @@ def _fetch_issue_comments_for_event(
             (comment for comment in comments if str(comment.get("id") or "") == event_id),
             None,
         )
-        event_updated = str(event_comment.get("updated_at") or event_comment.get("created_at") or "")
-        if matched is not None and event_updated:
-            fetched_updated = str(matched.get("updated_at") or matched.get("created_at") or "")
-            if fetched_updated < event_updated:
-                raise RuntimeError("fetched comment snapshot is older than edited decision event")
+        if matched is not None and _snapshot_revision_is_stale(matched, event_comment):
+            raise RuntimeError("fetched comment snapshot is older than edited decision event")
     return comments
 
 
