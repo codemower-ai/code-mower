@@ -1,6 +1,6 @@
 # ADR-1096: Re-Scope `#1096` v1.7 Operator To A DB-Free Merge Bar, Thin MCP Server, And Single Linux ACP Container
 
-- **Status:** Proposed — Pending Owner Checkpoint 0 approval
+- **Status:** Accepted (2026-12-07, Owner Checkpoint 0 approved via [PR #1146](https://github.com/codemower-ai/code-mower/pull/1146))
 - **Date:** 2026-12-07
 - **Primary epics:** [#1096](https://github.com/codemower-ai/code-mower/issues/1096) (`v1.7.0` Operator), [#1114](https://github.com/codemower-ai/code-mower/issues/1114) (`v1.7` ACP transport)
 - **Normative contract retained:** [Operator contract v1](operator-contract-v1.md) ([#1085](https://github.com/codemower-ai/code-mower/issues/1085) / [PR #1101](https://github.com/codemower-ai/code-mower/pull/1101))
@@ -57,7 +57,7 @@ The following tracks are formally deferred from `v1.7.0` to `v1.8` behind explic
 
 ### 2.4 Formally Freeze New Bespoke Per-Provider Local CLI Bash Wrappers
 
-Effective once this ADR's `Status` is updated to `Accepted` at Owner Checkpoint 0:
+Effective upon acceptance of this ADR (2026-12-07, Owner Checkpoint 0):
 
 - **No new bespoke per-provider local CLI bash wrappers** (such as new `run_<provider>_audit_pr.sh` scripts or one-off shell parsing wrappers) may be added to `src/code_mower/templates/product-support/` or repository tooling.
 - Existing maintained local wrappers (`codex`, `claude`, opt-in `devin-cli`) remain supported for security and reliability maintenance during `v1.6.x`/`v1.7`, with no new provider-specific bash choreography.
@@ -112,10 +112,10 @@ Re-open `#1087` / `#1089` / `#1090` / `#1091` in Phase 2A only when `v1.7` pilot
 
 ## 6. Owner Checkpoint 0 Approval Checklist
 
-Owner Checkpoint 0 sign-off is recorded by explicit owner approval on the ADR PR, followed by updating `Status` at the top of this document to `Accepted` (with the approval date and PR reference) and checking off each item below before merging (the Section 2.4 wrapper freeze takes effect only once `Status` is `Accepted`):
+Owner Checkpoint 0 sign-off was approved on 2026-12-07 ([PR #1146](https://github.com/codemower-ai/code-mower/pull/1146)), putting this ADR (including the Section 2.4 wrapper freeze) into effect:
 
-- [ ] Keeping [Operator contract v1](operator-contract-v1.md) (`#1101`) as the normative schema contract;
-- [ ] Splitting `#1096` so `#1088` (DB-free resident GitHub App webhook + mandatory periodic polling reconciliation publishing `code-mower/gate` with minimal permissions—never `contents: read` or `contents: write`—enforcing client-boundary `patch` stripping and delegating merge execution and live `code-mower:auto-merge` checks to the human/native/workflow merge actor), thin MCP server, and one auth-scoped Linux ACP container (`#1086`, `#1115`–`#1116`) ship first in `v1.7`;
-- [ ] Deferring Check Run migration and `#1087` / `#1089` / `#1090` / `#1091` to `v1.8` behind explicit contract revisions and `v1.7` pilot evidence;
-- [ ] Freezing new bespoke per-provider local CLI bash wrappers once this ADR is `Accepted`; and
-- [ ] Executing the 2–3 day Phase 0B empirical spike against the exit criteria in Section 3 before Wave 1B adapter implementation.
+- [x] Keeping [Operator contract v1](operator-contract-v1.md) (`#1101`) as the normative schema contract;
+- [x] Splitting `#1096` so `#1088` (DB-free resident GitHub App webhook + mandatory periodic polling reconciliation publishing `code-mower/gate` with minimal permissions—never `contents: read` or `contents: write`—enforcing client-boundary `patch` stripping and delegating merge execution and live `code-mower:auto-merge` checks to the human/native/workflow merge actor), thin MCP server, and one auth-scoped Linux ACP container (`#1086`, `#1115`–`#1116`) ship first in `v1.7`;
+- [x] Deferring Check Run migration and `#1087` / `#1089` / `#1090` / `#1091` to `v1.8` behind explicit contract revisions and `v1.7` pilot evidence;
+- [x] Freezing new bespoke per-provider local CLI bash wrappers; and
+- [x] Executing the 2–3 day Phase 0B empirical spike against the exit criteria in Section 3 before Wave 1B adapter implementation.
