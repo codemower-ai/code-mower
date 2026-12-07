@@ -186,6 +186,11 @@ class RoleDecisionTests(unittest.TestCase):
             (informational_override["status"], informational_override["qualification"], informational_override["scope"]),
             ("eligible", "owner_override", "informational"),
         )
+        merge_override = roles.decide_role(
+            "devin", "reviewer", transport="devin_cli", runtime="ready", merge_authority=True,
+            config={"role_policy": {"devin": {"reviewer": {"owner_override": True}}}},
+        )
+        self.assertEqual((merge_override["status"], merge_override["reason"]), ("ineligible", "qualification_missing"))
 
         # Maintained antigravity orchestrator qualification record is selectable explicitly.
         pinned = roles.decide_role(

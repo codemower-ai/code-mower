@@ -32,6 +32,21 @@ from .lane_delivery import (
 from .supervisor_codex import _decision_output_schema
 from .supervisor_contract import MAX_BYTES, SupervisorError, decode
 
+_AMBIENT_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TMPDIR",
+        "TERM",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+    }
+)
+_AMBIENT_ENV_PREFIXES = ("LC_", "XDG_")
 _ENV_EXCLUDE = (
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -240,7 +255,14 @@ class AntigravityRuntime:
         self.generation = uuid.uuid4().hex
 
     def _child_env(self) -> dict[str, str]:
-        base = dict(self.environment) if self.environment is not None else dict(os.environ)
+        if self.environment is not None:
+            base = dict(self.environment)
+        else:
+            base = {
+                key: value
+                for key, value in os.environ.items()
+                if key in _AMBIENT_ENV_ALLOWLIST or key.startswith(_AMBIENT_ENV_PREFIXES)
+            }
         for name in _ENV_EXCLUDE:
             base.pop(name, None)
         return base

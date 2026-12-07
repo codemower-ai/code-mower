@@ -98,7 +98,8 @@ not `false` and a transport capable of the role), `decide_role` admits the role
 and records `qualification: "owner_override"` rather than `"qualified"`, so
 telemetry and audit surfaces keep owner policy overrides distinct from maintained
 qualification evidence. `owner_override` cannot bypass `enabled: false`,
-`capability_unavailable`, or bounded-work requirements.
+`capability_unavailable`, bounded-work requirements, or merge-authority reviewer
+promotion.
 
 Future promotion requires a separately reviewed maintained record with the
 matching role, supported transport/capability, scope, and evidence. A Devin

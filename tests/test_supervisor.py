@@ -710,6 +710,15 @@ print(json.dumps({'structured_output': reply}))
             executable=executable, private_root=self.root / "runtime", model="gemini-3-pro", allow_ambient_home=True,
         )
         self.assertTrue(opted_in.allow_ambient_home)
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": "/tmp/fake-home", "GITHUB_TOKEN": "ghp_secret", "DISPATCH_TOKEN": "ghp_dispatch"},
+            clear=True,
+        ):
+            child_env = opted_in._child_env()
+            self.assertEqual(child_env.get("HOME"), "/tmp/fake-home")
+            self.assertNotIn("GITHUB_TOKEN", child_env)
+            self.assertNotIn("DISPATCH_TOKEN", child_env)
 
     def test_timeout_bad_response_and_process_error_fail_closed_and_clean_up(self):
         duplicate_wrapped = (

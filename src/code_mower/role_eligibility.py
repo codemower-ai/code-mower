@@ -53,7 +53,7 @@ QUALIFICATIONS = MappingProxyType({
     ),
     "antigravity-orchestrator-v1": Qualification(
         "antigravity", "orchestrator", "agent_handoff", "agent_handoff", "unrestricted",
-        "owner-directed Antigravity orchestrator qualification",
+        "https://github.com/codemower-ai/code-mower/pull/1135",
     ),
 })
 DEFAULT_QUALIFICATIONS = MappingProxyType({
@@ -157,6 +157,7 @@ def decide_role(
         and settings.get("owner_override") is True
         and qualification is None
         and settings.get("qualification") is None
+        and not (role == "reviewer" and merge_authority)
     ):
         qualification_state = "owner_override"
     if policy == "denied":
