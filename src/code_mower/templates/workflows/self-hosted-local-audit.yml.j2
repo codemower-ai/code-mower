@@ -290,3 +290,29 @@ __LOCAL_AUDIT_TOKEN_ENV_ASSIGNMENTS__
           if [ "${upload_failed}" -ne 0 ]; then
             echo "::warning::Code Mower audit metadata upload failed; audit verdict remains authoritative."
           fi
+
+  recompute_gate:
+    name: recompute Code Mower gate
+    needs: [prepare, audit]
+    if: >-
+      always() &&
+      needs.prepare.outputs.ready == 'true' &&
+      needs.prepare.outputs.pr_number != '' &&
+      needs.prepare.outputs.head_sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch Code Mower gate recomputation
+        env:
+          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}
+          PR_NUMBER: {% raw %}${{ needs.prepare.outputs.pr_number }}{% endraw %}
+          HEAD_SHA: {% raw %}${{ needs.prepare.outputs.head_sha }}{% endraw %}
+        run: |
+          set -euo pipefail
+          gh workflow run code-mower-gate.yml \
+            --repo "${GITHUB_REPOSITORY}" \
+            --ref {% raw %}"${{ github.event.repository.default_branch }}"{% endraw %} \
+            -f "pr_number=${PR_NUMBER}" \
+            -f "head_sha=${HEAD_SHA}"

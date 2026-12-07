@@ -1468,6 +1468,38 @@ urllib.request.urlopen=response
                         wrapper_boundary(Path(tmp) / "repo", lane, policy(), pr, []), allowed
                     )
 
+    def test_local_audit_workflow_has_always_gate_finalizer_with_scoped_actions_write(self):
+        import yaml
+
+        for rel_path in (
+            "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2",
+            ".github/workflows/local-cli-audit.yml",
+        ):
+            raw = (ROOT / rel_path).read_text(encoding="utf-8")
+            # Workflow-level permissions must stay actions: read; only recompute_gate gets actions: write.
+            normalized = (
+                raw.replace("{% raw %}", "")
+                .replace("{% endraw %}", "")
+                .replace("__LOCAL_AUDIT_LEGACY_TRIGGER__\n", "")
+                .replace("__LOCAL_AUDIT_TOKEN_ENV_ASSIGNMENTS__\n", "")
+                .replace("__LOCAL_AUDIT_LANES_JSON__", "[]")
+            )
+            parsed = yaml.safe_load(normalized)
+            self.assertEqual(parsed["permissions"]["actions"], "read", rel_path)
+            finalizer = parsed["jobs"]["recompute_gate"]
+            self.assertEqual(finalizer["needs"], ["prepare", "audit"], rel_path)
+            self.assertEqual(finalizer["runs-on"], "ubuntu-latest", rel_path)
+            self.assertEqual(finalizer["permissions"], {"actions": "write"}, rel_path)
+            cond = str(finalizer["if"])
+            self.assertIn("always()", cond, rel_path)
+            self.assertIn("needs.prepare.outputs.ready == 'true'", cond, rel_path)
+            self.assertIn("needs.prepare.outputs.pr_number != ''", cond, rel_path)
+            self.assertIn("needs.prepare.outputs.head_sha != ''", cond, rel_path)
+            step = finalizer["steps"][0]
+            self.assertIn("gh workflow run code-mower-gate.yml", step["run"], rel_path)
+            self.assertIn('-f "pr_number=${PR_NUMBER}"', step["run"], rel_path)
+            self.assertIn('-f "head_sha=${HEAD_SHA}"', step["run"], rel_path)
+
     def test_generated_helpers_and_manifest_are_current(self):
         for name in (
             "audit_publication.py",
