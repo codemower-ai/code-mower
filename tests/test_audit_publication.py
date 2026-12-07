@@ -1468,6 +1468,31 @@ urllib.request.urlopen=response
                         wrapper_boundary(Path(tmp) / "repo", lane, policy(), pr, []), allowed
                     )
 
+    def test_publication_workflow_uses_per_digest_concurrency_and_preserves_replay_guard(self):
+        expected_group = (
+            "group: code-mower-local-audit-publication-"
+            "${{ github.event.client_payload.digest || github.run_id }}"
+        )
+        for rel_path in (
+            "src/code_mower/templates/workflows/local-audit-publication.yml.j2",
+            ".github/workflows/local-audit-publication.yml",
+        ):
+            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIn(expected_group, text, rel_path)
+            self.assertIn("cancel-in-progress: false", text, rel_path)
+        # Distinct digests publish independently without colliding; duplicate digest still fails closed.
+        codex_val = artifact(lane="codex", source_job_id=701)
+        claude_val = artifact(lane="claude", source_job_id=702)
+        api = MemoryGitHub(codex_val)
+        api.source["jobs"].extend(source_for(claude_val)["jobs"])
+        first = pub.publish(event_for(codex_val), environment(), api, now=codex_val["created_at"] + 1)
+        second = pub.publish(event_for(claude_val), environment(), api, now=claude_val["created_at"] + 1)
+        self.assertEqual(len(api.comments), 2)
+        self.assertIn(pub.reservation(codex_val), first["body"])
+        self.assertIn(pub.reservation(claude_val), second["body"])
+        with self.assertRaises(pub.Refused):
+            pub.publish(event_for(codex_val), environment(), api, now=codex_val["created_at"] + 2)
+
     def test_generated_helpers_and_manifest_are_current(self):
         for name in (
             "audit_publication.py",
