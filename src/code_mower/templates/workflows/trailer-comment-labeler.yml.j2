@@ -49,7 +49,7 @@ jobs:
           (
             (
               contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) ||
-              contains(format(',{0},', vars.CODE_MOWER_DECISION_AUTHORITIES || ''), format(',{0},', github.event.comment.user.login)) ||
+              contains(vars.CODE_MOWER_DECISION_AUTHORITIES || '', github.event.comment.user.login) ||
               contains(',__DECISION_AUTHORITIES_CSV__,', format(',{0},', github.event.comment.user.login))
             ) &&
             (
