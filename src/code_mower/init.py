@@ -1984,6 +1984,7 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__DECISION_AUTHORITIES__": _yaml_scalar(
             str(entry.get("decision_authorities") or "")
         ),
+        "__DECISION_AUTHORITIES_CSV__": str(entry.get("decision_authorities") or ""),
         "__GITHUB_ACTIONS_WORKFLOWS__": str(entry.get("github_actions_workflows") or ""),
         "__LABEL_TOKEN_ENV__": str(entry.get("label_token_env") or ""),
         "__LANE_ID__": str(entry.get("lane_id") or ""),

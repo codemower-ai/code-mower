@@ -504,3 +504,327 @@ def test_github_actions_bot_rejects_empty_run_prs_without_commit_match(monkeypat
 
     assert decision is None
     assert reason == "github-actions[bot] audit comment is not run-attested"
+
+
+def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeypatch) -> None:
+    from pathlib import Path
+    from tools import decisions as code_mower_decisions
+
+    monkeypatch.delenv("CODEX_BOT_AUTHORS", raising=False)
+    config = load_lane_config("codex")
+    finding_id = code_mower_decisions.stable_finding_id("codex", "Sample blocker", "src/app.py")
+    marker = code_mower_decisions.render_audit_findings_marker(
+        lane="codex",
+        findings=[
+            {
+                "finding_id": finding_id,
+                "severity": "P2",
+                "title": "Sample blocker",
+                "file": "src/app.py",
+                "line": 10,
+            }
+        ],
+        complete=True,
+    )
+    audit_comment = {
+        "id": 1001,
+        "created_at": "2026-12-06T00:00:00Z",
+        "user": {"login": "codex-audit-bot"},
+        "body": (
+            f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n{marker}\n"
+            "<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->"
+        ),
+    }
+    decision_body = code_mower_decisions.render_decision_comment(
+        code_mower_decisions.DecisionRecord(
+            id="OWNER-1",
+            scope="finding",
+            resolves="",
+            finding_id=finding_id,
+            by="owner",
+            ref="#1133",
+        ),
+        note="accepted",
+    )
+    decision_comment = {
+        "id": 1002,
+        "created_at": "2026-12-06T00:01:00Z",
+        "user": {"login": "repo-owner"},
+        "body": decision_body,
+    }
+
+    # 1. Created decision comment present in live fetched comments resolves blocker -> done.
+    decision, reason = resolve_label_decision(
+        _event("repo-owner", decision_body, action="created", comment_id=1002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, decision_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-done"
+    assert "codex-audit-blocked" in decision.remove_labels
+    assert reason == "label done"
+
+    # 1b. Lowercase decision marker is also recognized (matching DECISION_MARKER_RE).
+    lower_decision_body = decision_body.replace("CODE_MOWER_DECISION", "code_mower_decision")
+    lower_decision_comment = {**decision_comment, "body": lower_decision_body}
+    decision, reason = resolve_label_decision(
+        _event("repo-owner", lower_decision_body, action="created", comment_id=1002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, lower_decision_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-done"
+    assert reason == "label done"
+
+    # 2. Editing a decision comment to strip the marker reverts to blocked (live fetched body).
+    stripped_comment = {**decision_comment, "body": "retracted"}
+    stripped_event = _event("repo-owner", "retracted", action="edited", comment_id=1002)
+    stripped_event["changes"] = {"body": {"from": decision_body}}
+    decision, reason = resolve_label_decision(
+        stripped_event,
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, stripped_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-blocked"
+    assert "codex-audit-done" in decision.remove_labels
+    assert reason == "label blocked"
+
+    # 3. Deleting the decision comment reverts to blocked even if stale snapshot still includes it.
+    decision, reason = resolve_label_decision(
+        _event("repo-owner", decision_body, action="deleted", comment_id=1002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, decision_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-blocked"
+    assert "codex-audit-done" in decision.remove_labels
+    assert reason == "label blocked"
+
+    # 4. Delayed created/edited webhook must not resurrect a deleted decision absent from live comments.
+    decision, reason = resolve_label_decision(
+        _event("repo-owner", decision_body, action="created", comment_id=1002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-blocked"
+    assert reason == "label blocked"
+
+    # 5. Newer audit requeue ('needs' or newer stale-head verdict) is preserved.
+    for requeue_body in (
+        f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n"
+        "HEAD_CHANGED_DURING_REVIEW: reviewed stale head\n"
+        "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->",
+        "## Codex audit\nHead SHA: `1111111111111111111111111111111111111111`\n"
+        "HEAD_CHANGED_DURING_REVIEW: reviewed stale head\n"
+        "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->",
+        "## Codex audit\nHead SHA: `1111111111111111111111111111111111111111`\n"
+        "Codex Audit: PASS\n"
+        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->",
+    ):
+        requeue_comment = {
+            "id": 1004,
+            "created_at": "2026-12-06T00:02:00Z",
+            "user": {"login": "codex-audit-bot"},
+            "body": requeue_body,
+        }
+        decision, reason = resolve_label_decision(
+            _event("repo-owner", decision_body, action="created", comment_id=1002),
+            current_head_sha=HEAD_SHA,
+            config=config,
+            issue_comments=[audit_comment, decision_comment, requeue_comment],
+            decision_authorities=("repo-owner",),
+        )
+        assert decision is None
+        assert "requeue" in reason
+
+    # 5b. Attested stale-head workflow-bot audit result also preserves requeue.
+    from unittest import mock
+
+    from code_mower import trailer_comment_labeler as labeler_mod
+
+    monkeypatch.setenv("CODEX_BOT_AUTHORS", "github-actions[bot]")
+    bot_config = load_lane_config("codex")
+    stale_bot_sha = "2222222222222222222222222222222222222222"
+    stale_bot_comment = {
+        "id": 1006,
+        "created_at": "2026-12-06T00:02:30Z",
+        "user": {"login": "github-actions[bot]"},
+        "body": (
+            f"## Codex audit\nHead SHA: `{stale_bot_sha}`\n"
+            "Codex Audit: PASS\n"
+            "<!-- CODEX_AUDIT_STATE: codex-audit-done -->"
+        ),
+    }
+    attested_heads: list[str] = []
+
+    def _fake_attested(**kwargs):
+        attested_heads.append(str(kwargs.get("head_sha") or ""))
+        return kwargs.get("head_sha") == stale_bot_sha
+
+    with mock.patch.object(labeler_mod, "github_actions_comment_attested", side_effect=_fake_attested):
+        decision, reason = labeler_mod.resolve_label_decision(
+            _event("repo-owner", decision_body, action="created", comment_id=1002),
+            current_head_sha=HEAD_SHA,
+            config=bot_config,
+            issue_comments=[audit_comment, decision_comment, stale_bot_comment],
+            decision_authorities=("repo-owner",),
+        )
+    assert decision is None
+    assert "requeue" in reason
+    assert stale_bot_sha in attested_heads
+    monkeypatch.delenv("CODEX_BOT_AUTHORS", raising=False)
+
+    # 5c. Explicitly pending needs-audit label on unchanged head is preserved.
+    decision, reason = resolve_label_decision(
+        _event("repo-owner", decision_body, action="created", comment_id=1002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, decision_comment],
+        decision_authorities=("repo-owner",),
+        current_labels=("needs-codex-audit",),
+    )
+    assert decision is None
+    assert "pending audit request" in reason
+
+    # 5c. Legacy (trailerless) audit comment by a default audit author that discusses
+    #     CODE_MOWER_DECISION keeps normal audit-result classification.
+    legacy_audit_body = (
+        f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n"
+        "Verified CODE_MOWER_DECISION handling.\n"
+        "Codex Audit: PASS"
+    )
+    legacy_event = _event("codex-audit-bot", legacy_audit_body, action="created", comment_id=1005)
+    legacy_event["comment"]["created_at"] = "2026-12-06T00:03:00Z"
+    decision, reason = resolve_label_decision(
+        legacy_event,
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-done"
+    assert reason == "label done"
+
+    # 5d. Bounded snapshot retry catches lagging GitHub comment history on decision events
+    #     without resurrecting comments that remain absent across all attempts.
+    from unittest import mock
+
+    from code_mower import trailer_comment_labeler as labeler_mod
+
+    created_event = _event("repo-owner", decision_body, action="created", comment_id=1002)
+    created_event["comment"]["updated_at"] = "2026-12-06T00:01:00Z"
+    snapshots = [
+        [audit_comment],
+        [audit_comment, {**decision_comment, "updated_at": "2026-12-06T00:01:00Z"}],
+    ]
+    with mock.patch.object(labeler_mod, "fetch_issue_comments", side_effect=snapshots) as fetch_mock:
+        fetched = labeler_mod._fetch_issue_comments_for_event(
+            "owner/repo",
+            42,
+            event=created_event,
+            config=config,
+            tokens=(),
+            page_cap=5,
+            attempts=3,
+            delay_seconds=0,
+        )
+    assert fetch_mock.call_count == 2
+    assert any(c.get("id") == 1002 for c in fetched)
+
+    # 5d2. On created event, missing comment after retries distinguishes live lagging
+    #      comment (raises StaleDecisionSnapshotError) from genuinely deleted comment.
+    with mock.patch.object(labeler_mod, "fetch_issue_comments", return_value=[audit_comment]), \
+            mock.patch.object(labeler_mod, "_comment_exists", return_value=True):
+        try:
+            labeler_mod._fetch_issue_comments_for_event(
+                "owner/repo",
+                42,
+                event=created_event,
+                config=config,
+                tokens=(),
+                page_cap=5,
+                attempts=2,
+                delay_seconds=0,
+            )
+        except labeler_mod.StaleDecisionSnapshotError as exc:
+            assert "missing live decision comment" in str(exc)
+        else:  # pragma: no cover - assertion guard
+            raise AssertionError("expected StaleDecisionSnapshotError on lagging created snapshot")
+
+    with mock.patch.object(labeler_mod, "fetch_issue_comments", return_value=[audit_comment]), \
+            mock.patch.object(labeler_mod, "_comment_exists", return_value=False):
+        fetched_deleted = labeler_mod._fetch_issue_comments_for_event(
+            "owner/repo",
+            42,
+            event=created_event,
+            config=config,
+            tokens=(),
+            page_cap=5,
+            attempts=2,
+            delay_seconds=0,
+        )
+    assert fetched_deleted == [audit_comment]
+
+    # 5e. Edited decision event fails closed if fetched revision stays older or has
+    #     mismatched body at the same second after retries.
+    for event_ts in ("2026-12-06T00:05:00Z", "2026-12-06T00:01:00Z"):
+        edited_event = _event("repo-owner", "retracted", action="edited", comment_id=1002)
+        edited_event["changes"] = {"body": {"from": decision_body}}
+        edited_event["comment"]["updated_at"] = event_ts
+        stale_snapshot = [audit_comment, {**decision_comment, "updated_at": "2026-12-06T00:01:00Z"}]
+        with mock.patch.object(labeler_mod, "fetch_issue_comments", return_value=stale_snapshot):
+            try:
+                labeler_mod._fetch_issue_comments_for_event(
+                    "owner/repo",
+                    42,
+                    event=edited_event,
+                    config=config,
+                    tokens=(),
+                    page_cap=5,
+                    attempts=2,
+                    delay_seconds=0,
+                )
+            except labeler_mod.StaleDecisionSnapshotError as exc:
+                assert "older than edited decision event" in str(exc)
+            else:  # pragma: no cover - assertion guard
+                raise AssertionError("expected StaleDecisionSnapshotError on stale edited snapshot")
+
+    # 6. Non-authority decision comment is ignored.
+    decision, reason = resolve_label_decision(
+        _event("random-user", decision_body, action="created", comment_id=1003),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is None
+    assert "non-authority" in reason
+
+    # 6. Gate and labeler workflow templates trigger on CODE_MOWER_DECISION create/edit/delete
+    #    and honor configured decision authorities in addition to OWNER/MEMBER/COLLABORATOR.
+    root = Path(__file__).resolve().parents[1]
+    for rel_path in (
+        "src/code_mower/templates/workflows/code-mower-gate.yml.j2",
+        ".github/workflows/code-mower-gate.yml",
+        "src/code_mower/templates/workflows/trailer-comment-labeler.yml.j2",
+        ".github/workflows/claude-audit-labeler.yml",
+        ".github/workflows/codex-audit-labeler.yml",
+    ):
+        text = (root / rel_path).read_text(encoding="utf-8")
+        assert "types: [created, edited, deleted]" in text, rel_path
+        assert "contains(github.event.comment.body, 'CODE_MOWER_DECISION')" in text, rel_path
+        assert "contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')" in text, rel_path
+        assert "vars.CODE_MOWER_DECISION_AUTHORITIES" in text, rel_path
