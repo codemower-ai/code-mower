@@ -253,6 +253,7 @@ def dispatch_workflow(
         f"/repos/{repo}/actions/workflows/{workflow}/dispatches",
         tokens=tokens,
         body={"ref": ref, "inputs": inputs},
+        allow_empty=True,
     )
 
 
@@ -268,28 +269,25 @@ def dispatch_repository_event(
         f"/repos/{repo}/dispatches",
         tokens=tokens,
         body={"event_type": event_type, "client_payload": client_payload},
+        allow_empty=True,
     )
 
 
-def _should_retry_repository_dispatch(
+def _lane_is_pending_needs_audit(
     *,
     labels: Sequence[str],
     decision: Optional[LabelDecision],
     config: Any,
-    event_name: str,
-    run_attempt: str,
 ) -> bool:
-    is_recovery_run = event_name == "workflow_dispatch" or (
-        run_attempt.isdigit() and int(run_attempt) > 1
-    )
-    if not is_recovery_run:
-        return False
+    effective_labels = set(labels)
     if decision is not None:
-        return decision.add_label == config.needs_label
-    label_set = set(labels)
-    if config.needs_label not in label_set:
-        return False
-    return not {config.done_label, config.blocked_label}.intersection(label_set)
+        effective_labels.difference_update(decision.remove_labels)
+        if decision.add_label:
+            effective_labels.add(decision.add_label)
+    return (
+        config.needs_label in effective_labels
+        and not {config.done_label, config.blocked_label}.intersection(effective_labels)
+    )
 
 
 def _default_dispatch_ref(event: dict[str, Any]) -> str:
@@ -326,8 +324,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default="",
         help=(
             "optional repository_dispatch event_type to send with "
-            "{pr_number, head_sha} after a new stale requeue on a same-repo "
-            "PR targeting the default branch"
+            "{pr_number, head_sha} when the lane is left pending needs-* "
+            "on an open same-repo PR targeting the default branch"
         ),
     )
     args = parser.parse_args(argv)
@@ -409,15 +407,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bool(args.repository_dispatch_event)
         and not args.dispatch_workflow
         and not args.dry_run
-        and (
-            result.requeue_added
-            or _should_retry_repository_dispatch(
-                labels=labels,
-                decision=result.decision,
-                config=config,
-                event_name=os.environ.get("GITHUB_EVENT_NAME", ""),
-                run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
-            )
+        and _lane_is_pending_needs_audit(
+            labels=labels,
+            decision=result.decision,
+            config=config,
         )
     )
     if should_repo_dispatch:

@@ -1894,12 +1894,13 @@ def _render_stale_workflow_template(
     *,
     lane: str,
     local_audit_runner_enabled_var: str = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
+    local_review_dispatch: bool = False,
 ) -> str:
     """Render the shared stale-label workflow without requiring Jinja at runtime."""
 
     display_name = _display_name(lane)
     enabled_var = local_audit_runner_enabled_var or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
-    return (
+    rendered = (
         text.replace("{% raw %}", "")
         .replace("{% endraw %}", "")
         .replace(
@@ -1911,6 +1912,17 @@ def _render_stale_workflow_template(
         .replace("code-mower-clear-stale-devin-", f"code-mower-clear-stale-{lane}-")
         .replace("__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", enabled_var)
     )
+    if local_review_dispatch:
+        rendered = rendered.replace(
+            "  contents: read\n",
+            "  # repository_dispatch after requeue requires contents: write.\n  contents: write\n",
+            1,
+        ).replace(
+            'CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: ""',
+            'CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: "code-mower-local-review"',
+            1,
+        )
+    return rendered
 
 
 def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
@@ -2184,6 +2196,7 @@ def _materialize_generated_file(
                 entry.get("local_audit_runner_enabled_var")
                 or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
             ),
+            local_review_dispatch=bool(entry.get("local_review_dispatch")),
         )
     elif _workflow_template_needs_render(str(entry.get("source"))):
         text = _render_workflow_template(source.read_text(encoding="utf-8"), entry)
@@ -3070,6 +3083,7 @@ def render_init_plan(
         if not isinstance(hygiene, Mapping) or not hygiene:
             continue
         stale_path = str(hygiene["workflow"])
+        stale_lane = _trailer_lane_name(lane_id, lane)
         if stale_path not in generated_paths:
             generated_paths.add(stale_path)
             generated_files.append(
@@ -3078,10 +3092,14 @@ def render_init_plan(
                     "source": "shared-stale-label-template",
                     "copy_from": "templates/workflows/review-clear-stale.yml.j2",
                     "package_copy_from": "templates/workflows/review-clear-stale.yml.j2",
-                    "stale_lane": _trailer_lane_name(lane_id, lane),
+                    "stale_lane": stale_lane,
                     "local_audit_runner_enabled_var": owner_surface[
                         "local_audit_runner_enabled_var"
                     ],
+                    "local_review_dispatch": (
+                        lane.get("driver") == "local_cli"
+                        and stale_lane in {"claude", "codex"}
+                    ),
                 }
             )
     for target, copy_from, source_name in OWNER_SURFACE_WORKFLOW_FILES:

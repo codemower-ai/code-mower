@@ -282,24 +282,15 @@ class ClearStaleTests(unittest.TestCase):
             ],
         )
 
-        # Fork PR, non-default base, closed PR, or already-queued needs-* must not dispatch.
+        # Fork PR, non-default base, and closed PR must not dispatch.
         for label, pr_override, labels in (
             ("fork", {**base_pr, "head": {"sha": CURRENT_SHA, "repo": {"full_name": "fork/repo"}}}, ["codex-audit-done"]),
             ("non_default_base", {**base_pr, "base": {"ref": "release", "repo": {"default_branch": "main"}}}, ["codex-audit-done"]),
             ("closed", {**base_pr, "state": "closed"}, ["codex-audit-done"]),
-            ("already_needs", base_pr, ["codex-audit-done", "needs-codex-audit"]),
         ):
             with self.subTest(case=label):
                 calls.clear()
-                with mock.patch.dict(
-                    os.environ,
-                    {
-                        "GITHUB_TOKEN": "tok",
-                        "GITHUB_EVENT_NAME": "pull_request_target",
-                        "GITHUB_RUN_ATTEMPT": "1",
-                    },
-                    clear=False,
-                ), \
+                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), \
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr_override), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=labels), \
                         mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
@@ -319,21 +310,29 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertFalse(json.loads(out.getvalue())["dispatch_requested"])
                 self.assertEqual([kind for kind, _ in calls], ["apply"])
 
-        # Retry recovery: if a prior dispatch failed after swapping labels to needs-*,
-        # rerunning the workflow (attempt > 1) or running via workflow_dispatch re-sends
-        # repository_dispatch, whereas a fresh synchronize with only needs-* does not duplicate.
-        for label, extra_env, current_labels, expect_dispatch, expect_calls in (
-            ("rerun_attempt_2", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "2"}, ["needs-codex-audit"], True, ["dispatch"]),
-            ("rerun_partial_label_cleanup", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "2"}, ["needs-codex-audit", "codex-audit-done"], True, ["apply", "dispatch"]),
-            ("manual_dispatch", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"}, ["needs-codex-audit"], True, ["dispatch"]),
-            ("fresh_synchronize", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"}, ["needs-codex-audit"], False, []),
+        # Any run leaving the lane pending needs-* (new head pushed while needs-* is
+        # already set, stale terminal + needs-* cleanup, rerun, or manual dispatch)
+        # dispatches for the current head; unlabeled or already-current terminal PRs do not.
+        current_pass_comment = [
+            {
+                "id": 99,
+                "created_at": "2026-12-06T00:00:00Z",
+                "user": {"login": "codex-audit-bot"},
+                "body": f"Head SHA: `{CURRENT_SHA}`\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->",
+            }
+        ]
+        for label, current_labels, comments, expect_dispatch, expect_calls in (
+            ("push_while_needs_present", ["needs-codex-audit"], [], True, ["dispatch"]),
+            ("already_needs_with_stale_terminal", ["needs-codex-audit", "codex-audit-done"], [], True, ["apply", "dispatch"]),
+            ("unlabeled", [], [], False, []),
+            ("current_head_terminal", ["codex-audit-done"], current_pass_comment, False, []),
         ):
-            with self.subTest(recovery=label):
+            with self.subTest(state=label):
                 calls.clear()
-                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", **extra_env}, clear=False), \
+                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), \
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=current_labels), \
-                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=comments), \
                         mock.patch.object(clear_stale, "apply_label_decision", side_effect=fake_apply), \
                         mock.patch.object(clear_stale, "dispatch_repository_event", side_effect=fake_dispatch):
                     out = io.StringIO()
@@ -350,29 +349,91 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertEqual(json.loads(out.getvalue())["dispatch_requested"], expect_dispatch)
                 self.assertEqual([kind for kind, _ in calls], expect_calls)
 
+        # Real HTTP 204 No Content response handling for repository_dispatch (and strict default).
+        class _FakeNoContentResponse:
+            status = 204
+
+            def read(self, _limit: int = -1) -> bytes:
+                return b""
+
+            def __enter__(self) -> "_FakeNoContentResponse":
+                return self
+
+            def __exit__(self, *_exc: object) -> bool:
+                return False
+
+        from code_mower import audit_labeler_lib as cm_api
+
+        captured_requests: list[tuple[str, str, bytes | None]] = []
+
+        def _fake_urlopen(req, timeout=30):
+            captured_requests.append((req.get_method(), req.full_url, req.data))
+            return _FakeNoContentResponse()
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            clear_stale.dispatch_repository_event(
+                "owner/repo",
+                "code-mower-local-review",
+                client_payload={"pr_number": 42, "head_sha": CURRENT_SHA},
+                tokens=(cm_api.GitHubToken(name="GITHUB_TOKEN", value="tok"),),
+            )
+            with self.assertRaises(cm_api.CommentHistoryError):
+                cm_api.github_request("GET", "/repos/owner/repo/pulls/42", token="tok")
+        self.assertEqual(captured_requests[0][0], "POST")
+        self.assertEqual(captured_requests[0][1], "https://api.github.com/repos/owner/repo/dispatches")
+        self.assertEqual(
+            json.loads(captured_requests[0][2].decode("utf-8")),
+            {
+                "event_type": "code-mower-local-review",
+                "client_payload": {"pr_number": 42, "head_sha": CURRENT_SHA},
+            },
+        )
+
         root = Path(__file__).resolve().parents[1]
         from code_mower import config as cm_config, init as cm_init
 
         template_text = (
             root / "src/code_mower/templates/workflows/review-clear-stale.yml.j2"
         ).read_text(encoding="utf-8")
+        self.assertIn("contents: read", template_text)
+        self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: ""', template_text)
         self.assertIn("vars.__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", template_text)
-        rendered_custom = cm_init._render_stale_workflow_template(
+
+        rendered_hosted = cm_init._render_stale_workflow_template(
+            template_text,
+            lane="devin",
+            local_audit_runner_enabled_var="CUSTOM_LOCAL_RUNNER_FLAG",
+            local_review_dispatch=False,
+        )
+        self.assertIn("contents: read", rendered_hosted)
+        self.assertNotIn("contents: write", rendered_hosted)
+        self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: ""', rendered_hosted)
+
+        rendered_local = cm_init._render_stale_workflow_template(
             template_text,
             lane="codex",
             local_audit_runner_enabled_var="CUSTOM_LOCAL_RUNNER_FLAG",
+            local_review_dispatch=True,
         )
-        self.assertIn("vars.CUSTOM_LOCAL_RUNNER_FLAG", rendered_custom)
-        self.assertNotIn("__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", rendered_custom)
+        self.assertIn("vars.CUSTOM_LOCAL_RUNNER_FLAG", rendered_local)
+        self.assertNotIn("__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", rendered_local)
+        self.assertIn("contents: write", rendered_local)
+        self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: "code-mower-local-review"', rendered_local)
 
         starter = root / "src/code_mower/templates/code-mower.example.yml"
         cfg = cm_config.load_config(starter)
         cfg["owner_surface"]["local_audit_runner_enabled_var"] = "CUSTOM_LOCAL_RUNNER_FLAG"
         plan = cm_init.render_init_plan(cfg, config_path=str(starter))
-        stale_entry = next(
-            row for row in plan.data["generated_files"] if row.get("source") == "shared-stale-label-template"
-        )
-        self.assertEqual(stale_entry["local_audit_runner_enabled_var"], "CUSTOM_LOCAL_RUNNER_FLAG")
+        stale_entries = {
+            row["stale_lane"]: row
+            for row in plan.data["generated_files"]
+            if row.get("source") == "shared-stale-label-template"
+        }
+        self.assertEqual(stale_entries["codex"]["local_audit_runner_enabled_var"], "CUSTOM_LOCAL_RUNNER_FLAG")
+        self.assertTrue(stale_entries["codex"]["local_review_dispatch"])
+        self.assertTrue(stale_entries["claude"]["local_review_dispatch"])
+        if "devin" in stale_entries:
+            self.assertFalse(stale_entries["devin"]["local_review_dispatch"])
 
         for rel_path in (
             ".github/workflows/codex-clear-stale.yml",
@@ -381,7 +442,8 @@ class ClearStaleTests(unittest.TestCase):
             text = (root / rel_path).read_text(encoding="utf-8")
             self.assertIn("contents: write", text, rel_path)
             self.assertIn("CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED", text, rel_path)
-            self.assertIn('--repository-dispatch-event "code-mower-local-review"', text, rel_path)
+            self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: "code-mower-local-review"', text, rel_path)
+            self.assertIn('--repository-dispatch-event "${CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT}"', text, rel_path)
 
         # Per-(PR, head_sha, lane) local audits must not cancel an in-flight audit of the same head
         # when multiple independent clear-stale lanes dispatch concurrently on the same push.
