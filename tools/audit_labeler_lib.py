@@ -587,10 +587,13 @@ def github_request(
                 return GitHubCommentPage(payload, len(response_body))
             return payload
     except urllib.error.HTTPError as exc:
-        if allow_missing and exc.code == 404:
-            return None
-        response_body = exc.read().decode("utf-8", errors="replace")
-        raise GitHubRequestError(method, path, exc.code, response_body) from exc
+        try:
+            if allow_missing and exc.code == 404:
+                return None
+            response_body = exc.read().decode("utf-8", errors="replace")
+            raise GitHubRequestError(method, path, exc.code, response_body) from exc
+        finally:
+            exc.close()
 
 
 def github_request_with_fallback(
