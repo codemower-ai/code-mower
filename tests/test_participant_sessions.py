@@ -306,12 +306,41 @@ class SessionTests(unittest.TestCase):
             self.assertEqual((payload["host"], payload["orchestrator"]), ("antigravity", "antigravity"))
 
     def test_antigravity_builder_identity_and_participant_lane(self):
+        from code_mower import builder_lineage
+
         self.assertEqual(participants.PARTICIPANTS["antigravity"].builder_lane, "antigravity")
         starter = config.load_config(STARTER)
         identity = starter["builder_identity"]
         self.assertEqual(identity["labels"]["builder:antigravity"], "antigravity")
         self.assertEqual(identity["branch_prefixes"]["antigravity/"], "antigravity")
         self.assertEqual(identity["trailers"]["CODE_MOWER_BUILDER:antigravity"], "antigravity")
+        self.assertEqual(starter["lanes"]["antigravity_cli"]["author_lane"], "antigravity")
+
+        configured = participants.config_with_participants(starter, ("claude", "codex", "antigravity"))
+        antigravity_author = configured["lanes"]["antigravity_cli"]["author_lane"]
+        self.assertEqual(antigravity_author, "antigravity")
+
+        lineage = builder_lineage.resolve(
+            builder_lineage.Chain.from_arrivals(
+                builder_lineage.Target("owner/repo", 1, "antigravity/example", "a" * 40),
+                (),
+            ),
+            builder_lineage.Identity(
+                {
+                    "enabled": True,
+                    "labels": identity["labels"],
+                    "authors": identity["authors"],
+                    "branch_prefixes": identity["branch_prefixes"],
+                }
+            ),
+            author="octocat",
+            labels=("builder:antigravity",),
+        )
+        self.assertEqual(lineage.status, "ready")
+        self.assertEqual(lineage.contributors, ("antigravity",))
+        self.assertFalse(builder_lineage.admit(lineage, antigravity_author))
+        self.assertTrue(builder_lineage.admit(lineage, "codex"))
+        self.assertTrue(builder_lineage.admit(lineage, "claude"))
 
 
 JIRA_TRACKER_CONFIG = {

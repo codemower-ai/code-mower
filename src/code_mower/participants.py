@@ -198,8 +198,8 @@ def config_with_participants(
         if lane_id:
             if lane_id not in lanes:
                 lanes[lane_id] = reference_review_config(lane_id)
-                if PARTICIPANTS[name].builder_lane:
-                    lanes[lane_id]["author_lane"] = PARTICIPANTS[name].builder_lane
+            if PARTICIPANTS[name].builder_lane and not lanes[lane_id].get("author_lane"):
+                lanes[lane_id]["author_lane"] = PARTICIPANTS[name].builder_lane
             review_lanes.append(lane_id)
     profiles[profile] = {
         **profiles[profile],

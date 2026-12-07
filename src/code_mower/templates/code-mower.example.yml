@@ -419,6 +419,7 @@ lanes:
     type: audit
     driver: local_cli
     provider: antigravity
+    author_lane: antigravity
     informational: true
     enabled_by_default: false
     trigger_policy: manual
