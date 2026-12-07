@@ -61,6 +61,10 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: >-
+        {% raw %}${{ github.workflow }}-${{ github.event_name == 'issue_comment' && format('pr-{0}', github.event.issue.number) || format('run-{0}', github.run_id) }}{% endraw %}
+      cancel-in-progress: false
     steps:
       - name: Check out Code Mower support files from default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

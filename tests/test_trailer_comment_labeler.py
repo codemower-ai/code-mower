@@ -744,6 +744,40 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
     assert fetch_mock.call_count == 2
     assert any(c.get("id") == 1002 for c in fetched)
 
+    # 5d2. On created event, missing comment after retries distinguishes live lagging
+    #      comment (raises StaleDecisionSnapshotError) from genuinely deleted comment.
+    with mock.patch.object(labeler_mod, "fetch_issue_comments", return_value=[audit_comment]), \
+            mock.patch.object(labeler_mod, "_comment_exists", return_value=True):
+        try:
+            labeler_mod._fetch_issue_comments_for_event(
+                "owner/repo",
+                42,
+                event=created_event,
+                config=config,
+                tokens=(),
+                page_cap=5,
+                attempts=2,
+                delay_seconds=0,
+            )
+        except labeler_mod.StaleDecisionSnapshotError as exc:
+            assert "missing live decision comment" in str(exc)
+        else:  # pragma: no cover - assertion guard
+            raise AssertionError("expected StaleDecisionSnapshotError on lagging created snapshot")
+
+    with mock.patch.object(labeler_mod, "fetch_issue_comments", return_value=[audit_comment]), \
+            mock.patch.object(labeler_mod, "_comment_exists", return_value=False):
+        fetched_deleted = labeler_mod._fetch_issue_comments_for_event(
+            "owner/repo",
+            42,
+            event=created_event,
+            config=config,
+            tokens=(),
+            page_cap=5,
+            attempts=2,
+            delay_seconds=0,
+        )
+    assert fetched_deleted == [audit_comment]
+
     # 5e. Edited decision event fails closed if fetched revision stays older or has
     #     mismatched body at the same second after retries.
     for event_ts in ("2026-12-06T00:05:00Z", "2026-12-06T00:01:00Z"):

@@ -31,6 +31,7 @@ if __package__ and __package__.startswith("code_mower"):
         fetch_pull_request,
         fetch_issue_comments,
         github_actions_comment_attested,
+        github_request_with_fallback,
         load_json,
         parse_csv_set,
         sha_matches_reviewed_head,
@@ -51,6 +52,7 @@ else:
             fetch_pull_request,
             fetch_issue_comments,
             github_actions_comment_attested,
+            github_request_with_fallback,
             load_json,
             parse_csv_set,
             sha_matches_reviewed_head,
@@ -70,6 +72,7 @@ else:
             fetch_pull_request,
             fetch_issue_comments,
             github_actions_comment_attested,
+            github_request_with_fallback,
             load_json,
             parse_csv_set,
             sha_matches_reviewed_head,
@@ -264,6 +267,25 @@ def _decision_snapshot_matches_event(
     return not _snapshot_revision_is_stale(matched, event_comment)
 
 
+def _comment_exists(
+    repo: str,
+    comment_id: str,
+    *,
+    tokens: Sequence[GitHubToken],
+) -> bool:
+    if not comment_id or not comment_id.isdigit():
+        return False
+    return (
+        github_request_with_fallback(
+            "GET",
+            f"/repos/{repo}/issues/comments/{comment_id}",
+            tokens=tokens,
+            allow_missing=True,
+        )
+        is not None
+    )
+
+
 def _fetch_issue_comments_for_event(
     repo: str,
     issue_number: int,
@@ -294,13 +316,18 @@ def _fetch_issue_comments_for_event(
             return comments
         if attempt < max_attempts - 1 and delay_seconds > 0:
             sleep(delay_seconds)
-    if reconcile_decision and action == "edited":
+    if reconcile_decision and action in {"created", "edited"}:
         event_id = str(event_comment.get("id") or "")
         matched = next(
             (comment for comment in comments if str(comment.get("id") or "") == event_id),
             None,
         )
-        if matched is not None and _snapshot_revision_is_stale(matched, event_comment):
+        if matched is None:
+            if _comment_exists(repo, event_id, tokens=tokens):
+                raise StaleDecisionSnapshotError(
+                    "fetched comment snapshot is missing live decision comment"
+                )
+        elif _snapshot_revision_is_stale(matched, event_comment):
             raise StaleDecisionSnapshotError(
                 "fetched comment snapshot is older than edited decision event"
             )
