@@ -1099,7 +1099,14 @@ def _build_review_context_diagnostics(
     )
     diff_bytes = _count_git_stdout_bytes(
         local_repo,
-        ["diff", "--find-renames", "--unified=80", diff_range],
+        [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--find-renames",
+            "--unified=80",
+            diff_range,
+        ],
         limit_bytes=hard_limit,
         timeout=120,
     )
@@ -1527,11 +1534,18 @@ def _build_codex_wrapper_review_context(
     diff_range = f"{config.base_ref}...HEAD"
     stat = _run_git_text(
         worktree_path,
-        ["diff", "--stat", "--find-renames", diff_range],
+        ["diff", "--no-color", "--stat", "--find-renames", diff_range],
     )
     diff, full_diff_bytes, was_truncated = _run_git_stdout_limited(
         worktree_path,
-        ["diff", "--find-renames", "--unified=80", diff_range],
+        [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--find-renames",
+            "--unified=80",
+            diff_range,
+        ],
         max_bytes=hard_limit,
     )
     return _CodexWrapperReviewContext(
@@ -1647,9 +1661,9 @@ Finding format and line-number requirements:
 - Each unified diff hunk line below is prefixed with its exact 1-based new-file
   line number (`L<line>: `) for added (`+`) and context (` `) lines, or `L-: `
   for removed (`-`) lines.
-- For every finding, report its severity label (`[P0]`, `[P1]`, `[P2]`, or
-  `[P3]`), exact repository-relative file path, and exact 1-based new-file
-  integer line number as `path/to/file:<line>` taken directly from the
+- For every source-backed finding, report its severity label (`[P0]`, `[P1]`,
+  `[P2]`, or `[P3]`), exact repository-relative file path, and exact 1-based
+  new-file integer line number as `path/to/file:<line>` taken directly from the
   `L<line>:` prefix in the diff (for example:
   `- [P1] Short title -- path/to/file.py:42`).
 - Every P0, P1, or P2 blocking finding MUST include an integer line number
@@ -1657,6 +1671,9 @@ Finding format and line-number requirements:
   finding. For a finding about a removed (`L-:`) line, cite the nearest
   surviving `L<line>:` new-file line number in that hunk (or `1` if the entire
   file was deleted or emptied).
+- Metadata-only P3 findings that do not correspond to a diff line (such as
+  `unauthorized decision marker` from PR comments) are exempt from source-line
+  citations and may use `metadata:0` (line `0`).
 
 Use the trusted Code Mower audit context while discovering findings. If the
 trusted plan context shows the PR contradicts the plan of record, report it
