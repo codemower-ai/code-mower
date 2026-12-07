@@ -693,6 +693,7 @@ class WorkflowBindingTests(unittest.TestCase):
             candidate_run_id: str,
             release_sha: str,
             runs_pages: list[dict],
+            api_exit_code: int = 0,
         ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
             temp_dir = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, temp_dir, True)
@@ -704,7 +705,13 @@ class WorkflowBindingTests(unittest.TestCase):
             state_file = temp_dir / "gh_state.json"
             log_file = temp_dir / "gh_calls.jsonl"
             state_file.write_text(
-                json.dumps({"runs_pages": runs_pages, "release_sha": release_sha}),
+                json.dumps(
+                    {
+                        "runs_pages": runs_pages,
+                        "release_sha": release_sha,
+                        "api_exit_code": api_exit_code,
+                    }
+                ),
                 encoding="utf-8",
             )
             python_shim = bin_dir / "python"
@@ -722,6 +729,7 @@ class WorkflowBindingTests(unittest.TestCase):
                 "    fh.write(json.dumps(args) + '\\n')\n"
                 "if args[:3] == ['api', '--paginate', '--slurp']:\n"
                 "    print(json.dumps(state['runs_pages']))\n"
+                "    sys.exit(state['api_exit_code'])\n"
                 "elif args[:2] == ['variable', 'set']:\n"
                 "    pass\n"
                 "elif args[:2] == ['variable', 'get']:\n"
@@ -799,6 +807,18 @@ class WorkflowBindingTests(unittest.TestCase):
         )
         self.assertNotEqual(bad_dir.returncode, 0)
         self.assertEqual(bad_dir_calls, [])
+
+        # 5. Incomplete API pagination (valid page-1 JSON but non-zero gh api exit)
+        #    must fail closed before gh release create even without pipefail.
+        partial_api, partial_calls = run_release_create(
+            candidate_dir=good_dir,
+            candidate_run_id="40229873297",
+            release_sha=target_sha,
+            runs_pages=[{"workflow_runs": [target_run]}],
+            api_exit_code=1,
+        )
+        self.assertNotEqual(partial_api.returncode, 0)
+        self.assertEqual([c for c in partial_calls if c[:2] == ["release", "create"]], [])
 
 
 class CandidateRunResolutionTests(unittest.TestCase):
@@ -1162,6 +1182,42 @@ class ReleaseContractTests(unittest.TestCase):
             checks = release_readiness.render_release_readiness(ROOT)["checks"]
         check = next(c for c in checks if c["id"] == "distribution-build-and-verify")
         self.assertEqual(check["status"], "fail")
+
+    def test_post_v161_runbooks_require_resolve_run_and_forbid_retired_candidate_variable(self):
+        base_text = (ROOT / "docs/v161-release-runbook.md").read_text(encoding="utf-8")
+        v162_metadata = release_metadata.ReleaseMetadata(
+            version="1.6.2",
+            previous_version="1.6.1",
+            previous_wheel_sha256="a" * 64,
+            tag="v1.6.2",
+            package_spec="code-mower==1.6.2",
+            stage="stable",
+            python_minimum="3.12",
+            python_tested=("3.12", "3.13", "3.14"),
+            documents={"runbook": "docs/v162-release-runbook.md"},
+            required_modules=(),
+            required_docs=(),
+            rehearsal_schema="code_mower.release_rehearsal.v1",
+        )
+        upgraded = (
+            base_text.replace("v1.6.1", "v1.6.2")
+            .replace("upgrade from v1.6.0", "upgrade from v1.6.1")
+            .replace("CODE_MOWER_CANDIDATE_RUN_ID", "scripts/release_candidate.py resolve-run")
+        )
+        with patch.object(release_metadata, "load_release_metadata", return_value=v162_metadata):
+            with patch.object(release_readiness, "_read_text_if_exists", return_value=upgraded):
+                order, missing = release_readiness._candidate_runbook_checks(ROOT)
+            self.assertEqual((order, missing), ([], []))
+
+            missing_resolve = upgraded.replace("scripts/release_candidate.py resolve-run", "")
+            with patch.object(release_readiness, "_read_text_if_exists", return_value=missing_resolve):
+                _, missing = release_readiness._candidate_runbook_checks(ROOT)
+            self.assertIn("scripts/release_candidate.py resolve-run", missing)
+
+            with_retired_var = upgraded + "\nCODE_MOWER_CANDIDATE_RUN_ID\n"
+            with patch.object(release_readiness, "_read_text_if_exists", return_value=with_retired_var):
+                _, missing = release_readiness._candidate_runbook_checks(ROOT)
+            self.assertIn("must not reference retired CODE_MOWER_CANDIDATE_RUN_ID", missing)
 
     def test_historical_v14_records_are_unchanged(self):
         # Recorded from the parent release-prep baseline. No Git history needed in sdist tests.

@@ -1531,6 +1531,11 @@ def _candidate_runbook_checks(repo_path: Path) -> tuple[list[str], list[str]]:
             "exact accepted contract identity", "24 hours",
             "two independent installation", "capability-gated lifecycle-summary",
         )
+        if Version(metadata.version) > Version("1.6.1"):
+            release_assertions = (
+                *release_assertions,
+                "scripts/release_candidate.py resolve-run",
+            )
     else:
         order = (
             "## 1. Review and merge", "## 2. Build and retain",
@@ -1561,7 +1566,10 @@ def _candidate_runbook_checks(repo_path: Path) -> tuple[list[str], list[str]]:
         "independent exact-head audit", "authoritative gate",
         *release_assertions,
     )
-    return _unordered_markers(text, order), [item for item in assertions if item not in text]
+    missing_assertions = [item for item in assertions if item not in text]
+    if Version(metadata.version) > Version("1.6.1") and "CODE_MOWER_CANDIDATE_RUN_ID" in text:
+        missing_assertions.append("must not reference retired CODE_MOWER_CANDIDATE_RUN_ID")
+    return _unordered_markers(text, order), missing_assertions
 
 
 def render_release_readiness(repo_path: Path) -> dict[str, Any]:
@@ -2197,9 +2205,10 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
                     'test -n "$RELEASE_SHA" && test -n "$GITHUB_RELEASE_NOTES" && '
                     'python scripts/release_candidate.py verify --dist "$CANDIDATE_DIR" '
                     '--source-sha "$RELEASE_SHA" --require-candidate >/dev/null && '
-                    'test "$(gh api --paginate --slurp '
+                    'CANDIDATE_RUNS_JSON="$(gh api --paginate --slurp '
                     '"repos/codemower-ai/code-mower/actions/workflows/release-candidate.yml/runs'
-                    '?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main&status=success&per_page=100" '
+                    '?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main&status=success&per_page=100")" && '
+                    'test "$(printf \'%s\\n\' "$CANDIDATE_RUNS_JSON" '
                     '| python scripts/release_candidate.py resolve-run --runs - '
                     '--source-sha "$RELEASE_SHA" --repo codemower-ai/code-mower --id-only)" '
                     '= "$CANDIDATE_RUN_ID" && '
