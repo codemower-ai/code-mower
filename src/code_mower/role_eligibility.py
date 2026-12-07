@@ -59,6 +59,7 @@ QUALIFICATIONS = MappingProxyType({
 DEFAULT_QUALIFICATIONS = MappingProxyType({
     ("devin", "builder", "devin_cli"): "devin-cli-builder-v1",
     ("devin", "builder", "devin_api_v3"): "devin-hosted-builder-v140",
+    ("antigravity", "orchestrator", "agent_handoff"): "antigravity-orchestrator-v1",
 })
 
 

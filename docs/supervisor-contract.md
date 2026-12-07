@@ -7,9 +7,14 @@ Issue #977 introduced `code_mower.supervisor`, the maintained OSS boundary betwe
 privately authorized Slack task and a configured Code Mower supervisor. The
 initial runtime is **Codex** (`supervisor_codex.CodexRuntime`), alongside the
 owner-directed **Antigravity** runtime (`supervisor_antigravity.AntigravityRuntime`),
-using their orchestrator eligibility. Claude remains an eligible independent
-reviewer when excluded from the actual contributor lineage. Repository owners
-may also explicitly admit a capable orchestrator runtime via
+which requires an active maintained `antigravity-orchestrator-v1` qualification
+(or explicit `role_policy.antigravity.orchestrator.owner_override: true`) and
+invokes `agy --input-format stream-json --output-format stream-json` with a
+session-only `--settings` file enforcing `toolPermission: "strict"` and
+wildcard `permissions.deny` rules plus strict `init`/`step_update` stream
+verification. Claude remains an eligible independent reviewer when excluded from
+the actual contributor lineage. Repository owners may also explicitly admit a
+capable orchestrator runtime via
 `role_policy.<product>.orchestrator.owner_override: true`, which stays labeled
 as `owner_override` rather than a maintained qualification. Selecting hosted
 Devin as a builder transport still never promotes it to orchestrator.

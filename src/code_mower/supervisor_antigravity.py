@@ -1,7 +1,10 @@
 """Supported local Antigravity decision runtime; no universal launcher or fallback.
 
-Uses `agy --print` with a structured JSON schema, private stdin/files, read-only
-plan mode inside the Antigravity sandbox, fresh-project isolation, disabled slash
+Uses `agy --input-format stream-json --output-format stream-json` with a
+structured JSON schema, private stdin/files, session-only `--settings`
+enforcing `toolPermission: "strict"` and wildcard `permissions.deny` rules
+(blocking commands, file reads/writes, URL fetches, browser execution, MCP
+tools, and unsandboxed execution), fresh-project isolation, disabled slash
 commands, and a bounded process-group supervisor with separate stdout/stderr
 capture. No call is made until Supervisor has reserved its durable runtime
 allowance.
@@ -55,28 +58,94 @@ _ENV_EXCLUDE = (
     "ANTIGRAVITY_CONVERSATION_ID",
     "ANTIGRAVITY_TRAJECTORY_ID",
 )
-_WRAPPER_FIELDS = ("structured_output", "result", "response", "text")
+_DECISION_SETTINGS: Mapping[str, Any] = {
+    "agentMode": "",
+    "allowNonWorkspaceAccess": False,
+    "disableSlashCommands": True,
+    "enableTerminalSandbox": True,
+    "toolPermission": "strict",
+    "permissions": {
+        "allow": [],
+        "ask": [],
+        "deny": [
+            "command(*)",
+            "read_file(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "mcp(*)",
+            "unsandboxed(*)",
+        ],
+    },
+}
+_ALLOWED_STEP_TYPES = frozenset({"user_input", "agent_response", "thinking", "thought", "finish"})
+_WRAPPER_FIELDS = ("structured_output", "response")
 
 
-def _extract_decision_bytes(raw: bytes) -> bytes:
-    """Unwrap an `agy --output-format json` envelope with strict JSON validation."""
+def _extract_stream_decision_bytes(raw: bytes) -> bytes:
+    """Validate an `agy --output-format stream-json` stream and extract the decision."""
     if len(raw) > MAX_BYTES:
         raise SupervisorError("invalid_contract")
     try:
-        parsed: Any = strict_json(raw)
-    except Exception:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
         raise SupervisorError("supervisor_unavailable") from None
-    if not isinstance(parsed, dict):
+    saw_strict_init = False
+    decision_bytes: bytes | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event: Any = strict_json(line.encode("utf-8"))
+        except Exception:
+            raise SupervisorError("supervisor_unavailable") from None
+        if not isinstance(event, dict):
+            raise SupervisorError("supervisor_unavailable")
+        kind = event.get("event")
+        if kind == "init":
+            if saw_strict_init or decision_bytes is not None:
+                raise SupervisorError("supervisor_unavailable")
+            init_payload = event.get("init")
+            if not isinstance(init_payload, dict) or init_payload.get("permission_mode") != "strict":
+                raise SupervisorError("supervisor_unavailable")
+            saw_strict_init = True
+        elif kind == "step_update":
+            if not saw_strict_init or decision_bytes is not None:
+                raise SupervisorError("supervisor_unavailable")
+            step = event.get("step_update")
+            if not isinstance(step, dict):
+                raise SupervisorError("supervisor_unavailable")
+            if (
+                step.get("step_type") not in _ALLOWED_STEP_TYPES
+                or step.get("tool_name")
+                or "tool_info" in step
+                or "subagent_info" in step
+            ):
+                raise SupervisorError("supervisor_unavailable")
+        elif kind == "result":
+            if not saw_strict_init or decision_bytes is not None:
+                raise SupervisorError("supervisor_unavailable")
+            result_payload = event.get("result")
+            if not isinstance(result_payload, dict) or result_payload.get("status") != "SUCCESS":
+                raise SupervisorError("supervisor_unavailable")
+            for field in _WRAPPER_FIELDS:
+                candidate = result_payload.get(field)
+                if isinstance(candidate, dict):
+                    decision_bytes = json.dumps(
+                        candidate, ensure_ascii=False, allow_nan=False
+                    ).encode("utf-8")
+                    break
+                if isinstance(candidate, str) and candidate.strip():
+                    decision_bytes = candidate.encode("utf-8")
+                    break
+            if decision_bytes is None:
+                raise SupervisorError("supervisor_unavailable")
+        else:
+            raise SupervisorError("supervisor_unavailable")
+    if not saw_strict_init or decision_bytes is None:
         raise SupervisorError("supervisor_unavailable")
-    if parsed.get("schema") == "code_mower.supervisor_decision.v1":
-        return raw
-    for field in _WRAPPER_FIELDS:
-        candidate = parsed.get(field)
-        if isinstance(candidate, dict):
-            return json.dumps(candidate, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if isinstance(candidate, str) and candidate.strip():
-            return candidate.encode("utf-8")
-    raise SupervisorError("supervisor_unavailable")
+    return decision_bytes
 
 
 def _supervise_separated_process(
@@ -276,11 +345,12 @@ class AntigravityRuntime:
             with ContextStore(self.root).locked("runtime"):
                 with tempfile.TemporaryDirectory(prefix="decision-", dir=self.root) as temporary:
                     root = Path(temporary)
-                    files = {name: root / name for name in ("input", "schema", "result", "log")}
+                    files = {name: root / name for name in ("input", "schema", "settings", "result", "log")}
                     for path in files.values():
                         path.touch(mode=0o600, exist_ok=False)
                     decision_schema = _decision_output_schema()
                     files["schema"].write_text(json.dumps(decision_schema), encoding="utf-8")
+                    files["settings"].write_text(json.dumps(_DECISION_SETTINGS), encoding="utf-8")
                     instructions = (
                         "You are the explicitly selected Code Mower Antigravity supervisor. Decide only; "
                         "do not use tools, delegate, execute code, write trackers, merge, or contact providers. "
@@ -314,24 +384,32 @@ class AntigravityRuntime:
                         approved_work=task.order.body,
                     )
                     prompt = instructions + json.dumps(private_input, ensure_ascii=False)
-                    if len(prompt.encode()) > MAX_BYTES:
+                    stdin_event = (
+                        json.dumps(
+                            {"event": "user", "message": {"content": prompt}},
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        )
+                        + "\n"
+                    )
+                    if len(stdin_event.encode("utf-8")) > MAX_BYTES:
                         raise SupervisorError("invalid_contract")
-                    files["input"].write_text(prompt, encoding="utf-8")
+                    files["input"].write_text(stdin_event, encoding="utf-8")
                     argv = [
                         str(self.executable),
-                        "--print",
+                        "--input-format", "stream-json",
+                        "--output-format", "stream-json",
                         "--sandbox",
                         "--new-project",
-                        "--mode", "plan",
                         "--disable-slash-commands",
-                        "--output-format", "json",
+                        "--settings", str(files["settings"]),
                         "--json-schema", str(files["schema"]),
                         "--log-file", os.devnull,
                         "--model", self.model,
                         "--print-timeout", f"{timeout}s",
                     ]
-                    # No shell expansion; private task prose is exclusively stdin.
-                    # Capture structured stdout separately from stderr diagnostics.
+                    # No shell expansion; private task prose travels exclusively on stdin.
+                    # Capture NDJSON stdout separately from stderr diagnostics.
                     result = _supervise_separated_process(
                         argv,
                         cwd=root,
@@ -357,7 +435,7 @@ class AntigravityRuntime:
                         ):
                             raise SupervisorError("invalid_contract")
                         with os.fdopen(fd, "rb", closefd=False) as stream:
-                            decision_bytes = _extract_decision_bytes(stream.read(MAX_BYTES + 1))
+                            decision_bytes = _extract_stream_decision_bytes(stream.read(MAX_BYTES + 1))
                             return decode("decision", decision_bytes)
                     finally:
                         os.close(fd)

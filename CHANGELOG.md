@@ -15,8 +15,10 @@ later entries are regular releases.
     transport capability, and bounded-work enforcement) and add the maintained
     `antigravity-orchestrator-v1` qualification record.
   - Add the headless/service-mode `supervisor_antigravity.AntigravityRuntime`
-    adapter (`agy --print --sandbox --mode plan --json-schema`) and admit
-    Antigravity and owner-overridden capable orchestrators in `Supervisor`.
+    adapter (`agy --input-format stream-json --output-format stream-json` with
+    session-only `--settings` strict deny rules, `--sandbox`, `--new-project`,
+    `--disable-slash-commands`, and `--json-schema`) and require maintained
+    qualification or explicit `owner_override` in `Supervisor`.
   - Auto-detect `antigravity` in `session start` and `context attach` when
     `ANTIGRAVITY_AGENT` is truthy and `--host`/`CODE_MOWER_HOST` are unset.
   - Add `antigravity` to `builder_identity` (labels, branch prefixes, trailers),
