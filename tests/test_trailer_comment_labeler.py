@@ -654,8 +654,10 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
         "Verified CODE_MOWER_DECISION handling.\n"
         "Codex Audit: PASS"
     )
+    legacy_event = _event("codex-audit-bot", legacy_audit_body, action="created", comment_id=1005)
+    legacy_event["comment"]["created_at"] = "2026-12-06T00:03:00Z"
     decision, reason = resolve_label_decision(
-        _event("codex-audit-bot", legacy_audit_body, action="created", comment_id=1005),
+        legacy_event,
         current_head_sha=HEAD_SHA,
         config=config,
         issue_comments=[audit_comment],
