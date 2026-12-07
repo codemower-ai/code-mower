@@ -17,7 +17,7 @@ from . import builder_lineage, session_lease, slack_contract
 from .context_store import ContextStore
 from .devin_work_orders import DevinWorkOrders, PacketContext, WorkOrder
 from .remote_session import public_projection
-from .role_eligibility import DEFAULT_QUALIFICATIONS, decide_role, require_role, role_policy
+from .role_eligibility import decide_role, require_role, role_policy
 from .session import build_session
 from .supervisor_contract import SCHEMA, SupervisorError, digest, validate as validate_v1
 from . import supervisor_contract_v2 as v2
@@ -292,17 +292,10 @@ class Supervisor:
                        and m.get("execution", {}).get("transport", "agent_handoff") == self.builder.transport
                        for m in fresh["participants"]):
                 raise SupervisorError("policy_denied")
-            supervisor_qualification = (
-                DEFAULT_QUALIFICATIONS.get(("antigravity", "orchestrator", "agent_handoff"), "")
-                if self.runtime.product == "antigravity"
-                and runtime_policy.get("owner_override") is not True
-                else None
-            )
             require_role(decide_role(
                 self.runtime.product,
                 "orchestrator",
                 config=task.config,
-                qualification=supervisor_qualification,
                 now=datetime.fromtimestamp(now, timezone.utc),
             ))
         except SupervisorError:

@@ -111,7 +111,8 @@ class RoleDecisionTests(unittest.TestCase):
             for role in roles.ROLES:
                 decision = roles.decide_role(product, role, runtime="ready")
                 self.assertEqual(decision["status"], "eligible")
-                self.assertEqual(decision["qualification"], "repository_policy")
+                expected_qual = "qualified" if (product, role) == ("antigravity", "orchestrator") else "repository_policy"
+                self.assertEqual(decision["qualification"], expected_qual)
         for product in roles.REVIEW_ONLY:
             self.assertEqual(roles.decide_role(product, "orchestrator")["status"], "ineligible")
             self.assertEqual(roles.decide_role(product, "builder")["status"], "ineligible")
@@ -250,6 +251,52 @@ class SessionRoleAdmissionTests(unittest.TestCase):
                     mock.patch.object(session.session_lease, "verify_live_lease", return_value={"mutating": False}):
                 _payload, code = session._run_context_command(args)
                 self.assertEqual(code, 0)
+
+    def test_antigravity_orchestrator_qualification_enforced_across_session_and_context_mutations(self):
+        key = "antigravity-orchestrator-v1"
+        record = roles.QUALIFICATIONS[key]
+        past = datetime.now(timezone.utc) - timedelta(seconds=1)
+        for label, patched_records, patched_defaults, expected_reason in (
+            ("missing_record", {}, roles.DEFAULT_QUALIFICATIONS, "qualification_missing"),
+            ("missing_default", roles.QUALIFICATIONS, {}, "qualification_missing"),
+            ("revoked", {key: replace(record, active=False)}, roles.DEFAULT_QUALIFICATIONS, "qualification_stale"),
+            ("expired", {key: replace(record, expires_at=past)}, roles.DEFAULT_QUALIFICATIONS, "qualification_stale"),
+        ):
+            with self.subTest(case=label):
+                with mock.patch.object(roles, "QUALIFICATIONS", patched_records), \
+                        mock.patch.object(roles, "DEFAULT_QUALIFICATIONS", patched_defaults):
+                    decision = roles.decide_role("antigravity", "orchestrator", runtime="ready")
+                    self.assertEqual((decision["status"], decision["reason"]), ("ineligible", expected_reason))
+                    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                        previous = Path.cwd()
+                        try:
+                            os.chdir(tmp)
+                            self.assertEqual(
+                                session.main(["start", "--repo", "owner/repo", "--host", "antigravity"]),
+                                1,
+                            )
+                            self.assertIn("cannot act as orchestrator", errors.getvalue())
+                        finally:
+                            os.chdir(previous)
+                    brief = session.build_session(repo="owner/repo", host="codex", selected=("codex",), config={})
+                    brief.update(id="b" * 32, host="antigravity", orchestrator="antigravity",
+                                 lease={"state": "absent", "mutating": False})
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / "antigravity-brief.json"
+                        path.write_text(json.dumps(brief))
+                        args = argparse.Namespace(
+                            session_file=path,
+                            context_state_dir=Path(tmp) / "private",
+                            config=None,
+                            repo_path=Path(tmp),
+                            context_command="fetch",
+                        )
+                        with mock.patch.object(session.context_session, "association_store", side_effect=AssertionError("state access")):
+                            with self.assertRaisesRegex(config.ConfigError, "cannot act as orchestrator"):
+                                session._run_context_command(args)
+                    override = {"role_policy": {"antigravity": {"orchestrator": {"owner_override": True}}}}
+                    admitted = roles.decide_role("antigravity", "orchestrator", config=override, runtime="ready")
+                    self.assertEqual((admitted["status"], admitted["qualification"]), ("eligible", "owner_override"))
 
     def test_human_start_lists_exact_identity_safe_lease_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:

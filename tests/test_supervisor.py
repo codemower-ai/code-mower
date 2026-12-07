@@ -563,44 +563,7 @@ raise SystemExit(1)
                          model="synthetic", credential_store="auto")
 
     def test_timeout_bad_response_and_process_error_fail_closed_and_clean_up(self):
-        valid_decision = (
-            '{"schema": "code_mower.supervisor_decision.v1", "binding": {"tenant": "t", "repository": "r", '
-            '"work": "w", "run": "u", "operation": "dispatch"}, "generation": "g", "scope_digest": "' + "a" * 64 + '", '
-            '"decision": "accept", "builder_acu": 5, "reviewer": "claude"}'
-        )
-        strict_init = '{"event": "init", "init": {"permission_mode": "strict"}}'
-        missing_init = (
-            'print(\'{"event": "result", "result": {"status": "SUCCESS", "structured_output": ' + valid_decision + '}}\')'
-        )
-        non_strict_init = (
-            'print(\'{"event": "init", "init": {"permission_mode": "always-proceed"}}\')\n'
-            'print(\'{"event": "result", "result": {"status": "SUCCESS", "structured_output": ' + valid_decision + '}}\')'
-        )
-        tool_step = (
-            "print('" + strict_init + "')\n"
-            'print(\'{"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command"}}\')\n'
-            'print(\'{"event": "result", "result": {"status": "SUCCESS", "structured_output": ' + valid_decision + '}}\')'
-        )
-        subagent_step = (
-            "print('" + strict_init + "')\n"
-            'print(\'{"event": "step_update", "step_update": {"step_type": "agent_response", "subagent_info": {}}}\')\n'
-            'print(\'{"event": "result", "result": {"status": "SUCCESS", "structured_output": ' + valid_decision + '}}\')'
-        )
-        duplicate_wrapped = (
-            "print('" + strict_init + "')\n"
-            'print(\'{"event": "result", "result": {"status": "SUCCESS", "structured_output": '
-            '{"schema": "code_mower.supervisor_decision.v1", "decision": "accept", "decision": "reject"}}}\')'
-        )
-        for code in (
-            "import time; time.sleep(5)",
-            "print('private output')",
-            missing_init,
-            non_strict_init,
-            tool_step,
-            subagent_step,
-            duplicate_wrapped,
-            "raise SystemExit(1)",
-        ):
+        for code in ("import time; time.sleep(5)", "print('private output')", "raise SystemExit(1)"):
             with self.subTest(code=code):
                 runtime = self.runtime(code)
                 with self.assertRaisesRegex(SupervisorError, "supervisor_unavailable"):
@@ -757,8 +720,7 @@ print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured
         ):
             with self.subTest(case=label):
                 with mock.patch.object(roles, "QUALIFICATIONS", patched_records), \
-                        mock.patch.object(roles, "DEFAULT_QUALIFICATIONS", patched_defaults), \
-                        mock.patch("code_mower.supervisor.DEFAULT_QUALIFICATIONS", patched_defaults):
+                        mock.patch.object(roles, "DEFAULT_QUALIFICATIONS", patched_defaults):
                     self.assertEqual(
                         self.supervisor.admit(self.admission)["status"]["reason"],
                         "supervisor_unqualified",

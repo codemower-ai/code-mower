@@ -130,7 +130,12 @@ def decide_role(
         if role == "builder":
             scope = "bounded"
     qualification_state = "repository_policy"
-    if product == "devin" or qualification is not None or settings.get("qualification") is not None:
+    if (
+        product == "devin"
+        or (product, role) == ("antigravity", "orchestrator")
+        or qualification is not None
+        or settings.get("qualification") is not None
+    ):
         qualification_state = "not_required" if scope == "informational" else "missing"
         if scope != "informational":
             reference = qualification if qualification is not None else settings.get(
