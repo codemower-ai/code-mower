@@ -9,14 +9,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 import yaml
 
 from . import __version__
 from . import docs_lifecycle
 from . import package as package_module
 from . import release_metadata as release_metadata_module
-from .release_identity import check_release_identity
+from .release_identity import check_release_identity, version_for_tag
 from . import versioning as code_mower_versioning
 
 
@@ -1431,6 +1431,25 @@ def _documented_dispatch_commands(doc: str) -> list[str]:
     return commands
 
 
+def _documented_dispatch_ref_is_pre_candidate(command: str) -> bool:
+    """Return True only when a historical documented dispatch targets a <v1.5.0 tag.
+
+    Immutable-candidate workflows (`candidate_run_id`) began in v1.5.0; preserved
+    v1.4.x commands dispatch tags whose workflow predates that input.
+    """
+    match = re.search(
+        r"--ref[=\s]+['\"]?(v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z]+\.[0-9]+)?)['\"]?(?:\s|$)",
+        command,
+    )
+    if not match:
+        return False
+    try:
+        version, _ = version_for_tag(match.group(1))
+        return Version(version) < Version("1.5.0")
+    except (ValueError, InvalidVersion):
+        return False
+
+
 def _incomplete_documented_dispatches(
     workflow: str, docs: dict[str, str]
 ) -> list[str]:
@@ -1445,10 +1464,12 @@ def _incomplete_documented_dispatches(
     problems: list[str] = []
     for relative_path, doc in sorted(docs.items()):
         for position, command in enumerate(_documented_dispatch_commands(doc), start=1):
+            pre_candidate = _documented_dispatch_ref_is_pre_candidate(command)
             problems.extend(
                 f"{relative_path} dispatch {position} omits -f {name}="
                 for name in required_inputs
-                if f"-f {name}=" not in command
+                if not (pre_candidate and name == "candidate_run_id")
+                and f"-f {name}=" not in command
             )
     return problems
 
@@ -1531,6 +1552,11 @@ def _candidate_runbook_checks(repo_path: Path) -> tuple[list[str], list[str]]:
             "exact accepted contract identity", "24 hours",
             "two independent installation", "capability-gated lifecycle-summary",
         )
+        if Version(metadata.version) > Version("1.6.1"):
+            release_assertions = (
+                *release_assertions,
+                "scripts/release_candidate.py resolve-run",
+            )
     else:
         order = (
             "## 1. Review and merge", "## 2. Build and retain",
@@ -1561,7 +1587,10 @@ def _candidate_runbook_checks(repo_path: Path) -> tuple[list[str], list[str]]:
         "independent exact-head audit", "authoritative gate",
         *release_assertions,
     )
-    return _unordered_markers(text, order), [item for item in assertions if item not in text]
+    missing_assertions = [item for item in assertions if item not in text]
+    if Version(metadata.version) > Version("1.6.1") and "CODE_MOWER_CANDIDATE_RUN_ID" in text:
+        missing_assertions.append("must not reference retired CODE_MOWER_CANDIDATE_RUN_ID")
+    return _unordered_markers(text, order), missing_assertions
 
 
 def render_release_readiness(repo_path: Path) -> dict[str, Any]:
@@ -1869,9 +1898,12 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
                     and "    needs: build-distributions\n" in workflow
                     and ("python -m build" in workflow if not candidate_workflow_used else (
                         "python scripts/release_candidate.py verify" in workflow
+                        and "python scripts/release_candidate.py resolve-run" in workflow
+                        and "candidate_run_id" in _required_dispatch_inputs(workflow)
                         and "--require-candidate" in workflow
                         and "--name code-mower-candidate" in workflow
                         and "python -m build" not in workflow
+                        and "CODE_MOWER_CANDIDATE_RUN_ID" not in workflow
                         and "python scripts/release_candidate.py build" in candidate_workflow
                         and '[[ "$GITHUB_SHA" == "$SOURCE_SHA" ]]' in candidate_workflow
                         and '[[ "$GITHUB_RUN_ATTEMPT" == 1 ]]' in candidate_workflow
@@ -2187,21 +2219,30 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
                 action["required_env"] = [
                     "CANDIDATE_DIR",
                     "CANDIDATE_RUN_ID",
+                    "RELEASE_SHA",
                     "GITHUB_RELEASE_NOTES",
                 ]
                 action["command"] = (
                     'test -n "$CANDIDATE_DIR" && test -n "$CANDIDATE_RUN_ID" && '
-                    'test -n "$GITHUB_RELEASE_NOTES" && '
+                    'test -n "$RELEASE_SHA" && test -n "$GITHUB_RELEASE_NOTES" && '
+                    'python scripts/release_candidate.py verify --dist "$CANDIDATE_DIR" '
+                    '--source-sha "$RELEASE_SHA" --require-candidate >/dev/null && '
+                    f'TAG_COMMIT_SHA="$(gh api "repos/codemower-ai/code-mower/commits/refs/tags/{release_tag}" '
+                    '--jq .sha)" && '
+                    'test "$TAG_COMMIT_SHA" = "$RELEASE_SHA" && '
+                    'CANDIDATE_RUNS_JSON="$(gh api --paginate --slurp '
+                    '"repos/codemower-ai/code-mower/actions/workflows/release-candidate.yml/runs'
+                    '?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main&status=success&per_page=100")" && '
+                    'test "$(printf \'%s\\n\' "$CANDIDATE_RUNS_JSON" '
+                    '| python scripts/release_candidate.py resolve-run --runs - '
+                    '--source-sha "$RELEASE_SHA" --repo codemower-ai/code-mower --id-only)" '
+                    '= "$CANDIDATE_RUN_ID" && '
                     'gh variable set CODE_MOWER_TESTPYPI_PUBLISH --repo codemower-ai/code-mower --body false && '
                     'gh variable set CODE_MOWER_PYPI_PUBLISH --repo codemower-ai/code-mower --body false && '
-                    'gh variable set CODE_MOWER_CANDIDATE_RUN_ID --repo codemower-ai/code-mower '
-                    '--body "$CANDIDATE_RUN_ID" && '
                     'test "$(gh variable get CODE_MOWER_TESTPYPI_PUBLISH --repo codemower-ai/code-mower '
                     '--json value --jq .value)" = false && '
                     'test "$(gh variable get CODE_MOWER_PYPI_PUBLISH --repo codemower-ai/code-mower '
                     '--json value --jq .value)" = false && '
-                    'test "$(gh variable get CODE_MOWER_CANDIDATE_RUN_ID --repo codemower-ai/code-mower '
-                    '--json value --jq .value)" = "$CANDIDATE_RUN_ID" && '
                     f'! gh release view {release_tag} --repo codemower-ai/code-mower '
                     '>/dev/null 2>&1 && '
                     f'gh release create {release_tag} '

@@ -102,6 +102,12 @@ substitute v1.6.1: its candidate-before-tag procedure is in the current runbook.
 
 - GitHub Release workflow retrieves and verifies the qualified candidate on
   every published release; it does not rebuild the distributions.
+- Release-event runs (`on: release: types: [published]`) automatically derive
+  the unique attempt-1 successful `release-candidate.yml` run for the
+  validated release commit SHA via `scripts/release_candidate.py resolve-run`
+  instead of reading a mutable cross-release repository variable. Manual
+  `workflow_dispatch` runs continue to require explicit `expected_sha` and
+  `candidate_run_id` inputs.
 - The release workflow downloads the uploaded distributions and runs
   `twine check` before any optional PyPI publish job can start.
 - TestPyPI publishing is gated behind the `testpypi` GitHub environment.
@@ -115,6 +121,41 @@ substitute v1.6.1: its candidate-before-tag procedure is in the current runbook.
 - Trusted publishing is configured for TestPyPI and production PyPI.
 - GitHub-tag install remains a fallback for release debugging, not the primary
   early-adopter path.
+
+## Release-Event Candidate Binding
+
+GitHub Release creation cannot race a repository variable update because the
+`release` event workflow never reads a cross-release candidate variable:
+
+1. `release-identity` checks out the published tag, resolves it to its exact
+   40-character commit SHA, validates the immutable public release text, and
+   exports `resolved-sha`.
+2. `build-distributions` queries `release-candidate.yml` runs for that exact
+   `head_sha` on `main` (`workflow_dispatch`, `status=success`) with full
+   pagination and runs `scripts/release_candidate.py resolve-run` to require
+   exactly one eligible attempt-1 run in `codemower-ai/code-mower`.
+3. Stale prior-release candidates (different `head_sha`), attempt-2+ reruns,
+   failed/incomplete runs, non-`main` runs, foreign repositories, zero
+   matches, and ambiguous multiple attempt-1 matches for the same SHA all fail
+   closed before any artifact download or upload.
+4. Before creating the GitHub Release, operators verify `$CANDIDATE_DIR`
+   against `$RELEASE_SHA`, confirm that the remote release tag peels to
+   `$RELEASE_SHA`, capture a successful paginated `gh api` query and confirm
+   via `scripts/release_candidate.py resolve-run` that a unique attempt-1
+   candidate run exists for `$RELEASE_SHA` and matches `$CANDIDATE_RUN_ID`
+   (catching tag drift, missing, partial-pagination, or duplicate candidates
+   before the release is published), and keep
+   `CODE_MOWER_TESTPYPI_PUBLISH` / `CODE_MOWER_PYPI_PUBLISH` set to `false`
+   (disabled by default). No candidate-run repository variable update or
+   cleanup is required.
+5. Historical scope: `docs/v161-release-runbook.md` and earlier per-version
+   runbooks are frozen historical records (protected by
+   `docs/docs-manifest.yml`) of already-published releases that predated this
+   hardening and still mention the retired `CODE_MOWER_CANDIDATE_RUN_ID`
+   variable. All subsequent release runbooks (`v1.6.2+`) supersede that
+   retired step with this pre-release `resolve-run` uniqueness check, which
+   `code-mower migration release-readiness` enforces automatically for
+   versions after `1.6.1`.
 
 ## One-Time TestPyPI Setup
 
