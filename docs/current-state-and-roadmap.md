@@ -25,14 +25,16 @@ dry-run-first.
 This source defines Code Mower `v1.6.1`, with package spec
 `code-mower==1.6.1`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
-version and publication state are separate facts. The latest published baseline
-remains `v1.6.0` until the qualification contract for #1121 is
-complete. See the
-[v1.6.1 release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v161-release-notes.md),
-[qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v161-qualification.md),
-and [candidate runbook](v161-release-runbook.md). The GitHub Release and #1121
-will carry observed source SHA, artifact digests, adoption, soak, publication,
-and reinstall evidence after those observations exist.
+version and publication state are separate facts. `v1.6.1` is the current
+published baseline on canonical PyPI and GitHub. Observed source SHA
+(`0fa45a4`), artifact digests, qualification, publication, and canonical
+reinstall evidence are recorded on the completed
+[v1.6.1 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.6.1)
+and closed [release issue #1121](https://github.com/codemower-ai/code-mower/issues/1121).
+The immutable [v1.6.1 release notes](v161-release-notes.md),
+[qualification contract](v161-qualification.md), and
+[release runbook](v161-release-runbook.md) remain unchanged as historical
+records.
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
 `v1.4.0`, `v1.4.1` and `v1.4.2` have all shipped, and the v1.4.0 and v1.4.1
@@ -149,34 +151,101 @@ future hosted-service work.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
 
-## Current Release And v1.6.1
+## Current Published Release (`v1.6.1`)
 
-`v1.6.0` is released and remains the current supported package. It shipped the
-doctor taxonomy, atomic Board replacement, identity-verified Board inventory,
-share-safe adoption diagnostics, cross-repository cost isolation, and the
-closed metadata-only control-surface summary contract.
+`v1.6.1` is the current published baseline on canonical PyPI and GitHub,
+superseding `v1.6.0` (which shipped the doctor taxonomy, atomic Board
+replacement, identity-verified Board inventory, share-safe adoption diagnostics,
+cross-repository cost isolation, and the closed metadata-only control-surface
+summary contract).
 
-The focused `v1.6.1` source line adds two operational reliability fixes. PR
-#1119 makes runner diagnosis use the private service environment, isolates
-revoked Claude setup-token overrides during bounce probes, and requires an
-explicit `code-mower:auto-merge` label before unattended merge. PR #1120 avoids
-same-second macOS process-timestamp false positives. The gate still revalidates
-the exact head and authorization immediately before requesting merge.
+`v1.6.1` adds focused runner and merge-gate reliability fixes without changing
+the `v1.6.0` product, privacy, Slack, Board, Graphify, provider-authority, or
+cloud-data boundaries:
+
+- [PR #1119](https://github.com/codemower-ai/code-mower/pull/1119) makes runner
+  diagnosis use the private service environment, isolates revoked Claude
+  setup-token overrides during bounce probes, and requires an explicit
+  `code-mower:auto-merge` label (with paginated label lookup) before unattended
+  merge; and
+- [PR #1120](https://github.com/codemower-ai/code-mower/pull/1120) avoids
+  same-second macOS process-timestamp false positives while keeping exact-head
+  and authorization revalidation immediately before merge.
 
 The [v1.6.1 milestone](https://github.com/codemower-ai/code-mower/milestone/3)
 and [release issue #1121](https://github.com/codemower-ai/code-mower/issues/1121)
-are the live trackers. After the release PR merges, #1121 serializes one
-immutable build, a normal 24-hour soak, two independent installation or upgrade
-passes, exact-head release audits, publication, and canonical reinstall. The
-v1.6.0 hosted and Slack evidence is revalidated because this patch does not
-change those contracts; no new paid provider canary is required unless a
-regression appears.
+are complete. Observed release evidence—source commit `0fa45a4`
+([PR #1122](https://github.com/codemower-ai/code-mower/pull/1122)), retained
+candidate and publication runs, byte-identical wheel and sdist digests,
+owner-approved shortened patch soak, and canonical Python 3.12 reinstall
+verification—is recorded on the
+[v1.6.1 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.6.1)
+and [#1121](https://github.com/codemower-ai/code-mower/issues/1121). The
+immutable [v1.6.1 release notes](v161-release-notes.md),
+[qualification contract](v161-qualification.md), and
+[release runbook](v161-release-runbook.md) remain unchanged as historical
+records. Follow-up release-event candidate-binding hardening is tracked in
+[#1125](https://github.com/codemower-ai/code-mower/issues/1125).
 
 ## Near-Term Roadmap
 
 For the multi-model `v1.6.2` through `v2.0` strategy synthesis, `#1096` re-scope
 direction, and phased execution plan, see
 [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
+
+### Active Post-`v1.6.1` And `v1.7.0` Epics
+
+1. **`v1.6.2` reliability & maintenance patch (in progress on `main`):**
+   Workflow and gate reliability fixes
+   ([#1130](https://github.com/codemower-ai/code-mower/issues/1130)–[#1134](https://github.com/codemower-ai/code-mower/issues/1134))
+   and owner-directed Antigravity orchestrator support
+   ([PR #1135](https://github.com/codemower-ai/code-mower/pull/1135)) are merged
+   on `main`. Open follow-ups include release-event candidate-binding hardening
+   ([#1125](https://github.com/codemower-ai/code-mower/issues/1125)),
+   `doctor` `owner_override` parity
+   ([#1136](https://github.com/codemower-ai/code-mower/issues/1136)), and Codex
+   audit decision-registry parsing
+   ([#1142](https://github.com/codemower-ai/code-mower/issues/1142)).
+2. **`v1.7.0` Single-Tenant Operator Epic ([#1096](https://github.com/codemower-ai/code-mower/issues/1096), open):**
+   - **Contract frozen (`#1085` closed / [PR #1101](https://github.com/codemower-ai/code-mower/pull/1101) merged):**
+     [Operator contract v1](operator-contract-v1.md) freezes the authority,
+     work lifecycle, singleton lease/fencing, durable intent, recovery,
+     budget, provider qualification, and metadata-only projection boundary.
+   - **Open child issues (`#1086`–`#1095` open):** Linux container packaging and
+     `doctor --container` ([#1086](https://github.com/codemower-ai/code-mower/issues/1086)),
+     durable store and restart recovery ([#1087](https://github.com/codemower-ai/code-mower/issues/1087)),
+     GitHub App service credentials and event reconciliation ([#1088](https://github.com/codemower-ai/code-mower/issues/1088)),
+     private remote Board projection ([#1089](https://github.com/codemower-ai/code-mower/issues/1089)),
+     observe-only shadow mode ([#1090](https://github.com/codemower-ai/code-mower/issues/1090)),
+     bounded supervised active mode ([#1091](https://github.com/codemower-ai/code-mower/issues/1091)),
+     Codex and Claude service-mode supervisors ([#1092](https://github.com/codemower-ai/code-mower/issues/1092)),
+     Devin deterministic CLI/hosted transports and peer qualification
+     ([#1093](https://github.com/codemower-ai/code-mower/issues/1093),
+     [#1094](https://github.com/codemower-ai/code-mower/issues/1094)), and
+     `v1.7.0` release qualification ([#1095](https://github.com/codemower-ai/code-mower/issues/1095)).
+   - **Dependency boundary & planned re-scope:** All runtime work consumes the
+     released `v1.6` contracts and the frozen [Operator contract v1](operator-contract-v1.md).
+     As outlined in [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md),
+     the planned `v1.7` re-scope prioritizes shipping `#1088` first as a DB-free
+     resident GitHub App webhook + periodic polling reconciliation service
+     publishing `code-mower/gate`, alongside a thin MCP server and one Linux ACP
+     container, while deferring Check Run migration and durable state
+     (`#1087`, `#1089`–`#1091`) to `v1.8` behind explicit contract revisions and
+     `v1.7` pilot evidence.
+3. **Optional `v1.7` ACP Builder And Reviewer Integration Epic ([#1114](https://github.com/codemower-ai/code-mower/issues/1114), open):**
+   - **Dependency boundary:** ACP is an optional lane transport aligned with
+     `#1085` / [PR #1101](https://github.com/codemower-ai/code-mower/pull/1101)
+     that can progress alongside Operator foundations once shared contracts are
+     stable. It does not replace qualified native Codex, Claude, or Devin
+     transports, and Factory Droid or Qwen compatibility does not promote them
+     as orchestrators or merge-authority reviewers.
+   - **Open child issues (`#1115`–`#1118` open):** shared Python ACP v1 stdio
+     client and capability negotiation ([#1115](https://github.com/codemower-ai/code-mower/issues/1115)),
+     validated Code Mower results and sanitized Board/usage events ([#1116](https://github.com/codemower-ai/code-mower/issues/1116)),
+     bounded Factory Droid and Qwen compatibility pilots ([#1117](https://github.com/codemower-ai/code-mower/issues/1117)),
+     and pinned registry onboarding with doctor checks ([#1118](https://github.com/codemower-ai/code-mower/issues/1118)).
+
+### Completed Historical Milestones (`v1.4.0`–`v1.5.0`)
 
 `v1.4.0`, `v1.4.1` and `v1.4.2` are released and their published artifacts are
 immutable. The agreed sequence from the stabilization epic ran as follows:
