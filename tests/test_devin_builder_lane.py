@@ -180,11 +180,11 @@ class DevinBuilderLaneConfigGenerationTests(unittest.TestCase):
 
         self.assertIn('case "$LANE" in codex|claude|devin)', runner_text)
         self.assertIn(
-            'builder_labels_json=\'{"claude":"builder:claude","codex":"builder:codex","cursor":"builder:cursor","devin":"builder:devin"}\'',
+            'builder_labels_json=\'{"antigravity":"builder:antigravity","claude":"builder:claude","codex":"builder:codex","cursor":"builder:cursor","devin":"builder:devin"}\'',
             runner_text,
         )
         self.assertIn(
-            'branch_prefixes_json=\'{"claude":["claude/"],"codex":["codex/"],"cursor":["cursor/"],"devin":["devin/"]}\'',
+            'branch_prefixes_json=\'{"antigravity":["antigravity/"],"claude":["claude/"],"codex":["codex/"],"cursor":["cursor/"],"devin":["devin/"]}\'',
             runner_text,
         )
         self.assertIn("devin_command=", runner_text)

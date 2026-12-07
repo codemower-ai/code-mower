@@ -62,13 +62,13 @@ and feedback retain explicit authorization, expiry, and refresh checks.
 | Default participants | Claude Code and Codex |
 | Participant selection | `init --interactive` or `init --with` |
 | Session orchestration | Host-led operating brief and local lease; the command does not launch every provider |
-| Qualified session hosts | Codex, Claude Code, and Cursor |
-| Other recognized participants | Grok Bot, Antigravity, and Muse retain existing host policy; Devin orchestration is ineligible under source role admission |
+| Qualified session hosts | Codex, Claude Code, Cursor, and Antigravity (owner-directed) |
+| Other recognized participants | Grok Bot and Muse retain existing host policy; Devin orchestration is ineligible under default source role admission unless explicitly owner-overridden on a capable transport |
 | First-class local builders | Codex and Claude; maintained Devin builder lane is opt-in |
 | Hosted builders | Explicit provider-specific dispatch and provenance; no implicit trust or merge authority |
 | Merge-eligible reviewers | Codex and Claude after repository setup and calibration |
 | Informational reviewers | Devin CLI and other optional providers until their evidence supports promotion |
-| Organizational context | Optional Coworker packets for approved Claude/Codex/Devin roles, subject to role admission |
+| Organizational context | Optional Coworker packets for approved Claude/Codex/Devin/Antigravity roles, subject to role admission |
 | Repository context graph | Provider-neutral packet extension, offline scope/freshness checks, and a revision-bound local graph lifecycle; Graphify is an optional bounded provider with no default dependency |
 | Work tracking | GitHub Issues by default; Jira Cloud optional, bounded, and dry-run-first for writes |
 | Team interaction | CLI, GitHub, local Board, optional CodeMower.com metadata views, and optional private-workspace Slack through the bounded hosted bridge and qualified Codex supervisor |

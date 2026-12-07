@@ -266,14 +266,14 @@ class InitBuildLoopTests(unittest.TestCase):
             runner_text = runner.read_text(encoding="utf-8")
             self.assertIn("case \"$LANE\" in codex|claude)", runner_text)
             self.assertIn(
-                """builder_labels_json='{"claude":"builder:claude","codex":"builder:codex","cursor":"builder:cursor","devin":"builder:devin"}'""",
+                """builder_labels_json='{"antigravity":"builder:antigravity","claude":"builder:claude","codex":"builder:codex","cursor":"builder:cursor","devin":"builder:devin"}'""",
                 runner_text,
             )
             self.assertNotIn('builder_label="builder:${LANE}"', runner_text)
             self.assertIn('repo_owner="${REPO%%/*}"', runner_text)
             self.assertIn('repo_key="${repo_owner}__${repo_name}"', runner_text)
             self.assertIn(
-                """branch_prefixes_json='{"claude":["claude/"],"codex":["codex/"],"cursor":["cursor/"],"devin":["devin/"]}'""",
+                """branch_prefixes_json='{"antigravity":["antigravity/"],"claude":["claude/"],"codex":["codex/"],"cursor":["cursor/"],"devin":["devin/"]}'""",
                 runner_text,
             )
             self.assertIn(
@@ -284,7 +284,7 @@ class InitBuildLoopTests(unittest.TestCase):
             # the execution allowlist remains codex|claude.
             self.assertIn("cursor/", runner_text)
             self.assertIn(
-                """provenance_labels_json='{"builder:claude":"claude","builder:codex":"codex","builder:cursor":"cursor","builder:devin":"devin","builder:grok-bot":"cursor"}'""",
+                """provenance_labels_json='{"builder:antigravity":"antigravity","builder:claude":"claude","builder:codex":"codex","builder:cursor":"cursor","builder:devin":"devin","builder:grok-bot":"cursor"}'""",
                 runner_text,
             )
             self.assertIn(
@@ -1593,11 +1593,11 @@ fi
             runner,
         )
         self.assertIn(
-            """builder_labels_json='{"claude":"builder:claude","codex":"builder:code-mower-codex","cursor":"builder:cursor","devin":"builder:devin"}'""",
+            """builder_labels_json='{"antigravity":"builder:antigravity","claude":"builder:claude","codex":"builder:code-mower-codex","cursor":"builder:cursor","devin":"builder:devin"}'""",
             runner,
         )
         self.assertIn(
-            """branch_prefixes_json='{"claude":["claude/"],"codex":["codex/","code-mower-codex/"],"cursor":["cursor/"],"devin":["devin/"]}'""",
+            """branch_prefixes_json='{"antigravity":["antigravity/"],"claude":["claude/"],"codex":["codex/","code-mower-codex/"],"cursor":["cursor/"],"devin":["devin/"]}'""",
             runner,
         )
         self.assertIn('--label "$builder_label"', runner)

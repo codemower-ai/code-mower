@@ -15,10 +15,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from code_mower import builder_lineage, session, session_lease
+from code_mower import builder_lineage, role_eligibility as roles, session, session_lease
 from code_mower.context_store import ContextStore
 from code_mower.devin_sessions import Session
 from code_mower.supervisor import AuthorizedTask, HostedBuilder, Supervisor
+from code_mower.supervisor_antigravity import AntigravityRuntime
 from code_mower.supervisor_codex import CodexRuntime
 from code_mower.supervisor_contract import SupervisorError, decode, public_status, schema, validate
 from test_devin_work_orders import CANARY, HEAD, WorkOrderCase
@@ -577,12 +578,247 @@ raise SystemExit(1)
         self.assertFalse(runtime.root.exists())
 
 
+class AntigravityRuntimeTests(SupervisorCase):
+    def setUp(self):
+        super().setUp()
+        saved = session.build_session(
+            repo=self.order.repository,
+            host="antigravity",
+            selected=("claude", "codex", "devin_api_v3", "antigravity"),
+            config=self.service.role_config,
+        )
+        saved["id"] = "session_example"
+        session_lease.acquire_lease(
+            root=self.checkout, repo=self.order.repository, orchestrator="antigravity",
+            session_id=saved["id"], force=True, now=datetime.fromtimestamp(self.now, timezone.utc),
+        )
+        self.task = replace(self.task, session=saved)
+        self.queue.task = self.task
+
+    def test_owner_override_admits_capable_supervisor_runtime_and_still_respects_enabled_false(self):
+        saved = session.build_session(
+            repo=self.order.repository,
+            host="claude",
+            selected=("claude", "codex", "devin_api_v3"),
+            config=self.service.role_config,
+        )
+        saved["id"] = "session_example"
+        session_lease.acquire_lease(
+            root=self.checkout, repo=self.order.repository, orchestrator="claude",
+            session_id=saved["id"], force=True, now=datetime.fromtimestamp(self.now, timezone.utc),
+        )
+        self.agent.product = "claude"
+        self.queue.task = replace(self.task, session=saved)
+        # Without owner_override, claude is not in the default maintained supervisor set.
+        self.assertEqual(self.supervisor.admit(self.admission)["status"]["reason"], "supervisor_unqualified")
+        # With explicit owner_override, claude is admitted and preserves owner_override attribution.
+        override_cfg = self.service.role_config | {"role_policy": {"claude": {"orchestrator": {"owner_override": True}}}}
+        decision = roles.decide_role("claude", "orchestrator", config=override_cfg, runtime="ready")
+        self.assertEqual((decision["status"], decision["qualification"]), ("eligible", "owner_override"))
+        override_brief = session.build_session(
+            repo=self.order.repository,
+            host="claude",
+            selected=("claude", "codex", "devin_api_v3"),
+            config=override_cfg,
+        )
+        self.assertEqual(override_brief["role_eligibility"]["orchestrator"]["qualification"], "owner_override")
+        self.queue.task = replace(self.task, session=saved, config=override_cfg)
+        self.assertIsNotNone(self.supervisor.admit(self.admission)["claim"])
+        denied_cfg = self.service.role_config | {
+            "role_policy": {"claude": {"orchestrator": {"enabled": False, "owner_override": True}}}
+        }
+        self.queue.task = replace(self.task, session=saved, config=denied_cfg)
+        self.assertEqual(self.supervisor.admit(self.admission)["status"]["reason"], "supervisor_unqualified")
+        invalid_cfg = self.service.role_config | {
+            "role_policy": {"claude": {"orchestrator": {"owner_override": "yes"}}}
+        }
+        self.queue.task = replace(self.task, session=saved, config=invalid_cfg)
+        self.assertEqual(self.supervisor.admit(self.admission)["status"]["reason"], "supervisor_unqualified")
+
+    def runtime(self, code, **kwargs):
+        executable = self.root / "agy"
+        executable.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " -c " + shlex.quote(code) + ' "$@"\n')
+        executable.chmod(0o700)
+        return AntigravityRuntime(
+            executable=executable,
+            private_root=self.root / "runtime",
+            model="gemini-3-pro",
+            environment=kwargs.pop(
+                "environment",
+                {
+                    "PATH": os.defpath,
+                    "GEMINI_API_KEY": "should-be-stripped",
+                    "ANTIGRAVITY_PROJECT_ID": "outer-project-should-be-stripped",
+                    "ANTIGRAVITY_CONVERSATION_ID": "outer-conv-should-be-stripped",
+                },
+            ),
+            **kwargs,
+        )
+
+    def test_real_local_process_path_drives_synthetic_builder_and_review_interface(self):
+        code = '''import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert '--sandbox' in args and '--new-project' in args and '--disable-slash-commands' in args
+assert args[args.index('--input-format') + 1] == 'stream-json'
+assert args[args.index('--output-format') + 1] == 'stream-json'
+assert 'GEMINI_API_KEY' not in os.environ
+assert 'ANTIGRAVITY_PROJECT_ID' not in os.environ
+assert 'ANTIGRAVITY_CONVERSATION_ID' not in os.environ
+settings = json.loads(Path(args[args.index('--settings') + 1]).read_text())
+assert settings['toolPermission'] == 'strict'
+assert settings['allowNonWorkspaceAccess'] is False
+assert settings['disableSlashCommands'] is True
+assert settings['enableTerminalSandbox'] is True
+assert settings['permissions']['allow'] == [] and settings['permissions']['ask'] == []
+assert set(settings['permissions']['deny']) >= {
+    'command(*)', 'read_file(*)', 'write_file(*)',
+    'read_url(*)', 'execute_url(*)', 'mcp(*)', 'unsandboxed(*)',
+}
+print('startup warning: diagnostic stderr must not corrupt structured stdout', file=sys.stderr)
+stdin_event = json.loads(sys.stdin.read().strip())
+assert stdin_event['event'] == 'user'
+prompt = stdin_event['message']['content']
+payload = json.loads(prompt.split('\\n', 1)[1])
+r = payload['request']
+s = r['status']
+action = {'admit': 'accept', 'renew': 'accept', 'handoff': 'dispatch'}.get(r['phase'])
+if action is None:
+    action = 'review' if s['review'] == 'not_requested' else 'complete'
+reply = dict(schema='code_mower.supervisor_decision.v1', binding=r['binding'],
+    generation=r['generation'], scope_digest=r['scope_digest'], decision=action,
+    builder_acu=5, reviewer='claude')
+schema = json.loads(Path(args[args.index('--json-schema') + 1]).read_text())
+assert set(reply) == set(schema['required'])
+assert args[args.index('--log-file') + 1] == os.devnull
+for name in ('input', 'schema', 'settings', 'result', 'log'):
+    assert os.stat(name).st_mode & 0o077 == 0
+print(json.dumps({'event': 'init', 'init': {'permission_mode': 'strict'}}))
+print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'DONE'}}))
+print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': reply}}))
+'''
+        self.supervisor.runtime = self.runtime(code)
+        claim = self.started()
+        self.complete()
+        self.assertEqual(self.result(claim)["status"]["state"], "reviewing")
+        self.reviews.review = self.reviews.gate = "passed"
+        self.assertEqual(self.result(claim)["status"]["state"], "complete")
+        self.assertEqual(len(self.reviews.requests), 1)
+        self.assertEqual(list((self.root / "runtime").glob("decision-*")), [])
+
+    def test_antigravity_supervisor_requires_active_maintained_qualification_or_owner_override(self):
+        self.agent.product = "antigravity"
+        key = "antigravity-orchestrator-v1"
+        record = roles.QUALIFICATIONS[key]
+        now = datetime.fromtimestamp(self.now, timezone.utc)
+        for label, patched_records, patched_defaults in (
+            ("missing_record", {}, roles.DEFAULT_QUALIFICATIONS),
+            ("missing_default", roles.QUALIFICATIONS, {}),
+            ("revoked", {key: replace(record, active=False)}, roles.DEFAULT_QUALIFICATIONS),
+            ("expired", {key: replace(record, expires_at=now)}, roles.DEFAULT_QUALIFICATIONS),
+            ("changed_capability", {key: replace(record, capability="other")}, roles.DEFAULT_QUALIFICATIONS),
+        ):
+            with self.subTest(case=label):
+                with mock.patch.object(roles, "QUALIFICATIONS", patched_records), \
+                        mock.patch.object(roles, "DEFAULT_QUALIFICATIONS", patched_defaults):
+                    self.assertEqual(
+                        self.supervisor.admit(self.admission)["status"]["reason"],
+                        "supervisor_unqualified",
+                    )
+        # Explicit owner_override still admits even when the maintained record is revoked,
+        # while enabled: false continues to deny.
+        override_cfg = self.service.role_config | {
+            "role_policy": {"antigravity": {"orchestrator": {"owner_override": True}}}
+        }
+        denied_cfg = self.service.role_config | {
+            "role_policy": {"antigravity": {"orchestrator": {"enabled": False, "owner_override": True}}}
+        }
+        with mock.patch.object(roles, "QUALIFICATIONS", {key: replace(record, active=False)}):
+            self.queue.task = replace(self.task, config=override_cfg)
+            self.assertIsNotNone(self.supervisor.admit(self.admission)["claim"])
+            self.queue.task = replace(self.task, config=denied_cfg)
+            self.assertEqual(self.supervisor.admit(self.admission)["status"]["reason"], "supervisor_unqualified")
+
+    def test_ambient_home_requires_explicit_opt_in_when_env_omitted(self):
+        executable = self.root / "agy"
+        executable.write_text("#!/bin/sh\nexit 1\n")
+        executable.chmod(0o700)
+        with self.assertRaisesRegex(SupervisorError, "supervisor_unavailable"):
+            AntigravityRuntime(executable=executable, private_root=self.root / "runtime", model="gemini-3-pro")
+        opted_in = AntigravityRuntime(
+            executable=executable, private_root=self.root / "runtime", model="gemini-3-pro", allow_ambient_home=True,
+        )
+        self.assertTrue(opted_in.allow_ambient_home)
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": "/tmp/fake-home", "GITHUB_TOKEN": "ghp_secret", "DISPATCH_TOKEN": "ghp_dispatch"},
+            clear=True,
+        ):
+            child_env = opted_in._child_env()
+            self.assertEqual(child_env.get("HOME"), "/tmp/fake-home")
+            self.assertNotIn("GITHUB_TOKEN", child_env)
+            self.assertNotIn("DISPATCH_TOKEN", child_env)
+
+    def test_timeout_bad_response_and_process_error_fail_closed_and_clean_up(self):
+        valid_decision = (
+            '{"schema": "code_mower.supervisor_decision.v1", "binding": {"tenant": "t", "repository": "r", '
+            '"work": "w", "run": "u", "operation": "dispatch"}, "generation": "g", "scope_digest": "' + "a" * 64 + '", '
+            '"decision": "accept", "builder_acu": 5, "reviewer": "claude"}'
+        )
+        strict_init = '{"event": "init", "init": {"permission_mode": "strict"}}'
+        missing_init = (
+            'print(\'{"event": "result", "result": {"status": "SUCCESS", "structured_output": ' + valid_decision + '}}\')'
+        )
+        non_strict_init = (
+            'print(\'{"event": "init", "init": {"permission_mode": "always-proceed"}}\')\n'
+            'print(\'{"event": "result", "result": {"status": "SUCCESS", "structured_output": ' + valid_decision + '}}\')'
+        )
+        tool_step = (
+            "print('" + strict_init + "')\n"
+            'print(\'{"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command"}}\')\n'
+            'print(\'{"event": "result", "result": {"status": "SUCCESS", "structured_output": ' + valid_decision + '}}\')'
+        )
+        subagent_step = (
+            "print('" + strict_init + "')\n"
+            'print(\'{"event": "step_update", "step_update": {"step_type": "agent_response", "subagent_info": {}}}\')\n'
+            'print(\'{"event": "result", "result": {"status": "SUCCESS", "structured_output": ' + valid_decision + '}}\')'
+        )
+        duplicate_wrapped = (
+            "print('" + strict_init + "')\n"
+            'print(\'{"event": "result", "result": {"status": "SUCCESS", "structured_output": '
+            '{"schema": "code_mower.supervisor_decision.v1", "decision": "accept", "decision": "reject"}}}\')'
+        )
+        for code in (
+            "import time; time.sleep(5)",
+            "print('private output')",
+            missing_init,
+            non_strict_init,
+            tool_step,
+            subagent_step,
+            duplicate_wrapped,
+            "raise SystemExit(1)",
+        ):
+            with self.subTest(code=code):
+                runtime = self.runtime(code)
+                with self.assertRaisesRegex(SupervisorError, "supervisor_unavailable"):
+                    runtime.decide(self.task, {}, timeout=1)
+                self.assertEqual(list((self.root / "runtime").glob("decision-*")), [])
+
+    def test_runtime_state_must_be_private_and_outside_git(self):
+        runtime = self.runtime("raise SystemExit(1)")
+        runtime.root = self.checkout / "runtime"
+        with self.assertRaises(SupervisorError):
+            runtime.decide(self.task, {}, timeout=1)
+        self.assertFalse(runtime.root.exists())
+
+
 class ContractTests(unittest.TestCase):
     def test_materialized_package_contains_runtime_contract_and_consumer_fixtures(self):
         from code_mower.package_manifest import PACKAGE_FILES
         targets = {target for _, target, _ in PACKAGE_FILES}
-        for target in ("supervisor.py", "supervisor_codex.py", "supervisor_contract.py",
-                       "supervisor_contract.schema.json", "supervisor_contract.fixtures.json"):
+        for target in ("supervisor.py", "supervisor_antigravity.py", "supervisor_codex.py",
+                       "supervisor_contract.py", "supervisor_contract.schema.json",
+                       "supervisor_contract.fixtures.json"):
             self.assertIn("src/code_mower/" + target, targets)
         self.assertIn("docs/supervisor-contract.md", targets)
 

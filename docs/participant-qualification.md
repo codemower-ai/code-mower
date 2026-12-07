@@ -66,7 +66,9 @@ work-order identity; see [hosted work orders](devin-work-orders.md).
 
 ## Policy And Future Promotion
 
-A repository can disable a role or select a maintained qualification ID:
+A repository can disable a role, select a maintained qualification ID, or record
+an explicit `owner_override: true` when the repository owner deliberately accepts
+an unqualified role on a supported transport:
 
 ```yaml
 role_policy:
@@ -76,14 +78,28 @@ role_policy:
       qualification: devin-hosted-builder-v140
     orchestrator:
       enabled: false
+  antigravity:
+    orchestrator:
+      enabled: true
+      qualification: antigravity-orchestrator-v1
 ```
 
 Qualification IDs are transport-specific. This example requires the hosted
-builder record; it does not silently switch a local builder to the API.
-Selecting an unknown or mismatched ID denies the role. `enabled: true`, a
-working CLI, `merge_authority: true`, and a successful install campaign cannot
-create qualification. The parser rejects self-attested `qualified` or
-`verified` policy fields.
+builder record for Devin (it does not silently switch a local builder to the API)
+and selects the owner-directed `antigravity-orchestrator-v1` record for
+Antigravity. Selecting an unknown or mismatched ID denies the role.
+`enabled: true`, a working CLI, `merge_authority: true`, and a successful
+install campaign cannot create qualification. The parser rejects self-attested
+`qualified` or `verified` policy fields, and refuses to combine
+`owner_override: true` with an explicit `qualification` pin.
+
+When a repository owner explicitly sets `owner_override: true` (with `enabled`
+not `false` and a transport capable of the role), `decide_role` admits the role
+and records `qualification: "owner_override"` rather than `"qualified"`, so
+telemetry and audit surfaces keep owner policy overrides distinct from maintained
+qualification evidence. `owner_override` cannot bypass `enabled: false`,
+`capability_unavailable`, bounded-work requirements, or merge-authority reviewer
+promotion.
 
 Future promotion requires a separately reviewed maintained record with the
 matching role, supported transport/capability, scope, and evidence. A Devin

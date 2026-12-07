@@ -5,10 +5,19 @@ The initial sections describe frozen v1. The opt-in v2 extension is specified in
 
 Issue #977 introduced `code_mower.supervisor`, the maintained OSS boundary between a
 privately authorized Slack task and a configured Code Mower supervisor. The
-initial runtime is **Codex**, using its existing repository-policy orchestrator
-eligibility. Claude remains an eligible independent reviewer when excluded from
-the actual contributor lineage. This does not add a new role qualification or
-promote Devin: hosted Devin remains an explicitly selected bounded builder.
+initial runtime is **Codex** (`supervisor_codex.CodexRuntime`), alongside the
+owner-directed **Antigravity** runtime (`supervisor_antigravity.AntigravityRuntime`),
+which requires an active maintained `antigravity-orchestrator-v1` qualification
+(or explicit `role_policy.antigravity.orchestrator.owner_override: true`) and
+invokes `agy --input-format stream-json --output-format stream-json` with a
+session-only `--settings` file enforcing `toolPermission: "strict"` and
+wildcard `permissions.deny` rules plus strict `init`/`step_update` stream
+verification. Claude remains an eligible independent reviewer when excluded from
+the actual contributor lineage. Repository owners may also explicitly admit a
+capable orchestrator runtime via
+`role_policy.<product>.orchestrator.owner_override: true`, which stays labeled
+as `owner_override` rather than a maintained qualification. Selecting hosted
+Devin as a builder transport still never promotes it to orchestrator.
 
 The adapter owns admission, claims and bounded delegation decisions. It invokes
 the selected Codex runtime for acceptance, dispatch and completion/review

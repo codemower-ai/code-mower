@@ -267,7 +267,9 @@ def attach_session(
     if record["stage"] not in {"prepared", "attached", "reviewed"}:
         raise ContextError("prepare the selected context before attaching it")
     if record["host"] not in SUPPORTED_HOSTS:
-        raise ContextError("guided private context currently supports Claude, Codex, and Devin hosts")
+        raise ContextError(
+            "guided private context currently supports Claude, Codex, Devin, and Antigravity hosts"
+        )
 
     token, authorities = _github_access(repo_path, base_ref)
     with association_store.locked(_workflow_key(record)):

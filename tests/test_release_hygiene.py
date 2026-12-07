@@ -3804,11 +3804,14 @@ jobs:
             ).read_text(encoding="utf-8")
             agent_env = yaml.safe_load(agent_labeler)["env"]
             agent_rules = json.loads(agent_env["CODE_MOWER_AGENT_PR_RULES_JSON"])
+            rules_by_lane = {rule["builder_lane"]: rule for rule in agent_rules}
             self.assertIn("CODE_MOWER_AGENT_PR_RULES_JSON", agent_labeler)
-            self.assertEqual(agent_rules[0]["branch_prefixes"], ["cursor/"])
-            self.assertEqual(agent_rules[0]["builder_label"], "builder:cursor")
+            self.assertEqual(rules_by_lane["antigravity"]["branch_prefixes"], ["antigravity/"])
+            self.assertEqual(rules_by_lane["antigravity"]["builder_label"], "builder:antigravity")
+            self.assertEqual(rules_by_lane["cursor"]["branch_prefixes"], ["cursor/"])
+            self.assertEqual(rules_by_lane["cursor"]["builder_label"], "builder:cursor")
             self.assertEqual(
-                agent_rules[0]["builder_labels"],
+                rules_by_lane["cursor"]["builder_labels"],
                 ["builder:cursor", "builder:grok-bot"],
             )
             self.assertIn("secrets.DISPATCH_TOKEN", agent_labeler)

@@ -160,6 +160,22 @@ class ProbeTests(unittest.TestCase):
         self.assertTrue(result["ready"])
         self.assertFalse(result["dispatch_authorized"])
 
+    def test_antigravity_supervisor_v2_passes_live_readiness_and_keeps_freshness_bounds(self):
+        obs = observation() | {"supervisor_product": "antigravity"}
+        live = readiness.report(obs, now=obs["observed_at"] + 1, live=True)
+        self.assertTrue(live["ready"])
+        self.assertFalse(live["dispatch_authorized"])
+        stale = readiness.report(obs, now=obs["expires_at"] + 1, live=True)
+        self.assertFalse(stale["ready"])
+        offline = readiness.report(obs, now=obs["observed_at"] + 1, live=False)
+        self.assertFalse(offline["ready"])
+        unsupported = readiness.report(
+            observation() | {"supervisor_product": "antigravity", "supervisor_contract": "unsupported"},
+            now=obs["observed_at"] + 1,
+            live=True,
+        )
+        self.assertFalse(unsupported["ready"])
+
     def test_cached_nonce_and_pre_request_observation_are_rejected(self):
         result = self.run_probe("print(" + repr(json.dumps(observation())) + ")\n")
         self.assertFalse(result["ready"])

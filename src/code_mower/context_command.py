@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -19,6 +18,7 @@ from .context_store import ContextStore, strict_json
 from .provider_runners import fetch_issue_comments, fetch_pull_request, post_pr_comment
 from .provider_runners.github_auth import resolve_github_token_from_env_or_gh
 from .provider_runners.github_pr import _gh_request
+from .session import detect_host_from_env
 
 
 def _github():
@@ -39,7 +39,7 @@ def main(argv=None):
     attach_parser.add_argument("--connection", required=True)
     attach_parser.add_argument("--unavailable", action="store_true", help="Explicitly declare unavailable context; optional work may continue with a fresh code-only review")
     attach_parser.add_argument("--request-stdin", action="store_true", required=True)
-    attach_parser.add_argument("--host", choices=SUPPORTED_HOSTS, default=os.environ.get("CODE_MOWER_HOST"))
+    attach_parser.add_argument("--host", choices=SUPPORTED_HOSTS, default=detect_host_from_env())
     for verb in ("deliver", "feedback"):
         command = sub.add_parser(verb, help="Output private evidence or findings only after authorization")
         command.add_argument("--revision", help="Previously attached PR input revision")

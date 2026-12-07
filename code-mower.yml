@@ -61,6 +61,7 @@ builder_identity:
     builder:claude: claude
     builder:cursor: cursor
     builder:devin: devin
+    builder:antigravity: antigravity
     builder:gitar: gitar
     builder:grok-bot: cursor
     builder:muse: muse
@@ -74,6 +75,7 @@ builder_identity:
   branch_prefixes:
     cursor/: cursor
     devin/: devin
+    antigravity/: antigravity
   fix_round_mentions:
     cursor: "@cursor"
   trailers:
@@ -81,6 +83,7 @@ builder_identity:
     CODE_MOWER_BUILDER:claude: claude
     CODE_MOWER_BUILDER:cursor: cursor
     CODE_MOWER_BUILDER:devin: devin
+    CODE_MOWER_BUILDER:antigravity: antigravity
     CODE_MOWER_BUILDER:grok-bot: cursor
     CODE_MOWER_BUILDER:muse: muse
 

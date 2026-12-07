@@ -2,7 +2,9 @@
 
 Qualification records are maintained evidence, not assertions accepted from a
 provider, config boolean, or UI. Repository policy can narrow the maintained
-decision. Adding a qualification requires its own reviewed evidence change.
+decision, or apply an explicit owner_override that stays labeled as an owner
+override rather than a maintained qualification record. Adding a qualification
+requires its own reviewed evidence change.
 The pure decision is shared by session/setup and execution adapters.
 """
 
@@ -37,9 +39,9 @@ class Qualification:
     active: bool = True
 
 
-# These are two distinct, bounded builder baselines. Neither is an orchestrator
-# or reviewer qualification. No elapsed-time expiry was established by those
-# decisions; revocation or a changed capability invalidates them independently.
+# Maintained qualification records. No elapsed-time expiry was established by
+# these decisions; revocation or a changed capability invalidates them
+# independently.
 QUALIFICATIONS = MappingProxyType({
     "devin-cli-builder-v1": Qualification(
         "devin", "builder", "devin_cli", "local_runner", "bounded",
@@ -49,10 +51,15 @@ QUALIFICATIONS = MappingProxyType({
         "devin", "builder", "devin_api_v3", "agent_handoff", "bounded",
         "https://github.com/codemower-ai/code-mower/issues/900#issuecomment-5657839697",
     ),
+    "antigravity-orchestrator-v1": Qualification(
+        "antigravity", "orchestrator", "agent_handoff", "agent_handoff", "unrestricted",
+        "https://github.com/codemower-ai/code-mower/pull/1135",
+    ),
 })
 DEFAULT_QUALIFICATIONS = MappingProxyType({
     ("devin", "builder", "devin_cli"): "devin-cli-builder-v1",
     ("devin", "builder", "devin_api_v3"): "devin-hosted-builder-v140",
+    ("antigravity", "orchestrator", "agent_handoff"): "antigravity-orchestrator-v1",
 })
 
 
@@ -69,11 +76,17 @@ def role_policy(config: Mapping[str, Any] | None) -> dict[str, dict[str, dict[st
             raise ConfigError("role_policy roles must be builder, orchestrator, or reviewer")
         result[product] = {}
         for role, settings in roles.items():
-            if not isinstance(settings, Mapping) or set(settings) - {"enabled", "qualification"}:
-                raise ConfigError("role_policy settings allow only enabled and a maintained qualification ID")
+            if not isinstance(settings, Mapping) or set(settings) - {"enabled", "qualification", "owner_override"}:
+                raise ConfigError(
+                    "role_policy settings allow only enabled, qualification, and owner_override"
+                )
             if "enabled" in settings and type(settings["enabled"]) is not bool:
                 raise ConfigError("role_policy enabled must be true or false")
+            if "owner_override" in settings and type(settings["owner_override"]) is not bool:
+                raise ConfigError("role_policy owner_override must be true or false")
             reference = settings.get("qualification")
+            if settings.get("owner_override") is True and reference is not None:
+                raise ConfigError("role_policy cannot combine owner_override with qualification")
             if reference is not None and (
                 not isinstance(reference, str) or not reference or len(reference) > 100
                 or not all(c.isascii() and (c.isalnum() or c in "_-") for c in reference)
@@ -117,7 +130,12 @@ def decide_role(
         if role == "builder":
             scope = "bounded"
     qualification_state = "repository_policy"
-    if product == "devin" or qualification is not None or settings.get("qualification") is not None:
+    if (
+        product == "devin"
+        or (product, role) == ("antigravity", "orchestrator")
+        or qualification is not None
+        or settings.get("qualification") is not None
+    ):
         qualification_state = "not_required" if scope == "informational" else "missing"
         if scope != "informational":
             reference = qualification if qualification is not None else settings.get(
@@ -139,6 +157,15 @@ def decide_role(
                          or (record.expires_at is not None and instant >= record.expires_at))
                 qualification_state = "stale" if stale else "qualified"
     policy = "allowed" if settings.get("enabled", True) else "denied"
+    if (
+        policy == "allowed"
+        and capable
+        and settings.get("owner_override") is True
+        and qualification is None
+        and settings.get("qualification") is None
+        and not (role == "reviewer" and merge_authority)
+    ):
+        qualification_state = "owner_override"
     if policy == "denied":
         reason = "policy_denied"
     elif not capable:

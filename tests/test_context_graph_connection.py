@@ -49,9 +49,9 @@ POLICY = {
     "required": True,
 }
 RECIPIENTS = [
-    "codex:orchestrator", "claude:orchestrator", "devin:orchestrator",
-    "codex:builder", "claude:builder", "devin:builder",
-    "codex:reviewer", "claude:reviewer", "devin:reviewer",
+    "codex:orchestrator", "claude:orchestrator", "devin:orchestrator", "antigravity:orchestrator",
+    "codex:builder", "claude:builder", "devin:builder", "antigravity:builder",
+    "codex:reviewer", "claude:reviewer", "devin:reviewer", "antigravity:reviewer",
 ]
 
 
@@ -164,7 +164,7 @@ class GuidedGraphSessionTests(unittest.TestCase):
             )
             for host in context_delivery.SUPPORTED_HOSTS
         }
-        self.assertEqual(set(rendered), {"claude", "codex", "devin"})
+        self.assertEqual(set(rendered), {"claude", "codex", "devin", "antigravity"})
         self.assertEqual(len(set(rendered.values())), 1)
         evidence = rendered["claude"]
         self.assertIn("example_pkg/config.py#L12", evidence)

@@ -41,7 +41,7 @@ PARTICIPANTS = {
         Participant("devin", "Devin", "devin_cli", "devin", note="transport capabilities and readiness are separate from review authority"),
         Participant("cursor", "Cursor", builder_lane="cursor", note="Bugbot is a separate optional reviewer"),
         Participant("grok-bot", "Grok Bot", note="agent handoff; no dedicated automatic builder/reviewer transport"),
-        Participant("antigravity", "Antigravity", "antigravity_cli", note="CLI review; building uses an agent handoff"),
+        Participant("antigravity", "Antigravity", "antigravity_cli", "antigravity", note="CLI review and owner-authorized orchestration; building uses an agent handoff"),
         Participant("muse", "Muse", "muse_cli", note="CLI review; building uses an agent handoff"),
         Participant("gitar", "Gitar", "gitar", orchestrator=False, builder=False, note="optional SaaS reviewer"),
         Participant("cursor-bugbot", "Cursor Bugbot", "cursor_bugbot", orchestrator=False, builder=False, note="optional SaaS reviewer"),
@@ -198,8 +198,8 @@ def config_with_participants(
         if lane_id:
             if lane_id not in lanes:
                 lanes[lane_id] = reference_review_config(lane_id)
-                if PARTICIPANTS[name].builder_lane:
-                    lanes[lane_id]["author_lane"] = PARTICIPANTS[name].builder_lane
+            if PARTICIPANTS[name].builder_lane and not lanes[lane_id].get("author_lane"):
+                lanes[lane_id]["author_lane"] = PARTICIPANTS[name].builder_lane
             review_lanes.append(lane_id)
     profiles[profile] = {
         **profiles[profile],
