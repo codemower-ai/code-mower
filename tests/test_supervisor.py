@@ -563,7 +563,16 @@ raise SystemExit(1)
                          model="synthetic", credential_store="auto")
 
     def test_timeout_bad_response_and_process_error_fail_closed_and_clean_up(self):
-        for code in ("import time; time.sleep(5)", "print('private output')", "raise SystemExit(1)"):
+        duplicate_wrapped = (
+            "print('{\"structured_output\": {\"schema\": \"code_mower.supervisor_decision.v1\", "
+            "\"decision\": \"accept\", \"decision\": \"reject\"}}')"
+        )
+        for code in (
+            "import time; time.sleep(5)",
+            "print('private output')",
+            duplicate_wrapped,
+            "raise SystemExit(1)",
+        ):
             with self.subTest(code=code):
                 runtime = self.runtime(code)
                 with self.assertRaisesRegex(SupervisorError, "supervisor_unavailable"):
@@ -628,6 +637,11 @@ class AntigravityRuntimeTests(SupervisorCase):
             "role_policy": {"claude": {"orchestrator": {"enabled": False, "owner_override": True}}}
         }
         self.queue.task = replace(self.task, session=saved, config=denied_cfg)
+        self.assertEqual(self.supervisor.admit(self.admission)["status"]["reason"], "supervisor_unqualified")
+        invalid_cfg = self.service.role_config | {
+            "role_policy": {"claude": {"orchestrator": {"owner_override": "yes"}}}
+        }
+        self.queue.task = replace(self.task, session=saved, config=invalid_cfg)
         self.assertEqual(self.supervisor.admit(self.admission)["status"]["reason"], "supervisor_unqualified")
 
     def runtime(self, code, **kwargs):
@@ -697,7 +711,16 @@ print(json.dumps({'structured_output': reply}))
         self.assertTrue(opted_in.allow_ambient_home)
 
     def test_timeout_bad_response_and_process_error_fail_closed_and_clean_up(self):
-        for code in ("import time; time.sleep(5)", "print('private output')", "raise SystemExit(1)"):
+        duplicate_wrapped = (
+            "print('{\"structured_output\": {\"schema\": \"code_mower.supervisor_decision.v1\", "
+            "\"decision\": \"accept\", \"decision\": \"reject\"}}')"
+        )
+        for code in (
+            "import time; time.sleep(5)",
+            "print('private output')",
+            duplicate_wrapped,
+            "raise SystemExit(1)",
+        ):
             with self.subTest(code=code):
                 runtime = self.runtime(code)
                 with self.assertRaisesRegex(SupervisorError, "supervisor_unavailable"):

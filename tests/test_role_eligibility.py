@@ -163,6 +163,21 @@ class RoleDecisionTests(unittest.TestCase):
                 )
                 self.assertEqual((incapable["status"], incapable["reason"]), ("ineligible", "capability_unavailable"))
 
+        # Already-qualified roles also preserve owner_override attribution when explicitly overridden.
+        overridden_builder = roles.decide_role(
+            "devin", "builder", transport="devin_api_v3", bounded=True, runtime="ready",
+            config={"role_policy": {"devin": {"builder": {"owner_override": True}}}},
+        )
+        self.assertEqual(
+            (overridden_builder["status"], overridden_builder["qualification"], overridden_builder["reason"]),
+            ("eligible", "owner_override", "ready"),
+        )
+        unbounded_builder = roles.decide_role(
+            "devin", "builder", transport="devin_api_v3", bounded=False, runtime="ready",
+            config={"role_policy": {"devin": {"builder": {"owner_override": True}}}},
+        )
+        self.assertEqual((unbounded_builder["status"], unbounded_builder["reason"]), ("ineligible", "bounded_work_required"))
+
         # Maintained antigravity orchestrator qualification record is selectable explicitly.
         pinned = roles.decide_role(
             "antigravity", "orchestrator", runtime="ready",

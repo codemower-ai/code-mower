@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
-from .context_store import ContextStore
+from .context_store import ContextStore, strict_json
 from .lane_delivery import supervise_process
 from .supervisor_codex import _decision_output_schema
 from .supervisor_contract import MAX_BYTES, SupervisorError, decode
@@ -33,12 +33,12 @@ _WRAPPER_FIELDS = ("structured_output", "result", "response", "text")
 
 
 def _extract_decision_bytes(raw: bytes) -> bytes:
-    """Unwrap an `agy --output-format json` envelope or return direct decision JSON."""
+    """Unwrap an `agy --output-format json` envelope with strict JSON validation."""
     if len(raw) > MAX_BYTES:
         raise SupervisorError("invalid_contract")
     try:
-        parsed: Any = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        parsed: Any = strict_json(raw)
+    except Exception:
         raise SupervisorError("supervisor_unavailable") from None
     if not isinstance(parsed, dict):
         raise SupervisorError("supervisor_unavailable")
@@ -47,7 +47,7 @@ def _extract_decision_bytes(raw: bytes) -> bytes:
     for field in _WRAPPER_FIELDS:
         candidate = parsed.get(field)
         if isinstance(candidate, dict):
-            return json.dumps(candidate, ensure_ascii=False).encode("utf-8")
+            return json.dumps(candidate, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if isinstance(candidate, str) and candidate.strip():
             return candidate.encode("utf-8")
     raise SupervisorError("supervisor_unavailable")
