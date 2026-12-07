@@ -88,7 +88,7 @@ def decode(raw: bytes) -> dict:
         for key, (ready, failures, _) in COMPONENTS.items():
             if type(components[key]) is not str or components[key] not in {ready, *failures}:
                 raise ValueError
-        if (value["supervisor_product"] not in ("codex", "claude", "devin", "none")
+        if (value["supervisor_product"] not in ("codex", "claude", "devin", "antigravity", "none")
                 or value["supervisor_contract"] not in (SUPERVISOR_SCHEMA, "unsupported", "none")):
             raise ValueError
         caps = value["caps"]
@@ -139,10 +139,10 @@ def report(observation: dict | None = None, *, now=None, live=False, error=None)
         for name, (ready, _, remediation) in COMPONENTS.items():
             state = observation["components"][name]
             checks.append(_check(name, state, state == ready, remediation))
-        qualified = (observation["supervisor_product"] == "codex"
+        qualified = (observation["supervisor_product"] in ("codex", "antigravity")
                      and observation["supervisor_contract"] == SUPERVISOR_SCHEMA)
         checks.append(_check("supervisor_contract", "supported" if qualified else "unqualified", qualified,
-            "Use the currently maintained Codex supervisor v2 adapter; a Claude registration or hosted Devin builder does not qualify that adapter."))
+            "Use a maintained Codex or Antigravity supervisor v2 adapter; a Claude registration or hosted Devin builder does not qualify that adapter."))
         caps = observation["caps"]
         configured = all(caps[k] > 0 for k in (
             "task_acu", "campaign_acu", "task_limit", "runtime_calls", "runtime_seconds",
