@@ -49,6 +49,9 @@ jobs:
       (github.event_name != 'issue_comment' || (github.event.issue.pull_request && ((startsWith(github.event.comment.body, 'Code Mower context input') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) || ((contains(github.event.comment.body, 'CODE_MOWER_DECISION') || contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')) && (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) || contains(vars.CODE_MOWER_DECISION_AUTHORITIES || '', github.event.comment.user.login) || contains(',,', format(',{0},', github.event.comment.user.login)))))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: code-mower-gate-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number || (github.event.workflow_run.head_branch != github.event.repository.default_branch && github.event.workflow_run.head_branch) || github.run_id }}
+      cancel-in-progress: false
     steps:
       - name: Check out Code Mower support files from default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -332,6 +335,7 @@ jobs:
           try:
               from tools.context_review import required_for_checkout
               from tools.audit_labeler_lib import (
+                  GitHubActionsAttestationCache,
                   GitHubToken,
                   attested_non_current_audit_heads,
                   audit_run_in_flight_detail_for_lane,
@@ -341,12 +345,12 @@ jobs:
                   lineage_decision,
                   lineage_snapshot,
                   github_actions_comment_attested,
-                  latest_current_audit_verdict,
                   latest_current_audit_verdict_detail,
               )
           except ImportError:  # pragma: no cover - unit-test/package fallback
               from code_mower.context_review import required_for_checkout
               from code_mower.audit_labeler_lib import (
+                  GitHubActionsAttestationCache,
                   GitHubToken,
                   attested_non_current_audit_heads,
                   audit_run_in_flight_detail_for_lane,
@@ -356,7 +360,6 @@ jobs:
                   lineage_decision,
                   lineage_snapshot,
                   github_actions_comment_attested,
-                  latest_current_audit_verdict,
                   latest_current_audit_verdict_detail,
               )
 
@@ -440,6 +443,10 @@ jobs:
           pr_number = str(pr_payload.get("number") or os.environ.get("PR_NUMBER") or "")
           pr_author = str(((pr_payload.get("user") or {}).get("login") or ""))
           github_tokens = (GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")),)
+          attestation_cache = GitHubActionsAttestationCache(
+              repo=os.environ["GITHUB_REPOSITORY"],
+              tokens=github_tokens,
+          )
 
           def mapping(section):
               value = exclusion.get(section) if isinstance(exclusion, dict) else {}
@@ -471,31 +478,34 @@ jobs:
                   head_sha=attested_head_sha,
                   workflow_paths=trusted_github_actions_workflows(lane),
                   tokens=github_tokens,
+                  **attestation_cache.lookup_kwargs(),
               )
 
           context_required = required_for_checkout(
               'code-mower.yml', fallback=os.environ.get('CODE_MOWER_CONTEXT_REQUIRED') == 'true'
           )
-
-          def latest_current_verdict(lane):
-              return latest_current_audit_verdict(
-                  lane,
-                  comments,
-                  head_sha=head_sha,
-                  trusted_comment_author=trusted_comment_author,
-                  decision_authorities=tuple(decision_authorities),
-                  context_required=context_required,
-              )
+          verdict_detail_cache = {}
 
           def latest_current_verdict_detail(lane):
-              return latest_current_audit_verdict_detail(
-                  lane,
-                  comments,
-                  head_sha=head_sha,
-                  trusted_comment_author=trusted_comment_author,
-                  decision_authorities=tuple(decision_authorities),
-                  context_required=context_required,
+              cache_key = (
+                  str(lane.get("id") or ""),
+                  str(lane.get("done") or ""),
+                  str(lane.get("blocked") or ""),
               )
+              if cache_key not in verdict_detail_cache:
+                  verdict_detail_cache[cache_key] = latest_current_audit_verdict_detail(
+                      lane,
+                      comments,
+                      head_sha=head_sha,
+                      trusted_comment_author=trusted_comment_author,
+                      decision_authorities=tuple(decision_authorities),
+                      context_required=context_required,
+                  )
+              return verdict_detail_cache[cache_key]
+
+          def latest_current_verdict(lane):
+              detail = latest_current_verdict_detail(lane)
+              return detail.verdict if detail else ""
 
           try:
               target, observed_author, observed_labels = lineage_snapshot(

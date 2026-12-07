@@ -788,8 +788,6 @@ def latest_current_audit_verdict_detail(
     for index, comment in enumerate(comments):
         author = str(((comment.get("user") or {}).get("login")) or "")
         body = str(comment.get("body") or "")
-        if not trusted_comment_author(lane, author, body, comment.get("id"), None):
-            continue
         verdict = current_audit_trailer_verdict(
             lane,
             body,
@@ -800,6 +798,8 @@ def latest_current_audit_verdict_detail(
             "<!-- CODE_MOWER_AUDIT_REQUEUE: kind=unknown -->",
             "<!-- CODE_MOWER_AUDIT_REQUEUE: kind=stale -->",
         )) and audit_comment_head_sha(body) == head_sha
+        if not verdict and not (context_input is not None and failed_context_check):
+            continue
         if context_input is not None:
             matches = code_mower_context_review.review_matches(body, context_input, head=head_sha)
             # If the control-comment fetch itself failed, the wrapper cannot
@@ -808,6 +808,8 @@ def latest_current_audit_verdict_detail(
             unbound_failure = failed_context_check and code_mower_context_review.REVIEW_MARKER not in body
             if not matches and not unbound_failure:
                 continue
+        if not trusted_comment_author(lane, author, body, comment.get("id"), None):
+            continue
         if context_input is not None and failed_context_check:
             # A later failed authorization/input check must supersede an older
             # PASS even when both the code head and selected revision match.
@@ -878,20 +880,22 @@ def attested_non_current_audit_heads(
     ],
 ) -> list[str]:
     heads: list[str] = []
+    seen_heads: set[str] = set()
     for comment in comments:
         author = str(((comment.get("user") or {}).get("login")) or "")
         body = str(comment.get("body") or "")
         reviewed = audit_comment_head_sha(body)
-        if not reviewed or sha_matches(reviewed, head_sha):
+        if not reviewed or reviewed in seen_heads or sha_matches(reviewed, head_sha):
             continue
         for lane in lanes:
             if not terminal_audit_trailer_verdict(lane, body):
                 continue
             if not trusted_comment_author(lane, author, body, comment.get("id"), reviewed):
                 continue
+            seen_heads.add(reviewed)
             heads.append(reviewed)
             break
-    return list(dict.fromkeys(heads))
+    return heads
 
 
 def audit_run_workflow_path(run: Mapping[str, Any]) -> str:
@@ -1102,6 +1106,120 @@ def fetch_pull_requests_for_commit(
     return response if isinstance(response, list) else []
 
 
+def fetch_actions_run_jobs(
+    repo: str,
+    run_id: str,
+    *,
+    tokens: Sequence[GitHubToken],
+) -> list[Any]:
+    result = github_request_with_fallback(
+        "GET",
+        f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
+        tokens=tokens,
+    )
+    if not isinstance(result, dict) or result.get("total_count", 101) > 100:
+        raise RuntimeError(
+            f"actions run {run_id} jobs exceeded limit or returned invalid payload"
+        )
+    jobs = result.get("jobs")
+    if not isinstance(jobs, list):
+        raise RuntimeError(f"actions run {run_id} jobs payload missing jobs list")
+    return list(jobs)
+
+
+def _load_audit_publication() -> Any:
+    if __package__:
+        try:
+            from . import audit_publication
+            return audit_publication
+        except ImportError:  # pragma: no cover - copied tools fallback
+            pass
+    import audit_publication  # type: ignore
+    return audit_publication
+
+
+class GitHubActionsAttestationCache:
+    """Per-invocation cache for GitHub Actions attestation API lookups."""
+
+    def __init__(
+        self,
+        *,
+        repo: str,
+        tokens: Sequence[GitHubToken],
+        actions_run_lookup: Optional[Callable[[str], Mapping[str, Any]]] = None,
+        commit_pull_requests_lookup: Optional[
+            Callable[[str], Sequence[Mapping[str, Any]]]
+        ] = None,
+        repository_lookup: Optional[Callable[[], Mapping[str, Any]]] = None,
+        jobs_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+    ) -> None:
+        self._repo = repo
+        self._tokens = tuple(token for token in tokens if token.value)
+        self._actions_run_lookup = actions_run_lookup
+        self._commit_pull_requests_lookup = commit_pull_requests_lookup
+        self._repository_lookup = repository_lookup
+        self._jobs_lookup = jobs_lookup
+        self._runs: dict[str, dict[str, Any]] = {}
+        self._jobs: dict[str, list[Any]] = {}
+        self._commit_pulls: dict[str, list[Mapping[str, Any]]] = {}
+        self._repository: Optional[dict[str, Any]] = None
+        self._repository_loaded = False
+
+    def actions_run(self, run_id: str) -> dict[str, Any]:
+        key = str(run_id)
+        if key not in self._runs:
+            if self._actions_run_lookup is not None:
+                run = dict(self._actions_run_lookup(key))
+            else:
+                run = fetch_actions_run(self._repo, key, tokens=self._tokens)
+            self._runs[key] = run
+        return dict(self._runs[key])
+
+    def jobs(self, run_id: str) -> list[Any]:
+        key = str(run_id)
+        if key not in self._jobs:
+            if self._jobs_lookup is not None:
+                jobs = list(self._jobs_lookup(key))
+            else:
+                jobs = fetch_actions_run_jobs(self._repo, key, tokens=self._tokens)
+            self._jobs[key] = jobs
+        return list(self._jobs[key])
+
+    def commit_pull_requests(self, head_sha: str) -> list[Mapping[str, Any]]:
+        key = str(head_sha)
+        if key not in self._commit_pulls:
+            if self._commit_pull_requests_lookup is not None:
+                pulls = list(self._commit_pull_requests_lookup(key))
+            else:
+                pulls = fetch_pull_requests_for_commit(
+                    self._repo, key, tokens=self._tokens
+                )
+            self._commit_pulls[key] = pulls
+        return list(self._commit_pulls[key])
+
+    def repository(self) -> dict[str, Any]:
+        if not self._repository_loaded:
+            if self._repository_lookup is not None:
+                payload = self._repository_lookup()
+            else:
+                payload = github_request_with_fallback(
+                    "GET",
+                    f"/repos/{self._repo}",
+                    tokens=self._tokens,
+                )
+            self._repository = dict(payload) if isinstance(payload, Mapping) else {}
+            self._repository_loaded = True
+        return dict(self._repository or {})
+
+    def lookup_kwargs(self) -> dict[str, Any]:
+        return {
+            "actions_run_lookup": self.actions_run,
+            "commit_pull_requests_lookup": self.commit_pull_requests,
+            "repository_lookup": self.repository,
+            "jobs_lookup": self.jobs,
+        }
+
+
 def github_actions_comment_attested(
     *,
     repo: str,
@@ -1128,6 +1246,27 @@ def github_actions_comment_attested(
     if not audit_run_marker_body_digest_matches(body):
         return False
     try:
+        audit_publication = _load_audit_publication()
+    except Exception:
+        return False
+    if audit_publication.MARKER in body:
+        if not workflow_path_matches(audit_publication.WORKFLOW, trusted_workflows):
+            return False
+        try:
+            publication_metadata = audit_publication.metadata(body)
+        except Exception:
+            return False
+        if (
+            publication_metadata["pr_number"] != issue_number
+            or publication_metadata["head_sha_start"] != head_sha
+            or publication_metadata["head_sha_end"] != head_sha
+        ):
+            return False
+    else:
+        reviewed_sha = extract_reviewed_sha(body)
+        if reviewed_sha and not sha_matches(reviewed_sha, head_sha):
+            return False
+    try:
         if actions_run_lookup is None:
             run = fetch_actions_run(repo, marker.run_id, tokens=token_list)
         else:
@@ -1141,27 +1280,31 @@ def github_actions_comment_attested(
     # Repository-dispatch runs execute at the default-branch SHA, so their PR
     # binding is the canonical metadata/digest, not the run's source-code SHA.
     try:
-        if __package__:
-            from . import audit_publication
-        else:
-            import audit_publication
         if audit_publication.MARKER in body and path != audit_publication.WORKFLOW:
             return False
         if path == audit_publication.WORKFLOW:
-            if jobs_lookup:
+            if jobs_lookup is not None:
                 jobs = list(jobs_lookup(marker.run_id))
             else:
-                result = github_request_with_fallback("GET",
-                    f"/repos/{repo}/actions/runs/{marker.run_id}/jobs?per_page=100", tokens=token_list)
-                if not isinstance(result, dict) or result.get("total_count", 101) > 100:
-                    return False
-                jobs = result.get("jobs")
+                jobs = fetch_actions_run_jobs(repo, marker.run_id, tokens=token_list)
             run = {**run, "publication_jobs": jobs}
-            repository = (repository_lookup() if repository_lookup else
-                github_request_with_fallback("GET", f"/repos/{repo}", tokens=token_list))
-            return audit_publication.attested(body=body, comment_id=comment_id,
-                repo=repo, issue_number=issue_number, head_sha=head_sha, run=run,
-                repository=repository) and str(run.get("id")) == marker.run_id
+            repository = (
+                repository_lookup()
+                if repository_lookup is not None
+                else github_request_with_fallback("GET", f"/repos/{repo}", tokens=token_list)
+            )
+            return (
+                audit_publication.attested(
+                    body=body,
+                    comment_id=comment_id,
+                    repo=repo,
+                    issue_number=issue_number,
+                    head_sha=head_sha,
+                    run=run,
+                    repository=repository,
+                )
+                and str(run.get("id")) == marker.run_id
+            )
     except Exception:
         return False
     if str(run.get("event") or "") not in TRUSTED_ACTIONS_AUDIT_EVENTS:

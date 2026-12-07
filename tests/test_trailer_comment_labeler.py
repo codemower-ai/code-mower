@@ -828,3 +828,112 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
         assert "contains(github.event.comment.body, 'CODE_MOWER_DECISION')" in text, rel_path
         assert "contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')" in text, rel_path
         assert "vars.CODE_MOWER_DECISION_AUTHORITIES" in text, rel_path
+
+
+def test_resolve_label_decision_caches_lookups_and_skips_stale_bot_comments(monkeypatch) -> None:
+    from code_mower.audit_labeler_lib import GitHubActionsAttestationCache, fetch_actions_run_jobs
+    from unittest import mock
+
+    monkeypatch.delenv("CODEX_BOT_AUTHORS", raising=False)
+    config = load_lane_config("codex")
+    stale_sha = "1" * 40
+    stale_codex = {
+        "id": 9000,
+        "created_at": "2026-12-06T00:00:00Z",
+        "updated_at": "2026-12-06T00:00:00Z",
+        "user": {"login": "github-actions[bot]"},
+        "body": _bound_actions_body(
+            f"## Codex audit\nHead SHA: `{stale_sha}`\n"
+            "<!-- CODE_MOWER_AUDIT_RUN: run_id=10001 -->\n"
+            "<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n",
+            comment_id=9000,
+        ),
+    }
+    other_lane = {
+        "id": 9001,
+        "created_at": "2026-12-06T00:01:00Z",
+        "updated_at": "2026-12-06T00:01:00Z",
+        "user": {"login": "github-actions[bot]"},
+        "body": _bound_actions_body(
+            f"## Claude audit\nHead SHA: `{HEAD_SHA}`\n"
+            "<!-- CODE_MOWER_AUDIT_RUN: run_id=10002 -->\n"
+            "<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->\n",
+            comment_id=9001,
+        ),
+    }
+    current_codex_body = _bound_actions_body(
+        f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n"
+        "<!-- CODE_MOWER_AUDIT_RUN: run_id=10003 -->\n"
+        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n",
+        comment_id=9002,
+    )
+    current_codex = {
+        "id": 9002,
+        "created_at": "2026-12-06T00:02:00Z",
+        "updated_at": "2026-12-06T00:02:00Z",
+        "user": {"login": "github-actions[bot]"},
+        "body": current_codex_body,
+    }
+    run_calls: list[str] = []
+
+    def _run_lookup(run_id: str) -> dict[str, object]:
+        run_calls.append(run_id)
+        return {
+            "id": int(run_id),
+            "event": "pull_request_target",
+            "head_sha": HEAD_SHA,
+            "path": ".github/workflows/local-cli-audit.yml",
+            "pull_requests": [{"number": 42, "head": {"sha": HEAD_SHA}}],
+        }
+
+    decision, reason = resolve_label_decision(
+        _event("github-actions[bot]", current_codex_body, comment_id=9002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        repo="owner/repo",
+        tokens=(GitHubToken("TEST_TOKEN", "token"),),
+        github_actions_workflows=(".github/workflows/local-cli-audit.yml",),
+        actions_run_lookup=_run_lookup,
+        issue_comments=[stale_codex, other_lane, current_codex],
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-done"
+    assert reason == "label done"
+    # Stale codex (10001) and other lane claude (10002) are never queried, and
+    # current codex (10003) is cached across both event check and latest-comment check.
+    assert run_calls == ["10003"]
+
+    # Verify GitHubActionsAttestationCache caches all lookup types and returns copies.
+    counts = {"run": 0, "jobs": 0, "pulls": 0, "repo": 0}
+    cache = GitHubActionsAttestationCache(
+        repo="owner/repo",
+        tokens=(GitHubToken("TEST_TOKEN", "token"),),
+        actions_run_lookup=lambda rid: (counts.__setitem__("run", counts["run"] + 1) or {"id": rid}),
+        jobs_lookup=lambda rid: (counts.__setitem__("jobs", counts["jobs"] + 1) or [{"run_id": rid}]),
+        commit_pull_requests_lookup=lambda sha: (
+            counts.__setitem__("pulls", counts["pulls"] + 1) or [{"number": 42, "head": {"sha": sha}}]
+        ),
+        repository_lookup=lambda: (counts.__setitem__("repo", counts["repo"] + 1) or {"id": 1}),
+    )
+    r1 = cache.actions_run("555")
+    r1["mutated"] = True
+    assert "mutated" not in cache.actions_run("555")
+    assert cache.jobs("555") == [{"run_id": "555"}]
+    assert cache.jobs("555") == [{"run_id": "555"}]
+    assert cache.commit_pull_requests(HEAD_SHA) == [{"number": 42, "head": {"sha": HEAD_SHA}}]
+    assert cache.commit_pull_requests(HEAD_SHA) == [{"number": 42, "head": {"sha": HEAD_SHA}}]
+    assert cache.repository() == {"id": 1}
+    assert cache.repository() == {"id": 1}
+    assert counts == {"run": 1, "jobs": 1, "pulls": 1, "repo": 1}
+
+    # Verify fetch_actions_run_jobs fails closed when total_count exceeds 100.
+    with mock.patch(
+        "code_mower.audit_labeler_lib.github_request_with_fallback",
+        return_value={"total_count": 101, "jobs": []},
+    ):
+        try:
+            fetch_actions_run_jobs("owner/repo", "555", tokens=(GitHubToken("TEST_TOKEN", "token"),))
+        except RuntimeError as exc:
+            assert "exceeded limit" in str(exc)
+        else:  # pragma: no cover - assertion guard
+            raise AssertionError("expected RuntimeError when jobs total_count > 100")
