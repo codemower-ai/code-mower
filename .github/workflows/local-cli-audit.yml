@@ -58,7 +58,7 @@ jobs:
         lane: [{"audit_budget_usd": "", "audit_max_diff_bytes": "180000", "audit_max_diff_hard_limit_bytes": "1500000", "display_name": "Codex", "lane": "codex", "needs_label": "needs-codex-audit", "script": "tools/run_codex_audit_pr.sh", "token_env": "DISPATCH_TOKEN"}, {"audit_budget_usd": "", "audit_max_diff_bytes": "180000", "audit_max_diff_hard_limit_bytes": "1500000", "display_name": "Claude", "lane": "claude", "needs_label": "needs-claude-audit", "script": "tools/run_claude_audit_pr.sh", "token_env": "DISPATCH_TOKEN"}]
     concurrency:
       group: ${{ github.workflow }}-${{ needs.prepare.outputs.pr_number }}-${{ needs.prepare.outputs.head_sha }}-${{ matrix.lane.lane }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     env:
       PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
       PR_HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
@@ -292,3 +292,30 @@ jobs:
           if [ "${upload_failed}" -ne 0 ]; then
             echo "::warning::Code Mower audit metadata upload failed; audit verdict remains authoritative."
           fi
+
+  recompute_gate:
+    name: recompute Code Mower gate
+    needs: [prepare, audit]
+    if: >-
+      always() &&
+      needs.audit.result != 'success' &&
+      needs.prepare.outputs.ready == 'true' &&
+      needs.prepare.outputs.pr_number != '' &&
+      needs.prepare.outputs.head_sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch Code Mower gate recomputation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          gh workflow run code-mower-gate.yml \
+            --repo "${GITHUB_REPOSITORY}" \
+            --ref "${{ github.event.repository.default_branch }}" \
+            -f "pr_number=${PR_NUMBER}" \
+            -f "head_sha=${HEAD_SHA}"

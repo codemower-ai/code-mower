@@ -791,11 +791,45 @@ def _local_audit_label_expression(entries: tuple[dict[str, str], ...], source: s
     )
 
 
+def _local_audit_recompute_gate_job(enabled: bool) -> str:
+    if not enabled:
+        return ""
+    return (
+        "\n  recompute_gate:\n"
+        "    name: recompute Code Mower gate\n"
+        "    needs: [prepare, audit]\n"
+        "    if: >-\n"
+        "      always() &&\n"
+        "      needs.audit.result != 'success' &&\n"
+        "      needs.prepare.outputs.ready == 'true' &&\n"
+        "      needs.prepare.outputs.pr_number != '' &&\n"
+        "      needs.prepare.outputs.head_sha != ''\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 5\n"
+        "    permissions:\n"
+        "      actions: write\n"
+        "    steps:\n"
+        "      - name: Dispatch Code Mower gate recomputation\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ github.token }}\n"
+        "          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}\n"
+        "          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        "          gh workflow run code-mower-gate.yml \\\n"
+        "            --repo \"${GITHUB_REPOSITORY}\" \\\n"
+        "            --ref \"${{ github.event.repository.default_branch }}\" \\\n"
+        "            -f \"pr_number=${PR_NUMBER}\" \\\n"
+        "            -f \"head_sha=${HEAD_SHA}\""
+    )
+
+
 def _local_audit_workflow_entry(
     entries: tuple[dict[str, str], ...],
     *,
     local_audit_runner_label: str = LOCAL_AUDIT_RUNNER_LABEL,
     local_audit_runner_enabled_var: str = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
+    gate_enabled: bool = True,
 ) -> dict[str, str]:
     token_envs = sorted({entry["token_env"] for entry in entries
                         if entry["token_env"] and entry["lane"] not in {"codex", "claude"}})
@@ -817,6 +851,7 @@ def _local_audit_workflow_entry(
         "local_audit_legacy_trigger": (
             "  pull_request_target:\n    types: [opened, synchronize, labeled]"
             if any(entry["lane"] == "devin_cli" for entry in entries) else ""),
+        "local_audit_recompute_gate_job": _local_audit_recompute_gate_job(gate_enabled),
     }
 
 
@@ -1889,11 +1924,18 @@ def _placeholder_text(path: str, source: str) -> str:
     )
 
 
-def _render_stale_workflow_template(text: str, *, lane: str) -> str:
+def _render_stale_workflow_template(
+    text: str,
+    *,
+    lane: str,
+    local_audit_runner_enabled_var: str = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
+    local_review_dispatch: bool = False,
+) -> str:
     """Render the shared stale-label workflow without requiring Jinja at runtime."""
 
     display_name = _display_name(lane)
-    return (
+    enabled_var = local_audit_runner_enabled_var or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
+    rendered = (
         text.replace("{% raw %}", "")
         .replace("{% endraw %}", "")
         .replace(
@@ -1903,7 +1945,19 @@ def _render_stale_workflow_template(text: str, *, lane: str) -> str:
         .replace('default: "devin"', f'default: "{lane}"')
         .replace("github.event.inputs.lane || 'devin'", f"github.event.inputs.lane || '{lane}'")
         .replace("code-mower-clear-stale-devin-", f"code-mower-clear-stale-{lane}-")
+        .replace("__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", enabled_var)
     )
+    if local_review_dispatch:
+        rendered = rendered.replace(
+            "  contents: read\n",
+            "  # repository_dispatch after requeue requires contents: write.\n  contents: write\n",
+            1,
+        ).replace(
+            'CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: ""',
+            'CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: "code-mower-local-review"',
+            1,
+        )
+    return rendered
 
 
 def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
@@ -1984,6 +2038,7 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__DECISION_AUTHORITIES__": _yaml_scalar(
             str(entry.get("decision_authorities") or "")
         ),
+        "__DECISION_AUTHORITIES_CSV__": str(entry.get("decision_authorities") or ""),
         "__GITHUB_ACTIONS_WORKFLOWS__": str(entry.get("github_actions_workflows") or ""),
         "__LABEL_TOKEN_ENV__": str(entry.get("label_token_env") or ""),
         "__LANE_ID__": str(entry.get("lane_id") or ""),
@@ -2001,6 +2056,9 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         ),
         "__LOCAL_AUDIT_TOKEN_ENV_ASSIGNMENTS__": str(
             entry.get("local_audit_token_env_assignments") or ""
+        ),
+        "__LOCAL_AUDIT_RECOMPUTE_GATE_JOB__": str(
+            entry.get("local_audit_recompute_gate_job") or ""
         ),
         "__LANE_DISPLAY_NAME__": str(entry.get("lane_display_name") or ""),
         "__NEEDS_LABEL__": str(entry.get("needs_label") or ""),
@@ -2173,6 +2231,11 @@ def _materialize_generated_file(
         text = _render_stale_workflow_template(
             source.read_text(encoding="utf-8"),
             lane=str(entry.get("stale_lane") or "devin"),
+            local_audit_runner_enabled_var=str(
+                entry.get("local_audit_runner_enabled_var")
+                or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
+            ),
+            local_review_dispatch=bool(entry.get("local_review_dispatch")),
         )
     elif _workflow_template_needs_render(str(entry.get("source"))):
         text = _render_workflow_template(source.read_text(encoding="utf-8"), entry)
@@ -2877,6 +2940,7 @@ def render_init_plan(
                 local_audit_runner_enabled_var=owner_surface[
                     "local_audit_runner_enabled_var"
                 ],
+                gate_enabled=bool(merge_authority_lanes),
             )
         )
         request_entry = dict(generated_files[-1])
@@ -3059,6 +3123,7 @@ def render_init_plan(
         if not isinstance(hygiene, Mapping) or not hygiene:
             continue
         stale_path = str(hygiene["workflow"])
+        stale_lane = _trailer_lane_name(lane_id, lane)
         if stale_path not in generated_paths:
             generated_paths.add(stale_path)
             generated_files.append(
@@ -3067,7 +3132,14 @@ def render_init_plan(
                     "source": "shared-stale-label-template",
                     "copy_from": "templates/workflows/review-clear-stale.yml.j2",
                     "package_copy_from": "templates/workflows/review-clear-stale.yml.j2",
-                    "stale_lane": _trailer_lane_name(lane_id, lane),
+                    "stale_lane": stale_lane,
+                    "local_audit_runner_enabled_var": owner_surface[
+                        "local_audit_runner_enabled_var"
+                    ],
+                    "local_review_dispatch": (
+                        lane.get("driver") == "local_cli"
+                        and stale_lane in {"claude", "codex"}
+                    ),
                 }
             )
     for target, copy_from, source_name in OWNER_SURFACE_WORKFLOW_FILES:

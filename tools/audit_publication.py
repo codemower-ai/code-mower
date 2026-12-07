@@ -505,8 +505,9 @@ def publish(event, env, io, *, now=None):
     verify_run(run, repository, run_id=run_id)
     require(run["head_sha"] == env.get("GITHUB_SHA"), "wrong publishing run binding")
     verify_source(io, value, repository)
-    # The global workflow concurrency group serializes reservations. Successful
-    # receipt jobs are a second durable replay ledger even if a comment is deleted.
+    # The per-digest workflow concurrency group serializes reservations for the
+    # same artifact. Successful receipt jobs are a second durable replay ledger
+    # even if a comment is deleted.
     for earlier in recent_runs(io, value):
         if earlier.get("id", 0) < run["id"] and earlier.get("conclusion") == "success":
             proof = receipts(load_run(io, earlier["id"]))

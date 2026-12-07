@@ -58,7 +58,7 @@ jobs:
         lane: __LOCAL_AUDIT_LANES_JSON__
     concurrency:
       group: {% raw %}${{ github.workflow }}-${{ needs.prepare.outputs.pr_number }}-${{ needs.prepare.outputs.head_sha }}-${{ matrix.lane.lane }}{% endraw %}
-      cancel-in-progress: true
+      cancel-in-progress: false
     env:
       PR_NUMBER: {% raw %}${{ needs.prepare.outputs.pr_number }}{% endraw %}
       PR_HEAD_SHA: {% raw %}${{ needs.prepare.outputs.head_sha }}{% endraw %}
@@ -290,3 +290,4 @@ __LOCAL_AUDIT_TOKEN_ENV_ASSIGNMENTS__
           if [ "${upload_failed}" -ne 0 ]; then
             echo "::warning::Code Mower audit metadata upload failed; audit verdict remains authoritative."
           fi
+__LOCAL_AUDIT_RECOMPUTE_GATE_JOB__

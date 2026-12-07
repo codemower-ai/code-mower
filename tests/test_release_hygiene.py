@@ -1434,7 +1434,7 @@ exit 1
         self.assertIn("CODE_MOWER_GITHUB_ACTIONS_WORKFLOWS", trailer)
         self.assertIn("actions: write", trailer)
         self.assertIn("pull-requests: write", trailer)
-        self.assertIn("types: [created, edited]", trailer)
+        self.assertIn("types: [created, edited, deleted]", trailer)
         self.assertIn("gh workflow run code-mower-gate.yml", trailer)
         self.assertIn('gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"', trailer)
         self.assertIn("vars.__AUTHORS_ENV__", trailer)
@@ -1502,7 +1502,7 @@ exit 1
         self.assertIn("Reset pull request checkout path", local_audit)
         self.assertIn("${{ github.workflow }}-${{ needs.prepare.outputs.pr_number }}", local_audit)
         self.assertIn("${{ matrix.lane.lane }}", local_audit)
-        self.assertIn("cancel-in-progress: true", local_audit)
+        self.assertIn("cancel-in-progress: false", local_audit)
         self.assertIn("id: run_audit", local_audit)
         self.assertIn("audited=false", local_audit)
         self.assertIn("audited=true", local_audit)
@@ -3884,7 +3884,7 @@ jobs:
                 "github.event.pull_request.head.repo.full_name == github.repository",
             )
             self.assertNotIn("actions/checkout", fix_round)
-            self.assertIn("cancel-in-progress: true", local_cli_audit)
+            self.assertIn("cancel-in-progress: false", local_cli_audit)
             self.assertIn("name: audit (${{ matrix.lane.lane }})", local_cli_audit)
             self.assertIn("strategy:\n      fail-fast: false", local_cli_audit)
             self.assertIn("path: code-mower-support", local_cli_audit)
@@ -3982,7 +3982,7 @@ jobs:
                 "${{ matrix.lane.lane }}",
                 audit_job["concurrency"]["group"],
             )
-            self.assertTrue(audit_job["concurrency"]["cancel-in-progress"])
+            self.assertFalse(audit_job["concurrency"]["cancel-in-progress"])
             self.assertIn("lane", audit_job["strategy"]["matrix"])
             first_lane = audit_job["strategy"]["matrix"]["lane"][0]
             self.assertEqual(first_lane["audit_budget_usd"], "")
