@@ -1869,9 +1869,11 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
                     and "    needs: build-distributions\n" in workflow
                     and ("python -m build" in workflow if not candidate_workflow_used else (
                         "python scripts/release_candidate.py verify" in workflow
+                        and "python scripts/release_candidate.py resolve-run" in workflow
                         and "--require-candidate" in workflow
                         and "--name code-mower-candidate" in workflow
                         and "python -m build" not in workflow
+                        and "CODE_MOWER_CANDIDATE_RUN_ID" not in workflow
                         and "python scripts/release_candidate.py build" in candidate_workflow
                         and '[[ "$GITHUB_SHA" == "$SOURCE_SHA" ]]' in candidate_workflow
                         and '[[ "$GITHUB_RUN_ATTEMPT" == 1 ]]' in candidate_workflow
@@ -2186,22 +2188,17 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
             if action["id"] == "create-github-release":
                 action["required_env"] = [
                     "CANDIDATE_DIR",
-                    "CANDIDATE_RUN_ID",
                     "GITHUB_RELEASE_NOTES",
                 ]
                 action["command"] = (
-                    'test -n "$CANDIDATE_DIR" && test -n "$CANDIDATE_RUN_ID" && '
+                    'test -n "$CANDIDATE_DIR" && '
                     'test -n "$GITHUB_RELEASE_NOTES" && '
                     'gh variable set CODE_MOWER_TESTPYPI_PUBLISH --repo codemower-ai/code-mower --body false && '
                     'gh variable set CODE_MOWER_PYPI_PUBLISH --repo codemower-ai/code-mower --body false && '
-                    'gh variable set CODE_MOWER_CANDIDATE_RUN_ID --repo codemower-ai/code-mower '
-                    '--body "$CANDIDATE_RUN_ID" && '
                     'test "$(gh variable get CODE_MOWER_TESTPYPI_PUBLISH --repo codemower-ai/code-mower '
                     '--json value --jq .value)" = false && '
                     'test "$(gh variable get CODE_MOWER_PYPI_PUBLISH --repo codemower-ai/code-mower '
                     '--json value --jq .value)" = false && '
-                    'test "$(gh variable get CODE_MOWER_CANDIDATE_RUN_ID --repo codemower-ai/code-mower '
-                    '--json value --jq .value)" = "$CANDIDATE_RUN_ID" && '
                     f'! gh release view {release_tag} --repo codemower-ai/code-mower '
                     '>/dev/null 2>&1 && '
                     f'gh release create {release_tag} '

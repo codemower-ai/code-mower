@@ -31,6 +31,8 @@ MODULES = RELEASE.required_modules
 DOCS = tuple(Path(path).relative_to("docs").as_posix() for path in RELEASE.required_docs)
 REHEARSAL_SCHEMA = RELEASE.rehearsal_schema
 CANARY_EQUIVALENCE_SCHEMA = "code_mower.canary_candidate_equivalence.v1"
+CANDIDATE_WORKFLOW_PATH = ".github/workflows/release-candidate.yml"
+DEFAULT_REPOSITORY = "codemower-ai/code-mower"
 GRAPHIFY_CHECKS = (
     "graphify_doc_ref_excluded_reader_available",
     "graphify_ambiguity_only_partial_usable_complete_generation",
@@ -72,6 +74,107 @@ def digest(path):
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def _iter_workflow_runs(payload: object) -> list[dict]:
+    """Flatten single-page or gh api --paginate --slurp workflow-run payloads."""
+    if isinstance(payload, dict):
+        pages = [payload]
+    elif isinstance(payload, list):
+        pages = payload
+    else:
+        raise ValueError("workflow runs payload must be a JSON object or list of pages")
+    runs: list[dict] = []
+    for page in pages:
+        require(isinstance(page, dict), "workflow runs page must be a JSON object")
+        page_runs = page.get("workflow_runs")
+        require(isinstance(page_runs, list), "workflow runs page missing workflow_runs list")
+        for run in page_runs:
+            require(isinstance(run, dict), "workflow run entry must be a JSON object")
+            runs.append(run)
+    return runs
+
+
+def is_eligible_candidate_run(
+    run: dict,
+    source_sha: str,
+    *,
+    repository: str = DEFAULT_REPOSITORY,
+) -> bool:
+    """Return True only for an attempt-1 successful main candidate run for source_sha."""
+    if not isinstance(run, dict):
+        return False
+    repo = run.get("repository")
+    run_id = run.get("id")
+    run_attempt = run.get("run_attempt")
+    return (
+        isinstance(repo, dict)
+        and type(run_id) is int
+        and run_id > 0
+        and run.get("path") == CANDIDATE_WORKFLOW_PATH
+        and run.get("event") == "workflow_dispatch"
+        and run.get("head_branch") == "main"
+        and run.get("status") == "completed"
+        and run.get("conclusion") == "success"
+        and repo.get("full_name") == repository
+        and run.get("head_sha") == source_sha
+        and type(run_attempt) is int
+        and run_attempt == 1
+    )
+
+
+def resolve_candidate_run(
+    runs_payload: object,
+    source_sha: str,
+    *,
+    repository: str = DEFAULT_REPOSITORY,
+) -> dict:
+    """Derive the unique eligible attempt-1 candidate run for source_sha.
+
+    Stale prior-release runs (different head_sha), reruns (run_attempt != 1),
+    failed/incomplete runs, non-main branches, non-dispatch events, foreign
+    repositories, and other workflows are excluded. Zero matches or multiple
+    distinct eligible runs fail closed.
+    """
+    require(re.fullmatch(r"[0-9a-f]{40}", source_sha), "a full source SHA is required")
+    require(isinstance(repository, str) and bool(repository.strip()), "repository is required")
+    seen_ids: dict[int, tuple[object, object, object, object]] = {}
+    matches_by_id: dict[int, dict] = {}
+    for run in _iter_workflow_runs(runs_payload):
+        run_id = run.get("id")
+        if type(run_id) is int and run_id > 0:
+            fingerprint = (
+                run.get("head_sha"),
+                run.get("run_attempt"),
+                run.get("status"),
+                run.get("conclusion"),
+            )
+            if run_id in seen_ids:
+                require(
+                    seen_ids[run_id] == fingerprint,
+                    f"conflicting duplicate workflow run entry for {run_id}",
+                )
+            else:
+                seen_ids[run_id] = fingerprint
+        if not is_eligible_candidate_run(run, source_sha, repository=repository):
+            continue
+        matches_by_id.setdefault(run["id"], run)
+    require(
+        len(matches_by_id) > 0,
+        f"no eligible attempt-1 immutable candidate run found for {source_sha}",
+    )
+    require(
+        len(matches_by_id) == 1,
+        f"ambiguous immutable candidate runs for {source_sha}: {sorted(matches_by_id)}",
+    )
+    selected = next(iter(matches_by_id.values()))
+    return {
+        "candidate_run_id": selected["id"],
+        "source_sha": source_sha,
+        "repository": repository,
+        "workflow_path": CANDIDATE_WORKFLOW_PATH,
+        "run_attempt": selected["run_attempt"],
+    }
 
 
 def inspect(dist: Path):
@@ -259,9 +362,15 @@ def build(source: Path, dist: Path, sha: str, release_pr: int | None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("build", "verify", "compare-canary-surface"))
+    parser.add_argument(
+        "action",
+        choices=("build", "verify", "compare-canary-surface", "resolve-run"),
+    )
     parser.add_argument("--source", type=Path, default=Path.cwd())
-    parser.add_argument("--dist", type=Path, required=True)
+    parser.add_argument("--dist", type=Path)
+    parser.add_argument("--runs", type=Path)
+    parser.add_argument("--repo", default=DEFAULT_REPOSITORY)
+    parser.add_argument("--id-only", action="store_true")
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--prior-dist", type=Path)
     parser.add_argument("--prior-source-sha")
@@ -270,7 +379,15 @@ def main(argv=None):
     parser.add_argument("--require-candidate", action="store_true")
     args = parser.parse_args(argv)
     try:
-        if args.action == "build":
+        if args.action == "resolve-run":
+            require(args.runs is not None, "resolve-run requires --runs")
+            payload = json.loads(args.runs.resolve().read_text(encoding="utf-8"))
+            result = resolve_candidate_run(payload, args.source_sha, repository=args.repo)
+            if args.id_only:
+                print(result["candidate_run_id"])
+                return 0
+        elif args.action == "build":
+            require(args.dist is not None, "build requires --dist")
             if args.release_pr is not None:
                 # Do not let a local build assert that an unmerged PR is qualified.
                 require(args.release_pr > 0, "invalid release PR")
@@ -280,8 +397,10 @@ def main(argv=None):
                         "candidate must bind the release PR's actual merge SHA")
             result = build(args.source.resolve(), args.dist.resolve(), args.source_sha, args.release_pr)
         elif args.action == "verify":
+            require(args.dist is not None, "verify requires --dist")
             result = verify(args.dist.resolve(), args.source_sha, candidate=args.require_candidate)
         else:
+            require(args.dist is not None, "compare-canary-surface requires --dist")
             require(args.prior_dist is not None and args.prior_source_sha is not None,
                     "candidate comparison requires --prior-dist and --prior-source-sha")
             result = compare_canary_surface(
@@ -292,7 +411,7 @@ def main(argv=None):
                 args.report.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Candidate refused: {exc}\n")
-    if args.action == "compare-canary-surface":
+    if args.action in ("compare-canary-surface", "resolve-run"):
         output = result
     else:
         output = {key: result[key] for key in

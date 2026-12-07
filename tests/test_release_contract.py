@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -321,6 +323,7 @@ class WorkflowBindingTests(unittest.TestCase):
             validate()
             for field, bad in (("path", "other.yml"), ("event", "push"), ("head_branch", "other"),
                                ("head_sha", "b" * 40), ("run_attempt", 2), ("run_attempt", "1"),
+                               ("run_attempt", True),
                                ("status", "in_progress"), ("conclusion", "failure"),
                                ("repository", {"full_name": "someone/fork"})):
                 with self.subTest(field=field, bad=bad), patch.dict(run, {field: bad}):
@@ -359,6 +362,420 @@ class WorkflowBindingTests(unittest.TestCase):
         self.assertNotIn("--release-pr", commands)
         self.assertIn("release_rehearsal", jobs["package"]["needs"])
         self.assertIn('test "${{ needs.release_rehearsal.result }}" = "success"', jobs["package"]["steps"][0]["run"])
+
+    def test_release_workflow_never_reads_mutable_candidate_variable_and_keeps_publish_disabled_by_default(self):
+        raw = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("CODE_MOWER_CANDIDATE_RUN_ID", raw)
+        parsed = yaml.safe_load(raw)
+        self.assertEqual(
+            parsed["jobs"]["publish-testpypi"]["if"],
+            "${{ (github.event_name == 'workflow_dispatch' && inputs.publish_testpypi == true) "
+            "|| (github.event_name == 'release' && vars.CODE_MOWER_TESTPYPI_PUBLISH == 'true') }}",
+        )
+        self.assertEqual(
+            parsed["jobs"]["publish-pypi"]["if"],
+            "${{ (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true) "
+            "|| (github.event_name == 'release' && vars.CODE_MOWER_PYPI_PUBLISH == 'true') }}",
+        )
+        runbook = (ROOT / "docs/pypi-release.md").read_text(encoding="utf-8")
+        self.assertIn("## Release-Event Candidate Binding", runbook)
+        self.assertIn("scripts/release_candidate.py resolve-run", runbook)
+        self.assertIn("GitHub Release creation cannot race", runbook)
+
+    @staticmethod
+    def _build_verified_candidate_fixture(dist: Path, sha: str, release_pr: int = 42) -> None:
+        dist.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(dist / candidate.NAMES[0], "w") as archive:
+            archive.writestr(
+                f"code_mower-{candidate.VERSION}.dist-info/METADATA",
+                f"Name: code-mower\nVersion: {candidate.VERSION}\n"
+                "Requires-Dist: PyYAML>=6.0\nRequires-Dist: packaging>=23.2\n",
+            )
+            for module in candidate.MODULES:
+                archive.writestr("code_mower/" + module, b"synthetic")
+            for doc in candidate.DOCS:
+                archive.writestr(
+                    f"code_mower-{candidate.VERSION}.data/data/share/code-mower/docs/" + doc,
+                    b"synthetic",
+                )
+        with tarfile.open(dist / candidate.NAMES[1], "w:gz") as archive:
+            for path in (
+                ["src/code_mower/" + m for m in candidate.MODULES]
+                + ["docs/" + d for d in candidate.DOCS]
+            ):
+                info = tarfile.TarInfo(f"code_mower-{candidate.VERSION}/" + path)
+                info.size = 9
+                archive.addfile(info, io.BytesIO(b"synthetic"))
+        artifacts = {name: candidate.digest(dist / name) for name in candidate.NAMES}
+        manifest = {
+            "schema": candidate.SCHEMA,
+            "version": candidate.VERSION,
+            "source_sha": sha,
+            "kind": "candidate",
+            "release_pr": release_pr,
+            "artifacts": artifacts,
+            "inventory": candidate.inspect(dist),
+        }
+        (dist / "candidate.json").write_text(json.dumps(manifest), encoding="utf-8")
+        rehearsal_evidence = {
+            "schema": candidate.REHEARSAL_SCHEMA,
+            "status": "pass",
+            "source_sha": sha,
+            "artifact_sha256": artifacts[candidate.NAMES[0]],
+            "checks": list(candidate.REHEARSAL_CHECKS),
+        }
+        (dist / "rehearsal.json").write_text(json.dumps(rehearsal_evidence), encoding="utf-8")
+
+    @staticmethod
+    def _make_run(run_id: int, head_sha: str, **overrides) -> dict:
+        entry = {
+            "id": run_id,
+            "path": ".github/workflows/release-candidate.yml",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": head_sha,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "repository": {"full_name": "codemower-ai/code-mower"},
+        }
+        entry.update(overrides)
+        return entry
+
+    def _run_publish_step(
+        self,
+        *,
+        event_name: str,
+        source_sha: str,
+        input_candidate_run_id: str,
+        runs_pages: list[dict],
+        runs_by_id: dict[int, dict],
+        candidate_fixtures: dict[int, Path],
+        release_pr_sha: str,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], Path, list[list[str]]]:
+        temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_dir, True)
+        workspace = temp_dir / "workspace"
+        workspace.mkdir()
+        (workspace / "scripts").symlink_to(ROOT / "scripts")
+        runner_temp = temp_dir / "runner_temp"
+        runner_temp.mkdir()
+        bin_dir = temp_dir / "bin"
+        bin_dir.mkdir()
+        state_file = temp_dir / "gh_state.json"
+        log_file = temp_dir / "gh_calls.jsonl"
+        state_file.write_text(
+            json.dumps(
+                {
+                    "runs_pages": runs_pages,
+                    "runs_by_id": {str(k): v for k, v in runs_by_id.items()},
+                    "candidate_fixtures": {str(k): str(v) for k, v in candidate_fixtures.items()},
+                    "release_pr_sha": release_pr_sha,
+                    "source_sha": source_sha,
+                }
+            ),
+            encoding="utf-8",
+        )
+        python_shim = bin_dir / "python"
+        python_shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+        python_shim.chmod(python_shim.stat().st_mode | stat.S_IXUSR)
+
+        gh_stub = bin_dir / "gh"
+        gh_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, shutil, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "state = json.loads(Path(os.environ['GH_STUB_STATE']).read_text(encoding='utf-8'))\n"
+            "with Path(os.environ['GH_STUB_LOG']).open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "if args[:3] == ['api', '--paginate', '--slurp']:\n"
+            "    endpoint = args[3]\n"
+            "    expected = (\n"
+            "        'repos/codemower-ai/code-mower/actions/workflows/release-candidate.yml/runs'\n"
+            "        f'?head_sha={state[\"source_sha\"]}&event=workflow_dispatch&branch=main&status=success&per_page=100'\n"
+            "    )\n"
+            "    if endpoint != expected:\n"
+            "        sys.exit(f'unexpected runs endpoint: {endpoint}')\n"
+            "    print(json.dumps(state['runs_pages']))\n"
+            "elif args[:1] == ['api'] and len(args) == 2:\n"
+            "    prefix = 'repos/codemower-ai/code-mower/actions/runs/'\n"
+            "    if not args[1].startswith(prefix):\n"
+            "        sys.exit(f'unexpected api endpoint: {args[1]}')\n"
+            "    run_id = args[1][len(prefix):]\n"
+            "    if run_id not in state['runs_by_id']:\n"
+            "        sys.exit(f'unknown run id: {run_id}')\n"
+            "    print(json.dumps(state['runs_by_id'][run_id]))\n"
+            "elif args[:2] == ['run', 'download']:\n"
+            "    run_id = args[2]\n"
+            "    target = Path(args[args.index('--dir') + 1])\n"
+            "    src = Path(state['candidate_fixtures'][run_id])\n"
+            "    target.mkdir(parents=True, exist_ok=True)\n"
+            "    for item in src.iterdir():\n"
+            "        shutil.copy2(item, target / item.name)\n"
+            "elif args[:2] == ['pr', 'view']:\n"
+            "    print(json.dumps({'state': 'MERGED', 'mergeCommit': {'oid': state['release_pr_sha']}}))\n"
+            "else:\n"
+            "    sys.exit(f'unexpected gh invocation: {args}')\n",
+            encoding="utf-8",
+        )
+        gh_stub.chmod(gh_stub.stat().st_mode | stat.S_IXUSR)
+
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "PYTHONPATH": str(ROOT),
+            "GITHUB_REPOSITORY": "codemower-ai/code-mower",
+            "RUNNER_TEMP": str(runner_temp),
+            "GH_TOKEN": "synthetic-token",
+            "EVENT_NAME": event_name,
+            "INPUT_CANDIDATE_RUN_ID": input_candidate_run_id,
+            "SOURCE_SHA": source_sha,
+            "GH_STUB_STATE": str(state_file),
+            "GH_STUB_LOG": str(log_file),
+        }
+        if extra_env:
+            env.update(extra_env)
+        result = subprocess.run(
+            ["/bin/bash", "-c", self.publish],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        calls = (
+            [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            if log_file.exists()
+            else []
+        )
+        return result, workspace, calls
+
+    def test_release_event_consumes_exact_candidate_without_stale_variable_or_timing_window(self):
+        prior_sha = "1" * 40
+        target_sha = "2" * 40
+        stale_run = self._make_run(35679417608, prior_sha)
+        failed_run = self._make_run(40229873296, target_sha, conclusion="failure")
+        rerun_attempt2 = self._make_run(40229873295, target_sha, run_attempt=2)
+        target_run = self._make_run(40229873297, target_sha)
+
+        fixture_root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, fixture_root, True)
+        target_fixture = fixture_root / "target"
+        self._build_verified_candidate_fixture(target_fixture, target_sha, release_pr=1122)
+
+        # 1. Release event succeeds with exact release-specific candidate even when a stale
+        #    prior-release candidate exists in API results and in a stale env variable.
+        result, workspace, calls = self._run_publish_step(
+            event_name="release",
+            source_sha=target_sha,
+            input_candidate_run_id="",
+            runs_pages=[
+                {"workflow_runs": [stale_run, failed_run, rerun_attempt2]},
+                {"workflow_runs": [target_run]},
+            ],
+            runs_by_id={35679417608: stale_run, 40229873297: target_run},
+            candidate_fixtures={40229873297: target_fixture},
+            release_pr_sha=target_sha,
+            extra_env={"CODE_MOWER_CANDIDATE_RUN_ID": "35679417608"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            sorted(p.name for p in (workspace / "dist").iterdir()),
+            sorted(candidate.NAMES),
+        )
+        for name in candidate.NAMES:
+            self.assertEqual(
+                candidate.digest(workspace / "dist" / name),
+                candidate.digest(target_fixture / name),
+            )
+        download_calls = [c for c in calls if c[:2] == ["run", "download"]]
+        self.assertEqual(len(download_calls), 1)
+        self.assertEqual(download_calls[0][2], "40229873297")
+        self.assertFalse(any("35679417608" in arg for call in calls for arg in call))
+
+        # 2. Release event with ONLY a stale prior-release candidate fails closed before download.
+        result_stale, workspace_stale, calls_stale = self._run_publish_step(
+            event_name="release",
+            source_sha=target_sha,
+            input_candidate_run_id="",
+            runs_pages=[{"workflow_runs": [stale_run, failed_run, rerun_attempt2]}],
+            runs_by_id={35679417608: stale_run},
+            candidate_fixtures={},
+            release_pr_sha=target_sha,
+        )
+        self.assertNotEqual(result_stale.returncode, 0)
+        self.assertIn("no eligible attempt-1 immutable candidate run", result_stale.stderr)
+        self.assertFalse((workspace_stale / "dist").exists())
+        self.assertEqual([c for c in calls_stale if c[:2] == ["run", "download"]], [])
+
+        # 3. Release event with ambiguous multiple attempt-1 candidates for the same SHA fails closed.
+        duplicate_target_run = self._make_run(40229873299, target_sha)
+        result_ambig, workspace_ambig, calls_ambig = self._run_publish_step(
+            event_name="release",
+            source_sha=target_sha,
+            input_candidate_run_id="",
+            runs_pages=[{"workflow_runs": [target_run, duplicate_target_run]}],
+            runs_by_id={40229873297: target_run, 40229873299: duplicate_target_run},
+            candidate_fixtures={40229873297: target_fixture},
+            release_pr_sha=target_sha,
+        )
+        self.assertNotEqual(result_ambig.returncode, 0)
+        self.assertIn("ambiguous immutable candidate runs", result_ambig.stderr)
+        self.assertFalse((workspace_ambig / "dist").exists())
+        self.assertEqual([c for c in calls_ambig if c[:2] == ["run", "download"]], [])
+
+        # 4. Manual workflow_dispatch rejects a stale candidate_run_id before download.
+        result_dispatch_stale, _, calls_dispatch_stale = self._run_publish_step(
+            event_name="workflow_dispatch",
+            source_sha=target_sha,
+            input_candidate_run_id="35679417608",
+            runs_pages=[],
+            runs_by_id={35679417608: stale_run},
+            candidate_fixtures={},
+            release_pr_sha=target_sha,
+        )
+        self.assertNotEqual(result_dispatch_stale.returncode, 0)
+        self.assertEqual([c for c in calls_dispatch_stale if c[:2] == ["run", "download"]], [])
+
+        # 5. Manual workflow_dispatch without candidate_run_id fails closed before any gh call.
+        result_dispatch_empty, _, calls_dispatch_empty = self._run_publish_step(
+            event_name="workflow_dispatch",
+            source_sha=target_sha,
+            input_candidate_run_id="",
+            runs_pages=[{"workflow_runs": [target_run]}],
+            runs_by_id={40229873297: target_run},
+            candidate_fixtures={40229873297: target_fixture},
+            release_pr_sha=target_sha,
+        )
+        self.assertNotEqual(result_dispatch_empty.returncode, 0)
+        self.assertEqual(calls_dispatch_empty, [])
+
+        # 6. Manual workflow_dispatch with explicit valid candidate_run_id consumes it directly.
+        result_dispatch_ok, workspace_dispatch_ok, calls_dispatch_ok = self._run_publish_step(
+            event_name="workflow_dispatch",
+            source_sha=target_sha,
+            input_candidate_run_id="40229873297",
+            runs_pages=[],
+            runs_by_id={40229873297: target_run},
+            candidate_fixtures={40229873297: target_fixture},
+            release_pr_sha=target_sha,
+        )
+        self.assertEqual(result_dispatch_ok.returncode, 0, result_dispatch_ok.stderr)
+        self.assertEqual(
+            sorted(p.name for p in (workspace_dispatch_ok / "dist").iterdir()),
+            sorted(candidate.NAMES),
+        )
+        self.assertEqual([c for c in calls_dispatch_ok if c[:2] == ["api", "--paginate"]], [])
+
+
+class CandidateRunResolutionTests(unittest.TestCase):
+    @staticmethod
+    def _run(run_id: int, head_sha: str = SHA, **overrides) -> dict:
+        row = {
+            "id": run_id,
+            "path": ".github/workflows/release-candidate.yml",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": head_sha,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "repository": {"full_name": "codemower-ai/code-mower"},
+        }
+        row.update(overrides)
+        return row
+
+    def test_selects_unique_attempt_1_candidate_ignoring_stale_and_invalid_runs(self):
+        prior_sha = "b" * 40
+        pages = [
+            {
+                "workflow_runs": [
+                    self._run(101, head_sha=prior_sha),
+                    self._run(102, run_attempt=2),
+                    self._run(103, run_attempt=True),
+                    self._run(104, conclusion="failure"),
+                    self._run(105, status="in_progress"),
+                    self._run(106, head_branch="release-branch"),
+                    self._run(107, event="push"),
+                    self._run(108, path=".github/workflows/other.yml"),
+                    self._run(109, repository={"full_name": "someone/fork"}),
+                    self._run(True),
+                ]
+            },
+            {
+                "workflow_runs": [
+                    self._run(202, head_sha=SHA),
+                    # Identical duplicate across page boundary deduplicates cleanly.
+                    self._run(202, head_sha=SHA),
+                ]
+            },
+        ]
+        resolved = candidate.resolve_candidate_run(pages, SHA)
+        self.assertEqual(resolved["candidate_run_id"], 202)
+        self.assertEqual(resolved["source_sha"], SHA)
+        self.assertEqual(resolved["run_attempt"], 1)
+
+    def test_rejects_stale_only_ambiguous_conflicting_duplicate_and_bad_sha(self):
+        with self.assertRaisesRegex(ValueError, "no eligible attempt-1"):
+            candidate.resolve_candidate_run({"workflow_runs": [self._run(101, head_sha="b" * 40)]}, SHA)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            candidate.resolve_candidate_run({"workflow_runs": [self._run(201), self._run(202)]}, SHA)
+        with self.assertRaisesRegex(ValueError, "conflicting duplicate"):
+            candidate.resolve_candidate_run(
+                [
+                    {"workflow_runs": [self._run(201, run_attempt=1)]},
+                    {"workflow_runs": [self._run(201, run_attempt=2)]},
+                ],
+                SHA,
+            )
+        with self.assertRaisesRegex(ValueError, "full source SHA"):
+            candidate.resolve_candidate_run({"workflow_runs": [self._run(201)]}, "not-a-sha")
+
+    def test_cli_resolve_run_prints_id_only_and_fails_closed_on_stale_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_path = Path(tmp) / "runs.json"
+            runs_path.write_text(
+                json.dumps([{"workflow_runs": [self._run(101, head_sha="b" * 40), self._run(202)]}]),
+                encoding="utf-8",
+            )
+            ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/release_candidate.py"),
+                    "resolve-run",
+                    "--runs",
+                    str(runs_path),
+                    "--source-sha",
+                    SHA,
+                    "--id-only",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout.strip(), "202")
+
+            runs_path.write_text(
+                json.dumps([{"workflow_runs": [self._run(101, head_sha="b" * 40)]}]),
+                encoding="utf-8",
+            )
+            bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/release_candidate.py"),
+                    "resolve-run",
+                    "--runs",
+                    str(runs_path),
+                    "--source-sha",
+                    SHA,
+                    "--id-only",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("Candidate refused", bad.stderr)
 
 
 class OfflineGuardTests(unittest.TestCase):
@@ -567,6 +984,7 @@ class ReleaseContractTests(unittest.TestCase):
             (candidate_path, None),
             (candidate_path, '[[ "$GITHUB_SHA" == "$SOURCE_SHA" ]]'),
             (candidate_path, '[[ "$GITHUB_RUN_ATTEMPT" == 1 ]]'),
+            (publication_path, "python scripts/release_candidate.py resolve-run"),
             (publication_path, "assert run['head_sha'] == os.environ['SOURCE_SHA']"),
             (publication_path, "assert run['run_attempt'] == 1"),
             (publication_path, "verify_rehearsal(Path('candidate'), candidate)"),
@@ -578,6 +996,22 @@ class ReleaseContractTests(unittest.TestCase):
                 checks = release_readiness.render_release_readiness(ROOT)["checks"]
             check = next(c for c in checks if c["id"] == "distribution-build-and-verify")
             self.assertEqual(check["status"], "fail")
+
+        def inject_mutable_var(selected):
+            text = original(selected)
+            return (
+                text.replace(
+                    "INPUT_CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}",
+                    "CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id || vars.CODE_MOWER_CANDIDATE_RUN_ID }}",
+                )
+                if selected == publication_path
+                else text
+            )
+
+        with patch.object(release_readiness, "_read_text_if_exists", side_effect=inject_mutable_var):
+            checks = release_readiness.render_release_readiness(ROOT)["checks"]
+        check = next(c for c in checks if c["id"] == "distribution-build-and-verify")
+        self.assertEqual(check["status"], "fail")
 
     def test_historical_v14_records_are_unchanged(self):
         # Recorded from the parent release-prep baseline. No Git history needed in sdist tests.

@@ -102,6 +102,12 @@ substitute v1.6.1: its candidate-before-tag procedure is in the current runbook.
 
 - GitHub Release workflow retrieves and verifies the qualified candidate on
   every published release; it does not rebuild the distributions.
+- Release-event runs (`on: release: types: [published]`) automatically derive
+  the unique attempt-1 successful `release-candidate.yml` run for the
+  validated release commit SHA via `scripts/release_candidate.py resolve-run`
+  instead of reading a mutable cross-release repository variable. Manual
+  `workflow_dispatch` runs continue to require explicit `expected_sha` and
+  `candidate_run_id` inputs.
 - The release workflow downloads the uploaded distributions and runs
   `twine check` before any optional PyPI publish job can start.
 - TestPyPI publishing is gated behind the `testpypi` GitHub environment.
@@ -115,6 +121,27 @@ substitute v1.6.1: its candidate-before-tag procedure is in the current runbook.
 - Trusted publishing is configured for TestPyPI and production PyPI.
 - GitHub-tag install remains a fallback for release debugging, not the primary
   early-adopter path.
+
+## Release-Event Candidate Binding
+
+GitHub Release creation cannot race a repository variable update because the
+`release` event workflow never reads a cross-release candidate variable:
+
+1. `release-identity` checks out the published tag, resolves it to its exact
+   40-character commit SHA, validates the immutable public release text, and
+   exports `resolved-sha`.
+2. `build-distributions` queries `release-candidate.yml` runs for that exact
+   `head_sha` on `main` (`workflow_dispatch`, `status=success`) with full
+   pagination and runs `scripts/release_candidate.py resolve-run` to require
+   exactly one eligible attempt-1 run in `codemower-ai/code-mower`.
+3. Stale prior-release candidates (different `head_sha`), attempt-2+ reruns,
+   failed/incomplete runs, non-`main` runs, foreign repositories, zero
+   matches, and ambiguous multiple attempt-1 matches for the same SHA all fail
+   closed before any artifact download or upload.
+4. Before creating the GitHub Release, operators only need the release's
+   attempt-1 immutable candidate to exist and `CODE_MOWER_TESTPYPI_PUBLISH` /
+   `CODE_MOWER_PYPI_PUBLISH` to remain `false` (disabled by default). No
+   candidate-run repository variable update or cleanup is required.
 
 ## One-Time TestPyPI Setup
 

@@ -8353,7 +8353,7 @@ def main():
         self.assertIs(actions["testpypi-source-exclusive-qualification"]["optional"], True)
         self.assertTrue(actions["publish-testpypi-candidate"]["title"].startswith("Optional:"))
         release = commands["create-github-release"]
-        self.assertIn("CODE_MOWER_CANDIDATE_RUN_ID", release)
+        self.assertNotIn("CODE_MOWER_CANDIDATE_RUN_ID", release)
         self.assertIn("CODE_MOWER_TESTPYPI_PUBLISH", release)
         self.assertIn("CODE_MOWER_PYPI_PUBLISH", release)
         self.assertIn('--title "Code Mower v1.6.1"', release)
@@ -8361,7 +8361,7 @@ def main():
         self.assertIn('$CANDIDATE_DIR/code_mower-1.6.1-py3-none-any.whl', release)
         self.assertEqual(
             actions["create-github-release"]["required_env"],
-            ["CANDIDATE_DIR", "CANDIDATE_RUN_ID", "GITHUB_RELEASE_NOTES"],
+            ["CANDIDATE_DIR", "GITHUB_RELEASE_NOTES"],
         )
         self.assertEqual(
             check_ids["package-index-rehearsal-docs"]["status"], "pass"
