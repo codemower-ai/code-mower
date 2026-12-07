@@ -17,7 +17,7 @@ from . import builder_lineage, session_lease, slack_contract
 from .context_store import ContextStore
 from .devin_work_orders import DevinWorkOrders, PacketContext, WorkOrder
 from .remote_session import public_projection
-from .role_eligibility import decide_role, require_role
+from .role_eligibility import decide_role, require_role, role_policy
 from .session import build_session
 from .supervisor_contract import SCHEMA, SupervisorError, digest, validate as validate_v1
 from . import supervisor_contract_v2 as v2
@@ -262,9 +262,15 @@ class Supervisor:
             raise SupervisorError("binding_mismatch")
         if self.runner not in task.registered_runners:
             raise SupervisorError("not_registered")
-        # Initial maintained supervisor runtime is Codex. Selecting hosted Devin
-        # as a builder transport never promotes it to orchestrator.
-        if self.runtime.product != "codex":
+        # Maintained supervisor runtimes are Codex and owner-directed Antigravity.
+        # An explicit owner_override in repository role_policy may also admit a
+        # capable orchestrator runtime; selecting a builder transport alone never
+        # promotes a provider to orchestrator.
+        runtime_policy = role_policy(task.config).get(self.runtime.product, {}).get("orchestrator", {})
+        if (
+            self.runtime.product not in {"codex", "antigravity"}
+            and runtime_policy.get("owner_override") is not True
+        ):
             raise SupervisorError("supervisor_unqualified")
         try:
             intent = slack_contract.normalize(task.slack_request, task.slack_policy, verified=True,

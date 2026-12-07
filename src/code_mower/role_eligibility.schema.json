@@ -73,6 +73,7 @@
       "enum": [
         "repository_policy",
         "qualified",
+        "owner_override",
         "not_required",
         "missing",
         "stale"

@@ -84,8 +84,11 @@ orchestration authority. The same role check applies to `--dry-run` and
 not let an ineligible host claim the orchestrator role. Use a qualified host to
 render the read-only brief. The agent supplies its own
 identity; the user does not have to choose the orchestrator every time.
-Wrappers can set `CODE_MOWER_HOST` instead. A plain shell with no host context
-requires an explicit host rather than guessing from installed CLIs.
+Wrappers can set `CODE_MOWER_HOST` instead, and an active Antigravity host
+environment (`ANTIGRAVITY_AGENT` set to a truthy value) automatically resolves
+to `--host antigravity` when `--host` and `CODE_MOWER_HOST` are unset. A plain
+shell with no host context requires an explicit host rather than guessing from
+installed CLIs.
 
 Omit `--with` to reuse the repository's saved participants, or Claude + Codex
 when no selection has been saved. An orchestrator can coordinate participants
@@ -164,7 +167,7 @@ different participant; review lanes then exclude that builder. `--output`
 accepts a repository-relative path only.
 
 The command rechecks the session lease and trusted context policy, authorizes
-the calling Claude, Codex, or Devin host, fetches through the existing bounded provider
+the calling Claude, Codex, Devin, or Antigravity host, fetches through the existing bounded provider
 contract, drafts through the existing work-order contract, and saves only a
 request hash plus opaque packet and work-order references in private session
 state. Its output does not contain the work-item identity, query, connection,

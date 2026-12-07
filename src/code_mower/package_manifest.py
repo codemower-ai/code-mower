@@ -398,6 +398,7 @@ PACKAGE_FILES = (
     ("src/code_mower/supervisor_contract_v2.py", "src/code_mower/supervisor_contract_v2.py", "core"),
     ("src/code_mower/supervisor_contract_v2.schema.json", "src/code_mower/supervisor_contract_v2.schema.json", "schema"),
     ("src/code_mower/supervisor_contract_v2.fixtures.json", "src/code_mower/supervisor_contract_v2.fixtures.json", "template"),
+    ("src/code_mower/supervisor_antigravity.py", "src/code_mower/supervisor_antigravity.py", "core"),
     ("src/code_mower/supervisor_codex.py", "src/code_mower/supervisor_codex.py", "core"),
     ("src/code_mower/supervisor_contract.py", "src/code_mower/supervisor_contract.py", "core"),
     ("src/code_mower/supervisor_contract.schema.json", "src/code_mower/supervisor_contract.schema.json", "schema"),

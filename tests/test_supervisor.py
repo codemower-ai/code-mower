@@ -19,6 +19,7 @@ from code_mower import builder_lineage, session, session_lease
 from code_mower.context_store import ContextStore
 from code_mower.devin_sessions import Session
 from code_mower.supervisor import AuthorizedTask, HostedBuilder, Supervisor
+from code_mower.supervisor_antigravity import AntigravityRuntime
 from code_mower.supervisor_codex import CodexRuntime
 from code_mower.supervisor_contract import SupervisorError, decode, public_status, schema, validate
 from test_devin_work_orders import CANARY, HEAD, WorkOrderCase
@@ -577,12 +578,127 @@ raise SystemExit(1)
         self.assertFalse(runtime.root.exists())
 
 
+class AntigravityRuntimeTests(SupervisorCase):
+    def setUp(self):
+        super().setUp()
+        saved = session.build_session(
+            repo=self.order.repository,
+            host="antigravity",
+            selected=("claude", "codex", "devin_api_v3", "antigravity"),
+            config=self.service.role_config,
+        )
+        saved["id"] = "session_example"
+        session_lease.acquire_lease(
+            root=self.checkout, repo=self.order.repository, orchestrator="antigravity",
+            session_id=saved["id"], force=True, now=datetime.fromtimestamp(self.now, timezone.utc),
+        )
+        self.task = replace(self.task, session=saved)
+        self.queue.task = self.task
+
+    def test_owner_override_admits_capable_supervisor_runtime_and_still_respects_enabled_false(self):
+        saved = session.build_session(
+            repo=self.order.repository,
+            host="claude",
+            selected=("claude", "codex", "devin_api_v3"),
+            config=self.service.role_config,
+        )
+        saved["id"] = "session_example"
+        session_lease.acquire_lease(
+            root=self.checkout, repo=self.order.repository, orchestrator="claude",
+            session_id=saved["id"], force=True, now=datetime.fromtimestamp(self.now, timezone.utc),
+        )
+        self.agent.product = "claude"
+        self.queue.task = replace(self.task, session=saved)
+        # Without owner_override, claude is not in the default maintained supervisor set.
+        self.assertEqual(self.supervisor.admit(self.admission)["status"]["reason"], "supervisor_unqualified")
+        # With explicit owner_override, claude is admitted; enabled: false still denies.
+        override_cfg = self.service.role_config | {"role_policy": {"claude": {"orchestrator": {"owner_override": True}}}}
+        self.queue.task = replace(self.task, session=saved, config=override_cfg)
+        self.assertIsNotNone(self.supervisor.admit(self.admission)["claim"])
+        denied_cfg = self.service.role_config | {
+            "role_policy": {"claude": {"orchestrator": {"enabled": False, "owner_override": True}}}
+        }
+        self.queue.task = replace(self.task, session=saved, config=denied_cfg)
+        self.assertEqual(self.supervisor.admit(self.admission)["status"]["reason"], "supervisor_unqualified")
+
+    def runtime(self, code, **kwargs):
+        executable = self.root / "agy"
+        executable.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " -c " + shlex.quote(code) + ' "$@"\n')
+        executable.chmod(0o700)
+        return AntigravityRuntime(
+            executable=executable,
+            private_root=self.root / "runtime",
+            model="gemini-3-pro",
+            environment=kwargs.pop("environment", {"PATH": os.defpath, "GEMINI_API_KEY": "should-be-stripped"}),
+            **kwargs,
+        )
+
+    def test_real_local_process_path_drives_synthetic_builder_and_review_interface(self):
+        code = '''import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert '--print' in args and '--sandbox' in args and '--disable-slash-commands' in args
+assert args[args.index('--mode') + 1] == 'plan'
+assert args[args.index('--output-format') + 1] == 'json'
+assert 'GEMINI_API_KEY' not in os.environ
+payload = json.loads(sys.stdin.read().split('\\n', 1)[1])
+r = payload['request']
+s = r['status']
+action = {'admit': 'accept', 'renew': 'accept', 'handoff': 'dispatch'}.get(r['phase'])
+if action is None:
+    action = 'review' if s['review'] == 'not_requested' else 'complete'
+reply = dict(schema='code_mower.supervisor_decision.v1', binding=r['binding'],
+    generation=r['generation'], scope_digest=r['scope_digest'], decision=action,
+    builder_acu=5, reviewer='claude')
+schema = json.loads(Path(args[args.index('--json-schema') + 1]).read_text())
+assert set(reply) == set(schema['required'])
+for name in ('input', 'schema', 'log', 'cli_log'):
+    assert os.stat(name).st_mode & 0o077 == 0
+print(json.dumps({'structured_output': reply}))
+'''
+        self.supervisor.runtime = self.runtime(code)
+        claim = self.started()
+        self.complete()
+        self.assertEqual(self.result(claim)["status"]["state"], "reviewing")
+        self.reviews.review = self.reviews.gate = "passed"
+        self.assertEqual(self.result(claim)["status"]["state"], "complete")
+        self.assertEqual(len(self.reviews.requests), 1)
+        self.assertEqual(list((self.root / "runtime").glob("decision-*")), [])
+
+    def test_ambient_home_requires_explicit_opt_in_when_env_omitted(self):
+        executable = self.root / "agy"
+        executable.write_text("#!/bin/sh\nexit 1\n")
+        executable.chmod(0o700)
+        with self.assertRaisesRegex(SupervisorError, "supervisor_unavailable"):
+            AntigravityRuntime(executable=executable, private_root=self.root / "runtime", model="gemini-3-pro")
+        opted_in = AntigravityRuntime(
+            executable=executable, private_root=self.root / "runtime", model="gemini-3-pro", allow_ambient_home=True,
+        )
+        self.assertTrue(opted_in.allow_ambient_home)
+
+    def test_timeout_bad_response_and_process_error_fail_closed_and_clean_up(self):
+        for code in ("import time; time.sleep(5)", "print('private output')", "raise SystemExit(1)"):
+            with self.subTest(code=code):
+                runtime = self.runtime(code)
+                with self.assertRaisesRegex(SupervisorError, "supervisor_unavailable"):
+                    runtime.decide(self.task, {}, timeout=1)
+                self.assertEqual(list((self.root / "runtime").glob("decision-*")), [])
+
+    def test_runtime_state_must_be_private_and_outside_git(self):
+        runtime = self.runtime("raise SystemExit(1)")
+        runtime.root = self.checkout / "runtime"
+        with self.assertRaises(SupervisorError):
+            runtime.decide(self.task, {}, timeout=1)
+        self.assertFalse(runtime.root.exists())
+
+
 class ContractTests(unittest.TestCase):
     def test_materialized_package_contains_runtime_contract_and_consumer_fixtures(self):
         from code_mower.package_manifest import PACKAGE_FILES
         targets = {target for _, target, _ in PACKAGE_FILES}
-        for target in ("supervisor.py", "supervisor_codex.py", "supervisor_contract.py",
-                       "supervisor_contract.schema.json", "supervisor_contract.fixtures.json"):
+        for target in ("supervisor.py", "supervisor_antigravity.py", "supervisor_codex.py",
+                       "supervisor_contract.py", "supervisor_contract.schema.json",
+                       "supervisor_contract.fixtures.json"):
             self.assertIn("src/code_mower/" + target, targets)
         self.assertIn("docs/supervisor-contract.md", targets)
 

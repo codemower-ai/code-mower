@@ -30,7 +30,7 @@ class ContextDeliveryTests(unittest.TestCase):
         self.store = ContextStore(Path(tmp.name).resolve() / 'private', vault=MemoryVault())
         self.backend = RetrievalBackend()
         self.head = 'a' * 40
-        self.recipients = [f'{host}:{role}' for host in ('claude', 'codex', 'devin')
+        self.recipients = [f'{host}:{role}' for host in ('claude', 'codex', 'devin', 'antigravity')
                            for role in ('orchestrator', 'builder', 'reviewer')]
         connect(self.store, 'example', {'principal': 'one@example.invalid', 'workspace': 'example',
                 'repositories': ['owner/repo'], 'recipients': self.recipients}, backend=self.backend)
@@ -48,9 +48,16 @@ class ContextDeliveryTests(unittest.TestCase):
         return deliver(self.store, current['revision'], repository='owner/repo', pr=42, head=self.head,
                        recipient=recipient, current=current, backend=self.backend, **kwargs)
 
-    def test_devin_roles_are_supported_recipients(self):
-        self.assertEqual(SUPPORTED_HOSTS, ('claude', 'codex', 'devin'))
+    def test_devin_and_antigravity_roles_are_supported_recipients(self):
+        self.assertEqual(SUPPORTED_HOSTS, ('claude', 'codex', 'devin', 'antigravity'))
         self.assertEqual(SUPPORTED_RECIPIENTS, frozenset(self.recipients))
+        current = self.attach('antigravity')
+        verdict = public_verdict(
+            current, provider='Antigravity', head=self.head, verdict='PASS',
+            counts=(0, 0, 0, 0), trailer='<!-- ANTIGRAVITY_CLI_AUDIT_STATE: antigravity-cli-audit-done -->',
+            merge_authority=False,
+        )
+        self.assertIn('Antigravity Audit: PASS', verdict)
 
     def test_every_host_delivers_identical_evidence_to_builder_and_reviewer(self):
         for host in SUPPORTED_HOSTS:
@@ -246,7 +253,7 @@ class GraphDeliveryBindingTests(unittest.TestCase):
             indexer=graph_fixtures.indexer(graph_fixtures.graph_document()), root=private,
         )
         self.store = ContextStore(private, vault=MemoryVault())
-        self.recipients = [f'{host}:{role}' for host in ('claude', 'codex', 'devin')
+        self.recipients = [f'{host}:{role}' for host in ('claude', 'codex', 'devin', 'antigravity')
                            for role in ('orchestrator', 'builder', 'reviewer')]
         graph_connection.connect(self.store, 'local-graph', {
             'repository_root': str(self.repository), 'repositories': ['owner/repo'],
@@ -301,7 +308,7 @@ class GraphAttachmentBindingTests(unittest.TestCase):
             indexer=graph_fixtures.indexer(graph_fixtures.graph_document()), root=private,
         )
         self.store = ContextStore(private, vault=MemoryVault())
-        self.recipients = [f'{host}:{role}' for host in ('claude', 'codex', 'devin')
+        self.recipients = [f'{host}:{role}' for host in ('claude', 'codex', 'devin', 'antigravity')
                            for role in ('orchestrator', 'builder', 'reviewer')]
         graph_connection.connect(self.store, 'local-graph', {
             'repository_root': str(self.repository), 'repositories': ['owner/repo'],

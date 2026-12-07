@@ -7,6 +7,21 @@ later entries are regular releases.
 
 ## Unreleased
 
+- Support Antigravity as a first-class owner-directed orchestrator:
+  - Add `antigravity` to guided private context hosts/recipients (`context_delivery`,
+    `context_prepare`, `context_guided`, `context_command`).
+  - Support explicit `role_policy.<product>.<role>.owner_override: true` (reported
+    transparently as `qualification: "owner_override"` while preserving `enabled: false`,
+    transport capability, and bounded-work enforcement) and add the maintained
+    `antigravity-orchestrator-v1` qualification record.
+  - Add the headless/service-mode `supervisor_antigravity.AntigravityRuntime`
+    adapter (`agy --print --sandbox --mode plan --json-schema`) and admit
+    Antigravity and owner-overridden capable orchestrators in `Supervisor`.
+  - Auto-detect `antigravity` in `session start` and `context attach` when
+    `ANTIGRAVITY_AGENT` is truthy and `--host`/`CODE_MOWER_HOST` are unset.
+  - Add `antigravity` to `builder_identity` (labels, branch prefixes, trailers),
+    set `Participant("antigravity").builder_lane = "antigravity"`, and update
+    canonical provider/session/qualification documentation.
 - Default the generated gate-health workflow to an hourly schedule
   (`owner_surface.gate_health_cron: "7 * * * *"`) instead of every 15 minutes.
   On private repositories each run bills a full hosted minute, so the old

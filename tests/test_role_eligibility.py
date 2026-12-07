@@ -126,9 +126,50 @@ class RoleDecisionTests(unittest.TestCase):
             self.assertEqual(decision["reason"], "qualification_missing")
 
     def test_policy_cannot_contain_self_attested_evidence(self):
-        for value in (True, {"qualified": True}, {"verified": True}, {"qualification": "private value"}):
+        for value in (
+            True,
+            {"qualified": True},
+            {"verified": True},
+            {"qualification": "private value"},
+            {"owner_override": "yes"},
+            {"owner_override": True, "qualification": "antigravity-orchestrator-v1"},
+        ):
             with self.subTest(value=value), self.assertRaises(config.ConfigError):
                 roles.role_policy({"role_policy": {"devin": {"orchestrator": value}}})
+
+    def test_owner_override_admits_capable_roles_transparently_without_claiming_qualified(self):
+        override = {"role_policy": {"devin": {"orchestrator": {"enabled": True, "owner_override": True}}}}
+        admitted = roles.decide_role("devin", "orchestrator", transport="devin_cli", config=override, runtime="ready")
+        self.assertEqual((admitted["status"], admitted["qualification"], admitted["reason"]),
+                         ("eligible", "owner_override", "ready"))
+        roles.require_role(admitted, execution=True)
+
+        # enabled: false always wins over owner_override.
+        denied = roles.decide_role(
+            "devin", "orchestrator", transport="devin_cli", runtime="ready",
+            config={"role_policy": {"devin": {"orchestrator": {"enabled": False, "owner_override": True}}}},
+        )
+        self.assertEqual((denied["status"], denied["reason"]), ("ineligible", "policy_denied"))
+
+        # owner_override cannot bypass an incapable transport or review-only product.
+        for product, role, transport in (
+            ("devin", "orchestrator", "devin_api_v3"),
+            ("gitar", "orchestrator", None),
+        ):
+            with self.subTest(product=product, role=role, transport=transport):
+                incapable = roles.decide_role(
+                    product, role, transport=transport, runtime="ready",
+                    config={"role_policy": {product: {role: {"enabled": True, "owner_override": True}}}},
+                )
+                self.assertEqual((incapable["status"], incapable["reason"]), ("ineligible", "capability_unavailable"))
+
+        # Maintained antigravity orchestrator qualification record is selectable explicitly.
+        pinned = roles.decide_role(
+            "antigravity", "orchestrator", runtime="ready",
+            config={"role_policy": {"antigravity": {"orchestrator": {"qualification": "antigravity-orchestrator-v1"}}}},
+        )
+        self.assertEqual((pinned["status"], pinned["qualification"], pinned["reason"]),
+                         ("eligible", "qualified", "ready"))
 
     def test_closed_schema_covers_every_returned_decision(self):
         schema = json.loads((ROOT / "src/code_mower/role_eligibility.schema.json").read_text())
@@ -141,6 +182,11 @@ class RoleDecisionTests(unittest.TestCase):
                 for key, value in decision.items():
                     rule = schema["properties"][key]
                     self.assertIn(value, rule.get("enum", [rule.get("const")]))
+        overridden = roles.decide_role(
+            "devin", "orchestrator", transport="devin_cli", runtime="ready",
+            config={"role_policy": {"devin": {"orchestrator": {"owner_override": True}}}},
+        )
+        self.assertIn(overridden["qualification"], schema["properties"]["qualification"]["enum"])
 
 
 class SessionRoleAdmissionTests(unittest.TestCase):

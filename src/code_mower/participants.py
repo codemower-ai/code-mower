@@ -41,7 +41,7 @@ PARTICIPANTS = {
         Participant("devin", "Devin", "devin_cli", "devin", note="transport capabilities and readiness are separate from review authority"),
         Participant("cursor", "Cursor", builder_lane="cursor", note="Bugbot is a separate optional reviewer"),
         Participant("grok-bot", "Grok Bot", note="agent handoff; no dedicated automatic builder/reviewer transport"),
-        Participant("antigravity", "Antigravity", "antigravity_cli", note="CLI review; building uses an agent handoff"),
+        Participant("antigravity", "Antigravity", "antigravity_cli", "antigravity", note="CLI review and owner-authorized orchestration; building uses an agent handoff"),
         Participant("muse", "Muse", "muse_cli", note="CLI review; building uses an agent handoff"),
         Participant("gitar", "Gitar", "gitar", orchestrator=False, builder=False, note="optional SaaS reviewer"),
         Participant("cursor-bugbot", "Cursor Bugbot", "cursor_bugbot", orchestrator=False, builder=False, note="optional SaaS reviewer"),

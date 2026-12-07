@@ -14,10 +14,10 @@ from .context_packets import _handle, _index, load_authorized
 
 SCHEMA = "code_mower.contextDelivery.v1"
 MAX_DELIVERY_BYTES = 80_000
-SUPPORTED_HOSTS = ("claude", "codex", "devin")
+SUPPORTED_HOSTS = ("claude", "codex", "devin", "antigravity")
 SUPPORTED_ROLES = ("orchestrator", "builder", "reviewer")
 SUPPORTED_RECIPIENTS = frozenset(f"{host}:{role}" for host in SUPPORTED_HOSTS for role in SUPPORTED_ROLES)
-SUPPORTED_PROVIDERS = ("Claude", "Codex", "Devin")
+SUPPORTED_PROVIDERS = ("Claude", "Codex", "Devin", "Antigravity")
 
 
 def render_evidence(packet: ValidatedPacket, revision: str) -> str:

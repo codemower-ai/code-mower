@@ -36,6 +36,24 @@ from .role_eligibility import decide_role, require_role
 
 
 DEFAULT_STATE_DIR = session_current.DEFAULT_STATE_DIR
+_TRUTHY_ENV_FALSE = frozenset({"", "0", "false", "no", "off"})
+
+
+def detect_host_from_env(environ: Mapping[str, str] | None = None) -> str | None:
+    """Resolve calling agent host from explicit env vars without probing CLIs.
+
+    ``CODE_MOWER_HOST`` always wins when set. Otherwise an active Antigravity
+    host environment (``ANTIGRAVITY_AGENT`` set to a truthy value) identifies
+    ``antigravity``. Plain shells return ``None`` and still require ``--host``.
+    """
+    env = os.environ if environ is None else environ
+    explicit = env.get("CODE_MOWER_HOST")
+    if explicit:
+        return explicit
+    antigravity_agent = str(env.get("ANTIGRAVITY_AGENT") or "").strip().lower()
+    if antigravity_agent not in _TRUTHY_ENV_FALSE:
+        return "antigravity"
+    return None
 
 # Briefs that hold no lease are still useful for planning and review; the
 # instruction says so rather than leaving the absence to be inferred.
@@ -443,7 +461,10 @@ def main(argv: list[str] | None = None) -> int:
     start = sub.add_parser("start", help="prepare an operating brief for the current agent")
     start.add_argument("--repo", required=True)
     start.add_argument("--with", dest="participants", help="comma-separated participants; defaults to saved setup or Claude + Codex")
-    start.add_argument("--host", help="calling agent identity; normally supplied by the agent or CODE_MOWER_HOST")
+    start.add_argument(
+        "--host",
+        help="calling agent identity; normally supplied by the agent, CODE_MOWER_HOST, or ANTIGRAVITY_AGENT",
+    )
     start.add_argument("--orchestrator", help="explicit coordinator override; otherwise the calling agent")
     start.add_argument("--config", help="repository configuration; defaults to code-mower.yml when present")
     start.add_argument(
@@ -619,9 +640,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConfigError("--work-item requires a mutating session lease; omit --no-lease")
             if args.context_state_dir is not None and not args.work_item:
                 raise ConfigError("--context-state-dir requires --work-item")
-            host = args.host or os.environ.get("CODE_MOWER_HOST")
+            host = args.host or detect_host_from_env()
             if not host:
-                raise ConfigError("the calling agent must supply --host (for example codex or claude), or set CODE_MOWER_HOST")
+                raise ConfigError(
+                    "the calling agent must supply --host (for example codex, claude, or antigravity), "
+                    "or set CODE_MOWER_HOST"
+                )
             path = Path(args.config) if args.config else Path("code-mower.yml")
             config = load_config(path) if args.config or path.is_file() else {}
             if config and (issues := validate_config(config)):

@@ -284,6 +284,35 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(session.main(["start", "--repo", "team/project", "--host", "claude", "--with", "claude,codex,devin", "--dry-run"]), 0)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_antigravity_env_host_detection_and_precedence(self):
+        self.assertEqual(session.detect_host_from_env({"ANTIGRAVITY_AGENT": "1"}), "antigravity")
+        self.assertEqual(
+            session.detect_host_from_env({"ANTIGRAVITY_AGENT": "1", "CODE_MOWER_HOST": "codex"}),
+            "codex",
+        )
+        for falsy in ("", "0", "false", "no", "off"):
+            with self.subTest(falsy=falsy):
+                self.assertIsNone(session.detect_host_from_env({"ANTIGRAVITY_AGENT": falsy}))
+        with tempfile.TemporaryDirectory() as tmp, working_directory(tmp), mock.patch.dict(
+            os.environ, {"ANTIGRAVITY_AGENT": "1"}, clear=True,
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(
+                    session.main(["start", "--repo", "team/project", "--dry-run", "--json"]),
+                    0,
+                )
+            payload = json.loads(output.getvalue())
+            self.assertEqual((payload["host"], payload["orchestrator"]), ("antigravity", "antigravity"))
+
+    def test_antigravity_builder_identity_and_participant_lane(self):
+        self.assertEqual(participants.PARTICIPANTS["antigravity"].builder_lane, "antigravity")
+        starter = config.load_config(STARTER)
+        identity = starter["builder_identity"]
+        self.assertEqual(identity["labels"]["builder:antigravity"], "antigravity")
+        self.assertEqual(identity["branch_prefixes"]["antigravity/"], "antigravity")
+        self.assertEqual(identity["trailers"]["CODE_MOWER_BUILDER:antigravity"], "antigravity")
+
 
 JIRA_TRACKER_CONFIG = {
     "tracker": {

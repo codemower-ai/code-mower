@@ -1784,6 +1784,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/supervisor_antigravity.py",
+      "target": "src/code_mower/supervisor_antigravity.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/supervisor_checkpoint.py",
       "target": "src/code_mower/supervisor_checkpoint.py"
     },
