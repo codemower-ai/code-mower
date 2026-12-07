@@ -367,6 +367,10 @@ class WorkflowBindingTests(unittest.TestCase):
         raw = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertNotIn("CODE_MOWER_CANDIDATE_RUN_ID", raw)
         parsed = yaml.safe_load(raw)
+        triggers = parsed.get("on", parsed.get(True))
+        candidate_input = triggers["workflow_dispatch"]["inputs"]["candidate_run_id"]
+        self.assertIs(candidate_input["required"], True)
+        self.assertEqual(candidate_input["type"], "string")
         self.assertEqual(
             parsed["jobs"]["publish-testpypi"]["if"],
             "${{ (github.event_name == 'workflow_dispatch' && inputs.publish_testpypi == true) "
@@ -381,6 +385,18 @@ class WorkflowBindingTests(unittest.TestCase):
         self.assertIn("## Release-Event Candidate Binding", runbook)
         self.assertIn("scripts/release_candidate.py resolve-run", runbook)
         self.assertIn("GitHub Release creation cannot race", runbook)
+        self.assertEqual(
+            release_readiness._incomplete_documented_dispatches(
+                raw,
+                {
+                    "docs/v161-release-runbook.md": (
+                        'gh workflow run release.yml --repo "$REPO" --ref v1.6.1 '
+                        '-f expected_sha="$RELEASE_SHA" -f publish_pypi=false'
+                    )
+                },
+            ),
+            ["docs/v161-release-runbook.md dispatch 1 omits -f candidate_run_id="],
+        )
 
     @staticmethod
     def _build_verified_candidate_fixture(dist: Path, sha: str, release_pr: int = 42) -> None:
@@ -1210,6 +1226,28 @@ class ReleaseContractTests(unittest.TestCase):
             )
 
         with patch.object(release_readiness, "_read_text_if_exists", side_effect=inject_mutable_var):
+            checks = release_readiness.render_release_readiness(ROOT)["checks"]
+        check = next(c for c in checks if c["id"] == "distribution-build-and-verify")
+        self.assertEqual(check["status"], "fail")
+
+        def make_candidate_input_optional(selected):
+            text = original(selected)
+            return (
+                text.replace(
+                    "      candidate_run_id:\n"
+                    "        description: Exact attempt-1 immutable-candidate workflow run ID to publish without rebuilding.\n"
+                    "        required: true\n",
+                    "      candidate_run_id:\n"
+                    "        description: Exact attempt-1 immutable-candidate workflow run ID to publish without rebuilding.\n"
+                    "        required: false\n",
+                )
+                if selected == publication_path
+                else text
+            )
+
+        with patch.object(
+            release_readiness, "_read_text_if_exists", side_effect=make_candidate_input_optional
+        ):
             checks = release_readiness.render_release_readiness(ROOT)["checks"]
         check = next(c for c in checks if c["id"] == "distribution-build-and-verify")
         self.assertEqual(check["status"], "fail")

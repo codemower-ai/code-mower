@@ -9,14 +9,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 import yaml
 
 from . import __version__
 from . import docs_lifecycle
 from . import package as package_module
 from . import release_metadata as release_metadata_module
-from .release_identity import check_release_identity
+from .release_identity import check_release_identity, version_for_tag
 from . import versioning as code_mower_versioning
 
 
@@ -1431,6 +1431,25 @@ def _documented_dispatch_commands(doc: str) -> list[str]:
     return commands
 
 
+def _documented_dispatch_ref_is_pre_candidate(command: str) -> bool:
+    """Return True only when a historical documented dispatch targets a <v1.5.0 tag.
+
+    Immutable-candidate workflows (`candidate_run_id`) began in v1.5.0; preserved
+    v1.4.x commands dispatch tags whose workflow predates that input.
+    """
+    match = re.search(
+        r"--ref[=\s]+['\"]?(v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z]+\.[0-9]+)?)['\"]?(?:\s|$)",
+        command,
+    )
+    if not match:
+        return False
+    try:
+        version, _ = version_for_tag(match.group(1))
+        return Version(version) < Version("1.5.0")
+    except (ValueError, InvalidVersion):
+        return False
+
+
 def _incomplete_documented_dispatches(
     workflow: str, docs: dict[str, str]
 ) -> list[str]:
@@ -1445,10 +1464,12 @@ def _incomplete_documented_dispatches(
     problems: list[str] = []
     for relative_path, doc in sorted(docs.items()):
         for position, command in enumerate(_documented_dispatch_commands(doc), start=1):
+            pre_candidate = _documented_dispatch_ref_is_pre_candidate(command)
             problems.extend(
                 f"{relative_path} dispatch {position} omits -f {name}="
                 for name in required_inputs
-                if f"-f {name}=" not in command
+                if not (pre_candidate and name == "candidate_run_id")
+                and f"-f {name}=" not in command
             )
     return problems
 
@@ -1878,6 +1899,7 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
                     and ("python -m build" in workflow if not candidate_workflow_used else (
                         "python scripts/release_candidate.py verify" in workflow
                         and "python scripts/release_candidate.py resolve-run" in workflow
+                        and "candidate_run_id" in _required_dispatch_inputs(workflow)
                         and "--require-candidate" in workflow
                         and "--name code-mower-candidate" in workflow
                         and "python -m build" not in workflow

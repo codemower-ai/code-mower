@@ -20,8 +20,8 @@ on:
         required: true
         type: string
       candidate_run_id:
-        description: Successful immutable-candidate workflow run to publish without rebuilding (manual dispatch).
-        required: false
+        description: Exact attempt-1 immutable-candidate workflow run ID to publish without rebuilding.
+        required: true
         type: string
 
 permissions:
