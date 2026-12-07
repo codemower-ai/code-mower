@@ -1434,7 +1434,7 @@ exit 1
         self.assertIn("CODE_MOWER_GITHUB_ACTIONS_WORKFLOWS", trailer)
         self.assertIn("actions: write", trailer)
         self.assertIn("pull-requests: write", trailer)
-        self.assertIn("types: [created, edited]", trailer)
+        self.assertIn("types: [created, edited, deleted]", trailer)
         self.assertIn("gh workflow run code-mower-gate.yml", trailer)
         self.assertIn('gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"', trailer)
         self.assertIn("vars.__AUTHORS_ENV__", trailer)

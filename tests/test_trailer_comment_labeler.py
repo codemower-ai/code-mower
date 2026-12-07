@@ -635,7 +635,44 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
         assert decision is None
         assert "requeue" in reason
 
-    # 5b. Explicitly pending needs-audit label on unchanged head is preserved.
+    # 5b. Attested stale-head workflow-bot audit result also preserves requeue.
+    from unittest import mock
+
+    from code_mower import trailer_comment_labeler as labeler_mod
+
+    monkeypatch.setenv("CODEX_BOT_AUTHORS", "github-actions[bot]")
+    bot_config = load_lane_config("codex")
+    stale_bot_sha = "2222222222222222222222222222222222222222"
+    stale_bot_comment = {
+        "id": 1006,
+        "created_at": "2026-12-06T00:02:30Z",
+        "user": {"login": "github-actions[bot]"},
+        "body": (
+            f"## Codex audit\nHead SHA: `{stale_bot_sha}`\n"
+            "Codex Audit: PASS\n"
+            "<!-- CODEX_AUDIT_STATE: codex-audit-done -->"
+        ),
+    }
+    attested_heads: list[str] = []
+
+    def _fake_attested(**kwargs):
+        attested_heads.append(str(kwargs.get("head_sha") or ""))
+        return kwargs.get("head_sha") == stale_bot_sha
+
+    with mock.patch.object(labeler_mod, "github_actions_comment_attested", side_effect=_fake_attested):
+        decision, reason = labeler_mod.resolve_label_decision(
+            _event("repo-owner", decision_body, action="created", comment_id=1002),
+            current_head_sha=HEAD_SHA,
+            config=bot_config,
+            issue_comments=[audit_comment, decision_comment, stale_bot_comment],
+            decision_authorities=("repo-owner",),
+        )
+    assert decision is None
+    assert "requeue" in reason
+    assert stale_bot_sha in attested_heads
+    monkeypatch.delenv("CODEX_BOT_AUTHORS", raising=False)
+
+    # 5c. Explicitly pending needs-audit label on unchanged head is preserved.
     decision, reason = resolve_label_decision(
         _event("repo-owner", decision_body, action="created", comment_id=1002),
         current_head_sha=HEAD_SHA,

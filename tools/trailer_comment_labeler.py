@@ -313,6 +313,14 @@ def _latest_current_audit_comment(
         if author.lower() not in config.comment_authors():
             continue
         body = str(comment.get("body") or "")
+        reviewed_sha = extract_reviewed_sha(body)
+        attested_head_sha = (
+            reviewed_sha
+            if include_requeues
+            and reviewed_sha
+            and not sha_matches_reviewed_head(reviewed_sha, current_head_sha)
+            else current_head_sha
+        )
         if author.lower() == "github-actions[bot]" and not github_actions_comment_attested(
             repo=repo,
             body=body,
@@ -320,7 +328,7 @@ def _latest_current_audit_comment(
             issue_number=int((comment.get("issue_number") or 0) or 0)
             if comment.get("issue_number")
             else issue_number,
-            head_sha=current_head_sha,
+            head_sha=attested_head_sha,
             workflow_paths=github_actions_workflows,
             tokens=tokens,
             actions_run_lookup=actions_run_lookup,
@@ -340,7 +348,6 @@ def _latest_current_audit_comment(
         )
         if status not in allowed_statuses:
             continue
-        reviewed_sha = extract_reviewed_sha(body)
         if status != "needs" and not reviewed_sha:
             continue
         if reviewed_sha and not sha_matches_reviewed_head(reviewed_sha, current_head_sha):
