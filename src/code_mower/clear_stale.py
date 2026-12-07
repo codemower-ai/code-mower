@@ -271,6 +271,21 @@ def dispatch_repository_event(
     )
 
 
+def _should_retry_repository_dispatch(
+    *,
+    labels: Sequence[str],
+    config: Any,
+    event_name: str,
+    run_attempt: str,
+) -> bool:
+    label_set = set(labels)
+    if config.needs_label not in label_set:
+        return False
+    if {config.done_label, config.blocked_label}.intersection(label_set):
+        return False
+    return event_name == "workflow_dispatch" or (run_attempt.isdigit() and int(run_attempt) > 1)
+
+
 def _default_dispatch_ref(event: dict[str, Any]) -> str:
     pull_request = event.get("pull_request") or {}
     base = pull_request.get("base") or {}
@@ -383,32 +398,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 tokens=tokens,
             )
             dispatch_requested = True
-        elif args.repository_dispatch_event and result.requeue_added:
-            is_open = str(pull_request.get("state") or "open").lower() == "open"
-            head_repo = str(
-                (((pull_request.get("head") or {}).get("repo") or {}).get("full_name")) or ""
-            )
-            base_ref = str(((pull_request.get("base") or {}).get("ref")) or "")
-            default_branch = str(
-                (((pull_request.get("base") or {}).get("repo") or {}).get("default_branch"))
-                or ((event.get("repository") or {}).get("default_branch"))
-                or ""
-            )
-            same_repo = bool(head_repo) and head_repo.lower() == repo.lower()
-            targets_default = (
-                bool(base_ref) and bool(default_branch) and base_ref == default_branch
-            )
-            if is_open and same_repo and targets_default:
-                dispatch_repository_event(
-                    repo,
-                    args.repository_dispatch_event,
-                    client_payload={
-                        "pr_number": issue_number,
-                        "head_sha": current_head_sha,
-                    },
-                    tokens=tokens,
+
+    should_repo_dispatch = (
+        bool(args.repository_dispatch_event)
+        and not args.dispatch_workflow
+        and not args.dry_run
+        and (
+            result.requeue_added
+            or (
+                result.decision is None
+                and _should_retry_repository_dispatch(
+                    labels=labels,
+                    config=config,
+                    event_name=os.environ.get("GITHUB_EVENT_NAME", ""),
+                    run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
                 )
-                dispatch_requested = True
+            )
+        )
+    )
+    if should_repo_dispatch:
+        is_open = str(pull_request.get("state") or "open").lower() == "open"
+        head_repo = str(
+            (((pull_request.get("head") or {}).get("repo") or {}).get("full_name")) or ""
+        )
+        base_ref = str(((pull_request.get("base") or {}).get("ref")) or "")
+        default_branch = str(
+            (((pull_request.get("base") or {}).get("repo") or {}).get("default_branch"))
+            or ((event.get("repository") or {}).get("default_branch"))
+            or ""
+        )
+        same_repo = bool(head_repo) and head_repo.lower() == repo.lower()
+        targets_default = (
+            bool(base_ref) and bool(default_branch) and base_ref == default_branch
+        )
+        if is_open and same_repo and targets_default:
+            dispatch_repository_event(
+                repo,
+                args.repository_dispatch_event,
+                client_payload={
+                    "pr_number": issue_number,
+                    "head_sha": current_head_sha,
+                },
+                tokens=tokens,
+            )
+            dispatch_requested = True
 
     output = {
         "lane": config.name,

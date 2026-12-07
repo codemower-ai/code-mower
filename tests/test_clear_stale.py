@@ -303,6 +303,39 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertFalse(json.loads(out.getvalue())["dispatch_requested"])
                 self.assertEqual([kind for kind, _ in calls], ["apply"])
 
+        # Retry recovery: if a prior dispatch failed after swapping labels to needs-*,
+        # rerunning the workflow (attempt > 1) or running via workflow_dispatch re-sends
+        # repository_dispatch, whereas a fresh synchronize with only needs-* does not duplicate.
+        for label, extra_env, expect_dispatch in (
+            ("rerun_attempt_2", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "2"}, True),
+            ("manual_dispatch", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"}, True),
+            ("fresh_synchronize", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"}, False),
+        ):
+            with self.subTest(recovery=label):
+                calls.clear()
+                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", **extra_env}, clear=False), \
+                        mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
+                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["needs-codex-audit"]), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                        mock.patch.object(clear_stale, "apply_label_decision", side_effect=fake_apply), \
+                        mock.patch.object(clear_stale, "dispatch_repository_event", side_effect=fake_dispatch):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = clear_stale.main([
+                            "--lane", "codex",
+                            "--repo", "owner/repo",
+                            "--pr", "42",
+                            "--head-sha", CURRENT_SHA,
+                            "--repository-dispatch-event", "code-mower-local-review",
+                            "--json",
+                        ])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(out.getvalue())["dispatch_requested"], expect_dispatch)
+                self.assertEqual(
+                    [kind for kind, _ in calls],
+                    ["dispatch"] if expect_dispatch else [],
+                )
+
         root = Path(__file__).resolve().parents[1]
         from code_mower import config as cm_config, init as cm_init
 
