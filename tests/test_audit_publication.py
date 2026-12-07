@@ -1468,37 +1468,62 @@ urllib.request.urlopen=response
                         wrapper_boundary(Path(tmp) / "repo", lane, policy(), pr, []), allowed
                     )
 
-    def test_local_audit_workflow_has_always_gate_finalizer_with_scoped_actions_write(self):
+    def test_local_audit_workflow_has_always_gate_finalizer_when_gate_enabled(self):
+        import copy
         import yaml
+        from code_mower import config as cm_config, init as cm_init
 
-        for rel_path in (
-            "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2",
-            ".github/workflows/local-cli-audit.yml",
+        starter = ROOT / "src/code_mower/templates/code-mower.example.yml"
+        cfg_with_gate = cm_config.load_config(starter)
+        plan_with_gate = cm_init.render_init_plan(cfg_with_gate, config_path=str(starter))
+        entry_with_gate = next(
+            row
+            for row in plan_with_gate.data["generated_files"]
+            if row["path"] == cm_init.LOCAL_AUDIT_WORKFLOW_PATH
+        )
+        template_text = (
+            ROOT / "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2"
+        ).read_text(encoding="utf-8")
+        rendered_with_gate = cm_init._render_workflow_template(template_text, entry_with_gate)
+
+        for label, text in (
+            ("rendered_with_gate", rendered_with_gate),
+            ("checked_in", (ROOT / ".github/workflows/local-cli-audit.yml").read_text(encoding="utf-8")),
         ):
-            raw = (ROOT / rel_path).read_text(encoding="utf-8")
-            # Workflow-level permissions must stay actions: read; only recompute_gate gets actions: write.
-            normalized = (
-                raw.replace("{% raw %}", "")
-                .replace("{% endraw %}", "")
-                .replace("__LOCAL_AUDIT_LEGACY_TRIGGER__\n", "")
-                .replace("__LOCAL_AUDIT_TOKEN_ENV_ASSIGNMENTS__\n", "")
-                .replace("__LOCAL_AUDIT_LANES_JSON__", "[]")
-            )
-            parsed = yaml.safe_load(normalized)
-            self.assertEqual(parsed["permissions"]["actions"], "read", rel_path)
+            parsed = yaml.safe_load(text)
+            self.assertEqual(parsed["permissions"]["actions"], "read", label)
             finalizer = parsed["jobs"]["recompute_gate"]
-            self.assertEqual(finalizer["needs"], ["prepare", "audit"], rel_path)
-            self.assertEqual(finalizer["runs-on"], "ubuntu-latest", rel_path)
-            self.assertEqual(finalizer["permissions"], {"actions": "write"}, rel_path)
+            self.assertEqual(finalizer["needs"], ["prepare", "audit"], label)
+            self.assertEqual(finalizer["runs-on"], "ubuntu-latest", label)
+            self.assertEqual(finalizer["permissions"], {"actions": "write"}, label)
             cond = str(finalizer["if"])
-            self.assertIn("always()", cond, rel_path)
-            self.assertIn("needs.prepare.outputs.ready == 'true'", cond, rel_path)
-            self.assertIn("needs.prepare.outputs.pr_number != ''", cond, rel_path)
-            self.assertIn("needs.prepare.outputs.head_sha != ''", cond, rel_path)
+            self.assertIn("always()", cond, label)
+            self.assertIn("needs.prepare.outputs.ready == 'true'", cond, label)
+            self.assertIn("needs.prepare.outputs.pr_number != ''", cond, label)
+            self.assertIn("needs.prepare.outputs.head_sha != ''", cond, label)
             step = finalizer["steps"][0]
-            self.assertIn("gh workflow run code-mower-gate.yml", step["run"], rel_path)
-            self.assertIn('-f "pr_number=${PR_NUMBER}"', step["run"], rel_path)
-            self.assertIn('-f "head_sha=${HEAD_SHA}"', step["run"], rel_path)
+            self.assertIn("gh workflow run code-mower-gate.yml", step["run"], label)
+            self.assertIn('-f "pr_number=${PR_NUMBER}"', step["run"], label)
+            self.assertIn('-f "head_sha=${HEAD_SHA}"', step["run"], label)
+
+        # Informational-only installations do not generate code-mower-gate.yml and must omit recompute_gate.
+        cfg_info_only = copy.deepcopy(cfg_with_gate)
+        for lane in cfg_info_only["lanes"].values():
+            if isinstance(lane, dict):
+                lane["merge_authority"] = False
+                lane["informational"] = True
+        plan_info_only = cm_init.render_init_plan(cfg_info_only, config_path=str(starter))
+        self.assertFalse(
+            any(row["path"] == cm_init.GATE_WORKFLOW_PATH for row in plan_info_only.data["generated_files"])
+        )
+        entry_info_only = next(
+            row
+            for row in plan_info_only.data["generated_files"]
+            if row["path"] == cm_init.LOCAL_AUDIT_WORKFLOW_PATH
+        )
+        rendered_info_only = cm_init._render_workflow_template(template_text, entry_info_only)
+        parsed_info_only = yaml.safe_load(rendered_info_only)
+        self.assertNotIn("recompute_gate", parsed_info_only["jobs"])
 
     def test_generated_helpers_and_manifest_are_current(self):
         for name in (

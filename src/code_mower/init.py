@@ -791,11 +791,44 @@ def _local_audit_label_expression(entries: tuple[dict[str, str], ...], source: s
     )
 
 
+def _local_audit_recompute_gate_job(enabled: bool) -> str:
+    if not enabled:
+        return ""
+    return (
+        "\n  recompute_gate:\n"
+        "    name: recompute Code Mower gate\n"
+        "    needs: [prepare, audit]\n"
+        "    if: >-\n"
+        "      always() &&\n"
+        "      needs.prepare.outputs.ready == 'true' &&\n"
+        "      needs.prepare.outputs.pr_number != '' &&\n"
+        "      needs.prepare.outputs.head_sha != ''\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 5\n"
+        "    permissions:\n"
+        "      actions: write\n"
+        "    steps:\n"
+        "      - name: Dispatch Code Mower gate recomputation\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ github.token }}\n"
+        "          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}\n"
+        "          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        "          gh workflow run code-mower-gate.yml \\\n"
+        "            --repo \"${GITHUB_REPOSITORY}\" \\\n"
+        "            --ref \"${{ github.event.repository.default_branch }}\" \\\n"
+        "            -f \"pr_number=${PR_NUMBER}\" \\\n"
+        "            -f \"head_sha=${HEAD_SHA}\""
+    )
+
+
 def _local_audit_workflow_entry(
     entries: tuple[dict[str, str], ...],
     *,
     local_audit_runner_label: str = LOCAL_AUDIT_RUNNER_LABEL,
     local_audit_runner_enabled_var: str = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
+    gate_enabled: bool = True,
 ) -> dict[str, str]:
     token_envs = sorted({entry["token_env"] for entry in entries
                         if entry["token_env"] and entry["lane"] not in {"codex", "claude"}})
@@ -817,6 +850,7 @@ def _local_audit_workflow_entry(
         "local_audit_legacy_trigger": (
             "  pull_request_target:\n    types: [opened, synchronize, labeled]"
             if any(entry["lane"] == "devin_cli" for entry in entries) else ""),
+        "local_audit_recompute_gate_job": _local_audit_recompute_gate_job(gate_enabled),
     }
 
 
@@ -2002,6 +2036,9 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__LOCAL_AUDIT_TOKEN_ENV_ASSIGNMENTS__": str(
             entry.get("local_audit_token_env_assignments") or ""
         ),
+        "__LOCAL_AUDIT_RECOMPUTE_GATE_JOB__": str(
+            entry.get("local_audit_recompute_gate_job") or ""
+        ),
         "__LANE_DISPLAY_NAME__": str(entry.get("lane_display_name") or ""),
         "__NEEDS_LABEL__": str(entry.get("needs_label") or ""),
         "__NEEDS_LABEL_YAML__": _yaml_scalar(entry.get("needs_label") or ""),
@@ -2877,6 +2914,7 @@ def render_init_plan(
                 local_audit_runner_enabled_var=owner_surface[
                     "local_audit_runner_enabled_var"
                 ],
+                gate_enabled=bool(merge_authority_lanes),
             )
         )
         request_entry = dict(generated_files[-1])
