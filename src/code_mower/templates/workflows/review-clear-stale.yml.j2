@@ -39,7 +39,7 @@ jobs:
       CLEAR_STALE_LANE: {% raw %}${{ github.event.inputs.lane || 'devin' }}{% endraw %}
       CLEAR_STALE_PR: {% raw %}${{ github.event.pull_request.number || github.event.inputs.pr }}{% endraw %}
       CLEAR_STALE_HEAD_SHA: {% raw %}${{ github.event.pull_request.head.sha || github.event.inputs.head_sha }}{% endraw %}
-      CLEAR_STALE_LOCAL_AUDIT_RUNNER_ENABLED: {% raw %}${{ vars.CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED || '' }}{% endraw %}
+      CLEAR_STALE_LOCAL_AUDIT_RUNNER_ENABLED: {% raw %}${{ vars.__LOCAL_AUDIT_RUNNER_ENABLED_VAR__ || '' }}{% endraw %}
       # Optional: dispatch the paid/hosted audit bridge directly when this
       # command adds a fresh needs-* label. Keep unset for label-only requeue.
       # CLEAR_STALE_DISPATCH_WORKFLOW: devin-audit-bridge.yml

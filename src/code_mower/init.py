@@ -1889,10 +1889,16 @@ def _placeholder_text(path: str, source: str) -> str:
     )
 
 
-def _render_stale_workflow_template(text: str, *, lane: str) -> str:
+def _render_stale_workflow_template(
+    text: str,
+    *,
+    lane: str,
+    local_audit_runner_enabled_var: str = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
+) -> str:
     """Render the shared stale-label workflow without requiring Jinja at runtime."""
 
     display_name = _display_name(lane)
+    enabled_var = local_audit_runner_enabled_var or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
     return (
         text.replace("{% raw %}", "")
         .replace("{% endraw %}", "")
@@ -1903,6 +1909,7 @@ def _render_stale_workflow_template(text: str, *, lane: str) -> str:
         .replace('default: "devin"', f'default: "{lane}"')
         .replace("github.event.inputs.lane || 'devin'", f"github.event.inputs.lane || '{lane}'")
         .replace("code-mower-clear-stale-devin-", f"code-mower-clear-stale-{lane}-")
+        .replace("__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", enabled_var)
     )
 
 
@@ -2173,6 +2180,10 @@ def _materialize_generated_file(
         text = _render_stale_workflow_template(
             source.read_text(encoding="utf-8"),
             lane=str(entry.get("stale_lane") or "devin"),
+            local_audit_runner_enabled_var=str(
+                entry.get("local_audit_runner_enabled_var")
+                or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
+            ),
         )
     elif _workflow_template_needs_render(str(entry.get("source"))):
         text = _render_workflow_template(source.read_text(encoding="utf-8"), entry)
@@ -3068,6 +3079,9 @@ def render_init_plan(
                     "copy_from": "templates/workflows/review-clear-stale.yml.j2",
                     "package_copy_from": "templates/workflows/review-clear-stale.yml.j2",
                     "stale_lane": _trailer_lane_name(lane_id, lane),
+                    "local_audit_runner_enabled_var": owner_surface[
+                        "local_audit_runner_enabled_var"
+                    ],
                 }
             )
     for target, copy_from, source_name in OWNER_SURFACE_WORKFLOW_FILES:

@@ -304,8 +304,30 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertEqual([kind for kind, _ in calls], ["apply"])
 
         root = Path(__file__).resolve().parents[1]
+        from code_mower import config as cm_config, init as cm_init
+
+        template_text = (
+            root / "src/code_mower/templates/workflows/review-clear-stale.yml.j2"
+        ).read_text(encoding="utf-8")
+        self.assertIn("vars.__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", template_text)
+        rendered_custom = cm_init._render_stale_workflow_template(
+            template_text,
+            lane="codex",
+            local_audit_runner_enabled_var="CUSTOM_LOCAL_RUNNER_FLAG",
+        )
+        self.assertIn("vars.CUSTOM_LOCAL_RUNNER_FLAG", rendered_custom)
+        self.assertNotIn("__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", rendered_custom)
+
+        starter = root / "src/code_mower/templates/code-mower.example.yml"
+        cfg = cm_config.load_config(starter)
+        cfg["owner_surface"]["local_audit_runner_enabled_var"] = "CUSTOM_LOCAL_RUNNER_FLAG"
+        plan = cm_init.render_init_plan(cfg, config_path=str(starter))
+        stale_entry = next(
+            row for row in plan.data["generated_files"] if row.get("source") == "shared-stale-label-template"
+        )
+        self.assertEqual(stale_entry["local_audit_runner_enabled_var"], "CUSTOM_LOCAL_RUNNER_FLAG")
+
         for rel_path in (
-            "src/code_mower/templates/workflows/review-clear-stale.yml.j2",
             ".github/workflows/codex-clear-stale.yml",
             ".github/workflows/claude-clear-stale.yml",
         ):
