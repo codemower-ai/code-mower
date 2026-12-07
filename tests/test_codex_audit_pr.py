@@ -1057,6 +1057,7 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertIn("L4: +    return True", review_prompt)
         self.assertIn("integer line number\n  >= 1", review_prompt)
         self.assertIn("never use line 0 for a blocking", review_prompt)
+        self.assertIn("rename-only,\n  mode-only, or binary change), cite line `1`", review_prompt)
         self.assertIn("Metadata-only P3 findings", review_prompt)
         self.assertIn("`metadata:0` (line `0`)", review_prompt)
 
@@ -1226,6 +1227,61 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertIn("L2:  ", prompt)
         self.assertIn("L-: -second = 2", prompt)
         self.assertIn("L3: +second = 3", prompt)
+
+    def test_codex_wrapper_diff_disables_textconv_before_annotating_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Code Mower"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "code-mower@example.com"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "diff.shiftlines.textconv", "printf 'SYNTHETIC\\n'"],
+                cwd=repo,
+                check=True,
+            )
+            (repo / ".gitattributes").write_text("*.py diff=shiftlines\n", encoding="utf-8")
+            app_file = repo / "app.py"
+            app_file.write_text("first = 1\nsecond = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitattributes", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+            subprocess.run(["git", "branch", "base"], cwd=repo, check=True)
+            app_file.write_text("first = 1\nsecond = 3\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "head"], cwd=repo, check=True)
+
+            prompts: list[str] = []
+
+            def fake_run_progress(
+                command: list[str],
+                **kwargs: object,
+            ) -> subprocess.CompletedProcess[str]:
+                prompts.append(str(kwargs["input"]))
+                out_idx = command.index("--output-last-message") + 1
+                Path(command[out_idx]).write_text("No blockers.", encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0, stdout="No blockers.", stderr="")
+
+            config = cap.AuditConfig(github_token="", repo_paths={}, base_ref="base")
+            with (
+                mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
+                mock.patch.object(
+                    cap,
+                    "run_subprocess_with_progress",
+                    side_effect=fake_run_progress,
+                ),
+            ):
+                cap.run_codex_review(config, repo, "Trusted Code Mower decision registry:\n- none\n")
+
+        self.assertEqual(len(prompts), 1)
+        prompt = prompts[0]
+        self.assertNotIn("SYNTHETIC", prompt)
+        self.assertIn("L1:  first = 1", prompt)
+        self.assertIn("L-: -second = 2", prompt)
+        self.assertIn("L2: +second = 3", prompt)
 
 
 if __name__ == "__main__":

@@ -1105,6 +1105,7 @@ def _build_review_context_diagnostics(
             "diff",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             "--find-renames",
             "--unified=80",
             diff_range,
@@ -1546,6 +1547,7 @@ def _build_codex_wrapper_review_context(
             "diff",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             "--find-renames",
             "--unified=80",
             diff_range,
@@ -1687,8 +1689,9 @@ Finding format and line-number requirements:
 - Every P0, P1, or P2 blocking finding MUST include an integer line number
   >= 1; never omit the line number and never use line 0 for a blocking
   finding. For a finding about a removed (`L-:`) line, cite the nearest
-  surviving `L<line>:` new-file line number in that hunk (or `1` if the entire
-  file was deleted or emptied).
+  surviving `L<line>:` new-file line number in that hunk; for any file change
+  without surviving textual hunk lines (such as a deleted/emptied, rename-only,
+  mode-only, or binary change), cite line `1`.
 - Metadata-only P3 findings that do not correspond to a diff line (such as
   `unauthorized decision marker` from PR comments) are exempt from source-line
   citations and may use `metadata:0` (line `0`).
