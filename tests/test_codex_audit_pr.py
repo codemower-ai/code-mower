@@ -3,6 +3,7 @@ from lineage_consumer_fixtures import complete_pr, pinned_repo
 
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -824,6 +825,247 @@ class CodexAuditPrTests(unittest.TestCase):
         )
         self.assertEqual(parsed_p3.verdict, "UNKNOWN")
         self.assertIn("line must be >= 0", parsed_p3.prose)
+
+    def test_annotate_unified_diff_line_numbers_tracks_hunks_additions_and_deletions(self) -> None:
+        raw_diff = (
+            "diff --git a/src/app.py b/src/app.py\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/src/app.py\n"
+            "+++ b/src/app.py\n"
+            "@@ -10,3 +10,4 @@ def first():\n"
+            " keep_a()\n"
+            "-old_b()\n"
+            "+new_b()\n"
+            "+extra_c()\n"
+            " keep_d()\n"
+            "@@ -40 +41 @@ def second():\n"
+            "-old_tail()\n"
+            "\\ No newline at end of file\n"
+            "+new_tail()\n"
+            "\\ No newline at end of file\n"
+            "diff --git a/src/added.py b/src/added.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/src/added.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+first_line = 1\n"
+            "+second_line = 2\n"
+            "diff --git a/src/deleted.py b/src/deleted.py\n"
+            "deleted file mode 100644\n"
+            "--- a/src/deleted.py\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "-gone_one = 1\n"
+            "-gone_two = 2\n"
+        )
+
+        annotated = cap._annotate_unified_diff_line_numbers(raw_diff)
+
+        expected = (
+            "diff --git a/src/app.py b/src/app.py\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/src/app.py\n"
+            "+++ b/src/app.py\n"
+            "@@ -10,3 +10,4 @@ def first():\n"
+            "L10:  keep_a()\n"
+            "L-: -old_b()\n"
+            "L11: +new_b()\n"
+            "L12: +extra_c()\n"
+            "L13:  keep_d()\n"
+            "@@ -40 +41 @@ def second():\n"
+            "L-: -old_tail()\n"
+            "\\ No newline at end of file\n"
+            "L41: +new_tail()\n"
+            "\\ No newline at end of file\n"
+            "diff --git a/src/added.py b/src/added.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/src/added.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "L1: +first_line = 1\n"
+            "L2: +second_line = 2\n"
+            "diff --git a/src/deleted.py b/src/deleted.py\n"
+            "deleted file mode 100644\n"
+            "--- a/src/deleted.py\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "L-: -gone_one = 1\n"
+            "L-: -gone_two = 2\n"
+        )
+        self.assertEqual(annotated, expected)
+
+    def test_annotate_unified_diff_line_numbers_handles_spoofed_headers_and_unicode_separators(
+        self,
+    ) -> None:
+        raw_diff = (
+            "diff --git a/docs/notes.md b/docs/notes.md\n"
+            "--- a/docs/notes.md\n"
+            "+++ b/docs/notes.md\n"
+            "@@ -5,3 +5,4 @@\n"
+            " title\u2028same-line\n"
+            "--- removed horizontal rule\n"
+            "+++ added marker\n"
+            "+@@ -1,1 +1,1 @@\n"
+            " footer\x0cstill-one-line\n"
+            "\n"
+            "[diff truncated by codex-audit wrapper]\n"
+        )
+
+        annotated = cap._annotate_unified_diff_line_numbers(raw_diff)
+
+        expected = (
+            "diff --git a/docs/notes.md b/docs/notes.md\n"
+            "--- a/docs/notes.md\n"
+            "+++ b/docs/notes.md\n"
+            "@@ -5,3 +5,4 @@\n"
+            "L5:  title\u2028same-line\n"
+            "L-: --- removed horizontal rule\n"
+            "L6: +++ added marker\n"
+            "L7: +@@ -1,1 +1,1 @@\n"
+            "L8:  footer\x0cstill-one-line\n"
+            "\n"
+            "[diff truncated by codex-audit wrapper]\n"
+        )
+        self.assertEqual(annotated, expected)
+
+    def test_codex_decision_registry_piped_diff_annotates_lines_and_produces_blocking_line(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Code Mower"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "code-mower@example.com"],
+                cwd=repo,
+                check=True,
+            )
+            src_dir = repo / "src"
+            src_dir.mkdir()
+            app_file = src_dir / "app.py"
+            app_file.write_text(
+                "def check(user):\n"
+                "    if user is None:\n"
+                "        return False\n"
+                "    return bool(user.is_admin)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+            subprocess.run(["git", "branch", "base"], cwd=repo, check=True)
+            app_file.write_text(
+                "def check(user):\n"
+                "    if user is None:\n"
+                "        return False\n"
+                "    return True\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "head"], cwd=repo, check=True)
+
+            decision_comments = [
+                {
+                    "author_association": "MEMBER",
+                    "user": {"login": "owner"},
+                    "body": (
+                        '<!-- CODE_MOWER_DECISION: id=OWNER-1142-1 scope=finding '
+                        'finding_id="codex:b93829375d1f7c3d27fa" by=owner ref=#1142 -->'
+                    ),
+                }
+            ]
+            with mock.patch.object(cap, "fetch_issue_comments", return_value=decision_comments):
+                registry = cap._decision_registry_context(
+                    "owner/repo",
+                    1142,
+                    token="token",
+                    authorities=("owner",),
+                )
+            trusted_context = cap._codex_review_context_prompt(None, registry)
+
+            captured_review_prompts: list[str] = []
+            captured_structuring_prompts: list[str] = []
+
+            def fake_run_progress(
+                command: list[str],
+                **kwargs: object,
+            ) -> subprocess.CompletedProcess[str]:
+                phase = kwargs.get("phase")
+                out_idx = command.index("--output-last-message") + 1
+                out_path = Path(command[out_idx])
+                if phase == "codex-review":
+                    self.assertNotEqual(Path(str(kwargs["cwd"])), repo)
+                    self.assertIn("--sandbox", command)
+                    self.assertIn("read-only", command)
+                    self.assertIn("--skip-git-repo-check", command)
+                    self.assertEqual(command[-1], "-")
+                    captured_review_prompts.append(str(kwargs["input"]))
+                    prose = (
+                        "- [P1] Admin authorization bypass -- src/app.py:4\n"
+                        "  Returning True unconditionally bypasses user.is_admin.\n"
+                    )
+                    out_path.write_text(prose, encoding="utf-8")
+                    return subprocess.CompletedProcess(command, 0, stdout=prose, stderr="")
+                if phase == "codex-structure":
+                    captured_structuring_prompts.append(str(kwargs["input"]))
+                    payload = {
+                        "schema": cap.CODEX_AUDIT_SCHEMA_ID,
+                        "verdict": "blocked",
+                        "summary": "Admin authorization check was removed.",
+                        "findings": [
+                            {
+                                "severity": "P1",
+                                "title": "Admin authorization bypass",
+                                "file": "src/app.py",
+                                "line": 4,
+                                "detail": "Returning True unconditionally bypasses user.is_admin.",
+                            }
+                        ],
+                    }
+                    text = json.dumps(payload)
+                    out_path.write_text(text, encoding="utf-8")
+                    return subprocess.CompletedProcess(command, 0, stdout=text, stderr="")
+                raise AssertionError(f"unexpected phase: {phase!r}")
+
+            config = cap.AuditConfig(
+                github_token="",
+                repo_paths={},
+                base_ref="base",
+            )
+            with (
+                mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
+                mock.patch.object(
+                    cap,
+                    "run_subprocess_with_progress",
+                    side_effect=fake_run_progress,
+                ),
+            ):
+                review_prose, _stderr = cap.run_codex_review(config, repo, trusted_context)
+                parsed, _stdout, _struct_stderr = cap.run_codex_verdict_structuring(
+                    config,
+                    review_prose,
+                    trusted_context,
+                )
+
+        self.assertEqual(len(captured_review_prompts), 1)
+        review_prompt = captured_review_prompts[0]
+        self.assertIn("OWNER-1142-1", review_prompt)
+        self.assertIn("L1:  def check(user):", review_prompt)
+        self.assertIn("L2:      if user is None:", review_prompt)
+        self.assertIn("L3:          return False", review_prompt)
+        self.assertIn("L-: -    return bool(user.is_admin)", review_prompt)
+        self.assertIn("L4: +    return True", review_prompt)
+        self.assertIn("integer line number\n  >= 1", review_prompt)
+        self.assertIn("never use line 0 for a blocking", review_prompt)
+
+        self.assertEqual(len(captured_structuring_prompts), 1)
+        structuring_prompt = captured_structuring_prompts[0]
+        self.assertIn("exact positive 1-based integer line >= 1", structuring_prompt)
+        self.assertIn("src/app.py:4", structuring_prompt)
+
+        self.assertEqual(parsed.verdict, "BLOCKED")
+        self.assertEqual(parsed.p1_count, 1)
+        self.assertIn("`src/app.py:4`", parsed.prose)
 
 
 if __name__ == "__main__":
