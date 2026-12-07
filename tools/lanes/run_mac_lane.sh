@@ -156,13 +156,13 @@ if [ -n "$HANDOFF_SOURCE_LANE" ] || [ -n "$HANDOFF_EXPECTED_HEAD" ] || [ -n "$HA
     exit 2
   }
 fi
-builder_labels_json='{"claude":"builder:claude","codex":"builder:codex","cursor":"builder:cursor","devin":"builder:devin","gitar":"builder:gitar","muse":"builder:muse"}'
+builder_labels_json='{"antigravity":"builder:antigravity","claude":"builder:claude","codex":"builder:codex","cursor":"builder:cursor","devin":"builder:devin","gitar":"builder:gitar","muse":"builder:muse"}'
 builder_label="$(
   printf '%s\n' "$builder_labels_json" \
     | jq -r --arg lane "$LANE" '.[$lane] // empty'
 )"
 [ -n "$builder_label" ] || { echo "missing builder label for lane: $LANE" >&2; exit 2; }
-branch_prefixes_json='{"claude":["claude/"],"codex":["codex/"],"cursor":["cursor/"],"devin":["devin/"]}'
+branch_prefixes_json='{"antigravity":["antigravity/"],"claude":["claude/"],"codex":["codex/"],"cursor":["cursor/"],"devin":["devin/"]}'
 lane_branch_prefixes_json="$(
   printf '%s\n' "$branch_prefixes_json" \
     | jq -c --arg lane "$LANE" '.[$lane] // []'
@@ -210,7 +210,7 @@ fi
 # this lane's only when at least one of those signals maps to this lane and
 # none maps to another lane; a branch name, including one that merely matches
 # the repository policy, never grants ownership or write authority by itself.
-provenance_labels_json='{"builder:claude":"claude","builder:codex":"codex","builder:cursor":"cursor","builder:devin":"devin","builder:gitar":"gitar","builder:grok-bot":"cursor","builder:muse":"muse"}'
+provenance_labels_json='{"builder:antigravity":"antigravity","builder:claude":"claude","builder:codex":"codex","builder:cursor":"cursor","builder:devin":"devin","builder:gitar":"gitar","builder:grok-bot":"cursor","builder:muse":"muse"}'
 builder_authors_json='{"chatgpt-codex-connector[bot]":"codex","claude[bot]":"claude","cursor[bot]":"cursor","devin-ai-integration":"devin","devin-ai-integration[bot]":"devin","grok-bot[bot]":"cursor"}'
 # shellcheck disable=SC2016  # jq variables are intentionally single-quoted.
 lane_provenance_jq='

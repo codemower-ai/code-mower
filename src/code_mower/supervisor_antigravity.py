@@ -1,23 +1,34 @@
 """Supported local Antigravity decision runtime; no universal launcher or fallback.
 
 Uses `agy --print` with a structured JSON schema, private stdin/files, read-only
-plan mode inside the Antigravity sandbox, disabled slash commands, and Code
-Mower's existing bounded process supervisor. No call is made until Supervisor
-has reserved its durable runtime allowance.
+plan mode inside the Antigravity sandbox, fresh-project isolation, disabled slash
+commands, and a bounded process-group supervisor with separate stdout/stderr
+capture. No call is made until Supervisor has reserved its durable runtime
+allowance.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import selectors
 import stat
+import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .context_store import ContextStore, strict_json
-from .lane_delivery import supervise_process
+from .lane_delivery import (
+    EXIT_OUTPUT_OVERFLOW,
+    EXIT_TIMEOUT,
+    SupervisionResult,
+    _default_is_group_alive,
+    _wait_for_group_exit,
+    terminate_process_group,
+)
 from .supervisor_codex import _decision_output_schema
 from .supervisor_contract import MAX_BYTES, SupervisorError, decode
 
@@ -51,6 +62,151 @@ def _extract_decision_bytes(raw: bytes) -> bytes:
         if isinstance(candidate, str) and candidate.strip():
             return candidate.encode("utf-8")
     raise SupervisorError("supervisor_unavailable")
+
+
+def _supervise_separated_process(
+    argv: Sequence[str],
+    *,
+    stdout_path: Path,
+    stderr_path: Path,
+    timeout_seconds: float,
+    max_log_bytes: int,
+    cwd: Path,
+    env: Mapping[str, str],
+    stdin_path: Path,
+    term_grace_seconds: float = 1.0,
+    descendant_drain_seconds: float = 1.0,
+) -> SupervisionResult:
+    """Run ``argv`` in its own process group with separate bounded stdout/stderr."""
+    proc: subprocess.Popen[bytes] | None = None
+    selector: selectors.BaseSelector | None = None
+    stdin_handle = None
+    timed_out = False
+    overflowed = False
+    descendants_held_output = False
+    written = 0
+    exit_code = 1
+    signals_sent: tuple[str, ...] = ()
+    try:
+        stdin_handle = stdin_path.open("rb")
+        proc = subprocess.Popen(  # noqa: S603 - argv is runner-owned
+            list(argv),
+            cwd=str(cwd),
+            env=dict(env),
+            stdin=stdin_handle,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        child = proc
+        pgid = os.getpgid(child.pid)
+
+        def _group_alive(group_id: int) -> bool:
+            child.poll()
+            return _default_is_group_alive(group_id)
+
+        deadline = time.monotonic() + timeout_seconds
+        drain_deadline: float | None = None
+        selector = selectors.DefaultSelector()
+        assert proc.stdout is not None and proc.stderr is not None
+        selector.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+        selector.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+        with stdout_path.open("wb") as out_handle, stderr_path.open("wb") as err_handle:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if drain_deadline is not None:
+                        descendants_held_output = True
+                    else:
+                        timed_out = True
+                    break
+                wait = min(remaining, 0.5)
+                if drain_deadline is not None:
+                    wait = min(wait, 0.05)
+                if selector.get_map():
+                    for key, _events in selector.select(timeout=wait):
+                        pipe = key.fileobj
+                        chunk = os.read(pipe.fileno(), 65536)  # type: ignore[union-attr]
+                        if not chunk:
+                            selector.unregister(pipe)
+                            continue
+                        target = err_handle if key.data == "stderr" else out_handle
+                        if written + len(chunk) > max_log_bytes:
+                            target.write(chunk[: max(0, max_log_bytes - written)])
+                            written = max_log_bytes
+                            overflowed = True
+                            break
+                        target.write(chunk)
+                        written += len(chunk)
+                else:
+                    try:
+                        proc.wait(timeout=wait)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if overflowed:
+                    break
+                if proc.poll() is None:
+                    continue
+                if not selector.get_map():
+                    break
+                now = time.monotonic()
+                if drain_deadline is None:
+                    drain_deadline = now + max(0.0, descendant_drain_seconds)
+                elif now >= drain_deadline:
+                    descendants_held_output = True
+                    break
+
+        if timed_out or overflowed or descendants_held_output:
+            signals_sent = terminate_process_group(
+                pgid, grace_seconds=term_grace_seconds, is_group_alive=_group_alive
+            )
+        try:
+            proc.wait(timeout=term_grace_seconds + 5)
+        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+            signals_sent = signals_sent + terminate_process_group(
+                pgid, grace_seconds=1.0, is_group_alive=_group_alive
+            )
+            proc.wait(timeout=5)
+        if _default_is_group_alive(pgid):
+            signals_sent = signals_sent + terminate_process_group(
+                pgid, grace_seconds=term_grace_seconds, is_group_alive=_group_alive
+            )
+        _wait_for_group_exit(pgid)
+        exit_code = proc.returncode if proc.returncode is not None else 1
+        if exit_code < 0:
+            exit_code = 128 - exit_code
+    finally:
+        try:
+            if proc is not None:
+                proc.poll()
+                if _default_is_group_alive(proc.pid):
+                    terminate_process_group(proc.pid, grace_seconds=term_grace_seconds)
+                if proc.poll() is None:
+                    proc.wait(timeout=term_grace_seconds + 5)
+        finally:
+            if proc is not None and proc.stdout is not None:
+                proc.stdout.close()
+            if proc is not None and proc.stderr is not None:
+                proc.stderr.close()
+            if selector is not None:
+                selector.close()
+            if stdin_handle is not None:
+                stdin_handle.close()
+
+    if timed_out:
+        exit_code = EXIT_TIMEOUT
+    elif overflowed:
+        exit_code = EXIT_OUTPUT_OVERFLOW
+
+    return SupervisionResult(
+        exit_code=exit_code,
+        timed_out=timed_out,
+        overflowed=overflowed,
+        interrupted=False,
+        descendants_held_output=descendants_held_output,
+        output_bytes=written,
+        signals_sent=signals_sent,
+    )
 
 
 class AntigravityRuntime:
@@ -154,12 +310,12 @@ class AntigravityRuntime:
                     ]
                     # No shell expansion; private task prose is exclusively stdin.
                     # Capture structured stdout separately from stderr diagnostics.
-                    result = supervise_process(
+                    result = _supervise_separated_process(
                         argv,
                         cwd=root,
                         env=self._child_env(),
                         stdin_path=files["input"],
-                        log_path=files["result"],
+                        stdout_path=files["result"],
                         stderr_path=files["log"],
                         timeout_seconds=timeout,
                         max_log_bytes=MAX_BYTES,

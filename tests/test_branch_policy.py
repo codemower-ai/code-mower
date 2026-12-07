@@ -1493,13 +1493,13 @@ exit 0
         _runner, text = self._generate(_config_with_policy())
         self.assertIn('case "$LANE" in codex|claude)', text)
         self.assertIn(
-            """builder_labels_json='{"claude":"builder:claude","codex":"builder:codex","cursor":"builder:cursor","devin":"builder:devin"}'""",
+            """builder_labels_json='{"antigravity":"builder:antigravity","claude":"builder:claude","codex":"builder:codex","cursor":"builder:cursor","devin":"builder:devin"}'""",
             text,
         )
         provenance = next(row for row in text.splitlines() if row.startswith("provenance_labels_json="))
         self.assertEqual(
             json.loads(provenance[len("provenance_labels_json="):].strip("'")),
-            {"builder:claude": "claude", "builder:codex": "codex",
+            {"builder:antigravity": "antigravity", "builder:claude": "claude", "builder:codex": "codex",
              "builder:cursor": "cursor", "builder:devin": "devin", "builder:grok-bot": "cursor"},
         )
         authors = next(row for row in text.splitlines() if row.startswith("builder_authors_json="))
