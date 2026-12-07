@@ -647,6 +647,50 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
     assert decision is None
     assert "pending audit request" in reason
 
+    # 5c. Legacy (trailerless) audit comment by a default audit author that discusses
+    #     CODE_MOWER_DECISION keeps normal audit-result classification.
+    legacy_audit_body = (
+        f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n"
+        "Verified CODE_MOWER_DECISION handling.\n"
+        "Codex Audit: PASS"
+    )
+    decision, reason = resolve_label_decision(
+        _event("codex-audit-bot", legacy_audit_body, action="created", comment_id=1005),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-done"
+    assert reason == "label done"
+
+    # 5d. Bounded snapshot retry catches lagging GitHub comment history on decision events
+    #     without resurrecting comments that remain absent across all attempts.
+    from unittest import mock
+
+    from code_mower import trailer_comment_labeler as labeler_mod
+
+    created_event = _event("repo-owner", decision_body, action="created", comment_id=1002)
+    created_event["comment"]["updated_at"] = "2026-12-06T00:01:00Z"
+    snapshots = [
+        [audit_comment],
+        [audit_comment, {**decision_comment, "updated_at": "2026-12-06T00:01:00Z"}],
+    ]
+    with mock.patch.object(labeler_mod, "fetch_issue_comments", side_effect=snapshots) as fetch_mock:
+        fetched = labeler_mod._fetch_issue_comments_for_event(
+            "owner/repo",
+            42,
+            event=created_event,
+            config=config,
+            tokens=(),
+            page_cap=5,
+            attempts=3,
+            delay_seconds=0,
+        )
+    assert fetch_mock.call_count == 2
+    assert any(c.get("id") == 1002 for c in fetched)
+
     # 6. Non-authority decision comment is ignored.
     decision, reason = resolve_label_decision(
         _event("random-user", decision_body, action="created", comment_id=1003),

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
@@ -197,6 +198,88 @@ def _is_decision_comment_event(event: Mapping[str, Any]) -> bool:
     return "CODE_MOWER_DECISION" in comment_body or "CODE_MOWER_DECISION" in previous_body
 
 
+def _is_audit_comment_for_lane(author: str, body: str, config: LaneConfig) -> bool:
+    if author.lower() not in config.comment_authors():
+        return False
+    if (
+        config.is_configured_comment_author(author)
+        and not config.is_default_comment_author(author)
+        and not has_authoritative_trailer(body, config)
+    ):
+        return False
+    return classify_audit_comment(body, config) is not None
+
+
+def _should_reconcile_decision_event(event: Mapping[str, Any], config: LaneConfig) -> bool:
+    if not _is_decision_comment_event(event):
+        return False
+    if str(event.get("action") or "") == "deleted":
+        return True
+    comment = event.get("comment") or {}
+    author = str(((comment.get("user") or {}).get("login")) or "")
+    body = str(comment.get("body") or "")
+    return not _is_audit_comment_for_lane(author, body, config)
+
+
+DECISION_SNAPSHOT_ATTEMPTS = 3
+DECISION_SNAPSHOT_DELAY_SECONDS = 2.0
+
+
+def _decision_snapshot_matches_event(
+    issue_comments: Sequence[Mapping[str, Any]],
+    event_comment: Mapping[str, Any],
+    *,
+    action: str,
+) -> bool:
+    event_id = str(event_comment.get("id") or "")
+    if not event_id:
+        return True
+    matched = next(
+        (comment for comment in issue_comments if str(comment.get("id") or "") == event_id),
+        None,
+    )
+    if action == "deleted":
+        return matched is None
+    if matched is None:
+        return False
+    event_updated = str(event_comment.get("updated_at") or event_comment.get("created_at") or "")
+    fetched_updated = str(matched.get("updated_at") or matched.get("created_at") or "")
+    return not event_updated or fetched_updated >= event_updated
+
+
+def _fetch_issue_comments_for_event(
+    repo: str,
+    issue_number: int,
+    *,
+    event: Mapping[str, Any],
+    config: LaneConfig,
+    tokens: Sequence[GitHubToken],
+    page_cap: int,
+    attempts: int = DECISION_SNAPSHOT_ATTEMPTS,
+    delay_seconds: float = DECISION_SNAPSHOT_DELAY_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[dict[str, Any]]:
+    reconcile_decision = _should_reconcile_decision_event(event, config)
+    max_attempts = max(1, attempts) if reconcile_decision else 1
+    event_comment = event.get("comment") or {}
+    action = str(event.get("action") or "")
+    comments: list[dict[str, Any]] = []
+    for attempt in range(max_attempts):
+        comments = fetch_issue_comments(
+            repo,
+            issue_number,
+            tokens=tokens,
+            page_cap=page_cap,
+        )
+        if not reconcile_decision or _decision_snapshot_matches_event(
+            comments, event_comment, action=action
+        ):
+            return comments
+        if attempt < max_attempts - 1 and delay_seconds > 0:
+            sleep(delay_seconds)
+    return comments
+
+
 def _latest_current_audit_comment(
     *,
     issue_comments: Sequence[Mapping[str, Any]],
@@ -324,11 +407,7 @@ def resolve_label_decision(
     body = comment.get("body") or ""
     issue_number = int(issue["number"])
 
-    if is_decision_event and (
-        action == "deleted"
-        or author.lower() not in config.comment_authors()
-        or not has_authoritative_trailer(body, config)
-    ):
+    if _should_reconcile_decision_event(event, config):
         if not config.decision_coverage:
             return None, "lane does not use decision coverage"
         normalized_authorities = {
@@ -546,9 +625,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ]
             page_cap = int(os.environ.get("CODE_MOWER_LABELER_COMMENT_PAGE_CAP", "10"))
             try:
-                issue_comments = fetch_issue_comments(
+                issue_comments = _fetch_issue_comments_for_event(
                     repo,
                     issue_number,
+                    event=event,
+                    config=config,
                     tokens=tokens,
                     page_cap=page_cap,
                 )
@@ -560,12 +641,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 comment = event.get("comment") or {}
                 verdict_comment = comment
-                if _is_decision_comment_event(event) and (
-                    str(event.get("action") or "") == "deleted"
-                    or str(((comment.get("user") or {}).get("login") or "")).lower()
-                    not in config.comment_authors()
-                    or not has_authoritative_trailer(str(comment.get("body") or ""), config)
-                ):
+                if _should_reconcile_decision_event(event, config):
                     effective_comments = _comments_for_decision_reconciliation(
                         issue_comments,
                         comment,
