@@ -157,7 +157,6 @@ def decide_role(
         and settings.get("owner_override") is True
         and qualification is None
         and settings.get("qualification") is None
-        and qualification_state in {"repository_policy", "qualified", "missing", "stale"}
     ):
         qualification_state = "owner_override"
     if policy == "denied":

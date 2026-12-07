@@ -686,7 +686,8 @@ reply = dict(schema='code_mower.supervisor_decision.v1', binding=r['binding'],
     builder_acu=5, reviewer='claude')
 schema = json.loads(Path(args[args.index('--json-schema') + 1]).read_text())
 assert set(reply) == set(schema['required'])
-for name in ('input', 'schema', 'result', 'log', 'cli_log'):
+assert args[args.index('--log-file') + 1] == os.devnull
+for name in ('input', 'schema', 'result', 'log'):
     assert os.stat(name).st_mode & 0o077 == 0
 print(json.dumps({'structured_output': reply}))
 '''

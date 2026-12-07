@@ -178,6 +178,15 @@ class RoleDecisionTests(unittest.TestCase):
         )
         self.assertEqual((unbounded_builder["status"], unbounded_builder["reason"]), ("ineligible", "bounded_work_required"))
 
+        informational_override = roles.decide_role(
+            "devin", "reviewer", transport="devin_cli", runtime="ready",
+            config={"role_policy": {"devin": {"reviewer": {"owner_override": True}}}},
+        )
+        self.assertEqual(
+            (informational_override["status"], informational_override["qualification"], informational_override["scope"]),
+            ("eligible", "owner_override", "informational"),
+        )
+
         # Maintained antigravity orchestrator qualification record is selectable explicitly.
         pinned = roles.decide_role(
             "antigravity", "orchestrator", runtime="ready",

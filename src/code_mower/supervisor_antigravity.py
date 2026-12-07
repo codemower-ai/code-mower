@@ -98,7 +98,7 @@ class AntigravityRuntime:
             with ContextStore(self.root).locked("runtime"):
                 with tempfile.TemporaryDirectory(prefix="decision-", dir=self.root) as temporary:
                     root = Path(temporary)
-                    files = {name: root / name for name in ("input", "schema", "result", "log", "cli_log")}
+                    files = {name: root / name for name in ("input", "schema", "result", "log")}
                     for path in files.values():
                         path.touch(mode=0o600, exist_ok=False)
                     decision_schema = _decision_output_schema()
@@ -148,7 +148,7 @@ class AntigravityRuntime:
                         "--disable-slash-commands",
                         "--output-format", "json",
                         "--json-schema", str(files["schema"]),
-                        "--log-file", str(files["cli_log"]),
+                        "--log-file", os.devnull,
                         "--model", self.model,
                         "--print-timeout", f"{timeout}s",
                     ]
