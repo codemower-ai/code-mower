@@ -504,3 +504,117 @@ def test_github_actions_bot_rejects_empty_run_prs_without_commit_match(monkeypat
 
     assert decision is None
     assert reason == "github-actions[bot] audit comment is not run-attested"
+
+
+def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeypatch) -> None:
+    from pathlib import Path
+    from tools import decisions as code_mower_decisions
+
+    monkeypatch.delenv("CODEX_BOT_AUTHORS", raising=False)
+    config = load_lane_config("codex")
+    finding_id = code_mower_decisions.stable_finding_id("codex", "Sample blocker", "src/app.py")
+    marker = code_mower_decisions.render_audit_findings_marker(
+        lane="codex",
+        findings=[
+            {
+                "finding_id": finding_id,
+                "severity": "P2",
+                "title": "Sample blocker",
+                "file": "src/app.py",
+                "line": 10,
+            }
+        ],
+        complete=True,
+    )
+    audit_comment = {
+        "id": 1001,
+        "created_at": "2026-12-06T00:00:00Z",
+        "user": {"login": "codex-audit-bot"},
+        "body": (
+            f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n{marker}\n"
+            "<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->"
+        ),
+    }
+    decision_body = code_mower_decisions.render_decision_comment(
+        code_mower_decisions.DecisionRecord(
+            id="OWNER-1",
+            scope="finding",
+            resolves="",
+            finding_id=finding_id,
+            by="owner",
+            ref="#1133",
+        ),
+        note="accepted",
+    )
+    decision_comment = {
+        "id": 1002,
+        "created_at": "2026-12-06T00:01:00Z",
+        "user": {"login": "repo-owner"},
+        "body": decision_body,
+    }
+
+    # 1. Created decision comment by an authority resolves blocker -> done.
+    decision, reason = resolve_label_decision(
+        _event("repo-owner", decision_body, action="created", comment_id=1002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-done"
+    assert "codex-audit-blocked" in decision.remove_labels
+    assert reason == "label done"
+
+    # 2. Editing a decision comment to strip the marker reverts to blocked.
+    stripped_event = _event("repo-owner", "retracted", action="edited", comment_id=1002)
+    stripped_event["changes"] = {"body": {"from": decision_body}}
+    decision, reason = resolve_label_decision(
+        stripped_event,
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, decision_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-blocked"
+    assert "codex-audit-done" in decision.remove_labels
+    assert reason == "label blocked"
+
+    # 3. Deleting the decision comment reverts to blocked even if stale snapshot still includes it.
+    decision, reason = resolve_label_decision(
+        _event("repo-owner", decision_body, action="deleted", comment_id=1002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, decision_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-blocked"
+    assert "codex-audit-done" in decision.remove_labels
+    assert reason == "label blocked"
+
+    # 4. Non-authority decision comment is ignored.
+    decision, reason = resolve_label_decision(
+        _event("random-user", decision_body, action="created", comment_id=1003),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is None
+    assert "non-authority" in reason
+
+    # 5. Gate and labeler workflow templates trigger on CODE_MOWER_DECISION create/edit/delete.
+    root = Path(__file__).resolve().parents[1]
+    for rel_path in (
+        "src/code_mower/templates/workflows/code-mower-gate.yml.j2",
+        ".github/workflows/code-mower-gate.yml",
+        "src/code_mower/templates/workflows/trailer-comment-labeler.yml.j2",
+        ".github/workflows/claude-audit-labeler.yml",
+        ".github/workflows/codex-audit-labeler.yml",
+    ):
+        text = (root / rel_path).read_text(encoding="utf-8")
+        assert "types: [created, edited, deleted]" in text, rel_path
+        assert "contains(github.event.comment.body, 'CODE_MOWER_DECISION')" in text, rel_path
+        assert "contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')" in text, rel_path

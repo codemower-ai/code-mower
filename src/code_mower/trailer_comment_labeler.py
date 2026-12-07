@@ -159,38 +159,50 @@ def _comment_sort_key(comment: Mapping[str, Any]) -> tuple[str, int]:
 def _comments_with_event_comment(
     issue_comments: Sequence[Mapping[str, Any]],
     event_comment: Mapping[str, Any],
+    *,
+    action: str = "created",
 ) -> tuple[Mapping[str, Any], ...]:
     event_id = str(event_comment.get("id") or "")
     if not event_id:
         return tuple(issue_comments)
-    if any(str(comment.get("id") or "") == event_id for comment in issue_comments):
-        return tuple(issue_comments)
-    return (*issue_comments, event_comment)
+    if action == "deleted":
+        return tuple(
+            comment for comment in issue_comments if str(comment.get("id") or "") != event_id
+        )
+    replaced = False
+    merged: list[Mapping[str, Any]] = []
+    for comment in issue_comments:
+        if str(comment.get("id") or "") == event_id:
+            merged.append({**comment, **event_comment})
+            replaced = True
+        else:
+            merged.append(comment)
+    if not replaced:
+        merged.append(event_comment)
+    return tuple(merged)
 
 
-def _is_latest_current_terminal_comment(
+def _is_decision_comment_event(event: Mapping[str, Any]) -> bool:
+    comment_body = str(((event.get("comment") or {}).get("body")) or "")
+    previous_body = str((((event.get("changes") or {}).get("body") or {}).get("from")) or "")
+    return "CODE_MOWER_DECISION" in comment_body or "CODE_MOWER_DECISION" in previous_body
+
+
+def _latest_current_terminal_comment(
     *,
-    event_comment: Mapping[str, Any],
-    issue_comments: Sequence[Mapping[str, Any]] | None,
-    current_head_sha: str | None,
+    issue_comments: Sequence[Mapping[str, Any]],
+    issue_number: int,
+    current_head_sha: str,
     config: LaneConfig,
     repo: str,
     tokens: Sequence[GitHubToken],
     github_actions_workflows: Sequence[str],
     actions_run_lookup: Optional[Callable[[str], Mapping[str, Any]]],
     commit_pull_requests_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]],
-    decision_authorities: Sequence[str],
-) -> bool:
-    if not issue_comments or not current_head_sha:
-        return True
-    decision_records = code_mower_decisions.collect_decision_records_from_comments(
-        issue_comments,
-        authorities=decision_authorities,
-    )
+    decision_records: Sequence[code_mower_decisions.DecisionRecord],
+) -> Optional[Mapping[str, Any]]:
     latest: Mapping[str, Any] | None = None
-    # GitHub webhooks can arrive before the comments API snapshot includes the
-    # event comment; freshness checks still need to compare against that event.
-    for comment in _comments_with_event_comment(issue_comments, event_comment):
+    for comment in issue_comments:
         author = str(((comment.get("user") or {}).get("login")) or "")
         if author.lower() not in config.comment_authors():
             continue
@@ -201,7 +213,7 @@ def _is_latest_current_terminal_comment(
             comment_id=comment.get("id"),
             issue_number=int((comment.get("issue_number") or 0) or 0)
             if comment.get("issue_number")
-            else int((event_comment.get("issue_number") or 0) or 0),
+            else issue_number,
             head_sha=current_head_sha,
             workflow_paths=github_actions_workflows,
             tokens=tokens,
@@ -227,6 +239,41 @@ def _is_latest_current_terminal_comment(
             continue
         if latest is None or _comment_sort_key(comment) > _comment_sort_key(latest):
             latest = comment
+    return latest
+
+
+def _is_latest_current_terminal_comment(
+    *,
+    event_comment: Mapping[str, Any],
+    issue_comments: Sequence[Mapping[str, Any]] | None,
+    current_head_sha: str | None,
+    config: LaneConfig,
+    repo: str,
+    tokens: Sequence[GitHubToken],
+    github_actions_workflows: Sequence[str],
+    actions_run_lookup: Optional[Callable[[str], Mapping[str, Any]]],
+    commit_pull_requests_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]],
+    decision_authorities: Sequence[str],
+) -> bool:
+    if not issue_comments or not current_head_sha:
+        return True
+    effective_comments = _comments_with_event_comment(issue_comments, event_comment)
+    decision_records = code_mower_decisions.collect_decision_records_from_comments(
+        effective_comments,
+        authorities=decision_authorities,
+    )
+    latest = _latest_current_terminal_comment(
+        issue_comments=effective_comments,
+        issue_number=int((event_comment.get("issue_number") or 0) or 0),
+        current_head_sha=current_head_sha,
+        config=config,
+        repo=repo,
+        tokens=tokens,
+        github_actions_workflows=github_actions_workflows,
+        actions_run_lookup=actions_run_lookup,
+        commit_pull_requests_lookup=commit_pull_requests_lookup,
+        decision_records=decision_records,
+    )
     if latest is None:
         return True
     return str(latest.get("id") or "") == str(event_comment.get("id") or "")
@@ -245,7 +292,9 @@ def resolve_label_decision(
     issue_comments: Sequence[Mapping[str, Any]] | None = None,
     decision_authorities: Sequence[str] = (),
 ) -> tuple[Optional[LabelDecision], str]:
-    if event.get("action") not in {"created", "edited"}:
+    action = str(event.get("action") or "")
+    is_decision_event = _is_decision_comment_event(event)
+    if action not in {"created", "edited"} and not (action == "deleted" and is_decision_event):
         return None, f"unsupported action: {event.get('action')}"
 
     issue = event.get("issue") or {}
@@ -254,11 +303,85 @@ def resolve_label_decision(
 
     comment = event.get("comment") or {}
     author = (comment.get("user") or {}).get("login", "")
-    if author.lower() not in config.comment_authors():
-        return None, f"ignored comment author: {author}"
-
     body = comment.get("body") or ""
     issue_number = int(issue["number"])
+
+    if is_decision_event and (
+        action == "deleted"
+        or author.lower() not in config.comment_authors()
+        or not has_authoritative_trailer(body, config)
+    ):
+        if not config.decision_coverage:
+            return None, "lane does not use decision coverage"
+        normalized_authorities = {
+            entry.strip().lower() for entry in decision_authorities if entry.strip()
+        }
+        if author.lower() not in normalized_authorities:
+            return None, f"ignored decision comment from non-authority: {author}"
+        if issue_comments is None or not current_head_sha:
+            return None, "cannot reconcile decision without current head and comment history"
+        effective_comments = _comments_with_event_comment(
+            issue_comments,
+            comment,
+            action=action,
+        )
+        decision_records = code_mower_decisions.collect_decision_records_from_comments(
+            effective_comments,
+            authorities=decision_authorities,
+        )
+        latest = _latest_current_terminal_comment(
+            issue_comments=effective_comments,
+            issue_number=issue_number,
+            current_head_sha=current_head_sha,
+            config=config,
+            repo=repo,
+            tokens=tokens,
+            github_actions_workflows=github_actions_workflows,
+            actions_run_lookup=actions_run_lookup,
+            commit_pull_requests_lookup=commit_pull_requests_lookup,
+            decision_records=decision_records,
+        )
+        if latest is None:
+            return None, "no current-head terminal audit comment to reconcile"
+        issue_labels = [
+            str(label.get("name") or "")
+            for label in issue.get("labels") or []
+            if isinstance(label, dict) and str(label.get("name") or "")
+        ]
+        issue_author = str(((issue.get("user") or {}).get("login") or ""))
+        exclusion = author_exclusion_reason(
+            lane_name=config.name,
+            labels=issue_labels,
+            author=issue_author,
+            text=str(issue.get("body") or ""),
+        )
+        if exclusion:
+            return None, exclusion
+        latest_body = str(latest.get("body") or "")
+        reviewed_sha = extract_reviewed_sha(latest_body)
+        status = classify_audit_comment(
+            latest_body,
+            config,
+            decision_records=decision_records,
+        )
+        if status == "done":
+            return LabelDecision(
+                issue_number=issue_number,
+                add_label=config.done_label,
+                remove_labels=(config.needs_label, config.blocked_label),
+                reviewed_sha=reviewed_sha,
+                reason="audit blockers resolved by decision comment",
+            ), "label done"
+        return LabelDecision(
+            issue_number=issue_number,
+            add_label=config.blocked_label,
+            remove_labels=(config.needs_label, config.done_label),
+            reviewed_sha=reviewed_sha,
+            reason="audit blocked after decision comment update",
+        ), "label blocked"
+
+    if author.lower() not in config.comment_authors():
+        return None, f"ignored comment author: {author}"
     if author.lower() == "github-actions[bot]" and not github_actions_comment_attested(
         repo=repo,
         body=body,
@@ -400,14 +523,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 # A verified workflow verdict identifies the reviewer lane without
                 # treating the local dispatcher's human login as that reviewer.
                 # Explicit builder identity and verified contribution history remain.
+                github_actions_workflows_for_lineage = tuple(
+                    parse_csv_set(os.environ.get("CODE_MOWER_GITHUB_ACTIONS_WORKFLOWS") or "")
+                )
                 comment = event.get("comment") or {}
+                verdict_comment = comment
+                if _is_decision_comment_event(event) and (
+                    str(event.get("action") or "") == "deleted"
+                    or str(((comment.get("user") or {}).get("login") or "")).lower()
+                    not in config.comment_authors()
+                    or not has_authoritative_trailer(str(comment.get("body") or ""), config)
+                ):
+                    effective_comments = _comments_with_event_comment(
+                        issue_comments,
+                        comment,
+                        action=str(event.get("action") or "created"),
+                    )
+                    lineage_decisions = code_mower_decisions.collect_decision_records_from_comments(
+                        effective_comments,
+                        authorities=code_mower_decisions.decision_authorities_from_env(),
+                    )
+                    latest_verdict = _latest_current_terminal_comment(
+                        issue_comments=effective_comments,
+                        issue_number=issue_number,
+                        current_head_sha=current_head_sha,
+                        config=config,
+                        repo=repo,
+                        tokens=tokens,
+                        github_actions_workflows=github_actions_workflows_for_lineage,
+                        actions_run_lookup=None,
+                        commit_pull_requests_lookup=None,
+                        decision_records=lineage_decisions,
+                    )
+                    if latest_verdict is not None:
+                        verdict_comment = latest_verdict
                 publication_attested = (
-                    (comment.get("user") or {}).get("login") == "github-actions[bot]"
-                    and "<!-- CODE_MOWER_AUDIT_PUBLICATION: " in str(comment.get("body") or "")
-                    and github_actions_comment_attested(repo=repo, body=comment.get("body") or "",
-                        comment_id=comment.get("id"), issue_number=issue_number,
+                    (verdict_comment.get("user") or {}).get("login") == "github-actions[bot]"
+                    and "<!-- CODE_MOWER_AUDIT_PUBLICATION: " in str(verdict_comment.get("body") or "")
+                    and github_actions_comment_attested(repo=repo, body=verdict_comment.get("body") or "",
+                        comment_id=verdict_comment.get("id"), issue_number=issue_number,
                         head_sha=current_head_sha,
-                        workflow_paths=tuple(parse_csv_set(os.environ.get("CODE_MOWER_GITHUB_ACTIONS_WORKFLOWS") or "")),
+                        workflow_paths=github_actions_workflows_for_lineage,
                         tokens=tokens)
                 )
                 lineage = lineage_from_environment(repo, issue_number, pr_current,

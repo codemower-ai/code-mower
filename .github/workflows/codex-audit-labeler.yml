@@ -5,7 +5,7 @@ on:
   repository_dispatch:
     types: [code-mower-local-audit-published]
   issue_comment:
-    types: [created, edited]
+    types: [created, edited, deleted]
 
 permissions:
   actions: write
@@ -45,6 +45,13 @@ jobs:
           (
             contains(format(',{0},', vars.CODEX_BOT_AUTHORS), format(',{0},', github.event.comment.user.login)) &&
             contains(github.event.comment.body, 'CODEX_AUDIT_STATE')
+          ) ||
+          (
+            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+            (
+              contains(github.event.comment.body, 'CODE_MOWER_DECISION') ||
+              contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')
+            )
           )
         )
       )
