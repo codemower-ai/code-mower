@@ -2188,11 +2188,21 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
             if action["id"] == "create-github-release":
                 action["required_env"] = [
                     "CANDIDATE_DIR",
+                    "CANDIDATE_RUN_ID",
+                    "RELEASE_SHA",
                     "GITHUB_RELEASE_NOTES",
                 ]
                 action["command"] = (
-                    'test -n "$CANDIDATE_DIR" && '
-                    'test -n "$GITHUB_RELEASE_NOTES" && '
+                    'test -n "$CANDIDATE_DIR" && test -n "$CANDIDATE_RUN_ID" && '
+                    'test -n "$RELEASE_SHA" && test -n "$GITHUB_RELEASE_NOTES" && '
+                    'python scripts/release_candidate.py verify --dist "$CANDIDATE_DIR" '
+                    '--source-sha "$RELEASE_SHA" --require-candidate >/dev/null && '
+                    'test "$(gh api --paginate --slurp '
+                    '"repos/codemower-ai/code-mower/actions/workflows/release-candidate.yml/runs'
+                    '?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main&status=success&per_page=100" '
+                    '| python scripts/release_candidate.py resolve-run --runs - '
+                    '--source-sha "$RELEASE_SHA" --repo codemower-ai/code-mower --id-only)" '
+                    '= "$CANDIDATE_RUN_ID" && '
                     'gh variable set CODE_MOWER_TESTPYPI_PUBLISH --repo codemower-ai/code-mower --body false && '
                     'gh variable set CODE_MOWER_PYPI_PUBLISH --repo codemower-ai/code-mower --body false && '
                     'test "$(gh variable get CODE_MOWER_TESTPYPI_PUBLISH --repo codemower-ai/code-mower '

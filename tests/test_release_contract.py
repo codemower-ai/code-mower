@@ -668,6 +668,138 @@ class WorkflowBindingTests(unittest.TestCase):
         )
         self.assertEqual([c for c in calls_dispatch_ok if c[:2] == ["api", "--paginate"]], [])
 
+    def test_create_github_release_next_action_verifies_unique_matching_candidate_before_release_create(self):
+        payload = release_readiness.render_release_readiness(ROOT)
+        action = next(a for a in payload["next_actions"] if a["id"] == "create-github-release")
+        command = action["command"]
+        target_sha = "3" * 40
+        other_sha = "4" * 40
+        target_run = self._make_run(40229873297, target_sha)
+        duplicate_run = self._make_run(40229873299, target_sha)
+        stale_run = self._make_run(35679417608, other_sha)
+
+        fixture_root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, fixture_root, True)
+        good_dir = fixture_root / "good-candidate"
+        wrong_sha_dir = fixture_root / "wrong-sha-candidate"
+        self._build_verified_candidate_fixture(good_dir, target_sha, release_pr=1122)
+        self._build_verified_candidate_fixture(wrong_sha_dir, other_sha, release_pr=1100)
+        notes_file = fixture_root / "notes.md"
+        notes_file.write_text("# Release Notes\n", encoding="utf-8")
+
+        def run_release_create(
+            *,
+            candidate_dir: Path,
+            candidate_run_id: str,
+            release_sha: str,
+            runs_pages: list[dict],
+        ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+            temp_dir = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, temp_dir, True)
+            workspace = temp_dir / "workspace"
+            workspace.mkdir()
+            (workspace / "scripts").symlink_to(ROOT / "scripts")
+            bin_dir = temp_dir / "bin"
+            bin_dir.mkdir()
+            state_file = temp_dir / "gh_state.json"
+            log_file = temp_dir / "gh_calls.jsonl"
+            state_file.write_text(
+                json.dumps({"runs_pages": runs_pages, "release_sha": release_sha}),
+                encoding="utf-8",
+            )
+            python_shim = bin_dir / "python"
+            python_shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+            python_shim.chmod(python_shim.stat().st_mode | stat.S_IXUSR)
+
+            gh_stub = bin_dir / "gh"
+            gh_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "state = json.loads(Path(os.environ['GH_STUB_STATE']).read_text(encoding='utf-8'))\n"
+                "with Path(os.environ['GH_STUB_LOG']).open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(args) + '\\n')\n"
+                "if args[:3] == ['api', '--paginate', '--slurp']:\n"
+                "    print(json.dumps(state['runs_pages']))\n"
+                "elif args[:2] == ['variable', 'set']:\n"
+                "    pass\n"
+                "elif args[:2] == ['variable', 'get']:\n"
+                "    print('false')\n"
+                "elif args[:2] == ['release', 'view']:\n"
+                "    sys.exit(1)\n"
+                "elif args[:2] == ['release', 'create']:\n"
+                "    pass\n"
+                "else:\n"
+                "    sys.exit(f'unexpected gh invocation: {args}')\n",
+                encoding="utf-8",
+            )
+            gh_stub.chmod(gh_stub.stat().st_mode | stat.S_IXUSR)
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "PYTHONPATH": str(ROOT),
+                "CANDIDATE_DIR": str(candidate_dir),
+                "CANDIDATE_RUN_ID": candidate_run_id,
+                "RELEASE_SHA": release_sha,
+                "GITHUB_RELEASE_NOTES": str(notes_file),
+                "GH_STUB_STATE": str(state_file),
+                "GH_STUB_LOG": str(log_file),
+            }
+            res = subprocess.run(
+                ["/bin/bash", "-c", command],
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            calls = (
+                [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+                if log_file.exists()
+                else []
+            )
+            return res, calls
+
+        # 1. Unique matching attempt-1 candidate succeeds and reaches gh release create.
+        ok, ok_calls = run_release_create(
+            candidate_dir=good_dir,
+            candidate_run_id="40229873297",
+            release_sha=target_sha,
+            runs_pages=[{"workflow_runs": [stale_run, target_run]}],
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(len([c for c in ok_calls if c[:2] == ["release", "create"]]), 1)
+
+        # 2. Ambiguous multiple attempt-1 candidates fail closed before gh release create.
+        ambig, ambig_calls = run_release_create(
+            candidate_dir=good_dir,
+            candidate_run_id="40229873297",
+            release_sha=target_sha,
+            runs_pages=[{"workflow_runs": [target_run, duplicate_run]}],
+        )
+        self.assertNotEqual(ambig.returncode, 0)
+        self.assertEqual([c for c in ambig_calls if c[:2] == ["release", "create"]], [])
+
+        # 3. Resolved candidate run ID mismatch fails closed before gh release create.
+        mismatch, mismatch_calls = run_release_create(
+            candidate_dir=good_dir,
+            candidate_run_id="35679417608",
+            release_sha=target_sha,
+            runs_pages=[{"workflow_runs": [stale_run, target_run]}],
+        )
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertEqual([c for c in mismatch_calls if c[:2] == ["release", "create"]], [])
+
+        # 4. Candidate directory from a different SHA fails closed before any gh call.
+        bad_dir, bad_dir_calls = run_release_create(
+            candidate_dir=wrong_sha_dir,
+            candidate_run_id="40229873297",
+            release_sha=target_sha,
+            runs_pages=[{"workflow_runs": [target_run]}],
+        )
+        self.assertNotEqual(bad_dir.returncode, 0)
+        self.assertEqual(bad_dir_calls, [])
+
 
 class CandidateRunResolutionTests(unittest.TestCase):
     @staticmethod
@@ -755,6 +887,24 @@ class CandidateRunResolutionTests(unittest.TestCase):
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertEqual(ok.stdout.strip(), "202")
+
+            ok_stdin = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/release_candidate.py"),
+                    "resolve-run",
+                    "--runs",
+                    "-",
+                    "--source-sha",
+                    SHA,
+                    "--id-only",
+                ],
+                input=runs_path.read_text(encoding="utf-8"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok_stdin.returncode, 0, ok_stdin.stderr)
+            self.assertEqual(ok_stdin.stdout.strip(), "202")
 
             runs_path.write_text(
                 json.dumps([{"workflow_runs": [self._run(101, head_sha="b" * 40)]}]),

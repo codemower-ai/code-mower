@@ -381,7 +381,12 @@ def main(argv=None):
     try:
         if args.action == "resolve-run":
             require(args.runs is not None, "resolve-run requires --runs")
-            payload = json.loads(args.runs.resolve().read_text(encoding="utf-8"))
+            raw_runs = (
+                sys.stdin.read()
+                if str(args.runs) == "-"
+                else args.runs.resolve().read_text(encoding="utf-8")
+            )
+            payload = json.loads(raw_runs)
             result = resolve_candidate_run(payload, args.source_sha, repository=args.repo)
             if args.id_only:
                 print(result["candidate_run_id"])

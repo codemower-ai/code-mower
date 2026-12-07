@@ -138,10 +138,13 @@ GitHub Release creation cannot race a repository variable update because the
    failed/incomplete runs, non-`main` runs, foreign repositories, zero
    matches, and ambiguous multiple attempt-1 matches for the same SHA all fail
    closed before any artifact download or upload.
-4. Before creating the GitHub Release, operators only need the release's
-   attempt-1 immutable candidate to exist and `CODE_MOWER_TESTPYPI_PUBLISH` /
-   `CODE_MOWER_PYPI_PUBLISH` to remain `false` (disabled by default). No
-   candidate-run repository variable update or cleanup is required.
+4. Before creating the GitHub Release, operators verify `$CANDIDATE_DIR`
+   against `$RELEASE_SHA`, confirm that `scripts/release_candidate.py resolve-run`
+   resolves a unique attempt-1 candidate run matching `$CANDIDATE_RUN_ID`
+   (catching missing or duplicate candidates before the release is published),
+   and keep `CODE_MOWER_TESTPYPI_PUBLISH` / `CODE_MOWER_PYPI_PUBLISH` set to
+   `false` (disabled by default). No candidate-run repository variable update
+   or cleanup is required.
 
 ## One-Time TestPyPI Setup
 
