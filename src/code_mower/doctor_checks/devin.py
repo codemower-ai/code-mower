@@ -61,6 +61,8 @@ def devin_selection_ambiguity(
 def devin_effective_lanes(
     effective_lanes: Iterable[tuple[str, Mapping[str, Any]]],
     transport: str | None = None,
+    *,
+    config: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[str, Mapping[str, Any]], ...]:
     """Return the selected Devin lanes as their IDs and effective configs.
 
@@ -85,7 +87,7 @@ def devin_effective_lanes(
     matched: list[tuple[str, Mapping[str, Any]]] = []
     declared_transports: set[str] = set()
     for lane_id, effective in effective_lanes:
-        declared = devin_lane_transport_name(lane_id, effective)
+        declared = devin_lane_transport_name(lane_id, effective, config=config)
         if declared is not None and wanted in (None, declared):
             matched.append((lane_id, effective))
             declared_transports.add(declared)
@@ -102,6 +104,8 @@ def devin_effective_lanes(
 def devin_effective_lane(
     effective_lanes: Iterable[tuple[str, Mapping[str, Any]]],
     transport: str | None = None,
+    *,
+    config: Mapping[str, Any] | None = None,
 ) -> tuple[str, Mapping[str, Any]] | None:
     """Return the one selected Devin review lane, for single-lane callers.
 
@@ -109,7 +113,7 @@ def devin_effective_lane(
         ConfigError: when several lanes are selected, because a single answer
             would report one lane's configuration under another lane's identity.
     """
-    matched = devin_effective_lanes(effective_lanes, transport)
+    matched = devin_effective_lanes(effective_lanes, transport, config=config)
     if len(matched) > 1:
         raise code_mower_config.ConfigError(
             "several active Devin lanes are selected ("
@@ -150,7 +154,9 @@ def check_devin_readiness(
         selected = transport or selected_devin_transport(
             config, lanes=lanes, profile=config_profile
         )
-        selected_lanes = devin_effective_lanes(effective_lanes, selected)
+        selected_lanes = devin_effective_lanes(
+            effective_lanes, selected, config=config
+        )
         findings = devin_readiness(
             config,
             lanes=lanes,

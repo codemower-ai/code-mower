@@ -144,6 +144,7 @@ def build_next_steps(
     pr: str = "123",
     advanced: bool = False,
     config_path: str | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     _validate_repo_and_pr(repo, pr)
     quoted_repo = shlex.quote(repo)
@@ -254,10 +255,12 @@ def build_next_steps(
 
     # A lane is Devin because of what it declares, so a valid custom-named lane
     # receives the same readiness step as the canonical ones.
+    policy_config = config if config is not None else templates
     devin_lanes = [
         lane
         for lane in lanes
-        if devin_lane_transport_name(lane, catalog.get(lane, {})) is not None
+        if devin_lane_transport_name(lane, catalog.get(lane, {}), config=policy_config)
+        is not None
     ]
     if devin_lanes:
         devin_command = "code-mower doctor"
@@ -562,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
         config_path = args.config
         if not config_path and not args.provider_templates and Path("code-mower.yml").is_file():
             config_path = "code-mower.yml"
+        config: Mapping[str, Any] | None = None
         if config_path:
             config = load_config(Path(config_path))
             templates = {"profiles": config.get("profiles"), "provider_templates": config.get("lanes")}
@@ -576,6 +580,7 @@ def main(argv: list[str] | None = None) -> int:
             pr=args.pr,
             advanced=args.advanced,
             config_path=config_path,
+            config=config,
         )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)

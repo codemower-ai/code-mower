@@ -350,6 +350,7 @@ def run_doctor(
                 lane_id,
                 effective,
                 source_lane=lane,
+                config=config,
                 repo_root=repo_root,
                 missing_workflow_is_warning=using_packaged_example,
                 adoption_posture=adoption_posture,

@@ -224,7 +224,9 @@ def _lane_transports(
     for lane in lanes:
         declaration = declarations.get(lane)
         transport = devin_lane_transport_name(
-            lane, declaration if isinstance(declaration, Mapping) else None
+            lane,
+            declaration if isinstance(declaration, Mapping) else None,
+            config=config,
         )
         if transport is not None:
             resolved[lane] = transport
