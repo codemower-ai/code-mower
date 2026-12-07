@@ -378,6 +378,11 @@
       "target": "docs/v161-release-runbook.md"
     },
     {
+      "kind": "doc",
+      "source": "docs/v2-strategy-synthesis.md",
+      "target": "docs/v2-strategy-synthesis.md"
+    },
+    {
       "kind": "package",
       "source": "generated",
       "target": "pyproject.toml"
