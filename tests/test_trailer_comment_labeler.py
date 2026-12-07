@@ -937,3 +937,57 @@ def test_resolve_label_decision_caches_lookups_and_skips_stale_bot_comments(monk
             assert "exceeded limit" in str(exc)
         else:  # pragma: no cover - assertion guard
             raise AssertionError("expected RuntimeError when jobs total_count > 100")
+
+
+def test_github_actions_bot_stale_event_comment_attests_reviewed_sha_and_requeues(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("CODEX_BOT_AUTHORS", raising=False)
+    config = load_lane_config("codex")
+    reviewed_sha = "1" * 40
+    stale_body = _bound_actions_body(
+        f"## Codex audit\nHead SHA: `{reviewed_sha}`\n"
+        "<!-- CODE_MOWER_AUDIT_RUN: run_id=12345 -->\n"
+        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n",
+        comment_id=9001,
+    )
+
+    # Legitimately run-attested stale/head-changed event comment reaches the requeue branch
+    # (and can never set done/blocked for the moved head).
+    decision, reason = resolve_label_decision(
+        _event("github-actions[bot]", stale_body, comment_id=9001),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        repo="owner/repo",
+        tokens=(GitHubToken("TEST_TOKEN", "token"),),
+        github_actions_workflows=(".github/workflows/local-cli-audit.yml",),
+        actions_run_lookup=lambda _run_id: {
+            "event": "pull_request_target",
+            "head_sha": reviewed_sha,
+            "path": ".github/workflows/local-cli-audit.yml",
+            "pull_requests": [{"number": 42, "head": {"sha": reviewed_sha}}],
+        },
+    )
+    assert decision is not None
+    assert decision.add_label == "needs-codex-audit"
+    assert decision.remove_labels == ("codex-audit-done", "codex-audit-blocked")
+    assert decision.reviewed_sha == reviewed_sha
+    assert reason == "label needs audit"
+
+    # Unattested stale event comment (run tied to another head/PR) still fails closed.
+    rejected, rejected_reason = resolve_label_decision(
+        _event("github-actions[bot]", stale_body, comment_id=9001),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        repo="owner/repo",
+        tokens=(GitHubToken("TEST_TOKEN", "token"),),
+        github_actions_workflows=(".github/workflows/local-cli-audit.yml",),
+        actions_run_lookup=lambda _run_id: {
+            "event": "pull_request_target",
+            "head_sha": "9" * 40,
+            "path": ".github/workflows/local-cli-audit.yml",
+            "pull_requests": [{"number": 42, "head": {"sha": "9" * 40}}],
+        },
+    )
+    assert rejected is None
+    assert rejected_reason == "github-actions[bot] audit comment is not run-attested"

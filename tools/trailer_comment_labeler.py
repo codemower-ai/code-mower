@@ -577,12 +577,20 @@ def resolve_label_decision(
 
     if author.lower() not in config.comment_authors():
         return None, f"ignored comment author: {author}"
+    reviewed_sha = extract_reviewed_sha(body)
+    event_attested_head_sha = (
+        reviewed_sha
+        if reviewed_sha
+        and current_head_sha
+        and not sha_matches_reviewed_head(reviewed_sha, current_head_sha)
+        else (current_head_sha or "")
+    )
     if author.lower() == "github-actions[bot]" and not github_actions_comment_attested(
         repo=repo,
         body=body,
         comment_id=comment.get("id"),
         issue_number=issue_number,
-        head_sha=current_head_sha or "",
+        head_sha=event_attested_head_sha,
         workflow_paths=github_actions_workflows,
         tokens=tokens,
         actions_run_lookup=actions_run_lookup,
@@ -630,7 +638,6 @@ def resolve_label_decision(
     if exclusion:
         return None, exclusion
 
-    reviewed_sha = extract_reviewed_sha(body)
     if status != "needs" and not reviewed_sha:
         return None, "audit result is missing Head SHA"
     if reviewed_sha and current_head_sha and not sha_matches_reviewed_head(reviewed_sha, current_head_sha):

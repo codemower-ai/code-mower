@@ -1858,8 +1858,13 @@ urllib.request.urlopen=response
         import yaml
 
         expected_group = (
-            "code-mower-gate-${{ github.event.pull_request.number || "
-            "github.event.issue.number || github.event.inputs.pr_number || "
+            "code-mower-gate-${{ "
+            "(github.event_name == 'pull_request_target' && github.event.action == 'synchronize' "
+            "&& format('sync-{0}', github.event.pull_request.number)) || "
+            "(github.event_name == 'workflow_dispatch' "
+            "&& format('dispatch-{0}-{1}', github.event.inputs.pr_number, github.event.inputs.head_sha)) || "
+            "github.event.pull_request.number || "
+            "github.event.issue.number || "
             "github.event.workflow_run.pull_requests[0].number || "
             "(github.event.workflow_run.head_branch != github.event.repository.default_branch "
             "&& github.event.workflow_run.head_branch) || github.run_id }}"
@@ -1875,7 +1880,9 @@ urllib.request.urlopen=response
             (ROOT / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8")
         )
         # Job-level concurrency guarantees ignored issue_comment events skipped by jobs.gate.if
-        # never enter the PR queue or evict a pending real gate run.
+        # never enter the PR queue, synchronize runs live in a dedicated sync-<pr> group so
+        # Clear stale Code Mower gate override cannot be evicted by other events, and
+        # workflow_dispatch runs are head-scoped so stale dispatches cannot evict live PR runs.
         self.assertNotIn("concurrency", parsed)
         self.assertEqual(
             parsed["jobs"]["gate"]["concurrency"],
