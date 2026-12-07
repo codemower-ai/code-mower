@@ -193,8 +193,8 @@ def _comments_with_event_comment(
 
 
 def _is_decision_comment_event(event: Mapping[str, Any]) -> bool:
-    comment_body = str(((event.get("comment") or {}).get("body")) or "")
-    previous_body = str((((event.get("changes") or {}).get("body") or {}).get("from")) or "")
+    comment_body = str(((event.get("comment") or {}).get("body")) or "").upper()
+    previous_body = str((((event.get("changes") or {}).get("body") or {}).get("from")) or "").upper()
     return "CODE_MOWER_DECISION" in comment_body or "CODE_MOWER_DECISION" in previous_body
 
 

@@ -566,6 +566,20 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
     assert "codex-audit-blocked" in decision.remove_labels
     assert reason == "label done"
 
+    # 1b. Lowercase decision marker is also recognized (matching DECISION_MARKER_RE).
+    lower_decision_body = decision_body.replace("CODE_MOWER_DECISION", "code_mower_decision")
+    lower_decision_comment = {**decision_comment, "body": lower_decision_body}
+    decision, reason = resolve_label_decision(
+        _event("repo-owner", lower_decision_body, action="created", comment_id=1002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, lower_decision_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-done"
+    assert reason == "label done"
+
     # 2. Editing a decision comment to strip the marker reverts to blocked (live fetched body).
     stripped_comment = {**decision_comment, "body": "retracted"}
     stripped_event = _event("repo-owner", "retracted", action="edited", comment_id=1002)
