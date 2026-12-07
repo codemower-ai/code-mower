@@ -156,39 +156,39 @@ def _comment_sort_key(comment: Mapping[str, Any]) -> tuple[str, int]:
     )
 
 
-def _comment_revision_timestamp(comment: Mapping[str, Any]) -> str:
-    return str(comment.get("updated_at") or comment.get("created_at") or "")
+def _comments_for_decision_reconciliation(
+    issue_comments: Sequence[Mapping[str, Any]],
+    event_comment: Mapping[str, Any],
+    *,
+    action: str,
+) -> tuple[Mapping[str, Any], ...]:
+    """Use live fetched comments for decision reconciliation without resurrecting deletions.
+
+    On ``deleted`` events, defensively exclude the deleted comment ID in case the
+    fetched snapshot lagged. On ``created``/``edited`` events, trust the live
+    fetched comment history so delayed webhooks cannot restore a deleted decision
+    or overwrite a newer revision.
+    """
+    if action != "deleted":
+        return tuple(issue_comments)
+    event_id = str(event_comment.get("id") or "")
+    if not event_id:
+        return tuple(issue_comments)
+    return tuple(
+        comment for comment in issue_comments if str(comment.get("id") or "") != event_id
+    )
 
 
 def _comments_with_event_comment(
     issue_comments: Sequence[Mapping[str, Any]],
     event_comment: Mapping[str, Any],
-    *,
-    action: str = "created",
 ) -> tuple[Mapping[str, Any], ...]:
     event_id = str(event_comment.get("id") or "")
     if not event_id:
         return tuple(issue_comments)
-    if action == "deleted":
-        return tuple(
-            comment for comment in issue_comments if str(comment.get("id") or "") != event_id
-        )
-    replaced = False
-    merged: list[Mapping[str, Any]] = []
-    event_ts = _comment_revision_timestamp(event_comment)
-    for comment in issue_comments:
-        if str(comment.get("id") or "") == event_id:
-            existing_ts = _comment_revision_timestamp(comment)
-            if existing_ts and event_ts and existing_ts > event_ts:
-                merged.append(comment)
-            else:
-                merged.append({**comment, **event_comment})
-            replaced = True
-        else:
-            merged.append(comment)
-    if not replaced:
-        merged.append(event_comment)
-    return tuple(merged)
+    if any(str(comment.get("id") or "") == event_id for comment in issue_comments):
+        return tuple(issue_comments)
+    return (*issue_comments, event_comment)
 
 
 def _is_decision_comment_event(event: Mapping[str, Any]) -> bool:
@@ -197,7 +197,7 @@ def _is_decision_comment_event(event: Mapping[str, Any]) -> bool:
     return "CODE_MOWER_DECISION" in comment_body or "CODE_MOWER_DECISION" in previous_body
 
 
-def _latest_current_terminal_comment(
+def _latest_current_audit_comment(
     *,
     issue_comments: Sequence[Mapping[str, Any]],
     issue_number: int,
@@ -209,8 +209,11 @@ def _latest_current_terminal_comment(
     actions_run_lookup: Optional[Callable[[str], Mapping[str, Any]]],
     commit_pull_requests_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]],
     decision_records: Sequence[code_mower_decisions.DecisionRecord],
-) -> Optional[Mapping[str, Any]]:
+    include_requeues: bool = False,
+) -> tuple[Optional[Mapping[str, Any]], Optional[str]]:
     latest: Mapping[str, Any] | None = None
+    latest_status: Optional[str] = None
+    allowed_statuses = {"done", "blocked", "needs"} if include_requeues else {"done", "blocked"}
     for comment in issue_comments:
         author = str(((comment.get("user") or {}).get("login")) or "")
         if author.lower() not in config.comment_authors():
@@ -241,14 +244,18 @@ def _latest_current_terminal_comment(
             config,
             decision_records=decision_records,
         )
-        if status not in {"done", "blocked"}:
+        if status not in allowed_statuses:
             continue
         reviewed_sha = extract_reviewed_sha(body)
-        if not reviewed_sha or not sha_matches_reviewed_head(reviewed_sha, current_head_sha):
+        if status == "needs":
+            if reviewed_sha and not sha_matches_reviewed_head(reviewed_sha, current_head_sha):
+                continue
+        elif not reviewed_sha or not sha_matches_reviewed_head(reviewed_sha, current_head_sha):
             continue
         if latest is None or _comment_sort_key(comment) > _comment_sort_key(latest):
             latest = comment
-    return latest
+            latest_status = status
+    return latest, latest_status
 
 
 def _is_latest_current_terminal_comment(
@@ -271,7 +278,7 @@ def _is_latest_current_terminal_comment(
         effective_comments,
         authorities=decision_authorities,
     )
-    latest = _latest_current_terminal_comment(
+    latest, _status = _latest_current_audit_comment(
         issue_comments=effective_comments,
         issue_number=int((event_comment.get("issue_number") or 0) or 0),
         current_head_sha=current_head_sha,
@@ -329,7 +336,7 @@ def resolve_label_decision(
             return None, f"ignored decision comment from non-authority: {author}"
         if issue_comments is None or not current_head_sha:
             return None, "cannot reconcile decision without current head and comment history"
-        effective_comments = _comments_with_event_comment(
+        effective_comments = _comments_for_decision_reconciliation(
             issue_comments,
             comment,
             action=action,
@@ -338,7 +345,7 @@ def resolve_label_decision(
             effective_comments,
             authorities=decision_authorities,
         )
-        latest = _latest_current_terminal_comment(
+        latest, status = _latest_current_audit_comment(
             issue_comments=effective_comments,
             issue_number=issue_number,
             current_head_sha=current_head_sha,
@@ -349,9 +356,12 @@ def resolve_label_decision(
             actions_run_lookup=actions_run_lookup,
             commit_pull_requests_lookup=commit_pull_requests_lookup,
             decision_records=decision_records,
+            include_requeues=True,
         )
         if latest is None:
             return None, "no current-head terminal audit comment to reconcile"
+        if status == "needs":
+            return None, "latest audit result is a requeue; preserving needs-audit label"
         issue_labels = [
             str(label.get("name") or "")
             for label in issue.get("labels") or []
@@ -368,11 +378,6 @@ def resolve_label_decision(
             return None, exclusion
         latest_body = str(latest.get("body") or "")
         reviewed_sha = extract_reviewed_sha(latest_body)
-        status = classify_audit_comment(
-            latest_body,
-            config,
-            decision_records=decision_records,
-        )
         if status == "done":
             return LabelDecision(
                 issue_number=issue_number,
@@ -543,7 +548,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     not in config.comment_authors()
                     or not has_authoritative_trailer(str(comment.get("body") or ""), config)
                 ):
-                    effective_comments = _comments_with_event_comment(
+                    effective_comments = _comments_for_decision_reconciliation(
                         issue_comments,
                         comment,
                         action=str(event.get("action") or "created"),
@@ -552,7 +557,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         effective_comments,
                         authorities=code_mower_decisions.decision_authorities_from_env(),
                     )
-                    latest_verdict = _latest_current_terminal_comment(
+                    latest_verdict, latest_verdict_status = _latest_current_audit_comment(
                         issue_comments=effective_comments,
                         issue_number=issue_number,
                         current_head_sha=current_head_sha,
@@ -563,8 +568,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         actions_run_lookup=None,
                         commit_pull_requests_lookup=None,
                         decision_records=lineage_decisions,
+                        include_requeues=True,
                     )
-                    if latest_verdict is not None:
+                    if latest_verdict is not None and latest_verdict_status in {"done", "blocked"}:
                         verdict_comment = latest_verdict
                 publication_attested = (
                     (verdict_comment.get("user") or {}).get("login") == "github-actions[bot]"

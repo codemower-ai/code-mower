@@ -553,12 +553,12 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
         "body": decision_body,
     }
 
-    # 1. Created decision comment by an authority resolves blocker -> done.
+    # 1. Created decision comment present in live fetched comments resolves blocker -> done.
     decision, reason = resolve_label_decision(
         _event("repo-owner", decision_body, action="created", comment_id=1002),
         current_head_sha=HEAD_SHA,
         config=config,
-        issue_comments=[audit_comment],
+        issue_comments=[audit_comment, decision_comment],
         decision_authorities=("repo-owner",),
     )
     assert decision is not None
@@ -566,14 +566,15 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
     assert "codex-audit-blocked" in decision.remove_labels
     assert reason == "label done"
 
-    # 2. Editing a decision comment to strip the marker reverts to blocked.
+    # 2. Editing a decision comment to strip the marker reverts to blocked (live fetched body).
+    stripped_comment = {**decision_comment, "body": "retracted"}
     stripped_event = _event("repo-owner", "retracted", action="edited", comment_id=1002)
     stripped_event["changes"] = {"body": {"from": decision_body}}
     decision, reason = resolve_label_decision(
         stripped_event,
         current_head_sha=HEAD_SHA,
         config=config,
-        issue_comments=[audit_comment, decision_comment],
+        issue_comments=[audit_comment, stripped_comment],
         decision_authorities=("repo-owner",),
     )
     assert decision is not None
@@ -594,27 +595,37 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
     assert "codex-audit-done" in decision.remove_labels
     assert reason == "label blocked"
 
-    # 4. Out-of-order webhook carrying an older updated_at must not overwrite newer fetched revision.
-    stale_created_event = _event("repo-owner", decision_body, action="created", comment_id=1002)
-    stale_created_event["comment"]["created_at"] = "2026-12-06T00:01:00Z"
-    stale_created_event["comment"]["updated_at"] = "2026-12-06T00:01:00Z"
-    newer_stripped_comment = {
-        "id": 1002,
-        "created_at": "2026-12-06T00:01:00Z",
-        "updated_at": "2026-12-06T00:05:00Z",
-        "user": {"login": "repo-owner"},
-        "body": "retracted",
-    }
+    # 4. Delayed created/edited webhook must not resurrect a deleted decision absent from live comments.
     decision, reason = resolve_label_decision(
-        stale_created_event,
+        _event("repo-owner", decision_body, action="created", comment_id=1002),
         current_head_sha=HEAD_SHA,
         config=config,
-        issue_comments=[audit_comment, newer_stripped_comment],
+        issue_comments=[audit_comment],
         decision_authorities=("repo-owner",),
     )
     assert decision is not None
     assert decision.add_label == "codex-audit-blocked"
     assert reason == "label blocked"
+
+    # 5. Newer audit requeue ('needs') is preserved rather than restoring an older terminal verdict.
+    requeue_comment = {
+        "id": 1004,
+        "created_at": "2026-12-06T00:02:00Z",
+        "user": {"login": "codex-audit-bot"},
+        "body": (
+            f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n"
+            "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->"
+        ),
+    }
+    decision, reason = resolve_label_decision(
+        _event("repo-owner", decision_body, action="created", comment_id=1002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, decision_comment, requeue_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is None
+    assert "requeue" in reason
 
     # 5. Non-authority decision comment is ignored.
     decision, reason = resolve_label_decision(
