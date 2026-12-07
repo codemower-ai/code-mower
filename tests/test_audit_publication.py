@@ -1865,10 +1865,12 @@ urllib.request.urlopen=response
             "&& format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || "
             "(github.event_name == 'workflow_dispatch' "
             "&& format('dispatch-{0}-{1}', github.event.inputs.pr_number, github.event.inputs.head_sha)) || "
-            "format('live-{0}', github.event.issue.number || "
-            "github.event.workflow_run.pull_requests[0].number || "
-            "(github.event.workflow_run.head_branch != github.event.repository.default_branch "
-            "&& github.event.workflow_run.head_branch) || github.run_id) }}"
+            "((github.event.issue.number || github.event.workflow_run.pull_requests[0].number) "
+            "&& format('live-pr-{0}', github.event.issue.number || github.event.workflow_run.pull_requests[0].number)) || "
+            "(github.event.workflow_run.head_branch "
+            "&& github.event.workflow_run.head_branch != github.event.repository.default_branch "
+            "&& format('live-branch-{0}-{1}', github.event.workflow_run.head_repository.full_name || github.repository, github.event.workflow_run.head_branch)) || "
+            "format('live-run-{0}', github.run_id) }}"
         )
         for rel_path in (
             "src/code_mower/templates/workflows/code-mower-gate.yml.j2",
