@@ -215,6 +215,47 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
         self.assertEqual(len(calls), 1, output)
         self.assertIn("was refused", output)
 
+    def test_gate_paginates_all_pr_label_reads_and_fails_closed_on_override_api_error(self) -> None:
+        from tools.audit_labeler_lib import flatten_paginated_items
+
+        for path in (TEMPLATE, CHECKED_IN):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn(
+                'gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels"',
+                text,
+                str(path),
+            )
+            self.assertNotIn("grep -Fxq", text, str(path))
+            self.assertIn(
+                'gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" > "${labels_file}"',
+                text,
+                str(path),
+            )
+            self.assertIn(
+                'if ! gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100"',
+                text,
+                str(path),
+            )
+            self.assertIn("for item in flatten_paginated_items(labels_payload)", text, str(path))
+            self.assertIn(
+                'grep -Fx -- "${CODE_MOWER_GATE_OVERRIDE_LABEL}" "${override_labels_file}" > /dev/null',
+                text,
+                str(path),
+            )
+
+        # Multi-page slurped labels (>30 labels across pages) flatten cleanly without truncation.
+        pages = [
+            [{"name": f"label-{i}"} for i in range(1, 31)],
+            [{"name": f"label-{i}"} for i in range(31, 46)],
+        ]
+        flattened = {
+            str(item.get("name") or "")
+            for item in flatten_paginated_items(pages)
+            if isinstance(item, dict)
+        }
+        self.assertEqual(len(flattened), 45)
+        self.assertIn("label-45", flattened)
+
 
 if __name__ == "__main__":
     unittest.main()
