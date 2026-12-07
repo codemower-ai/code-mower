@@ -763,10 +763,10 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
                     attempts=2,
                     delay_seconds=0,
                 )
-            except RuntimeError as exc:
+            except labeler_mod.StaleDecisionSnapshotError as exc:
                 assert "older than edited decision event" in str(exc)
             else:  # pragma: no cover - assertion guard
-                raise AssertionError("expected RuntimeError on persistently stale edited snapshot")
+                raise AssertionError("expected StaleDecisionSnapshotError on stale edited snapshot")
 
     # 6. Non-authority decision comment is ignored.
     decision, reason = resolve_label_decision(

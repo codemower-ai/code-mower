@@ -225,6 +225,10 @@ DECISION_SNAPSHOT_ATTEMPTS = 3
 DECISION_SNAPSHOT_DELAY_SECONDS = 2.0
 
 
+class StaleDecisionSnapshotError(RuntimeError):
+    """Raised when GitHub's comments API remains behind an edited decision event."""
+
+
 def _snapshot_revision_is_stale(
     fetched_comment: Mapping[str, Any],
     event_comment: Mapping[str, Any],
@@ -297,7 +301,9 @@ def _fetch_issue_comments_for_event(
             None,
         )
         if matched is not None and _snapshot_revision_is_stale(matched, event_comment):
-            raise RuntimeError("fetched comment snapshot is older than edited decision event")
+            raise StaleDecisionSnapshotError(
+                "fetched comment snapshot is older than edited decision event"
+            )
     return comments
 
 
@@ -706,6 +712,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 lineage = lineage_from_environment(repo, issue_number, pr_current,
                     lineage_core.History(issue_comments), reviewer=args.lane,
                     accounts=tuple(config.default_authors if publication_attested else config.comment_authors()))
+            except StaleDecisionSnapshotError as exc:
+                print(
+                    f"error: {exc}; rerun after GitHub comment history catches up",
+                    file=sys.stderr,
+                )
+                return 1
             except (ValueError, KeyError, RuntimeError) as exc:
                 comment_history_complete = False
                 print(
