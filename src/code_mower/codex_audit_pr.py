@@ -1100,6 +1100,8 @@ def _build_review_context_diagnostics(
     diff_bytes = _count_git_stdout_bytes(
         local_repo,
         [
+            "-c",
+            "diff.suppressBlankEmpty=false",
             "diff",
             "--no-color",
             "--no-ext-diff",
@@ -1539,6 +1541,8 @@ def _build_codex_wrapper_review_context(
     diff, full_diff_bytes, was_truncated = _run_git_stdout_limited(
         worktree_path,
         [
+            "-c",
+            "diff.suppressBlankEmpty=false",
             "diff",
             "--no-color",
             "--no-ext-diff",
@@ -1591,6 +1595,20 @@ def _annotate_unified_diff_line_numbers(diff_text: str) -> str:
                 new_remaining -= 1
                 continue
             if raw.startswith(" ") and old_remaining > 0 and new_remaining > 0:
+                annotated.append(f"L{new_line}: {raw}{eol}")
+                old_remaining -= 1
+                new_line += 1
+                new_remaining -= 1
+                continue
+            if (
+                raw in ("", "\r")
+                and old_remaining > 0
+                and new_remaining > 0
+                and not (
+                    idx + 1 < len(parts)
+                    and parts[idx + 1] == "[diff truncated by codex-audit wrapper]"
+                )
+            ):
                 annotated.append(f"L{new_line}: {raw}{eol}")
                 old_remaining -= 1
                 new_line += 1

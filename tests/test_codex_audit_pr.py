@@ -1120,6 +1120,113 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertIn("L-: -second = 2", prompt)
         self.assertIn("L2: +second = 3", prompt)
 
+    def test_annotate_unified_diff_line_numbers_preserves_empty_context_lines_and_mid_hunk_truncation(
+        self,
+    ) -> None:
+        suppressed_blank_diff = (
+            "diff --git a/src/app.py b/src/app.py\n"
+            "--- a/src/app.py\n"
+            "+++ b/src/app.py\n"
+            "@@ -1,4 +1,4 @@\n"
+            " first = 1\n"
+            "\n"
+            "-second = 2\n"
+            "+second = 3\n"
+            " third = 4\n"
+        )
+        self.assertEqual(
+            cap._annotate_unified_diff_line_numbers(suppressed_blank_diff),
+            (
+                "diff --git a/src/app.py b/src/app.py\n"
+                "--- a/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -1,4 +1,4 @@\n"
+                "L1:  first = 1\n"
+                "L2: \n"
+                "L-: -second = 2\n"
+                "L3: +second = 3\n"
+                "L4:  third = 4\n"
+            ),
+        )
+
+        truncated_mid_hunk = (
+            "diff --git a/src/app.py b/src/app.py\n"
+            "--- a/src/app.py\n"
+            "+++ b/src/app.py\n"
+            "@@ -1,10 +1,10 @@\n"
+            " first = 1\n"
+            "+second = 2\n"
+            "\n"
+            "[diff truncated by codex-audit wrapper]\n"
+        )
+        self.assertEqual(
+            cap._annotate_unified_diff_line_numbers(truncated_mid_hunk),
+            (
+                "diff --git a/src/app.py b/src/app.py\n"
+                "--- a/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -1,10 +1,10 @@\n"
+                "L1:  first = 1\n"
+                "L2: +second = 2\n"
+                "\n"
+                "[diff truncated by codex-audit wrapper]\n"
+            ),
+        )
+
+    def test_codex_wrapper_diff_preserves_lines_with_suppress_blank_empty_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Code Mower"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "code-mower@example.com"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "diff.suppressBlankEmpty", "true"],
+                cwd=repo,
+                check=True,
+            )
+            app_file = repo / "app.py"
+            app_file.write_text("first = 1\n\nsecond = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+            subprocess.run(["git", "branch", "base"], cwd=repo, check=True)
+            app_file.write_text("first = 1\n\nsecond = 3\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "head"], cwd=repo, check=True)
+
+            prompts: list[str] = []
+
+            def fake_run_progress(
+                command: list[str],
+                **kwargs: object,
+            ) -> subprocess.CompletedProcess[str]:
+                prompts.append(str(kwargs["input"]))
+                out_idx = command.index("--output-last-message") + 1
+                Path(command[out_idx]).write_text("No blockers.", encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0, stdout="No blockers.", stderr="")
+
+            config = cap.AuditConfig(github_token="", repo_paths={}, base_ref="base")
+            with (
+                mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
+                mock.patch.object(
+                    cap,
+                    "run_subprocess_with_progress",
+                    side_effect=fake_run_progress,
+                ),
+            ):
+                cap.run_codex_review(config, repo, "Trusted Code Mower decision registry:\n- none\n")
+
+        self.assertEqual(len(prompts), 1)
+        prompt = prompts[0]
+        self.assertIn("L1:  first = 1", prompt)
+        self.assertIn("L2:  ", prompt)
+        self.assertIn("L-: -second = 2", prompt)
+        self.assertIn("L3: +second = 3", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
