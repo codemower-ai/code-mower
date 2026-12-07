@@ -1861,13 +1861,14 @@ urllib.request.urlopen=response
             "code-mower-gate-${{ "
             "(github.event_name == 'pull_request_target' && github.event.action == 'synchronize' "
             "&& format('sync-{0}', github.event.pull_request.number)) || "
+            "(github.event_name == 'pull_request_target' "
+            "&& format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || "
             "(github.event_name == 'workflow_dispatch' "
             "&& format('dispatch-{0}-{1}', github.event.inputs.pr_number, github.event.inputs.head_sha)) || "
-            "github.event.pull_request.number || "
-            "github.event.issue.number || "
+            "format('live-{0}', github.event.issue.number || "
             "github.event.workflow_run.pull_requests[0].number || "
             "(github.event.workflow_run.head_branch != github.event.repository.default_branch "
-            "&& github.event.workflow_run.head_branch) || github.run_id }}"
+            "&& github.event.workflow_run.head_branch) || github.run_id) }}"
         )
         for rel_path in (
             "src/code_mower/templates/workflows/code-mower-gate.yml.j2",
