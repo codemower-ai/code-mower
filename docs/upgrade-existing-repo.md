@@ -27,9 +27,10 @@ Upgrade the installer that owns the active command before generating or
 comparing setup. Running `setup-drift` under an older release only compares the
 repository with that older release's packaged files.
 
-Confirm `code-mower==1.6.1` is visible on the selected package index before
-running either upgrade block. Prepublication qualification uses the retained
-candidate wheel from the [v1.6.1 release runbook](v161-release-runbook.md).
+`v1.6.1` is published on canonical PyPI and the
+[v1.6.1 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.6.1);
+confirm `code-mower==1.6.1` resolves on your selected package index before
+running either upgrade block.
 
 For an existing pipx install:
 

@@ -116,8 +116,9 @@ generates `.github/workflows/local-audit-publication.yml` alongside the updated
 labelers, gate and standalone verification helpers. Commit that generated set to the
 repository's default branch before switching local Claude/Codex wrappers to
 workflow publication. A PR's copy of the verifier has no publication authority.
-Before v1.6.1 is published, use its reviewed candidate wheel; afterward, use the
-exact published pin below.
+Use the published `v1.6.1` pin below (see the
+[v1.6.1 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.6.1)
+for verified release artifacts).
 
 The generated self-hosted audit job seals the verdict digest in an immutable
 Actions step before dispatch. The publisher requires that exact source

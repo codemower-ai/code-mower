@@ -80,8 +80,8 @@ each warning by the selected host posture and its remediation:
 
 Run the same posture with `--concise` for the action-oriented summary, and keep
 `--json` as the complete machine-readable record. Warning taxonomy and hosted
-scope refinements continue in v1.6.0 issue
-[#1064](https://github.com/codemower-ai/code-mower/issues/1064).
+scope refinements shipped in v1.6.0
+([#1064](https://github.com/codemower-ai/code-mower/issues/1064)).
 
 ## JSON Mode
 

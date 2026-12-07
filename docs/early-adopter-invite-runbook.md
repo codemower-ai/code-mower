@@ -40,7 +40,7 @@ Want to try Code Mower for 10 minutes?
 It is an OSS local-first tool for setting up AI peer-programmer/reviewer lanes
 on your real codebase, with optional privacy-first cloud reporting.
 
-After v1.6.1 is published, start here:
+Start here for the published v1.6.1 release:
 https://github.com/codemower-ai/code-mower/blob/v1.6.1/docs/try-in-10-minutes.md
 
 Cloud sharing is optional. The default bundle excludes source code, raw diffs,

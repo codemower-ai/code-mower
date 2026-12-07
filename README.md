@@ -23,10 +23,12 @@ The v1.4.2 release did not claim the bounded hosted Devin canary tracked by
 [#951](https://github.com/codemower-ai/code-mower/issues/951); that result is
 not claimed by its immutable qualification record.
 
-Documentation on `main` follows the source on `main`. For an installed release,
-read its immutable versioned guide. After v1.6.1 publication, use the
-[`v1.6.1` guide](https://github.com/codemower-ai/code-mower/blob/v1.6.1/docs/try-in-10-minutes.md).
-Confirm the tag and package exist before using pinned install commands.
+Documentation on `main` follows the source on `main`. For the published
+`v1.6.1` release, read its immutable
+[`v1.6.1` guide](https://github.com/codemower-ai/code-mower/blob/v1.6.1/docs/try-in-10-minutes.md)
+and see the
+[v1.6.1 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.6.1)
+for verified release artifacts and evidence.
 
 ## What Code Mower Adds
 
