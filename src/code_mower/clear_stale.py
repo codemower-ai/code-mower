@@ -274,16 +274,22 @@ def dispatch_repository_event(
 def _should_retry_repository_dispatch(
     *,
     labels: Sequence[str],
+    decision: Optional[LabelDecision],
     config: Any,
     event_name: str,
     run_attempt: str,
 ) -> bool:
+    is_recovery_run = event_name == "workflow_dispatch" or (
+        run_attempt.isdigit() and int(run_attempt) > 1
+    )
+    if not is_recovery_run:
+        return False
+    if decision is not None:
+        return decision.add_label == config.needs_label
     label_set = set(labels)
     if config.needs_label not in label_set:
         return False
-    if {config.done_label, config.blocked_label}.intersection(label_set):
-        return False
-    return event_name == "workflow_dispatch" or (run_attempt.isdigit() and int(run_attempt) > 1)
+    return not {config.done_label, config.blocked_label}.intersection(label_set)
 
 
 def _default_dispatch_ref(event: dict[str, Any]) -> str:
@@ -405,14 +411,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         and not args.dry_run
         and (
             result.requeue_added
-            or (
-                result.decision is None
-                and _should_retry_repository_dispatch(
-                    labels=labels,
-                    config=config,
-                    event_name=os.environ.get("GITHUB_EVENT_NAME", ""),
-                    run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
-                )
+            or _should_retry_repository_dispatch(
+                labels=labels,
+                decision=result.decision,
+                config=config,
+                event_name=os.environ.get("GITHUB_EVENT_NAME", ""),
+                run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
             )
         )
     )
