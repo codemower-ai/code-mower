@@ -635,6 +635,18 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
         assert decision is None
         assert "requeue" in reason
 
+    # 5b. Explicitly pending needs-audit label on unchanged head is preserved.
+    decision, reason = resolve_label_decision(
+        _event("repo-owner", decision_body, action="created", comment_id=1002),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, decision_comment],
+        decision_authorities=("repo-owner",),
+        current_labels=("needs-codex-audit",),
+    )
+    assert decision is None
+    assert "pending audit request" in reason
+
     # 6. Non-authority decision comment is ignored.
     decision, reason = resolve_label_decision(
         _event("random-user", decision_body, action="created", comment_id=1003),

@@ -308,6 +308,7 @@ def resolve_label_decision(
     commit_pull_requests_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     issue_comments: Sequence[Mapping[str, Any]] | None = None,
     decision_authorities: Sequence[str] = (),
+    current_labels: Sequence[str] | None = None,
 ) -> tuple[Optional[LabelDecision], str]:
     action = str(event.get("action") or "")
     is_decision_event = _is_decision_comment_event(event)
@@ -363,11 +364,21 @@ def resolve_label_decision(
             return None, "no current-head terminal audit comment to reconcile"
         if status == "needs":
             return None, "latest audit result is a requeue; preserving needs-audit label"
-        issue_labels = [
-            str(label.get("name") or "")
-            for label in issue.get("labels") or []
-            if isinstance(label, dict) and str(label.get("name") or "")
-        ]
+        issue_labels = (
+            [str(label) for label in current_labels if str(label)]
+            if current_labels is not None
+            else [
+                str(label.get("name") or "")
+                for label in issue.get("labels") or []
+                if isinstance(label, dict) and str(label.get("name") or "")
+            ]
+        )
+        label_set = set(issue_labels)
+        if config.needs_label in label_set and not {
+            config.done_label,
+            config.blocked_label,
+        }.intersection(label_set):
+            return None, "pending audit request is active; preserving needs-audit label"
         issue_author = str(((issue.get("user") or {}).get("login") or ""))
         exclusion = author_exclusion_reason(
             lane_name=config.name,
@@ -513,6 +524,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     event = load_json(event_path)
 
     current_head_sha = os.environ.get("DRY_RUN_HEAD_SHA")
+    current_labels: Sequence[str] | None = None
     issue_comments: Sequence[Mapping[str, Any]] | None = None
     comment_history_complete = True
     lineage = None
@@ -527,6 +539,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if issue_number and "pull_request" in issue:
             pr_current = fetch_pull_request(repo, issue_number, tokens=tokens)
             current_head_sha = pr_current["head"]["sha"]
+            current_labels = [
+                str(label.get("name") or "")
+                for label in pr_current.get("labels") or []
+                if isinstance(label, dict) and str(label.get("name") or "")
+            ]
             page_cap = int(os.environ.get("CODE_MOWER_LABELER_COMMENT_PAGE_CAP", "10"))
             try:
                 issue_comments = fetch_issue_comments(
@@ -608,6 +625,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         github_actions_workflows=github_actions_workflows,
         issue_comments=issue_comments,
         decision_authorities=code_mower_decisions.decision_authorities_from_env(),
+        current_labels=current_labels,
     )
     if decision is None:
         print(f"skip: {reason}")
