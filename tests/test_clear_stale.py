@@ -245,7 +245,15 @@ class ClearStaleTests(unittest.TestCase):
         def fake_dispatch(repo, event_type, *, client_payload, tokens):
             calls.append(("dispatch", (repo, event_type, client_payload)))
 
-        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), \
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GITHUB_TOKEN": "tok",
+                "GITHUB_EVENT_NAME": "pull_request_target",
+                "GITHUB_RUN_ATTEMPT": "1",
+            },
+            clear=False,
+        ), \
                 mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
                 mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["codex-audit-done"]), \
                 mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
@@ -283,7 +291,15 @@ class ClearStaleTests(unittest.TestCase):
         ):
             with self.subTest(case=label):
                 calls.clear()
-                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), \
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GITHUB_TOKEN": "tok",
+                        "GITHUB_EVENT_NAME": "pull_request_target",
+                        "GITHUB_RUN_ATTEMPT": "1",
+                    },
+                    clear=False,
+                ), \
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr_override), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=labels), \
                         mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
@@ -366,6 +382,16 @@ class ClearStaleTests(unittest.TestCase):
             self.assertIn("contents: write", text, rel_path)
             self.assertIn("CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED", text, rel_path)
             self.assertIn('--repository-dispatch-event "code-mower-local-review"', text, rel_path)
+
+        # Per-(PR, head_sha, lane) local audits must not cancel an in-flight audit of the same head
+        # when multiple independent clear-stale lanes dispatch concurrently on the same push.
+        for rel_path in (
+            "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2",
+            ".github/workflows/local-cli-audit.yml",
+        ):
+            text = (root / rel_path).read_text(encoding="utf-8")
+            self.assertIn("cancel-in-progress: false", text, rel_path)
+            self.assertNotIn("cancel-in-progress: true", text, rel_path)
 
 
 if __name__ == "__main__":
