@@ -174,6 +174,10 @@ regression appears.
 
 ## Near-Term Roadmap
 
+For the multi-model `v1.6.2` through `v2.0` strategy synthesis, `#1096` re-scope
+direction, and phased execution plan, see
+[Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
+
 `v1.4.0`, `v1.4.1` and `v1.4.2` are released and their published artifacts are
 immutable. The agreed sequence from the stabilization epic ran as follows:
 

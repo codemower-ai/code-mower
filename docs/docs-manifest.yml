@@ -383,3 +383,5 @@ documents:
 - path: docs/v161-release-runbook.md
   status: frozen
   sha256: ed87c61df6097415b343ed5750c7fc1070642850b4dff8a385fbfd84a9e137fb
+- path: docs/v2-strategy-synthesis.md
+  status: supporting
