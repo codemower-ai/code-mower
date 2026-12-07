@@ -594,7 +594,29 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
     assert "codex-audit-done" in decision.remove_labels
     assert reason == "label blocked"
 
-    # 4. Non-authority decision comment is ignored.
+    # 4. Out-of-order webhook carrying an older updated_at must not overwrite newer fetched revision.
+    stale_created_event = _event("repo-owner", decision_body, action="created", comment_id=1002)
+    stale_created_event["comment"]["created_at"] = "2026-12-06T00:01:00Z"
+    stale_created_event["comment"]["updated_at"] = "2026-12-06T00:01:00Z"
+    newer_stripped_comment = {
+        "id": 1002,
+        "created_at": "2026-12-06T00:01:00Z",
+        "updated_at": "2026-12-06T00:05:00Z",
+        "user": {"login": "repo-owner"},
+        "body": "retracted",
+    }
+    decision, reason = resolve_label_decision(
+        stale_created_event,
+        current_head_sha=HEAD_SHA,
+        config=config,
+        issue_comments=[audit_comment, newer_stripped_comment],
+        decision_authorities=("repo-owner",),
+    )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-blocked"
+    assert reason == "label blocked"
+
+    # 5. Non-authority decision comment is ignored.
     decision, reason = resolve_label_decision(
         _event("random-user", decision_body, action="created", comment_id=1003),
         current_head_sha=HEAD_SHA,
@@ -605,7 +627,8 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
     assert decision is None
     assert "non-authority" in reason
 
-    # 5. Gate and labeler workflow templates trigger on CODE_MOWER_DECISION create/edit/delete.
+    # 6. Gate and labeler workflow templates trigger on CODE_MOWER_DECISION create/edit/delete
+    #    and honor configured decision authorities in addition to OWNER/MEMBER/COLLABORATOR.
     root = Path(__file__).resolve().parents[1]
     for rel_path in (
         "src/code_mower/templates/workflows/code-mower-gate.yml.j2",
@@ -618,3 +641,4 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
         assert "types: [created, edited, deleted]" in text, rel_path
         assert "contains(github.event.comment.body, 'CODE_MOWER_DECISION')" in text, rel_path
         assert "contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')" in text, rel_path
+        assert "vars.CODE_MOWER_DECISION_AUTHORITIES" in text, rel_path

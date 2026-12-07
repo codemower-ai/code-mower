@@ -46,7 +46,7 @@ jobs:
     name: publish Code Mower gate status
     if: >-
       (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name != 'issue_comment' || (github.event.issue.pull_request && (startsWith(github.event.comment.body, 'Code Mower context input') || contains(github.event.comment.body, 'CODE_MOWER_DECISION') || contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')) && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)))
+      (github.event_name != 'issue_comment' || (github.event.issue.pull_request && ((startsWith(github.event.comment.body, 'Code Mower context input') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) || ((contains(github.event.comment.body, 'CODE_MOWER_DECISION') || contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')) && (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) || contains(format(',{0},', vars.CODE_MOWER_DECISION_AUTHORITIES || ''), format(',{0},', github.event.comment.user.login)) || contains(',__DECISION_AUTHORITIES_CSV__,', format(',{0},', github.event.comment.user.login)))))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

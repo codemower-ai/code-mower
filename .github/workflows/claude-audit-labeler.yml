@@ -47,7 +47,11 @@ jobs:
             contains(github.event.comment.body, 'CLAUDE_AUDIT_STATE')
           ) ||
           (
-            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+            (
+              contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) ||
+              contains(format(',{0},', vars.CODE_MOWER_DECISION_AUTHORITIES || ''), format(',{0},', github.event.comment.user.login)) ||
+              contains(',,', format(',{0},', github.event.comment.user.login))
+            ) &&
             (
               contains(github.event.comment.body, 'CODE_MOWER_DECISION') ||
               contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')

@@ -156,6 +156,10 @@ def _comment_sort_key(comment: Mapping[str, Any]) -> tuple[str, int]:
     )
 
 
+def _comment_revision_timestamp(comment: Mapping[str, Any]) -> str:
+    return str(comment.get("updated_at") or comment.get("created_at") or "")
+
+
 def _comments_with_event_comment(
     issue_comments: Sequence[Mapping[str, Any]],
     event_comment: Mapping[str, Any],
@@ -171,9 +175,14 @@ def _comments_with_event_comment(
         )
     replaced = False
     merged: list[Mapping[str, Any]] = []
+    event_ts = _comment_revision_timestamp(event_comment)
     for comment in issue_comments:
         if str(comment.get("id") or "") == event_id:
-            merged.append({**comment, **event_comment})
+            existing_ts = _comment_revision_timestamp(comment)
+            if existing_ts and event_ts and existing_ts > event_ts:
+                merged.append(comment)
+            else:
+                merged.append({**comment, **event_comment})
             replaced = True
         else:
             merged.append(comment)
