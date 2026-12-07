@@ -222,6 +222,98 @@ class ClearStaleTests(unittest.TestCase):
         assert latest is not None
         self.assertEqual(latest.reviewed_sha, CURRENT_SHA)
 
+    def test_repository_dispatch_fires_after_requeue_for_same_repo_default_branch_pr(self) -> None:
+        import io
+        import json
+        import os
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from unittest import mock
+
+        from code_mower import clear_stale
+
+        calls: list[tuple[str, object]] = []
+        base_pr = {
+            "state": "open",
+            "head": {"sha": CURRENT_SHA, "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "main", "repo": {"default_branch": "main"}},
+        }
+
+        def fake_apply(repo, decision, tokens):
+            calls.append(("apply", decision.add_label))
+
+        def fake_dispatch(repo, event_type, *, client_payload, tokens):
+            calls.append(("dispatch", (repo, event_type, client_payload)))
+
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["codex-audit-done"]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                mock.patch.object(clear_stale, "apply_label_decision", side_effect=fake_apply), \
+                mock.patch.object(clear_stale, "dispatch_repository_event", side_effect=fake_dispatch):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = clear_stale.main([
+                    "--lane", "codex",
+                    "--repo", "owner/repo",
+                    "--pr", "42",
+                    "--head-sha", CURRENT_SHA,
+                    "--repository-dispatch-event", "code-mower-local-review",
+                    "--json",
+                ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["requeue_added"])
+        self.assertTrue(payload["dispatch_requested"])
+        # Ordering invariant: label requeue happens strictly before repository_dispatch.
+        self.assertEqual(
+            calls,
+            [
+                ("apply", "needs-codex-audit"),
+                ("dispatch", ("owner/repo", "code-mower-local-review", {"pr_number": 42, "head_sha": CURRENT_SHA})),
+            ],
+        )
+
+        # Fork PR, non-default base, closed PR, or already-queued needs-* must not dispatch.
+        for label, pr_override, labels in (
+            ("fork", {**base_pr, "head": {"sha": CURRENT_SHA, "repo": {"full_name": "fork/repo"}}}, ["codex-audit-done"]),
+            ("non_default_base", {**base_pr, "base": {"ref": "release", "repo": {"default_branch": "main"}}}, ["codex-audit-done"]),
+            ("closed", {**base_pr, "state": "closed"}, ["codex-audit-done"]),
+            ("already_needs", base_pr, ["codex-audit-done", "needs-codex-audit"]),
+        ):
+            with self.subTest(case=label):
+                calls.clear()
+                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), \
+                        mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr_override), \
+                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=labels), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                        mock.patch.object(clear_stale, "apply_label_decision", side_effect=fake_apply), \
+                        mock.patch.object(clear_stale, "dispatch_repository_event", side_effect=fake_dispatch):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = clear_stale.main([
+                            "--lane", "codex",
+                            "--repo", "owner/repo",
+                            "--pr", "42",
+                            "--head-sha", CURRENT_SHA,
+                            "--repository-dispatch-event", "code-mower-local-review",
+                            "--json",
+                        ])
+                self.assertEqual(rc, 0)
+                self.assertFalse(json.loads(out.getvalue())["dispatch_requested"])
+                self.assertEqual([kind for kind, _ in calls], ["apply"])
+
+        root = Path(__file__).resolve().parents[1]
+        for rel_path in (
+            "src/code_mower/templates/workflows/review-clear-stale.yml.j2",
+            ".github/workflows/codex-clear-stale.yml",
+            ".github/workflows/claude-clear-stale.yml",
+        ):
+            text = (root / rel_path).read_text(encoding="utf-8")
+            self.assertIn("contents: write", text, rel_path)
+            self.assertIn("CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED", text, rel_path)
+            self.assertIn('--repository-dispatch-event "code-mower-local-review"', text, rel_path)
+
 
 if __name__ == "__main__":
     unittest.main()

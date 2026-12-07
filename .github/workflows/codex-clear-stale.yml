@@ -22,7 +22,8 @@ on:
 
 permissions:
   actions: write
-  contents: read
+  # repository_dispatch after requeue requires contents: write.
+  contents: write
   issues: write
   pull-requests: write
 
@@ -38,6 +39,7 @@ jobs:
       CLEAR_STALE_LANE: ${{ github.event.inputs.lane || 'codex' }}
       CLEAR_STALE_PR: ${{ github.event.pull_request.number || github.event.inputs.pr }}
       CLEAR_STALE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.inputs.head_sha }}
+      CLEAR_STALE_LOCAL_AUDIT_RUNNER_ENABLED: ${{ vars.CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED || '' }}
       # Optional: dispatch the paid/hosted audit bridge directly when this
       # command adds a fresh needs-* label. Keep unset for label-only requeue.
       # CLEAR_STALE_DISPATCH_WORKFLOW: devin-audit-bridge.yml
@@ -64,6 +66,8 @@ jobs:
           extra_args=()
           if [ -n "${CLEAR_STALE_DISPATCH_WORKFLOW:-}" ]; then
             extra_args+=(--dispatch-workflow "${CLEAR_STALE_DISPATCH_WORKFLOW}")
+          elif [ "${CLEAR_STALE_LOCAL_AUDIT_RUNNER_ENABLED:-}" = "true" ]; then
+            extra_args+=(--repository-dispatch-event "code-mower-local-review")
           fi
           if [ -n "${CLEAR_STALE_DISPATCH_REF:-}" ]; then
             extra_args+=(--dispatch-ref "${CLEAR_STALE_DISPATCH_REF}")

@@ -256,6 +256,21 @@ def dispatch_workflow(
     )
 
 
+def dispatch_repository_event(
+    repo: str,
+    event_type: str,
+    *,
+    client_payload: dict[str, Any],
+    tokens: Sequence[GitHubToken],
+) -> None:
+    github_request_with_fallback(
+        "POST",
+        f"/repos/{repo}/dispatches",
+        tokens=tokens,
+        body={"event_type": event_type, "client_payload": client_payload},
+    )
+
+
 def _default_dispatch_ref(event: dict[str, Any]) -> str:
     pull_request = event.get("pull_request") or {}
     base = pull_request.get("base") or {}
@@ -285,6 +300,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=[],
         help="workflow_dispatch input as name=value; supports {pr}, {head}, and {lane}",
     )
+    parser.add_argument(
+        "--repository-dispatch-event",
+        default="",
+        help=(
+            "optional repository_dispatch event_type to send with "
+            "{pr_number, head_sha} after a new stale requeue on a same-repo "
+            "PR targeting the default branch"
+        ),
+    )
     args = parser.parse_args(argv)
 
     config = load_lane_config(args.lane)
@@ -304,6 +328,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     issue_number = args.pr or event_issue_number
     current_head_sha = args.head_sha or event_head_sha or ""
     labels = event_labels
+    pull_request: dict[str, Any] = {}
     if not args.dry_run:
         if not issue_number:
             print("error: --pr or pull_request event is required", file=sys.stderr)
@@ -358,6 +383,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 tokens=tokens,
             )
             dispatch_requested = True
+        elif args.repository_dispatch_event and result.requeue_added:
+            is_open = str(pull_request.get("state") or "open").lower() == "open"
+            head_repo = str(
+                (((pull_request.get("head") or {}).get("repo") or {}).get("full_name")) or ""
+            )
+            base_ref = str(((pull_request.get("base") or {}).get("ref")) or "")
+            default_branch = str(
+                (((pull_request.get("base") or {}).get("repo") or {}).get("default_branch"))
+                or ((event.get("repository") or {}).get("default_branch"))
+                or ""
+            )
+            same_repo = bool(head_repo) and head_repo.lower() == repo.lower()
+            targets_default = (
+                bool(base_ref) and bool(default_branch) and base_ref == default_branch
+            )
+            if is_open and same_repo and targets_default:
+                dispatch_repository_event(
+                    repo,
+                    args.repository_dispatch_event,
+                    client_payload={
+                        "pr_number": issue_number,
+                        "head_sha": current_head_sha,
+                    },
+                    tokens=tokens,
+                )
+                dispatch_requested = True
 
     output = {
         "lane": config.name,
