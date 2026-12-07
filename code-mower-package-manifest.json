@@ -54,6 +54,11 @@
     },
     {
       "kind": "doc",
+      "source": "docs/adr-1096-operator-rescope.md",
+      "target": "docs/adr-1096-operator-rescope.md"
+    },
+    {
+      "kind": "doc",
       "source": "docs/authoring-intelligence.md",
       "target": "docs/authoring-intelligence.md"
     },
