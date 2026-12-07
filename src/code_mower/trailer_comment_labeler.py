@@ -277,6 +277,17 @@ def _fetch_issue_comments_for_event(
             return comments
         if attempt < max_attempts - 1 and delay_seconds > 0:
             sleep(delay_seconds)
+    if reconcile_decision and action == "edited":
+        event_id = str(event_comment.get("id") or "")
+        matched = next(
+            (comment for comment in comments if str(comment.get("id") or "") == event_id),
+            None,
+        )
+        event_updated = str(event_comment.get("updated_at") or event_comment.get("created_at") or "")
+        if matched is not None and event_updated:
+            fetched_updated = str(matched.get("updated_at") or matched.get("created_at") or "")
+            if fetched_updated < event_updated:
+                raise RuntimeError("fetched comment snapshot is older than edited decision event")
     return comments
 
 
@@ -616,13 +627,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         issue = event.get("issue") or {}
         issue_number = int(issue.get("number", 0))
         if issue_number and "pull_request" in issue:
-            pr_current = fetch_pull_request(repo, issue_number, tokens=tokens)
-            current_head_sha = pr_current["head"]["sha"]
-            current_labels = [
-                str(label.get("name") or "")
-                for label in pr_current.get("labels") or []
-                if isinstance(label, dict) and str(label.get("name") or "")
-            ]
             page_cap = int(os.environ.get("CODE_MOWER_LABELER_COMMENT_PAGE_CAP", "10"))
             try:
                 issue_comments = _fetch_issue_comments_for_event(
@@ -633,6 +637,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     tokens=tokens,
                     page_cap=page_cap,
                 )
+                pr_current = fetch_pull_request(repo, issue_number, tokens=tokens)
+                current_head_sha = pr_current["head"]["sha"]
+                current_labels = [
+                    str(label.get("name") or "")
+                    for label in pr_current.get("labels") or []
+                    if isinstance(label, dict) and str(label.get("name") or "")
+                ]
                 # A verified workflow verdict identifies the reviewer lane without
                 # treating the local dispatcher's human login as that reviewer.
                 # Explicit builder identity and verified contribution history remain.
