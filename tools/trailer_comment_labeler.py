@@ -641,6 +641,21 @@ def resolve_label_decision(
     if status != "needs" and not reviewed_sha:
         return None, "audit result is missing Head SHA"
     if reviewed_sha and current_head_sha and not sha_matches_reviewed_head(reviewed_sha, current_head_sha):
+        if not _is_latest_current_terminal_comment(
+            event_comment={**comment, "issue_number": issue_number},
+            issue_comments=issue_comments,
+            current_head_sha=current_head_sha,
+            config=config,
+            repo=repo,
+            tokens=tokens,
+            github_actions_workflows=github_actions_workflows,
+            actions_run_lookup=actions_run_lookup,
+            commit_pull_requests_lookup=commit_pull_requests_lookup,
+            decision_authorities=decision_authorities,
+            repository_lookup=repository_lookup,
+            jobs_lookup=jobs_lookup,
+        ):
+            return None, "newer current-head audit verdict already exists"
         return LabelDecision(
             issue_number=issue_number,
             add_label=config.needs_label,
@@ -853,6 +868,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if fresh_head_sha != current_head_sha:
             print("skip: PR head changed before applying reconciled audit label")
             return 0
+        fresh_attestation_cache = GitHubActionsAttestationCache(repo=repo, tokens=tokens)
         fresh_decision, fresh_reason = resolve_label_decision(
             event,
             current_head_sha=fresh_head_sha,
@@ -863,7 +879,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             issue_comments=fresh_comments,
             decision_authorities=code_mower_decisions.decision_authorities_from_env(),
             current_labels=fresh_labels,
-            **attestation_cache.lookup_kwargs(),
+            **fresh_attestation_cache.lookup_kwargs(),
         )
         if fresh_decision is None:
             print(f"skip: {fresh_reason}")

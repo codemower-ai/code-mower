@@ -991,3 +991,178 @@ def test_github_actions_bot_stale_event_comment_attests_reviewed_sha_and_requeue
     )
     assert rejected is None
     assert rejected_reason == "github-actions[bot] audit comment is not run-attested"
+
+    # Delayed stale event comment must NOT clobber an existing current-head verdict.
+    current_body = _bound_actions_body(
+        f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n"
+        "<!-- CODE_MOWER_AUDIT_RUN: run_id=12346 -->\n"
+        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n",
+        comment_id=9002,
+    )
+    current_comment = {
+        "id": 9002,
+        "created_at": "2026-12-06T00:01:00Z",
+        "updated_at": "2026-12-06T00:01:00Z",
+        "user": {"login": "github-actions[bot]"},
+        "body": current_body,
+    }
+    preserved, preserved_reason = resolve_label_decision(
+        _event("github-actions[bot]", stale_body, comment_id=9001),
+        current_head_sha=HEAD_SHA,
+        config=config,
+        repo="owner/repo",
+        tokens=(GitHubToken("TEST_TOKEN", "token"),),
+        github_actions_workflows=(".github/workflows/local-cli-audit.yml",),
+        actions_run_lookup=lambda run_id: {
+            "event": "pull_request_target",
+            "head_sha": reviewed_sha if run_id == "12345" else HEAD_SHA,
+            "path": ".github/workflows/local-cli-audit.yml",
+            "pull_requests": [
+                {"number": 42, "head": {"sha": reviewed_sha if run_id == "12345" else HEAD_SHA}}
+            ],
+        },
+        issue_comments=[current_comment],
+    )
+    assert preserved is None
+    assert preserved_reason == "newer current-head audit verdict already exists"
+
+
+def test_main_uses_fresh_attestation_cache_during_final_reconciliation(monkeypatch, tmp_path) -> None:
+    import json
+    from unittest import mock
+
+    from code_mower import decisions as code_mower_decisions
+    from code_mower import trailer_comment_labeler as labeler_mod
+
+    finding_id = code_mower_decisions.stable_finding_id("codex", "Sample blocker", "src/app.py")
+    marker = code_mower_decisions.render_audit_findings_marker(
+        lane="codex",
+        findings=[
+            {
+                "finding_id": finding_id,
+                "severity": "P2",
+                "summary": "Sample blocker",
+                "path": "src/app.py",
+                "line": 10,
+            }
+        ],
+        complete=True,
+    )
+    older_pass_body = _bound_actions_body(
+        f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n"
+        "<!-- CODE_MOWER_AUDIT_RUN: run_id=20001 -->\n"
+        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n",
+        comment_id=1001,
+    )
+    decision_body = (
+        f"<!-- CODE_MOWER_DECISION: finding={finding_id} status=waived "
+        "reason=\"accepted\" -->"
+    )
+    older_pass_comment = {
+        "id": 1001,
+        "created_at": "2026-12-06T00:00:00Z",
+        "updated_at": "2026-12-06T00:00:00Z",
+        "user": {"login": "github-actions[bot]"},
+        "body": older_pass_body,
+    }
+    decision_comment = {
+        "id": 1002,
+        "created_at": "2026-12-06T00:01:00Z",
+        "updated_at": "2026-12-06T00:01:00Z",
+        "user": {"login": "repo-owner"},
+        "body": decision_body,
+    }
+    newer_blocked_body = _bound_actions_body(
+        f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n{marker}\n"
+        "<!-- CODE_MOWER_AUDIT_RUN: run_id=20002 -->\n"
+        "<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n",
+        comment_id=1003,
+    )
+    newer_blocked_comment = {
+        "id": 1003,
+        "created_at": "2026-12-06T00:02:00Z",
+        "updated_at": "2026-12-06T00:02:00Z",
+        "user": {"login": "github-actions[bot]"},
+        "body": newer_blocked_body,
+    }
+    event_path = tmp_path / "event.json"
+    event_path.write_text(
+        json.dumps(_event("repo-owner", decision_body, action="created", comment_id=1002)),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setenv("CODE_MOWER_DECISION_AUTHORITIES", "repo-owner")
+    monkeypatch.setenv(
+        "CODE_MOWER_GITHUB_ACTIONS_WORKFLOWS", ".github/workflows/local-cli-audit.yml"
+    )
+    monkeypatch.delenv("DRY_RUN", raising=False)
+    monkeypatch.delenv("CODEX_BOT_AUTHORS", raising=False)
+
+    # Initial pass: run 20002 is not yet trusted (simulating an in-progress publication run),
+    # so pass 1 resolves against older_pass_comment (20001) -> codex-audit-done.
+    # Final reconciliation pass: run 20002 transitions to a valid run for newer_blocked_comment;
+    # a fresh cache MUST re-fetch run 20002 and abort applying the stale codex-audit-done label.
+    run_fetches: list[str] = []
+    run_20002_attempts = 0
+
+    def _fake_fetch_run(repo: str, run_id: str, *, tokens: object) -> dict[str, object]:
+        nonlocal run_20002_attempts
+        run_fetches.append(run_id)
+        if run_id == "20002":
+            run_20002_attempts += 1
+            if run_20002_attempts == 1:
+                return {"id": 20002, "path": ".github/workflows/other.yml"}
+            return {
+                "id": 20002,
+                "event": "pull_request_target",
+                "head_sha": HEAD_SHA,
+                "path": ".github/workflows/local-cli-audit.yml",
+                "pull_requests": [{"number": 42, "head": {"sha": HEAD_SHA}}],
+            }
+        return {
+            "id": 20001,
+            "event": "pull_request_target",
+            "head_sha": HEAD_SHA,
+            "path": ".github/workflows/local-cli-audit.yml",
+            "pull_requests": [{"number": 42, "head": {"sha": HEAD_SHA}}],
+        }
+
+    pr_payload = {
+        "number": 42,
+        "head": {"sha": HEAD_SHA, "ref": "feat/test"},
+        "base": {"repo": {"full_name": "owner/repo"}},
+        "user": {"login": "human"},
+        "labels": [{"name": "codex-audit-blocked"}],
+    }
+    fake_lineage = mock.MagicMock(reason="ok")
+    applied: list[object] = []
+
+    with (
+        mock.patch.object(
+            labeler_mod,
+            "fetch_issue_comments",
+            return_value=[older_pass_comment, decision_comment, newer_blocked_comment],
+        ),
+        mock.patch.object(labeler_mod, "fetch_pull_request", return_value=pr_payload),
+        mock.patch.object(labeler_mod, "lineage_from_environment", return_value=fake_lineage),
+        mock.patch.object(labeler_mod.lineage_core, "admit", return_value=True),
+        mock.patch.object(
+            labeler_mod,
+            "apply_label_decision",
+            side_effect=lambda *args, **kwargs: applied.append(args),
+        ),
+        mock.patch(
+            "code_mower.audit_labeler_lib.fetch_actions_run",
+            side_effect=_fake_fetch_run,
+        ),
+    ):
+        rc = labeler_mod.main(["--lane", "codex"])
+
+    assert rc == 0
+    # Pass 1 caches run 20002 across lineage + initial resolve_label_decision (1 fetch),
+    # and the final reconciliation pass creates a fresh cache and re-fetches run 20002 (2nd fetch),
+    # detecting the newer blocked verdict and aborting the stale label mutation.
+    assert run_fetches.count("20002") == 2
+    assert applied == []
