@@ -32,10 +32,10 @@ Two sets of evidence since `#1096` was opened require re-scoping delivery order 
 1. **Priority 1 — DB-free resident GitHub App merge bar ([#1088](https://github.com/codemower-ai/code-mower/issues/1088)):**
    - Deploy as a lightweight off-laptop resident GitHub App service driven by GitHub webhooks **plus a mandatory periodic polling reconciliation sweep from day one** (because GitHub does not automatically redeliver failed or missed webhooks).
    - Support a deterministic `--once` single-pass reconciliation mode alongside the resident webhook + polling loop for local verification, manual catch-up, and CI testing.
-   - **Strict metadata-only GitHub App permissions:** request only `statuses: write`, `pull_requests: read`, `issues: read`, and `checks: read`—**never `contents: read`**. Source code, diffs, and private repository contents stay outside the merge bar's GitHub App token.
-   - **Backward-compatible `code-mower/gate` commit status:** continue publishing the existing `code-mower/gate` commit status in `v1.7` so promoted repositories keep existing branch-protection rules without a breaking migration.
-   - **Workflow collapse:** reduce repository workflow footprint to 0–2 workflows for cloud-only adopters, while owner-compute audit repositories retain the verified local-audit publication chain.
-   - **Deterministic pre-review and merge invariants:** enforce green CI before paid review spend, exact-`HEAD` SHA binding (`commit_id == pr.head.sha`), author-excluded cross-vendor review, scope/protected-path guards, test-integrity checks (rejecting silently deleted or skipped tests), and live `code-mower:auto-merge` label re-verification immediately before merge.
+   - **Minimal GitHub App permissions (never `contents: read` or `contents: write`):** request only `statuses: write`, `pull_requests: read`, `issues: read`, and `checks: read`. Omitting `contents` prevents repository tree/blob reads, clones, archive downloads, and any push or merge mutations. Because GitHub's `pull_requests: read` permission still allows reading PR file `patch` hunks (for example via `GET /repos/{owner}/{repo}/pulls/{n}/files`), the `#1088` service MUST enforce the metadata-only boundary in code: request only structured metadata (never diff/patch media types), strip and discard any `patch` field immediately at the HTTP client boundary, never persist, project, or log diff text, and verify that invariant with automated tests.
+   - **Backward-compatible `code-mower/gate` commit status (publish-only, never merges):** continue publishing the existing `code-mower/gate` commit status in `v1.7` so promoted repositories keep existing branch-protection rules without a breaking migration. Consistent with [Operator contract v1](operator-contract-v1.md), the `#1088` App **never merges pull requests** (it holds no `contents: write` permission). Merge execution remains with a human, GitHub native auto-merge guarded by branch protection on `code-mower/gate`, or an opt-in repository merge workflow; any live `code-mower:auto-merge` label re-verification immediately before requesting merge runs inside that separate merge actor, not inside `#1088`.
+   - **Workflow collapse:** reduce repository workflow footprint to 0–2 workflows for cloud-only adopters (with an optional repository merge workflow if label-gated unattended merge is enabled), while owner-compute audit repositories retain the verified local-audit publication chain.
+   - **Deterministic pre-review and gate invariants:** enforce green CI before paid review spend, exact-`HEAD` SHA binding (`commit_id == pr.head.sha`), author-excluded cross-vendor review, scope/protected-path guards (using changed file paths and metadata only, never persisting diff bodies), and test-integrity checks (rejecting silently deleted or skipped tests based on structured check/path signals).
 2. **Co-priority — Thin MCP server ("ACP in, MCP out"):**
    - Expose Code Mower's existing JSON command surface (lane status, gate state, work-order helpers, decisions, calibration reports, and doctor diagnostics) through a thin Model Context Protocol server so host agents (Antigravity, Claude Code, Codex, Devin, Cursor, Capy) call structured tools rather than parsing CLI stdout.
 3. **Co-priority — Single Linux ACP container ([#1086](https://github.com/codemower-ai/code-mower/issues/1086), [#1115](https://github.com/codemower-ai/code-mower/issues/1115)–[#1116](https://github.com/codemower-ai/code-mower/issues/1116)):**
@@ -57,7 +57,7 @@ The following tracks are formally deferred from `v1.7.0` to `v1.8` behind explic
 
 ### 2.4 Formally Freeze New Bespoke Per-Provider Local CLI Bash Wrappers
 
-Effective upon Owner Checkpoint 0 approval:
+Effective once this ADR's `Status` is updated to `Accepted` at Owner Checkpoint 0:
 
 - **No new bespoke per-provider local CLI bash wrappers** (such as new `run_<provider>_audit_pr.sh` scripts or one-off shell parsing wrappers) may be added to `src/code_mower/templates/product-support/` or repository tooling.
 - Existing maintained local wrappers (`codex`, `claude`, opt-in `devin-cli`) remain supported for security and reliability maintenance during `v1.6.x`/`v1.7`, with no new provider-specific bash choreography.
@@ -79,7 +79,7 @@ Before Wave 1B `v1.7` adapter implementation begins, a single-owner 2–3 day em
 | Issue(s) | Original `#1096` Placement | Re-Scoped Placement | Notes |
 | :--- | :--- | :--- | :--- |
 | [#1085](https://github.com/codemower-ai/code-mower/issues/1085) / [PR #1101](https://github.com/codemower-ai/code-mower/pull/1101) | `v1.7.0` contract | **Frozen (retained)** | Normative schema and semantic contract in [Operator contract v1](operator-contract-v1.md) |
-| [#1088](https://github.com/codemower-ai/code-mower/issues/1088) | `v1.7.0` foundation | **`v1.7.0` Priority 1** | DB-free resident GitHub App webhook + mandatory periodic polling reconciliation (`--once` supported); metadata-only permissions; `code-mower/gate` commit status |
+| [#1088](https://github.com/codemower-ai/code-mower/issues/1088) | `v1.7.0` foundation | **`v1.7.0` Priority 1** | DB-free resident GitHub App webhook + mandatory periodic polling reconciliation (`--once` supported); minimal permissions (never `contents: read`/`write`, client-boundary `patch` stripping); publishes `code-mower/gate` commit status (never merges) |
 | Thin MCP server | *New (v2 synthesis)* | **`v1.7.0` Co-priority** | Exposes existing JSON CLI surface natively to host agents |
 | [#1086](https://github.com/codemower-ai/code-mower/issues/1086), [#1115](https://github.com/codemower-ai/code-mower/issues/1115)–[#1116](https://github.com/codemower-ai/code-mower/issues/1116) | `v1.7.0` foundation / optional ACP | **`v1.7.0` Co-priority (auth-scoped)** | Single Linux ACP container (`doctor --container`) + shared ACP v1 stdio client and validated results, scoped to Phase 0B verified headless-auth providers |
 | [#1092](https://github.com/codemower-ai/code-mower/issues/1092)–[#1094](https://github.com/codemower-ai/code-mower/issues/1094) | `v1.7.0` providers | **`v1.7.0` Cloud lanes** | Async cloud builder/reviewer adapters (**Devin Bots** / Devin API v3, Codex Cloud, Claude Cloud, Antigravity, conditional Capy) with strict cross-vendor author exclusion |
@@ -93,7 +93,7 @@ Before Wave 1B `v1.7` adapter implementation begins, a single-owner 2–3 day em
 
 - **Immediate laptop-off merge reliability:** Eliminates Actions `pull_request_target` / label-bus fragility and removes the macOS runner from the critical path for cloud-lane repositories in weeks rather than quarters.
 - **Zero breaking gate migration in `v1.7`:** Keeping `code-mower/gate` as a commit status lets promoted repositories adopt the `#1088` GitHub App without rewriting required status checks.
-- **Minimal security blast radius:** Denying `contents: read` on the `#1088` GitHub App enforces Code Mower's metadata-only boundary at the GitHub permission layer.
+- **Minimal security blast radius:** Omitting `contents: read` and `contents: write` on the `#1088` GitHub App prevents general repository content reads, clones, pushes, and merges at the GitHub permission layer, while mandatory client-boundary `patch` stripping enforces the metadata-only boundary for `pull_requests: read` responses.
 - **Lower maintenance surface:** Freezing bespoke per-provider bash wrappers stops adapter sprawl before `v2.0` simplification.
 
 ### Trade-Offs And Mitigations
@@ -112,10 +112,10 @@ Re-open `#1087` / `#1089` / `#1090` / `#1091` in Phase 2A only when `v1.7` pilot
 
 ## 6. Owner Checkpoint 0 Approval Checklist
 
-Merging this ADR constitutes Owner Checkpoint 0 sign-off on:
+Owner Checkpoint 0 sign-off is recorded by explicit owner approval on the ADR PR, followed by updating `Status` at the top of this document to `Accepted` (with the approval date and PR reference) and checking off each item below before merging (the Section 2.4 wrapper freeze takes effect only once `Status` is `Accepted`):
 
 - [ ] Keeping [Operator contract v1](operator-contract-v1.md) (`#1101`) as the normative schema contract;
-- [ ] Splitting `#1096` so `#1088` (DB-free resident GitHub App webhook + mandatory periodic polling reconciliation publishing `code-mower/gate` with metadata-only permissions, never `contents: read`), thin MCP server, and one auth-scoped Linux ACP container (`#1086`, `#1115`–`#1116`) ship first in `v1.7`;
+- [ ] Splitting `#1096` so `#1088` (DB-free resident GitHub App webhook + mandatory periodic polling reconciliation publishing `code-mower/gate` with minimal permissions—never `contents: read` or `contents: write`—enforcing client-boundary `patch` stripping and delegating merge execution and live `code-mower:auto-merge` checks to the human/native/workflow merge actor), thin MCP server, and one auth-scoped Linux ACP container (`#1086`, `#1115`–`#1116`) ship first in `v1.7`;
 - [ ] Deferring Check Run migration and `#1087` / `#1089` / `#1090` / `#1091` to `v1.8` behind explicit contract revisions and `v1.7` pilot evidence;
-- [ ] Freezing new bespoke per-provider local CLI bash wrappers; and
+- [ ] Freezing new bespoke per-provider local CLI bash wrappers once this ADR is `Accepted`; and
 - [ ] Executing the 2–3 day Phase 0B empirical spike against the exit criteria in Section 3 before Wave 1B adapter implementation.
