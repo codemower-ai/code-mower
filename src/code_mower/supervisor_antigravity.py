@@ -21,7 +21,14 @@ from .lane_delivery import supervise_process
 from .supervisor_codex import _decision_output_schema
 from .supervisor_contract import MAX_BYTES, SupervisorError, decode
 
-_ENV_EXCLUDE = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL")
+_ENV_EXCLUDE = (
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GEMINI_MODEL",
+    "ANTIGRAVITY_PROJECT_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+)
 _WRAPPER_FIELDS = ("structured_output", "result", "response", "text")
 
 
@@ -91,7 +98,7 @@ class AntigravityRuntime:
             with ContextStore(self.root).locked("runtime"):
                 with tempfile.TemporaryDirectory(prefix="decision-", dir=self.root) as temporary:
                     root = Path(temporary)
-                    files = {name: root / name for name in ("input", "schema", "log", "cli_log")}
+                    files = {name: root / name for name in ("input", "schema", "result", "log", "cli_log")}
                     for path in files.values():
                         path.touch(mode=0o600, exist_ok=False)
                     decision_schema = _decision_output_schema()
@@ -136,6 +143,7 @@ class AntigravityRuntime:
                         str(self.executable),
                         "--print",
                         "--sandbox",
+                        "--new-project",
                         "--mode", "plan",
                         "--disable-slash-commands",
                         "--output-format", "json",
@@ -145,19 +153,21 @@ class AntigravityRuntime:
                         "--print-timeout", f"{timeout}s",
                     ]
                     # No shell expansion; private task prose is exclusively stdin.
+                    # Capture structured stdout separately from stderr diagnostics.
                     result = supervise_process(
                         argv,
                         cwd=root,
                         env=self._child_env(),
                         stdin_path=files["input"],
-                        log_path=files["log"],
+                        log_path=files["result"],
+                        stderr_path=files["log"],
                         timeout_seconds=timeout,
                         max_log_bytes=MAX_BYTES,
                         term_grace_seconds=1,
                     )
                     if result.exit_code or result.reason != "completed":
                         raise SupervisorError("supervisor_unavailable")
-                    fd = os.open(files["log"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    fd = os.open(files["result"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                     try:
                         info = os.fstat(fd)
                         if (

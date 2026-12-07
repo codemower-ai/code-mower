@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from code_mower import builder_lineage, session, session_lease
+from code_mower import builder_lineage, role_eligibility as roles, session, session_lease
 from code_mower.context_store import ContextStore
 from code_mower.devin_sessions import Session
 from code_mower.supervisor import AuthorizedTask, HostedBuilder, Supervisor
@@ -611,8 +611,17 @@ class AntigravityRuntimeTests(SupervisorCase):
         self.queue.task = replace(self.task, session=saved)
         # Without owner_override, claude is not in the default maintained supervisor set.
         self.assertEqual(self.supervisor.admit(self.admission)["status"]["reason"], "supervisor_unqualified")
-        # With explicit owner_override, claude is admitted; enabled: false still denies.
+        # With explicit owner_override, claude is admitted and preserves owner_override attribution.
         override_cfg = self.service.role_config | {"role_policy": {"claude": {"orchestrator": {"owner_override": True}}}}
+        decision = roles.decide_role("claude", "orchestrator", config=override_cfg, runtime="ready")
+        self.assertEqual((decision["status"], decision["qualification"]), ("eligible", "owner_override"))
+        override_brief = session.build_session(
+            repo=self.order.repository,
+            host="claude",
+            selected=("claude", "codex", "devin_api_v3"),
+            config=override_cfg,
+        )
+        self.assertEqual(override_brief["role_eligibility"]["orchestrator"]["qualification"], "owner_override")
         self.queue.task = replace(self.task, session=saved, config=override_cfg)
         self.assertIsNotNone(self.supervisor.admit(self.admission)["claim"])
         denied_cfg = self.service.role_config | {
@@ -629,7 +638,15 @@ class AntigravityRuntimeTests(SupervisorCase):
             executable=executable,
             private_root=self.root / "runtime",
             model="gemini-3-pro",
-            environment=kwargs.pop("environment", {"PATH": os.defpath, "GEMINI_API_KEY": "should-be-stripped"}),
+            environment=kwargs.pop(
+                "environment",
+                {
+                    "PATH": os.defpath,
+                    "GEMINI_API_KEY": "should-be-stripped",
+                    "ANTIGRAVITY_PROJECT_ID": "outer-project-should-be-stripped",
+                    "ANTIGRAVITY_CONVERSATION_ID": "outer-conv-should-be-stripped",
+                },
+            ),
             **kwargs,
         )
 
@@ -637,10 +654,13 @@ class AntigravityRuntimeTests(SupervisorCase):
         code = '''import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
-assert '--print' in args and '--sandbox' in args and '--disable-slash-commands' in args
+assert '--print' in args and '--sandbox' in args and '--new-project' in args and '--disable-slash-commands' in args
 assert args[args.index('--mode') + 1] == 'plan'
 assert args[args.index('--output-format') + 1] == 'json'
 assert 'GEMINI_API_KEY' not in os.environ
+assert 'ANTIGRAVITY_PROJECT_ID' not in os.environ
+assert 'ANTIGRAVITY_CONVERSATION_ID' not in os.environ
+print('startup warning: diagnostic stderr must not corrupt structured stdout', file=sys.stderr)
 payload = json.loads(sys.stdin.read().split('\\n', 1)[1])
 r = payload['request']
 s = r['status']
@@ -652,7 +672,7 @@ reply = dict(schema='code_mower.supervisor_decision.v1', binding=r['binding'],
     builder_acu=5, reviewer='claude')
 schema = json.loads(Path(args[args.index('--json-schema') + 1]).read_text())
 assert set(reply) == set(schema['required'])
-for name in ('input', 'schema', 'log', 'cli_log'):
+for name in ('input', 'schema', 'result', 'log', 'cli_log'):
     assert os.stat(name).st_mode & 0o077 == 0
 print(json.dumps({'structured_output': reply}))
 '''

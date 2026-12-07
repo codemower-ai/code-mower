@@ -32,6 +32,7 @@ This module holds the provider-neutral pieces of the fix:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import json
@@ -604,6 +605,7 @@ def supervise_process(
     argv: Sequence[str],
     *,
     log_path: Path,
+    stderr_path: Path | None = None,
     timeout_seconds: float,
     max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
     cwd: Path | None = None,
@@ -639,6 +641,8 @@ def supervise_process(
         raise LaneDeliveryError("max_log_bytes must be greater than zero")
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    if stderr_path is not None:
+        stderr_path.parent.mkdir(parents=True, exist_ok=True)
     interrupted = {"value": False}
 
     def _on_signal(_signum: int, _frame: object) -> None:
@@ -673,7 +677,7 @@ def supervise_process(
             env=dict(env) if env is not None else None,
             stdin=stdin_handle,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE if stderr_path is not None else subprocess.STDOUT,
             start_new_session=True,
         )
         child = proc
@@ -692,8 +696,16 @@ def supervise_process(
         drain_deadline: float | None = None
         selector = selectors.DefaultSelector()
         assert proc.stdout is not None
-        selector.register(proc.stdout, selectors.EVENT_READ)
-        with log_path.open("wb") as log_handle:
+        selector.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+        if stderr_path is not None and proc.stderr is not None:
+            selector.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+        with contextlib.ExitStack() as stack:
+            log_handle = stack.enter_context(log_path.open("wb"))
+            stderr_handle = (
+                stack.enter_context(stderr_path.open("wb"))
+                if stderr_path is not None
+                else None
+            )
             while True:
                 if writer is not None and writer.stop_requested():
                     interrupted["value"] = True
@@ -714,17 +726,19 @@ def supervise_process(
                     # briefly so the window is the drain, not the select.
                     wait = min(wait, 0.05)
                 if selector.get_map():
-                    for _key, _events in selector.select(timeout=wait):
-                        chunk = os.read(proc.stdout.fileno(), 65536)
+                    for key, _events in selector.select(timeout=wait):
+                        pipe = key.fileobj
+                        chunk = os.read(pipe.fileno(), 65536)  # type: ignore[union-attr]
                         if not chunk:
-                            selector.unregister(proc.stdout)
-                            break
+                            selector.unregister(pipe)
+                            continue
+                        target_handle = stderr_handle if key.data == "stderr" and stderr_handle is not None else log_handle
                         if written + len(chunk) > max_log_bytes:
-                            log_handle.write(chunk[: max(0, max_log_bytes - written)])
+                            target_handle.write(chunk[: max(0, max_log_bytes - written)])
                             written = max_log_bytes
                             overflowed = True
                             break
-                        log_handle.write(chunk)
+                        target_handle.write(chunk)
                         written += len(chunk)
                 else:
                     # The provider closed its output and is still running, so
@@ -791,6 +805,8 @@ def supervise_process(
             # Control-store failures do not skip descriptor/signal cleanup.
             if proc is not None and proc.stdout is not None:
                 proc.stdout.close()
+            if proc is not None and proc.stderr is not None:
+                proc.stderr.close()
             if selector is not None:
                 selector.close()
             if stdin_handle not in (None, subprocess.DEVNULL):
