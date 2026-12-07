@@ -1498,6 +1498,7 @@ urllib.request.urlopen=response
             self.assertEqual(finalizer["permissions"], {"actions": "write"}, label)
             cond = str(finalizer["if"])
             self.assertIn("always()", cond, label)
+            self.assertIn("needs.audit.result != 'success'", cond, label)
             self.assertIn("needs.prepare.outputs.ready == 'true'", cond, label)
             self.assertIn("needs.prepare.outputs.pr_number != ''", cond, label)
             self.assertIn("needs.prepare.outputs.head_sha != ''", cond, label)
@@ -1505,6 +1506,15 @@ urllib.request.urlopen=response
             self.assertIn("gh workflow run code-mower-gate.yml", step["run"], label)
             self.assertIn('-f "pr_number=${PR_NUMBER}"', step["run"], label)
             self.assertIn('-f "head_sha=${HEAD_SHA}"', step["run"], label)
+
+        # Gate workflow serializes concurrent recomputations per PR without cancelling in-flight publishes.
+        for rel_path in (
+            "src/code_mower/templates/workflows/code-mower-gate.yml.j2",
+            ".github/workflows/code-mower-gate.yml",
+        ):
+            gate_text = (ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIn("code-mower-gate-", gate_text, rel_path)
+            self.assertIn("cancel-in-progress: false", gate_text, rel_path)
 
         # Informational-only installations do not generate code-mower-gate.yml and must omit recompute_gate.
         cfg_info_only = copy.deepcopy(cfg_with_gate)

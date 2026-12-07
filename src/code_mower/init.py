@@ -800,6 +800,7 @@ def _local_audit_recompute_gate_job(enabled: bool) -> str:
         "    needs: [prepare, audit]\n"
         "    if: >-\n"
         "      always() &&\n"
+        "      needs.audit.result != 'success' &&\n"
         "      needs.prepare.outputs.ready == 'true' &&\n"
         "      needs.prepare.outputs.pr_number != '' &&\n"
         "      needs.prepare.outputs.head_sha != ''\n"

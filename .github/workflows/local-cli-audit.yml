@@ -298,6 +298,7 @@ jobs:
     needs: [prepare, audit]
     if: >-
       always() &&
+      needs.audit.result != 'success' &&
       needs.prepare.outputs.ready == 'true' &&
       needs.prepare.outputs.pr_number != '' &&
       needs.prepare.outputs.head_sha != ''
