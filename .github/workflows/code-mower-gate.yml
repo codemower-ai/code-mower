@@ -25,10 +25,6 @@ permissions:
   pull-requests: write
   statuses: write
 
-concurrency:
-  group: code-mower-gate-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
-  cancel-in-progress: false
-
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CODE_MOWER_GATE_CONTEXT: code-mower/gate
