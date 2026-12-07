@@ -309,6 +309,13 @@ print(init._render_workflow_template(source.read_text(), {}), end='')
             '.github/workflows/release.yml',
             '.github/workflows/ci.yml',
         }
+        # #1132 updates the local-audit clear-stale workflows to dispatch
+        # code-mower-local-review after requeuing. test_clear_stale.py owns
+        # this successor contract; keep the historical baseline untouched.
+        clear_stale_workflows = {
+            '.github/workflows/claude-clear-stale.yml',
+            '.github/workflows/codex-clear-stale.yml',
+        }
         self.assertCountEqual(paths, set(baseline) | {
             '.github/workflows/local-audit-publication.yml',
             '.github/workflows/local-audit-request.yml',
@@ -316,7 +323,7 @@ print(init._render_workflow_template(source.read_text(), {}), end='')
         }, 'Actual init/runner/workflow inventory differs from accepted baseline, #1022 and #1027')
         activated = {'src/code_mower/init.py', 'tools/lanes/run_mac_lane.sh',
             'src/code_mower/templates/lanes/run_mac_lane.sh',
-            '.github/workflows/code-mower-gate.yml'} | publication_workflows | release_workflows
+            '.github/workflows/code-mower-gate.yml'} | publication_workflows | release_workflows | clear_stale_workflows
         for path in paths:
             if path not in activated:
                 content = (ROOT/path).read_bytes()

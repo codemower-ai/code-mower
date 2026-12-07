@@ -561,6 +561,7 @@ def github_request(
     token: str,
     body: Optional[Dict[str, Any]] = None,
     allow_missing: bool = False,
+    allow_empty: bool = False,
     maximum_bytes: int = GITHUB_COMMENT_RESPONSE_BYTES,
     include_response_bytes: bool = False,
 ) -> Any:
@@ -579,6 +580,8 @@ def github_request(
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             response_body = response.read(maximum_bytes + 1)
+            if allow_empty and not response_body and not include_response_bytes:
+                return None
             payload = decode_github_response(response_body, maximum_bytes=maximum_bytes)
             if include_response_bytes:
                 return GitHubCommentPage(payload, len(response_body))
@@ -597,6 +600,7 @@ def github_request_with_fallback(
     tokens: Sequence[GitHubToken],
     body: Optional[Dict[str, Any]] = None,
     allow_missing: bool = False,
+    allow_empty: bool = False,
     maximum_bytes: int = GITHUB_COMMENT_RESPONSE_BYTES,
     include_response_bytes: bool = False,
 ) -> Any:
@@ -611,6 +615,7 @@ def github_request_with_fallback(
                 token=token.value,
                 body=body,
                 allow_missing=allow_missing,
+                allow_empty=allow_empty,
                 maximum_bytes=maximum_bytes,
                 include_response_bytes=include_response_bytes,
             )
