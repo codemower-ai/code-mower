@@ -1493,6 +1493,64 @@ urllib.request.urlopen=response
         with self.assertRaises(pub.Refused):
             pub.publish(event_for(codex_val), environment(), api, now=codex_val["created_at"] + 2)
 
+    def test_local_audit_workflow_has_always_gate_finalizer_when_gate_enabled(self):
+        import copy
+        import yaml
+        from code_mower import config as cm_config, init as cm_init
+
+        starter = ROOT / "src/code_mower/templates/code-mower.example.yml"
+        cfg_with_gate = cm_config.load_config(starter)
+        plan_with_gate = cm_init.render_init_plan(cfg_with_gate, config_path=str(starter))
+        entry_with_gate = next(
+            row
+            for row in plan_with_gate.data["generated_files"]
+            if row["path"] == cm_init.LOCAL_AUDIT_WORKFLOW_PATH
+        )
+        template_text = (
+            ROOT / "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2"
+        ).read_text(encoding="utf-8")
+        rendered_with_gate = cm_init._render_workflow_template(template_text, entry_with_gate)
+
+        for label, text in (
+            ("rendered_with_gate", rendered_with_gate),
+            ("checked_in", (ROOT / ".github/workflows/local-cli-audit.yml").read_text(encoding="utf-8")),
+        ):
+            parsed = yaml.safe_load(text)
+            self.assertEqual(parsed["permissions"]["actions"], "read", label)
+            finalizer = parsed["jobs"]["recompute_gate"]
+            self.assertEqual(finalizer["needs"], ["prepare", "audit"], label)
+            self.assertEqual(finalizer["runs-on"], "ubuntu-latest", label)
+            self.assertEqual(finalizer["permissions"], {"actions": "write"}, label)
+            cond = str(finalizer["if"])
+            self.assertIn("always()", cond, label)
+            self.assertIn("needs.audit.result != 'success'", cond, label)
+            self.assertIn("needs.prepare.outputs.ready == 'true'", cond, label)
+            self.assertIn("needs.prepare.outputs.pr_number != ''", cond, label)
+            self.assertIn("needs.prepare.outputs.head_sha != ''", cond, label)
+            step = finalizer["steps"][0]
+            self.assertIn("gh workflow run code-mower-gate.yml", step["run"], label)
+            self.assertIn('-f "pr_number=${PR_NUMBER}"', step["run"], label)
+            self.assertIn('-f "head_sha=${HEAD_SHA}"', step["run"], label)
+
+        # Informational-only installations do not generate code-mower-gate.yml and must omit recompute_gate.
+        cfg_info_only = copy.deepcopy(cfg_with_gate)
+        for lane in cfg_info_only["lanes"].values():
+            if isinstance(lane, dict):
+                lane["merge_authority"] = False
+                lane["informational"] = True
+        plan_info_only = cm_init.render_init_plan(cfg_info_only, config_path=str(starter))
+        self.assertFalse(
+            any(row["path"] == cm_init.GATE_WORKFLOW_PATH for row in plan_info_only.data["generated_files"])
+        )
+        entry_info_only = next(
+            row
+            for row in plan_info_only.data["generated_files"]
+            if row["path"] == cm_init.LOCAL_AUDIT_WORKFLOW_PATH
+        )
+        rendered_info_only = cm_init._render_workflow_template(template_text, entry_info_only)
+        parsed_info_only = yaml.safe_load(rendered_info_only)
+        self.assertNotIn("recompute_gate", parsed_info_only["jobs"])
+
     def test_generated_helpers_and_manifest_are_current(self):
         for name in (
             "audit_publication.py",
