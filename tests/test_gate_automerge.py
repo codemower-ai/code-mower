@@ -216,6 +216,7 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
         self.assertIn("was refused", output)
 
     def test_gate_paginates_all_pr_label_reads_and_fails_closed_on_override_api_error(self) -> None:
+        import yaml
         from tools.audit_labeler_lib import flatten_paginated_items
 
         for path in (TEMPLATE, CHECKED_IN):
@@ -232,7 +233,7 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
                 str(path),
             )
             self.assertIn(
-                'if ! gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100"',
+                'if ! gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100"',
                 text,
                 str(path),
             )
@@ -242,6 +243,93 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
                 text,
                 str(path),
             )
+
+        # Execute the real extracted override-clear step against a stub gh that rejects --slurp + --jq.
+        workflow = yaml.safe_load(CHECKED_IN.read_text(encoding="utf-8"))
+        override_step = next(
+            step
+            for step in workflow["jobs"]["gate"]["steps"]
+            if step.get("name") == "Clear stale Code Mower gate override"
+        )
+        step_script = override_step["run"]
+        stub_gh = textwrap.dedent("""\
+            #!/bin/bash
+            if [ "${1:-}" = "issue" ]; then
+              exit 1
+            fi
+            if [ "${1:-}" = "api" ]; then
+              has_slurp=0
+              has_jq=0
+              has_paginate=0
+              for arg in "$@"; do
+                case "$arg" in
+                  --slurp) has_slurp=1 ;;
+                  --jq) has_jq=1 ;;
+                  --paginate) has_paginate=1 ;;
+                esac
+              done
+              if [ "$has_slurp" -eq 1 ] && [ "$has_jq" -eq 1 ]; then
+                echo "the --slurp option is not supported with --jq or --template" >&2
+                exit 1
+              fi
+              if [ "$has_paginate" -ne 1 ]; then
+                echo "missing --paginate" >&2
+                exit 1
+              fi
+              case "${FAKE_OVERRIDE_SCENARIO}" in
+                absent)
+                  printf 'label-1\\nlabel-35\\n'
+                  exit 0
+                  ;;
+                present-page-2)
+                  printf 'label-1\\nlabel-35\\ngate:override\\n'
+                  exit 0
+                  ;;
+                api-error)
+                  echo "HTTP 500" >&2
+                  exit 1
+                  ;;
+              esac
+            fi
+            exit 2
+            """)
+        for scenario, expect_failed in (
+            ("absent", False),
+            ("present-page-2", True),
+            ("api-error", True),
+        ):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                bin_dir = Path(tmp) / "bin"
+                bin_dir.mkdir()
+                gh_path = bin_dir / "gh"
+                gh_path.write_text(stub_gh, encoding="utf-8")
+                gh_path.chmod(gh_path.stat().st_mode | stat.S_IXUSR)
+                env_file = Path(tmp) / "github_env"
+                env_file.write_text("", encoding="utf-8")
+                env = os.environ.copy()
+                env.update({
+                    "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+                    "GH_TOKEN": "tok",
+                    "GITHUB_REPOSITORY": "owner/repo",
+                    "GITHUB_ENV": str(env_file),
+                    "PR_NUMBER": "42",
+                    "CODE_MOWER_GATE_OVERRIDE_LABEL": "gate:override",
+                    "FAKE_OVERRIDE_SCENARIO": scenario,
+                })
+                proc = subprocess.run(
+                    ["bash", "-c", step_script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                recorded = env_file.read_text(encoding="utf-8")
+                if expect_failed:
+                    self.assertIn("CODE_MOWER_GATE_OVERRIDE_CLEAR_FAILED=true", recorded)
+                else:
+                    self.assertEqual(recorded, "")
+                    self.assertIn("was already absent", proc.stdout)
 
         # Multi-page slurped labels (>30 labels across pages) flatten cleanly without truncation.
         pages = [

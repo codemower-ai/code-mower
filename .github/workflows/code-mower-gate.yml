@@ -71,8 +71,8 @@ jobs:
             --remove-label "${CODE_MOWER_GATE_OVERRIDE_LABEL}" && exit 0
           override_labels_file="$(mktemp)"
           trap 'rm -f "${override_labels_file}"' EXIT
-          if ! gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" \
-            --jq '.[][].name' > "${override_labels_file}"; then
+          if ! gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" \
+            --jq '.[].name' > "${override_labels_file}"; then
             echo "::warning::Failed to verify whether stale ${CODE_MOWER_GATE_OVERRIDE_LABEL} label remains; publishing gate failure status."
             echo "CODE_MOWER_GATE_OVERRIDE_CLEAR_FAILED=true" >> "${GITHUB_ENV}"
             exit 0
