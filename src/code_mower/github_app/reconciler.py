@@ -627,7 +627,12 @@ def _check_run_attests_publication(
     workflow_head_sha: str,
     default_branch: str,
 ) -> bool:
-    """Return True iff ``check_run`` is a completed-success receipt matching ``run_id``."""
+    """Return True iff ``check_run`` is a completed-success receipt strictly attesting ``run_id``.
+
+    Fails closed whenever any required attestation identity field (``head_sha``,
+    ``app.slug``, ``workflow_name``, ``workflow_path``, or ``check_suite.head_branch``
+    against ``default_branch``) is absent or mismatches.
+    """
 
     expected_receipt = audit_publication.receipt_name(value, comment_id)
     if str(check_run.get("name") or "") != expected_receipt:
@@ -640,30 +645,35 @@ def _check_run_attests_publication(
         return False
 
     cr_sha = str(check_run.get("head_sha") or "").strip().lower()
-    if cr_sha and cr_sha != workflow_head_sha.lower():
+    if not cr_sha or cr_sha != workflow_head_sha.lower():
         return False
 
     app_obj = check_run.get("app")
-    if isinstance(app_obj, Mapping) and app_obj.get("slug") is not None:
-        if str(app_obj.get("slug") or "").strip().lower() != "github-actions":
-            return False
+    if not isinstance(app_obj, Mapping):
+        return False
+    if str(app_obj.get("slug") or "").strip().lower() != "github-actions":
+        return False
 
     suite = check_run.get("check_suite")
-    suite_map: Mapping[str, Any] = suite if isinstance(suite, Mapping) else {}
+    if not isinstance(suite, Mapping):
+        return False
+
     wf_name = check_run.get("workflow_name")
     if wf_name is None:
-        wf_name = suite_map.get("workflow_name")
-    if wf_name is not None and str(wf_name) != audit_publication.WORKFLOW_NAME:
+        wf_name = suite.get("workflow_name")
+    if str(wf_name or "") != audit_publication.WORKFLOW_NAME:
         return False
 
     wf_path = check_run.get("workflow_path")
     if wf_path is None:
-        wf_path = suite_map.get("workflow_path")
-    if wf_path is not None and str(wf_path) != audit_publication.WORKFLOW:
+        wf_path = suite.get("workflow_path")
+    if str(wf_path or "") != audit_publication.WORKFLOW:
         return False
 
-    suite_branch = suite_map.get("head_branch")
-    if default_branch and suite_branch is not None and str(suite_branch) != default_branch:
+    if not default_branch:
+        return False
+    suite_branch = suite.get("head_branch")
+    if str(suite_branch or "") != default_branch:
         return False
 
     return True
@@ -1507,6 +1517,23 @@ class Reconciler:
                 continue
             try:
                 peer_snapshot = self._build_snapshot(slug, peer_pr)
+                confirmed_peer = self._client.get_pull_request(slug, peer_num)
+                if confirmed_peer is None:
+                    incomplete_peers.append(f"#{peer_num}: missing_snapshot")
+                    continue
+                if str(confirmed_peer.get("state") or "").lower() != "open":
+                    self._forget_open_pr(slug, peer_num)
+                    continue
+                confirmed_peer_head = str(
+                    (confirmed_peer.get("head") or {}).get("sha") or ""
+                ).lower()
+                if not confirmed_peer_head:
+                    incomplete_peers.append(f"#{peer_num}: missing_head_sha")
+                    continue
+                if confirmed_peer_head != target_sha:
+                    with self._checkpoint_lock:
+                        self._set_pr_head_locked(slug, peer_num, confirmed_peer_head)
+                    continue
                 peer_verdict = self._evaluator(peer_snapshot)
             except (GitHubAPIError, GitHubAppRateLimitError) as exc:
                 status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
@@ -1950,6 +1977,39 @@ class Reconciler:
                         return _HeadMoved(head_sha=fresh_head, repo_id=fresh_repo_id)
 
                     snapshot = self._build_snapshot(slug, fresh_pr)
+                    # Revalidate PR state and head.sha AFTER collecting checks, statuses,
+                    # comments, and changed-file metadata so a push racing with
+                    # /pulls/{n}/files cannot publish a verdict from mixed-HEAD metadata.
+                    confirmed_pr = self._client.get_pull_request(slug, pr_number)
+                    if (
+                        confirmed_pr is None
+                        or str(confirmed_pr.get("state") or "").lower() != "open"
+                    ):
+                        self._forget_open_pr(slug, pr_number)
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=expected_lock_head,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="pr_closed",
+                            stale_expected_head=is_stale_expected,
+                        )
+                    confirmed_head = str(
+                        (confirmed_pr.get("head") or {}).get("sha") or ""
+                    ).lower()
+                    confirmed_repo = (confirmed_pr.get("base") or {}).get("repo") or {}
+                    confirmed_repo_id = (
+                        confirmed_repo.get("id")
+                        if type(confirmed_repo.get("id")) is int and confirmed_repo.get("id") > 0
+                        else fresh_repo_id
+                    )
+                    if confirmed_head and confirmed_head != snapshot.head_sha:
+                        return _HeadMoved(
+                            head_sha=confirmed_head,
+                            repo_id=confirmed_repo_id,
+                        )
+
                     verdict = self._evaluator(snapshot)
                     with self._checkpoint_lock:
                         self._set_pr_head_locked(slug, pr_number, snapshot.head_sha)

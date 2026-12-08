@@ -34,14 +34,13 @@ code-mower github-app profile-check --profile active --json
 | Contents (`contents`) | **No access** | **No access** | **Forbidden** in both profiles; prevents clones, pushes, and merges |
 | Administration / Workflows / Actions / Secrets | **No access** | **No access** | **Forbidden** in both profiles |
 
-Subscribe the GitHub App webhook to these events:
+Subscribe the GitHub App webhook to these events (do **not** subscribe to `workflow_run`, which requires the forbidden `actions: read` permission — `check_suite`, `check_run`, `status`, `issue_comment`, and bounded periodic polling cover workflow completion):
 
 - `pull_request`
 - `pull_request_review`
 - `issue_comment`
 - `check_run`
 - `check_suite`
-- `workflow_run`
 - `status`
 - `installation` and `installation_repositories` (enables immediate fail-closed revocation detection)
 

@@ -3189,6 +3189,45 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(len(server.posted_statuses), 1)
         self.assertEqual(server.posted_statuses[0][1], SHA_B)
 
+    def test_head_advance_during_changed_files_collection_discards_stale_snapshot_and_retries(
+        self,
+    ) -> None:
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr("acme/widget", 31, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_B,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude", pr_numbers=(31,))
+        server.add_attested_audit("acme/widget", SHA_B, lane="claude", pr_numbers=(31,))
+
+        reconciler = self._make_reconciler(server, profile_name="active")
+        orig_files = reconciler.client.list_pull_files_metadata
+        files_calls = {"n": 0}
+
+        def racing_files(repo: str, pr_number: int, **kw: Any) -> list[dict[str, Any]]:
+            files_calls["n"] += 1
+            if files_calls["n"] == 1:
+                # Push advances PR #31 from SHA_A to SHA_B mid-snapshot during /pulls/31/files!
+                server.set_pr("acme/widget", 31, head_sha=SHA_B, labels=("builder:codex",))
+            return orig_files(repo, pr_number, **kw)
+
+        reconciler.client.list_pull_files_metadata = racing_files  # type: ignore[method-assign]
+        res = reconciler.reconcile_pr("acme/widget", 31, source="poll")
+        self.assertEqual(res.status, "published")
+        self.assertEqual(res.head_sha, SHA_B)
+        self.assertEqual(res.verdict.state, "success")
+        # Mixed-HEAD SHA_A snapshot was discarded; ONLY fresh SHA_B was published!
+        self.assertEqual(len(server.posted_statuses), 1)
+        self.assertEqual(server.posted_statuses[0][1], SHA_B)
+        self.assertEqual(files_calls["n"], 2)
+
     def test_delivery_deduplicator_preserves_chronological_expiry_on_duplicate_hit(self) -> None:
         clock = FakeClock(1_000.0)
         dedupe = DeliveryDeduplicator(max_entries=10, ttl_seconds=60, clock=clock)
@@ -3433,6 +3472,53 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 "details_url": "https://github.com/acme/widget/actions/runs/9520/job/1",
                 "app": {"slug": "github-actions"},
                 "workflow_name": "Untrusted Workflow",
+                "workflow_path": audit_publication.WORKFLOW,
+                "check_suite": {"head_branch": "main"},
+            },
+            # Missing workflow_name (must fail closed, NOT skip check!)
+            {
+                "name": receipt_name,
+                "head_sha": wf_sha,
+                "status": "completed",
+                "conclusion": "success",
+                "details_url": "https://github.com/acme/widget/actions/runs/9520/job/1",
+                "app": {"slug": "github-actions"},
+                "workflow_path": audit_publication.WORKFLOW,
+                "check_suite": {"head_branch": "main"},
+            },
+            # Missing workflow_path (must fail closed!)
+            {
+                "name": receipt_name,
+                "head_sha": wf_sha,
+                "status": "completed",
+                "conclusion": "success",
+                "details_url": "https://github.com/acme/widget/actions/runs/9520/job/1",
+                "app": {"slug": "github-actions"},
+                "workflow_name": audit_publication.WORKFLOW_NAME,
+                "check_suite": {"head_branch": "main"},
+            },
+            # Missing check_suite.head_branch (must fail closed!)
+            {
+                "name": receipt_name,
+                "head_sha": wf_sha,
+                "status": "completed",
+                "conclusion": "success",
+                "details_url": "https://github.com/acme/widget/actions/runs/9520/job/1",
+                "app": {"slug": "github-actions"},
+                "workflow_name": audit_publication.WORKFLOW_NAME,
+                "workflow_path": audit_publication.WORKFLOW,
+                "check_suite": {},
+            },
+            # Missing app.slug (must fail closed!)
+            {
+                "name": receipt_name,
+                "head_sha": wf_sha,
+                "status": "completed",
+                "conclusion": "success",
+                "details_url": "https://github.com/acme/widget/actions/runs/9520/job/1",
+                "workflow_name": audit_publication.WORKFLOW_NAME,
+                "workflow_path": audit_publication.WORKFLOW,
+                "check_suite": {"head_branch": "main"},
             },
         ):
             snap = PullRequestSnapshot(
@@ -3448,6 +3534,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 base_ref="main",
                 updated_at="2026-12-07T00:00:00Z",
                 default_branch="main",
+                changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
                 check_runs=(
                     {"name": "ci/unit", "status": "completed", "conclusion": "success"},
                     bad_receipt,
