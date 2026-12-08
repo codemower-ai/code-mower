@@ -169,6 +169,14 @@ class MemoryGitHub:
                 return deepcopy(self.pr)
             if path == "/actions/runs/700":
                 return deepcopy(self.source)
+            if path.startswith("/contents/code-mower.yml?ref="):
+                raise HTTPError(
+                    "https://api.github.com" + path,
+                    404,
+                    "Not Found",
+                    {},
+                    BytesIO(b"{}"),
+                )
             if path.startswith("/actions/runs/"):
                 number = int(path.rsplit("/", 1)[1])
                 return deepcopy(next((run for run in self.runs if run["id"] == number), self.run))
@@ -2827,8 +2835,11 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
             self.assertEqual(api_refuse.writes, [])
 
-            # 3. When default branch ALSO enables include_structured_findings on verified public repo,
-            #    sanitized findings are dispatched and sealed cleanly.
+            # 3. Off-runner / other-cwd submit() (empty cwd with NO local code-mower.yml and
+            #    no CODE_MOWER_PUBLICATION_CONFIG) still consults default-branch policy directly
+            #    and dispatches sealed sanitized findings when enabled on a verified public repo.
+            empty_cwd = root / "empty-cwd"
+            empty_cwd.mkdir()
             api_ok = DefaultBranchGitHub(
                 rich_value,
                 "version: 1\npublication:\n  include_structured_findings: true\n",
@@ -2852,15 +2863,20 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
                     return None
                 return DefaultBranchGitHub.request(api_ok, path, method=method, body=body)
 
-            with patch.object(api_ok, "request", side_effect=_auto_dispatch):
-                posted_ok = pub.submit(
-                    artifact_path,
-                    token="fixture",
-                    lane="claude",
-                    io=api_ok,
-                    env=env,
-                    sleep=lambda _: None,
-                )
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(empty_cwd)
+                with patch.object(api_ok, "request", side_effect=_auto_dispatch):
+                    posted_ok = pub.submit(
+                        artifact_path,
+                        token="fixture",
+                        lane="claude",
+                        io=api_ok,
+                        env={},
+                        sleep=lambda _: None,
+                    )
+            finally:
+                os.chdir(old_cwd)
             outbound_ok = next(w[2] for w in api_ok.writes if w[1] == "/dispatches")
             dispatched_ok = json.loads(outbound_ok["client_payload"]["artifact"])
             self.assertEqual(len(dispatched_ok["findings"]), 1)

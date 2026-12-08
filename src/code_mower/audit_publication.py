@@ -1220,20 +1220,21 @@ def submit(
     env=None,
     include_structured_findings=None,
 ):
-    env = os.environ if env is None else env
     artifact = read_local(path)
     io = io or GitHub(artifact.get("repo"), token)
     repository = io.request("")
-    requested_findings = resolve_include_structured_findings(
-        env, include_structured_findings=include_structured_findings
-    )
-    if requested_findings:
-        default_branch_enabled = _default_branch_include_structured_findings(io, repository)
-        if include_structured_findings is True:
-            require(default_branch_enabled, "structured findings not enabled")
-        include_findings = default_branch_enabled
-    else:
+    if include_structured_findings is False:
         include_findings = False
+    elif include_structured_findings is True:
+        require(
+            _default_branch_include_structured_findings(io, repository),
+            "structured findings not enabled",
+        )
+        include_findings = True
+    elif include_structured_findings is None:
+        include_findings = _default_branch_include_structured_findings(io, repository)
+    else:
+        raise Refused("invalid publication config")
     value = project_local(
         artifact,
         repository,
