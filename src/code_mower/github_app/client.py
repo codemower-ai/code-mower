@@ -508,6 +508,17 @@ class GitHubAppClient:
             )
 
         if upper_method in {"GET", "HEAD"}:
+            if repo_subpath and repo_subpath[0] == "commits":
+                is_allowed_commit_metadata = (
+                    len(repo_subpath) == 3
+                    and bool(_SHA40_RE.match(repo_subpath[1]))
+                    and repo_subpath[2] in {"check-runs", "statuses", "pulls"}
+                )
+                if not is_allowed_commit_metadata:
+                    raise PermissionProfileError(
+                        f"GitHub commit endpoint {path!r} is forbidden by metadata-only policy; "
+                        "only /commits/{sha}/(check-runs|statuses|pulls) are permitted"
+                    )
             if repo_subpath and repo_subpath[0] == "actions":
                 is_allowed_actions_run = (
                     self._actions_read_enabled
@@ -980,6 +991,51 @@ class GitHubAppClient:
                 f"commit statuses listing exceeded max_pages={max_pages} pagination limit",
             )
         return statuses
+
+    def list_pulls_for_commit(
+        self,
+        repo: str,
+        head_sha: str,
+        *,
+        per_page: int = 100,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List pull requests associated with ``head_sha`` (requires only ``pull_requests: read``)."""
+
+        prefix = self._repo_prefix(repo)
+        if not _SHA40_RE.match(str(head_sha or "")):
+            raise ValueError(f"head_sha must be a 40-char hex SHA: {head_sha!r}")
+        pulls: list[dict[str, Any]] = []
+        reached_terminal_page = False
+        for page in range(1, max_pages + 1):
+            path = (
+                f"{prefix}/commits/{head_sha}/pulls"
+                f"?per_page={per_page}&page={page}"
+            )
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError(
+                    "GET", path, 502, "commit pulls response was not a JSON array"
+                )
+            page_items = resp.payload
+            pulls.extend(item for item in page_items if isinstance(item, dict))
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
+            if not has_more:
+                reached_terminal_page = True
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/commits/{head_sha}/pulls",
+                502,
+                f"commit pulls listing exceeded max_pages={max_pages} pagination limit",
+            )
+        return pulls
 
     def find_latest_commit_status_for_context(
         self,

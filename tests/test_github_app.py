@@ -2116,14 +2116,26 @@ class FakeGitHubServer:
                 code = self.repo_list_error_status[slug]
                 return _json_response(code, {"message": f"error {code}"})
             etag = self.repo_etags.get(slug, 'W/"v1"')
-            if headers.get("If-None-Match") == etag:
-                return RawHttpResponse(status=304, headers={"etag": etag}, body=b"")
             open_prs = [
                 pr
                 for (r, _num), pr in sorted(self.prs.items())
                 if r == slug and pr["state"] == "open"
             ]
-            return _json_response(200, open_prs, headers={"etag": etag})
+            params = parse_qs(_query)
+            per_page = int(params.get("per_page", ["50"])[0])
+            page = int(params.get("page", ["1"])[0])
+            start = (page - 1) * per_page
+            end = start + per_page
+            if page == 1 and headers.get("If-None-Match") == etag and len(open_prs) <= per_page:
+                return RawHttpResponse(status=304, headers={"etag": etag}, body=b"")
+            page_items = open_prs[start:end]
+            resp_headers: dict[str, str] = {"etag": etag} if etag else {}
+            if end < len(open_prs):
+                resp_headers["link"] = (
+                    f'<https://api.github.com/repos/{slug}/pulls'
+                    f'?state=open&per_page={per_page}&page={page + 1}>; rel="next"'
+                )
+            return _json_response(200, page_items, headers=resp_headers)
 
         if method == "GET" and len(tail) == 2 and tail[0] == "pulls":
             pr_num = int(tail[1])
@@ -2167,6 +2179,27 @@ class FakeGitHubServer:
             if end < len(all_statuses):
                 resp_headers["link"] = (
                     f'<https://api.github.com/repos/{slug}/commits/{sha}/statuses'
+                    f'?per_page={per_page}&page={page + 1}>; rel="next"'
+                )
+            return _json_response(200, page_items, headers=resp_headers)
+
+        if method == "GET" and len(tail) == 3 and tail[0] == "commits" and tail[2] == "pulls":
+            sha = tail[1].lower()
+            matching_prs = [
+                pr
+                for (r, _num), pr in sorted(self.prs.items())
+                if r == slug and str((pr.get("head") or {}).get("sha") or "").lower() == sha
+            ]
+            params = parse_qs(_query)
+            per_page = int(params.get("per_page", ["100"])[0])
+            page = int(params.get("page", ["1"])[0])
+            start = (page - 1) * per_page
+            end = start + per_page
+            page_items = matching_prs[start:end]
+            resp_headers = {}
+            if end < len(matching_prs):
+                resp_headers["link"] = (
+                    f'<https://api.github.com/repos/{slug}/commits/{sha}/pulls'
                     f'?per_page={per_page}&page={page + 1}>; rel="next"'
                 )
             return _json_response(200, page_items, headers=resp_headers)
@@ -4563,13 +4596,21 @@ class ReconciliationFixturesTests(unittest.TestCase):
 
         reconciler.client.list_open_pulls = tracking_list  # type: ignore[method-assign]
 
-        # 1. Sweep 1 (4 open PRs, unchanged ETag): ONLY the initial sweep call returns 200 OK;
-        #    every per-PR conditional peer check gets HTTP 304 Not Modified (zero rate-limit burn)!
+        # 1. Sweep 1 (4 open PRs): ONLY 1 full-repo list_open_pulls call (ZERO per-PR re-scans!);
+        #    peer discovery uses O(1) GET /commits/{sha}/pulls per PR!
+        commit_pull_calls: list[str] = []
+        orig_commit_pulls = reconciler.client.list_pulls_for_commit
+
+        def tracking_commit_pulls(repo: str, head_sha: str, **kw: Any) -> list[dict[str, Any]]:
+            commit_pull_calls.append(head_sha)
+            return orig_commit_pulls(repo, head_sha, **kw)
+
+        reconciler.client.list_pulls_for_commit = tracking_commit_pulls  # type: ignore[method-assign]
         sweep1 = reconciler.poll_once()
         self.assertFalse(sweep1.halted)
         self.assertEqual(len(sweep1.repositories[0].pr_results), 4)
-        self.assertEqual(list_outcomes.count(False), 1)
-        self.assertEqual(list_outcomes.count(True), 4)
+        self.assertEqual(list_outcomes, [False])
+        self.assertEqual(len(commit_pull_calls), 4)
 
         # 2. Mid-sweep creation of a NEW blocked peer PR #5 sharing SHA_A (bumping repo ETag):
         #    When PR #1 evaluates during Sweep 2, conditional If-None-Match receives HTTP 200 OK,
@@ -4780,14 +4821,11 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertFalse(sweep.halted)
         by_pr = {item.pr_number: item for item in sweep.repositories[0].pr_results}
         self.assertEqual(by_pr[1].verdict.state, "success")
-        # PR #2's peer check got 304 on W/"v2" AND used the NEW W/"v2" inventory containing PR #3!
+        # PR #2's O(1) /commits/{sha}/pulls peer check discovered newly opened blocked PR #3 live!
         self.assertEqual(by_pr[2].verdict.state, "failure")
         self.assertEqual(server.statuses[("acme/widget", SHA_B)][0]["state"], "failure")
-        # Sequence: initial 200 (v1), PR #1 peer check 200 (v2), PR #2 peer check 304 (v2)!
-        self.assertEqual(
-            list_statuses,
-            [(False, 'W/"v1"'), (False, 'W/"v2"'), (True, 'W/"v2"')],
-        )
+        # Only 1 full-repo list_open_pulls call for the entire sweep (zero per-PR full-repo scans!).
+        self.assertEqual(list_statuses, [(False, 'W/"v1"')])
 
         # 2. Commit-level webhook refreshes open-PR inventory (seeing newly opened PR #4 on SHA_C)
         #    -> synchronizes checkpoint.open_prs_by_repo -> subsequent poll_once receiving 304
@@ -4858,6 +4896,96 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(reconciled_after[4].status, "published")
         self.assertEqual(reconciled_after[4].verdict.state, "success")
         self.assertEqual(server2.statuses[("acme/widget", SHA_C)][0]["state"], "success")
+
+    def test_multipage_poll_uses_single_open_pulls_sweep_and_o1_commit_pulls_for_mid_sweep_peers(
+        self,
+    ) -> None:
+        # Multi-page repo (55 open PRs > default per_page=50, where list_open_pulls disables ETag):
+        # MUST perform ONLY 1 list_open_pulls() sweep (never O(N^2) re-listings) + O(1)
+        # GET /commits/{sha}/pulls per PR, while still discovering a newly created mid-sweep
+        # blocked peer PR #56 sharing PR #10's head_sha!
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        for num in range(1, 56):
+            sha = f"{num:040x}"
+            server.set_pr("acme/widget", num, head_sha=sha, labels=("builder:codex",))
+            server.set_checks(
+                "acme/widget",
+                sha,
+                [
+                    {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                    {
+                        "id": 2000 + num,
+                        "name": "code-mower/audit/claude",
+                        "head_sha": sha,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"slug": "dedicated-reviewer-app"},
+                    },
+                ],
+            )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+
+        # Verify request policy: GET /commits/{sha}/pulls allowed; GET /commits/{sha} forbidden!
+        with self.assertRaises(PermissionProfileError):
+            reconciler.client.request("GET", f"/repos/acme/widget/commits/{SHA_A}")
+        # Verify list_pulls_for_commit fails closed when pagination exceeds max_pages.
+        server_trunc = FakeGitHubServer(profile_name="shadow")
+        for num in range(1, 4):
+            server_trunc.set_pr("acme/widget", num, head_sha=SHA_A)
+        rec_trunc = self._make_reconciler(server_trunc, profile_name="shadow")
+        self.assertEqual(
+            len(rec_trunc.client.list_pulls_for_commit("acme/widget", SHA_A, per_page=2, max_pages=2)),
+            3,
+        )
+        with self.assertRaises(GitHubAPIError):
+            rec_trunc.client.list_pulls_for_commit("acme/widget", SHA_A, per_page=1, max_pages=2)
+
+        list_open_calls = {"n": 0}
+        commit_pulls_calls = {"n": 0}
+        injected = {"done": False}
+        orig_list_open = reconciler.client.list_open_pulls
+        orig_commit_pulls = reconciler.client.list_pulls_for_commit
+        orig_get_pr = reconciler.client.get_pull_request
+        pr10_sha = f"{10:040x}"
+
+        def count_list_open(repo: str, **kw: Any) -> Any:
+            list_open_calls["n"] += 1
+            return orig_list_open(repo, **kw)
+
+        def count_commit_pulls(repo: str, head_sha: str, **kw: Any) -> list[dict[str, Any]]:
+            commit_pulls_calls["n"] += 1
+            return orig_commit_pulls(repo, head_sha, **kw)
+
+        def inject_peer56_during_pr5(repo: str, pr_number: int, **kw: Any) -> Any:
+            if pr_number == 5 and not injected["done"]:
+                injected["done"] = True
+                # Blocked peer PR #56 opens mid-sweep sharing PR #10's head_sha!
+                server.set_pr(
+                    "acme/widget",
+                    56,
+                    head_sha=pr10_sha,
+                    labels=("builder:codex", "claude-audit-blocked"),
+                )
+            return orig_get_pr(repo, pr_number, **kw)
+
+        reconciler.client.list_open_pulls = count_list_open  # type: ignore[method-assign]
+        reconciler.client.list_pulls_for_commit = count_commit_pulls  # type: ignore[method-assign]
+        reconciler.client.get_pull_request = inject_peer56_during_pr5  # type: ignore[method-assign]
+
+        sweep = reconciler.poll_once()
+        self.assertFalse(sweep.halted)
+        self.assertEqual(len(sweep.repositories[0].pr_results), 55)
+        self.assertEqual(list_open_calls["n"], 1)
+        self.assertEqual(commit_pulls_calls["n"], 55)
+        by_pr = {item.pr_number: item for item in sweep.repositories[0].pr_results}
+        self.assertEqual(by_pr[1].verdict.state, "success")
+        self.assertEqual(by_pr[10].verdict.state, "failure")
+        self.assertEqual(server.statuses[("acme/widget", pr10_sha)][0]["state"], "failure")
 
     def test_primary_evaluation_api_error_invalidates_stale_gate_success_to_pending(self) -> None:
         # 1. Active profile: PR #95 already has a passing 'code-mower/gate: success' standing on

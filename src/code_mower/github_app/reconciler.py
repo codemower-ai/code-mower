@@ -1750,30 +1750,28 @@ class Reconciler:
     ) -> tuple[list[GateVerdict], list[str]]:
         """Resolve ALL live open peer PRs sharing ``head_sha`` and evaluate each freshly.
 
-        Validates the single authoritative per-repo ``(etag, open_pulls)`` cache
-        via conditional GET (``304 Not Modified`` reuses the paired inventory at
-        zero rate-limit cost; ``200 OK`` refreshes both the cache and checkpoint
-        immediately), then fetches and revalidates every matching peer PR live
-        via ``get_pull_request``. Returns ``(peer_verdicts, incomplete_reasons)``
-        where any non-empty ``incomplete_reasons`` signals callers MUST withhold
-        ``success`` (fail closed).
+        Uses ``GET /repos/{owner}/{repo}/commits/{head_sha}/pulls`` (O(1) live-fresh
+        lookup requiring only ``pull_requests: read``) so peer discovery never
+        re-scans the full repository PR inventory, then fetches and revalidates
+        every matching open peer PR live via ``get_pull_request``. Returns
+        ``(peer_verdicts, incomplete_reasons)`` where any non-empty
+        ``incomplete_reasons`` signals callers MUST withhold ``success`` (fail closed).
         """
 
         target_sha = head_sha.lower()
         try:
-            live_pulls, _, _ = self._fetch_authoritative_open_pulls(
-                slug,
-                include_pr_number=primary_pr_number,
-            )
+            associated_pulls = self._client.list_pulls_for_commit(slug, target_sha)
         except _FATAL_AUTH_ERRORS:
             raise
         except (GitHubAPIError, GitHubAppAuthError) as exc:
             return [], [f"peer_discovery: {_transient_error_label(exc)}"]
 
         peer_nums: list[int] = []
-        for pr in live_pulls:
+        for pr in associated_pulls:
             pr_num = pr.get("number")
             if type(pr_num) is not int or pr_num <= 0:
+                continue
+            if str(pr.get("state") or "").lower() != "open":
                 continue
             pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
             if pr_num != primary_pr_number and pr_head == target_sha:
@@ -1795,6 +1793,7 @@ class Reconciler:
             if str(peer_pr.get("state") or "").lower() != "open":
                 self._forget_open_pr(slug, peer_num)
                 continue
+            self._remember_open_pr(slug, peer_num)
             live_peer_head = str((peer_pr.get("head") or {}).get("sha") or "").lower()
             if not live_peer_head:
                 incomplete_peers.append(f"#{peer_num}: missing_head_sha")
