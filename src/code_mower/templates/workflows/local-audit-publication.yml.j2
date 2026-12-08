@@ -31,6 +31,7 @@ jobs:
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
+          CODE_MOWER_PUBLICATION_CONFIG: code-mower.yml
         run: python3 tools/audit_publication.py publish
   # Only verifier-produced numeric ids and a validated hex digest enter this
   # immutable receipt. Consumers bind the comment id to this job via the API.

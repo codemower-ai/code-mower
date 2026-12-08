@@ -1821,6 +1821,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             comment_body=comment_body,
             quarantine_reason=quarantine_reason,
             duration_seconds=time.monotonic() - audit_started,
+            findings=parsed.findings or None,
         )
         result.verdict_artifact_path = artifact_path
         if artifact_path is not None:

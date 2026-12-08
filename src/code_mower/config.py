@@ -36,6 +36,7 @@ ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_mo
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
 ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes"}
+ALLOWED_PUBLICATION_KEYS = {"include_structured_findings"}
 BUILDER_IDENTITY_SECTIONS = {
     "labels",
     "authors",
@@ -497,6 +498,22 @@ def _validate_tracker(tracker: Any, issues: list[ConfigIssue]) -> None:
         )
 
 
+def publication_settings_from_config(config: Mapping[str, Any]) -> dict[str, bool]:
+    """Return normalized publication policy flags (defaulting to metadata-only)."""
+    raw = config.get("publication")
+    if raw is None:
+        return {"include_structured_findings": False}
+    if not isinstance(raw, Mapping):
+        raise ValueError("publication must be a mapping")
+    for key in raw:
+        if key not in ALLOWED_PUBLICATION_KEYS:
+            raise ValueError(f"publication.{key} must be include_structured_findings")
+    value = raw.get("include_structured_findings", False)
+    if not isinstance(value, bool):
+        raise ValueError("publication.include_structured_findings must be true or false")
+    return {"include_structured_findings": value}
+
+
 def _validate_delivery_policy(value: Any, path: str, issues: list[ConfigIssue]) -> None:
     policy_map = _as_mapping(value, path, issues)
     for key in policy_map:
@@ -738,6 +755,27 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
             audit_limits.audit_limits_from_config(config)
         except ValueError as exc:
             issues.append(ConfigIssue("audit", str(exc)))
+
+    raw_publication = config.get("publication")
+    if raw_publication is not None:
+        publication_map = _as_mapping(raw_publication, "publication", issues)
+        for key in publication_map:
+            if key not in ALLOWED_PUBLICATION_KEYS:
+                issues.append(
+                    ConfigIssue(
+                        f"publication.{key}",
+                        "must be include_structured_findings",
+                    )
+                )
+        if "include_structured_findings" in publication_map and not isinstance(
+            publication_map.get("include_structured_findings"), bool
+        ):
+            issues.append(
+                ConfigIssue(
+                    "publication.include_structured_findings",
+                    "must be true or false",
+                )
+            )
 
     all_labels: dict[str, str] = {}
     for lane_id, lane in lanes.items():

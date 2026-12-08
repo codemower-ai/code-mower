@@ -319,6 +319,7 @@ class CodexVerdict:
     p2_count: int = 0
     p3_count: int = 0
     findings: List[str] = field(default_factory=list)  # raw [P*] finding lines
+    structured_findings: Tuple[Dict[str, Any], ...] = ()
     # Local-only diagnostic for structured verdict self-inconsistency
     # (e.g. verdict=pass but P2 findings are present). This is not
     # rendered into the public PR comment; audit_pr() logs it to stderr.
@@ -667,6 +668,7 @@ def parse_structured_codex_verdict(data: Any) -> CodexVerdict:
         p2_count=p_counts[2],
         p3_count=p_counts[3],
         findings=finding_lines,
+        structured_findings=tuple(dict(finding) for finding in raw_findings),
         mismatch_note=mismatch_note,
     )
 
@@ -2474,6 +2476,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             comment_body=comment_body,
             quarantine_reason=quarantine_reason,
             duration_seconds=time.monotonic() - audit_started,
+            findings=parsed.structured_findings or None,
         )
         result.verdict_artifact_path = artifact_path
         if artifact_path is not None:

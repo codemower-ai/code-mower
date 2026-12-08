@@ -537,6 +537,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "lane-delivery",
                 "lanes",
                 "local-llm",
+                "mcp",
                 "migration",
                 "merge-plan",
                 "muse-cli",

@@ -1489,6 +1489,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/mcp_server.py",
+      "target": "src/code_mower/mcp_server.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/migration.py",
       "target": "src/code_mower/migration.py"
     },

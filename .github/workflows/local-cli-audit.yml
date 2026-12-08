@@ -64,6 +64,7 @@ jobs:
       PR_HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
       PR_HEAD_PATH: ${{ github.workspace }}/pr-head
       SUPPORT_PATH: ${{ github.workspace }}/code-mower-support
+      CODE_MOWER_PUBLICATION_CONFIG: ${{ github.workspace }}/code-mower-support/code-mower.yml
       CODE_MOWER_LOCAL_AUDIT_LANE: ${{ matrix.lane.lane }}
       CODE_MOWER_AUDIT_STAGE_PATH: ${{ github.workspace }}/audit-publication-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.lane.lane }}.json
     steps:

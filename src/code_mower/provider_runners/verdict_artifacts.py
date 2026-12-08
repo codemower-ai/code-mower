@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sys
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -241,6 +242,12 @@ def validate_audit_verdict_artifact_payload(payload: Any) -> dict[str, Any]:
             raise ValueError(
                 "verdict artifact field duration_seconds must be finite and non-negative"
             )
+    if "findings" in payload and payload.get("findings") is not None:
+        raw_findings = payload.get("findings")
+        if not isinstance(raw_findings, list) or any(
+            not isinstance(item, dict) for item in raw_findings
+        ):
+            raise ValueError("verdict artifact field findings must be a list of objects")
     return payload
 
 
@@ -256,6 +263,7 @@ def write_audit_verdict_artifact(
     comment_body: str,
     quarantine_reason: str | None = None,
     duration_seconds: float | None = None,
+    findings: Sequence[Mapping[str, Any]] | None = None,
 ) -> Path | None:
     """Persist the rendered audit comment before posting to GitHub."""
 
@@ -287,6 +295,22 @@ def write_audit_verdict_artifact(
     if quarantine_reason:
         payload["quarantined"] = True
         payload["quarantine_reason"] = quarantine_reason
+    if findings is not None:
+        normalized_findings: list[dict[str, Any]] = []
+        for idx, item in enumerate(findings, start=1):
+            if not isinstance(item, Mapping):
+                continue
+            entry: dict[str, Any] = {
+                "finding_id": str(item.get("finding_id") or f"F{idx}"),
+                "severity": str(item.get("severity") or ""),
+                "file": str(item.get("file") or ""),
+                "line": int(item.get("line")) if isinstance(item.get("line"), int) and not isinstance(item.get("line"), bool) else 0,
+                "title": str(item.get("title") or ""),
+            }
+            if isinstance(item.get("detail"), str) and item.get("detail"):
+                entry["detail"] = item["detail"]
+            normalized_findings.append(entry)
+        payload["findings"] = normalized_findings
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
