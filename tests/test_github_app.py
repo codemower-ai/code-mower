@@ -5653,6 +5653,110 @@ class ReconciliationFixturesTests(unittest.TestCase):
             [(11, "error", "dispatch_failed"), (12, "dispatched", None)],
         )
 
+    def test_webhook_rejected_dispatch_receipt_forgets_delivery_and_allows_retry(self) -> None:
+        from code_mower.github_app.dispatcher import DispatchReceipt
+
+        class _ToggleRejectDispatcher:
+            def __init__(self) -> None:
+                self.reject = True
+                self.seen_task_ids: list[str] = []
+
+            def dispatch(self, task: ReconciliationTask) -> DispatchReceipt:
+                self.seen_task_ids.append(task.task_id)
+                if self.reject:
+                    return DispatchReceipt(
+                        accepted=False,
+                        mode="custom_queue",
+                        task_id=task.task_id,
+                        http_status=503,
+                    )
+                return DispatchReceipt(
+                    accepted=True,
+                    mode="custom_queue",
+                    task_id=task.task_id,
+                    http_status=202,
+                )
+
+        server = FakeGitHubServer(profile_name="shadow")
+        server.set_pr("acme/widget", 15, head_sha=SHA_A, labels=("builder:codex",))
+        config = _make_config(profile_name="shadow", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        dispatcher = _ToggleRejectDispatcher()
+        reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            dispatcher=dispatcher,
+            clock=server.clock,
+        )
+
+        body = json.dumps(
+            {
+                "action": "synchronize",
+                "repository": {"id": 101, "full_name": "acme/widget"},
+                "pull_request": {"number": 15, "head": {"sha": SHA_A}},
+            }
+        ).encode("utf-8")
+        headers = self._signed_headers(
+            body, delivery_id="deliv-reject-retry-1", event_type="pull_request"
+        )
+
+        # 1. Rejected receipt -> raises TaskDispatchError AND forgets delivery_id!
+        with self.assertRaises(TaskDispatchError):
+            reconciler.handle_webhook(headers, body)
+        self.assertEqual(len(reconciler.deduplicator), 0)
+
+        # 2. HTTP endpoint surfaces rejected receipt as HTTP 503 retryable error!
+        http_server = github_app_cli.create_webhook_http_server(
+            reconciler, host="127.0.0.1", port=0
+        )
+        port = http_server.server_address[1]
+        thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/webhook",
+                    body=body,
+                    headers={**headers, "Content-Length": str(len(body))},
+                )
+                resp = conn.getresponse()
+                err_body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 503)
+                self.assertEqual(err_body["error"], "dispatch_failed")
+                self.assertTrue(err_body["retryable"])
+            finally:
+                conn.close()
+            self.assertEqual(len(reconciler.deduplicator), 0)
+
+            # 3. Once dispatcher recovers, redelivery with the EXACT SAME delivery_id succeeds!
+            dispatcher.reject = False
+            conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn2.request(
+                    "POST",
+                    "/webhook",
+                    body=body,
+                    headers={**headers, "Content-Length": str(len(body))},
+                )
+                resp2 = conn2.getresponse()
+                ok_body = json.loads(resp2.read().decode("utf-8"))
+                self.assertEqual(resp2.status, 200)
+                self.assertEqual(ok_body["status"], "dispatched")
+            finally:
+                conn2.close()
+            self.assertEqual(len(reconciler.deduplicator), 1)
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            thread.join(timeout=5.0)
+
     def test_poll_once_isolates_transient_token_exchange_502_while_revocation_still_halts(
         self,
     ) -> None:

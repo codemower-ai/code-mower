@@ -2074,8 +2074,12 @@ class Reconciler:
         )
         try:
             receipt = self._dispatcher.dispatch(task)
+            if not receipt.accepted:
+                raise TaskDispatchError(
+                    f"webhook task dispatch rejected (mode={receipt.mode}, task_id={receipt.task_id})"
+                )
         except BaseException:
-            # Do not permanently suppress a failed webhook delivery so retries succeed.
+            # Do not permanently suppress a failed or rejected webhook delivery so retries succeed.
             self._deduplicator.forget(event.delivery_id)
             raise
 
