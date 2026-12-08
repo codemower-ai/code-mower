@@ -1,0 +1,1753 @@
+"""CLI and resident HTTP webhook + polling server for the Code Mower GitHub App.
+
+Entrypoints:
+- ``code-mower github-app reconcile --once``: deterministic single-shot polling
+  reconciliation sweep (DB-free, ephemeral, zero disk persistence by default).
+- ``code-mower github-app serve``: resident HTTP webhook receiver (``/webhook``,
+  ``/healthz``) paired with mandatory periodic polling reconciliation.
+- ``code-mower github-app profile-check``: inspect least-privilege profile
+  permissions and ADR #1146 DB-free addendum metadata.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import ipaddress
+import json
+import math
+import os
+import signal
+import socket
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, TextIO
+
+from .auth import (
+    DEFAULT_API_BASE_URL,
+    GitHubAppAuthError,
+    GitHubAppConfig,
+    GitHubAppRateLimitError,
+    InstallationPermissionError,
+    InstallationRevokedError,
+    InstallationTokenProvider,
+    MutationsHaltedError,
+    RepositoryAllowlist,
+    RepositoryNotAllowedError,
+)
+from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError
+from .dispatcher import HttpCallbackTaskDispatcher, TaskDispatcher, TaskDispatchError
+from .profiles import (
+    DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
+    PermissionProfileError,
+    get_profile,
+)
+from .reconciler import (
+    PollSweepReport,
+    Reconciler,
+    ReconciliationCheckpoint,
+    validate_trusted_audit_identities,
+)
+from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerificationError
+
+ENV_APP_ID = "CODE_MOWER_GITHUB_APP_ID"
+ENV_APP_SLUG = "CODE_MOWER_GITHUB_APP_SLUG"
+ENV_INSTALLATION_ID = "CODE_MOWER_GITHUB_APP_INSTALLATION_ID"
+ENV_PRIVATE_KEY = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY"
+ENV_PRIVATE_KEY_FILE = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE"
+ENV_WEBHOOK_SIGNING_KEY = "CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET"
+ENV_PROFILE = "CODE_MOWER_GITHUB_APP_PROFILE"
+ENV_REPO_ALLOWLIST = "CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST"
+ENV_API_BASE_URL = "CODE_MOWER_GITHUB_APP_API_BASE_URL"
+ENV_POLL_INTERVAL = "CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS"
+ENV_HOST = "CODE_MOWER_GITHUB_APP_HOST"
+ENV_PORT = "CODE_MOWER_GITHUB_APP_PORT"
+ENV_CLOUD_PORT = "PORT"
+ENV_HEALTHCHECK_STATE_PATH = "CODE_MOWER_GATE_HEALTHCHECK_STATE_PATH"
+DEFAULT_HEALTHCHECK_STATE_PREFIX = "code-mower-gate-healthcheck"
+_HEALTHCHECK_INSTANCE_ENV_KEYS: tuple[str, ...] = (
+    ENV_APP_ID,
+    ENV_INSTALLATION_ID,
+    ENV_PROFILE,
+    ENV_REPO_ALLOWLIST,
+    ENV_API_BASE_URL,
+    ENV_HOST,
+    ENV_PORT,
+    ENV_CLOUD_PORT,
+)
+ENV_CALLBACK_URL = "CODE_MOWER_GITHUB_APP_CALLBACK_URL"
+ENV_ACTIONS_READ = "CODE_MOWER_GITHUB_APP_ACTIONS_READ"
+ENV_TRUSTED_AUDIT_APP_SLUGS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS"
+ENV_TRUSTED_AUDIT_CREATORS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_CREATORS"
+ENV_OWNER_LOGINS = "CODE_MOWER_GITHUB_APP_OWNER_LOGINS"
+
+
+_INVALID_HOST_CHARS = frozenset("/\\?#@")
+
+
+def _validate_host_string(raw: str, *, label: str) -> str:
+    """Validate and normalize a bind/probe host string (unwrapping bracketed IPv6 literals)."""
+
+    cleaned = str(raw).strip()
+    if cleaned == "":
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ch in _INVALID_HOST_CHARS for ch in cleaned):
+        raise ValueError(f"invalid {label}: {raw!r}")
+    if cleaned.startswith("[") or cleaned.endswith("]"):
+        if not (cleaned.startswith("[") and cleaned.endswith("]")):
+            raise ValueError(f"invalid {label}: {raw!r}")
+        inner = cleaned[1:-1]
+        if "%25" in inner:
+            addr_part, zone_id = inner.split("%25", 1)
+            inner = f"{addr_part}%{zone_id}"
+        if "%" in inner:
+            addr_part, zone_id = inner.split("%", 1)
+            if not zone_id or "%" in zone_id:
+                raise ValueError(f"invalid {label}: {raw!r}")
+        else:
+            addr_part = inner
+        try:
+            ip = ipaddress.ip_address(addr_part)
+        except ValueError as exc:
+            raise ValueError(f"invalid {label}: {raw!r}") from exc
+        if ip.version != 6:
+            raise ValueError(f"invalid {label}: {raw!r}")
+        return inner
+    if ":" in cleaned:
+        if "%" in cleaned:
+            addr_part, zone_id = cleaned.split("%", 1)
+            if not zone_id or "%" in zone_id:
+                raise ValueError(f"invalid {label}: {raw!r}")
+        else:
+            addr_part = cleaned
+        try:
+            ip = ipaddress.ip_address(addr_part)
+        except ValueError as exc:
+            raise ValueError(f"invalid {label}: {raw!r}") from exc
+        if ip.version != 6:
+            raise ValueError(f"invalid {label}: {raw!r}")
+    return cleaned
+
+
+def _is_ipv6_host(host: str) -> bool:
+    if not host or ":" not in host:
+        return False
+    addr_part = host.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(addr_part).version == 6
+    except ValueError:
+        return False
+
+
+def resolve_serve_host(
+    cli_host: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve and validate the HTTP bind host from CLI flag, env var, or default ``0.0.0.0``."""
+
+    source = env if env is not None else os.environ
+    if cli_host is not None:
+        return _validate_host_string(cli_host, label="--host")
+    raw_env_host = source.get(ENV_HOST)
+    if raw_env_host is not None and str(raw_env_host).strip() != "":
+        return _validate_host_string(raw_env_host, label=ENV_HOST)
+    return "0.0.0.0"
+
+
+def normalize_healthcheck_host(host: str | None) -> str:
+    """Normalize a bind/target host into a concrete probe address.
+
+    Wildcard bind addresses are normalized to their loopback counterpart:
+    - ``""`` / ``"0.0.0.0"`` -> ``"127.0.0.1"``
+    - ``"::"`` (or any unspecified IPv6 address, bracketed or bare) -> ``"::1"``
+    Specific IPv4/IPv6 addresses (unbracketed) and hostnames are preserved as-is.
+    """
+
+    if host is None:
+        return "127.0.0.1"
+    cleaned = _validate_host_string(host, label="host")
+    if cleaned == "":
+        return "127.0.0.1"
+    addr_part = cleaned.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(addr_part)
+    except ValueError:
+        return cleaned
+    if ip.is_unspecified:
+        return "::1" if ip.version == 6 else "127.0.0.1"
+    return cleaned
+
+
+def _format_bound_host(server_address: Sequence[Any]) -> str:
+    """Format the bound host from ``server.server_address``, preserving IPv6 scope IDs."""
+
+    bound_host = str(server_address[0])
+    if len(server_address) >= 4:
+        scope_id = server_address[3]
+        if type(scope_id) is int and scope_id > 0 and "%" not in bound_host:
+            try:
+                scope_label = socket.if_indextoname(scope_id)
+            except (OSError, AttributeError, ValueError):
+                scope_label = str(scope_id)
+            bound_host = f"{bound_host}%{scope_label}"
+    return bound_host
+
+
+def format_healthcheck_url(host: str | None, port: int) -> str:
+    """Build the concrete ``/healthz`` probe URL, bracketing IPv6 literals (RFC 6874)."""
+
+    probe_host = normalize_healthcheck_host(host)
+    if ":" in probe_host:
+        escaped = probe_host.replace("%", "%25")
+        host_part = f"[{escaped}]"
+    else:
+        host_part = probe_host
+    return f"http://{host_part}:{port}/healthz"
+
+
+def _host_matches_bind(probe_host: str, bound_host: str | None) -> bool:
+    """Return True if ``probe_host`` can reach a server bound on ``bound_host``."""
+
+    if bound_host is None:
+        return True
+    cleaned = _validate_host_string(bound_host, label="host")
+    if cleaned == "":
+        return ":" not in probe_host
+    addr_part = cleaned.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(addr_part)
+    except ValueError:
+        return cleaned.lower() == probe_host.lower()
+    if ip.is_unspecified:
+        if ip.version == 6:
+            return True
+        return ":" not in probe_host
+    return cleaned.lower() == probe_host.lower()
+
+
+def _split_proc_cmdline(raw_cmdline: bytes) -> list[str]:
+    """Split a NUL-delimited ``/proc/<pid>/cmdline`` payload while preserving empty argv tokens."""
+
+    if not raw_cmdline or not raw_cmdline.strip(b"\x00"):
+        return []
+    trimmed = raw_cmdline[:-1] if raw_cmdline.endswith(b"\x00") else raw_cmdline
+    return [chunk.decode("utf-8", errors="ignore") for chunk in trimmed.split(b"\x00")]
+
+
+def resolve_serve_port(
+    cli_port: int | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Resolve and validate the HTTP serving port from CLI flag, env vars, or default 8080."""
+
+    source = env if env is not None else os.environ
+    if cli_port is not None:
+        port = cli_port
+        label = "--port"
+    else:
+        raw_app_port = source.get(ENV_PORT)
+        raw_cloud_port = source.get(ENV_CLOUD_PORT)
+        if raw_app_port is not None and raw_app_port != "":
+            raw_port = raw_app_port
+            label = ENV_PORT
+        elif raw_cloud_port is not None and raw_cloud_port != "":
+            raw_port = raw_cloud_port
+            label = ENV_CLOUD_PORT
+        else:
+            return 8080
+        try:
+            port = int(str(raw_port).strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid {label}; expected an integer port between 1 and 65535"
+            ) from exc
+    if type(port) is not int or not (1 <= port <= 65535):
+        raise ValueError(f"invalid {label}; expected an integer port between 1 and 65535")
+    return port
+
+
+def _extract_cmdline_host(argv_tokens: Sequence[str]) -> str | None:
+    """Extract the effective ``--host`` CLI override from a tokenized command line."""
+
+    found: str | None = None
+    idx = 0
+    total = len(argv_tokens)
+    while idx < total:
+        token = argv_tokens[idx]
+        if token == "--":
+            break
+        if token == "--host":
+            if idx + 1 < total:
+                found = argv_tokens[idx + 1]
+                idx += 2
+                continue
+        elif token.startswith("--host="):
+            found = token.split("=", 1)[1]
+        idx += 1
+    if found is None:
+        return None
+    return _validate_host_string(found, label="--host")
+
+
+def _extract_cmdline_port(argv_tokens: Sequence[str]) -> int | None:
+    """Extract the effective ``--port`` CLI override from a tokenized command line."""
+
+    found: str | None = None
+    idx = 0
+    total = len(argv_tokens)
+    while idx < total:
+        token = argv_tokens[idx]
+        if token == "--":
+            break
+        if token == "--port":
+            if idx + 1 < total:
+                found = argv_tokens[idx + 1]
+                idx += 2
+                continue
+        elif token.startswith("--port="):
+            found = token.split("=", 1)[1]
+        idx += 1
+    if found is None:
+        return None
+    parsed = int(found.strip())
+    if not (1 <= parsed <= 65535):
+        raise ValueError(f"invalid --port in process cmdline: {found!r}")
+    return parsed
+
+
+def _healthcheck_instance_fingerprint(env: Mapping[str, str] | None = None) -> str:
+    """Compute a deterministic 12-hex instance namespace from service identity env vars."""
+
+    source = env if env is not None else os.environ
+    material = "\x00".join(
+        f"{key}={str(source.get(key, '') or '').strip()}"
+        for key in _HEALTHCHECK_INSTANCE_ENV_KEYS
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]
+
+
+def _healthcheck_state_base_dir() -> Path:
+    try:
+        return Path(tempfile.gettempdir())
+    except OSError:
+        return Path("/tmp")
+
+
+def resolve_healthcheck_state_path(
+    env: Mapping[str, str] | None = None,
+    *,
+    pid: int | None = None,
+) -> Path:
+    """Resolve the runtime state path for ``serve`` (per-PID by default to avoid CLI collisions)."""
+
+    source = env if env is not None else os.environ
+    override = str(source.get(ENV_HEALTHCHECK_STATE_PATH, "") or "").strip()
+    if override:
+        return Path(override)
+    base_dir = _healthcheck_state_base_dir()
+    fingerprint = _healthcheck_instance_fingerprint(source)
+    target_pid = os.getpid() if pid is None else int(pid)
+    return base_dir / f"{DEFAULT_HEALTHCHECK_STATE_PREFIX}-{fingerprint}-pid-{target_pid}.json"
+
+
+def _parse_healthcheck_state_record(
+    data: Any,
+    *,
+    pid_alive: Callable[[int], bool],
+) -> tuple[int, str | None, int] | None:
+    """Validate a parsed state-file mapping and return ``(pid, host, port)`` if PID is alive."""
+
+    if not isinstance(data, Mapping):
+        return None
+    pid = data.get("pid")
+    port = data.get("port")
+    raw_host = data.get("host")
+    if type(pid) is not int or pid <= 0:
+        return None
+    if type(port) is not int or not (1 <= port <= 65535):
+        return None
+    parsed_host: str | None = None
+    if raw_host is not None:
+        if not isinstance(raw_host, str):
+            return None
+        try:
+            parsed_host = _validate_host_string(raw_host, label="host")
+        except ValueError:
+            return None
+    if not pid_alive(pid):
+        return None
+    return (pid, parsed_host, port)
+
+
+def _discover_live_healthcheck_state(
+    env: Mapping[str, str] | None = None,
+    *,
+    state_path: str | Path | None = None,
+    pid_alive: Callable[[int], bool] | None = None,
+    filter_host: str | None = None,
+    filter_port: int | None = None,
+) -> tuple[str | None, int] | None:
+    """Discover the bound ``(host, port)`` from live runtime state file(s); fail closed on ambiguity."""
+
+    alive_fn = pid_alive or _is_pid_alive
+    source = env if env is not None else os.environ
+    explicit_override = str(source.get(ENV_HEALTHCHECK_STATE_PATH, "") or "").strip()
+    if state_path is not None or explicit_override:
+        explicit_path = Path(state_path) if state_path is not None else Path(explicit_override)
+        entry = _read_live_healthcheck_state(explicit_path, pid_alive=alive_fn)
+        if entry is None:
+            return None
+        state_host, state_port = entry
+        if filter_port is not None and state_port != filter_port:
+            return None
+        if filter_host is not None and not _host_matches_bind(filter_host, state_host):
+            return None
+        return (state_host, state_port)
+
+    base_dir = _healthcheck_state_base_dir()
+    fingerprint = _healthcheck_instance_fingerprint(source)
+    pattern = f"{DEFAULT_HEALTHCHECK_STATE_PREFIX}-{fingerprint}-pid-*.json"
+    try:
+        candidates = sorted(base_dir.glob(pattern))
+    except OSError:
+        return None
+
+    live_by_pid: dict[int, tuple[str | None, int]] = {}
+    for candidate in candidates:
+        try:
+            raw = candidate.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        parsed = _parse_healthcheck_state_record(data, pid_alive=alive_fn)
+        if parsed is None:
+            continue
+        pid, parsed_host, port = parsed
+        if filter_port is not None and port != filter_port:
+            continue
+        if filter_host is not None and not _host_matches_bind(filter_host, parsed_host):
+            continue
+        live_by_pid[pid] = (parsed_host, port)
+
+    if len(live_by_pid) == 1:
+        return next(iter(live_by_pid.values()))
+    if len(live_by_pid) > 1:
+        raise ValueError(
+            "multiple live GitHub App service instances detected for this environment; "
+            f"pass --host/--port or set {ENV_HEALTHCHECK_STATE_PATH}"
+        )
+    return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if ``pid`` refers to a currently live OS process."""
+
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _write_healthcheck_state(
+    state_path: Path,
+    *,
+    pid: int,
+    port: int,
+    host: str | None = None,
+) -> bool:
+    """Best-effort atomic write of ``{pid, host, port}`` for container healthchecks.
+
+    Returns False without raising on read-only filesystems (e.g., ``docker run --read-only``).
+    """
+
+    record: dict[str, Any] = {"pid": pid, "port": port}
+    if host is not None:
+        record["host"] = _validate_host_string(host, label="host")
+    payload = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    tmp_path: Path | None = None
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=state_path.parent,
+            prefix=f".{state_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+        os.replace(tmp_path, state_path)
+        return True
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+
+
+def _cleanup_healthcheck_state(state_path: Path, *, pid: int) -> None:
+    """Best-effort removal of the runtime healthcheck state file if still owned by ``pid``."""
+
+    try:
+        raw = state_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return
+    if isinstance(data, Mapping) and data.get("pid") == pid:
+        try:
+            state_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _read_live_healthcheck_state(
+    state_path: Path,
+    *,
+    pid_alive: Callable[[int], bool] = _is_pid_alive,
+) -> tuple[str | None, int] | None:
+    """Return ``(host, port)`` from ``state_path`` iff its recorded PID is alive."""
+
+    try:
+        raw = state_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    parsed = _parse_healthcheck_state_record(data, pid_alive=pid_alive)
+    if parsed is None:
+        return None
+    _pid, parsed_host, port = parsed
+    return (parsed_host, port)
+
+
+def _is_github_app_serve_cmdline(tokens: Sequence[str]) -> bool:
+    """Return True iff tokenized cmdline represents a ``github-app serve`` process."""
+
+    if not tokens or "serve" not in tokens or "healthcheck" in tokens:
+        return False
+    serve_idx = tokens.index("serve")
+    prefix = tokens[:serve_idx]
+    for idx, token in enumerate(prefix):
+        if token in {"code_mower.github_app", "code_mower.github_app.cli"}:
+            return True
+        norm = token.replace("\\", "/")
+        if norm.endswith("/code_mower/github_app/cli.py") or norm.endswith(
+            "/code_mower/github_app/__main__.py"
+        ):
+            return True
+        if token == "github-app" and idx > 0:
+            prev = prefix[idx - 1].replace("\\", "/")
+            if prev in {"code-mower", "code_mower", "code_mower.cli"} or prev.endswith(
+                "/code-mower"
+            ):
+                return True
+    return False
+
+
+def _read_proc_environ(proc_entry: Path) -> dict[str, str] | None:
+    """Read ``/proc/<pid>/environ`` into a key/value map when readable, else None."""
+
+    try:
+        raw_env = (proc_entry / "environ").read_bytes()
+    except OSError:
+        return None
+    if not raw_env:
+        return None
+    parsed: dict[str, str] = {}
+    for item in raw_env.split(b"\x00"):
+        if not item:
+            continue
+        text = item.decode("utf-8", errors="ignore")
+        if "=" in text:
+            key, val = text.split("=", 1)
+            if key:
+                parsed[key] = val
+    return parsed
+
+
+def _scan_proc_for_serve_target(
+    proc_root: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    self_pid: int | None = None,
+    filter_host: str | None = None,
+    filter_port: int | None = None,
+) -> tuple[str | None, int | None] | None:
+    """Scan active ``/proc/<pid>/cmdline`` entries for ``code_mower.github_app serve``.
+
+    Extracts ``(--host, --port)`` CLI overrides, filters out sibling instances whose
+    readable ``/proc/<pid>/environ`` has a different service-instance fingerprint, and
+    fails closed on ambiguity when multiple candidate ``serve`` processes match.
+    """
+
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    numeric_pids: list[tuple[int, Path]] = []
+    for entry in entries:
+        if entry.name.isdigit():
+            pid = int(entry.name)
+            if self_pid is not None and pid == self_pid:
+                continue
+            numeric_pids.append((pid, entry))
+    numeric_pids.sort(key=lambda item: item[0])
+
+    expected_fingerprint = _healthcheck_instance_fingerprint(env)
+    matched_targets: list[tuple[str | None, int | None]] = []
+    for _pid, entry in numeric_pids:
+        try:
+            raw_cmdline = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        tokens = _split_proc_cmdline(raw_cmdline)
+        if not _is_github_app_serve_cmdline(tokens):
+            continue
+        proc_env = _read_proc_environ(entry)
+        if (
+            proc_env is not None
+            and _healthcheck_instance_fingerprint(proc_env) != expected_fingerprint
+        ):
+            continue
+        cmdline_host = _extract_cmdline_host(tokens)
+        cmdline_port = _extract_cmdline_port(tokens)
+        effective_env = proc_env if proc_env is not None else env
+        if filter_port is not None:
+            effective_port = (
+                cmdline_port
+                if cmdline_port is not None
+                else resolve_serve_port(None, env=effective_env)
+            )
+            if effective_port != filter_port:
+                continue
+        if filter_host is not None:
+            effective_bind_host = (
+                cmdline_host
+                if cmdline_host is not None
+                else resolve_serve_host(None, env=effective_env)
+            )
+            if not _host_matches_bind(filter_host, effective_bind_host):
+                continue
+        matched_targets.append((cmdline_host, cmdline_port))
+    if len(matched_targets) > 1:
+        raise ValueError(
+            "multiple live GitHub App service instances detected in /proc for this environment; "
+            f"pass --host/--port or set {ENV_HEALTHCHECK_STATE_PATH}"
+        )
+    if len(matched_targets) == 1:
+        return matched_targets[0]
+    return None
+
+
+def resolve_healthcheck_target(
+    cli_host: str | None = None,
+    cli_port: int | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    state_path: str | Path | None = None,
+    proc_cmdline_path: str | Path | None = None,
+    proc_root: str | Path = "/proc",
+    pid_alive: Callable[[int], bool] | None = None,
+) -> tuple[str, int]:
+    """Resolve the active ``(probe_host, port)`` target for container healthchecks.
+
+    Precedence for both host and port:
+    1. Explicit ``--host`` / ``--port`` CLI overrides passed to ``healthcheck``.
+    2. Live per-PID runtime state file written by ``serve`` (``{pid, host, port}``).
+    3. Explicit ``proc_cmdline_path`` or active ``/proc/<pid>/cmdline`` scan across all
+       numeric PIDs for ``code_mower.github_app serve`` ``--host`` / ``--port`` flags
+       (handles ``--init`` + ``--read-only`` rootfs where no state file can be written).
+    4. Environment variables (``CODE_MOWER_GITHUB_APP_HOST``, ``CODE_MOWER_GITHUB_APP_PORT``,
+       ``PORT``) -> defaults (``127.0.0.1``, ``8080``).
+
+    Wildcard bind addresses are normalized to loopback for probing (``0.0.0.0`` / ``""`` ->
+    ``127.0.0.1``; ``::`` -> ``::1``).
+    """
+
+    explicit_host = (
+        normalize_healthcheck_host(_validate_host_string(cli_host, label="--host"))
+        if cli_host is not None
+        else None
+    )
+    explicit_port = resolve_serve_port(cli_port, env=env) if cli_port is not None else None
+    if explicit_host is not None and explicit_port is not None:
+        return (explicit_host, explicit_port)
+
+    state_target = _discover_live_healthcheck_state(
+        env=env,
+        state_path=state_path,
+        pid_alive=pid_alive or _is_pid_alive,
+        filter_host=explicit_host,
+        filter_port=explicit_port,
+    )
+    if state_target is not None:
+        state_host, state_port = state_target
+        resolved_port = explicit_port if explicit_port is not None else state_port
+        resolved_host = (
+            explicit_host
+            if explicit_host is not None
+            else normalize_healthcheck_host(
+                state_host if state_host is not None else resolve_serve_host(None, env=env)
+            )
+        )
+        return (resolved_host, resolved_port)
+
+    if proc_cmdline_path is not None:
+        try:
+            raw_cmdline = Path(proc_cmdline_path).read_bytes()
+        except OSError:
+            raw_cmdline = b""
+        tokens = _split_proc_cmdline(raw_cmdline)
+        if tokens:
+            cmdline_host = _extract_cmdline_host(tokens)
+            cmdline_port = _extract_cmdline_port(tokens)
+            if (
+                explicit_port is not None
+                and cmdline_port is not None
+                and cmdline_port != explicit_port
+            ):
+                cmdline_host = None
+            resolved_port = (
+                explicit_port
+                if explicit_port is not None
+                else (
+                    cmdline_port
+                    if cmdline_port is not None
+                    else resolve_serve_port(None, env=env)
+                )
+            )
+            resolved_host = (
+                explicit_host
+                if explicit_host is not None
+                else normalize_healthcheck_host(
+                    cmdline_host if cmdline_host is not None else resolve_serve_host(None, env=env)
+                )
+            )
+            return (resolved_host, resolved_port)
+    else:
+        scanned_target = _scan_proc_for_serve_target(
+            Path(proc_root),
+            env=env,
+            self_pid=os.getpid(),
+            filter_host=explicit_host,
+            filter_port=explicit_port,
+        )
+        if scanned_target is not None:
+            cmdline_host, cmdline_port = scanned_target
+            resolved_port = (
+                explicit_port
+                if explicit_port is not None
+                else (
+                    cmdline_port
+                    if cmdline_port is not None
+                    else resolve_serve_port(None, env=env)
+                )
+            )
+            resolved_host = (
+                explicit_host
+                if explicit_host is not None
+                else normalize_healthcheck_host(
+                    cmdline_host if cmdline_host is not None else resolve_serve_host(None, env=env)
+                )
+            )
+            return (resolved_host, resolved_port)
+
+    resolved_host = (
+        explicit_host
+        if explicit_host is not None
+        else normalize_healthcheck_host(resolve_serve_host(None, env=env))
+    )
+    resolved_port = (
+        explicit_port if explicit_port is not None else resolve_serve_port(None, env=env)
+    )
+    return (resolved_host, resolved_port)
+
+
+def resolve_healthcheck_port(
+    cli_port: int | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    state_path: str | Path | None = None,
+    proc_cmdline_path: str | Path | None = None,
+    proc_root: str | Path = "/proc",
+    pid_alive: Callable[[int], bool] | None = None,
+) -> int:
+    """Resolve the active serving port for container healthchecks."""
+
+    if cli_port is not None:
+        return resolve_serve_port(cli_port, env=env)
+    _host, port = resolve_healthcheck_target(
+        cli_host=None,
+        cli_port=None,
+        env=env,
+        state_path=state_path,
+        proc_cmdline_path=proc_cmdline_path,
+        proc_root=proc_root,
+        pid_alive=pid_alive,
+    )
+    return port
+
+
+def run_healthcheck_probe(
+    *,
+    host: str = "127.0.0.1",
+    port: int,
+    timeout: float = 3.0,
+) -> bool:
+    """Probe ``GET /healthz`` on the local serving host/port; return True iff HTTP 200."""
+
+    probe_host = normalize_healthcheck_host(host)
+    conn = http.client.HTTPConnection(probe_host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/healthz")
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def _parse_csv_or_repeated(
+    cli_values: Sequence[str] | None,
+    env_value: str,
+) -> tuple[str, ...]:
+    raw_items: list[str] = []
+    if cli_values is not None:
+        for entry in cli_values:
+            raw_items.extend(str(entry).split(","))
+    elif env_value:
+        raw_items.extend(str(env_value).split(","))
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        normalized = item.strip().lower()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            cleaned.append(normalized)
+    return tuple(cleaned)
+
+
+def resolve_reconciler_identities(
+    *,
+    env: Mapping[str, str] | None = None,
+    trusted_audit_app_slugs: Sequence[str] | None = None,
+    trusted_audit_creators: Sequence[str] | None = None,
+    owner_logins: Sequence[str] | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Resolve and validate trusted reviewer identities and owner logins from CLI/env."""
+
+    source = env if env is not None else os.environ
+    slugs = _parse_csv_or_repeated(
+        trusted_audit_app_slugs,
+        source.get(ENV_TRUSTED_AUDIT_APP_SLUGS, ""),
+    )
+    creators = _parse_csv_or_repeated(
+        trusted_audit_creators,
+        source.get(ENV_TRUSTED_AUDIT_CREATORS, ""),
+    )
+    owners = _parse_csv_or_repeated(
+        owner_logins,
+        source.get(ENV_OWNER_LOGINS, ""),
+    )
+    validate_trusted_audit_identities(
+        trusted_audit_app_slugs=slugs,
+        trusted_audit_creators=creators,
+    )
+    return slugs, creators, owners
+
+
+def _load_private_key_pem(
+    *,
+    env: Mapping[str, str],
+    private_key_file: str | None = None,
+) -> str:
+    file_path = private_key_file or env.get(ENV_PRIVATE_KEY_FILE, "").strip()
+    if file_path:
+        try:
+            return Path(file_path).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            raise GitHubAppAuthError(
+                f"unable to read GitHub App private key file: {file_path}"
+            ) from exc
+    inline = env.get(ENV_PRIVATE_KEY, "")
+    if inline.strip():
+        return inline
+    raise GitHubAppAuthError(
+        f"missing GitHub App private key; set {ENV_PRIVATE_KEY} or {ENV_PRIVATE_KEY_FILE}"
+    )
+
+
+def build_config_from_env(
+    *,
+    env: Mapping[str, str] | None = None,
+    app_id: str | None = None,
+    app_slug: str | None = None,
+    installation_id: int | None = None,
+    private_key_file: str | None = None,
+    profile_name: str | None = None,
+    repo_allowlist_csv: str | None = None,
+    api_base_url: str | None = None,
+    allow_checks_write: bool = False,
+    allow_actions_read: bool | None = None,
+) -> GitHubAppConfig:
+    """Build a validated GitHubAppConfig without reading any personal user PAT."""
+
+    source = env if env is not None else os.environ
+    resolved_app_id = (app_id or source.get(ENV_APP_ID, "")).strip()
+    if not resolved_app_id:
+        raise GitHubAppAuthError(f"missing GitHub App ID; set {ENV_APP_ID} or pass --app-id")
+
+    if installation_id is not None:
+        resolved_install_id = installation_id
+    else:
+        raw_install = source.get(ENV_INSTALLATION_ID, "").strip()
+        try:
+            resolved_install_id = int(raw_install)
+        except ValueError as exc:
+            raise GitHubAppAuthError(
+                f"invalid or missing {ENV_INSTALLATION_ID}; expected a positive integer"
+            ) from exc
+
+    resolved_profile_name = (profile_name or source.get(ENV_PROFILE, "shadow")).strip()
+    profile = get_profile(resolved_profile_name)
+
+    raw_allowlist = (
+        repo_allowlist_csv
+        if repo_allowlist_csv is not None
+        else source.get(ENV_REPO_ALLOWLIST, "")
+    )
+    allowlist = RepositoryAllowlist.from_csv(raw_allowlist)
+
+    private_key_pem = _load_private_key_pem(env=source, private_key_file=private_key_file)
+    resolved_api_base = (
+        api_base_url or source.get(ENV_API_BASE_URL, DEFAULT_API_BASE_URL)
+    ).strip()
+
+    resolved_actions_read = (
+        allow_actions_read
+        if allow_actions_read is not None
+        else source.get(ENV_ACTIONS_READ, "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    resolved_app_slug = app_slug if app_slug is not None else source.get(ENV_APP_SLUG)
+
+    config = GitHubAppConfig(
+        app_id=resolved_app_id,
+        installation_id=resolved_install_id,
+        private_key_pem=private_key_pem,
+        repository_allowlist=allowlist,
+        profile=profile,
+        api_base_url=resolved_api_base,
+        allow_checks_write=allow_checks_write,
+        allow_actions_read=resolved_actions_read,
+        app_slug=resolved_app_slug,
+    )
+    if config.profile.mutations_enabled and not config.app_slug:
+        raise GitHubAppAuthError(
+            f"missing GitHub App slug for active profile; set {ENV_APP_SLUG} or pass "
+            "--app-slug for cross-restart commit-status idempotence"
+        )
+    return config
+
+
+def _utc_iso(ts: float) -> str:
+    return (
+        datetime.fromtimestamp(ts, tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+class BackgroundPollStatus:
+    """Thread-safe metadata-only health state for the resident polling loop."""
+
+    def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
+        self._clock = clock or time.time
+        self._lock = threading.Lock()
+        self._last_sweep_status: str = "never_run"
+        self._last_attempt_at: str | None = None
+        self._last_success_at: str | None = None
+        self._last_error_at: str | None = None
+        self._last_error_type: str | None = None
+        self._consecutive_failures: int = 0
+
+    @property
+    def is_initializing(self) -> bool:
+        with self._lock:
+            return self._last_sweep_status == "never_run"
+
+    @property
+    def is_degraded(self) -> bool:
+        with self._lock:
+            return self._consecutive_failures > 0
+
+    @property
+    def is_healthy(self) -> bool:
+        with self._lock:
+            return self._last_sweep_status == "ok" and self._consecutive_failures == 0
+
+    def record_success(self) -> None:
+        now = _utc_iso(self._clock())
+        with self._lock:
+            self._last_sweep_status = "ok"
+            self._last_attempt_at = now
+            self._last_success_at = now
+            self._last_error_type = None
+            self._consecutive_failures = 0
+
+    def record_halted(self) -> None:
+        now = _utc_iso(self._clock())
+        with self._lock:
+            self._last_sweep_status = "halted"
+            self._last_attempt_at = now
+
+    def record_error(self, error_type: str) -> int:
+        now = _utc_iso(self._clock())
+        cleaned = str(error_type or "UnknownError").strip()[:64]
+        with self._lock:
+            self._last_sweep_status = "error"
+            self._last_attempt_at = now
+            self._last_error_at = now
+            self._last_error_type = cleaned
+            self._consecutive_failures += 1
+            return self._consecutive_failures
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "last_sweep_status": self._last_sweep_status,
+                "last_attempt_at": self._last_attempt_at,
+                "last_success_at": self._last_success_at,
+                "last_error_at": self._last_error_at,
+                "last_error_type": self._last_error_type,
+                "consecutive_failures": self._consecutive_failures,
+            }
+
+
+_INCOMPLETE_PR_STATUSES = frozenset({"error", "head_moving"})
+_ONE_SHOT_INCOMPLETE_PR_STATUSES = _INCOMPLETE_PR_STATUSES | frozenset({"deferred_rate_limit"})
+
+
+def _report_is_incomplete(
+    report: PollSweepReport,
+    *,
+    include_deferred: bool = False,
+) -> bool:
+    incomplete_statuses = (
+        _ONE_SHOT_INCOMPLETE_PR_STATUSES if include_deferred else _INCOMPLETE_PR_STATUSES
+    )
+    return any(
+        repo.status == "error"
+        or any(pr.status in incomplete_statuses for pr in repo.pr_results)
+        for repo in report.repositories
+    )
+
+
+def run_background_poll_cycle(
+    reconciler: Reconciler,
+    poll_status: BackgroundPollStatus,
+    *,
+    err_stream: TextIO | None = None,
+) -> None:
+    """Execute one background polling sweep and record structured failure status."""
+
+    target_err = err_stream if err_stream is not None else sys.stderr
+    try:
+        report = reconciler.poll_once()
+    except Exception as exc:
+        error_type = type(exc).__name__
+        failures = poll_status.record_error(error_type)
+        print(
+            json.dumps(
+                {
+                    "event": "github_app_poll_error",
+                    "error_type": error_type,
+                    "consecutive_failures": failures,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            file=target_err,
+        )
+        return
+
+    if report.halted:
+        poll_status.record_halted()
+        return
+
+    if _report_is_incomplete(report):
+        failures = poll_status.record_error("PartialSweepError")
+        print(
+            json.dumps(
+                {
+                    "event": "github_app_poll_partial_error",
+                    "error_type": "PartialSweepError",
+                    "consecutive_failures": failures,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            file=target_err,
+        )
+        return
+
+    poll_status.record_success()
+
+
+DEFAULT_WEBHOOK_REQUEST_TIMEOUT_SECONDS = 15.0
+
+
+def create_webhook_http_server(
+    reconciler: Reconciler,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    poll_status: BackgroundPollStatus | None = None,
+    request_timeout_seconds: float = DEFAULT_WEBHOOK_REQUEST_TIMEOUT_SECONDS,
+) -> ThreadingHTTPServer:
+    """Create a stdlib ThreadingHTTPServer handling ``/healthz`` and ``/webhook``."""
+
+    if not math.isfinite(request_timeout_seconds) or request_timeout_seconds <= 0:
+        raise ValueError(
+            f"request_timeout_seconds must be a finite positive number: {request_timeout_seconds!r}"
+        )
+
+    class _WebhookHandler(BaseHTTPRequestHandler):
+        timeout = float(request_timeout_seconds)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            # Metadata-only silence in default server handler; never log raw headers/bodies.
+            return
+
+        def _read_bounded_body(self, content_length: int) -> bytes:
+            """Read exact ``content_length`` bytes within ``request_timeout_seconds``."""
+
+            if content_length == 0:
+                return b""
+            deadline = time.monotonic() + self.timeout
+            chunks: list[bytes] = []
+            remaining = content_length
+            read_chunk = getattr(self.rfile, "read1", self.rfile.read)
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("webhook request body read deadline exceeded")
+                self.connection.settimeout(left)
+                chunk = read_chunk(min(remaining, 65536))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            self.connection.settimeout(self.timeout)
+            return b"".join(chunks)
+
+        def _send_json(
+            self,
+            status: int,
+            payload: Mapping[str, Any],
+            *,
+            extra_headers: Mapping[str, str] | None = None,
+        ) -> None:
+            encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            if extra_headers:
+                for header_name, header_val in extra_headers.items():
+                    self.send_header(header_name, header_val)
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/healthz":
+                halted = reconciler.client.token_provider.is_halted
+                owner_action = reconciler.client.token_provider.owner_action
+                if halted:
+                    health_status = "halted"
+                    http_status = 503
+                elif poll_status is not None and poll_status.is_initializing:
+                    health_status = "initializing"
+                    http_status = 503
+                elif poll_status is not None and (
+                    poll_status.is_degraded or not poll_status.is_healthy
+                ):
+                    health_status = "degraded"
+                    http_status = 503
+                else:
+                    health_status = "ok"
+                    http_status = 200
+                body: dict[str, Any] = {
+                    "schema": "code_mower.githubAppHealth.v1",
+                    "status": health_status,
+                    "profile": reconciler.client.profile.name,
+                    "allowlist_count": len(reconciler.client.allowlist.repositories),
+                    "owner_action": owner_action.to_dict() if owner_action else None,
+                }
+                if poll_status is not None:
+                    body["poll_loop"] = poll_status.to_dict()
+                self._send_json(http_status, body)
+                return
+            self._send_json(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/webhook":
+                self._send_json(404, {"error": "not_found"})
+                return
+            raw_len = self.headers.get("Content-Length", "")
+            try:
+                content_length = int(raw_len)
+            except ValueError:
+                self._send_json(400, {"error": "invalid_content_length"})
+                return
+            if content_length < 0 or content_length > MAX_WEBHOOK_BYTES:
+                self._send_json(413, {"error": "payload_too_large"})
+                return
+
+            try:
+                raw_body = self._read_bounded_body(content_length)
+            except TimeoutError:
+                self.close_connection = True
+                try:
+                    self.connection.settimeout(min(self.timeout, 5.0))
+                    self._send_json(408, {"error": "request_timeout"})
+                except OSError:
+                    pass
+                return
+            except OSError:
+                self.close_connection = True
+                return
+            if len(raw_body) < content_length:
+                self.close_connection = True
+                try:
+                    self._send_json(400, {"error": "incomplete_body"})
+                except OSError:
+                    pass
+                return
+            header_map = {k: v for k, v in self.headers.items()}
+            try:
+                result = reconciler.handle_webhook(header_map, raw_body)
+            except WebhookVerificationError:
+                self._send_json(401, {"error": "invalid_signature"})
+                return
+            except WebhookPayloadError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except GitHubAppRateLimitError as exc:
+                extra_headers: dict[str, str] = {}
+                payload: dict[str, Any] = {
+                    "error": "rate_limited",
+                    "retryable": True,
+                    "upstream_status": exc.http_status,
+                }
+                if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
+                    retry_after_int = max(1, int(math.ceil(exc.retry_after_seconds)))
+                    extra_headers["Retry-After"] = str(retry_after_int)
+                    payload["retry_after_seconds"] = retry_after_int
+                self._send_json(503, payload, extra_headers=extra_headers)
+                return
+            except (
+                InstallationRevokedError,
+                InstallationPermissionError,
+                MutationsHaltedError,
+            ) as exc:
+                self._send_json(
+                    503,
+                    {
+                        "status": "halted",
+                        "owner_action": exc.diagnostic.to_dict(),
+                    },
+                )
+                return
+            except GitHubAppAuthError:
+                self._send_json(503, {"error": "auth_unavailable", "retryable": True})
+                return
+            except (TaskDispatchError, GitHubAPIError) as exc:
+                extra_headers = {}
+                payload = {"error": "dispatch_failed", "retryable": True}
+                if isinstance(exc, RateLimitExceededError) and exc.retry_after_seconds > 0:
+                    retry_after_int = max(1, int(math.ceil(exc.retry_after_seconds)))
+                    extra_headers["Retry-After"] = str(retry_after_int)
+                    payload["error"] = "rate_limited"
+                    payload["retry_after_seconds"] = retry_after_int
+                self._send_json(503, payload, extra_headers=extra_headers)
+                return
+
+            status_code = 503 if result.status == "halted" else 200
+            self._send_json(status_code, result.to_dict())
+
+    bind_host = _validate_host_string(host, label="host")
+    if _is_ipv6_host(bind_host):
+
+        class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        bind_address: Any = (bind_host, port)
+        if "%" in bind_host:
+            addrinfos = socket.getaddrinfo(bind_host, port, socket.AF_INET6, socket.SOCK_STREAM)
+            if not addrinfos:
+                raise OSError(f"unable to resolve scoped IPv6 bind host: {bind_host!r}")
+            bind_address = addrinfos[0][4]
+        return _IPv6ThreadingHTTPServer(bind_address, _WebhookHandler)
+    return ThreadingHTTPServer((bind_host, port), _WebhookHandler)
+
+
+def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--app-id", default=None, help=f"GitHub App ID (env: {ENV_APP_ID})")
+    parser.add_argument(
+        "--app-slug",
+        default=None,
+        help=(
+            "GitHub App URL slug (e.g. code-mower-gate) used to derive <app-slug>[bot] "
+            "for cross-restart commit-status idempotence in active mode "
+            f"(env: {ENV_APP_SLUG})"
+        ),
+    )
+    parser.add_argument(
+        "--installation-id",
+        type=int,
+        default=None,
+        help=f"GitHub App installation ID (env: {ENV_INSTALLATION_ID})",
+    )
+    parser.add_argument(
+        "--private-key-file",
+        default=None,
+        help=f"Path to GitHub App PEM private key (env: {ENV_PRIVATE_KEY_FILE})",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("shadow", "active"),
+        default=None,
+        help=f"Permission posture: shadow (read-only) or active (env: {ENV_PROFILE})",
+    )
+    parser.add_argument(
+        "--repo-allowlist",
+        default=None,
+        help=f"Comma-separated owner/repo allowlist (env: {ENV_REPO_ALLOWLIST})",
+    )
+    parser.add_argument(
+        "--api-base-url",
+        default=None,
+        help=f"GitHub API base URL (env: {ENV_API_BASE_URL})",
+    )
+    parser.add_argument(
+        "--checkpoint-file",
+        default=None,
+        help="Optional metadata-only JSON checkpoint path (omitted for zero-disk mode)",
+    )
+    parser.add_argument(
+        "--callback-url",
+        default=None,
+        help=f"Optional HTTPS callback URL for pluggable task dispatch (env: {ENV_CALLBACK_URL})",
+    )
+    parser.add_argument(
+        "--actions-read",
+        action="store_true",
+        default=None,
+        help=(
+            "Opt in to optional actions: read for attesting legacy local-audit-publication.yml "
+            f"workflow comments via /actions/runs/{{run_id}} (env: {ENV_ACTIONS_READ})"
+        ),
+    )
+    parser.add_argument(
+        "--trusted-audit-app-slug",
+        action="append",
+        default=None,
+        help=(
+            "Dedicated external reviewer GitHub App slug(s) trusted for code-mower/audit/<lane> "
+            "check runs via app.slug (repeatable or comma-separated; github-actions forbidden; "
+            "commit statuses require --trusted-audit-creator; "
+            f"env: {ENV_TRUSTED_AUDIT_APP_SLUGS})"
+        ),
+    )
+    parser.add_argument(
+        "--trusted-audit-creator",
+        action="append",
+        default=None,
+        help=(
+            "Dedicated external reviewer bot login(s) trusted for code-mower/audit/<lane> "
+            "commit statuses via creator.login (repeatable or comma-separated; "
+            f"github-actions[bot] forbidden; env: {ENV_TRUSTED_AUDIT_CREATORS})"
+        ),
+    )
+    parser.add_argument(
+        "--owner-login",
+        action="append",
+        default=None,
+        help=(
+            "Repository owner GitHub login(s) whose exact-HEAD APPROVED PR review unblocks "
+            "protected-path and test-integrity guardrails (repeatable or comma-separated; "
+            f"env: {ENV_OWNER_LOGINS})"
+        ),
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="code-mower github-app",
+        description="DB-free GitHub App service credentials and deterministic event reconciliation.",
+    )
+    subparsers = parser.add_subparsers(dest="subcommand", required=True)
+
+    reconcile_parser = subparsers.add_parser(
+        "reconcile",
+        help="Run polling-first reconciliation over allowlisted repositories.",
+    )
+    _add_common_app_args(reconcile_parser)
+    reconcile_parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single deterministic polling reconciliation pass and exit.",
+    )
+    reconcile_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass cached ETag on this sweep to force full open-PR evaluation.",
+    )
+    reconcile_parser.add_argument(
+        "--repo",
+        action="append",
+        default=None,
+        help="Optional subset repository (must be in allowlist). May be repeated.",
+    )
+    reconcile_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Run resident webhook receiver with mandatory periodic polling sweeps.",
+    )
+    _add_common_app_args(serve_parser)
+    serve_parser.add_argument(
+        "--host",
+        default=None,
+        help=f"HTTP bind host (env: {ENV_HOST}, default: 0.0.0.0).",
+    )
+    serve_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"HTTP bind port (env: {ENV_PORT} or {ENV_CLOUD_PORT}, default: 8080).",
+    )
+    serve_parser.add_argument(
+        "--poll-interval-seconds",
+        type=int,
+        default=None,
+        help=f"Periodic polling sweep interval in seconds (env: {ENV_POLL_INTERVAL}, default: 120).",
+    )
+    serve_parser.add_argument(
+        "--webhook-secret",
+        default=None,
+        help=f"GitHub webhook HMAC secret (env: {ENV_WEBHOOK_SIGNING_KEY}).",
+    )
+
+    profile_parser = subparsers.add_parser(
+        "profile-check",
+        help="Print least-privilege profile permissions and ADR #1146 addendum.",
+    )
+    profile_parser.add_argument(
+        "--profile",
+        choices=("shadow", "active"),
+        default="shadow",
+        help="Profile to inspect.",
+    )
+    profile_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    health_parser = subparsers.add_parser(
+        "healthcheck",
+        help="Probe the local /healthz endpoint on the active serving host and port.",
+    )
+    health_parser.add_argument(
+        "--host",
+        default=None,
+        help=(
+            "Optional explicit healthcheck target host "
+            f"(defaults to active serve bind host, {ENV_HOST}, or 127.0.0.1)."
+        ),
+    )
+    health_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=(
+            "Optional explicit port "
+            f"(defaults to active serve port, {ENV_PORT}, {ENV_CLOUD_PORT}, or 8080)."
+        ),
+    )
+    health_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=3.0,
+        help="Probe timeout in seconds (default: 3.0).",
+    )
+
+    return parser
+
+
+def _build_reconciler_from_args(
+    args: argparse.Namespace,
+    *,
+    env: Mapping[str, str] | None = None,
+    webhook_secret: str | None = None,
+) -> Reconciler:
+    source = env if env is not None else os.environ
+    config = build_config_from_env(
+        env=source,
+        app_id=args.app_id,
+        app_slug=args.app_slug,
+        installation_id=args.installation_id,
+        private_key_file=args.private_key_file,
+        profile_name=args.profile,
+        repo_allowlist_csv=args.repo_allowlist,
+        api_base_url=args.api_base_url,
+        allow_actions_read=True if args.actions_read else None,
+    )
+    trusted_app_slugs, trusted_creators, owner_logins = resolve_reconciler_identities(
+        env=source,
+        trusted_audit_app_slugs=args.trusted_audit_app_slug,
+        trusted_audit_creators=args.trusted_audit_creator,
+        owner_logins=args.owner_login,
+    )
+    token_provider = InstallationTokenProvider(config)
+    client = GitHubAppClient(token_provider)
+    checkpoint = (
+        ReconciliationCheckpoint.load(Path(args.checkpoint_file))
+        if args.checkpoint_file
+        else ReconciliationCheckpoint()
+    )
+    callback_url = (args.callback_url or source.get(ENV_CALLBACK_URL, "")).strip()
+    dispatcher: TaskDispatcher | None = (
+        HttpCallbackTaskDispatcher(callback_url) if callback_url else None
+    )
+    return Reconciler(
+        client,
+        webhook_secret=webhook_secret,
+        dispatcher=dispatcher,
+        checkpoint=checkpoint,
+        trusted_audit_app_slugs=trusted_app_slugs,
+        trusted_audit_creators=trusted_creators,
+        owner_logins=owner_logins,
+    )
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    reconciler: Reconciler | None = None,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    source = env if env is not None else os.environ
+
+    if args.subcommand == "healthcheck":
+        try:
+            probe_host, probe_port = resolve_healthcheck_target(
+                cli_host=args.host,
+                cli_port=args.port,
+                env=source,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        healthy = run_healthcheck_probe(
+            host=probe_host,
+            port=probe_port,
+            timeout=max(0.1, float(args.timeout)),
+        )
+        return 0 if healthy else 1
+
+    if args.subcommand == "profile-check":
+        profile = get_profile(args.profile)
+        report = {
+            "schema": "code_mower.githubAppProfileCheck.v1",
+            "profile": profile.to_dict(),
+            "addendum": dict(DB_FREE_POST_BOUNDED_STATUS_ADDENDUM),
+        }
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(f"profile: {profile.name} (mutations_enabled={profile.mutations_enabled})")
+            print(f"required_permissions: {dict(profile.required_permissions)}")
+            print(f"allowed_mutations: {sorted(profile.allowed_mutations)}")
+            print(f"allows_merge: {profile.allows_merge}")
+        return 0
+
+    if args.subcommand == "reconcile":
+        if not args.once:
+            print(
+                "error: reconcile requires --once for deterministic single-shot execution "
+                "(use 'serve' for resident polling + webhooks)",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            active_reconciler = reconciler or _build_reconciler_from_args(args, env=source)
+            report = active_reconciler.poll_once(repos=args.repo, force=args.force)
+        except (
+            GitHubAppAuthError,
+            PermissionProfileError,
+            RepositoryNotAllowedError,
+            TaskDispatchError,
+            ValueError,
+        ) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        payload = report.to_dict()
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(
+                f"github-app reconcile --once: profile={report.profile} "
+                f"repos={len(report.repositories)} halted={report.halted}"
+            )
+            if report.owner_action is not None:
+                print(f"owner_action: {report.owner_action.owner_action}", file=sys.stderr)
+        if report.halted:
+            return 2
+        if _report_is_incomplete(report, include_deferred=True):
+            return 1
+        return 0
+
+    if args.subcommand == "serve":
+        secret = (args.webhook_secret or source.get(ENV_WEBHOOK_SIGNING_KEY, "")).strip()
+        if not secret:
+            print(
+                f"error: missing webhook secret; set {ENV_WEBHOOK_SIGNING_KEY} or pass --webhook-secret",
+                file=sys.stderr,
+            )
+            return 2
+        raw_poll_interval = (
+            str(args.poll_interval_seconds)
+            if args.poll_interval_seconds is not None
+            else source.get(ENV_POLL_INTERVAL, "120")
+        )
+        try:
+            poll_interval = int(raw_poll_interval.strip())
+        except ValueError:
+            print(
+                f"error: invalid {ENV_POLL_INTERVAL}; expected an integer >= 10",
+                file=sys.stderr,
+            )
+            return 2
+        if poll_interval < 10:
+            print("error: --poll-interval-seconds must be >= 10", file=sys.stderr)
+            return 2
+        try:
+            serve_host = resolve_serve_host(args.host, env=source)
+            serve_port = resolve_serve_port(args.port, env=source)
+            active_reconciler = reconciler or _build_reconciler_from_args(
+                args,
+                env=source,
+                webhook_secret=secret,
+            )
+        except (
+            GitHubAppAuthError,
+            PermissionProfileError,
+            RepositoryNotAllowedError,
+            TaskDispatchError,
+            ValueError,
+        ) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        stop_event = threading.Event()
+        poll_status = BackgroundPollStatus()
+        try:
+            server = create_webhook_http_server(
+                active_reconciler,
+                host=serve_host,
+                port=serve_port,
+                poll_status=poll_status,
+            )
+        except OSError as exc:
+            print(
+                f"error: failed to bind webhook server on {serve_host}:{serve_port}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+
+        bound_host = _format_bound_host(server.server_address)
+        bound_port = int(server.server_address[1])
+        healthcheck_state_path = resolve_healthcheck_state_path(source, pid=os.getpid())
+        _write_healthcheck_state(
+            healthcheck_state_path,
+            pid=os.getpid(),
+            host=bound_host,
+            port=bound_port,
+        )
+
+        def _poll_loop() -> None:
+            while not stop_event.is_set():
+                run_background_poll_cycle(active_reconciler, poll_status)
+                next_wait = active_reconciler.recommended_poll_interval_seconds(poll_interval)
+                stop_event.wait(next_wait)
+
+        poller = threading.Thread(target=_poll_loop, name="github-app-poller", daemon=True)
+        poller.start()
+
+        sigterm = getattr(signal, "SIGTERM", None)
+        previous_sigterm_handler: Any = None
+        installed_sigterm_handler = False
+        shutdown_dispatched = threading.Event()
+
+        def _shutdown_server() -> None:
+            shutdown_fn = getattr(server, "shutdown", None)
+            if callable(shutdown_fn):
+                try:
+                    shutdown_fn()
+                except Exception:
+                    pass
+
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            stop_event.set()
+            if not shutdown_dispatched.is_set():
+                shutdown_dispatched.set()
+                threading.Thread(
+                    target=_shutdown_server,
+                    name="github-app-sigterm-shutdown",
+                    daemon=True,
+                ).start()
+
+        if sigterm is not None and threading.current_thread() is threading.main_thread():
+            try:
+                previous_sigterm_handler = signal.signal(sigterm, _handle_sigterm)
+                installed_sigterm_handler = True
+            except (ValueError, OSError):
+                installed_sigterm_handler = False
+
+        try:
+            if not stop_event.is_set():
+                server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if installed_sigterm_handler and sigterm is not None:
+                try:
+                    signal.signal(sigterm, previous_sigterm_handler)
+                except (ValueError, OSError):
+                    pass
+            stop_event.set()
+            _cleanup_healthcheck_state(healthcheck_state_path, pid=os.getpid())
+            server.server_close()
+        return 0
+
+    return 2

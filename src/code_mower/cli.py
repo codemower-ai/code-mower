@@ -64,6 +64,7 @@ from . import decisions as code_mower_decisions
 from . import doctor as code_mower_doctor
 from . import gemini_cli_audit_pr
 from . import gate_health as code_mower_gate_health
+from .github_app import cli as code_mower_github_app
 from . import grok_build_audit_pr
 from . import hermes_cli_audit_pr
 from . import init as code_mower_init
@@ -470,6 +471,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "doctor": "Check runtime, GitHub, providers, privacy, and cloud setup.",
     "gemini-cli": "Run a Gemini CLI structured audit lane.",
     "gate-health": "Alert when audit gate infrastructure stalls.",
+    "github-app": "Run DB-free GitHub App polling/webhook reconciliation and profile checks.",
     "grok-build": "Run a Grok Build informational audit lane.",
     "hermes-cli": "Run a Hermes CLI structured audit lane.",
     "init": "Render safe easy-mode setup output.",
@@ -625,6 +627,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "doctor": code_mower_doctor.main,
     "gemini-cli": gemini_cli_audit_pr.main,
     "gate-health": code_mower_gate_health.main,
+    "github-app": code_mower_github_app.main,
     "grok-build": grok_build_audit_pr.main,
     "hermes-cli": hermes_cli_audit_pr.main,
     "init": _init_main,
