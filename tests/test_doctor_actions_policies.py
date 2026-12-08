@@ -1,0 +1,671 @@
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from code_mower.doctor_checks.github import check_github_setup
+from code_mower.doctor_checks.github_actions_policies import (
+    check_pull_request_target_policy,
+    discover_pull_request_target_workflows,
+    extract_workflow_triggers,
+)
+from code_mower.doctor_checks.github_api import _github_api_payload
+from code_mower.doctor_checks.github_repo import GitHubRepoMetadata
+from code_mower.doctor_checks.models import DoctorCheck, STATUS_PASS
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_standard_prt_workflows(repo_root: Path) -> None:
+    workflows = repo_root / ".github" / "workflows"
+    workflows.mkdir(parents=True, exist_ok=True)
+    (workflows / "code-mower-gate.yml").write_text(
+        "name: Code Mower gate\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "    types: [opened, synchronize, labeled]\n"
+        "  issue_comment:\n"
+        "    types: [created, edited]\n"
+        "  workflow_run:\n"
+        "    workflows: ['Code Mower Local CLI Audits']\n"
+        "    types: [completed]\n"
+        "  workflow_dispatch:\n"
+        "jobs:\n"
+        "  gate:\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    (workflows / "local-audit-request.yml").write_text(
+        "name: Code Mower Local Audit Request\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "    types: [opened, synchronize, labeled]\n"
+        "jobs:\n"
+        "  request:\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    (workflows / "claude-clear-stale.yml").write_text(
+        "name: Code Mower Claude Clear Stale Audits\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "    types: [synchronize]\n"
+        "  workflow_dispatch:\n"
+        "jobs:\n"
+        "  clear:\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    (workflows / "codex-clear-stale.yml").write_text(
+        "name: Code Mower Codex Clear Stale Audits\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "    types: [synchronize]\n"
+        "  workflow_dispatch:\n"
+        "jobs:\n"
+        "  clear:\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    (workflows / "local-cli-audit.yml").write_text(
+        "name: Code Mower Local CLI Audits\n"
+        "on:\n"
+        "  repository_dispatch:\n"
+        "    types: [code-mower-local-review]\n"
+        "jobs:\n"
+        "  audit:\n"
+        "    runs-on: self-hosted\n"
+        "    steps:\n"
+        "      - run: echo 'devin_cli:pull_request_target'\n",
+        encoding="utf-8",
+    )
+
+
+def _full_active_policy(
+    *,
+    policy_id: int = 26284,
+    enforcement: str = "active",
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+    allowed_events: list[str] | None = None,
+) -> dict[str, object]:
+    return {
+        "id": policy_id,
+        "name": "Allow Code Mower pull_request_target workflows",
+        "target": "actions",
+        "source_type": "Repository",
+        "source": "owner/repo",
+        "enforcement": enforcement,
+        "conditions": {
+            "workflow_path": {
+                "include": (
+                    include
+                    if include is not None
+                    else [
+                        ".github/workflows/code-mower-gate.yml",
+                        ".github/workflows/local-audit-request.yml",
+                        ".github/workflows/claude-clear-stale.yml",
+                        ".github/workflows/codex-clear-stale.yml",
+                    ]
+                ),
+                "exclude": exclude if exclude is not None else [],
+            }
+        },
+        "rules": [
+            {
+                "type": "restrict_action_events",
+                "parameters": {
+                    "allowed_events": (
+                        allowed_events
+                        if allowed_events is not None
+                        else [
+                            "pull_request_target",
+                            "issue_comment",
+                            "workflow_run",
+                            "workflow_dispatch",
+                        ]
+                    )
+                },
+            }
+        ],
+    }
+
+
+class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
+    def test_extract_workflow_triggers_supports_all_yaml_on_forms(self) -> None:
+        self.assertEqual(
+            extract_workflow_triggers("on: pull_request_target\njobs:\n  a: {}\n"),
+            ("pull_request_target",),
+        )
+        self.assertEqual(
+            extract_workflow_triggers(
+                "on: [pull_request_target, workflow_dispatch] # comment\n"
+            ),
+            ("pull_request_target", "workflow_dispatch"),
+        )
+        self.assertEqual(
+            extract_workflow_triggers(
+                "'on':\n  - pull_request_target\n  - issue_comment\njobs:\n  a: {}\n"
+            ),
+            ("pull_request_target", "issue_comment"),
+        )
+        self.assertEqual(
+            extract_workflow_triggers(
+                "on:\n  repository_dispatch:\njobs:\n  a:\n    steps:\n"
+                "      - run: echo pull_request_target\n"
+            ),
+            ("repository_dispatch",),
+        )
+
+    def test_discover_workflows_in_source_repo_ignores_non_prt_workflow(self) -> None:
+        discovered = discover_pull_request_target_workflows(ROOT)
+        paths = [wf.path for wf in discovered]
+        self.assertEqual(
+            paths,
+            [
+                ".github/workflows/claude-clear-stale.yml",
+                ".github/workflows/code-mower-gate.yml",
+                ".github/workflows/codex-clear-stale.yml",
+                ".github/workflows/local-audit-request.yml",
+            ],
+        )
+
+    def test_missing_policy_fails_with_actionable_remediation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=({"total_count": 0, "policies": []}, {"returncode": 0}),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.name, "github.actions.pull_request_target_policy")
+        self.assertEqual(check.status, "fail")
+        self.assertIn("startup_failure", check.message)
+        self.assertEqual(check.detail["active_policy_count"], 0)
+        self.assertEqual(
+            check.detail["missing_workflows"],
+            [
+                ".github/workflows/claude-clear-stale.yml",
+                ".github/workflows/code-mower-gate.yml",
+                ".github/workflows/codex-clear-stale.yml",
+                ".github/workflows/local-audit-request.yml",
+            ],
+        )
+        recommended = check.detail["recommended_policy"]
+        self.assertEqual(recommended["enforcement"], "active")
+        self.assertEqual(
+            recommended["rules"][0]["parameters"]["allowed_events"],
+            [
+                "pull_request_target",
+                "issue_comment",
+                "workflow_run",
+                "workflow_dispatch",
+            ],
+        )
+        self.assertIn("repos/owner/repo/actions/policies", str(check.remediation))
+        self.assertIn("pull_request_target", str(check.remediation))
+        self.assertIn("workflow_dispatch", str(check.remediation))
+
+    def test_missing_policy_is_owner_action_warning_during_adoption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=({"total_count": 0, "policies": []}, {"returncode": 0}),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                    adoption=True,
+                )
+
+        self.assertEqual(check.status, "warn")
+        self.assertTrue(check.detail["owner_action"])
+        self.assertEqual(
+            check.detail["owner_action_kind"],
+            "github_actions_pull_request_target_policy",
+        )
+
+    def test_active_policy_covering_all_four_workflows_passes(self) -> None:
+        summary_list = {
+            "total_count": 1,
+            "policies": [
+                {
+                    "id": 26284,
+                    "name": "Allow Code Mower pull_request_target workflows",
+                    "target": "actions",
+                    "source_type": "Repository",
+                    "source": "owner/repo",
+                    "enforcement": "active",
+                    "_links": {
+                        "self": {
+                            "href": "https://api.github.com/repos/owner/repo/actions/policies/26284"
+                        }
+                    },
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with (
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    return_value=(summary_list, {"returncode": 0}),
+                ),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_json",
+                    return_value=(_full_active_policy(), {"returncode": 0}),
+                ) as detail_mock,
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "pass")
+        self.assertIn("4 installed pull_request_target workflow(s)", check.message)
+        self.assertEqual(check.detail["matching_policy_ids"], [26284])
+        self.assertEqual(check.detail["missing_workflows"], [])
+        self.assertEqual(check.detail["missing_events_by_workflow"], {})
+        detail_mock.assert_called_once_with(
+            "/usr/bin/gh",
+            "repos/owner/repo/actions/policies/26284",
+            http_timeout=5,
+        )
+
+    def test_active_org_policy_with_all_wildcard_passes(self) -> None:
+        org_summary = {
+            "total_count": 1,
+            "policies": [
+                {
+                    "id": 9901,
+                    "name": "Org allow Code Mower",
+                    "target": "actions",
+                    "source_type": "Organization",
+                    "source": "owner",
+                    "enforcement": "active",
+                    "_links": {
+                        "self": {
+                            "href": "https://api.github.com/orgs/owner/actions/policies/9901"
+                        }
+                    },
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with (
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    return_value=(org_summary, {"returncode": 0}),
+                ),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_json",
+                    return_value=(
+                        _full_active_policy(policy_id=9901, include=["~ALL"]),
+                        {"returncode": 0},
+                    ),
+                ) as detail_mock,
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "pass")
+        detail_mock.assert_called_once_with(
+            "/usr/bin/gh",
+            "orgs/owner/actions/policies/9901",
+            http_timeout=5,
+        )
+
+    def test_partial_policy_missing_one_workflow_fails(self) -> None:
+        partial_policy = _full_active_policy(
+            include=[
+                ".github/workflows/code-mower-gate.yml",
+                ".github/workflows/local-audit-request.yml",
+                ".github/workflows/claude-clear-stale.yml",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=({"total_count": 1, "policies": [partial_policy]}, {"returncode": 0}),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "fail")
+        self.assertEqual(
+            check.detail["missing_workflows"],
+            [".github/workflows/codex-clear-stale.yml"],
+        )
+        self.assertIn(".github/workflows/codex-clear-stale.yml", check.message)
+
+    def test_partial_policy_missing_required_events_fails(self) -> None:
+        narrow_policy = _full_active_policy(
+            allowed_events=["pull_request_target"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=({"total_count": 1, "policies": [narrow_policy]}, {"returncode": 0}),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "fail")
+        self.assertEqual(check.detail["missing_workflows"], [])
+        self.assertEqual(
+            check.detail["missing_events_by_workflow"][".github/workflows/code-mower-gate.yml"],
+            ["issue_comment", "workflow_run", "workflow_dispatch"],
+        )
+        self.assertEqual(
+            check.detail["missing_events_by_workflow"][".github/workflows/claude-clear-stale.yml"],
+            ["workflow_dispatch"],
+        )
+        self.assertIn("missing allowed_events", check.message)
+
+    def test_inactive_policy_fails_with_enforcement_reason(self) -> None:
+        disabled_policy = _full_active_policy(enforcement="disabled")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=(
+                    {"total_count": 1, "policies": [disabled_policy]},
+                    {"returncode": 0},
+                ),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "fail")
+        self.assertEqual(check.detail["active_policy_count"], 0)
+        self.assertEqual(check.detail["inactive_policy_count"], 1)
+        self.assertIn("enforcement=active", check.message)
+
+    def test_excluded_workflow_is_flagged_as_missing(self) -> None:
+        excluding_policy = _full_active_policy(
+            include=["~ALL"],
+            exclude=[".github/workflows/codex-clear-stale.yml"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=(
+                    {"total_count": 1, "policies": [excluding_policy]},
+                    {"returncode": 0},
+                ),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "fail")
+        self.assertEqual(
+            check.detail["missing_workflows"],
+            [".github/workflows/codex-clear-stale.yml"],
+        )
+
+    def test_private_repo_skips_without_api_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+            ) as api_mock:
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/private-repo",
+                    is_private=True,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "skip")
+        self.assertEqual(check.detail["reason"], "private_repository")
+        self.assertTrue(check.detail["private"])
+        api_mock.assert_not_called()
+
+    def test_skips_cleanly_when_no_prt_workflows_or_no_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_root = Path(tmp)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+            ) as api_mock:
+                no_wf = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=empty_root,
+                    http_timeout=5,
+                )
+                no_checkout = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=None,
+                    http_timeout=5,
+                )
+                offline = check_pull_request_target_policy(
+                    gh_path="",
+                    slug="",
+                    is_private=False,
+                    repo_root=empty_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(no_wf.status, "skip")
+        self.assertEqual(no_wf.detail["reason"], "no_pull_request_target_workflows")
+        self.assertEqual(no_checkout.status, "skip")
+        self.assertEqual(no_checkout.detail["reason"], "no_local_checkout")
+        self.assertEqual(offline.status, "skip")
+        self.assertEqual(offline.detail["reason"], "missing_github_target")
+        api_mock.assert_not_called()
+
+    def test_api_403_and_404_warn_gracefully_with_remediation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            for status_code in (403, 404):
+                with self.subTest(http_status=status_code):
+                    with mock.patch(
+                        "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                        return_value=(
+                            None,
+                            {
+                                "endpoint": "repos/owner/repo/actions/policies",
+                                "returncode": 1,
+                                "http_status": status_code,
+                                "output_redacted": True,
+                                "output_line_count": 1,
+                            },
+                        ),
+                    ):
+                        check = check_pull_request_target_policy(
+                            gh_path="/usr/bin/gh",
+                            slug="owner/repo",
+                            is_private=False,
+                            repo_root=repo_root,
+                            http_timeout=5,
+                        )
+
+                    self.assertEqual(check.status, "warn")
+                    self.assertIn(f"HTTP {status_code}", check.message)
+                    self.assertTrue(check.detail["owner_action"])
+                    self.assertIn("gh api repos/owner/repo/actions/policies", str(check.remediation))
+
+    def test_policy_detail_403_warns_gracefully(self) -> None:
+        summary_list = {
+            "total_count": 1,
+            "policies": [
+                {
+                    "id": 26284,
+                    "name": "Allow Code Mower",
+                    "target": "actions",
+                    "enforcement": "active",
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with (
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    return_value=(summary_list, {"returncode": 0}),
+                ),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_json",
+                    return_value=(
+                        None,
+                        {
+                            "endpoint": "repos/owner/repo/actions/policies/26284",
+                            "returncode": 1,
+                            "http_status": 403,
+                            "output_redacted": True,
+                            "output_line_count": 1,
+                        },
+                    ),
+                ),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "warn")
+        self.assertIn("could not inspect 1 active GitHub Actions policy", check.message)
+        self.assertTrue(check.detail["owner_action"])
+
+    def test_github_api_payload_records_sanitized_http_status_only(self) -> None:
+        completed = subprocess.CompletedProcess(
+            args=["gh", "api", "repos/owner/repo/actions/policies"],
+            returncode=1,
+            stdout='{"message":"Resource not accessible by integration","status":"403"}',
+            stderr="gh: Resource not accessible by integration (HTTP 403)\n",
+        )
+        with mock.patch(
+            "code_mower.doctor_checks.github_api.subprocess.run",
+            return_value=completed,
+        ):
+            payload, detail = _github_api_payload(
+                "/usr/bin/gh",
+                "repos/owner/repo/actions/policies",
+                http_timeout=5,
+            )
+
+        self.assertIsNone(payload)
+        self.assertEqual(detail["http_status"], 403)
+        self.assertTrue(detail["output_redacted"])
+        self.assertNotIn("Resource not accessible", str(detail))
+
+    def test_check_github_setup_runs_policy_check_with_repo_root(self) -> None:
+        metadata = GitHubRepoMetadata(
+            slug="owner/repo",
+            is_private=False,
+            default_branch="main",
+            payload={"private": False, "default_branch": "main", "permissions": {"admin": True}},
+        )
+        metadata_check = DoctorCheck(
+            name="github.repo.metadata",
+            status=STATUS_PASS,
+            message="owner/repo is reachable (public repository)",
+        )
+        dummy_pass = DoctorCheck(name="github.dummy", status=STATUS_PASS, message="ok")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with (
+                mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+                mock.patch(
+                    "code_mower.doctor_checks.github.check_repo_metadata",
+                    return_value=(metadata_check, metadata),
+                ),
+                mock.patch("code_mower.doctor_checks.github.check_repo_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_actions_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_recent_actions_billing_blocks", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_actions_cost_sample", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_branch_protection", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_recent_pr_diff_median", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_human_automation_token", return_value=dummy_pass),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    return_value=(
+                        {"total_count": 1, "policies": [_full_active_policy()]},
+                        {"returncode": 0},
+                    ),
+                ),
+            ):
+                checks = check_github_setup(
+                    config={"repositories": [{"slug": "owner/repo", "default_branch": "main"}]},
+                    lanes=[],
+                    http_timeout=5,
+                    repo_root=repo_root,
+                )
+
+        policy_checks = [
+            check
+            for check in checks
+            if check.name == "github.actions.pull_request_target_policy"
+        ]
+        self.assertEqual(len(policy_checks), 1)
+        self.assertEqual(policy_checks[0].status, "pass")
+
+
+if __name__ == "__main__":
+    unittest.main()

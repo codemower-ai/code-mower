@@ -440,6 +440,11 @@ def run_doctor(
                 adoption_posture=adoption_posture,
                 pilot_mode=pilot_mode,
                 shareable=packaged_observer_plan,
+                repo_root=(
+                    repo_root
+                    if (not packaged_observer_plan or bool(checkout_present))
+                    else None
+                ),
             )
         )
 

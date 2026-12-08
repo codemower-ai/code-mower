@@ -1,0 +1,701 @@
+"""GitHub Actions public-repo pull_request_target policy doctor checks."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import fnmatch
+import json
+from pathlib import Path
+import re
+from typing import Any, Mapping, Sequence
+
+from .common import (
+    OBSERVER_ADOPTION_POSTURES,
+    DoctorCheck,
+    STATUS_FAIL,
+    STATUS_PASS,
+    STATUS_SKIP,
+    STATUS_WARN,
+)
+from .github_api import _github_api_json, _github_api_payload
+
+PULL_REQUEST_TARGET_EVENT = "pull_request_target"
+DEFAULT_REQUIRED_POLICY_EVENTS: tuple[str, ...] = (
+    "pull_request_target",
+    "issue_comment",
+    "workflow_run",
+    "workflow_dispatch",
+)
+KNOWN_PRT_WORKFLOW_REQUIRED_EVENTS: dict[str, tuple[str, ...]] = {
+    ".github/workflows/code-mower-gate.yml": (
+        "pull_request_target",
+        "issue_comment",
+        "workflow_run",
+        "workflow_dispatch",
+    ),
+    ".github/workflows/local-audit-request.yml": (
+        "pull_request_target",
+    ),
+    ".github/workflows/claude-clear-stale.yml": (
+        "pull_request_target",
+        "workflow_dispatch",
+    ),
+    ".github/workflows/codex-clear-stale.yml": (
+        "pull_request_target",
+        "workflow_dispatch",
+    ),
+}
+_POLICY_SELF_LINK_RE = re.compile(
+    r"^https://api\.github\.com/((?:repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|orgs/[A-Za-z0-9._-]+)/actions/policies/\d+)$"
+)
+_MAX_POLICY_PAGES = 5
+
+
+@dataclass(frozen=True)
+class InstalledPrtWorkflow:
+    """One installed workflow file that triggers on pull_request_target."""
+
+    path: str
+    triggers: tuple[str, ...]
+
+    @property
+    def required_events(self) -> tuple[str, ...]:
+        known = KNOWN_PRT_WORKFLOW_REQUIRED_EVENTS.get(self.path, ())
+        return tuple(dict.fromkeys((PULL_REQUEST_TARGET_EVENT, *self.triggers, *known)))
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for index, char in enumerate(line):
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        elif char == "#" and not in_single and not in_double:
+            if index == 0 or line[index - 1].isspace():
+                return line[:index]
+    return line
+
+
+def _clean_yaml_scalar(value: str) -> str:
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        text = text[1:-1].strip()
+    return text
+
+
+def extract_workflow_triggers(content: str) -> tuple[str, ...]:
+    """Return top-level GitHub Actions trigger event names from workflow YAML.
+
+    Uses a pure stdlib parser for the top-level ``on:`` block so doctor stays
+    usable without optional third-party YAML packages and never false-positives
+    on ``pull_request_target`` references inside ``jobs:`` or shell scripts.
+    """
+
+    lines = content.splitlines()
+    on_index: int | None = None
+    inline_value = ""
+    for index, raw_line in enumerate(lines):
+        cleaned = _strip_yaml_comment(raw_line).rstrip()
+        if not cleaned.strip():
+            continue
+        if cleaned != cleaned.lstrip():
+            continue
+        match = re.match(r"^(?:on|'on'|\"on\")\s*:(.*)$", cleaned)
+        if match:
+            on_index = index
+            inline_value = match.group(1).strip()
+            break
+    if on_index is None:
+        return ()
+
+    events: list[str] = []
+    if inline_value:
+        if inline_value.startswith("[") and inline_value.endswith("]"):
+            inner = inline_value[1:-1]
+            for item in inner.split(","):
+                name = _clean_yaml_scalar(item)
+                if name:
+                    events.append(name)
+        elif inline_value.startswith("{") and inline_value.endswith("}"):
+            inner = inline_value[1:-1]
+            for entry in inner.split(","):
+                key = _clean_yaml_scalar(entry.split(":", 1)[0])
+                if key:
+                    events.append(key)
+        else:
+            name = _clean_yaml_scalar(inline_value)
+            if name:
+                events.append(name)
+        return tuple(dict.fromkeys(events))
+
+    child_indent: int | None = None
+    for raw_line in lines[on_index + 1 :]:
+        cleaned = _strip_yaml_comment(raw_line).rstrip()
+        stripped = cleaned.lstrip()
+        if not stripped:
+            continue
+        indent = len(cleaned) - len(stripped)
+        if indent == 0:
+            break
+        if child_indent is None:
+            child_indent = indent
+        if indent != child_indent:
+            continue
+        if stripped.startswith("-"):
+            item = _clean_yaml_scalar(stripped[1:])
+            if item:
+                events.append(item)
+        elif ":" in stripped:
+            key = _clean_yaml_scalar(stripped.split(":", 1)[0])
+            if key:
+                events.append(key)
+    return tuple(dict.fromkeys(events))
+
+
+def discover_pull_request_target_workflows(
+    repo_root: Path,
+) -> tuple[InstalledPrtWorkflow, ...]:
+    """Scan ``.github/workflows`` for workflows triggered by ``pull_request_target``."""
+
+    workflows_dir = repo_root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return ()
+    discovered: list[InstalledPrtWorkflow] = []
+    candidates = sorted(
+        path
+        for path in workflows_dir.iterdir()
+        if path.is_file() and path.suffix.lower() in {".yml", ".yaml"}
+    )
+    for workflow_file in candidates:
+        try:
+            content = workflow_file.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        triggers = extract_workflow_triggers(content)
+        if PULL_REQUEST_TARGET_EVENT not in triggers:
+            continue
+        rel_path = f".github/workflows/{workflow_file.name}"
+        discovered.append(InstalledPrtWorkflow(path=rel_path, triggers=triggers))
+    return tuple(discovered)
+
+
+def _normalize_workflow_path(path: str) -> str:
+    text = str(path or "").strip()
+    while text.startswith("./"):
+        text = text[2:]
+    return text.lstrip("/")
+
+
+def _workflow_pattern_matches(pattern: str, workflow_path: str) -> bool:
+    raw = str(pattern or "").strip()
+    if not raw:
+        return False
+    if raw == "~ALL":
+        return True
+    normalized_pattern = _normalize_workflow_path(raw)
+    normalized_path = _normalize_workflow_path(workflow_path)
+    return normalized_path == normalized_pattern or fnmatch.fnmatchcase(
+        normalized_path,
+        normalized_pattern,
+    )
+
+
+def _policy_matches_workflow(policy: Mapping[str, Any], workflow_path: str) -> bool:
+    conditions = policy.get("conditions")
+    if not isinstance(conditions, Mapping):
+        return False
+    workflow_condition = conditions.get("workflow_path")
+    if not isinstance(workflow_condition, Mapping):
+        return False
+    includes = workflow_condition.get("include")
+    if not isinstance(includes, Sequence) or isinstance(includes, (str, bytes)):
+        return False
+    if not any(_workflow_pattern_matches(str(pattern), workflow_path) for pattern in includes):
+        return False
+    excludes = workflow_condition.get("exclude")
+    if isinstance(excludes, Sequence) and not isinstance(excludes, (str, bytes)):
+        if any(_workflow_pattern_matches(str(pattern), workflow_path) for pattern in excludes):
+            return False
+    return True
+
+
+def _policy_allowed_events_sets(policy: Mapping[str, Any]) -> list[set[str]]:
+    rules = policy.get("rules")
+    if not isinstance(rules, list):
+        return []
+    allowed_sets: list[set[str]] = []
+    for rule in rules:
+        if not isinstance(rule, Mapping):
+            continue
+        if str(rule.get("type") or "").strip() != "restrict_action_events":
+            continue
+        parameters = rule.get("parameters")
+        if not isinstance(parameters, Mapping):
+            continue
+        raw_events = parameters.get("allowed_events")
+        if isinstance(raw_events, Sequence) and not isinstance(raw_events, (str, bytes)):
+            allowed_sets.append(
+                {str(event).strip() for event in raw_events if str(event).strip()}
+            )
+    return allowed_sets
+
+
+def _policy_has_inline_definition(policy: Mapping[str, Any]) -> bool:
+    return isinstance(policy.get("conditions"), Mapping) and isinstance(
+        policy.get("rules"), list
+    )
+
+
+def _policy_detail_endpoint(slug: str, summary: Mapping[str, Any]) -> str | None:
+    links = summary.get("_links")
+    if isinstance(links, Mapping):
+        self_link = links.get("self")
+        if isinstance(self_link, Mapping):
+            href = str(self_link.get("href") or "").strip()
+            match = _POLICY_SELF_LINK_RE.match(href)
+            if match:
+                return match.group(1)
+    policy_id = summary.get("id")
+    if isinstance(policy_id, int) and policy_id > 0:
+        return f"repos/{slug}/actions/policies/{policy_id}"
+    if isinstance(policy_id, str) and policy_id.isdigit() and int(policy_id) > 0:
+        return f"repos/{slug}/actions/policies/{policy_id}"
+    return None
+
+
+def _extract_policy_list(payload: Any) -> tuple[list[Mapping[str, Any]] | None, int | None]:
+    if isinstance(payload, list):
+        items = [item for item in payload if isinstance(item, Mapping)]
+        return items, len(items)
+    if isinstance(payload, Mapping):
+        raw_policies = payload.get("policies")
+        if isinstance(raw_policies, list):
+            items = [item for item in raw_policies if isinstance(item, Mapping)]
+            total_count = payload.get("total_count")
+            total = int(total_count) if isinstance(total_count, int) else len(items)
+            return items, total
+    return None, None
+
+
+def _fetch_repo_actions_policies(
+    *,
+    gh_path: str,
+    slug: str,
+    http_timeout: int,
+) -> tuple[list[Mapping[str, Any]] | None, dict[str, Any]]:
+    payload, detail = _github_api_payload(
+        gh_path,
+        f"repos/{slug}/actions/policies",
+        http_timeout=http_timeout,
+    )
+    if payload is None:
+        return None, detail
+    policies, total_count = _extract_policy_list(payload)
+    if policies is None:
+        detail["parse_error"] = "missing_policies_list"
+        return None, detail
+
+    all_policies = list(policies)
+    page_size = len(policies)
+    page = 2
+    while (
+        total_count is not None
+        and page_size > 0
+        and len(all_policies) < total_count
+        and page <= _MAX_POLICY_PAGES
+    ):
+        page_payload, page_detail = _github_api_payload(
+            gh_path,
+            f"repos/{slug}/actions/policies?per_page={page_size}&page={page}",
+            http_timeout=http_timeout,
+        )
+        if page_payload is None:
+            return None, page_detail
+        page_items, _ = _extract_policy_list(page_payload)
+        if not page_items:
+            break
+        all_policies.extend(page_items)
+        page += 1
+    return all_policies, detail
+
+
+def recommended_pull_request_target_policy(
+    workflows: Sequence[InstalledPrtWorkflow],
+) -> dict[str, Any]:
+    """Build the minimal scoped GitHub Actions policy payload for installed workflows."""
+
+    workflow_paths = [workflow.path for workflow in workflows]
+    events: list[str] = list(DEFAULT_REQUIRED_POLICY_EVENTS)
+    for workflow in workflows:
+        for event in workflow.required_events:
+            if event not in events:
+                events.append(event)
+    return {
+        "name": "Allow Code Mower pull_request_target workflows",
+        "target": "actions",
+        "enforcement": "active",
+        "conditions": {
+            "workflow_path": {
+                "include": workflow_paths,
+                "exclude": [],
+            }
+        },
+        "rules": [
+            {
+                "type": "restrict_action_events",
+                "parameters": {
+                    "allowed_events": events,
+                },
+            }
+        ],
+    }
+
+
+def _policy_remediation(
+    *,
+    slug: str,
+    recommended_policy: Mapping[str, Any],
+    api_unavailable: bool = False,
+) -> str:
+    policy_json = json.dumps(recommended_policy, separators=(",", ":"))
+    prefix = (
+        f"Could not read GitHub Actions policies for {slug}; verify with a "
+        f"repository admin token via `gh api repos/{slug}/actions/policies`. "
+        if api_unavailable
+        else ""
+    )
+    return (
+        f"{prefix}Starting 2026-12-02, GitHub blocks `pull_request_target` "
+        "workflows on public repositories by default unless an active repository "
+        "or organization Actions policy allows them. Create an active scoped "
+        f"policy at https://github.com/{slug}/settings/actions/rules or via "
+        f"`gh api -X POST repos/{slug}/actions/policies --input - <<< '{policy_json}'` "
+        "(see docs/github-setup.md)."
+    )
+
+
+def _evaluate_active_policies(
+    workflows: Sequence[InstalledPrtWorkflow],
+    active_policies: Sequence[Mapping[str, Any]],
+) -> tuple[list[str], list[str], dict[str, list[str]], list[int | str]]:
+    covered_workflows: list[str] = []
+    missing_workflows: list[str] = []
+    missing_events_by_workflow: dict[str, list[str]] = {}
+    matching_policy_ids: list[int | str] = []
+
+    for workflow in workflows:
+        effective_allowed: set[str] | None = None
+        matched_ids: list[int | str] = []
+        for policy in active_policies:
+            target = str(policy.get("target") or "actions").strip()
+            if target and target != "actions":
+                continue
+            if not _policy_matches_workflow(policy, workflow.path):
+                continue
+            allowed_sets = _policy_allowed_events_sets(policy)
+            if not allowed_sets:
+                continue
+            policy_id = policy.get("id")
+            if isinstance(policy_id, (int, str)) and policy_id != "":
+                matched_ids.append(policy_id)
+            for allowed in allowed_sets:
+                effective_allowed = (
+                    set(allowed)
+                    if effective_allowed is None
+                    else (effective_allowed & allowed)
+                )
+        if effective_allowed is None or PULL_REQUEST_TARGET_EVENT not in effective_allowed:
+            missing_workflows.append(workflow.path)
+            continue
+        missing_events = [
+            event for event in workflow.required_events if event not in effective_allowed
+        ]
+        if missing_events:
+            missing_events_by_workflow[workflow.path] = missing_events
+        else:
+            covered_workflows.append(workflow.path)
+            for policy_id in matched_ids:
+                if policy_id not in matching_policy_ids:
+                    matching_policy_ids.append(policy_id)
+    return (
+        covered_workflows,
+        missing_workflows,
+        missing_events_by_workflow,
+        matching_policy_ids,
+    )
+
+
+def check_pull_request_target_policy(
+    *,
+    gh_path: str,
+    slug: str,
+    is_private: bool,
+    repo_root: Path | None,
+    http_timeout: int,
+    adoption: bool = False,
+    adoption_posture: str = "reviewer-gate",
+) -> DoctorCheck:
+    """Verify public repos have an active GitHub Actions policy for pull_request_target."""
+
+    if is_private:
+        return DoctorCheck(
+            name="github.actions.pull_request_target_policy",
+            status=STATUS_SKIP,
+            message=(
+                f"{slug} is private; GitHub's public-repo pull_request_target "
+                "default policy block does not apply"
+            ),
+            detail={
+                "repo": slug,
+                "private": True,
+                "reason": "private_repository",
+            },
+        )
+
+    if not slug or not gh_path:
+        return DoctorCheck(
+            name="github.actions.pull_request_target_policy",
+            status=STATUS_SKIP,
+            message=(
+                "skipped pull_request_target Actions policy check "
+                "(GitHub repository slug or gh CLI unavailable)"
+            ),
+            detail={
+                "repo": slug,
+                "private": False,
+                "reason": "missing_github_target",
+            },
+        )
+
+    if repo_root is None:
+        return DoctorCheck(
+            name="github.actions.pull_request_target_policy",
+            status=STATUS_SKIP,
+            message=(
+                f"{slug} skipped pull_request_target Actions policy check "
+                "(no local checkout to inspect .github/workflows)"
+            ),
+            detail={
+                "repo": slug,
+                "private": False,
+                "reason": "no_local_checkout",
+            },
+        )
+
+    workflows = discover_pull_request_target_workflows(repo_root)
+    if not workflows:
+        return DoctorCheck(
+            name="github.actions.pull_request_target_policy",
+            status=STATUS_SKIP,
+            message=f"{slug} has no pull_request_target workflows installed",
+            detail={
+                "repo": slug,
+                "private": False,
+                "reason": "no_pull_request_target_workflows",
+                "installed_workflows": [],
+            },
+        )
+
+    installed_paths = [workflow.path for workflow in workflows]
+    recommended_policy = recommended_pull_request_target_policy(workflows)
+    required_events = list(recommended_policy["rules"][0]["parameters"]["allowed_events"])
+    base_detail: dict[str, Any] = {
+        "repo": slug,
+        "private": False,
+        "installed_workflows": installed_paths,
+        "required_events": required_events,
+    }
+
+    policy_summaries, list_detail = _fetch_repo_actions_policies(
+        gh_path=gh_path,
+        slug=slug,
+        http_timeout=http_timeout,
+    )
+    if policy_summaries is None:
+        http_status = list_detail.get("http_status")
+        if http_status == 403:
+            reason_text = "HTTP 403; repository Administration read permission may be required"
+        elif http_status == 404:
+            reason_text = "HTTP 404; Actions policies API unavailable or insufficient token scope"
+        else:
+            reason_text = "GitHub Actions policies API could not be queried"
+        return DoctorCheck(
+            name="github.actions.pull_request_target_policy",
+            status=STATUS_WARN,
+            message=(
+                f"could not inspect GitHub Actions policies for {slug} ({reason_text})"
+            ),
+            detail={
+                **base_detail,
+                "owner_action": True,
+                "owner_action_kind": "github_actions_pull_request_target_policy_visibility",
+                "policies_check": list_detail,
+                "recommended_policy": recommended_policy,
+            },
+            remediation=_policy_remediation(
+                slug=slug,
+                recommended_policy=recommended_policy,
+                api_unavailable=True,
+            ),
+        )
+
+    active_policies: list[Mapping[str, Any]] = []
+    inactive_policies: list[dict[str, Any]] = []
+    incomplete_policy_checks: list[dict[str, Any]] = []
+    for summary in policy_summaries:
+        enforcement = str(summary.get("enforcement") or "").strip().lower()
+        if enforcement != "active":
+            inactive_policies.append(
+                {
+                    "id": summary.get("id"),
+                    "name": str(summary.get("name") or ""),
+                    "enforcement": enforcement or "unknown",
+                }
+            )
+            continue
+        if _policy_has_inline_definition(summary):
+            active_policies.append(summary)
+            continue
+        endpoint = _policy_detail_endpoint(slug, summary)
+        if not endpoint:
+            incomplete_policy_checks.append(
+                {"id": summary.get("id"), "reason": "missing_policy_endpoint"}
+            )
+            continue
+        full_policy, policy_detail = _github_api_json(
+            gh_path,
+            endpoint,
+            http_timeout=http_timeout,
+        )
+        if full_policy is None:
+            incomplete_policy_checks.append(
+                {
+                    "id": summary.get("id"),
+                    **policy_detail,
+                }
+            )
+            continue
+        active_policies.append(full_policy)
+
+    (
+        covered_workflows,
+        missing_workflows,
+        missing_events_by_workflow,
+        matching_policy_ids,
+    ) = _evaluate_active_policies(workflows, active_policies)
+
+    if not missing_workflows and not missing_events_by_workflow:
+        return DoctorCheck(
+            name="github.actions.pull_request_target_policy",
+            status=STATUS_PASS,
+            message=(
+                f"{slug} has an active GitHub Actions policy allowing all "
+                f"{len(workflows)} installed pull_request_target workflow(s)"
+            ),
+            detail={
+                **base_detail,
+                "policy_count": len(policy_summaries),
+                "active_policy_count": len(active_policies),
+                "inactive_policy_count": len(inactive_policies),
+                "matching_policy_ids": matching_policy_ids,
+                "covered_workflows": covered_workflows,
+                "missing_workflows": [],
+                "missing_events_by_workflow": {},
+            },
+        )
+
+    if incomplete_policy_checks:
+        return DoctorCheck(
+            name="github.actions.pull_request_target_policy",
+            status=STATUS_WARN,
+            message=(
+                f"could not inspect {len(incomplete_policy_checks)} active GitHub "
+                f"Actions policy definition(s) for {slug}"
+            ),
+            detail={
+                **base_detail,
+                "owner_action": True,
+                "owner_action_kind": "github_actions_pull_request_target_policy_visibility",
+                "policy_count": len(policy_summaries),
+                "active_policy_count": len(active_policies),
+                "inactive_policy_count": len(inactive_policies),
+                "covered_workflows": covered_workflows,
+                "missing_workflows": missing_workflows,
+                "missing_events_by_workflow": missing_events_by_workflow,
+                "incomplete_policy_checks": incomplete_policy_checks,
+                "recommended_policy": recommended_policy,
+            },
+            remediation=_policy_remediation(
+                slug=slug,
+                recommended_policy=recommended_policy,
+                api_unavailable=True,
+            ),
+        )
+
+    status = (
+        STATUS_WARN
+        if (adoption or adoption_posture in OBSERVER_ADOPTION_POSTURES)
+        else STATUS_FAIL
+    )
+    problems: list[str] = []
+    if not active_policies:
+        if inactive_policies:
+            problems.append(
+                f"found {len(inactive_policies)} Actions policy/policies, but none "
+                "have enforcement=active"
+            )
+        else:
+            problems.append("no active Actions policy allows pull_request_target workflows")
+    else:
+        if missing_workflows:
+            problems.append(
+                "uncovered workflow(s): " + ", ".join(missing_workflows)
+            )
+        if missing_events_by_workflow:
+            event_gaps = [
+                f"{path} missing {', '.join(events)}"
+                for path, events in missing_events_by_workflow.items()
+            ]
+            problems.append("missing allowed_events: " + "; ".join(event_gaps))
+
+    return DoctorCheck(
+        name="github.actions.pull_request_target_policy",
+        status=status,
+        message=(
+            f"{slug} public-repo pull_request_target workflows may fail with "
+            f"startup_failure: {'; '.join(problems)}"
+        ),
+        detail={
+            **base_detail,
+            "owner_action": status == STATUS_WARN,
+            "owner_action_kind": "github_actions_pull_request_target_policy",
+            "adoption_posture": adoption_posture,
+            "policy_count": len(policy_summaries),
+            "active_policy_count": len(active_policies),
+            "inactive_policy_count": len(inactive_policies),
+            "inactive_policies": inactive_policies,
+            "matching_policy_ids": matching_policy_ids,
+            "covered_workflows": covered_workflows,
+            "missing_workflows": missing_workflows,
+            "missing_events_by_workflow": missing_events_by_workflow,
+            "recommended_policy": recommended_policy,
+        },
+        remediation=_policy_remediation(
+            slug=slug,
+            recommended_policy=recommended_policy,
+        ),
+    )
+
+
+__all__ = (
+    "DEFAULT_REQUIRED_POLICY_EVENTS",
+    "InstalledPrtWorkflow",
+    "KNOWN_PRT_WORKFLOW_REQUIRED_EVENTS",
+    "PULL_REQUEST_TARGET_EVENT",
+    "check_pull_request_target_policy",
+    "discover_pull_request_target_workflows",
+    "extract_workflow_triggers",
+    "recommended_pull_request_target_policy",
+)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import shutil
 from typing import Any, Mapping, Sequence
 
@@ -19,6 +20,7 @@ from .github_actions import (
     _check_recent_actions_billing_blocks,
 )
 from .github_actions_permissions import check_actions_permissions
+from .github_actions_policies import check_pull_request_target_policy
 from .github_branch import check_branch_protection
 from .github_config import configured_repositories, selected_saas_or_hosted_lanes
 from .github_human_token import check_gate_automerge_token, check_human_automation_token
@@ -40,6 +42,7 @@ def check_github_setup(
     adoption_posture: str = "reviewer-gate",
     pilot_mode: str = "manual",
     shareable: bool = False,
+    repo_root: Path | None = None,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     gh_path = shutil.which("gh")
@@ -90,7 +93,7 @@ def check_github_setup(
     audit_limit_settings = code_mower_audit_limits.audit_limits_from_config(config)
     private_repos: list[str] = []
     unknown_visibility_repos: list[str] = []
-    for repo in repos:
+    for index, repo in enumerate(repos):
         slug = str(repo.get("slug") or "")
         metadata_check, metadata = check_repo_metadata(
             gh_path=gh_path,
@@ -106,6 +109,7 @@ def check_github_setup(
         if metadata.is_private:
             private_repos.append(slug)
 
+        target_repo_root = repo_root if (len(repos) == 1 or index == 0) else None
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),
@@ -113,6 +117,15 @@ def check_github_setup(
                     gh_path=gh_path,
                     slug=slug,
                     http_timeout=http_timeout,
+                ),
+                check_pull_request_target_policy(
+                    gh_path=gh_path,
+                    slug=slug,
+                    is_private=metadata.is_private,
+                    repo_root=target_repo_root,
+                    http_timeout=http_timeout,
+                    adoption=adoption,
+                    adoption_posture=adoption_posture,
                 ),
                 _check_recent_actions_billing_blocks(
                     gh_path=gh_path,

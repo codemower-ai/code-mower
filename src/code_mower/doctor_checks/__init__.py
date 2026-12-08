@@ -35,6 +35,7 @@ from .common import (
 )
 from .devin import check_devin_readiness, devin_readiness_selected
 from .github import check_github_setup
+from .github_actions_policies import check_pull_request_target_policy
 from .github_config import check_repository_posture
 from .jira import (
     JIRA_CONFIG_CHECK,
@@ -158,6 +159,7 @@ __all__ = [
     "check_github_auth_surface",
     "check_macos_runner_launchagent",
     "check_github_setup",
+    "check_pull_request_target_policy",
     "JIRA_CONFIG_CHECK",
     "JIRA_CREDENTIALS_CHECK",
     "JIRA_MUTATIONS_CHECK",
