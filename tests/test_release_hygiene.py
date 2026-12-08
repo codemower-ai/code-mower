@@ -150,7 +150,7 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertIn("  verify-distributions:\n", workflow)
         self.assertIn("    needs: build-distributions\n", workflow)
         self.assertIn(
-            "        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c\n",
+            "        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333\n",
             workflow,
         )
         self.assertIn("          python -m twine check dist/*\n", workflow)
@@ -402,7 +402,7 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertIn("    environment: testpypi\n", testpypi_job)
         self.assertIn("repository-url: https://test.pypi.org/legacy/", testpypi_job)
         self.assertIn(
-            "uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33",
+            "uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086",
             testpypi_job,
         )
         production_job = workflow.split("  publish-pypi:\n", 1)[1]
@@ -4338,7 +4338,7 @@ jobs:
                 weekly,
             )
             self.assertIn(
-                "actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405",
+                "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
                 weekly,
             )
             self.assertNotIn("actions/checkout@v6", weekly)
@@ -11936,7 +11936,7 @@ def main():
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         workflow_without_publish = workflow.replace(
             "      - name: Publish to PyPI\n"
-            "        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33\n",
+            "        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086\n",
             "      - name: Publish to PyPI\n"
             "        run: echo skipped\n",
         )

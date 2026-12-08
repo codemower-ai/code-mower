@@ -29,7 +29,7 @@ from .coworker_retrieval import SEARCH_TOOL, normalize_search, search_arguments,
 
 ORIGIN = "https://odin.coworker.ai"
 ENDPOINT = ORIGIN + "/mcp"
-SDK_RANGE = "mcp>=2.2.0,<2.3"
+SDK_RANGE = "mcp>=2.2.0,<2.4"
 _PATHS = frozenset({
     "/mcp", "/.well-known/oauth-protected-resource/mcp",
     "/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server",
