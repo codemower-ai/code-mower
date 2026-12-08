@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
@@ -5757,6 +5758,86 @@ class ReconciliationFixturesTests(unittest.TestCase):
             http_server.server_close()
             thread.join(timeout=5.0)
 
+    def test_coalesced_reconcile_preserves_each_callers_source_and_stale_expected_head(
+        self,
+    ) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr("acme/widget", 19, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 1919,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        entered_eval = threading.Event()
+        release_eval = threading.Event()
+        orig_files = reconciler.client.list_pull_files_metadata
+
+        def paused_files(repo: str, pr_number: int, **kw: Any) -> list[dict[str, Any]]:
+            entered_eval.set()
+            release_eval.wait(timeout=5.0)
+            return orig_files(repo, pr_number, **kw)
+
+        reconciler.client.list_pull_files_metadata = paused_files  # type: ignore[method-assign]
+        results: dict[str, Any] = {}
+
+        def caller_poll() -> None:
+            results["poll"] = reconciler.reconcile_pr(
+                "acme/widget",
+                19,
+                expected_head_sha=None,
+                source="poll",
+            )
+
+        def caller_webhook() -> None:
+            results["webhook"] = reconciler.reconcile_pr(
+                "acme/widget",
+                19,
+                expected_head_sha=SHA_B,  # Stale expected head vs live SHA_A!
+                source="webhook",
+            )
+
+        t_poll = threading.Thread(target=caller_poll)
+        t_poll.start()
+        self.assertTrue(entered_eval.wait(timeout=5.0))
+
+        t_webhook = threading.Thread(target=caller_webhook)
+        t_webhook.start()
+        # Wait briefly until webhook caller has entered coordinator queue behind caller_poll.
+        deadline = time.monotonic() + 2.0
+        coord_key = ("101", 19, SHA_A)
+        while time.monotonic() < deadline:
+            with reconciler.coordinator._lock:
+                slot = reconciler.coordinator._active.get(coord_key)
+                if slot is not None and slot.dirty:
+                    break
+            time.sleep(0.01)
+        release_eval.set()
+        t_poll.join(timeout=5.0)
+        t_webhook.join(timeout=5.0)
+
+        self.assertEqual(results["poll"].source, "poll")
+        self.assertFalse(results["poll"].stale_expected_head)
+        self.assertFalse(results["poll"].coalesced)
+        self.assertEqual(results["webhook"].source, "webhook")
+        self.assertTrue(results["webhook"].stale_expected_head)
+        self.assertTrue(results["webhook"].coalesced)
+
     def test_poll_once_isolates_transient_token_exchange_502_while_revocation_still_halts(
         self,
     ) -> None:
@@ -6364,6 +6445,57 @@ class CliServerAndPackagingTests(unittest.TestCase):
             http_server.shutdown()
             http_server.server_close()
             thread.join(timeout=5.0)
+
+    def test_serve_binds_port_before_starting_background_poller(self) -> None:
+        from contextlib import redirect_stderr
+        import socket
+
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr("acme/widget", 22, head_sha=SHA_A, labels=("builder:codex",))
+        config = _make_config(
+            profile_name="active", repos=("acme/widget",), app_slug="code-mower-app"
+        )
+        provider = InstallationTokenProvider(
+            config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        poll_calls = {"n": 0}
+        orig_poll = reconciler.poll_once
+
+        def counting_poll(*args: Any, **kwargs: Any) -> Any:
+            poll_calls["n"] += 1
+            return orig_poll(*args, **kwargs)
+
+        reconciler.poll_once = counting_poll  # type: ignore[method-assign]
+
+        # Occupy an ephemeral loopback port so serve's bind fails with EADDRINUSE.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+            blocker.bind(("127.0.0.1", 0))
+            blocker.listen(1)
+            busy_port = blocker.getsockname()[1]
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = github_app_cli.main(
+                    [
+                        "serve",
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(busy_port),
+                        "--webhook-secret",
+                        WEBHOOK_HMAC_FIXTURE,
+                    ],
+                    env={},
+                    reconciler=reconciler,
+                )
+        self.assertEqual(rc, 2)
+        self.assertIn("failed to bind", err_buf.getvalue().lower())
+        self.assertEqual(poll_calls["n"], 0)
+        self.assertEqual(server.posted_statuses, [])
 
     def test_package_manifest_and_dockerfile_invariants(self) -> None:
         targets = {target for _src, target, _kind in PACKAGE_FILES}

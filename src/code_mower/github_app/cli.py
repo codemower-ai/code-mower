@@ -987,6 +987,19 @@ def main(
 
         stop_event = threading.Event()
         poll_status = BackgroundPollStatus()
+        try:
+            server = create_webhook_http_server(
+                active_reconciler,
+                host=args.host,
+                port=serve_port,
+                poll_status=poll_status,
+            )
+        except OSError as exc:
+            print(
+                f"error: failed to bind webhook server on {args.host}:{serve_port}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
 
         def _poll_loop() -> None:
             while not stop_event.is_set():
@@ -996,12 +1009,6 @@ def main(
         poller = threading.Thread(target=_poll_loop, name="github-app-poller", daemon=True)
         poller.start()
 
-        server = create_webhook_http_server(
-            active_reconciler,
-            host=args.host,
-            port=serve_port,
-            poll_status=poll_status,
-        )
         try:
             server.serve_forever()
         except KeyboardInterrupt:

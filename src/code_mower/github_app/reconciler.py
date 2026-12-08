@@ -2637,16 +2637,21 @@ class Reconciler:
                 )
                 continue
 
+            caller_stale_expected = bool(
+                expected_head_sha
+                and raw_result.head_sha
+                and expected_head_sha.lower() != raw_result.head_sha.lower()
+            )
             return PrReconcileResult(
                 repo=raw_result.repo,
                 pr_number=raw_result.pr_number,
                 head_sha=raw_result.head_sha,
-                source=raw_result.source,
+                source=source,
                 profile=raw_result.profile,
                 status=raw_result.status,
                 verdict=raw_result.verdict,
                 publish_result=raw_result.publish_result,
-                stale_expected_head=raw_result.stale_expected_head,
+                stale_expected_head=caller_stale_expected,
                 evaluation_passes=passes,
                 coalesced=coalesced,
                 owner_action=raw_result.owner_action,
