@@ -56,6 +56,7 @@ ENV_REPO_ALLOWLIST = "CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST"
 ENV_API_BASE_URL = "CODE_MOWER_GITHUB_APP_API_BASE_URL"
 ENV_POLL_INTERVAL = "CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS"
 ENV_CALLBACK_URL = "CODE_MOWER_GITHUB_APP_CALLBACK_URL"
+ENV_ACTIONS_READ = "CODE_MOWER_GITHUB_APP_ACTIONS_READ"
 
 
 def _load_private_key_pem(
@@ -89,6 +90,7 @@ def build_config_from_env(
     repo_allowlist_csv: str | None = None,
     api_base_url: str | None = None,
     allow_checks_write: bool = False,
+    allow_actions_read: bool | None = None,
 ) -> GitHubAppConfig:
     """Build a validated GitHubAppConfig without reading any personal user PAT."""
 
@@ -123,6 +125,12 @@ def build_config_from_env(
         api_base_url or source.get(ENV_API_BASE_URL, DEFAULT_API_BASE_URL)
     ).strip()
 
+    resolved_actions_read = (
+        allow_actions_read
+        if allow_actions_read is not None
+        else source.get(ENV_ACTIONS_READ, "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+
     return GitHubAppConfig(
         app_id=resolved_app_id,
         installation_id=resolved_install_id,
@@ -131,6 +139,7 @@ def build_config_from_env(
         profile=profile,
         api_base_url=resolved_api_base,
         allow_checks_write=allow_checks_write,
+        allow_actions_read=resolved_actions_read,
     )
 
 
@@ -442,6 +451,15 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=f"Optional HTTPS callback URL for pluggable task dispatch (env: {ENV_CALLBACK_URL})",
     )
+    parser.add_argument(
+        "--actions-read",
+        action="store_true",
+        default=None,
+        help=(
+            "Opt in to optional actions: read for attesting legacy local-audit-publication.yml "
+            f"workflow comments via /actions/runs/{{run_id}} (env: {ENV_ACTIONS_READ})"
+        ),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -523,6 +541,7 @@ def _build_reconciler_from_args(
         profile_name=args.profile,
         repo_allowlist_csv=args.repo_allowlist,
         api_base_url=args.api_base_url,
+        allow_actions_read=True if args.actions_read else None,
     )
     token_provider = InstallationTokenProvider(config)
     client = GitHubAppClient(token_provider)

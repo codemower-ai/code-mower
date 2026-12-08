@@ -500,6 +500,7 @@ class GitHubAppConfig:
     jwt_ttl_seconds: int = DEFAULT_JWT_TTL_SECONDS
     refresh_skew_seconds: int = DEFAULT_REFRESH_SKEW_SECONDS
     allow_checks_write: bool = False
+    allow_actions_read: bool = False
     signing_backend: str = "auto"
 
     def __post_init__(self) -> None:
@@ -800,7 +801,8 @@ class InstallationTokenProvider:
             url = f"{self._config.api_base_url}{endpoint}"
             request_payload: dict[str, Any] = {
                 "permissions": self._config.profile.token_request_permissions(
-                    allow_checks_write=self._config.allow_checks_write
+                    allow_checks_write=self._config.allow_checks_write,
+                    allow_actions_read=self._config.allow_actions_read,
                 )
             }
             scoped_repo_names = self._config.repository_allowlist.single_owner_repo_names()
@@ -892,6 +894,7 @@ class InstallationTokenProvider:
                 self._config.profile,
                 payload.get("permissions"),
                 allow_checks_write=self._config.allow_checks_write,
+                allow_actions_read=self._config.allow_actions_read,
             )
             if not validation.valid:
                 diagnostic = self._halt_locked(

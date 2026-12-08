@@ -29,12 +29,18 @@ code-mower github-app profile-check --profile active --json
 | Metadata (`metadata`) | Read-only | Read-only | Mandatory GitHub App baseline |
 | Pull requests (`pull_requests`) | Read-only | Read-only | Client strips `patch` and `diff_hunk` at HTTP boundary |
 | Issues (`issues`) | Read-only | Read-only | PR label/comment metadata only |
-| Checks (`checks`) | Read-only | Read-only (optional Write for future check-run mode) | Reads CI check-run conclusions |
+| Checks (`checks`) | Read-only | Read-only (optional Write for future check-run mode) | Reads CI and dedicated reviewer App check-run conclusions |
 | Commit statuses (`statuses`) | Read-only | **Read and write** | Idempotent `code-mower/gate` status publication (`post_bounded_status`) |
+| Actions (`actions`) | **No access** (default) / optional Read-only (`--actions-read`) | **No access** (default) / optional Read-only (`--actions-read`) | Omit for the strict minimal 4-permission profile with dedicated external reviewer Apps; opt in to read-only `actions: read` only if attesting legacy `local-audit-publication.yml` workflow comments via `/actions/runs/{run_id}` + `/jobs`. `actions: write` is **always forbidden**. |
 | Contents (`contents`) | **No access** | **No access** | **Forbidden** in both profiles; prevents clones, pushes, and merges |
-| Administration / Workflows / Actions / Secrets | **No access** | **No access** | **Forbidden** in both profiles |
+| Administration / Workflows / Secrets | **No access** | **No access** | **Forbidden** in both profiles |
 
-Subscribe the GitHub App webhook to these events (do **not** subscribe to `workflow_run`, which requires the forbidden `actions: read` permission — `check_suite`, `check_run`, `status`, `issue_comment`, and bounded periodic polling cover workflow completion):
+Two fail-closed audit attestation paths are supported without ever trusting PR-branch `github-actions` workflows:
+
+1. **Dedicated external reviewer GitHub Apps (default strict minimal 4-permission profile — no `actions` permission):** Configure explicit non-default `trusted_audit_app_slugs` / `trusted_audit_creators` for dedicated reviewer Apps that publish `code-mower/audit/<lane>` check runs or commit statuses. `github-actions` and `github-actions[bot]` are explicitly forbidden in those allowlists so PR-branch workflows can never forge audit verdicts.
+2. **Legacy `local-audit-publication.yml` workflow comments (optional read-only `actions: read`):** Grant read-only `actions: read` on the GitHub App and enable `--actions-read` (or `CODE_MOWER_GITHUB_APP_ACTIONS_READ=1` / `actions_read_enabled=True`). The reconciler verifies each `CODE_MOWER_AUDIT_PUBLICATION` comment against real `GET /repos/{owner}/{repo}/actions/runs/{run_id}` and `/jobs` provenance via `audit_publication.attested()`. When `actions: read` is disabled, `CODE_MOWER_AUDIT_PUBLICATION` comments remain fail-closed `pending` (`unattested_publication_comment_actions_read_disabled`).
+
+Subscribe the GitHub App webhook to these events (subscribe to `workflow_run` only if you opt into `actions: read`; otherwise `check_suite`, `check_run`, `status`, `issue_comment`, and bounded periodic polling cover completion):
 
 - `pull_request`
 - `pull_request_review`
@@ -63,6 +69,7 @@ Subscribe the GitHub App webhook to these events (do **not** subscribe to `workf
 | `CODE_MOWER_GITHUB_APP_PRIVATE_KEY` or `CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE` | Yes | RSA PEM private key content (secret env) or mounted file path |
 | `CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST` | Yes | Comma-separated `owner/repo` list (empty fails closed) |
 | `CODE_MOWER_GITHUB_APP_PROFILE` | No | `shadow` (default, read-only) or `active` |
+| `CODE_MOWER_GITHUB_APP_ACTIONS_READ` | No | Set to `1` / `true` (or pass `--actions-read`) to opt into read-only `actions: read` for attesting legacy `local-audit-publication.yml` comments via `/actions/runs/{run_id}` + `/jobs` (default `false`) |
 | `CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET` | For `serve` | HMAC-SHA256 webhook secret (`X-Hub-Signature-256`) |
 | `CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS` | No | Periodic polling interval in seconds (default `120`, minimum `10`) |
 | `CODE_MOWER_GITHUB_APP_CALLBACK_URL` | No | Optional HTTPS callback URL for `HttpCallbackTaskDispatcher` (omit for default `InlineTaskDispatcher`) |

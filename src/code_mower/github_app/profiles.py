@@ -41,7 +41,6 @@ FORBIDDEN_PERMISSIONS: frozenset[str] = frozenset(
         "contents",
         "administration",
         "workflows",
-        "actions",
         "secrets",
         "deployments",
         "environments",
@@ -117,12 +116,19 @@ class PermissionProfile:
                 f"profile attempted to allow denied operations: {sorted(forbidden_mutations)}"
             )
 
-    def token_request_permissions(self, *, allow_checks_write: bool = False) -> dict[str, str]:
+    def token_request_permissions(
+        self,
+        *,
+        allow_checks_write: bool = False,
+        allow_actions_read: bool = False,
+    ) -> dict[str, str]:
         """Return the downscoped permission payload for installation token exchange."""
 
         requested = dict(self.required_permissions)
         if allow_checks_write and "checks" in self.optional_permissions:
             requested["checks"] = self.optional_permissions["checks"]
+        if allow_actions_read and "actions" in self.optional_permissions:
+            requested["actions"] = self.optional_permissions["actions"]
         return requested
 
     def assert_mutation_allowed(self, operation: str) -> None:
@@ -170,7 +176,11 @@ PROFILE_SHADOW = PermissionProfile(
             "statuses": "read",
         }
     ),
-    optional_permissions=MappingProxyType({}),
+    optional_permissions=MappingProxyType(
+        {
+            "actions": "read",
+        }
+    ),
     allowed_mutations=frozenset(),
     allows_merge=False,
     description=(
@@ -194,6 +204,7 @@ PROFILE_ACTIVE = PermissionProfile(
     optional_permissions=MappingProxyType(
         {
             "checks": "write",
+            "actions": "read",
         }
     ),
     allowed_mutations=frozenset({"post_bounded_status"}),
@@ -248,6 +259,7 @@ def validate_granted_permissions(
     granted_permissions: Mapping[str, Any] | None,
     *,
     allow_checks_write: bool = False,
+    allow_actions_read: bool = False,
 ) -> PermissionValidationResult:
     """Validate installation token permissions against the least-privilege profile.
 
@@ -284,6 +296,8 @@ def validate_granted_permissions(
     allowed_max: dict[str, str] = dict(profile.required_permissions)
     if allow_checks_write and "checks" in profile.optional_permissions:
         allowed_max["checks"] = profile.optional_permissions["checks"]
+    if allow_actions_read and "actions" in profile.optional_permissions:
+        allowed_max["actions"] = profile.optional_permissions["actions"]
 
     # 1. Reject forbidden permissions (including contents: read or contents: write).
     for key, level in sorted(normalized_grants.items()):

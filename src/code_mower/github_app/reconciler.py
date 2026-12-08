@@ -77,10 +77,16 @@ DEFAULT_TRUSTED_AUDIT_AUTHORS: frozenset[str] = frozenset(
 )
 # Empty by default so PR-branch workflows (running as github-actions / github-actions[bot])
 # can NEVER forge code-mower/audit/<lane> commit statuses or check-runs. By default ONLY
-# default-branch-attested CODE_MOWER_AUDIT_PUBLICATION comments are accepted; operators who
-# run a dedicated non-github-actions audit app/bot may opt in explicitly.
+# attested CODE_MOWER_AUDIT_PUBLICATION comments (when actions: read is opted in) or
+# dedicated non-github-actions reviewer Apps configured explicitly are accepted.
 DEFAULT_TRUSTED_AUDIT_APP_SLUGS: tuple[str, ...] = ()
 DEFAULT_TRUSTED_AUDIT_CREATORS: tuple[str, ...] = ()
+FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS: frozenset[str] = frozenset(
+    {"github-actions", "github-actions[bot]"}
+)
+FORBIDDEN_TRUSTED_AUDIT_CREATORS: frozenset[str] = frozenset(
+    {"github-actions", "github-actions[bot]"}
+)
 DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
     ".github/workflows/",
     ".github/CODEOWNERS",
@@ -101,7 +107,7 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
     + re.escape(audit_publication.WORKFLOW)
     + r"`\s*at\s*`([0-9a-f]{40})`"
 )
-_MAX_PUBLICATION_WORKFLOW_SHAS_PER_PR = 5
+_MAX_PUBLICATION_RUNS_PER_PR = 5
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
 PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 FAILING_CHECK_CONCLUSIONS = frozenset(
@@ -456,8 +462,8 @@ class PullRequestSnapshot:
     check_runs: tuple[Mapping[str, Any], ...] = ()
     commit_statuses: tuple[Mapping[str, Any], ...] = ()
     comments: tuple[Mapping[str, Any], ...] = ()
-    publication_check_runs: tuple[Mapping[str, Any], ...] = ()
     publication_runs: Mapping[int, Mapping[str, Any]] = field(default_factory=dict)
+    actions_read_enabled: bool = False
     owner_approved: bool = False
 
 
@@ -606,127 +612,72 @@ def _parse_publication_comment_binding(
     return value, run_id, comment_id, workflow_head_sha
 
 
-def _check_run_matches_run_id(check_run: Mapping[str, Any], run_id: int) -> bool:
-    raw_run_id = check_run.get("run_id")
-    if type(raw_run_id) is int and raw_run_id == run_id:
-        return True
-    pattern = re.compile(rf"/actions/runs/{run_id}(?:/|$)")
-    for field_name in ("details_url", "html_url"):
-        url = str(check_run.get(field_name) or "")
-        if url and pattern.search(url):
-            return True
-    return False
-
-
-def _check_run_attests_publication(
-    check_run: Mapping[str, Any],
-    *,
-    value: Mapping[str, Any],
-    run_id: int,
-    comment_id: int,
-    workflow_head_sha: str,
-    default_branch: str,
-) -> bool:
-    """Return True iff ``check_run`` is a completed-success receipt strictly attesting ``run_id``.
-
-    Fails closed whenever any required attestation identity field (``head_sha``,
-    ``app.slug``, ``workflow_name``, ``workflow_path``, or ``check_suite.head_branch``
-    against ``default_branch``) is absent or mismatches.
-    """
-
-    expected_receipt = audit_publication.receipt_name(value, comment_id)
-    if str(check_run.get("name") or "") != expected_receipt:
-        return False
-    if str(check_run.get("status") or "").lower() != "completed":
-        return False
-    if str(check_run.get("conclusion") or "").lower() != "success":
-        return False
-    if not _check_run_matches_run_id(check_run, run_id):
-        return False
-
-    cr_sha = str(check_run.get("head_sha") or "").strip().lower()
-    if not cr_sha or cr_sha != workflow_head_sha.lower():
-        return False
-
-    app_obj = check_run.get("app")
-    if not isinstance(app_obj, Mapping):
-        return False
-    if str(app_obj.get("slug") or "").strip().lower() != "github-actions":
-        return False
-
-    suite = check_run.get("check_suite")
-    if not isinstance(suite, Mapping):
-        return False
-
-    wf_name = check_run.get("workflow_name")
-    if wf_name is None:
-        wf_name = suite.get("workflow_name")
-    if str(wf_name or "") != audit_publication.WORKFLOW_NAME:
-        return False
-
-    wf_path = check_run.get("workflow_path")
-    if wf_path is None:
-        wf_path = suite.get("workflow_path")
-    if str(wf_path or "") != audit_publication.WORKFLOW:
-        return False
-
-    if not default_branch:
-        return False
-    suite_branch = suite.get("head_branch")
-    if str(suite_branch or "") != default_branch:
-        return False
-
-    return True
-
-
 def _is_publication_comment_attested(
     snapshot: PullRequestSnapshot,
     *,
     body: str,
-    value: Mapping[str, Any],
     run_id: int,
     comment_id: int,
-    workflow_head_sha: str,
 ) -> bool:
-    """Verify completed-success publication workflow attestation for a publication comment.
+    """Verify completed-success publication workflow attestation via real Actions run data.
 
-    Mirrors ``audit_publication.attested()`` (fail-closed): a raw comment whose
-    publication workflow failed, is still running, or lacks a matching
-    completed-success receipt job is NEVER accepted as authoritative.
+    Mirrors ``audit_publication.attested()`` (fail-closed): requires real workflow
+    run + jobs provenance fetched from ``GET /actions/runs/{run_id}`` and
+    ``/actions/runs/{run_id}/jobs`` (enabled via optional ``actions: read``).
+    A raw comment whose publication workflow failed, is still running, lacks a
+    matching completed-success receipt job, or was collected with
+    ``actions_read_enabled=False`` is NEVER accepted as authoritative.
     """
 
-    if run_id in snapshot.publication_runs:
-        run = snapshot.publication_runs[run_id]
-        if not isinstance(run, Mapping) or run.get("id") != run_id:
-            return False
-        run_repo_name = str((run.get("repository") or {}).get("full_name") or snapshot.repo)
-        if run_repo_name.lower() != snapshot.repo.lower():
-            return False
-        repository = {
-            "id": snapshot.repo_id,
-            "full_name": run_repo_name,
-            "default_branch": snapshot.default_branch,
-        }
-        return bool(
-            audit_publication.attested(
-                body=body,
-                comment_id=comment_id,
-                repo=run_repo_name,
-                issue_number=snapshot.pr_number,
-                head_sha=snapshot.head_sha.lower(),
-                run=dict(run),
-                repository=repository,
-            )
-        )
-
-    for check_run in (*snapshot.check_runs, *snapshot.publication_check_runs):
-        if _check_run_attests_publication(
-            check_run,
-            value=value,
-            run_id=run_id,
+    run = snapshot.publication_runs.get(run_id)
+    if not isinstance(run, Mapping) or run.get("id") != run_id:
+        return False
+    run_repo_name = str((run.get("repository") or {}).get("full_name") or snapshot.repo)
+    if run_repo_name.lower() != snapshot.repo.lower():
+        return False
+    repository = {
+        "id": snapshot.repo_id,
+        "full_name": run_repo_name,
+        "default_branch": snapshot.default_branch,
+    }
+    return bool(
+        audit_publication.attested(
+            body=body,
             comment_id=comment_id,
-            workflow_head_sha=workflow_head_sha,
-            default_branch=snapshot.default_branch,
+            repo=run_repo_name,
+            issue_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha.lower(),
+            run=dict(run),
+            repository=repository,
+        )
+    )
+
+
+def _has_unattested_publication_comment_without_actions_read(
+    snapshot: PullRequestSnapshot,
+    *,
+    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
+) -> bool:
+    """Return True if a canonical publication comment exists for HEAD while actions:read is off."""
+
+    if snapshot.actions_read_enabled or snapshot.publication_runs:
+        return False
+    trusted_lower = {author.lower() for author in trusted_audit_authors}
+    if "github-actions[bot]" not in trusted_lower:
+        return False
+    target_sha = snapshot.head_sha.lower()
+    for comment in snapshot.comments:
+        author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
+        if author != "github-actions[bot]":
+            continue
+        if (
+            _parse_publication_comment_binding(
+                comment,
+                repo_id=snapshot.repo_id,
+                pr_number=snapshot.pr_number,
+                head_sha=target_sha,
+            )
+            is not None
         ):
             return True
     return False
@@ -833,6 +784,18 @@ def extract_exact_head_audit_verdicts(
     pr_author_lower = str(snapshot.author or "").strip().lower()
     trusted_creators_lower = frozenset(c.strip().lower() for c in trusted_audit_creators if c)
     trusted_app_slugs_lower = frozenset(s.strip().lower() for s in trusted_audit_app_slugs if s)
+    forbidden_slugs = sorted(trusted_app_slugs_lower & FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS)
+    if forbidden_slugs:
+        raise ValueError(
+            "trusted_audit_app_slugs cannot include forbidden workflow app slug(s): "
+            f"{', '.join(forbidden_slugs)}"
+        )
+    forbidden_creators = sorted(trusted_creators_lower & FORBIDDEN_TRUSTED_AUDIT_CREATORS)
+    if forbidden_creators:
+        raise ValueError(
+            "trusted_audit_creators cannot include forbidden workflow creator(s): "
+            f"{', '.join(forbidden_creators)}"
+        )
     verdicts: dict[str, str] = {}
 
     # 1. Authenticated exact-HEAD commit statuses (newest trusted status first).
@@ -925,15 +888,13 @@ def extract_exact_head_audit_verdicts(
         )
         if parsed is None:
             continue
-        marker, run_id, comment_id, workflow_head_sha = parsed
+        marker, run_id, comment_id, _workflow_head_sha = parsed
         body = str(comment.get("body") or "")
         if not _is_publication_comment_attested(
             snapshot,
             body=body,
-            value=marker,
             run_id=run_id,
             comment_id=comment_id,
-            workflow_head_sha=workflow_head_sha,
         ):
             continue
         lane = _normalize_audit_lane(str(marker.get("lane") or ""))
@@ -1104,6 +1065,11 @@ def default_metadata_gate_evaluator(
     }
     independent_passed = sorted(lane for lane in exact_head_passed if lane not in builder_lanes)
 
+    unattested_without_actions_read = _has_unattested_publication_comment_without_actions_read(
+        snapshot,
+        trusted_audit_authors=trusted_audit_authors,
+    )
+
     if needed_lanes:
         missing = [
             lane
@@ -1111,6 +1077,21 @@ def default_metadata_gate_evaluator(
             if lane not in builder_lanes and lane not in exact_head_passed
         ]
         if missing:
+            if unattested_without_actions_read:
+                return GateVerdict(
+                    repo=snapshot.repo,
+                    pr_number=snapshot.pr_number,
+                    head_sha=snapshot.head_sha,
+                    state="pending",
+                    description=(
+                        f"Publication comment on {snapshot.head_sha[:7]} is unattested "
+                        f"(actions:read disabled); enable --actions-read or use a reviewer App."
+                    )[:140],
+                    reasons=(
+                        "unattested_publication_comment_actions_read_disabled",
+                        "audit_pending",
+                    ),
+                )
             return GateVerdict(
                 repo=snapshot.repo,
                 pr_number=snapshot.pr_number,
@@ -1124,6 +1105,21 @@ def default_metadata_gate_evaluator(
             )
 
     if not independent_passed:
+        if unattested_without_actions_read:
+            return GateVerdict(
+                repo=snapshot.repo,
+                pr_number=snapshot.pr_number,
+                head_sha=snapshot.head_sha,
+                state="pending",
+                description=(
+                    f"Publication comment on {snapshot.head_sha[:7]} is unattested "
+                    f"(actions:read disabled); enable --actions-read or use a reviewer App."
+                )[:140],
+                reasons=(
+                    "unattested_publication_comment_actions_read_disabled",
+                    "independent_review_required",
+                ),
+            )
         return GateVerdict(
             repo=snapshot.repo,
             pr_number=snapshot.pr_number,
@@ -1810,12 +1806,12 @@ class Reconciler:
         if self._fetch_comments_metadata:
             comments = tuple(self._client.list_issue_comments(slug, pr_number))
 
-        publication_check_runs_list: list[Mapping[str, Any]] = []
-        if comments and repo_id is not None:
+        publication_runs: dict[int, Mapping[str, Any]] = {}
+        if self._client.actions_read_enabled and comments and repo_id is not None:
             # GitHub returns issue comments oldest-first; collect parsed publication
-            # candidates and prioritize the most recent distinct workflow SHAs first
+            # candidates and prioritize the most recent distinct workflow run_ids first
             # before applying the bounded per-PR fetch cap.
-            pub_candidates: list[tuple[tuple[int, int, int], str]] = []
+            pub_candidates: list[tuple[tuple[int, int, int], int]] = []
             for idx in range(len(comments) - 1, -1, -1):
                 comment = comments[idx]
                 author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
@@ -1829,21 +1825,19 @@ class Reconciler:
                 )
                 if parsed is None:
                     continue
-                marker, _run_id, comment_id, wf_sha = parsed
+                marker, run_id, comment_id, _wf_sha = parsed
                 created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
-                pub_candidates.append(((created_at, comment_id, idx), wf_sha))
+                pub_candidates.append(((created_at, comment_id, idx), run_id))
 
             pub_candidates.sort(key=lambda item: item[0], reverse=True)
-            seen_wf_shas: set[str] = {head_sha}
-            fetched_wf_count = 0
-            for _sort_key, wf_sha in pub_candidates:
-                if wf_sha in seen_wf_shas or fetched_wf_count >= _MAX_PUBLICATION_WORKFLOW_SHAS_PER_PR:
+            seen_run_ids: set[int] = set()
+            for _sort_key, run_id in pub_candidates:
+                if run_id in seen_run_ids or len(seen_run_ids) >= _MAX_PUBLICATION_RUNS_PER_PR:
                     continue
-                seen_wf_shas.add(wf_sha)
-                fetched_wf_count += 1
+                seen_run_ids.add(run_id)
                 try:
-                    publication_check_runs_list.extend(
-                        self._client.list_check_runs(slug, wf_sha)
+                    publication_runs[run_id] = self._client.get_publication_workflow_run(
+                        slug, run_id
                     )
                 except GitHubAPIError as exc:
                     if exc.status == 404:
@@ -1867,7 +1861,8 @@ class Reconciler:
             check_runs=check_runs,
             commit_statuses=commit_statuses,
             comments=comments,
-            publication_check_runs=tuple(publication_check_runs_list),
+            publication_runs=publication_runs,
+            actions_read_enabled=self._client.actions_read_enabled,
         )
 
     def reconcile_pr(

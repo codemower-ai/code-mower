@@ -330,10 +330,16 @@ class GitHubAppClient:
         max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
         max_backoff_seconds: float = DEFAULT_MAX_BACKOFF_SECONDS,
         timeout_seconds: float = 30.0,
+        actions_read_enabled: bool | None = None,
     ) -> None:
         self._token_provider = token_provider
         self._allowlist = allowlist or token_provider.config.repository_allowlist
         self._profile = profile or token_provider.config.profile
+        self._actions_read_enabled = (
+            token_provider.config.allow_actions_read
+            if actions_read_enabled is None
+            else bool(actions_read_enabled)
+        )
         self._api_base_url = token_provider.config.api_base_url
         self._transport = transport or _default_api_transport
         self._clock = clock or time.time
@@ -360,6 +366,10 @@ class GitHubAppClient:
     @property
     def token_provider(self) -> InstallationTokenProvider:
         return self._token_provider
+
+    @property
+    def actions_read_enabled(self) -> bool:
+        return self._actions_read_enabled
 
     @property
     def backoff_events(self) -> tuple[dict[str, Any], ...]:
@@ -475,6 +485,31 @@ class GitHubAppClient:
             )
 
         if upper_method in {"GET", "HEAD"}:
+            if repo_subpath and repo_subpath[0] == "actions":
+                is_allowed_actions_run = (
+                    self._actions_read_enabled
+                    and upper_method == "GET"
+                    and (
+                        (
+                            len(repo_subpath) == 3
+                            and repo_subpath[1] == "runs"
+                            and repo_subpath[2].isdigit()
+                            and int(repo_subpath[2]) > 0
+                        )
+                        or (
+                            len(repo_subpath) == 4
+                            and repo_subpath[1] == "runs"
+                            and repo_subpath[2].isdigit()
+                            and int(repo_subpath[2]) > 0
+                            and repo_subpath[3] == "jobs"
+                        )
+                    )
+                )
+                if not is_allowed_actions_run:
+                    raise PermissionProfileError(
+                        f"GitHub Actions endpoint {path!r} requires explicit actions_read_enabled=True "
+                        "and is restricted to GET /actions/runs/{{run_id}}[/jobs]"
+                    )
             return
         if upper_method == "POST":
             is_commit_status = (
@@ -949,6 +984,89 @@ class GitHubAppClient:
                 f"issue comments listing exceeded max_pages={max_pages} pagination limit",
             )
         return comments
+
+    def get_workflow_run(
+        self,
+        repo: str,
+        run_id: int,
+    ) -> dict[str, Any]:
+        """Fetch real GitHub Actions workflow run provenance (requires actions_read_enabled=True)."""
+
+        if not self._actions_read_enabled:
+            raise PermissionProfileError(
+                "get_workflow_run requires actions_read_enabled=True (optional actions: read)"
+            )
+        if type(run_id) is not int or run_id <= 0:
+            raise ValueError(f"run_id must be a positive integer: {run_id!r}")
+        prefix = self._repo_prefix(repo)
+        path = f"{prefix}/actions/runs/{run_id}"
+        resp = self.request("GET", path)
+        if not isinstance(resp.payload, dict):
+            raise GitHubAPIError("GET", path, 502, "workflow run response was not a JSON object")
+        return resp.payload
+
+    def list_workflow_run_jobs(
+        self,
+        repo: str,
+        run_id: int,
+        *,
+        per_page: int = 100,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List jobs for a GitHub Actions workflow run (requires actions_read_enabled=True)."""
+
+        if not self._actions_read_enabled:
+            raise PermissionProfileError(
+                "list_workflow_run_jobs requires actions_read_enabled=True (optional actions: read)"
+            )
+        if type(run_id) is not int or run_id <= 0:
+            raise ValueError(f"run_id must be a positive integer: {run_id!r}")
+        prefix = self._repo_prefix(repo)
+        jobs: list[dict[str, Any]] = []
+        expected_total: int | None = None
+        reached_terminal_page = False
+        for page in range(1, max_pages + 1):
+            path = f"{prefix}/actions/runs/{run_id}/jobs?per_page={per_page}&page={page}"
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, dict) or not isinstance(resp.payload.get("jobs"), list):
+                raise GitHubAPIError("GET", path, 502, "workflow run jobs response missing jobs list")
+            total_count = resp.payload.get("total_count")
+            if type(total_count) is int and total_count >= 0:
+                expected_total = (
+                    total_count if expected_total is None else max(expected_total, total_count)
+                )
+            raw_jobs = resp.payload["jobs"]
+            jobs.extend(item for item in raw_jobs if isinstance(item, dict))
+            if resp.has_next_page or (expected_total is not None and len(jobs) < expected_total):
+                has_more = True
+            elif expected_total is not None and len(jobs) >= expected_total:
+                has_more = False
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(raw_jobs) >= per_page
+            if not has_more:
+                reached_terminal_page = True
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/actions/runs/{run_id}/jobs",
+                502,
+                f"workflow run jobs listing exceeded max_pages={max_pages} pagination limit",
+            )
+        return jobs
+
+    def get_publication_workflow_run(
+        self,
+        repo: str,
+        run_id: int,
+    ) -> dict[str, Any]:
+        """Fetch workflow run and jobs in the schema required by ``audit_publication.attested()``."""
+
+        run = dict(self.get_workflow_run(repo, run_id))
+        run["publication_jobs"] = self.list_workflow_run_jobs(repo, run_id)
+        return run
 
     def publish_commit_status_idempotent(
         self,
