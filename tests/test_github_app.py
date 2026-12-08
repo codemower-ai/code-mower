@@ -524,17 +524,42 @@ class AuthAndTokenLifecycleTests(unittest.TestCase):
             clock=clock,
         )
 
-        # Both rate-limit 403s raise transient GitHubAppRateLimitError without halting.
-        with self.assertRaises(GitHubAppRateLimitError):
+        # 1. Secondary rate-limit 403 with Retry-After: 5 sets a 5s cooldown without halting.
+        with self.assertRaises(GitHubAppRateLimitError) as rl1:
             provider.get_token()
+        self.assertEqual(rl1.exception.retry_after_seconds, 5.0)
         self.assertFalse(provider.is_halted)
         self.assertIsNone(provider.owner_action)
 
-        with self.assertRaises(GitHubAppRateLimitError):
+        # Immediate retry before 5s elapses fails fast with ZERO additional transport calls!
+        with self.assertRaises(GitHubAppRateLimitError) as rl1_defer:
             provider.get_token()
-        self.assertFalse(provider.is_halted)
+        self.assertEqual(rl1_defer.exception.retry_after_seconds, 5.0)
+        self.assertEqual(phase["step"], 1)
 
-        # Next attempt succeeds cleanly!
+        # 2. After 5s, rate-limit 403 WITHOUT Retry-After or X-RateLimit-Reset applies the
+        #    60s fallback cooldown and blocks immediate retries without halting.
+        clock.advance(5)
+        with self.assertRaises(GitHubAppRateLimitError) as rl2:
+            provider.get_token()
+        self.assertEqual(rl2.exception.retry_after_seconds, 60.0)
+        self.assertFalse(provider.is_halted)
+        self.assertEqual(phase["step"], 2)
+
+        # Immediate retry through GitHubAppClient also honors the 60s fallback cooldown!
+        client = GitHubAppClient(
+            provider,
+            transport=lambda *a: _json_response(200, []),
+            clock=clock,
+            sleep=clock.sleep,
+        )
+        with self.assertRaises(GitHubAppRateLimitError) as rl2_defer:
+            client.list_open_pulls("acme/widget")
+        self.assertEqual(rl2_defer.exception.retry_after_seconds, 60.0)
+        self.assertEqual(phase["step"], 2)
+
+        # 3. After 60s cooldown expires, token exchange succeeds cleanly!
+        clock.advance(60)
         token = provider.get_token()
         self.assertEqual(token.token, "ghs_recovered_after_rate_limit")
         self.assertFalse(provider.is_halted)
@@ -2535,6 +2560,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             base_ref="main",
             updated_at="2026-12-07T00:05:00Z",
             check_runs=(
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
                 {
                     "id": 100,
                     "name": "code-mower/audit/claude",
@@ -2577,6 +2603,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             base_ref="main",
             updated_at="2026-12-07T00:05:00Z",
             check_runs=(
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
                 {
                     "id": 100,
                     "name": "code-mower/audit/claude",
@@ -2619,6 +2646,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             base_ref="main",
             updated_at="2026-12-07T00:06:00Z",
             check_runs=(
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
                 {
                     "id": 100,
                     "name": "code-mower/audit/claude",
@@ -2645,6 +2673,121 @@ class ReconciliationFixturesTests(unittest.TestCase):
             rerun_completed, trusted_audit_app_slugs=opt_in_apps
         )
         self.assertEqual(verdict_done.state, "success")
+
+    def test_affirmative_ci_evidence_required_rejects_zero_ci_and_unknown_conclusions(
+        self,
+    ) -> None:
+        wf_sha = "d" * 40
+        value = {
+            "schema": audit_publication.SCHEMA,
+            "repository_id": 101,
+            "pr_number": 88,
+            "head_sha_start": SHA_A,
+            "head_sha_end": SHA_A,
+            "lane": "claude",
+            "verdict": "PASS",
+            "created_at": 1_770_000_010,
+            "source_run_id": 7001,
+            "source_run_attempt": 1,
+            "source_job_id": 7002,
+        }
+        comment = {
+            "id": 880,
+            "user": {"login": "github-actions[bot]"},
+            "body": audit_publication.render(value, {"id": 9880, "head_sha": wf_sha}, 880),
+        }
+        receipt = {
+            "id": 9881,
+            "name": audit_publication.receipt_name(value, 880),
+            "head_sha": wf_sha,
+            "status": "completed",
+            "conclusion": "success",
+            "details_url": "https://github.com/acme/widget/actions/runs/9880/job/9881",
+            "app": {"slug": "github-actions"},
+            "workflow_name": audit_publication.WORKFLOW_NAME,
+            "workflow_path": audit_publication.WORKFLOW,
+            "check_suite": {"head_branch": "main"},
+        }
+
+        # 1. Zero non-gate/non-audit CI checks -> MUST stay pending even with attested audit PASS!
+        no_ci = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=88,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "needs-claude-audit"),
+            head_ref="feat/no-ci",
+            base_ref="main",
+            updated_at="2026-12-07T00:00:00Z",
+            default_branch="main",
+            check_runs=(),
+            commit_statuses=(),
+            comments=(comment,),
+            publication_check_runs=(receipt,),
+        )
+        verdict_no_ci = default_metadata_gate_evaluator(no_ci)
+        self.assertEqual(verdict_no_ci.state, "pending")
+        self.assertEqual(verdict_no_ci.reasons, ("ci_missing",))
+        self.assertIn("affirmative CI", verdict_no_ci.description)
+
+        # 2. Unknown/unrecognized conclusion (e.g. "stale" / "mystery") -> MUST stay pending!
+        for unknown_conclusion in ("stale", "unrecognized_state", ""):
+            unknown_ci = PullRequestSnapshot(
+                repo="acme/widget",
+                repo_id=101,
+                pr_number=88,
+                head_sha=SHA_A,
+                state="open",
+                draft=False,
+                author="dev",
+                labels=("builder:codex", "needs-claude-audit"),
+                head_ref="feat/unknown-ci",
+                base_ref="main",
+                updated_at="2026-12-07T00:00:00Z",
+                default_branch="main",
+                check_runs=(
+                    {
+                        "name": "ci/unit",
+                        "status": "completed",
+                        "conclusion": unknown_conclusion,
+                    },
+                ),
+                comments=(comment,),
+                publication_check_runs=(receipt,),
+            )
+            verdict_unknown = default_metadata_gate_evaluator(unknown_ci)
+            self.assertEqual(verdict_unknown.state, "pending")
+            self.assertEqual(verdict_unknown.reasons, ("ci_pending",))
+
+        # 3. Affirmative passing conclusions ("success", "neutral", "skipped") pass cleanly!
+        for ok_conclusion in ("success", "neutral", "skipped"):
+            ok_ci = PullRequestSnapshot(
+                repo="acme/widget",
+                repo_id=101,
+                pr_number=88,
+                head_sha=SHA_A,
+                state="open",
+                draft=False,
+                author="dev",
+                labels=("builder:codex", "needs-claude-audit"),
+                head_ref="feat/ok-ci",
+                base_ref="main",
+                updated_at="2026-12-07T00:00:00Z",
+                default_branch="main",
+                check_runs=(
+                    {
+                        "name": "ci/unit",
+                        "status": "completed",
+                        "conclusion": ok_conclusion,
+                    },
+                ),
+                comments=(comment,),
+                publication_check_runs=(receipt,),
+            )
+            self.assertEqual(default_metadata_gate_evaluator(ok_ci).state, "success")
 
     def test_commit_statuses_included_in_ci_verdict_latest_per_context(self) -> None:
         opt_in_creators = ("dedicated-audit-bot[bot]",)

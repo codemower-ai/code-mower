@@ -41,6 +41,7 @@ MAX_JWT_TTL_SECONDS = 600
 DEFAULT_JWT_TTL_SECONDS = 540
 DEFAULT_JWT_CLOCK_SKEW_SECONDS = 60
 DEFAULT_REFRESH_SKEW_SECONDS = 300
+DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS = 60.0
 MAX_PRIVATE_KEY_BYTES = 32_768
 MAX_AUTH_RESPONSE_BYTES = 1_048_576
 
@@ -614,12 +615,14 @@ class InstallationTokenProvider:
         self._transport = transport or default_http_transport
         self._signer = signer
         self._clock = clock or time.time
+        self._monotonic = clock if clock is not None else time.monotonic
         self._timeout_seconds = timeout_seconds
         self._lock = threading.Lock()
         self._cached: InstallationToken | None = None
         self._halted: bool = False
         self._owner_action: OwnerActionDiagnostic | None = None
         self._token_refresh_count: int = 0
+        self._rate_limit_until: float | None = None
 
     @property
     def config(self) -> GitHubAppConfig:
@@ -752,6 +755,7 @@ class InstallationTokenProvider:
             self._halted = False
             self._owner_action = None
             self._cached = None
+            self._rate_limit_until = None
 
     def get_token(self, *, force_refresh: bool = False) -> InstallationToken:
         """Return a valid cached installation token or mint and exchange a fresh one."""
@@ -771,6 +775,18 @@ class InstallationTokenProvider:
                 )
             ):
                 return self._cached
+
+            now_mono = self._monotonic()
+            if self._rate_limit_until is not None:
+                remaining = self._rate_limit_until - now_mono
+                if remaining > 0:
+                    raise GitHubAppRateLimitError(
+                        f"installation token exchange deferred by active rate-limit cooldown "
+                        f"({remaining:.1f}s remaining)",
+                        http_status=429,
+                        retry_after_seconds=remaining,
+                    )
+                self._rate_limit_until = None
 
             app_jwt = mint_app_jwt(
                 self._config.app_id,
@@ -810,6 +826,11 @@ class InstallationTokenProvider:
                     response.headers,
                     now=self._clock(),
                 )
+                if retry_after is None or retry_after <= 0:
+                    retry_after = DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
+                candidate_until = self._monotonic() + retry_after
+                if self._rate_limit_until is None or candidate_until > self._rate_limit_until:
+                    self._rate_limit_until = candidate_until
                 raise GitHubAppRateLimitError(
                     f"installation token exchange rate-limited with HTTP {response.status}",
                     http_status=response.status,

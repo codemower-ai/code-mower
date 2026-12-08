@@ -97,6 +97,7 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
 )
 _MAX_PUBLICATION_WORKFLOW_SHAS_PER_PR = 5
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
+PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 FAILING_CHECK_CONCLUSIONS = frozenset(
     {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
 )
@@ -867,6 +868,7 @@ def default_metadata_gate_evaluator(
 
     failing_checks: list[str] = []
     pending_checks: list[str] = []
+    passing_checks: list[str] = []
     target_sha = snapshot.head_sha.lower()
 
     for run in snapshot.check_runs:
@@ -882,10 +884,15 @@ def default_metadata_gate_evaluator(
             continue
         status = str(run.get("status") or "").lower()
         conclusion = str(run.get("conclusion") or "").lower()
-        if status in NON_TERMINAL_CHECK_STATUSES:
+        if status in NON_TERMINAL_CHECK_STATUSES or status != "completed":
             pending_checks.append(name or "check")
         elif conclusion in FAILING_CHECK_CONCLUSIONS:
             failing_checks.append(name or "check")
+        elif conclusion in PASSING_CHECK_CONCLUSIONS:
+            passing_checks.append(name or "check")
+        else:
+            # Fail closed on unrecognized/missing conclusions rather than treating as green.
+            pending_checks.append(name or "check")
 
     # Evaluate latest status per non-gate CI context in snapshot.commit_statuses.
     seen_ci_contexts: set[str] = set()
@@ -901,7 +908,9 @@ def default_metadata_gate_evaluator(
         state = str(st.get("state") or "").lower()
         if state in {"failure", "error"}:
             failing_checks.append(ctx or "status")
-        elif state == "pending":
+        elif state == "success":
+            passing_checks.append(ctx or "status")
+        else:
             pending_checks.append(ctx or "status")
 
     if failing_checks:
@@ -944,6 +953,16 @@ def default_metadata_gate_evaluator(
             state="failure",
             description=f"Audit blocked: {', '.join(details[:3])}",
             reasons=("audit_blocked",),
+        )
+
+    if not passing_checks:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=f"Waiting for affirmative CI evidence on {snapshot.head_sha[:7]}.",
+            reasons=("ci_missing",),
         )
 
     # Identify builder lanes for strict author exclusion.
