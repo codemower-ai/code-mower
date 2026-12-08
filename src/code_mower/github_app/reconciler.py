@@ -1531,7 +1531,9 @@ class Reconciler:
         )
         self._head_locks_guard = threading.Lock()
         self._head_locks: dict[tuple[str, str], _RefCountedLock] = {}
-        self._cached_open_pulls_by_repo: dict[str, tuple[Mapping[str, Any], ...]] = {}
+        self._repo_inventory_locks_guard = threading.Lock()
+        self._repo_inventory_locks: dict[str, threading.Lock] = {}
+        self._open_pulls_cache: dict[str, tuple[str, tuple[Mapping[str, Any], ...]]] = {}
         with self._checkpoint_lock:
             self._prune_checkpoint_bounds_locked()
             if self._checkpoint.etags:
@@ -1606,78 +1608,125 @@ class Reconciler:
                 if entry.waiters == 0 and self._head_locks.get(key) is entry:
                     del self._head_locks[key]
 
+    def _get_repo_inventory_lock(self, slug: str) -> threading.Lock:
+        with self._repo_inventory_locks_guard:
+            lock = self._repo_inventory_locks.get(slug)
+            if lock is None:
+                lock = threading.Lock()
+                self._repo_inventory_locks[slug] = lock
+            return lock
+
+    def _fetch_authoritative_open_pulls(
+        self,
+        slug: str,
+        *,
+        force: bool = False,
+        include_pr_number: int | None = None,
+    ) -> tuple[tuple[Mapping[str, Any], ...], bool, str | None]:
+        """Fetch or conditionally revalidate the single authoritative open-PR inventory.
+
+        Pairs each cached open-PR inventory strictly with its own ETag under a per-repo
+        lock, only reusing a cached inventory when its paired ETag is validated by
+        ``304 Not Modified``. On every ``200 OK`` refresh (from ``poll_once``,
+        commit-level webhooks, or shared-HEAD peer discovery), atomically updates both
+        the paired ``(etag, open_pulls)`` cache and ``checkpoint.open_prs_by_repo`` /
+        ``pr_heads`` / ``last_seen_updated_at``.
+        """
+
+        pulls_etag_path = self._client.open_pulls_etag_path(slug)
+        with self._get_repo_inventory_lock(slug):
+            cached_entry = self._open_pulls_cache.get(slug)
+            client_etag = self._client.get_cached_etag(pulls_etag_path)
+            has_paired_cache = (
+                cached_entry is not None
+                and bool(cached_entry[0])
+                and client_etag == cached_entry[0]
+            )
+            use_conditional = (not force) and has_paired_cache
+            pulls, not_modified, etag = self._client.list_open_pulls(
+                slug,
+                use_etag=use_conditional,
+                update_etag=True,
+            )
+            if not_modified and has_paired_cache and cached_entry is not None:
+                return cached_entry[1], True, etag or cached_entry[0]
+
+            if not_modified:
+                # Never pair a 304 response with a missing or mismatched inventory.
+                pulls, not_modified, etag = self._client.list_open_pulls(
+                    slug,
+                    use_etag=False,
+                    update_etag=True,
+                )
+
+            fresh_tuple = tuple(pulls)
+            cleaned_etag = str(etag or "").strip()
+            if cleaned_etag:
+                self._open_pulls_cache[slug] = (cleaned_etag, fresh_tuple)
+            else:
+                self._open_pulls_cache.pop(slug, None)
+
+            open_pr_numbers: list[int] = []
+            pr_heads: list[tuple[int, str]] = []
+            latest_updated = ""
+            for pr in fresh_tuple:
+                pr_num = pr.get("number")
+                if type(pr_num) is not int or pr_num <= 0:
+                    continue
+                open_pr_numbers.append(pr_num)
+                pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
+                if pr_head:
+                    pr_heads.append((pr_num, pr_head))
+                updated_at = str(pr.get("updated_at") or "")
+                if updated_at > latest_updated:
+                    latest_updated = updated_at
+            if include_pr_number is not None and include_pr_number > 0:
+                open_pr_numbers.append(include_pr_number)
+
+            with self._checkpoint_lock:
+                self._replace_repo_open_prs_locked(slug, open_pr_numbers)
+                for pr_num, pr_head in pr_heads:
+                    self._set_pr_head_locked(slug, pr_num, pr_head)
+                if latest_updated > self._checkpoint.last_seen_updated_at.get(slug, ""):
+                    self._checkpoint.last_seen_updated_at[slug] = latest_updated
+
+            return fresh_tuple, False, etag
+
     def _collect_live_shared_head_peer_verdicts(
         self,
         slug: str,
         primary_pr_number: int,
         head_sha: str,
-        *,
-        sweep_open_pulls: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[list[GateVerdict], list[str]]:
         """Resolve ALL live open peer PRs sharing ``head_sha`` and evaluate each freshly.
 
-        When ``sweep_open_pulls`` is supplied by an enclosing repository polling
-        sweep (or commit-level webhook fanout), reuses that sweep's open-PR
-        inventory instead of repeating a repository-wide ``list_open_pulls`` call
-        for every PR, while still fetching and revalidating every matching peer
-        PR live via ``get_pull_request``. Returns ``(peer_verdicts, incomplete_reasons)``
-        where any non-empty ``incomplete_reasons`` signals that peer discovery or
-        peer evaluation failed and callers MUST withhold ``success`` (fail closed).
+        Validates the single authoritative per-repo ``(etag, open_pulls)`` cache
+        via conditional GET (``304 Not Modified`` reuses the paired inventory at
+        zero rate-limit cost; ``200 OK`` refreshes both the cache and checkpoint
+        immediately), then fetches and revalidates every matching peer PR live
+        via ``get_pull_request``. Returns ``(peer_verdicts, incomplete_reasons)``
+        where any non-empty ``incomplete_reasons`` signals callers MUST withhold
+        ``success`` (fail closed).
         """
 
         target_sha = head_sha.lower()
-        with self._checkpoint_lock:
-            cached_inventory = (
-                tuple(sweep_open_pulls)
-                if sweep_open_pulls is not None
-                else self._cached_open_pulls_by_repo.get(slug)
-            )
-
-        # Always verify peer inventory freshness via conditional ETag GET inside the
-        # coordination lock before evaluating/publishing:
-        # - HTTP 304 Not Modified costs zero GitHub API rate-limit quota and reuses
-        #   cached_inventory without repaginating the repo.
-        # - HTTP 200 OK refreshes cached_inventory immediately whenever any PR was
-        #   created, closed, or retargeted since the sweep started.
         try:
-            fresh_pulls, not_modified, _ = self._client.list_open_pulls(
+            live_pulls, _, _ = self._fetch_authoritative_open_pulls(
                 slug,
-                use_etag=(cached_inventory is not None),
-                update_etag=True,
+                include_pr_number=primary_pr_number,
             )
         except (GitHubAPIError, GitHubAppRateLimitError) as exc:
             status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
             return [], [f"peer_discovery: HTTP {status_code}"]
 
-        if not_modified and cached_inventory is not None:
-            live_pulls: Sequence[Mapping[str, Any]] = cached_inventory
-            inventory_refreshed = False
-        else:
-            live_pulls = tuple(fresh_pulls)
-            inventory_refreshed = True
-            with self._checkpoint_lock:
-                self._cached_open_pulls_by_repo[slug] = tuple(live_pulls)
-
-        live_open_numbers: list[int] = []
-        live_heads: list[tuple[int, str]] = []
         peer_nums: list[int] = []
         for pr in live_pulls:
             pr_num = pr.get("number")
             if type(pr_num) is not int or pr_num <= 0:
                 continue
-            live_open_numbers.append(pr_num)
             pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
-            if pr_head:
-                live_heads.append((pr_num, pr_head))
             if pr_num != primary_pr_number and pr_head == target_sha:
                 peer_nums.append(pr_num)
-        if inventory_refreshed:
-            with self._checkpoint_lock:
-                self._replace_repo_open_prs_locked(
-                    slug, [*live_open_numbers, primary_pr_number]
-                )
-                for pr_num, pr_head in live_heads:
-                    self._set_pr_head_locked(slug, pr_num, pr_head)
 
         peer_verdicts: list[GateVerdict] = []
         incomplete_peers: list[str] = []
@@ -1931,7 +1980,7 @@ class Reconciler:
 
         # Commit-level webhook without PR number (e.g., status/workflow_run): find matching open PRs.
         try:
-            pulls, _, _ = self._client.list_open_pulls(slug, use_etag=False, update_etag=True)
+            pulls, _, _ = self._fetch_authoritative_open_pulls(slug)
         except (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError) as exc:
             return [
                 PrReconcileResult(
@@ -1944,8 +1993,6 @@ class Reconciler:
                     owner_action=exc.diagnostic,
                 )
             ]
-        with self._checkpoint_lock:
-            self._cached_open_pulls_by_repo[slug] = tuple(pulls)
 
         results: list[PrReconcileResult] = []
         for pr in pulls:
@@ -1963,7 +2010,6 @@ class Reconciler:
                     expected_head_sha=task.head_sha,
                     source=task.source,
                     delivery_id=task.delivery_id,
-                    sweep_open_pulls=pulls,
                 )
             )
         return results
@@ -2113,7 +2159,6 @@ class Reconciler:
         expected_head_sha: str | None = None,
         source: str = "poll",
         delivery_id: str | None = None,
-        sweep_open_pulls: Sequence[Mapping[str, Any]] | None = None,
     ) -> PrReconcileResult:
         """Deterministically evaluate live PR state under per-head coordination lock."""
 
@@ -2170,7 +2215,6 @@ class Reconciler:
         self._remember_open_pr(slug, pr_number)
         locked_head = live_head
         locked_repo_id = resolved_repo_id
-        active_sweep_pulls = sweep_open_pulls
 
         for _attempt in range(MAX_HEAD_RACE_RETRIES):
             coord_key: EvaluationKey = (
@@ -2179,13 +2223,11 @@ class Reconciler:
                 locked_head,
             )
             current_locked_head = locked_head
-            current_sweep_pulls = active_sweep_pulls
 
             def _evaluate_fresh_once(
                 expected_lock_head: str = current_locked_head,
                 expected_repo_id: int | None = locked_repo_id,
                 is_stale_expected: bool = stale_expected,
-                peer_inventory: Sequence[Mapping[str, Any]] | None = current_sweep_pulls,
             ) -> PrReconcileResult | _HeadMoved:
                 # Hold a SINGLE per-(repo, head_sha) coordination lock continuously across
                 # live PR + peer evaluation AND bounded commit-status publication.
@@ -2258,7 +2300,6 @@ class Reconciler:
                             slug,
                             pr_number,
                             snapshot.head_sha,
-                            sweep_open_pulls=peer_inventory,
                         )
                     )
                     if incomplete_peers:
@@ -2366,7 +2407,6 @@ class Reconciler:
             if isinstance(raw_result, _HeadMoved):
                 locked_head = raw_result.head_sha
                 locked_repo_id = raw_result.repo_id
-                active_sweep_pulls = None
                 stale_expected = bool(
                     expected_head_sha and locked_head and expected_head_sha.lower() != locked_head
                 )
@@ -2455,10 +2495,9 @@ class Reconciler:
                 break
 
             try:
-                pulls, not_modified, etag = self._client.list_open_pulls(
+                pulls, not_modified, etag = self._fetch_authoritative_open_pulls(
                     slug,
-                    use_etag=(not force),
-                    update_etag=True,
+                    force=force,
                 )
             except (
                 InstallationRevokedError,
@@ -2491,38 +2530,13 @@ class Reconciler:
                 )
                 continue
 
-            sweep_open_pulls: tuple[Mapping[str, Any], ...] | None = None
             with self._checkpoint_lock:
                 self._checkpoint.last_poll_at[slug] = _utc_iso(self._clock())
-                latest_updated = self._checkpoint.last_seen_updated_at.get(slug, "")
-
-                if not_modified:
-                    # Even on HTTP 304 for the PR listing, CI checks, commit statuses, and
-                    # audit comments on known open PRs may have changed without bumping the
-                    # PR list ETag — reconcile every cached open PR so missed webhooks converge.
-                    target_pr_numbers = list(self._checkpoint.open_prs_by_repo.get(slug, ()))
-                    cached_heads = {
-                        num: self._checkpoint.pr_heads.get(f"{slug}#{num}", "")
-                        for num in target_pr_numbers
-                    }
-                    if all(cached_heads.values()):
-                        sweep_open_pulls = tuple(
-                            {"number": num, "head": {"sha": sha}}
-                            for num, sha in cached_heads.items()
-                        )
-                else:
-                    target_pr_numbers = []
-                    for pr in pulls:
-                        pr_num = pr.get("number")
-                        if type(pr_num) is not int or pr_num <= 0:
-                            continue
-                        target_pr_numbers.append(pr_num)
-                        updated_at = str(pr.get("updated_at") or "")
-                        if updated_at > latest_updated:
-                            latest_updated = updated_at
-                    self._replace_repo_open_prs_locked(slug, target_pr_numbers)
-                    sweep_open_pulls = tuple(pulls)
-                    self._cached_open_pulls_by_repo[slug] = sweep_open_pulls
+                target_pr_numbers = [
+                    num
+                    for pr in pulls
+                    if type(num := pr.get("number")) is int and num > 0
+                ]
 
             pr_results: list[PrReconcileResult] = []
             halted_diag: OwnerActionDiagnostic | None = None
@@ -2533,7 +2547,6 @@ class Reconciler:
                         slug,
                         pr_num,
                         source="poll",
-                        sweep_open_pulls=sweep_open_pulls,
                     )
                 except (GitHubAPIError, GitHubAppRateLimitError) as exc:
                     # Isolate single-PR transient API errors so remaining PRs still converge.
@@ -2557,8 +2570,6 @@ class Reconciler:
                     break
 
             with self._checkpoint_lock:
-                if latest_updated:
-                    self._checkpoint.last_seen_updated_at[slug] = latest_updated
                 active_open_count = len(self._checkpoint.open_prs_by_repo.get(slug, ()))
             if halted_diag is not None:
                 repo_status = "halted"

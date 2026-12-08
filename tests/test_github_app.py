@@ -4644,6 +4644,146 @@ class ReconciliationFixturesTests(unittest.TestCase):
         res_owner_ok = reconciler.reconcile_pr("acme/widget", 75, source="poll")
         self.assertEqual(res_owner_ok.verdict.state, "success")
 
+    def test_authoritative_etag_cache_stays_paired_across_mid_sweep_200_then_304_and_commit_webhook(
+        self,
+    ) -> None:
+        # 1. Mid-sweep PR list change (200 refreshes inventory + ETag) followed by 304 on the next
+        #    PR in the SAME sweep MUST reuse the NEW inventory (discovering blocked peer PR #3 on
+        #    SHA_B), NEVER an older sweep snapshot!
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr("acme/widget", 1, head_sha=SHA_A, labels=("builder:codex",), etag='W/"v1"')
+        server.set_pr("acme/widget", 2, head_sha=SHA_B, labels=("builder:codex",), etag='W/"v1"')
+        for sha, cid in ((SHA_A, 931), (SHA_B, 932)):
+            server.set_checks(
+                "acme/widget",
+                sha,
+                [
+                    {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                    {
+                        "id": cid,
+                        "name": "code-mower/audit/claude",
+                        "head_sha": sha,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"slug": "dedicated-reviewer-app"},
+                    },
+                ],
+            )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        orig_get_pr = reconciler.client.get_pull_request
+        orig_list = reconciler.client.list_open_pulls
+        list_statuses: list[tuple[bool, str | None]] = []
+        injected = {"done": False}
+
+        def tracking_list(repo: str, **kw: Any) -> Any:
+            pulls, not_modified, etag = orig_list(repo, **kw)
+            list_statuses.append((not_modified, etag))
+            return pulls, not_modified, etag
+
+        def inject_pr3_during_pr1(repo: str, pr_number: int, **kw: Any) -> Any:
+            if pr_number == 1 and not injected["done"]:
+                injected["done"] = True
+                # Blocked PR #3 opens on SHA_B (PR #2's head!) while PR #1 is mid-evaluation!
+                server.set_pr(
+                    "acme/widget",
+                    3,
+                    head_sha=SHA_B,
+                    labels=("builder:codex", "claude-audit-blocked"),
+                    etag='W/"v2"',
+                )
+            return orig_get_pr(repo, pr_number, **kw)
+
+        reconciler.client.list_open_pulls = tracking_list  # type: ignore[method-assign]
+        reconciler.client.get_pull_request = inject_pr3_during_pr1  # type: ignore[method-assign]
+
+        sweep = reconciler.poll_once()
+        self.assertFalse(sweep.halted)
+        by_pr = {item.pr_number: item for item in sweep.repositories[0].pr_results}
+        self.assertEqual(by_pr[1].verdict.state, "success")
+        # PR #2's peer check got 304 on W/"v2" AND used the NEW W/"v2" inventory containing PR #3!
+        self.assertEqual(by_pr[2].verdict.state, "failure")
+        self.assertEqual(server.statuses[("acme/widget", SHA_B)][0]["state"], "failure")
+        # Sequence: initial 200 (v1), PR #1 peer check 200 (v2), PR #2 peer check 304 (v2)!
+        self.assertEqual(
+            list_statuses,
+            [(False, 'W/"v1"'), (False, 'W/"v2"'), (True, 'W/"v2"')],
+        )
+
+        # 2. Commit-level webhook refreshes open-PR inventory (seeing newly opened PR #4 on SHA_C)
+        #    -> synchronizes checkpoint.open_prs_by_repo -> subsequent poll_once receiving 304
+        #    evaluates newly opened PR #4!
+        server2 = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server2.set_pr("acme/widget", 1, head_sha=SHA_A, labels=("builder:codex",), etag='W/"w1"')
+        server2.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 941,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        rec2 = self._make_reconciler(
+            server2,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        sweep_init = rec2.poll_once()
+        self.assertEqual([r.pr_number for r in sweep_init.repositories[0].pr_results], [1])
+
+        # New PR #4 opens on SHA_C (bumping ETag to W/"w2"), then commit-level check_run arrives for SHA_A!
+        server2.set_pr("acme/widget", 4, head_sha=SHA_C, labels=("builder:codex",), etag='W/"w2"')
+        server2.set_checks(
+            "acme/widget",
+            SHA_C,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 944,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_C,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        webhook_body = json.dumps(
+            {
+                "action": "completed",
+                "repository": {"id": 101, "full_name": "acme/widget"},
+                "check_run": {"head_sha": SHA_A, "pull_requests": [{"number": 1}]},
+            }
+        ).encode("utf-8")
+        wh_res = rec2.handle_webhook(
+            self._signed_headers(webhook_body, delivery_id="deliv-sync-1", event_type="check_run"),
+            webhook_body,
+        )
+        self.assertEqual(wh_res.status, "dispatched")
+        # Commit-level webhook MUST have synchronized checkpoint.open_prs_by_repo to [1, 4]!
+        self.assertEqual(rec2.checkpoint.open_prs_by_repo["acme/widget"], [1, 4])
+
+        # Subsequent poll_once gets HTTP 304 on W/"w2" AND STILL reconciles newly opened PR #4!
+        sweep_after = rec2.poll_once()
+        self.assertTrue(sweep_after.repositories[0].not_modified)
+        reconciled_after = {r.pr_number: r for r in sweep_after.repositories[0].pr_results}
+        self.assertEqual(sorted(reconciled_after), [1, 4])
+        self.assertEqual(reconciled_after[4].status, "published")
+        self.assertEqual(reconciled_after[4].verdict.state, "success")
+        self.assertEqual(server2.statuses[("acme/widget", SHA_C)][0]["state"], "success")
+
     def test_poll_once_force_refreshes_and_clears_stale_etag_consistently(self) -> None:
         server = FakeGitHubServer(profile_name="shadow")
         server.set_pr("acme/widget", 1, head_sha=SHA_A, etag='W/"v1"')

@@ -730,6 +730,15 @@ class GitHubAppClient:
         owner, name = slug.split("/", 1)
         return f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
 
+    def open_pulls_etag_path(self, repo: str, *, per_page: int = 50) -> str:
+        """Canonical page-1 path key used for caching ``list_open_pulls`` ETags."""
+
+        prefix = self._repo_prefix(repo)
+        return (
+            f"{prefix}/pulls?state=open&sort=updated&direction=desc"
+            f"&per_page={per_page}&page=1"
+        )
+
     def list_open_pulls(
         self,
         repo: str,
