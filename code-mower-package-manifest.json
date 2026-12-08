@@ -384,6 +384,21 @@
     },
     {
       "kind": "doc",
+      "source": "docs/v162-qualification.md",
+      "target": "docs/v162-qualification.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v162-release-notes.md",
+      "target": "docs/v162-release-notes.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v162-release-runbook.md",
+      "target": "docs/v162-release-runbook.md"
+    },
+    {
+      "kind": "doc",
       "source": "docs/v2-strategy-synthesis.md",
       "target": "docs/v2-strategy-synthesis.md"
     },
@@ -2445,6 +2460,6 @@
     "module": "code_mower",
     "name": "code-mower",
     "source_layout": "src/code_mower",
-    "version": "1.6.1"
+    "version": "1.6.2"
   }
 }
