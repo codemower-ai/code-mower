@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import functools
 import inspect
 import math
+import threading
 import time
 from typing import Any
 
@@ -106,18 +107,6 @@ def _is_async_callable(fn: Callable[..., Any]) -> bool:
     return False
 
 
-async def _invoke_callback(fn: Callable[..., Any], *args: Any) -> Any:
-    """Run async callbacks on the event loop and isolate sync callbacks off-loop."""
-
-    if _is_async_callable(fn):
-        result = await fn(*args)
-    else:
-        result = await asyncio.to_thread(fn, *args)
-    if inspect.isawaitable(result):
-        return await result
-    return result
-
-
 @dataclass
 class _PromptTurnState:
     """Isolated per-turn mutable state so stale callbacks cannot leak across turns."""
@@ -178,6 +167,7 @@ class AcpClient:
         self._active_turn: _PromptTurnState | None = None
         self._start_lock = asyncio.Lock()
         self._prompt_in_flight = False
+        self._active_sync_callbacks: set[asyncio.Future[None]] = set()
         self._tainted = False
         self._taint_reason = ""
         self._closed = False
@@ -503,7 +493,7 @@ class AcpClient:
                                 else:
                                     dropped_retained_updates += 1
                                 if on_update is not None:
-                                    await _invoke_callback(on_update, event)
+                                    await self._invoke_callback(on_update, event)
                         finally:
                             self._update_queue.task_done()
                 except asyncio.CancelledError:
@@ -838,6 +828,11 @@ class AcpClient:
                         )
                         if not callbacks_settled:
                             cleanup_timed_out = True
+                    sync_callbacks_settled = await self._wait_for_sync_callbacks(
+                        timeout_s=max(0.0, cleanup_deadline - time.monotonic())
+                    )
+                    if not sync_callbacks_settled:
+                        cleanup_timed_out = True
                 except asyncio.CancelledError:
                     teardown_cancelled = True
                     cleanup_timed_out = True
@@ -908,6 +903,84 @@ class AcpClient:
                     uncertain_mutation=uncertain,
                     reconciliation_required=uncertain,
                 )
+
+    async def _run_sync_callback(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """Run a synchronous callback in a tracked daemon thread off the event loop."""
+
+        loop = asyncio.get_running_loop()
+        result_future: asyncio.Future[Any] = loop.create_future()
+        completion_future: asyncio.Future[None] = loop.create_future()
+        self._active_sync_callbacks.add(completion_future)
+
+        def _finish(ok: bool, payload: Any) -> None:
+            self._active_sync_callbacks.discard(completion_future)
+            if not completion_future.done():
+                completion_future.set_result(None)
+            if ok:
+                if not result_future.done():
+                    result_future.set_result(payload)
+                elif inspect.iscoroutine(payload):
+                    payload.close()
+            else:
+                if not result_future.done():
+                    result_future.set_exception(payload)
+
+        def _worker() -> None:
+            ok = False
+            payload: Any = None
+            try:
+                payload = fn(*args)
+                ok = True
+            except BaseException as exc:
+                payload = exc
+            try:
+                loop.call_soon_threadsafe(_finish, ok, payload)
+            except RuntimeError:
+                if ok and inspect.iscoroutine(payload):
+                    payload.close()
+
+        thread = threading.Thread(
+            target=_worker,
+            name="acp-sync-callback",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except BaseException:
+            self._active_sync_callbacks.discard(completion_future)
+            if not completion_future.done():
+                completion_future.set_result(None)
+            raise
+        return await result_future
+
+    async def _invoke_callback(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """Run async callbacks on the event loop and isolate sync callbacks off-loop."""
+
+        if _is_async_callable(fn):
+            result = await fn(*args)
+        else:
+            result = await self._run_sync_callback(fn, *args)
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    async def _wait_for_sync_callbacks(self, timeout_s: float) -> bool:
+        """Wait up to timeout_s for tracked synchronous callback threads to finish."""
+
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            pending_futures = [f for f in self._active_sync_callbacks if not f.done()]
+            if not pending_futures:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            _done, still_pending = await asyncio.wait(
+                pending_futures,
+                timeout=remaining,
+            )
+            if still_pending:
+                return False
 
     def _clear_update_queue(self) -> None:
         """Drain abandoned queued updates so they cannot leak into later prompts."""
@@ -1040,7 +1113,7 @@ class AcpClient:
                     f"Client method {method!r} is not authorized by Code Mower execution layer"
                 ),
             )
-        result = await _invoke_callback(handler, params)
+        result = await self._invoke_callback(handler, params)
         if not isinstance(result, Mapping):
             raise JsonRpcResponseError(
                 rpc_code=-32603,
@@ -1069,7 +1142,7 @@ class AcpClient:
             checkout_path=str(self.binding.checkout_path),
         )
         try:
-            decision = await _invoke_callback(self._permission_policy, request)
+            decision = await self._invoke_callback(self._permission_policy, request)
             if not isinstance(decision, AcpPermissionDecision):
                 decision = AcpPermissionDecision.pause_for_owner(
                     "permission policy returned invalid decision object"

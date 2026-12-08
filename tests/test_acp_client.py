@@ -264,6 +264,35 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.output_text, "Hello from ACP v1")
         self.assertIsNone(result.verdict)
 
+    def test_run_acp_prompt_does_not_hang_on_blocking_sync_on_update(self) -> None:
+        release = threading.Event()
+        entered = threading.Event()
+
+        def _blocking_sync(_ev) -> None:
+            entered.set()
+            release.wait(timeout=10.0)
+
+        limits = AcpClientLimits(run_timeout_s=0.2, cancel_timeout_s=0.2, kill_grace_s=0.15)
+        started = time.monotonic()
+        try:
+            with self.assertRaises(AcpTimeoutError) as ctx:
+                run_acp_prompt(
+                    _make_descriptor("valid"),
+                    self._binding("builder"),
+                    "Sync blocking callback",
+                    limits=limits,
+                    on_update=_blocking_sync,
+                )
+            elapsed = time.monotonic() - started
+            self.assertTrue(entered.is_set())
+            self.assertLess(elapsed, 2.5)
+            self.assertEqual(ctx.exception.stage, "prompt")
+            self.assertTrue(ctx.exception.detail.get("tainted"))
+            self.assertTrue(ctx.exception.detail.get("teardown_timed_out"))
+            self.assertTrue(ctx.exception.reconciliation_required)
+        finally:
+            release.set()
+
     async def test_unsupported_protocol_versions_fail_closed(self) -> None:
         for mode in (
             "unsupported_version_int",
@@ -1685,40 +1714,55 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
 
         def _blocking_sync_timeout(_ev) -> None:
             entered_timeout_cb.set()
-            release_timeout_cb.wait(timeout=5.0)
+            release_timeout_cb.wait(timeout=10.0)
 
-        limits = AcpClientLimits(run_timeout_s=0.25, cancel_timeout_s=0.3, kill_grace_s=0.2)
+        limits = AcpClientLimits(run_timeout_s=0.25, cancel_timeout_s=0.2, kill_grace_s=0.15)
         client_timeout = AcpClient(
             _make_descriptor("valid"),
             self._binding("builder"),
             limits=limits,
         )
+        await client_timeout.start()
+        session_timeout = await client_timeout.new_session()
         started = time.monotonic()
         try:
             with self.assertRaises(AcpTimeoutError) as timeout_ctx:
-                await client_timeout.run_once("slow sync", on_update=_blocking_sync_timeout)
+                await client_timeout.prompt(
+                    session_timeout,
+                    "slow sync",
+                    on_update=_blocking_sync_timeout,
+                )
             elapsed = time.monotonic() - started
             self.assertTrue(entered_timeout_cb.is_set())
             self.assertLess(elapsed, 2.0)
             self.assertEqual(timeout_ctx.exception.stage, "prompt")
             self.assertEqual(timeout_ctx.exception.detail.get("phase"), "update_consumer")
+            self.assertTrue(timeout_ctx.exception.detail.get("teardown_timed_out"))
+            self.assertTrue(timeout_ctx.exception.detail.get("tainted"))
             self.assertTrue(timeout_ctx.exception.reconciliation_required)
+            self.assertTrue(client_timeout._tainted)
+            with self.assertRaises(AcpTransportError) as reuse_ctx:
+                await client_timeout.prompt(session_timeout, "reused after sync timeout")
+            self.assertIn("non-reusable", str(reuse_ctx.exception))
         finally:
             release_timeout_cb.set()
+            await client_timeout.close()
 
         release_cancel_cb = threading.Event()
         entered_cancel_cb = threading.Event()
 
         def _blocking_sync_cancel(_ev) -> None:
             entered_cancel_cb.set()
-            release_cancel_cb.wait(timeout=5.0)
+            release_cancel_cb.wait(timeout=10.0)
 
         cancel_event = asyncio.Event()
         client_cancel = AcpClient(
             _make_descriptor("valid"),
             self._binding("reviewer"),
-            limits=AcpClientLimits(run_timeout_s=5.0, cancel_timeout_s=0.3, kill_grace_s=0.2),
+            limits=AcpClientLimits(run_timeout_s=5.0, cancel_timeout_s=0.2, kill_grace_s=0.15),
         )
+        await client_cancel.start()
+        session_cancel = await client_cancel.new_session()
 
         async def _trigger_cancel() -> None:
             deadline = time.monotonic() + 3.0
@@ -1729,8 +1773,9 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         canceller = asyncio.create_task(_trigger_cancel())
         started_cancel = time.monotonic()
         try:
-            with self.assertRaises(AcpCancelledError):
-                await client_cancel.run_once(
+            with self.assertRaises(AcpCancelledError) as cancel_ctx:
+                await client_cancel.prompt(
+                    session_cancel,
                     "cancel slow sync",
                     on_update=_blocking_sync_cancel,
                     cancel_event=cancel_event,
@@ -1738,9 +1783,19 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
             elapsed_cancel = time.monotonic() - started_cancel
             self.assertTrue(entered_cancel_cb.is_set())
             self.assertLess(elapsed_cancel, 2.0)
+            self.assertFalse(cancel_ctx.exception.quiesced)
+            self.assertTrue(cancel_ctx.exception.forced_kill)
+            self.assertTrue(cancel_ctx.exception.reconciliation_required)
+            self.assertTrue(cancel_ctx.exception.detail.get("teardown_timed_out"))
+            self.assertTrue(cancel_ctx.exception.detail.get("tainted"))
+            self.assertTrue(client_cancel._tainted)
+            with self.assertRaises(AcpTransportError) as reuse_cancel_ctx:
+                await client_cancel.prompt(session_cancel, "reused after sync cancel")
+            self.assertIn("non-reusable", str(reuse_cancel_ctx.exception))
         finally:
             release_cancel_cb.set()
             await canceller
+            await client_cancel.close()
 
     async def test_oversized_frame_is_rejected_with_or_without_newline(self) -> None:
         limits = AcpClientLimits(max_frame_bytes=512, startup_timeout_s=5.0, kill_grace_s=0.3)
