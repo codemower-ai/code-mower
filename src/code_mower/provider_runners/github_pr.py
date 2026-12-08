@@ -7,6 +7,7 @@ import json
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -72,6 +73,31 @@ def _gh_request(
 
 def fetch_pull_request(repo: str, pr_number: int, *, token: str) -> dict[str, Any]:
     return _gh_request("GET", f"/repos/{repo}/pulls/{pr_number}", token=token)
+
+
+def fetch_branch_head_sha(repo: str, branch: str, *, token: str) -> str | None:
+    """Return the live commit SHA for ``refs/heads/<branch>``, or ``None`` if unavailable."""
+    clean_branch = branch.strip()
+    segments = clean_branch.split("/")
+    if (
+        not clean_branch
+        or not token
+        or any(not part or part in {".", ".."} for part in segments)
+    ):
+        return None
+    encoded_branch = "/".join(urllib.parse.quote(part, safe="") for part in segments)
+    payload = _gh_request(
+        "GET",
+        f"/repos/{repo}/git/ref/heads/{encoded_branch}",
+        token=token,
+    )
+    if not isinstance(payload, dict) or payload.get("ref") != f"refs/heads/{clean_branch}":
+        return None
+    obj = payload.get("object")
+    if not isinstance(obj, dict) or obj.get("type") != "commit":
+        return None
+    sha = obj.get("sha")
+    return sha if isinstance(sha, str) else None
 
 
 def fetch_pull_request_diff(repo: str, pr_number: int, *, token: str) -> str:

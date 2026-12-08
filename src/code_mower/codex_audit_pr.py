@@ -88,7 +88,7 @@ import warnings
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 if __package__ in {None, "", "tools"}:
     try:
@@ -104,6 +104,7 @@ if __package__ in {None, "", "tools"}:
             bind_actions_run_comment_id,
             clip_text as _clip_text,
             edit_pr_comment,
+            fetch_branch_head_sha,
             fetch_issue_comments,
             fetch_pull_request,
             fetch_base_ref as _shared_fetch_base_ref,
@@ -144,6 +145,7 @@ if __package__ in {None, "", "tools"}:
             bind_actions_run_comment_id,
             clip_text as _clip_text,
             edit_pr_comment,
+            fetch_branch_head_sha,
             fetch_issue_comments,
             fetch_pull_request,
             fetch_base_ref as _shared_fetch_base_ref,
@@ -183,6 +185,7 @@ else:  # pragma: no cover - exercised after package extraction.
         create_temp_worktree as _shared_create_temp_worktree,
         edit_pr_comment,
         fetch_base_ref as _shared_fetch_base_ref,
+        fetch_branch_head_sha,
         fetch_issue_comments,
         fetch_pull_request,
         format_audit_comment_header as _format_audit_comment_header,
@@ -877,7 +880,14 @@ def _fetch_pr_head(
     _shared_fetch_pr_head(local_repo, pr_number)
 
 
-def _fetch_base_ref(local_repo: Path, base_ref: str) -> None:
+def _fetch_base_ref(
+    local_repo: Path,
+    base_ref: str,
+    *,
+    expected_base_sha: str | None = None,
+    expected_base_ref: str | None = None,
+    revalidate_base_sha: Callable[[], str | None] | None = None,
+) -> str | None:
     """Refresh the base ref (typically `origin/main`) so the codex review
     diff is against current upstream, not a stale local snapshot. Codex
     round 1 of #234 — P2: without this, a long-lived local checkout
@@ -887,9 +897,17 @@ def _fetch_base_ref(local_repo: Path, base_ref: str) -> None:
 
     `base_ref` is in the form passed to `codex review --base` — typically
     `origin/main`. We `git fetch origin main` (the remote branch part)
-    to update the corresponding tracking ref.
+    to update the corresponding tracking ref unless it already matches
+    the PR's exact base SHA locally (in which case the validated immutable
+    commit SHA is returned directly).
     """
-    _shared_fetch_base_ref(local_repo, base_ref)
+    return _shared_fetch_base_ref(
+        local_repo,
+        base_ref,
+        expected_base_sha=expected_base_sha,
+        expected_base_ref=expected_base_ref,
+        revalidate_base_sha=revalidate_base_sha,
+    )
 
 
 def _pinned_base_revision(local_repo: Path, base_ref: str) -> str:
@@ -2075,17 +2093,34 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
     # Ensure both the PR head AND the base ref are locally fetched
     # before running the review. Stale base = wrong diff = wrong review.
     _fetch_pr_head(local_repo, pr_number, head_sha_start)
-    _fetch_base_ref(local_repo, config.base_ref)
+    pr_base = pr_meta.get("base") if isinstance(pr_meta.get("base"), dict) else {}
+    pr_base_ref = pr_base.get("ref") or ""
+    validated_base_sha = _fetch_base_ref(
+        local_repo,
+        config.base_ref,
+        expected_base_sha=pr_base.get("sha"),
+        expected_base_ref=pr_base_ref,
+        revalidate_base_sha=(
+            (lambda: fetch_branch_head_sha(repo, pr_base_ref, token=config.github_token))
+            if isinstance(pr_base_ref, str) and pr_base_ref.strip()
+            else None
+        ),
+    )
     # Pin the fetched snapshot onto the config itself. `base_ref` was a mutable
     # name until here, and everything below reads it -- the rendered posture, the
     # trusted-ref lookups, the review context diagnostics and the review's own
     # `--base`. Carrying the SHA instead means they all describe the one revision
-    # this audit fetched, even if the tracking ref moves later in the run. A ref
+    # this audit fetched, even if the tracking ref moves later in the run. When
+    # `_fetch_base_ref` skipped a redundant fetch, pin its validated immutable
+    # commit SHA directly without re-reading the mutable tracking ref. A ref
     # that will not resolve keeps its name, so an unavailable base stays
     # unavailable rather than being quietly replaced by something that resolves.
-    config = replace(
-        config, base_ref=_pinned_base_revision(local_repo, config.base_ref)
+    pinned_base = (
+        validated_base_sha
+        if isinstance(validated_base_sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", validated_base_sha)
+        else _pinned_base_revision(local_repo, config.base_ref)
     )
+    config = replace(config, base_ref=pinned_base)
     # The base is now the revision this review compares against, so the posture
     # the comment renders is resolved here rather than before the fetch.
     config = _resolve_fetched_authority(config, local_repo, config.base_ref)
