@@ -111,6 +111,9 @@ documents:
   subject: install-rehearsal
 - path: docs/friendly-user-rollout-v05.md
   status: supporting
+- path: docs/github-app-setup.md
+  status: canonical
+  subject: github-app
 - path: docs/github-setup.md
   status: supporting
 - path: docs/graphify-evaluation.md

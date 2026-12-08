@@ -154,6 +154,11 @@
     },
     {
       "kind": "doc",
+      "source": "docs/github-app-setup.md",
+      "target": "docs/github-app-setup.md"
+    },
+    {
+      "kind": "doc",
       "source": "docs/github-setup.md",
       "target": "docs/github-setup.md"
     },
@@ -1346,6 +1351,51 @@
       "kind": "core",
       "source": "src/code_mower/git_identity.py",
       "target": "src/code_mower/git_identity.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/github_app/__init__.py",
+      "target": "src/code_mower/github_app/__init__.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/github_app/__main__.py",
+      "target": "src/code_mower/github_app/__main__.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/github_app/auth.py",
+      "target": "src/code_mower/github_app/auth.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/github_app/cli.py",
+      "target": "src/code_mower/github_app/cli.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/github_app/client.py",
+      "target": "src/code_mower/github_app/client.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/github_app/dispatcher.py",
+      "target": "src/code_mower/github_app/dispatcher.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/github_app/profiles.py",
+      "target": "src/code_mower/github_app/profiles.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/github_app/reconciler.py",
+      "target": "src/code_mower/github_app/reconciler.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/github_app/webhook.py",
+      "target": "src/code_mower/github_app/webhook.py"
     },
     {
       "kind": "core",

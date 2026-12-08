@@ -531,6 +531,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "doctor",
                 "gemini-cli",
                 "gate-health",
+                "github-app",
                 "grok-build",
                 "hermes-cli",
                 "init",

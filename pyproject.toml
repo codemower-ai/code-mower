@@ -30,6 +30,7 @@ Changelog = "https://github.com/codemower-ai/code-mower/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 coworker = ["mcp>=2.2.0,<2.4", "httpx2>=2.12,<3", "PyJWT[crypto]>=2.10,<3", "keyring>=25,<26"]
+github-app = ["cryptography>=43.0"]
 test = [
     "build>=1.2",
     "pytest>=8.0",
@@ -64,6 +65,7 @@ where = ["src"]
     "docs/v162-qualification.md",
     "docs/v162-release-runbook.md",
     "docs/operator-contract-v1.md",
+    "docs/github-app-setup.md",
     "docs/slack-setup.md",
     "docs/graphify-setup.md",
 ]

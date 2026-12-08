@@ -1,0 +1,447 @@
+"""CLI and resident HTTP webhook + polling server for the Code Mower GitHub App.
+
+Entrypoints:
+- ``code-mower github-app reconcile --once``: deterministic single-shot polling
+  reconciliation sweep (DB-free, ephemeral, zero disk persistence by default).
+- ``code-mower github-app serve``: resident HTTP webhook receiver (``/webhook``,
+  ``/healthz``) paired with mandatory periodic polling reconciliation.
+- ``code-mower github-app profile-check``: inspect least-privilege profile
+  permissions and ADR #1146 DB-free addendum metadata.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+from collections.abc import Mapping, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from .auth import (
+    DEFAULT_API_BASE_URL,
+    GitHubAppAuthError,
+    GitHubAppConfig,
+    InstallationTokenProvider,
+    RepositoryAllowlist,
+    RepositoryNotAllowedError,
+)
+from .client import GitHubAppClient
+from .dispatcher import HttpCallbackTaskDispatcher, TaskDispatcher
+from .profiles import (
+    DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
+    PermissionProfileError,
+    get_profile,
+)
+from .reconciler import ReconciliationCheckpoint, Reconciler
+from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerificationError
+
+ENV_APP_ID = "CODE_MOWER_GITHUB_APP_ID"
+ENV_INSTALLATION_ID = "CODE_MOWER_GITHUB_APP_INSTALLATION_ID"
+ENV_PRIVATE_KEY = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY"
+ENV_PRIVATE_KEY_FILE = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE"
+ENV_WEBHOOK_SIGNING_KEY = "CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET"
+ENV_PROFILE = "CODE_MOWER_GITHUB_APP_PROFILE"
+ENV_REPO_ALLOWLIST = "CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST"
+ENV_API_BASE_URL = "CODE_MOWER_GITHUB_APP_API_BASE_URL"
+ENV_POLL_INTERVAL = "CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS"
+ENV_CALLBACK_URL = "CODE_MOWER_GITHUB_APP_CALLBACK_URL"
+
+
+def _load_private_key_pem(
+    *,
+    env: Mapping[str, str],
+    private_key_file: str | None = None,
+) -> str:
+    file_path = private_key_file or env.get(ENV_PRIVATE_KEY_FILE, "").strip()
+    if file_path:
+        try:
+            return Path(file_path).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            raise GitHubAppAuthError(
+                f"unable to read GitHub App private key file: {file_path}"
+            ) from exc
+    inline = env.get(ENV_PRIVATE_KEY, "")
+    if inline.strip():
+        return inline
+    raise GitHubAppAuthError(
+        f"missing GitHub App private key; set {ENV_PRIVATE_KEY} or {ENV_PRIVATE_KEY_FILE}"
+    )
+
+
+def build_config_from_env(
+    *,
+    env: Mapping[str, str] | None = None,
+    app_id: str | None = None,
+    installation_id: int | None = None,
+    private_key_file: str | None = None,
+    profile_name: str | None = None,
+    repo_allowlist_csv: str | None = None,
+    api_base_url: str | None = None,
+    allow_checks_write: bool = False,
+) -> GitHubAppConfig:
+    """Build a validated GitHubAppConfig without reading any personal user PAT."""
+
+    source = env if env is not None else os.environ
+    resolved_app_id = (app_id or source.get(ENV_APP_ID, "")).strip()
+    if not resolved_app_id:
+        raise GitHubAppAuthError(f"missing GitHub App ID; set {ENV_APP_ID} or pass --app-id")
+
+    if installation_id is not None:
+        resolved_install_id = installation_id
+    else:
+        raw_install = source.get(ENV_INSTALLATION_ID, "").strip()
+        try:
+            resolved_install_id = int(raw_install)
+        except ValueError as exc:
+            raise GitHubAppAuthError(
+                f"invalid or missing {ENV_INSTALLATION_ID}; expected a positive integer"
+            ) from exc
+
+    resolved_profile_name = (profile_name or source.get(ENV_PROFILE, "shadow")).strip()
+    profile = get_profile(resolved_profile_name)
+
+    raw_allowlist = (
+        repo_allowlist_csv
+        if repo_allowlist_csv is not None
+        else source.get(ENV_REPO_ALLOWLIST, "")
+    )
+    allowlist = RepositoryAllowlist.from_csv(raw_allowlist)
+
+    private_key_pem = _load_private_key_pem(env=source, private_key_file=private_key_file)
+    resolved_api_base = (
+        api_base_url or source.get(ENV_API_BASE_URL, DEFAULT_API_BASE_URL)
+    ).strip()
+
+    return GitHubAppConfig(
+        app_id=resolved_app_id,
+        installation_id=resolved_install_id,
+        private_key_pem=private_key_pem,
+        repository_allowlist=allowlist,
+        profile=profile,
+        api_base_url=resolved_api_base,
+        allow_checks_write=allow_checks_write,
+    )
+
+
+def create_webhook_http_server(
+    reconciler: Reconciler,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+) -> ThreadingHTTPServer:
+    """Create a stdlib ThreadingHTTPServer handling ``/healthz`` and ``/webhook``."""
+
+    class _WebhookHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            # Metadata-only silence in default server handler; never log raw headers/bodies.
+            return
+
+        def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
+            encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/healthz":
+                halted = reconciler.client.token_provider.is_halted
+                owner_action = reconciler.client.token_provider.owner_action
+                status = 503 if halted else 200
+                self._send_json(
+                    status,
+                    {
+                        "schema": "code_mower.githubAppHealth.v1",
+                        "status": "halted" if halted else "ok",
+                        "profile": reconciler.client.profile.name,
+                        "allowlist_count": len(reconciler.client.allowlist.repositories),
+                        "owner_action": owner_action.to_dict() if owner_action else None,
+                    },
+                )
+                return
+            self._send_json(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/webhook":
+                self._send_json(404, {"error": "not_found"})
+                return
+            raw_len = self.headers.get("Content-Length", "")
+            try:
+                content_length = int(raw_len)
+            except ValueError:
+                self._send_json(400, {"error": "invalid_content_length"})
+                return
+            if content_length < 0 or content_length > MAX_WEBHOOK_BYTES:
+                self._send_json(413, {"error": "payload_too_large"})
+                return
+
+            raw_body = self.rfile.read(content_length)
+            header_map = {k: v for k, v in self.headers.items()}
+            try:
+                result = reconciler.handle_webhook(header_map, raw_body)
+            except WebhookVerificationError:
+                self._send_json(401, {"error": "invalid_signature"})
+                return
+            except WebhookPayloadError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+
+            status_code = 503 if result.status == "halted" else 200
+            self._send_json(status_code, result.to_dict())
+
+    return ThreadingHTTPServer((host, port), _WebhookHandler)
+
+
+def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--app-id", default=None, help=f"GitHub App ID (env: {ENV_APP_ID})")
+    parser.add_argument(
+        "--installation-id",
+        type=int,
+        default=None,
+        help=f"GitHub App installation ID (env: {ENV_INSTALLATION_ID})",
+    )
+    parser.add_argument(
+        "--private-key-file",
+        default=None,
+        help=f"Path to GitHub App PEM private key (env: {ENV_PRIVATE_KEY_FILE})",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("shadow", "active"),
+        default=None,
+        help=f"Permission posture: shadow (read-only) or active (env: {ENV_PROFILE})",
+    )
+    parser.add_argument(
+        "--repo-allowlist",
+        default=None,
+        help=f"Comma-separated owner/repo allowlist (env: {ENV_REPO_ALLOWLIST})",
+    )
+    parser.add_argument(
+        "--api-base-url",
+        default=None,
+        help=f"GitHub API base URL (env: {ENV_API_BASE_URL})",
+    )
+    parser.add_argument(
+        "--checkpoint-file",
+        default=None,
+        help="Optional metadata-only JSON checkpoint path (omitted for zero-disk mode)",
+    )
+    parser.add_argument(
+        "--callback-url",
+        default=None,
+        help=f"Optional HTTPS callback URL for pluggable task dispatch (env: {ENV_CALLBACK_URL})",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="code-mower github-app",
+        description="DB-free GitHub App service credentials and deterministic event reconciliation.",
+    )
+    subparsers = parser.add_subparsers(dest="subcommand", required=True)
+
+    reconcile_parser = subparsers.add_parser(
+        "reconcile",
+        help="Run polling-first reconciliation over allowlisted repositories.",
+    )
+    _add_common_app_args(reconcile_parser)
+    reconcile_parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single deterministic polling reconciliation pass and exit.",
+    )
+    reconcile_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass cached ETag on this sweep to force full open-PR evaluation.",
+    )
+    reconcile_parser.add_argument(
+        "--repo",
+        action="append",
+        default=None,
+        help="Optional subset repository (must be in allowlist). May be repeated.",
+    )
+    reconcile_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Run resident webhook receiver with mandatory periodic polling sweeps.",
+    )
+    _add_common_app_args(serve_parser)
+    serve_parser.add_argument("--host", default="0.0.0.0", help="HTTP bind host.")
+    serve_parser.add_argument("--port", type=int, default=8080, help="HTTP bind port.")
+    serve_parser.add_argument(
+        "--poll-interval-seconds",
+        type=int,
+        default=None,
+        help=f"Periodic polling sweep interval in seconds (env: {ENV_POLL_INTERVAL}, default: 120).",
+    )
+    serve_parser.add_argument(
+        "--webhook-secret",
+        default=None,
+        help=f"GitHub webhook HMAC secret (env: {ENV_WEBHOOK_SIGNING_KEY}).",
+    )
+
+    profile_parser = subparsers.add_parser(
+        "profile-check",
+        help="Print least-privilege profile permissions and ADR #1146 addendum.",
+    )
+    profile_parser.add_argument(
+        "--profile",
+        choices=("shadow", "active"),
+        default="shadow",
+        help="Profile to inspect.",
+    )
+    profile_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    return parser
+
+
+def _build_reconciler_from_args(
+    args: argparse.Namespace,
+    *,
+    env: Mapping[str, str] | None = None,
+    webhook_secret: str | None = None,
+) -> Reconciler:
+    source = env if env is not None else os.environ
+    config = build_config_from_env(
+        env=source,
+        app_id=args.app_id,
+        installation_id=args.installation_id,
+        private_key_file=args.private_key_file,
+        profile_name=args.profile,
+        repo_allowlist_csv=args.repo_allowlist,
+        api_base_url=args.api_base_url,
+    )
+    token_provider = InstallationTokenProvider(config)
+    client = GitHubAppClient(token_provider)
+    checkpoint = (
+        ReconciliationCheckpoint.load(Path(args.checkpoint_file))
+        if args.checkpoint_file
+        else ReconciliationCheckpoint()
+    )
+    callback_url = (args.callback_url or source.get(ENV_CALLBACK_URL, "")).strip()
+    dispatcher: TaskDispatcher | None = (
+        HttpCallbackTaskDispatcher(callback_url) if callback_url else None
+    )
+    return Reconciler(
+        client,
+        webhook_secret=webhook_secret,
+        dispatcher=dispatcher,
+        checkpoint=checkpoint,
+    )
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    reconciler: Reconciler | None = None,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    source = env if env is not None else os.environ
+
+    if args.subcommand == "profile-check":
+        profile = get_profile(args.profile)
+        report = {
+            "schema": "code_mower.githubAppProfileCheck.v1",
+            "profile": profile.to_dict(),
+            "addendum": dict(DB_FREE_POST_BOUNDED_STATUS_ADDENDUM),
+        }
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(f"profile: {profile.name} (mutations_enabled={profile.mutations_enabled})")
+            print(f"required_permissions: {dict(profile.required_permissions)}")
+            print(f"allowed_mutations: {sorted(profile.allowed_mutations)}")
+            print(f"allows_merge: {profile.allows_merge}")
+        return 0
+
+    if args.subcommand == "reconcile":
+        if not args.once:
+            print(
+                "error: reconcile requires --once for deterministic single-shot execution "
+                "(use 'serve' for resident polling + webhooks)",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            active_reconciler = reconciler or _build_reconciler_from_args(args, env=source)
+            report = active_reconciler.poll_once(repos=args.repo, force=args.force)
+        except (GitHubAppAuthError, PermissionProfileError, RepositoryNotAllowedError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        payload = report.to_dict()
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(
+                f"github-app reconcile --once: profile={report.profile} "
+                f"repos={len(report.repositories)} halted={report.halted}"
+            )
+            if report.owner_action is not None:
+                print(f"owner_action: {report.owner_action.owner_action}", file=sys.stderr)
+        return 2 if report.halted else 0
+
+    if args.subcommand == "serve":
+        secret = (args.webhook_secret or source.get(ENV_WEBHOOK_SIGNING_KEY, "")).strip()
+        if not secret:
+            print(
+                f"error: missing webhook secret; set {ENV_WEBHOOK_SIGNING_KEY} or pass --webhook-secret",
+                file=sys.stderr,
+            )
+            return 2
+        poll_interval = (
+            args.poll_interval_seconds
+            if args.poll_interval_seconds is not None
+            else int(source.get(ENV_POLL_INTERVAL, "120"))
+        )
+        if poll_interval < 10:
+            print("error: --poll-interval-seconds must be >= 10", file=sys.stderr)
+            return 2
+        try:
+            active_reconciler = reconciler or _build_reconciler_from_args(
+                args,
+                env=source,
+                webhook_secret=secret,
+            )
+        except (GitHubAppAuthError, PermissionProfileError, RepositoryNotAllowedError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        stop_event = threading.Event()
+
+        def _poll_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    active_reconciler.poll_once()
+                except Exception:
+                    # Keep resident loop alive; auth revocations are latched on token_provider.
+                    pass
+                stop_event.wait(poll_interval)
+
+        poller = threading.Thread(target=_poll_loop, name="github-app-poller", daemon=True)
+        poller.start()
+
+        server = create_webhook_http_server(
+            active_reconciler,
+            host=args.host,
+            port=args.port,
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop_event.set()
+            server.server_close()
+        return 0
+
+    return 2

@@ -1,0 +1,1440 @@
+"""Comprehensive unit tests for the DB-free GitHub App service (#1088 / ADR #1146)."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from code_mower import cli as code_mower_cli
+from code_mower.github_app import (
+    DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
+    DENIED_OPERATIONS,
+    FORBIDDEN_PERMISSIONS,
+    GATE_STATUS_CONTEXT,
+    PROFILE_ACTIVE,
+    PROFILE_SHADOW,
+    DeliveryDeduplicator,
+    EvaluationCoordinator,
+    GitHubAppAuthError,
+    GitHubAppClient,
+    GitHubAppConfig,
+    HttpCallbackTaskDispatcher,
+    InlineTaskDispatcher,
+    InstallationPermissionError,
+    InstallationRevokedError,
+    InstallationTokenProvider,
+    MutationsHaltedError,
+    PullRequestSnapshot,
+    RawHttpResponse,
+    Reconciler,
+    ReconciliationCheckpoint,
+    ReconciliationTask,
+    RepositoryAllowlist,
+    RepositoryNotAllowedError,
+    TaskDispatchError,
+    WebhookPayloadError,
+    WebhookVerificationError,
+    cli as github_app_cli,
+    compute_webhook_signature,
+    default_metadata_gate_evaluator,
+    get_profile,
+    mint_app_jwt,
+    parse_webhook_event,
+    strip_disallowed_fields,
+    validate_granted_permissions,
+    verify_webhook_signature,
+)
+from code_mower.package_manifest import PACKAGE_FILES
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+SHA_C = "c" * 40
+WEBHOOK_HMAC_FIXTURE = "unit-test-webhook-hmac"
+HAS_CRYPTOGRAPHY = importlib.util.find_spec("cryptography") is not None
+HAS_OPENSSL = shutil.which("openssl") is not None
+
+
+def _b64url_decode(segment: str) -> bytes:
+    padding = "=" * (-len(segment) % 4)
+    return base64.urlsafe_b64decode(segment + padding)
+
+
+def _generate_ephemeral_rsa_pair() -> tuple[str, str]:
+    """Generate a temporary RSA keypair in memory for RS256 verification tests."""
+
+    if HAS_CRYPTOGRAPHY:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        priv = key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+        pub = key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("utf-8")
+        return priv, pub
+
+    priv_proc = subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+        check=True,
+        capture_output=True,
+    )
+    pub_proc = subprocess.run(
+        ["openssl", "pkey", "-pubout"],
+        input=priv_proc.stdout,
+        check=True,
+        capture_output=True,
+    )
+    return priv_proc.stdout.decode("utf-8"), pub_proc.stdout.decode("utf-8")
+
+
+def _verify_rs256_signature(signing_input: bytes, signature: bytes, public_pem: str) -> bool:
+    if HAS_CRYPTOGRAPHY:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+
+        pub_key = serialization.load_pem_public_key(public_pem.encode("utf-8"))
+        pub_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+        return True
+
+    r_pub, w_pub = os.pipe()
+    r_sig, w_sig = os.pipe()
+    os.write(w_pub, public_pem.encode("utf-8"))
+    os.close(w_pub)
+    os.write(w_sig, signature)
+    os.close(w_sig)
+    try:
+        completed = subprocess.run(
+            [
+                "openssl",
+                "dgst",
+                "-sha256",
+                "-verify",
+                f"/dev/fd/{r_pub}",
+                "-signature",
+                f"/dev/fd/{r_sig}",
+            ],
+            input=signing_input,
+            pass_fds=(r_pub, r_sig),
+            capture_output=True,
+            check=False,
+        )
+        return completed.returncode == 0
+    finally:
+        os.close(r_pub)
+        os.close(r_sig)
+
+
+def _dummy_signer(signing_input: bytes) -> bytes:
+    return b"sig:" + signing_input[:16]
+
+
+def _json_response(
+    status: int,
+    payload: Any,
+    *,
+    headers: dict[str, str] | None = None,
+) -> RawHttpResponse:
+    merged = {"content-type": "application/json"}
+    if headers:
+        merged.update({k.lower(): v for k, v in headers.items()})
+    body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+    return RawHttpResponse(status=status, headers=merged, body=body)
+
+
+def _token_response(
+    *,
+    token: str = "ghs_mock_installation_token",
+    expires_at: datetime,
+    permissions: dict[str, str],
+) -> RawHttpResponse:
+    return _json_response(
+        201,
+        {
+            "token": token,
+            "expires_at": expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "permissions": permissions,
+            "repository_selection": "selected",
+        },
+    )
+
+
+def _make_config(
+    *,
+    profile_name: str = "shadow",
+    repos: tuple[str, ...] = ("acme/widget",),
+    allow_checks_write: bool = False,
+) -> GitHubAppConfig:
+    return GitHubAppConfig(
+        app_id="123456",
+        installation_id=789012,
+        private_key_pem="unused-when-signer-injected",
+        repository_allowlist=RepositoryAllowlist(repos),
+        profile=get_profile(profile_name),
+        allow_checks_write=allow_checks_write,
+    )
+
+
+class FakeClock:
+    def __init__(self, initial: float = 1_770_000_000.0) -> None:
+        self.now = initial
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class PermissionProfileTests(unittest.TestCase):
+    def test_shadow_profile_is_strictly_read_only_and_forbids_contents(self) -> None:
+        self.assertEqual(PROFILE_SHADOW.name, "shadow")
+        self.assertFalse(PROFILE_SHADOW.mutations_enabled)
+        self.assertFalse(PROFILE_SHADOW.allows_merge)
+        self.assertEqual(PROFILE_SHADOW.allowed_mutations, frozenset())
+        self.assertNotIn("contents", PROFILE_SHADOW.required_permissions)
+        self.assertIn("contents", FORBIDDEN_PERMISSIONS)
+        self.assertEqual(
+            dict(PROFILE_SHADOW.required_permissions),
+            {
+                "metadata": "read",
+                "pull_requests": "read",
+                "issues": "read",
+                "checks": "read",
+                "statuses": "read",
+            },
+        )
+        with self.assertRaises(ValueError):
+            PROFILE_SHADOW.assert_mutation_allowed("post_bounded_status")
+
+    def test_active_profile_allows_only_post_bounded_status_without_contents_or_merge(self) -> None:
+        self.assertEqual(PROFILE_ACTIVE.name, "active")
+        self.assertTrue(PROFILE_ACTIVE.mutations_enabled)
+        self.assertFalse(PROFILE_ACTIVE.allows_merge)
+        self.assertEqual(PROFILE_ACTIVE.allowed_mutations, frozenset({"post_bounded_status"}))
+        self.assertNotIn("contents", PROFILE_ACTIVE.required_permissions)
+        self.assertEqual(PROFILE_ACTIVE.required_permissions["statuses"], "write")
+
+        PROFILE_ACTIVE.assert_mutation_allowed("post_bounded_status")
+        for denied in DENIED_OPERATIONS:
+            with self.assertRaises(ValueError):
+                PROFILE_ACTIVE.assert_mutation_allowed(denied)
+        with self.assertRaises(ValueError):
+            PROFILE_ACTIVE.assert_mutation_allowed("push_commit")
+
+    def test_validate_granted_permissions_rejects_contents_and_over_privilege(self) -> None:
+        valid_shadow = validate_granted_permissions(
+            PROFILE_SHADOW,
+            dict(PROFILE_SHADOW.required_permissions),
+        )
+        self.assertTrue(valid_shadow.valid)
+
+        # contents: read must fail closed in BOTH shadow and active profiles.
+        for profile in (PROFILE_SHADOW, PROFILE_ACTIVE):
+            grants = dict(profile.required_permissions)
+            grants["contents"] = "read"
+            result = validate_granted_permissions(profile, grants)
+            self.assertFalse(result.valid)
+            self.assertTrue(any("contents:read" in err for err in result.errors))
+
+        # statuses: write must fail closed in shadow profile.
+        shadow_with_write = dict(PROFILE_SHADOW.required_permissions)
+        shadow_with_write["statuses"] = "write"
+        res_shadow = validate_granted_permissions(PROFILE_SHADOW, shadow_with_write)
+        self.assertFalse(res_shadow.valid)
+
+        # active accepts checks: write ONLY when explicitly enabled.
+        active_with_checks = dict(PROFILE_ACTIVE.required_permissions)
+        active_with_checks["checks"] = "write"
+        self.assertFalse(
+            validate_granted_permissions(
+                PROFILE_ACTIVE, active_with_checks, allow_checks_write=False
+            ).valid
+        )
+        self.assertTrue(
+            validate_granted_permissions(
+                PROFILE_ACTIVE, active_with_checks, allow_checks_write=True
+            ).valid
+        )
+
+    def test_db_free_addendum_preserves_adr_1146_invariants(self) -> None:
+        self.assertEqual(GATE_STATUS_CONTEXT, "code-mower/gate")
+        self.assertEqual(
+            DB_FREE_POST_BOUNDED_STATUS_ADDENDUM["exempted_mutations"],
+            ("post_bounded_status",),
+        )
+        self.assertEqual(DB_FREE_POST_BOUNDED_STATUS_ADDENDUM["contents_permission"], "none")
+        self.assertFalse(DB_FREE_POST_BOUNDED_STATUS_ADDENDUM["operator_merge"])
+        self.assertEqual(
+            DB_FREE_POST_BOUNDED_STATUS_ADDENDUM["merge_approval"], "human_required"
+        )
+        self.assertTrue(DB_FREE_POST_BOUNDED_STATUS_ADDENDUM["client_boundary_patch_stripping"])
+
+
+class AuthAndTokenLifecycleTests(unittest.TestCase):
+    @unittest.skipUnless(
+        HAS_CRYPTOGRAPHY or HAS_OPENSSL,
+        "requires cryptography or openssl for RS256 signing test",
+    )
+    def test_mint_app_jwt_real_rs256_signature_verifies(self) -> None:
+        priv_pem, pub_pem = _generate_ephemeral_rsa_pair()
+        now = 1_770_000_000
+        token = mint_app_jwt("98765", priv_pem, now=now, ttl_seconds=540)
+
+        parts = token.split(".")
+        self.assertEqual(len(parts), 3)
+        header = json.loads(_b64url_decode(parts[0]))
+        payload = json.loads(_b64url_decode(parts[1]))
+        self.assertEqual(header, {"alg": "RS256", "typ": "JWT"})
+        self.assertEqual(payload, {"iat": now - 60, "exp": now + 540, "iss": "98765"})
+
+        signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+        sig = _b64url_decode(parts[2])
+        self.assertTrue(_verify_rs256_signature(signing_input, sig, pub_pem))
+
+        if HAS_OPENSSL and os.name == "posix":
+            openssl_token = mint_app_jwt(
+                "98765", priv_pem, now=now, ttl_seconds=540, backend="openssl"
+            )
+            o_parts = openssl_token.split(".")
+            self.assertTrue(
+                _verify_rs256_signature(
+                    f"{o_parts[0]}.{o_parts[1]}".encode("ascii"),
+                    _b64url_decode(o_parts[2]),
+                    pub_pem,
+                )
+            )
+
+    def test_mint_app_jwt_rejects_invalid_ttl_and_pem(self) -> None:
+        with self.assertRaises(GitHubAppAuthError):
+            mint_app_jwt("123", "not-a-pem", now=1_770_000_000)
+        with self.assertRaises(GitHubAppAuthError):
+            mint_app_jwt("123", "", now=1_770_000_000, ttl_seconds=601, signer=_dummy_signer)
+        with self.assertRaises(GitHubAppAuthError):
+            mint_app_jwt("", "", now=1_770_000_000, signer=_dummy_signer)
+
+    def test_token_caching_and_proactive_refresh_before_expiry_without_pat(self) -> None:
+        clock = FakeClock(1_770_000_000.0)
+        requests: list[tuple[str, str, dict[str, str], dict[str, Any]]] = []
+        counter = {"n": 0}
+
+        def transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del timeout
+            counter["n"] += 1
+            parsed = json.loads(body.decode("utf-8")) if body else {}
+            requests.append((method, url, dict(headers), parsed))
+            expires = datetime.fromtimestamp(clock() + 3600, tz=timezone.utc)
+            return _token_response(
+                token=f"ghs_inst_token_{counter['n']}",
+                expires_at=expires,
+                permissions=dict(PROFILE_ACTIVE.required_permissions),
+            )
+
+        config = _make_config(profile_name="active", repos=("acme/alpha", "acme/beta"))
+        provider = InstallationTokenProvider(
+            config, transport=transport, signer=_dummy_signer, clock=clock
+        )
+
+        # First call exchanges JWT for downscoped installation token.
+        tok1 = provider.get_token()
+        self.assertEqual(tok1.token, "ghs_inst_token_1")
+        self.assertEqual(provider.token_refresh_count, 1)
+        self.assertNotIn("ghs_inst_token_1", repr(tok1))
+        self.assertNotIn("unused-when-signer-injected", repr(config))
+        self.assertEqual(requests[0][3]["repositories"], ["alpha", "beta"])
+        self.assertEqual(
+            requests[0][3]["permissions"], dict(PROFILE_ACTIVE.required_permissions)
+        )
+
+        # Still fresh (30 minutes later): cached token reused.
+        clock.advance(1800)
+        tok2 = provider.get_token()
+        self.assertEqual(tok2.token, "ghs_inst_token_1")
+        self.assertEqual(provider.token_refresh_count, 1)
+
+        # Within refresh skew (300s remaining): proactively refreshes.
+        clock.advance(1505)
+        tok3 = provider.get_token()
+        self.assertEqual(tok3.token, "ghs_inst_token_2")
+        self.assertEqual(provider.token_refresh_count, 2)
+
+    def test_installation_revocation_halts_mutations_and_surfaces_single_owner_action(self) -> None:
+        clock = FakeClock()
+        calls = {"count": 0}
+
+        def revoked_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            calls["count"] += 1
+            return _json_response(403, {"message": "This installation has been suspended"})
+
+        provider = InstallationTokenProvider(
+            _make_config(profile_name="active"),
+            transport=revoked_transport,
+            signer=_dummy_signer,
+            clock=clock,
+        )
+
+        with self.assertRaises(InstallationRevokedError) as first_ctx:
+            provider.get_token()
+        self.assertTrue(provider.is_halted)
+        diag = first_ctx.exception.diagnostic
+        self.assertEqual(diag.reason, "credentials_unavailable")
+        self.assertEqual(diag.http_status, 403)
+        self.assertIn("installation 789012", diag.owner_action)
+
+        # Subsequent call fails closed immediately WITHOUT making another network request
+        # and returns the exact same deduplicated owner-action diagnostic.
+        with self.assertRaises(MutationsHaltedError) as second_ctx:
+            provider.get_token()
+        self.assertEqual(calls["count"], 1)
+        self.assertEqual(second_ctx.exception.diagnostic, diag)
+
+        # Explicit owner recovery clears halt.
+        provider.reset_after_owner_recovery()
+        self.assertFalse(provider.is_halted)
+        self.assertIsNone(provider.owner_action)
+
+    def test_over_privileged_installation_token_fails_closed_and_halts(self) -> None:
+        clock = FakeClock()
+
+        def over_privileged_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            perms = dict(PROFILE_SHADOW.required_permissions)
+            perms["contents"] = "read"
+            return _token_response(
+                expires_at=datetime.fromtimestamp(clock() + 3600, tz=timezone.utc),
+                permissions=perms,
+            )
+
+        provider = InstallationTokenProvider(
+            _make_config(profile_name="shadow"),
+            transport=over_privileged_transport,
+            signer=_dummy_signer,
+            clock=clock,
+        )
+        with self.assertRaises(InstallationPermissionError) as ctx:
+            provider.get_token()
+        self.assertTrue(provider.is_halted)
+        self.assertEqual(ctx.exception.diagnostic.reason, "policy_denied")
+        self.assertIn("contents:read", ctx.exception.diagnostic.owner_action)
+
+
+class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
+    def _build_client(
+        self,
+        api_transport: Any,
+        *,
+        profile_name: str = "active",
+        repos: tuple[str, ...] = ("acme/widget",),
+        clock: FakeClock | None = None,
+    ) -> tuple[GitHubAppClient, FakeClock]:
+        clk = clock or FakeClock()
+        config = _make_config(profile_name=profile_name, repos=repos)
+        token_seq = {"n": 0}
+
+        def auth_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            token_seq["n"] += 1
+            return _token_response(
+                token=f"ghs_tok_{token_seq['n']}",
+                expires_at=datetime.fromtimestamp(clk() + 3600, tz=timezone.utc),
+                permissions=dict(config.profile.required_permissions),
+            )
+
+        provider = InstallationTokenProvider(
+            config, transport=auth_transport, signer=_dummy_signer, clock=clk
+        )
+        client = GitHubAppClient(
+            provider,
+            transport=api_transport,
+            clock=clk,
+            sleep=clk.sleep,
+        )
+        return client, clk
+
+    def test_client_strips_patch_and_diff_hunk_and_rejects_diff_accept(self) -> None:
+        def transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, headers, body, timeout
+            self.assertIn("/pulls/7/files", url)
+            return _json_response(
+                200,
+                [
+                    {
+                        "filename": "src/app.py",
+                        "status": "modified",
+                        "additions": 3,
+                        "deletions": 1,
+                        "patch": "@@ -1,2 +1,4 @@\n+SECRET_DIFF_LINE",
+                        "nested": {"diff_hunk": "@@ -1 +1 @@\n-old"},
+                    }
+                ],
+            )
+
+        client, _ = self._build_client(transport, profile_name="shadow")
+        files = client.list_pull_files_metadata("acme/widget", 7)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0]["filename"], "src/app.py")
+        self.assertNotIn("patch", files[0])
+        self.assertNotIn("diff_hunk", files[0]["nested"])
+
+        with self.assertRaises(GitHubAppAuthError):
+            client.request(
+                "GET",
+                "/repos/acme/widget/pulls/7",
+                accept="application/vnd.github.diff",
+            )
+
+        cleaned = strip_disallowed_fields({"a": 1, "patch": "secret", "items": [{"diff_hunk": "x", "ok": True}]})
+        self.assertEqual(cleaned, {"a": 1, "items": [{"ok": True}]})
+
+    def test_repository_allowlist_enforced_before_network_call(self) -> None:
+        called = {"n": 0}
+
+        def transport(*args: Any) -> RawHttpResponse:
+            del args
+            called["n"] += 1
+            return _json_response(200, [])
+
+        client, _ = self._build_client(transport, repos=("acme/allowed",))
+        with self.assertRaises(RepositoryNotAllowedError):
+            client.list_open_pulls("acme/other")
+        self.assertEqual(called["n"], 0)
+
+    def test_etag_conditional_get_returns_304_not_modified(self) -> None:
+        seen_headers: list[dict[str, str]] = []
+
+        def transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, body, timeout
+            seen_headers.append(dict(headers))
+            if headers.get("If-None-Match") == 'W/"etag-v1"':
+                return RawHttpResponse(status=304, headers={"etag": 'W/"etag-v1"'}, body=b"")
+            return _json_response(
+                200,
+                [{"number": 12, "head": {"sha": SHA_A}}],
+                headers={"etag": 'W/"etag-v1"'},
+            )
+
+        client, _ = self._build_client(transport, profile_name="shadow")
+        pulls1, not_mod1, etag1 = client.list_open_pulls("acme/widget")
+        self.assertFalse(not_mod1)
+        self.assertEqual(etag1, 'W/"etag-v1"')
+        self.assertEqual(len(pulls1), 1)
+        self.assertNotIn("If-None-Match", seen_headers[0])
+
+        pulls2, not_mod2, etag2 = client.list_open_pulls("acme/widget")
+        self.assertTrue(not_mod2)
+        self.assertEqual(pulls2, [])
+        self.assertEqual(etag2, 'W/"etag-v1"')
+        self.assertEqual(seen_headers[1]["If-None-Match"], 'W/"etag-v1"')
+
+    def test_rate_limit_backoff_distinguishes_rate_limit_403_from_revocation_403(self) -> None:
+        clock = FakeClock(1_770_000_000.0)
+        attempts = {"n": 0}
+
+        def rate_limit_then_ok(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return _json_response(
+                    429,
+                    {"message": "secondary rate limit"},
+                    headers={"retry-after": "3"},
+                )
+            if attempts["n"] == 2:
+                return _json_response(
+                    403,
+                    {"message": "API rate limit exceeded"},
+                    headers={
+                        "x-ratelimit-remaining": "0",
+                        "x-ratelimit-reset": str(int(clock()) + 5),
+                    },
+                )
+            return _json_response(200, [])
+
+        client, _ = self._build_client(rate_limit_then_ok, clock=clock)
+        pulls, not_mod, _ = client.list_open_pulls("acme/widget")
+        self.assertFalse(not_mod)
+        self.assertEqual(pulls, [])
+        self.assertEqual(clock.sleeps, [3.0, 5.0])
+        self.assertFalse(client.token_provider.is_halted)
+
+        # Now simulate a true revocation/permission 403 (not rate-limited): must halt immediately!
+        def revocation_403(*args: Any) -> RawHttpResponse:
+            del args
+            return _json_response(
+                403,
+                {"message": "Resource not accessible by integration"},
+                headers={"x-ratelimit-remaining": "4999"},
+            )
+
+        revoked_client, _ = self._build_client(revocation_403)
+        with self.assertRaises(InstallationRevokedError):
+            revoked_client.list_open_pulls("acme/widget")
+        self.assertTrue(revoked_client.token_provider.is_halted)
+        self.assertIsNotNone(revoked_client.token_provider.owner_action)
+
+    def test_401_triggers_single_forced_token_refresh_and_halts_if_persistent(self) -> None:
+        seen_auth: list[str] = []
+
+        def flaky_401_then_ok(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, body, timeout
+            seen_auth.append(headers["Authorization"])
+            if len(seen_auth) == 1:
+                return _json_response(401, {"message": "Bad credentials"})
+            return _json_response(200, [])
+
+        client, _ = self._build_client(flaky_401_then_ok)
+        pulls, _, _ = client.list_open_pulls("acme/widget")
+        self.assertEqual(pulls, [])
+        self.assertEqual(seen_auth, ["Bearer ghs_tok_1", "Bearer ghs_tok_2"])
+        self.assertFalse(client.token_provider.is_halted)
+
+        # Persistent 401 after refresh halts immediately.
+        def always_401(*args: Any) -> RawHttpResponse:
+            del args
+            return _json_response(401, {"message": "Bad credentials"})
+
+        revoked_client, _ = self._build_client(always_401)
+        with self.assertRaises(InstallationRevokedError):
+            revoked_client.list_open_pulls("acme/widget")
+        self.assertTrue(revoked_client.token_provider.is_halted)
+
+    def test_idempotent_status_publication_skips_unchanged_and_denies_shadow(self) -> None:
+        posted: list[dict[str, Any]] = []
+        current_statuses: list[dict[str, Any]] = []
+
+        def transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del headers, timeout
+            if method == "GET" and url.endswith(f"/commits/{SHA_A}/statuses?per_page=100&page=1"):
+                return _json_response(200, list(current_statuses))
+            if method == "POST" and url.endswith(f"/statuses/{SHA_A}"):
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                posted.append(payload)
+                current_statuses.insert(0, payload)
+                return _json_response(201, payload)
+            raise AssertionError(f"unexpected call: {method} {url}")
+
+        # Shadow profile refuses status publication completely.
+        shadow_client, _ = self._build_client(transport, profile_name="shadow")
+        with self.assertRaises(ValueError):
+            shadow_client.publish_commit_status_idempotent(
+                "acme/widget", SHA_A, state="success", description="ok"
+            )
+        self.assertEqual(posted, [])
+
+        # Active profile publishes first time, skips identical second time.
+        active_client, _ = self._build_client(transport, profile_name="active")
+        first = active_client.publish_commit_status_idempotent(
+            "acme/widget", SHA_A, state="success", description="Gate passed"
+        )
+        self.assertEqual(first.action, "published")
+        self.assertEqual(len(posted), 1)
+
+        second = active_client.publish_commit_status_idempotent(
+            "acme/widget", SHA_A, state="success", description="Gate passed"
+        )
+        self.assertEqual(second.action, "skipped_unchanged")
+        self.assertEqual(len(posted), 1)
+
+
+class WebhookAndDispatcherTests(unittest.TestCase):
+    def test_hmac_sha256_verification_and_metadata_only_parsing(self) -> None:
+        body = json.dumps(
+            {
+                "action": "synchronize",
+                "repository": {"id": 42, "full_name": "Acme/Widget"},
+                "installation": {"id": 789012},
+                "pull_request": {
+                    "number": 15,
+                    "head": {"sha": SHA_A},
+                    "body": "UNTRUSTED PR BODY MUST NOT APPEAR IN EVENT",
+                },
+            }
+        ).encode("utf-8")
+        sig = compute_webhook_signature(body, WEBHOOK_HMAC_FIXTURE)
+        self.assertTrue(verify_webhook_signature(body, sig, WEBHOOK_HMAC_FIXTURE))
+        self.assertFalse(verify_webhook_signature(body + b" ", sig, WEBHOOK_HMAC_FIXTURE))
+        self.assertFalse(verify_webhook_signature(body, "sha256=deadbeef", WEBHOOK_HMAC_FIXTURE))
+        self.assertFalse(verify_webhook_signature(body, sig, "wrong-secret"))
+        self.assertFalse(verify_webhook_signature(body, None, WEBHOOK_HMAC_FIXTURE))
+
+        event = parse_webhook_event(
+            {
+                "X-Hub-Signature-256": sig,
+                "X-GitHub-Delivery": "deliv-1",
+                "X-GitHub-Event": "pull_request",
+            },
+            body,
+            secret=WEBHOOK_HMAC_FIXTURE,
+            now=1_770_000_000.0,
+        )
+        self.assertEqual(event.delivery_id, "deliv-1")
+        self.assertEqual(event.repo_full_name, "acme/widget")
+        self.assertEqual(event.repo_id, 42)
+        self.assertEqual(event.pr_number, 15)
+        self.assertEqual(event.head_sha, SHA_A)
+        self.assertNotIn("UNTRUSTED PR BODY", json.dumps(event.to_dict()))
+
+        with self.assertRaises(WebhookVerificationError):
+            parse_webhook_event(
+                {
+                    "X-Hub-Signature-256": "sha256=" + "0" * 64,
+                    "X-GitHub-Delivery": "deliv-2",
+                    "X-GitHub-Event": "pull_request",
+                },
+                body,
+                secret=WEBHOOK_HMAC_FIXTURE,
+            )
+
+        with self.assertRaises(WebhookPayloadError):
+            parse_webhook_event(
+                {
+                    "X-Hub-Signature-256": sig,
+                    "X-GitHub-Delivery": "deliv-3",
+                    "X-GitHub-Event": "pull_request",
+                },
+                body,
+                secret=WEBHOOK_HMAC_FIXTURE,
+                max_bytes=10,
+            )
+
+    def test_pluggable_task_dispatchers_inline_and_http_callback(self) -> None:
+        task = ReconciliationTask.create(
+            repo="Acme/Widget",
+            repo_id=42,
+            pr_number=9,
+            head_sha=SHA_A,
+            source="webhook",
+            delivery_id="deliv-99",
+            now=1_770_000_000.0,
+        )
+        roundtrip = ReconciliationTask.from_dict(task.to_dict())
+        self.assertEqual(roundtrip, task)
+
+        bad_payload = task.to_dict()
+        bad_payload["extra_field"] = "forbidden"
+        with self.assertRaises(TaskDispatchError):
+            ReconciliationTask.from_dict(bad_payload)
+
+        handled: list[ReconciliationTask] = []
+        inline = InlineTaskDispatcher(lambda t: handled.append(t) or "ok")
+        receipt = inline.dispatch(task)
+        self.assertTrue(receipt.accepted)
+        self.assertEqual(receipt.mode, "inline")
+        self.assertEqual(handled, [task])
+
+        # HttpCallbackTaskDispatcher: Cloud Tasks-compatible JSON payload with zero GCP SDK!
+        sent: list[tuple[str, str, dict[str, str], dict[str, Any]]] = []
+
+        def callback_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del timeout
+            sent.append(
+                (method, url, dict(headers), json.loads(body.decode("utf-8")) if body else {})
+            )
+            return _json_response(202, {"queued": True})
+
+        with self.assertRaises(TaskDispatchError):
+            HttpCallbackTaskDispatcher("http://external.example/tasks")
+
+        http_dispatcher = HttpCallbackTaskDispatcher(
+            "https://worker.example.invalid/reconcile",
+            headers_provider=lambda t: {"Authorization": f"Bearer oidc-{t.task_id}"},
+            transport=callback_transport,
+        )
+        http_receipt = http_dispatcher.dispatch(task)
+        self.assertTrue(http_receipt.accepted)
+        self.assertEqual(http_receipt.mode, "http_callback")
+        self.assertEqual(http_receipt.http_status, 202)
+        self.assertEqual(sent[0][0], "POST")
+        self.assertEqual(sent[0][2]["X-Code-Mower-Task-Id"], task.task_id)
+        self.assertEqual(sent[0][3], task.to_dict())
+
+
+class FakeGitHubServer:
+    """In-memory mock GitHub REST API for reconciliation fixture scenarios."""
+
+    def __init__(self, *, profile_name: str = "active") -> None:
+        self.profile = get_profile(profile_name)
+        self.clock = FakeClock(1_770_000_000.0)
+        self.prs: dict[tuple[str, int], dict[str, Any]] = {}
+        self.check_runs: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self.statuses: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self.files: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.repo_etags: dict[str, str] = {}
+        self.posted_statuses: list[tuple[str, str, dict[str, Any]]] = []
+        self.revoked = False
+
+    def set_pr(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        head_sha: str,
+        labels: tuple[str, ...] = (),
+        state: str = "open",
+        draft: bool = False,
+        repo_id: int = 101,
+        updated_at: str = "2026-12-07T00:00:00Z",
+        etag: str | None = None,
+    ) -> None:
+        slug = repo.lower()
+        self.prs[(slug, pr_number)] = {
+            "number": pr_number,
+            "state": state,
+            "draft": draft,
+            "updated_at": updated_at,
+            "user": {"login": "contributor"},
+            "labels": [{"name": label} for label in labels],
+            "head": {"sha": head_sha, "ref": f"feat/pr-{pr_number}"},
+            "base": {"ref": "main", "repo": {"id": repo_id, "full_name": slug}},
+        }
+        if etag is not None:
+            self.repo_etags[slug] = etag
+
+    def set_checks(self, repo: str, head_sha: str, runs: list[dict[str, Any]]) -> None:
+        self.check_runs[(repo.lower(), head_sha.lower())] = runs
+
+    def auth_transport(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> RawHttpResponse:
+        del method, url, headers, body, timeout
+        if self.revoked:
+            return _json_response(403, {"message": "Installation suspended"})
+        return _token_response(
+            expires_at=datetime.fromtimestamp(self.clock() + 3600, tz=timezone.utc),
+            permissions=dict(self.profile.required_permissions),
+        )
+
+    def api_transport(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> RawHttpResponse:
+        del timeout
+        if self.revoked:
+            return _json_response(403, {"message": "Installation suspended"})
+
+        path = url.split("https://api.github.com", 1)[1]
+        base_path, _, _query = path.partition("?")
+        parts = base_path.strip("/").split("/")
+        # /repos/{owner}/{name}/...
+        assert parts[0] == "repos"
+        slug = f"{parts[1]}/{parts[2]}".lower()
+        tail = parts[3:]
+
+        if method == "GET" and tail == ["pulls"]:
+            etag = self.repo_etags.get(slug, 'W/"v1"')
+            if headers.get("If-None-Match") == etag:
+                return RawHttpResponse(status=304, headers={"etag": etag}, body=b"")
+            open_prs = [
+                pr
+                for (r, _num), pr in sorted(self.prs.items())
+                if r == slug and pr["state"] == "open"
+            ]
+            return _json_response(200, open_prs, headers={"etag": etag})
+
+        if method == "GET" and len(tail) == 2 and tail[0] == "pulls":
+            pr_num = int(tail[1])
+            pr = self.prs.get((slug, pr_num))
+            if pr is None:
+                return _json_response(404, {"message": "Not Found"})
+            return _json_response(200, pr)
+
+        if method == "GET" and len(tail) == 3 and tail[0] == "pulls" and tail[2] == "files":
+            pr_num = int(tail[1])
+            return _json_response(200, self.files.get((slug, pr_num), []))
+
+        if method == "GET" and len(tail) == 3 and tail[0] == "commits" and tail[2] == "check-runs":
+            sha = tail[1].lower()
+            return _json_response(200, {"check_runs": self.check_runs.get((slug, sha), [])})
+
+        if method == "GET" and len(tail) == 3 and tail[0] == "commits" and tail[2] == "statuses":
+            sha = tail[1].lower()
+            return _json_response(200, list(self.statuses.get((slug, sha), [])))
+
+        if method == "POST" and len(tail) == 2 and tail[0] == "statuses":
+            sha = tail[1].lower()
+            payload = json.loads(body.decode("utf-8")) if body else {}
+            self.posted_statuses.append((slug, sha, payload))
+            self.statuses.setdefault((slug, sha), []).insert(0, payload)
+            return _json_response(201, payload)
+
+        raise AssertionError(f"unhandled mock GitHub API request: {method} {path}")
+
+
+class ReconciliationFixturesTests(unittest.TestCase):
+    def _make_reconciler(
+        self,
+        server: FakeGitHubServer,
+        *,
+        profile_name: str = "active",
+        repos: tuple[str, ...] = ("acme/widget",),
+        checkpoint: ReconciliationCheckpoint | None = None,
+    ) -> Reconciler:
+        config = _make_config(profile_name=profile_name, repos=repos)
+        provider = InstallationTokenProvider(
+            config,
+            transport=server.auth_transport,
+            signer=_dummy_signer,
+            clock=server.clock,
+        )
+        client = GitHubAppClient(
+            provider,
+            transport=server.api_transport,
+            clock=server.clock,
+            sleep=server.clock.sleep,
+        )
+        return Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            checkpoint=checkpoint,
+            clock=server.clock,
+        )
+
+    def _signed_headers(
+        self, body: bytes, *, delivery_id: str, event_type: str
+    ) -> dict[str, str]:
+        return {
+            "X-Hub-Signature-256": compute_webhook_signature(body, WEBHOOK_HMAC_FIXTURE),
+            "X-GitHub-Delivery": delivery_id,
+            "X-GitHub-Event": event_type,
+        }
+
+    def test_duplicate_reordered_delayed_and_missing_webhooks_reconcile_via_polling(self) -> None:
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr(
+            "acme/widget",
+            10,
+            head_sha=SHA_B,
+            labels=("builder:codex", "needs-claude-audit", "claude-audit-done"),
+            etag='W/"etag-pr10-v1"',
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_B,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        reconciler = self._make_reconciler(server, profile_name="active")
+
+        # 1. Reordered / delayed webhook carrying STALE SHA_A after PR already moved to SHA_B.
+        stale_body = json.dumps(
+            {
+                "action": "synchronize",
+                "repository": {"id": 101, "full_name": "acme/widget"},
+                "pull_request": {"number": 10, "head": {"sha": SHA_A}},
+            }
+        ).encode("utf-8")
+        res1 = reconciler.handle_webhook(
+            self._signed_headers(stale_body, delivery_id="deliv-stale-1", event_type="pull_request"),
+            stale_body,
+        )
+        self.assertEqual(res1.status, "dispatched")
+        assert res1.dispatch_receipt is not None
+        pr_res = res1.dispatch_receipt.result[0]
+        self.assertTrue(pr_res.stale_expected_head)
+        self.assertEqual(pr_res.head_sha, SHA_B)
+        self.assertEqual(pr_res.status, "published")
+        self.assertEqual(pr_res.verdict.state, "success")
+        # Published ONLY to live SHA_B, NEVER to stale SHA_A!
+        self.assertEqual(len(server.posted_statuses), 1)
+        self.assertEqual(server.posted_statuses[0][1], SHA_B)
+
+        # 2. Duplicate delivery of the exact same X-GitHub-Delivery is suppressed immediately.
+        res_dup = reconciler.handle_webhook(
+            self._signed_headers(stale_body, delivery_id="deliv-stale-1", event_type="pull_request"),
+            stale_body,
+        )
+        self.assertEqual(res_dup.status, "duplicate_delivery")
+        self.assertEqual(len(server.posted_statuses), 1)
+
+        # 3. Missing webhook for PR #11 (no webhook ever arrives!) — polling sweep converges it!
+        server.set_pr(
+            "acme/widget",
+            11,
+            head_sha=SHA_C,
+            labels=("builder:claude", "needs-codex-audit", "codex-audit-done"),
+            etag='W/"etag-pr11-v2"',
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_C,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        sweep1 = reconciler.poll_once()
+        self.assertFalse(sweep1.halted)
+        repo_res = sweep1.repositories[0]
+        self.assertEqual(repo_res.status, "reconciled")
+        by_pr = {item.pr_number: item for item in repo_res.pr_results}
+        self.assertEqual(by_pr[10].status, "skipped_unchanged")  # Idempotent skip!
+        self.assertEqual(by_pr[11].status, "published")  # Missing webhook healed by poll!
+        self.assertEqual(by_pr[11].verdict.state, "success")
+        self.assertEqual(len(server.posted_statuses), 2)
+        self.assertEqual(server.posted_statuses[1][1], SHA_C)
+
+        # 4. Subsequent poll with unchanged ETag gets 304 Not Modified.
+        sweep2 = reconciler.poll_once()
+        self.assertTrue(sweep2.repositories[0].not_modified)
+        self.assertEqual(sweep2.repositories[0].status, "not_modified")
+
+    def test_fresh_state_latch_never_suppresses_same_head_reviewer_completion(self) -> None:
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr(
+            "acme/widget",
+            22,
+            head_sha=SHA_A,
+            labels=("builder:codex", "needs-claude-audit"),
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+
+        first_pass_entered = threading.Event()
+        release_first_pass = threading.Event()
+        eval_calls = {"n": 0}
+
+        def blocking_evaluator(snapshot: PullRequestSnapshot) -> Any:
+            eval_calls["n"] += 1
+            if eval_calls["n"] == 1:
+                first_pass_entered.set()
+                release_first_pass.wait(timeout=5.0)
+            return default_metadata_gate_evaluator(snapshot)
+
+        config = _make_config(profile_name="active", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider,
+            transport=server.api_transport,
+            clock=server.clock,
+            sleep=server.clock.sleep,
+        )
+        reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            evaluator=blocking_evaluator,
+            clock=server.clock,
+        )
+
+        body_event_1 = json.dumps(
+            {
+                "action": "opened",
+                "repository": {"id": 101, "full_name": "acme/widget"},
+                "pull_request": {"number": 22, "head": {"sha": SHA_A}},
+            }
+        ).encode("utf-8")
+        body_event_2 = json.dumps(
+            {
+                "action": "labeled",
+                "repository": {"id": 101, "full_name": "acme/widget"},
+                "pull_request": {"number": 22, "head": {"sha": SHA_A}},
+            }
+        ).encode("utf-8")
+
+        results: dict[str, Any] = {}
+
+        def worker_1() -> None:
+            results["first"] = reconciler.handle_webhook(
+                self._signed_headers(body_event_1, delivery_id="deliv-1", event_type="pull_request"),
+                body_event_1,
+            )
+
+        def worker_2() -> None:
+            results["second"] = reconciler.handle_webhook(
+                self._signed_headers(body_event_2, delivery_id="deliv-2", event_type="pull_request"),
+                body_event_2,
+            )
+
+        t1 = threading.Thread(target=worker_1)
+        t1.start()
+        self.assertTrue(first_pass_entered.wait(timeout=5.0))
+
+        # While pass 1 is in-flight for (101, 22, SHA_A), Claude finishes its audit on the SAME SHA_A!
+        server.set_pr(
+            "acme/widget",
+            22,
+            head_sha=SHA_A,
+            labels=("builder:codex", "needs-claude-audit", "claude-audit-done"),
+        )
+        t2 = threading.Thread(target=worker_2)
+        t2.start()
+
+        # Give thread 2 a moment to set the fresh-state latch before releasing pass 1.
+        threading.Event().wait(0.05)
+        release_first_pass.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        # Must have evaluated TWICE (pass 1 pending, latched fresh pass 2 success)!
+        self.assertEqual(eval_calls["n"], 2)
+        pr_res_1 = results["first"].dispatch_receipt.result[0]
+        pr_res_2 = results["second"].dispatch_receipt.result[0]
+        self.assertEqual(pr_res_1.evaluation_passes, 2)
+        self.assertTrue(pr_res_2.coalesced)
+        self.assertEqual(pr_res_1.verdict.state, "success")
+        self.assertEqual(pr_res_2.verdict.state, "success")
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
+
+    def test_shadow_profile_observes_without_any_remote_mutations(self) -> None:
+        server = FakeGitHubServer(profile_name="shadow")
+        server.set_pr(
+            "acme/widget",
+            5,
+            head_sha=SHA_A,
+            labels=("builder:codex", "claude-audit-done"),
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        reconciler = self._make_reconciler(server, profile_name="shadow")
+        sweep = reconciler.poll_once()
+        self.assertFalse(sweep.halted)
+        pr_res = sweep.repositories[0].pr_results[0]
+        self.assertEqual(pr_res.status, "shadow_observed")
+        self.assertEqual(pr_res.verdict.state, "success")
+        self.assertEqual(server.posted_statuses, [])
+
+    def test_author_exclusion_and_ci_gate_in_default_evaluator(self) -> None:
+        # Builder cannot satisfy its own independent review requirement.
+        self_reviewed = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=1,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "codex-audit-done"),
+            head_ref="feat/a",
+            base_ref="main",
+            updated_at="2026-12-07T00:00:00Z",
+            check_runs=({"name": "ci", "status": "completed", "conclusion": "success"},),
+        )
+        verdict = default_metadata_gate_evaluator(self_reviewed)
+        self.assertEqual(verdict.state, "pending")
+        self.assertEqual(verdict.reasons, ("independent_review_required",))
+
+        # Failing CI blocks gate even with independent review done.
+        failing_ci = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=2,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "claude-audit-done"),
+            head_ref="feat/b",
+            base_ref="main",
+            updated_at="2026-12-07T00:00:00Z",
+            check_runs=({"name": "ci", "status": "completed", "conclusion": "failure"},),
+        )
+        verdict_ci = default_metadata_gate_evaluator(failing_ci)
+        self.assertEqual(verdict_ci.state, "failure")
+        self.assertEqual(verdict_ci.reasons, ("ci_failed",))
+
+    def test_webhook_rejects_unallowlisted_repo_and_handles_installation_deleted(self) -> None:
+        server = FakeGitHubServer(profile_name="active")
+        reconciler = self._make_reconciler(server, profile_name="active", repos=("acme/widget",))
+
+        other_body = json.dumps(
+            {
+                "action": "opened",
+                "repository": {"id": 999, "full_name": "evil/other"},
+                "pull_request": {"number": 1, "head": {"sha": SHA_A}},
+            }
+        ).encode("utf-8")
+        res_other = reconciler.handle_webhook(
+            self._signed_headers(other_body, delivery_id="deliv-other", event_type="pull_request"),
+            other_body,
+        )
+        self.assertEqual(res_other.status, "repository_not_allowed")
+        self.assertEqual(server.posted_statuses, [])
+
+        # Installation deletion webhook immediately halts mutations.
+        deleted_body = json.dumps(
+            {
+                "action": "deleted",
+                "installation": {"id": 789012},
+            }
+        ).encode("utf-8")
+        res_del = reconciler.handle_webhook(
+            self._signed_headers(deleted_body, delivery_id="deliv-del", event_type="installation"),
+            deleted_body,
+        )
+        self.assertEqual(res_del.status, "halted")
+        self.assertIsNotNone(res_del.owner_action)
+        self.assertTrue(reconciler.client.token_provider.is_halted)
+
+    def test_optional_checkpoint_file_roundtrip_and_delivery_ttl(self) -> None:
+        clock = FakeClock(1_770_000_000.0)
+        dedupe = DeliveryDeduplicator(max_entries=2, ttl_seconds=60, clock=clock)
+        self.assertFalse(dedupe.check_and_record("d1"))
+        self.assertTrue(dedupe.check_and_record("d1"))
+        clock.advance(61)
+        self.assertFalse(dedupe.check_and_record("d1"))  # Expired after TTL
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = Path(tmpdir) / "checkpoint.json"
+            server = FakeGitHubServer(profile_name="shadow")
+            server.set_pr("acme/widget", 3, head_sha=SHA_A, etag='W/"ckpt-v1"')
+            ckpt = ReconciliationCheckpoint.load(ckpt_path)
+            reconciler = self._make_reconciler(server, profile_name="shadow", checkpoint=ckpt)
+            reconciler.poll_once()
+
+            self.assertTrue(ckpt_path.is_file())
+            reloaded = ReconciliationCheckpoint.load(ckpt_path)
+            self.assertEqual(reloaded.pr_heads["acme/widget#3"], SHA_A)
+            self.assertTrue(any(v == 'W/"ckpt-v1"' for v in reloaded.etags.values()))
+
+    def test_evaluation_coordinator_serializes_without_deadlock(self) -> None:
+        coord = EvaluationCoordinator()
+        res, passes, coalesced = coord.run(("101", 1, SHA_A), lambda: "verdict")
+        self.assertEqual(res, "verdict")
+        self.assertEqual(passes, 1)
+        self.assertFalse(coalesced)
+
+
+class CliServerAndPackagingTests(unittest.TestCase):
+    def test_cli_profile_check_and_reconcile_once_exit_codes(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = code_mower_cli.main(["github-app", "profile-check", "--profile", "shadow", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["profile"]["name"], "shadow")
+        self.assertFalse(data["profile"]["allows_merge"])
+        self.assertEqual(data["addendum"]["contents_permission"], "none")
+
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr("acme/widget", 8, head_sha=SHA_A, labels=("builder:codex", "claude-audit-done"))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci", "status": "completed", "conclusion": "success"}],
+        )
+        config = _make_config(profile_name="active", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc_once = github_app_cli.main(["reconcile", "--once", "--json"], reconciler=reconciler)
+        self.assertEqual(rc_once, 0)
+        sweep = json.loads(out.getvalue())
+        self.assertFalse(sweep["halted"])
+        self.assertEqual(sweep["repositories"][0]["pr_results"][0]["status"], "published")
+
+        # When revoked, reconcile --once returns exit code 2 with owner_action.
+        server.revoked = True
+        provider.record_auth_failure(403, endpoint="/app/installations/789012/access_tokens")
+        out_halted = io.StringIO()
+        with redirect_stdout(out_halted):
+            rc_halted = github_app_cli.main(
+                ["reconcile", "--once", "--json"], reconciler=reconciler
+            )
+        self.assertEqual(rc_halted, 2)
+        halted_payload = json.loads(out_halted.getvalue())
+        self.assertTrue(halted_payload["halted"])
+        self.assertIsNotNone(halted_payload["owner_action"])
+
+    def test_http_webhook_server_healthz_and_signature_enforcement(self) -> None:
+        server = FakeGitHubServer(profile_name="shadow")
+        server.set_pr("acme/widget", 4, head_sha=SHA_A)
+        config = _make_config(profile_name="shadow", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        http_server = github_app_cli.create_webhook_http_server(
+            reconciler, host="127.0.0.1", port=0
+        )
+        port = http_server.server_address[1]
+        thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def _request(
+                method: str,
+                path: str,
+                *,
+                body: bytes | None = None,
+                headers: dict[str, str] | None = None,
+            ) -> tuple[int, dict[str, Any]]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    req_headers = dict(headers or {})
+                    if body is not None:
+                        req_headers.setdefault("Content-Length", str(len(body)))
+                    conn.request(method, path, body=body, headers=req_headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    return resp.status, json.loads(raw.decode("utf-8"))
+                finally:
+                    conn.close()
+
+            # Healthy /healthz -> 200
+            status, health = _request("GET", "/healthz")
+            self.assertEqual(status, 200)
+            self.assertEqual(health["status"], "ok")
+
+            # Unsigned POST /webhook -> 401
+            payload = json.dumps({"zen": "keep it simple"}).encode("utf-8")
+            bad_status, _ = _request(
+                "POST",
+                "/webhook",
+                body=payload,
+                headers={
+                    "X-Hub-Signature-256": "sha256=" + "0" * 64,
+                    "X-GitHub-Delivery": "d-bad",
+                    "X-GitHub-Event": "ping",
+                },
+            )
+            self.assertEqual(bad_status, 401)
+
+            # Valid signed ping -> 200
+            good_status, body = _request(
+                "POST",
+                "/webhook",
+                body=payload,
+                headers={
+                    "X-Hub-Signature-256": compute_webhook_signature(payload, WEBHOOK_HMAC_FIXTURE),
+                    "X-GitHub-Delivery": "d-good",
+                    "X-GitHub-Event": "ping",
+                },
+            )
+            self.assertEqual(good_status, 200)
+            self.assertEqual(body["status"], "ping_ok")
+
+            # After revocation halt, /healthz returns 503 with owner_action.
+            provider.record_auth_failure(403, endpoint="/app/installations/789012/access_tokens")
+            halted_status, halted_health = _request("GET", "/healthz")
+            self.assertEqual(halted_status, 503)
+            self.assertEqual(halted_health["status"], "halted")
+            self.assertIsNotNone(halted_health["owner_action"])
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            thread.join(timeout=5.0)
+
+    def test_package_manifest_and_dockerfile_invariants(self) -> None:
+        targets = {target for _src, target, _kind in PACKAGE_FILES}
+        for path in (ROOT / "src/code_mower/github_app").glob("*.py"):
+            rel = path.relative_to(ROOT).as_posix()
+            self.assertIn(rel, targets)
+        self.assertIn("docs/github-app-setup.md", targets)
+
+        dockerfile = (ROOT / "docker/gate.Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("USER 10001:10001", dockerfile)
+        self.assertIn('ENTRYPOINT ["code-mower", "github-app"]', dockerfile)
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1", dockerfile)
+        self.assertIn(".[github-app]", dockerfile)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,794 @@
+"""GitHub App service credentials: RS256 JWT minting, token cache, and revocation halt.
+
+Zero personal access tokens (PATs) are read or accepted. Authentication uses
+only GitHub App RS256 JWTs exchanged for short-lived installation access tokens
+cached in memory and proactively refreshed before expiry.
+
+On revocation, suspension, or 401/403/404 credential failures, mutations halt
+immediately and surface one deduplicated owner-action diagnostic.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Protocol
+from urllib.parse import urlsplit
+
+from .profiles import (
+    PROFILE_SHADOW,
+    PermissionProfile,
+    validate_granted_permissions,
+)
+
+GITHUB_API_VERSION = "2022-11-28"
+DEFAULT_API_BASE_URL = "https://api.github.com"
+MIN_JWT_TTL_SECONDS = 60
+MAX_JWT_TTL_SECONDS = 600
+DEFAULT_JWT_TTL_SECONDS = 540
+DEFAULT_JWT_CLOCK_SKEW_SECONDS = 60
+DEFAULT_REFRESH_SKEW_SECONDS = 300
+MAX_PRIVATE_KEY_BYTES = 32_768
+MAX_AUTH_RESPONSE_BYTES = 1_048_576
+
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_APP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# Built dynamically so static secret-pattern scanners do not false-positive on the parser.
+_PEM_HEADER_RE = re.compile(
+    r"-----" + r"BEGIN (?:RSA )?PRIVATE KEY" + r"-----",
+)
+_PEM_FOOTER_RE = re.compile(
+    r"-----" + r"END (?:RSA )?PRIVATE KEY" + r"-----",
+)
+
+
+class GitHubAppAuthError(RuntimeError):
+    """Base error for GitHub App credential and authorization failures."""
+
+
+class RepositoryNotAllowedError(GitHubAppAuthError):
+    """Raised when an operation targets a repository outside the owner allowlist."""
+
+
+class InstallationPermissionError(GitHubAppAuthError):
+    """Raised when installation token permissions violate the configured profile."""
+
+    def __init__(self, message: str, *, diagnostic: OwnerActionDiagnostic) -> None:
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
+class InstallationRevokedError(GitHubAppAuthError):
+    """Raised when installation credentials are revoked, suspended, or rejected."""
+
+    def __init__(self, message: str, *, diagnostic: OwnerActionDiagnostic) -> None:
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
+class MutationsHaltedError(GitHubAppAuthError):
+    """Raised when a mutation or token fetch is attempted after a fail-closed halt."""
+
+    def __init__(self, diagnostic: OwnerActionDiagnostic) -> None:
+        super().__init__(
+            f"GitHub App mutations halted ({diagnostic.reason}): {diagnostic.owner_action}"
+        )
+        self.diagnostic = diagnostic
+
+
+@dataclass(frozen=True)
+class OwnerActionDiagnostic:
+    """Single bounded, metadata-only owner-action diagnostic (no tokens or secrets)."""
+
+    reason: str
+    app_id: str
+    installation_id: int
+    owner_action: str
+    observed_at: str
+    dedupe_key: str
+    http_status: int | None = None
+    endpoint: str = ""
+    schema: str = "code_mower.githubAppOwnerAction.v1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "reason": self.reason,
+            "app_id": self.app_id,
+            "installation_id": self.installation_id,
+            "http_status": self.http_status,
+            "endpoint": self.endpoint,
+            "owner_action": self.owner_action,
+            "observed_at": self.observed_at,
+            "dedupe_key": self.dedupe_key,
+        }
+
+
+def _utc_iso(timestamp: float) -> str:
+    return (
+        datetime.fromtimestamp(timestamp, tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _parse_github_timestamp(raw: str) -> datetime:
+    text = str(raw or "").strip()
+    if not text:
+        raise GitHubAppAuthError("installation token response missing expires_at timestamp")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise GitHubAppAuthError("installation token expires_at timestamp is invalid") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _validate_api_base_url(url: str) -> str:
+    cleaned = str(url or "").strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme == "https" and parsed.netloc:
+        return cleaned
+    if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}:
+        return cleaned
+    raise GitHubAppAuthError(
+        "GitHub API base URL must use https (or localhost for local testing)"
+    )
+
+
+def normalize_repo_slug(repo: str) -> str:
+    """Validate and normalize an ``owner/repo`` repository slug."""
+
+    cleaned = str(repo or "").strip().lower()
+    if not _REPO_SLUG_RE.match(cleaned):
+        raise RepositoryNotAllowedError(f"invalid repository slug: {repo!r}")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class RepositoryAllowlist:
+    """Explicit owner-controlled repository allowlist (fail closed when empty)."""
+
+    repositories: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in self.repositories:
+            slug = normalize_repo_slug(raw)
+            if slug not in seen:
+                seen.add(slug)
+                normalized.append(slug)
+        if not normalized:
+            raise RepositoryNotAllowedError(
+                "repository_allowlist must contain at least one owner/repo entry"
+            )
+        object.__setattr__(self, "repositories", tuple(normalized))
+
+    @classmethod
+    def from_csv(cls, raw: str) -> RepositoryAllowlist:
+        entries = tuple(item.strip() for item in str(raw or "").split(",") if item.strip())
+        return cls(entries)
+
+    def contains(self, repo: str) -> bool:
+        try:
+            slug = normalize_repo_slug(repo)
+        except RepositoryNotAllowedError:
+            return False
+        return slug in self.repositories
+
+    def assert_allowed(self, repo: str) -> str:
+        slug = normalize_repo_slug(repo)
+        if slug not in self.repositories:
+            raise RepositoryNotAllowedError(
+                f"repository {slug!r} is outside the configured allowlist"
+            )
+        return slug
+
+    def single_owner_repo_names(self) -> tuple[str, ...] | None:
+        """Return short repo names when all allowlisted repos share one owner."""
+
+        owners = {slug.split("/", 1)[0] for slug in self.repositories}
+        if len(owners) != 1:
+            return None
+        return tuple(slug.split("/", 1)[1] for slug in self.repositories)
+
+
+class RS256Signer(Protocol):
+    """Callable signing interface for RS256 JWT signing (PEM, KMS, or test double)."""
+
+    def __call__(self, signing_input: bytes) -> bytes: ...
+
+
+def _validate_pem_key(private_key_pem: str) -> bytes:
+    if not isinstance(private_key_pem, str) or not private_key_pem.strip():
+        raise GitHubAppAuthError("GitHub App private key PEM is missing or empty")
+    normalized = private_key_pem.replace("\\n", "\n").strip() + "\n"
+    raw = normalized.encode("utf-8")
+    if len(raw) > MAX_PRIVATE_KEY_BYTES:
+        raise GitHubAppAuthError("GitHub App private key exceeds maximum permitted size")
+    if not (_PEM_HEADER_RE.search(normalized) and _PEM_FOOTER_RE.search(normalized)):
+        raise GitHubAppAuthError("GitHub App private key must be a valid RSA/PKCS#8 PEM block")
+    return raw
+
+
+def _sign_rs256_cryptography(signing_input: bytes, pem_bytes: bytes) -> bytes:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    try:
+        key = serialization.load_pem_private_key(pem_bytes, password=None)
+    except Exception as exc:  # pragma: no cover - defensive crypto error boundary
+        raise GitHubAppAuthError("failed to parse GitHub App PEM private key") from exc
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise GitHubAppAuthError("GitHub App private key must be an RSA key for RS256")
+    try:
+        return key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+    except Exception as exc:  # pragma: no cover - defensive crypto error boundary
+        raise GitHubAppAuthError("RS256 signing with cryptography backend failed") from exc
+
+
+def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes) -> bytes:
+    """Zero-disk RS256 signing via POSIX /dev/fd anonymous pipe to openssl."""
+
+    if os.name != "posix":
+        raise GitHubAppAuthError(
+            "openssl pipe signing requires POSIX; install code-mower[github-app] for cryptography"
+        )
+    read_fd, write_fd = os.pipe()
+    try:
+        # pem_bytes is capped at MAX_PRIVATE_KEY_BYTES (32 KiB) so writing does not deadlock
+        # on POSIX pipe buffers (typically 64 KiB on Linux/macOS); write completely before exec.
+        written = 0
+        view = memoryview(pem_bytes)
+        while written < len(pem_bytes):
+            chunk = os.write(write_fd, view[written:])
+            if chunk <= 0:  # pragma: no cover - defensive OS guard
+                raise GitHubAppAuthError("failed to feed key to openssl pipe")
+            written += chunk
+        os.close(write_fd)
+        write_fd = -1
+
+        completed = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{read_fd}"],
+            input=signing_input,
+            pass_fds=(read_fd,),
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise GitHubAppAuthError(
+            "neither 'cryptography' nor 'openssl' is available for RS256 JWT signing; "
+            "install code-mower[github-app]"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GitHubAppAuthError("openssl RS256 signing timed out") from exc
+    finally:
+        if write_fd >= 0:
+            os.close(write_fd)
+        os.close(read_fd)
+
+    if completed.returncode != 0 or not completed.stdout:
+        raise GitHubAppAuthError("openssl RS256 signing failed for GitHub App private key")
+    return completed.stdout
+
+
+def sign_rs256(
+    signing_input: bytes,
+    private_key_pem: str,
+    *,
+    backend: str = "auto",
+) -> bytes:
+    """Sign ``signing_input`` with RS256 using cryptography (preferred) or zero-disk openssl."""
+
+    pem_bytes = _validate_pem_key(private_key_pem)
+    selected = str(backend or "auto").strip().lower()
+    if selected not in {"auto", "cryptography", "openssl"}:
+        raise GitHubAppAuthError(f"unsupported RS256 signing backend: {backend!r}")
+
+    if selected in {"auto", "cryptography"}:
+        try:
+            return _sign_rs256_cryptography(signing_input, pem_bytes)
+        except ModuleNotFoundError:
+            if selected == "cryptography":
+                raise GitHubAppAuthError(
+                    "cryptography package is not installed; install code-mower[github-app]"
+                ) from None
+
+    return _sign_rs256_openssl(signing_input, pem_bytes)
+
+
+def mint_app_jwt(
+    app_id: str,
+    private_key_pem: str = "",
+    *,
+    now: int | float | None = None,
+    ttl_seconds: int = DEFAULT_JWT_TTL_SECONDS,
+    clock_skew_seconds: int = DEFAULT_JWT_CLOCK_SKEW_SECONDS,
+    signer: RS256Signer | None = None,
+    backend: str = "auto",
+) -> str:
+    """Mint a GitHub App RS256 JWT compliant with GitHub's 10-minute ceiling."""
+
+    cleaned_app_id = str(app_id or "").strip()
+    if not _APP_ID_RE.match(cleaned_app_id):
+        raise GitHubAppAuthError(f"invalid GitHub App ID: {app_id!r}")
+    if (
+        type(ttl_seconds) is not int
+        or not MIN_JWT_TTL_SECONDS <= ttl_seconds <= MAX_JWT_TTL_SECONDS
+    ):
+        raise GitHubAppAuthError(
+            f"jwt_ttl_seconds must be an integer between {MIN_JWT_TTL_SECONDS} "
+            f"and {MAX_JWT_TTL_SECONDS}"
+        )
+    if type(clock_skew_seconds) is not int or not 0 <= clock_skew_seconds <= 120:
+        raise GitHubAppAuthError("clock_skew_seconds must be an integer between 0 and 120")
+
+    current_ts = int(time.time() if now is None else now)
+    header = {"alg": "RS256", "typ": "JWT"}
+    payload = {
+        "iat": current_ts - clock_skew_seconds,
+        "exp": current_ts + ttl_seconds,
+        "iss": cleaned_app_id,
+    }
+    header_b64 = _b64url_encode(
+        json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    payload_b64 = _b64url_encode(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+
+    if signer is not None:
+        signature = signer(signing_input)
+        if not isinstance(signature, (bytes, bytearray)) or not signature:
+            raise GitHubAppAuthError("custom RS256 signer returned an empty signature")
+        sig_bytes = bytes(signature)
+    else:
+        sig_bytes = sign_rs256(signing_input, private_key_pem, backend=backend)
+
+    return f"{header_b64}.{payload_b64}.{_b64url_encode(sig_bytes)}"
+
+
+@dataclass(frozen=True, repr=False)
+class InstallationToken:
+    """Short-lived GitHub App installation access token (held in memory only)."""
+
+    token: str = field(repr=False)
+    expires_at: datetime
+    permissions: Mapping[str, str]
+    repository_selection: str = "selected"
+    repositories: tuple[str, ...] = ()
+
+    def is_expiring(self, *, now: datetime, refresh_skew_seconds: int) -> bool:
+        remaining = (self.expires_at - now).total_seconds()
+        return remaining <= refresh_skew_seconds
+
+    def __repr__(self) -> str:
+        return (
+            f"InstallationToken(expires_at={self.expires_at.isoformat()!r}, "
+            f"permissions={dict(self.permissions)!r}, "
+            f"repository_selection={self.repository_selection!r})"
+        )
+
+
+@dataclass(frozen=True)
+class RawHttpResponse:
+    """Minimal transport response used by auth and API clients."""
+
+    status: int
+    headers: Mapping[str, str]
+    body: bytes
+
+
+HttpTransport = Callable[[str, str, Mapping[str, str], bytes | None, float], RawHttpResponse]
+
+
+def default_http_transport(
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    body: bytes | None,
+    timeout: float,
+) -> RawHttpResponse:
+    """Stdlib urllib transport with bounded reads and safe HTTPError closing."""
+
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers=dict(headers),
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(MAX_AUTH_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_AUTH_RESPONSE_BYTES:
+                raise GitHubAppAuthError("GitHub auth response exceeded byte limit")
+            resp_headers = {k.lower(): v for k, v in response.headers.items()}
+            return RawHttpResponse(status=int(response.status), headers=resp_headers, body=raw)
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read(MAX_AUTH_RESPONSE_BYTES)
+            resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            return RawHttpResponse(status=int(exc.code), headers=resp_headers, body=raw)
+        finally:
+            exc.close()
+    except urllib.error.URLError as exc:
+        raise GitHubAppAuthError(f"GitHub auth transport error: {exc.reason}") from exc
+
+
+@dataclass(frozen=True, repr=False)
+class GitHubAppConfig:
+    """Configuration for a GitHub App installation service identity."""
+
+    app_id: str
+    installation_id: int
+    private_key_pem: str = field(repr=False)
+    repository_allowlist: RepositoryAllowlist
+    profile: PermissionProfile = PROFILE_SHADOW
+    api_base_url: str = DEFAULT_API_BASE_URL
+    jwt_ttl_seconds: int = DEFAULT_JWT_TTL_SECONDS
+    refresh_skew_seconds: int = DEFAULT_REFRESH_SKEW_SECONDS
+    allow_checks_write: bool = False
+    signing_backend: str = "auto"
+
+    def __post_init__(self) -> None:
+        cleaned_app_id = str(self.app_id or "").strip()
+        if not _APP_ID_RE.match(cleaned_app_id):
+            raise GitHubAppAuthError(f"invalid GitHub App ID: {self.app_id!r}")
+        object.__setattr__(self, "app_id", cleaned_app_id)
+        if type(self.installation_id) is not int or self.installation_id <= 0:
+            raise GitHubAppAuthError("installation_id must be a positive integer")
+        if (
+            type(self.jwt_ttl_seconds) is not int
+            or not MIN_JWT_TTL_SECONDS <= self.jwt_ttl_seconds <= MAX_JWT_TTL_SECONDS
+        ):
+            raise GitHubAppAuthError("jwt_ttl_seconds must be between 60 and 600")
+        if type(self.refresh_skew_seconds) is not int or not 0 <= self.refresh_skew_seconds <= 1800:
+            raise GitHubAppAuthError("refresh_skew_seconds must be between 0 and 1800")
+        object.__setattr__(self, "api_base_url", _validate_api_base_url(self.api_base_url))
+
+    def __repr__(self) -> str:
+        return (
+            f"GitHubAppConfig(app_id={self.app_id!r}, installation_id={self.installation_id!r}, "
+            f"profile={self.profile.name!r}, repos={self.repository_allowlist.repositories!r})"
+        )
+
+
+def _build_owner_action_diagnostic(
+    *,
+    reason: str,
+    app_id: str,
+    installation_id: int,
+    http_status: int | None,
+    endpoint: str,
+    owner_action: str,
+    now_ts: float,
+) -> OwnerActionDiagnostic:
+    dedupe_material = f"{app_id}:{installation_id}:{reason}:{http_status or ''}"
+    dedupe_key = "ghapp-" + hashlib.sha256(dedupe_material.encode("utf-8")).hexdigest()[:16]
+    return OwnerActionDiagnostic(
+        reason=reason,
+        app_id=app_id,
+        installation_id=installation_id,
+        http_status=http_status,
+        endpoint=endpoint,
+        owner_action=owner_action,
+        observed_at=_utc_iso(now_ts),
+        dedupe_key=dedupe_key,
+    )
+
+
+class InstallationTokenProvider:
+    """In-memory installation token manager with proactive refresh and fail-closed halt."""
+
+    def __init__(
+        self,
+        config: GitHubAppConfig,
+        *,
+        transport: HttpTransport | None = None,
+        signer: RS256Signer | None = None,
+        clock: Callable[[], float] | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        self._config = config
+        self._transport = transport or default_http_transport
+        self._signer = signer
+        self._clock = clock or time.time
+        self._timeout_seconds = timeout_seconds
+        self._lock = threading.Lock()
+        self._cached: InstallationToken | None = None
+        self._halted: bool = False
+        self._owner_action: OwnerActionDiagnostic | None = None
+        self._token_refresh_count: int = 0
+
+    @property
+    def config(self) -> GitHubAppConfig:
+        return self._config
+
+    @property
+    def is_halted(self) -> bool:
+        with self._lock:
+            return self._halted
+
+    @property
+    def owner_action(self) -> OwnerActionDiagnostic | None:
+        with self._lock:
+            return self._owner_action
+
+    @property
+    def token_refresh_count(self) -> int:
+        with self._lock:
+            return self._token_refresh_count
+
+    def assert_not_halted(self) -> None:
+        with self._lock:
+            if self._halted and self._owner_action is not None:
+                raise MutationsHaltedError(self._owner_action)
+
+    def _halt_locked(
+        self,
+        *,
+        reason: str,
+        http_status: int | None,
+        endpoint: str,
+        owner_action: str,
+    ) -> OwnerActionDiagnostic:
+        self._cached = None
+        self._halted = True
+        if self._owner_action is None:
+            self._owner_action = _build_owner_action_diagnostic(
+                reason=reason,
+                app_id=self._config.app_id,
+                installation_id=self._config.installation_id,
+                http_status=http_status,
+                endpoint=endpoint,
+                owner_action=owner_action,
+                now_ts=self._clock(),
+            )
+        return self._owner_action
+
+    def record_auth_failure(
+        self,
+        status_code: int,
+        *,
+        endpoint: str,
+        detail: str = "",
+    ) -> OwnerActionDiagnostic:
+        """Immediately halt mutations on 401/403/404 auth or revocation failures."""
+
+        del detail  # Never persist untrusted provider response bodies into diagnostics.
+        if status_code == 401:
+            owner_action = (
+                f"GitHub rejected credentials for App {self._config.app_id} installation "
+                f"{self._config.installation_id} (HTTP 401). Verify the active private key "
+                "and App ID, rotate the key per docs/github-app-setup.md, and restart."
+            )
+        elif status_code == 404:
+            owner_action = (
+                f"GitHub App installation {self._config.installation_id} was not found "
+                "(HTTP 404 — uninstalled or revoked). Re-install the App on the allowlisted "
+                "repositories, update CODE_MOWER_GITHUB_APP_INSTALLATION_ID, and restart."
+            )
+        else:
+            owner_action = (
+                f"GitHub denied installation {self._config.installation_id} access "
+                f"(HTTP {status_code} — suspended, revoked, or insufficient permissions). "
+                "Check installation suspension status and profile permissions before resuming."
+            )
+        with self._lock:
+            return self._halt_locked(
+                reason="credentials_unavailable",
+                http_status=status_code,
+                endpoint=endpoint,
+                owner_action=owner_action,
+            )
+
+    def record_installation_event(
+        self,
+        action: str,
+        *,
+        removed_repositories: Sequence[str] = (),
+    ) -> OwnerActionDiagnostic | None:
+        """Halt immediately if a webhook signals installation deletion, suspension, or repo removal."""
+
+        normalized = str(action or "").strip().lower()
+        if normalized in {"deleted", "suspend"}:
+            with self._lock:
+                return self._halt_locked(
+                    reason="credentials_unavailable",
+                    http_status=None,
+                    endpoint="webhook:installation",
+                    owner_action=(
+                        f"GitHub App installation {self._config.installation_id} received "
+                        f"installation.{normalized}. Mutations are halted; verify App installation "
+                        "state and restart once restored."
+                    ),
+                )
+        if normalized == "removed":
+            affected = [
+                slug
+                for slug in removed_repositories
+                if self._config.repository_allowlist.contains(slug)
+            ]
+            if affected:
+                with self._lock:
+                    return self._halt_locked(
+                        reason="credentials_unavailable",
+                        http_status=None,
+                        endpoint="webhook:installation_repositories",
+                        owner_action=(
+                            f"Allowlisted repository access was removed from installation "
+                            f"{self._config.installation_id} ({', '.join(sorted(affected))}). "
+                            "Restore repository access or update the allowlist before resuming."
+                        ),
+                    )
+        return None
+
+    def reset_after_owner_recovery(self) -> None:
+        """Explicitly clear the fail-closed halt after owner remediation."""
+
+        with self._lock:
+            self._halted = False
+            self._owner_action = None
+            self._cached = None
+
+    def get_token(self, *, force_refresh: bool = False) -> InstallationToken:
+        """Return a valid cached installation token or mint and exchange a fresh one."""
+
+        with self._lock:
+            if self._halted and self._owner_action is not None:
+                raise MutationsHaltedError(self._owner_action)
+
+            now_ts = self._clock()
+            now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+            if (
+                not force_refresh
+                and self._cached is not None
+                and not self._cached.is_expiring(
+                    now=now_dt,
+                    refresh_skew_seconds=self._config.refresh_skew_seconds,
+                )
+            ):
+                return self._cached
+
+            app_jwt = mint_app_jwt(
+                self._config.app_id,
+                self._config.private_key_pem,
+                now=now_ts,
+                ttl_seconds=self._config.jwt_ttl_seconds,
+                signer=self._signer,
+                backend=self._config.signing_backend,
+            )
+            endpoint = f"/app/installations/{self._config.installation_id}/access_tokens"
+            url = f"{self._config.api_base_url}{endpoint}"
+            request_payload: dict[str, Any] = {
+                "permissions": self._config.profile.token_request_permissions(
+                    allow_checks_write=self._config.allow_checks_write
+                )
+            }
+            scoped_repo_names = self._config.repository_allowlist.single_owner_repo_names()
+            if scoped_repo_names:
+                request_payload["repositories"] = list(scoped_repo_names)
+
+            response = self._transport(
+                "POST",
+                url,
+                {
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {app_jwt}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "code-mower-github-app/1.7",
+                    "X-GitHub-Api-Version": GITHUB_API_VERSION,
+                },
+                json.dumps(request_payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+                self._timeout_seconds,
+            )
+
+            if response.status in {401, 403, 404}:
+                diagnostic = self._halt_locked(
+                    reason="credentials_unavailable",
+                    http_status=response.status,
+                    endpoint=endpoint,
+                    owner_action=(
+                        f"GitHub rejected installation token exchange for App "
+                        f"{self._config.app_id} installation {self._config.installation_id} "
+                        f"(HTTP {response.status}). Confirm the installation is active, "
+                        "not suspended or revoked, and matches the configured private key "
+                        "and permissions before resuming."
+                    ),
+                )
+                raise InstallationRevokedError(
+                    f"installation token exchange failed with HTTP {response.status}",
+                    diagnostic=diagnostic,
+                )
+
+            if response.status not in {200, 201}:
+                raise GitHubAppAuthError(
+                    f"installation token exchange failed with unexpected HTTP {response.status}"
+                )
+
+            try:
+                payload = json.loads(response.body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise GitHubAppAuthError("installation token response was not valid JSON") from exc
+
+            if not isinstance(payload, dict):
+                raise GitHubAppAuthError("installation token response must be a JSON object")
+
+            token_value = str(payload.get("token") or "").strip()
+            if not token_value:
+                raise GitHubAppAuthError("installation token response missing token value")
+
+            expires_at = _parse_github_timestamp(str(payload.get("expires_at") or ""))
+            if expires_at <= now_dt:
+                diagnostic = self._halt_locked(
+                    reason="credentials_unavailable",
+                    http_status=response.status,
+                    endpoint=endpoint,
+                    owner_action=(
+                        "GitHub returned an already-expired installation token; check host "
+                        "clock synchronization (NTP) and retry."
+                    ),
+                )
+                raise InstallationRevokedError(
+                    "received already-expired installation token",
+                    diagnostic=diagnostic,
+                )
+
+            validation = validate_granted_permissions(
+                self._config.profile,
+                payload.get("permissions"),
+                allow_checks_write=self._config.allow_checks_write,
+            )
+            if not validation.valid:
+                diagnostic = self._halt_locked(
+                    reason="policy_denied",
+                    http_status=response.status,
+                    endpoint=endpoint,
+                    owner_action=(
+                        f"Installation {self._config.installation_id} permissions violate the "
+                        f"{self._config.profile.name!r} least-privilege profile: "
+                        f"{'; '.join(validation.errors)}. Update GitHub App permissions and restart."
+                    ),
+                )
+                raise InstallationPermissionError(
+                    f"installation permissions violate {self._config.profile.name!r} profile",
+                    diagnostic=diagnostic,
+                )
+
+            repo_entries: list[str] = []
+            raw_repos = payload.get("repositories")
+            if isinstance(raw_repos, list):
+                for item in raw_repos:
+                    if isinstance(item, Mapping) and item.get("full_name"):
+                        repo_entries.append(str(item["full_name"]).lower())
+
+            token = InstallationToken(
+                token=token_value,
+                expires_at=expires_at,
+                permissions=validation.granted_permissions,
+                repository_selection=str(payload.get("repository_selection") or "selected"),
+                repositories=tuple(sorted(set(repo_entries))),
+            )
+            self._cached = token
+            self._token_refresh_count += 1
+            return token

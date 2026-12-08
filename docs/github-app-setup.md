@@ -1,0 +1,148 @@
+# GitHub App Service Setup And Key Rotation Runbook
+
+This guide explains how an owner provisions, configures, deploys, and rotates credentials for the Code Mower `v1.7` DB-free GitHub App merge-bar service (`#1088`), aligned with [ADR-1096](adr-1096-operator-rescope.md) and [Operator contract v1](operator-contract-v1.md).
+
+## Security Posture And Invariants
+
+The GitHub App service eliminates shared personal access tokens (PATs) and runs with a strict least-privilege, DB-free architecture:
+
+- **Zero personal PATs:** Authentication uses only a GitHub App RS256 JWT exchanged in memory for short-lived installation access tokens that proactively refresh before expiry. `GITHUB_TOKEN` and `GH_TOKEN` are never read.
+- **No `contents` permission (`read` or `write`):** Omitting `contents` prevents repository tree/blob reads, clones, archives, pushes, and merges at the GitHub permission layer.
+- **Client-boundary `patch` stripping:** Because GitHub's `pull_requests: read` permission includes `patch` hunks on PR file listings, `GitHubAppClient` refuses diff/patch media types and strips `patch` and `diff_hunk` keys immediately upon JSON decode. Diffs never enter logs, checkpoints, or projections.
+- **No merge authority:** Consistent with [Operator contract v1](operator-contract-v1.md), the App never merges pull requests (`operator_merge: false`, `merge_approval: human_required`).
+- **Narrow DB-free `post_bounded_status` addendum (ADR #1146 Section 2.1):** In `active` profile, the only remote mutation permitted without durable `#1087` state is idempotent `code-mower/gate` commit-status publication (`post_bounded_status`) keyed on `(repo_id, pr_number, head_sha)`. Unchanged statuses are skipped without issuing redundant `POST` writes.
+- **Polling-first reconciliation + webhook acceleration:** Periodic polling sweeps with ETag (`If-None-Match` / `304 Not Modified`) conditional GETs and rate-limit header backoff (`X-RateLimit-Remaining` / `Retry-After`) are mandatory from day one. Webhooks accelerate evaluation but are never the sole source of truth.
+- **Separate delivery deduplication and evaluation serialization:** `DeliveryDeduplicator` suppresses exact redeliveries by `X-GitHub-Delivery`, while `EvaluationCoordinator` serializes concurrent evaluations per `(repo_id, pr_number, head_sha)` with a fresh-state latch so reviewer completions or policy label updates on the same `head_sha` are never suppressed.
+- **Fail-closed revocation halt:** Any installation revocation, suspension, repository removal, permission violation, or unrecoverable `401`/`403`/`404` immediately clears cached tokens, halts all mutations, marks `/healthz` unhealthy (`503`), and surfaces one deduplicated `OwnerActionDiagnostic`.
+
+## Least-Privilege Permission Profiles
+
+Inspect either profile locally at any time:
+
+```sh
+code-mower github-app profile-check --profile shadow --json
+code-mower github-app profile-check --profile active --json
+```
+
+| GitHub App Permission | `shadow` Profile (Default) | `active` Profile | Notes |
+| --- | --- | --- | --- |
+| Metadata (`metadata`) | Read-only | Read-only | Mandatory GitHub App baseline |
+| Pull requests (`pull_requests`) | Read-only | Read-only | Client strips `patch` and `diff_hunk` at HTTP boundary |
+| Issues (`issues`) | Read-only | Read-only | PR label/comment metadata only |
+| Checks (`checks`) | Read-only | Read-only (optional Write for future check-run mode) | Reads CI check-run conclusions |
+| Commit statuses (`statuses`) | Read-only | **Read and write** | Idempotent `code-mower/gate` status publication (`post_bounded_status`) |
+| Contents (`contents`) | **No access** | **No access** | **Forbidden** in both profiles; prevents clones, pushes, and merges |
+| Administration / Workflows / Actions / Secrets | **No access** | **No access** | **Forbidden** in both profiles |
+
+Subscribe the GitHub App webhook to these events:
+
+- `pull_request`
+- `pull_request_review`
+- `issue_comment`
+- `check_run`
+- `check_suite`
+- `workflow_run`
+- `status`
+- `installation` and `installation_repositories` (enables immediate fail-closed revocation detection)
+
+## Owner Setup Checklist
+
+### 1. Create And Install The GitHub App
+
+1. Open GitHub **Settings -> Developer settings -> GitHub Apps -> New GitHub App**.
+2. Configure the webhook URL pointing to `https://<your-service-host>/webhook` and set a strong random webhook secret (store it in your secret manager for `CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET`).
+3. Select **exact** permissions from the table above (`shadow` first for read-only verification; upgrade to `active` only when ready to publish `code-mower/gate`). Confirm **Contents** is set to **No access**.
+4. Create the App, note the numeric **App ID**, and generate one **Private key** (PEM file). Store the private key exclusively in your secret manager or mounted mode-`0400` secret file — never commit it to Git.
+5. Install the App using **Only select repositories** (explicit repository allowlist) and record the numeric **Installation ID** from the installation URL (`/settings/installations/<INSTALLATION_ID>`).
+
+### 2. Required Environment Variables
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `CODE_MOWER_GITHUB_APP_ID` | Yes | Numeric GitHub App ID |
+| `CODE_MOWER_GITHUB_APP_INSTALLATION_ID` | Yes | Numeric Installation ID |
+| `CODE_MOWER_GITHUB_APP_PRIVATE_KEY` or `CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE` | Yes | RSA PEM private key content (secret env) or mounted file path |
+| `CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST` | Yes | Comma-separated `owner/repo` list (empty fails closed) |
+| `CODE_MOWER_GITHUB_APP_PROFILE` | No | `shadow` (default, read-only) or `active` |
+| `CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET` | For `serve` | HMAC-SHA256 webhook secret (`X-Hub-Signature-256`) |
+| `CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS` | No | Periodic polling interval in seconds (default `120`, minimum `10`) |
+| `CODE_MOWER_GITHUB_APP_CALLBACK_URL` | No | Optional HTTPS callback URL for `HttpCallbackTaskDispatcher` (omit for default `InlineTaskDispatcher`) |
+
+### 3. Verify With Single-Shot `--once` Reconciliation
+
+Run a deterministic single-shot shadow sweep before enabling resident serving or `active` mutations:
+
+```sh
+code-mower github-app reconcile --once --profile shadow --json
+```
+
+Expected behavior:
+- Exit code `0` with `halted: false`.
+- Every allowlisted open PR reports `status: "shadow_observed"` with zero write calls.
+- Any non-allowlisted repository is rejected fail-closed.
+
+## Portable Container Deployment
+
+Build and run the non-root, zero-disk-persistence container using [docker/gate.Dockerfile](../docker/gate.Dockerfile):
+
+```sh
+docker build -f docker/gate.Dockerfile -t code-mower-github-app:local .
+
+# Single-shot shadow verification with read-only root filesystem:
+docker run --rm --read-only \
+  -e CODE_MOWER_GITHUB_APP_ID="$APP_ID" \
+  -e CODE_MOWER_GITHUB_APP_INSTALLATION_ID="$INSTALL_ID" \
+  -e CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST="owner/repo" \
+  -e CODE_MOWER_GITHUB_APP_PROFILE="shadow" \
+  -v /path/to/app-key.pem:/run/secrets/github-app.pem:ro \
+  -e CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE="/run/secrets/github-app.pem" \
+  code-mower-github-app:local reconcile --once --json
+
+# Resident webhook + polling server (portable across Cloud Run, Fly.io, ECS, K8s, Docker):
+docker run --rm --read-only -p 8080:8080 \
+  -e CODE_MOWER_GITHUB_APP_ID="$APP_ID" \
+  -e CODE_MOWER_GITHUB_APP_INSTALLATION_ID="$INSTALL_ID" \
+  -e CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST="owner/repo" \
+  -e CODE_MOWER_GITHUB_APP_PROFILE="active" \
+  -e CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET="$WEBHOOK_SECRET" \
+  -v /path/to/app-key.pem:/run/secrets/github-app.pem:ro \
+  -e CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE="/run/secrets/github-app.pem" \
+  code-mower-github-app:local serve --host 0.0.0.0 --port 8080
+```
+
+### Pluggable Task Dispatch
+
+By default, the service uses `InlineTaskDispatcher` (zero external queue or cloud SDK required). When deploying behind Cloud Tasks, SQS/HTTP bridges, or an external worker queue, set `CODE_MOWER_GITHUB_APP_CALLBACK_URL` (or instantiate `HttpCallbackTaskDispatcher`) to forward closed `code_mower.githubAppReconcileTask.v1` JSON payloads to your worker endpoint.
+
+## Private Key Rotation Runbook (Zero Downtime)
+
+GitHub Apps support multiple active private keys simultaneously, enabling zero-downtime rotation:
+
+1. **Generate a new key in GitHub:** Open your GitHub App settings -> **Private keys** -> **Generate a private key**. Do **not** delete the old key yet.
+2. **Stage the new key in your secret store:** Create a new secret version containing the newly downloaded PEM file (keep file permissions `0400` / secret-manager access tightly scoped).
+3. **Verify offline with `--once`:** Run a single-shot shadow check against the new key version:
+   ```sh
+   code-mower github-app reconcile --once --profile shadow --json
+   ```
+   Confirm exit code `0`, `halted: false`, and successful token exchange.
+4. **Roll the resident container:** Deploy the new secret version to the resident service and verify `GET /healthz` returns HTTP `200` with `"status": "ok"`.
+5. **Revoke the old key in GitHub:** Once all old container replicas have drained (typically after 10 minutes — GitHub App JWTs expire in at most 10 minutes), delete the previous private key in GitHub App settings.
+6. **Confirm steady state:** Run one final `GET /healthz` check and confirm the next periodic polling sweep completes cleanly.
+
+## Webhook Secret Rotation Runbook
+
+1. Generate a new high-entropy secret string and stage it in your secret manager.
+2. Update the webhook secret in GitHub App settings and immediately roll the resident service with the updated `CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET`.
+3. During the brief cutover window, any webhook delivery rejected with `401` is automatically healed by the next periodic polling sweep (or an immediate `reconcile --once` run).
+
+## Revocation And Incident Recovery
+
+When an installation is uninstalled (`404`), suspended (`403`), has permissions expanded/reduced outside the configured profile, or has its key revoked (`401`):
+
+1. `InstallationTokenProvider` immediately drops the in-memory token, halts all mutations, and retains one deduplicated `OwnerActionDiagnostic` (`schema: code_mower.githubAppOwnerAction.v1`).
+2. `GET /healthz` switches to HTTP `503` with `"status": "halted"` and returns the single `owner_action` instruction.
+3. `reconcile --once` exits with code `2` and prints the same `owner_action`.
+4. **Owner recovery:**
+   - Resolve the root cause in GitHub (re-install the App, unsuspend installation, fix permissions to match the profile table, or rotate the private key).
+   - Verify recovery with `code-mower github-app reconcile --once --profile shadow --json`.
+   - Restart the resident service (or invoke `reset_after_owner_recovery()` in embedded runners) so a fresh installation token is verified against the profile before mutations resume.

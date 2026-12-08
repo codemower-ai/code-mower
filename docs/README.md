@@ -23,6 +23,7 @@ historical release evidence and are not current operating guidance.
 | Cloud Sharing | [Code Mower Cloud Sharing](cloud-sharing.md) |
 | Context Providers | [Context provider contract for v1.3](context-provider-contract.md) |
 | Documentation Lifecycle | [Documentation lifecycle](documentation-lifecycle.md) |
+| Github App | [GitHub App Service Setup And Key Rotation Runbook](github-app-setup.md) |
 | Graphify | [Optional Graphify setup](graphify-setup.md) |
 | Install Rehearsal | [First-User Install Rehearsal](first-user-install-rehearsal.md) |
 | Installation | [Install And Bootstrap](install.md) |
