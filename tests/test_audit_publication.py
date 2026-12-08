@@ -2537,6 +2537,67 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             extracted, _ = pub.extract_sanitized_findings(stored)
             self.assertEqual(extracted[0]["finding_id"], expected_codex_id)
 
+    def test_legacy_comment_body_retains_stable_finding_ids_and_spaced_file_locations(self):
+        from code_mower.decisions import render_audit_findings_marker, stable_finding_id
+
+        stable_id_1 = stable_finding_id("claude", "Broken link in guide", "docs/my file.md")
+        stable_id_2 = stable_finding_id("claude", "Missing guard", "src/app.py")
+
+        # 1. Bullet fallback without embedded marker preserves `Finding ID:` lines and
+        #    parses backtick-delimited paths containing spaces (sanitizing the file path
+        #    without dropping the finding).
+        legacy_bullets = {
+            "verdict": "BLOCKED",
+            "comment_body": (
+                "## Claude audit (merge-authority lane)\n\n"
+                "Findings:\n\n"
+                "- [P1] Broken link in guide -- `docs/my file.md:12`\n"
+                f"  Finding ID: `{stable_id_1}`\n"
+                "  Detail text.\n"
+                "- [P2] Missing guard -- `src/app.py:45`\n"
+                f"  Finding ID: `{stable_id_2}`\n"
+                "- [P2] Secret ID must be replaced -- `src/other.py:8`\n"
+                "  Finding ID: `AKIA1234567890ABCDEF`\n"
+            ),
+        }
+        extracted, total = pub.extract_sanitized_findings(legacy_bullets)
+        self.assertEqual(total, 3)
+        self.assertEqual(len(extracted), 3)
+        self.assertEqual(extracted[0]["finding_id"], stable_id_1)
+        self.assertEqual(extracted[0]["line"], 12)
+        self.assertEqual(extracted[0]["file"], pub.REDACTED_PATH)
+        self.assertEqual(extracted[0]["title"], "Broken link in guide")
+        self.assertEqual(extracted[1]["finding_id"], stable_id_2)
+        self.assertEqual(extracted[1]["file"], "src/app.py")
+        self.assertEqual(extracted[1]["line"], 45)
+        self.assertEqual(extracted[2]["finding_id"], "F3")
+        pub.validate_findings(extracted)
+
+        # 2. Embedded CODE_MOWER_AUDIT_FINDINGS marker is decoded and retains stable IDs.
+        marker = render_audit_findings_marker(
+            lane="codex",
+            findings=[
+                {
+                    "severity": "P1",
+                    "title": "Spaced path finding",
+                    "file": "docs/my file.md",
+                    "line": 12,
+                }
+            ],
+            complete=True,
+        )
+        expected_marker_id = stable_finding_id("codex", "Spaced path finding", "docs/my file.md")
+        legacy_marker = {
+            "verdict": "BLOCKED",
+            "comment_body": f"## Codex audit (merge-authority lane)\n\n{marker}\n",
+        }
+        marker_extracted, marker_total = pub.extract_sanitized_findings(legacy_marker)
+        self.assertEqual(marker_total, 1)
+        self.assertEqual(marker_extracted[0]["finding_id"], expected_marker_id)
+        self.assertEqual(marker_extracted[0]["line"], 12)
+        self.assertEqual(marker_extracted[0]["file"], pub.REDACTED_PATH)
+        pub.validate_findings(marker_extracted)
+
     def test_claude_blocked_artifact_recovers_findings_even_when_findings_field_empty_or_strings(self):
         from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact
 

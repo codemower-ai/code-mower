@@ -71,9 +71,13 @@ RECEIPT = re.compile(r"Local audit pr=([1-9][0-9]*) comment=([1-9][0-9]*) digest
 FINDING_ID_RE = re.compile(r"^(?:F[1-9][0-9]{0,3}|[a-z][a-z0-9-]{0,19}:[0-9a-f]{6,24})$")
 SAFE_RELATIVE_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 FINDING_LINE_RE = re.compile(
-    r"^\s*-\s*\[(?P<severity>P[0-3])\]\s*(?P<title>.*?)\s*(?:--|—)\s*`?"
-    r"(?P<file>[^`:\s]+):(?P<line>\d+)`?",
-    flags=re.MULTILINE,
+    r"^\s*-\s*\[(?P<severity>P[0-3])\]\s*(?P<title>.*?)\s*(?:--|—)\s*"
+    r"(?:`(?P<quoted_loc>[^`\r\n]+)`|(?P<bare_loc>[^\s`\r\n]+))\s*$"
+)
+FINDING_ID_LINE_RE = re.compile(r"^\s*Finding ID:\s*`?(?P<finding_id>[^`\s]+)`?\s*$")
+FINDING_LOCATION_LINE_RE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)$")
+AUDIT_FINDINGS_MARKER_RE = re.compile(
+    r"<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->"
 )
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 LOCAL_PATH_RE = re.compile(
@@ -324,6 +328,57 @@ def sanitize_finding_title(raw_title):
     return text
 
 
+def _extract_marker_findings(body):
+    match = AUDIT_FINDINGS_MARKER_RE.search(body)
+    if match is None:
+        return []
+    token = match.group(1)
+    if not token or len(token) > 64 * 1024:
+        return []
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        if len(raw) > 64 * 1024:
+            return []
+        payload = decode(raw.decode("utf-8"), 64 * 1024)
+    except (ValueError, UnicodeDecodeError, Refused):
+        return []
+    if not isinstance(payload, dict) or not isinstance(payload.get("findings"), list):
+        return []
+    return [item for item in payload["findings"] if isinstance(item, dict)]
+
+
+def _extract_bullet_findings(body):
+    items = []
+    current = None
+    for line in body.splitlines():
+        match = FINDING_LINE_RE.match(line)
+        if match is not None:
+            loc = (match.group("quoted_loc") or match.group("bare_loc") or "").strip()
+            loc_match = FINDING_LOCATION_LINE_RE.match(loc)
+            if loc_match is not None:
+                file_part = loc_match.group("file").strip()
+                line_num = int(loc_match.group("line"))
+            else:
+                file_part = loc
+                line_num = 0
+            current = {
+                "severity": match.group("severity"),
+                "title": match.group("title"),
+                "file": file_part,
+                "line": line_num,
+            }
+            items.append(current)
+            continue
+        if current is not None and "finding_id" not in current:
+            id_match = FINDING_ID_LINE_RE.match(line)
+            if id_match is not None:
+                current["finding_id"] = id_match.group("finding_id")
+            elif line.lstrip().startswith("- "):
+                current = None
+    return items
+
+
 def extract_sanitized_findings(artifact):
     """Extract and sanitize bounded finding summaries from a local artifact."""
     raw_items = []
@@ -337,15 +392,7 @@ def extract_sanitized_findings(artifact):
     ):
         body = artifact.get("comment_body")
         if isinstance(body, str):
-            for match in FINDING_LINE_RE.finditer(body):
-                raw_items.append(
-                    {
-                        "severity": match.group("severity"),
-                        "title": match.group("title"),
-                        "file": match.group("file"),
-                        "line": int(match.group("line")),
-                    }
-                )
+            raw_items = _extract_marker_findings(body) or _extract_bullet_findings(body)
     sanitized = []
     seen_ids = set()
     total_valid = 0
