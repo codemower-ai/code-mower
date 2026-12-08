@@ -28,7 +28,8 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +51,7 @@ from .dispatcher import (
     InlineTaskDispatcher,
     ReconciliationTask,
     TaskDispatcher,
+    TaskDispatchError,
 )
 from .profiles import GATE_STATUS_CONTEXT
 from .webhook import (
@@ -1018,6 +1020,12 @@ class PollSweepReport:
         }
 
 
+@dataclass
+class _RefCountedLock:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    waiters: int = 0
+
+
 class Reconciler:
     """DB-free polling-first GitHub App reconciler with optional webhook acceleration."""
 
@@ -1056,20 +1064,30 @@ class Reconciler:
             dispatcher if dispatcher is not None else InlineTaskDispatcher(self.execute_task)
         )
         self._head_locks_guard = threading.Lock()
-        self._head_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._head_locks: dict[tuple[str, str], _RefCountedLock] = {}
         if self._checkpoint.etags:
             self._client.load_etags(self._checkpoint.etags)
 
-    def _head_coordination_lock(self, slug: str, head_sha: str) -> threading.Lock:
-        """Return the single per-(repo, head_sha) lock spanning evaluation and publication."""
+    @contextmanager
+    def _head_coordination_lock(self, slug: str, head_sha: str) -> Iterator[None]:
+        """Acquire a ref-counted per-(repo, head_sha) lock spanning evaluation and publication."""
 
         key = (slug, head_sha.lower())
         with self._head_locks_guard:
-            lock = self._head_locks.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._head_locks[key] = lock
-            return lock
+            entry = self._head_locks.get(key)
+            if entry is None:
+                entry = _RefCountedLock()
+                self._head_locks[key] = entry
+            entry.waiters += 1
+        entry.lock.acquire()
+        try:
+            yield
+        finally:
+            entry.lock.release()
+            with self._head_locks_guard:
+                entry.waiters -= 1
+                if entry.waiters == 0 and self._head_locks.get(key) is entry:
+                    del self._head_locks[key]
 
     def _collect_live_shared_head_peer_verdicts(
         self,
@@ -1271,6 +1289,42 @@ class Reconciler:
             # Do not permanently suppress a failed webhook delivery so retries succeed.
             self._deduplicator.forget(event.delivery_id)
             raise
+
+        # Surface incomplete or halted inline reconciliations instead of swallowing them
+        # as HTTP 200 "dispatched" with the delivery permanently deduplicated.
+        if receipt.mode == "inline" and isinstance(receipt.result, list):
+            inline_results = [
+                item for item in receipt.result if isinstance(item, PrReconcileResult)
+            ]
+            halted_item = next(
+                (item for item in inline_results if item.status == "halted"),
+                None,
+            )
+            if halted_item is not None:
+                self._deduplicator.forget(event.delivery_id)
+                return WebhookHandleResult(
+                    status="halted",
+                    delivery_id=event.delivery_id,
+                    event_type=event.event_type,
+                    repo=event.repo_full_name,
+                    pr_number=event.pr_number,
+                    dispatch_receipt=receipt,
+                    owner_action=(
+                        halted_item.owner_action or self._client.token_provider.owner_action
+                    ),
+                )
+            incomplete_item = next(
+                (item for item in inline_results if item.status in {"error", "head_moving"}),
+                None,
+            )
+            if incomplete_item is not None:
+                self._deduplicator.forget(event.delivery_id)
+                detail = f" ({incomplete_item.error})" if incomplete_item.error else ""
+                raise TaskDispatchError(
+                    f"inline webhook reconciliation incomplete: "
+                    f"status={incomplete_item.status}{detail}"
+                )
+
         return WebhookHandleResult(
             status="dispatched",
             delivery_id=event.delivery_id,

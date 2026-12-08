@@ -1141,6 +1141,65 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         self.assertEqual(second.action, "skipped_unchanged")
         self.assertEqual(len(posted), 1)
 
+    def test_rate_limit_exceeding_max_backoff_fails_fast_without_premature_retry(self) -> None:
+        clock = FakeClock(1_770_000_000.0)
+        calls = {"n": 0}
+
+        def long_retry_after_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            calls["n"] += 1
+            return _json_response(
+                429,
+                {"message": "You have exceeded a secondary rate limit."},
+                headers={"Retry-After": "300"},
+            )
+
+        client, _ = self._build_client(long_retry_after_transport, clock=clock)
+        with self.assertRaises(GitHubAppRateLimitError) as ctx:
+            client.list_open_pulls("acme/widget")
+        self.assertEqual(ctx.exception.http_status, 429)
+        self.assertEqual(ctx.exception.retry_after_seconds, 300.0)
+        # Must fail fast on attempt 1 with ZERO sleeps and ZERO premature retries!
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(client.backoff_events, ())
+
+        # Same fail-fast guarantee for X-RateLimit-Remaining: 0 + distant X-RateLimit-Reset.
+        reset_calls = {"n": 0}
+
+        def long_reset_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            reset_calls["n"] += 1
+            return _json_response(
+                403,
+                {"message": "API rate limit exceeded"},
+                headers={
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(int(clock()) + 300),
+                },
+            )
+
+        client2, _ = self._build_client(long_reset_transport, clock=clock)
+        with self.assertRaises(GitHubAppRateLimitError) as ctx2:
+            client2.list_open_pulls("acme/widget")
+        self.assertEqual(ctx2.exception.http_status, 403)
+        self.assertEqual(ctx2.exception.retry_after_seconds, 300.0)
+        self.assertEqual(reset_calls["n"], 1)
+        self.assertEqual(clock.sleeps, [])
+        self.assertFalse(client2.token_provider.is_halted)
+
 
 class WebhookAndDispatcherTests(unittest.TestCase):
     def test_hmac_sha256_verification_and_metadata_only_parsing(self) -> None:
@@ -1259,6 +1318,99 @@ class WebhookAndDispatcherTests(unittest.TestCase):
         self.assertEqual(sent[0][0], "POST")
         self.assertEqual(sent[0][2]["X-Code-Mower-Task-Id"], task.task_id)
         self.assertEqual(sent[0][3], task.to_dict())
+
+    def test_http_callback_dispatcher_normalizes_transport_errors_to_task_dispatch_error(
+        self,
+    ) -> None:
+        task = ReconciliationTask.create(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=7,
+            head_sha=SHA_A,
+            source="webhook",
+            delivery_id="deliv-cb-err",
+            now=1_770_000_000.0,
+        )
+
+        for exc_to_raise in (
+            GitHubAppAuthError("network transport failure for https://worker.example.invalid"),
+            OSError("temporary failure in name resolution"),
+        ):
+            def failing_transport(
+                method: str,
+                url: str,
+                headers: dict[str, str],
+                body: bytes | None,
+                timeout: float,
+                _err: Exception = exc_to_raise,
+            ) -> RawHttpResponse:
+                del method, url, headers, body, timeout
+                raise _err
+
+            dispatcher = HttpCallbackTaskDispatcher(
+                "https://worker.example.invalid/reconcile",
+                transport=failing_transport,
+            )
+            with self.assertRaises(TaskDispatchError):
+                dispatcher.dispatch(task)
+
+        # End-to-end through /webhook HTTP server: callback transport error returns HTTP 503
+        # and forgets delivery_id so retry succeeds!
+        server = FakeGitHubServer(profile_name="active")
+        config = _make_config(profile_name="active", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        dns_dispatcher = HttpCallbackTaskDispatcher(
+            "https://worker.example.invalid/reconcile",
+            transport=lambda *args: (_ for _ in ()).throw(
+                GitHubAppAuthError("network transport failure")
+            ),
+        )
+        reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            dispatcher=dns_dispatcher,
+            clock=server.clock,
+        )
+        http_server = github_app_cli.create_webhook_http_server(
+            reconciler, host="127.0.0.1", port=0
+        )
+        port = http_server.server_address[1]
+        thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            payload = json.dumps(
+                {
+                    "action": "synchronize",
+                    "repository": {"id": 101, "full_name": "acme/widget"},
+                    "pull_request": {"number": 7, "head": {"sha": SHA_A}},
+                }
+            ).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "deliv-cb-dns-1",
+                "X-Hub-Signature-256": compute_webhook_signature(payload, WEBHOOK_HMAC_FIXTURE),
+            }
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("POST", "/webhook", body=payload, headers=headers)
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 503)
+                self.assertEqual(body["error"], "dispatch_failed")
+                self.assertTrue(body["retryable"])
+            finally:
+                conn.close()
+            self.assertEqual(len(reconciler.deduplicator), 0)
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            thread.join(timeout=5.0)
 
 
 class FakeGitHubServer:
@@ -2686,6 +2838,62 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(len(server.posted_statuses), 1)
         self.assertEqual(server.posted_statuses[0][2]["state"], "failure")
 
+    def test_head_coordination_lock_reclaims_finished_entries(self) -> None:
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr("acme/widget", 1, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_pr("acme/widget", 2, head_sha=SHA_B, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_B,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server.add_audit_status("acme/widget", SHA_B, lane="claude", state="success")
+        reconciler = self._make_reconciler(server, profile_name="active")
+
+        sweep = reconciler.poll_once()
+        self.assertFalse(sweep.halted)
+        self.assertEqual(reconciler._head_locks, {})
+
+        # Concurrent contention + exception inside lock MUST still reclaim entry to 0.
+        entered = threading.Event()
+        release = threading.Event()
+
+        def holder() -> None:
+            with reconciler._head_coordination_lock("acme/widget", SHA_A):
+                entered.set()
+                release.wait(timeout=5.0)
+
+        def waiter_that_raises() -> None:
+            with reconciler._head_coordination_lock("acme/widget", SHA_A):
+                raise RuntimeError("boom inside lock")
+
+        t1 = threading.Thread(target=holder)
+        t1.start()
+        self.assertTrue(entered.wait(timeout=5.0))
+        caught: list[Exception] = []
+
+        def run_waiter() -> None:
+            try:
+                waiter_that_raises()
+            except RuntimeError as exc:
+                caught.append(exc)
+
+        t2 = threading.Thread(target=run_waiter)
+        t2.start()
+        threading.Event().wait(0.03)
+        self.assertEqual(len(reconciler._head_locks), 1)
+        release.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertEqual(len(caught), 1)
+        self.assertEqual(reconciler._head_locks, {})
+
 
 class CliServerAndPackagingTests(unittest.TestCase):
     def test_cli_profile_check_and_reconcile_once_exit_codes(self) -> None:
@@ -3055,6 +3263,111 @@ class CliServerAndPackagingTests(unittest.TestCase):
             http_server.shutdown()
             http_server.server_close()
             thread.join(timeout=5.0)
+
+    def test_inline_webhook_surfaces_error_head_moving_and_halted_outcomes_as_503(self) -> None:
+        # 1. Incomplete inline outcome ("error" from failing shared-HEAD peer) -> HTTP 503 + forget.
+        server_err = FakeGitHubServer(profile_name="active")
+        server_err.set_pr("acme/widget", 1, head_sha=SHA_A, labels=("builder:codex",))
+        server_err.set_pr("acme/widget", 2, head_sha=SHA_A, labels=("builder:codex",))
+        server_err.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server_err.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server_err.pr_error_status[("acme/widget", 2)] = 500
+
+        def _post_pr_webhook(
+            reconciler: Reconciler,
+            *,
+            pr_number: int,
+            delivery_id: str,
+        ) -> tuple[int, dict[str, Any]]:
+            http_server = github_app_cli.create_webhook_http_server(
+                reconciler, host="127.0.0.1", port=0
+            )
+            port = http_server.server_address[1]
+            thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                payload = json.dumps(
+                    {
+                        "action": "synchronize",
+                        "repository": {"id": 101, "full_name": "acme/widget"},
+                        "pull_request": {"number": pr_number, "head": {"sha": SHA_A}},
+                    }
+                ).encode("utf-8")
+                headers = {
+                    "Content-Type": "application/json",
+                    "X-GitHub-Event": "pull_request",
+                    "X-GitHub-Delivery": delivery_id,
+                    "X-Hub-Signature-256": compute_webhook_signature(
+                        payload, WEBHOOK_HMAC_FIXTURE
+                    ),
+                }
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("POST", "/webhook", body=payload, headers=headers)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+            finally:
+                http_server.shutdown()
+                http_server.server_close()
+                thread.join(timeout=5.0)
+
+        def _build_reconciler(srv: FakeGitHubServer) -> Reconciler:
+            cfg = _make_config(profile_name="active", repos=("acme/widget",))
+            prov = InstallationTokenProvider(
+                cfg, transport=srv.auth_transport, signer=_dummy_signer, clock=srv.clock
+            )
+            cli = GitHubAppClient(
+                prov, transport=srv.api_transport, clock=srv.clock, sleep=srv.clock.sleep
+            )
+            return Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=srv.clock)
+
+        rec_err = _build_reconciler(server_err)
+        st_err, body_err = _post_pr_webhook(rec_err, pr_number=1, delivery_id="deliv-inline-err")
+        self.assertEqual(st_err, 503)
+        self.assertEqual(body_err["error"], "dispatch_failed")
+        self.assertTrue(body_err["retryable"])
+        self.assertEqual(len(rec_err.deduplicator), 0)
+
+        # 2. Incomplete inline outcome ("head_moving") -> HTTP 503 + forget.
+        server_move = FakeGitHubServer(profile_name="active")
+        server_move.set_pr("acme/widget", 3, head_sha=SHA_A, labels=("builder:codex",))
+        rec_move = _build_reconciler(server_move)
+        move_counter = {"n": 0}
+        orig_get = rec_move.client.get_pull_request
+
+        def always_advancing_pr(repo: str, pr_number: int, *, use_etag: bool = False) -> Any:
+            move_counter["n"] += 1
+            next_sha = f"{move_counter['n']:040x}"
+            server_move.set_pr(repo, pr_number, head_sha=next_sha, labels=("builder:codex",))
+            return orig_get(repo, pr_number, use_etag=use_etag)
+
+        rec_move.client.get_pull_request = always_advancing_pr  # type: ignore[method-assign]
+        st_move, body_move = _post_pr_webhook(
+            rec_move, pr_number=3, delivery_id="deliv-inline-moving"
+        )
+        self.assertEqual(st_move, 503)
+        self.assertEqual(body_move["error"], "dispatch_failed")
+        self.assertTrue(body_move["retryable"])
+        self.assertEqual(len(rec_move.deduplicator), 0)
+
+        # 3. Halted inline outcome ("halted" on live revocation) -> HTTP 503 + owner_action + forget.
+        server_halt = FakeGitHubServer(profile_name="active")
+        server_halt.set_pr("acme/widget", 4, head_sha=SHA_A, labels=("builder:codex",))
+        server_halt.revoked = True
+        rec_halt = _build_reconciler(server_halt)
+        st_halt, body_halt = _post_pr_webhook(
+            rec_halt, pr_number=4, delivery_id="deliv-inline-halted"
+        )
+        self.assertEqual(st_halt, 503)
+        self.assertEqual(body_halt["status"], "halted")
+        self.assertIsNotNone(body_halt["owner_action"])
+        self.assertEqual(len(rec_halt.deduplicator), 0)
 
 
 if __name__ == "__main__":

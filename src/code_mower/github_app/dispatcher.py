@@ -12,13 +12,14 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+import urllib.error
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from .auth import HttpTransport, default_http_transport, normalize_repo_slug
+from .auth import GitHubAppAuthError, HttpTransport, default_http_transport, normalize_repo_slug
 
 RECONCILE_TASK_SCHEMA = "code_mower.githubAppReconcileTask.v1"
 _ALLOWED_TASK_FIELDS = frozenset(
@@ -229,13 +230,20 @@ class HttpCallbackTaskDispatcher:
                 headers[str(key)] = str(value)
 
         encoded = json.dumps(task.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
-        response = self._transport(
-            "POST",
-            self._callback_url,
-            headers,
-            encoded,
-            self._timeout_seconds,
-        )
+        try:
+            response = self._transport(
+                "POST",
+                self._callback_url,
+                headers,
+                encoded,
+                self._timeout_seconds,
+            )
+        except TaskDispatchError:
+            raise
+        except (GitHubAppAuthError, urllib.error.URLError, OSError) as exc:
+            raise TaskDispatchError(
+                f"HTTP callback task dispatch transport error: {type(exc).__name__}"
+            ) from exc
         if not 200 <= response.status < 300:
             raise TaskDispatchError(
                 f"HTTP callback task dispatch failed with HTTP {response.status}"

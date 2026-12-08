@@ -31,6 +31,7 @@ from urllib.parse import quote
 from .auth import (
     GITHUB_API_VERSION,
     GitHubAppAuthError,
+    GitHubAppRateLimitError,
     HttpTransport,
     InstallationRevokedError,
     InstallationTokenProvider,
@@ -171,6 +172,20 @@ def is_rate_limit_response(
     return "rate limit" in lowered_body or "secondary rate limit" in lowered_body
 
 
+def required_rate_limit_wait_seconds(
+    rate_limit: RateLimitInfo,
+    *,
+    now: float,
+) -> float | None:
+    """Return the server-mandated wait from Retry-After or X-RateLimit-Reset, if present."""
+
+    if rate_limit.retry_after_seconds is not None:
+        return max(0.0, float(rate_limit.retry_after_seconds))
+    if rate_limit.remaining == 0 and rate_limit.reset_at is not None:
+        return max(1.0, float(rate_limit.reset_at) - now)
+    return None
+
+
 def compute_backoff_seconds(
     rate_limit: RateLimitInfo,
     *,
@@ -180,12 +195,8 @@ def compute_backoff_seconds(
 ) -> float:
     """Compute bounded retry backoff from Retry-After, X-RateLimit-Reset, or exponential fallback."""
 
-    if rate_limit.retry_after_seconds is not None:
-        delay = rate_limit.retry_after_seconds
-    elif rate_limit.remaining == 0 and rate_limit.reset_at is not None:
-        delay = max(1.0, float(rate_limit.reset_at) - now)
-    else:
-        delay = float(2**attempt)
+    required = required_rate_limit_wait_seconds(rate_limit, now=now)
+    delay = required if required is not None else float(2**attempt)
     return max(0.0, min(delay, max_backoff_seconds))
 
 
@@ -401,6 +412,17 @@ class GitHubAppClient:
                 )
 
             if is_rate_limit_response(raw_response.status, rate_limit, raw_response.body):
+                required_wait = required_rate_limit_wait_seconds(rate_limit, now=now_ts)
+                if required_wait is not None and required_wait > self._max_backoff_seconds:
+                    # Honor server-provided rate-limit reset deadlines instead of sleeping a
+                    # shorter capped duration and retrying prematurely.
+                    raise GitHubAppRateLimitError(
+                        f"GitHub API {upper_method} {path} rate-limited with HTTP "
+                        f"{raw_response.status} (required wait {required_wait:.1f}s exceeds "
+                        f"max_backoff_seconds={self._max_backoff_seconds:.1f}s)",
+                        http_status=raw_response.status,
+                        retry_after_seconds=required_wait,
+                    )
                 delay = compute_backoff_seconds(
                     rate_limit,
                     now=now_ts,
