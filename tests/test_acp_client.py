@@ -1477,15 +1477,73 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         await client.start()
         try:
             session_id = await client.new_session()
-            started = time.monotonic()
-            for idx in range(5):
-                result = await client.prompt(session_id, f"fast prompt {idx}")
-                self.assertEqual(result.output_text, "Hello from ACP v1")
-            elapsed = time.monotonic() - started
-            # 5 turns with a 50ms polling floor would take >= 250ms; event-driven wakeup is fast.
-            self.assertLess(elapsed, 0.2)
+            assert client._transport is not None
+            orig_wait_for = asyncio.wait_for
+            wait_for_timeouts: list[float | None] = []
+
+            async def _tracking_wait_for(aw, timeout):
+                wait_for_timeouts.append(timeout)
+                return await orig_wait_for(aw, timeout)
+
+            with (
+                mock.patch.object(
+                    client._transport,
+                    "send_request",
+                    new_callable=mock.AsyncMock,
+                    return_value={"stopReason": "end_turn"},
+                ),
+                mock.patch("asyncio.wait_for", side_effect=_tracking_wait_for),
+            ):
+                result = await client.prompt(session_id, "instant turn")
+            self.assertEqual(result.stop_reason, "end_turn")
+            # No polling timeout (e.g. 0.05s) should ever be scheduled by _consume_updates().
+            self.assertEqual(wait_for_timeouts, [])
         finally:
             await client.close()
+
+    async def test_jsonrpc_response_with_both_result_and_error_or_null_error_fails_closed(
+        self,
+    ) -> None:
+        for mode in ("both_result_and_error", "null_error_only"):
+            with self.subTest(mode=mode):
+                client = AcpClient(_make_descriptor(mode), self._binding("reviewer"))
+                with self.assertRaises(AcpProtocolError):
+                    await client.run_once("review")
+
+    async def test_unserializable_frames_raise_protocol_error_and_callback_returns_rpc_error(
+        self,
+    ) -> None:
+        # 1) Unserializable prompt payload (object / NaN) raises AcpProtocolError, not TypeError.
+        client_req = AcpClient(_make_descriptor("valid"), self._binding("reviewer"))
+        await client_req.start()
+        try:
+            session_id = await client_req.new_session()
+            for bad_block in (
+                [{"type": "text", "text": object()}],
+                [{"type": "text", "text": float("nan")}],
+            ):
+                with self.subTest(bad_block=bad_block):
+                    with self.assertRaisesRegex(AcpProtocolError, "Failed to serialize"):
+                        await client_req.prompt(session_id, bad_block)  # type: ignore[arg-type]
+        finally:
+            await client_req.close()
+
+        # 2) Unserializable client-handler callback result sends JSON-RPC -32603 instead of hanging.
+        transcript = self.root / "bad_cb_serialize.json"
+        client_cb = AcpClient(
+            _make_descriptor("unsolicited_fs_and_terminal", transcript=transcript),
+            self._binding("builder"),
+            client_handlers={
+                "fs/write_text_file": lambda _params: {"bad": object(), "nan": float("nan")}
+            },
+        )
+        result = await client_cb.run_once("build")
+        self.assertEqual(result.stop_reason, "end_turn")
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        fs_resp = recorded["client_method_responses"][0]
+        self.assertIn("error", fs_resp)
+        self.assertEqual(fs_resp["error"]["code"], -32603)
+        self.assertIn("serialization error", fs_resp["error"]["message"])
 
     def test_stderr_excerpt_enforces_max_stderr_bytes_after_utf8_replacement_decoding(
         self,

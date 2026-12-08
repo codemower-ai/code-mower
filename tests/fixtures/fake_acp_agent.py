@@ -157,6 +157,12 @@ class FakeAcpAgent:
         if self.mode == "invalid_envelope":
             self.send_raw('{"id": 1, "result": {}}\n')
             return
+        if self.mode == "both_result_and_error":
+            self.send({"jsonrpc": "2.0", "id": req_id, "result": {}, "error": None})
+            return
+        if self.mode == "null_error_only":
+            self.send({"jsonrpc": "2.0", "id": req_id, "error": None})
+            return
         if self.mode == "oversized_frame":
             self.send_raw('{"jsonrpc":"2.0","id":1,"result":{"pad":"' + ("x" * 8192) + '"}}\n')
             return

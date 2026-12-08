@@ -256,9 +256,18 @@ class JsonRpcStdioTransport:
         timeout_s: float | None = None,
         stage: str = "write",
     ) -> None:
-        raw = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode(
-            "utf-8"
-        )
+        try:
+            encoded_json = json.dumps(
+                payload,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        except (TypeError, ValueError) as exc:
+            raise AcpProtocolError(
+                f"Failed to serialize ACP JSON-RPC frame: {exc}"
+            ) from exc
+        raw = (encoded_json + "\n").encode("utf-8")
         if len(raw) - 1 > self._limits.max_frame_bytes:
             raise AcpTransportError(
                 f"Outgoing ACP JSON-RPC frame exceeded max_frame_bytes ({self._limits.max_frame_bytes})"
@@ -455,7 +464,16 @@ class JsonRpcStdioTransport:
             future = self._pending.pop(req_id, None)
             if future is None or future.done():
                 return
-            if "error" in message and message["error"] is not None:
+            has_result = "result" in message
+            has_error = "error" in message
+            if has_result and has_error:
+                future.set_exception(
+                    AcpProtocolError(
+                        "JSON-RPC 2.0 response must not contain both 'result' and 'error'"
+                    )
+                )
+                return
+            if has_error:
                 err_obj = message["error"]
                 if not isinstance(err_obj, dict):
                     future.set_exception(
@@ -481,7 +499,7 @@ class JsonRpcStdioTransport:
                         )
                     )
                 return
-            if "result" not in message:
+            if not has_result:
                 future.set_exception(
                     AcpProtocolError("JSON-RPC response missing both 'result' and 'error'")
                 )
@@ -532,6 +550,25 @@ class JsonRpcStdioTransport:
                         timeout_s=min(2.0, self._limits.cancel_timeout_s),
                         stage="callback_response",
                     )
+                except AcpProtocolError as exc:
+                    fallback: dict[str, Any] = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32603,
+                            "message": (
+                                f"Client callback response serialization error for {method}: {exc}"
+                            ),
+                        },
+                    }
+                    try:
+                        await self._write_frame(
+                            fallback,
+                            timeout_s=min(2.0, self._limits.cancel_timeout_s),
+                            stage="callback_response",
+                        )
+                    except AcpError:
+                        pass
                 except AcpError:
                     pass
 
