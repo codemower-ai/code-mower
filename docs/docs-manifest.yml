@@ -148,6 +148,9 @@ documents:
   status: supporting
 - path: docs/lens-calibration-report.md
   status: supporting
+- path: docs/linux-container-runtime.md
+  status: canonical
+  subject: linux-container-runtime
 - path: docs/local-audit-runner.md
   status: supporting
 - path: docs/mirror-removal-runbook.md

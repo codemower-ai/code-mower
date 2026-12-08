@@ -49,6 +49,7 @@ share_safe_doctor_report = _doctor_checks.share_safe_doctor_report
 resolve_doctor_config_path = _doctor_checks.resolve_doctor_config_path
 resolve_doctor_config_path_for_script = _doctor_checks.resolve_doctor_config_path_for_script
 resolve_doctor_provider_templates_path = _doctor_checks.resolve_doctor_provider_templates_path
+run_container_doctor = _doctor_checks.run_container_doctor
 run_doctor = _doctor_checks.run_doctor
 _token_file_mentions_cloud_token = _doctor_checks.token_file_mentions_cloud_token
 _apply_first_run_defaults = _doctor_checks.apply_first_run_defaults
@@ -160,6 +161,116 @@ _DOCTOR_COMPAT_EXPORTS = (
 )
 
 
+def _container_doctor_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="code-mower doctor --container",
+        description="Run privacy-safe Linux container runtime diagnostics.",
+    )
+    parser.add_argument(
+        "--container",
+        action="store_true",
+        help="Run Linux container runtime readiness checks.",
+    )
+    parser.add_argument(
+        "--healthcheck",
+        action="store_true",
+        help="Lightweight readiness probe for Docker HEALTHCHECK (skips external network probe unless --online is set).",
+    )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="Provider profile to validate (metadata-only, codex, claude, both).",
+    )
+    parser.add_argument(
+        "--posture",
+        default=None,
+        help="Operational write posture (demonstrator, shadow, active-supervised).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Durable volume path to validate (defaults to CODE_MOWER_DATA_DIR or /var/lib/code-mower).",
+    )
+    parser.add_argument(
+        "--github-api-url",
+        default=None,
+        help="GitHub API HTTPS endpoint for reachability checks.",
+    )
+    net_group = parser.add_mutually_exclusive_group()
+    net_group.add_argument(
+        "--offline",
+        action="store_true",
+        help="Skip outbound GitHub API reachability probe.",
+    )
+    net_group.add_argument(
+        "--online",
+        action="store_true",
+        help="Force outbound GitHub API reachability probe even with --healthcheck.",
+    )
+    parser.add_argument("--http-timeout", type=int, default=5)
+    parser.add_argument(
+        "--max-clock-skew",
+        type=int,
+        default=_doctor_checks.DEFAULT_MAX_CLOCK_SKEW_SECONDS,
+        help="Maximum tolerated system clock skew in seconds before warning.",
+    )
+    detail_group = parser.add_mutually_exclusive_group()
+    detail_group.add_argument("--concise", action="store_true")
+    detail_group.add_argument("--advanced", action="store_true")
+    path_group = parser.add_mutually_exclusive_group()
+    path_group.add_argument("--share-safe", action="store_true")
+    path_group.add_argument("--include-local-paths", action="store_true")
+    parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if args.http_timeout < 1:
+        parser.error("--http-timeout must be at least 1")
+    if args.max_clock_skew < 0:
+        parser.error("--max-clock-skew must be non-negative")
+
+    include_local_paths = bool(args.include_local_paths and not args.share_safe)
+    offline_override: bool | None = (
+        True if args.offline else (False if args.online else None)
+    )
+    report = run_container_doctor(
+        data_dir=args.data_dir,
+        profile=args.profile,
+        posture=args.posture,
+        api_url=args.github_api_url,
+        offline=offline_override,
+        healthcheck=bool(args.healthcheck and not args.online),
+        http_timeout=args.http_timeout,
+        max_clock_skew_seconds=args.max_clock_skew,
+        include_local_paths=include_local_paths,
+    )
+
+    if args.json:
+        print(
+            json.dumps(
+                doctor_report_payload(report, include_local_paths=include_local_paths),
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    elif args.healthcheck:
+        status_label = "FAIL" if report.failures or (args.strict and report.warnings) else "OK"
+        print(
+            f"container healthcheck: {status_label} "
+            f"(checks={len(report.checks)}, failures={report.failures}, warnings={report.warnings})"
+        )
+    elif args.concise and not args.advanced:
+        print(render_doctor_summary(report), end="")
+    else:
+        print(render_doctor_text(report), end="")
+
+    if report.failures:
+        return 1
+    if args.strict and report.warnings:
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # Slack has a deliberately separate output boundary: generic doctor output
     # includes repository paths and provider details unsuitable for this surface.
@@ -171,8 +282,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         raw_args.remove("--slack")
         return slack_setup.main(["doctor", *raw_args])
+    if "--container" in raw_args:
+        return _container_doctor_main(raw_args)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slack", action="store_true", help="Run only the optional redacted Slack doctor; use --slack --help for probe options.")
+    parser.add_argument("--container", action="store_true", help="Run privacy-safe Linux container runtime diagnostics; use --container --help for container options.")
     parser.add_argument('--context-online', action='store_true', help='Deliberately verify selected context authorization; never searches')
     parser.add_argument('--context-state-dir', type=Path, help='Private context store outside repositories')
     # Defaulted after parsing so that an explicit positional selection stays

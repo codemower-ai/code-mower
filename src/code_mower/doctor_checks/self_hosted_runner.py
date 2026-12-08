@@ -33,18 +33,22 @@ try:  # pragma: no cover - fallback supports extracted tools shims.
     from code_mower import config as code_mower_config
     from code_mower import init as code_mower_init
     from code_mower.workflow_actionlint import (
+        BUILTIN_SELF_HOSTED_LABELS,
         GeneratedWorkflow,
         WorkflowLintError,
         custom_self_hosted_runner_labels,
         run_actionlint_on_workflows,
+        self_hosted_runs_on_labels,
     )
 except ImportError:  # pragma: no cover - direct tools execution fallback.
     from tools import code_mower_config, code_mower_init
     from tools.workflow_actionlint import (
+        BUILTIN_SELF_HOSTED_LABELS,
         GeneratedWorkflow,
         WorkflowLintError,
         custom_self_hosted_runner_labels,
         run_actionlint_on_workflows,
+        self_hosted_runs_on_labels,
     )
 
 
@@ -640,8 +644,16 @@ def check_runner_workflow_labels(
             detail={"error": str(exc)},
             remediation="Fix the Code Mower config, then rerun `code-mower doctor --runner`.",
         )
-    expected = custom_self_hosted_runner_labels(workflows)
-    if not expected:
+    expected_custom = custom_self_hosted_runner_labels(workflows)
+    required_sets: list[tuple[str, ...]] = []
+    seen_sets: set[frozenset[str]] = set()
+    for workflow in workflows:
+        for label_set in self_hosted_runs_on_labels(workflow.text):
+            key = frozenset(label.lower() for label in label_set)
+            if key and key not in seen_sets:
+                seen_sets.add(key)
+                required_sets.append(tuple(label_set))
+    if not required_sets:
         return DoctorCheck(
             name="runtime.runner_workflow_labels",
             status=STATUS_SKIP,
@@ -659,27 +671,76 @@ def check_runner_workflow_labels(
             name="runtime.runner_workflow_labels",
             status=STATUS_FAIL,
             message="could not discover this runner's registered labels",
-            detail={"expected_custom_labels": list(expected)},
+            detail={
+                "expected_label_sets": [list(label_set) for label_set in required_sets],
+                "expected_custom_labels": list(expected_custom),
+            },
             remediation=(
                 "Run doctor inside a runner job with CODE_MOWER_RUNNER_LABELS set, "
-                "or run it on the runner Mac with RUNNER_NAME and `gh api` access "
+                "or run it on the runner host with RUNNER_NAME and `gh api` access "
                 "to the repository runner inventory."
             ),
         )
-    missing = sorted(set(expected) - set(labels))
+    actual_lower = {label.lower() for label in labels}
+
+    def _custom_lower(label_set: tuple[str, ...]) -> set[str]:
+        return {
+            label.lower()
+            for label in label_set
+            if label.lower() not in BUILTIN_SELF_HOSTED_LABELS
+        }
+
+    def _missing_for(label_set: tuple[str, ...]) -> list[str]:
+        return sorted(label for label in label_set if label.lower() not in actual_lower)
+
+    matched_sets = [
+        label_set for label_set in required_sets if not _missing_for(label_set)
+    ]
+    advertised_custom = {
+        custom
+        for label_set in required_sets
+        for custom in _custom_lower(label_set)
+        if custom in actual_lower
+    }
+    satisfied_custom = {
+        custom
+        for label_set in matched_sets
+        for custom in _custom_lower(label_set)
+    }
+    unsatisfied_advertised = advertised_custom - satisfied_custom
+
+    if matched_sets and not unsatisfied_advertised:
+        missing = []
+    elif unsatisfied_advertised:
+        missing_set: set[str] = set()
+        for custom in sorted(unsatisfied_advertised):
+            role_sets = [
+                label_set
+                for label_set in required_sets
+                if custom in _custom_lower(label_set)
+            ]
+            closest = min(role_sets, key=lambda label_set: len(_missing_for(label_set)))
+            missing_set.update(_missing_for(closest))
+        missing = sorted(missing_set)
+    else:
+        closest = min(required_sets, key=lambda label_set: len(_missing_for(label_set)))
+        missing = _missing_for(closest)
+
     if missing:
         return DoctorCheck(
             name="runtime.runner_workflow_labels",
             status=STATUS_FAIL,
             message="runner labels do not match generated workflow runs-on labels",
             detail={
-                "expected_custom_labels": list(expected),
+                "expected_label_sets": [list(label_set) for label_set in required_sets],
+                "expected_custom_labels": list(expected_custom),
                 "actual_labels": sorted(labels),
                 "missing_labels": missing,
             },
             remediation=(
-                "Add the missing custom label to the self-hosted runner or update "
-                "owner_surface.local_audit_runner_label and regenerate workflows."
+                "Add the missing label(s) to the self-hosted runner or update "
+                "owner_surface.local_audit_runner_label / owner_surface.local_audit_runner_labels "
+                "and regenerate workflows."
             ),
         )
     return DoctorCheck(
@@ -687,7 +748,8 @@ def check_runner_workflow_labels(
         status=STATUS_PASS,
         message="runner labels match generated workflow runs-on labels",
         detail={
-            "expected_custom_labels": list(expected),
+            "expected_label_sets": [list(label_set) for label_set in required_sets],
+            "expected_custom_labels": list(expected_custom),
             "actual_labels": sorted(labels),
         },
     )

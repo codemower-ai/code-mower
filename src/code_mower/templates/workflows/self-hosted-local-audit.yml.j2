@@ -71,7 +71,7 @@ jobs:
     if: >-
       vars.__LOCAL_AUDIT_RUNNER_ENABLED_VAR__ == 'true' &&
       needs.prepare.outputs.ready == 'true'
-    runs-on: [self-hosted, macOS, __LOCAL_AUDIT_RUNNER_LABEL__]
+    runs-on: [__LOCAL_AUDIT_RUNNER_LABELS__]
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -90,6 +90,8 @@ jobs:
       CODE_MOWER_AUDIT_STAGE_PATH: {% raw %}${{ github.workspace }}/audit-publication-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.lane.lane }}.json{% endraw %}
     steps:
       - name: Verify local runner environment
+        env:
+          CODE_MOWER_LOCAL_AUDIT_RUNNER_LABEL: __LOCAL_AUDIT_RUNNER_LABEL_YAML__
         run: |
           set -euo pipefail
           missing=0
@@ -102,7 +104,7 @@ jobs:
           if [ "${missing}" -ne 0 ]; then
             exit 1
           fi
-          echo "Using Code Mower runner label __LOCAL_AUDIT_RUNNER_LABEL__"
+          echo "Using Code Mower runner label ${CODE_MOWER_LOCAL_AUDIT_RUNNER_LABEL}"
 
       - name: Check out trusted Code Mower support files from default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

@@ -32,7 +32,7 @@ def doctor_check_group_id(name: str, lane: str | None = None) -> str:
         return "output"
     if lane or name.startswith(("env.", "provider.", "runtime.local_cli")):
         return "providers"
-    if name.startswith("runtime."):
+    if name.startswith(("runtime.", "container.")):
         return "runtime"
     if name.startswith(("config.", "provider_templates.", "profile.", "doctor.", "tracker.", "context.")):
         return "setup"

@@ -189,6 +189,7 @@ PACKAGE_FILES = (
     ("src/code_mower/cloud_client/upload.py", "src/code_mower/cloud_client/upload.py", "core"),
     ("src/code_mower/cloud_client/work_types.py", "src/code_mower/cloud_client/work_types.py", "core"),
     ("src/code_mower/config.py", "src/code_mower/config.py", "core"),
+    ("src/code_mower/container_entrypoint.py", "src/code_mower/container_entrypoint.py", "core"),
     ("src/code_mower/tracker_contract.py", "src/code_mower/tracker_contract.py", "core"),
     ("src/code_mower/tracker_queue.py", "src/code_mower/tracker_queue.py", "core"),
     ("src/code_mower/code_mower_context_packs.py", "src/code_mower/code_mower_context_packs.py", "core"),
@@ -199,6 +200,7 @@ PACKAGE_FILES = (
     ("src/code_mower/doctor_checks/audit_limits.py", "src/code_mower/doctor_checks/audit_limits.py", "core"),
     ("src/code_mower/doctor_checks/cloud.py", "src/code_mower/doctor_checks/cloud.py", "core"),
     ("src/code_mower/doctor_checks/common.py", "src/code_mower/doctor_checks/common.py", "core"),
+    ("src/code_mower/doctor_checks/container.py", "src/code_mower/doctor_checks/container.py", "core"),
     ("src/code_mower/doctor_checks/github_actions.py", "src/code_mower/doctor_checks/github_actions.py", "core"),
     (
         "src/code_mower/doctor_checks/github_actions_permissions.py",
@@ -749,7 +751,11 @@ PACKAGE_FILES = (
     ("docs/release-qualification.md", "docs/release-qualification.md", "doc"),
     ("docs/github-setup.md", "docs/github-setup.md", "doc"),
     ("docs/github-app-setup.md", "docs/github-app-setup.md", "doc"),
+    ("docs/linux-container-runtime.md", "docs/linux-container-runtime.md", "doc"),
     ("docker/gate.Dockerfile", "docker/gate.Dockerfile", "package"),
+    ("docker/runtime.Dockerfile", "docker/runtime.Dockerfile", "package"),
+    ("docker/compose.yaml", "docker/compose.yaml", "package"),
+    ("docker/compose.secrets.yaml", "docker/compose.secrets.yaml", "package"),
     ("docs/local-audit-runner.md", "docs/local-audit-runner.md", "doc"),
     ("docs/troubleshooting.md", "docs/troubleshooting.md", "doc"),
     (

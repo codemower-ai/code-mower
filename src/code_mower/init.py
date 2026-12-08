@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+import yaml
+
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -288,6 +290,7 @@ OWNER_SURFACE_DEFAULTS = {
     "gate_health_max_wait_minutes": "30",
     "gate_health_liveness_minutes": "45",
     "local_audit_runner_label": LOCAL_AUDIT_RUNNER_LABEL,
+    "local_audit_runner_labels": "",
     "local_audit_runner_enabled_var": "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
     "lane_runner_labels": "self-hosted,macOS,code-mower-lane",
     "lane_runner_enabled_var": "LANE_MAC_RUNNER_ENABLED",
@@ -660,13 +663,70 @@ def _csv_items(value: Any, default: str = "") -> tuple[str, ...]:
     return tuple(item.strip() for item in default.split(",") if item.strip())
 
 
+_PLAIN_YAML_RUNNER_LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_YAML_NON_STRING_KEYWORDS = frozenset(
+    {
+        "true",
+        "false",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "y",
+        "n",
+        "null",
+        "nan",
+        "inf",
+    }
+)
+_BUILTIN_SELF_HOSTED_RUNNER_LABELS = frozenset(
+    {"self-hosted", "linux", "windows", "macos", "x64", "arm", "arm64"}
+)
+
+
 def _lane_runner_label_items(value: Any) -> tuple[str, ...]:
     default = OWNER_SURFACE_DEFAULTS["lane_runner_labels"]
     return _csv_items(value, default) or _csv_items(default)
 
 
+def _yaml_runner_label(label: str) -> str:
+    """Emit an unquoted YAML scalar only when unambiguous in both YAML 1.1 and 1.2."""
+
+    if (
+        _PLAIN_YAML_RUNNER_LABEL_RE.fullmatch(label)
+        and label.lower() not in _YAML_NON_STRING_KEYWORDS
+    ):
+        try:
+            parsed = yaml.safe_load(label)
+        except yaml.YAMLError:
+            parsed = None
+        if type(parsed) is str and parsed == label:
+            return label
+    return json.dumps(label, ensure_ascii=False)
+
+
+def _local_audit_runner_labels_yaml(
+    labels: Sequence[str] | str,
+    local_audit_runner_label: str,
+) -> str:
+    """Render runs-on labels for self-hosted local audits.
+
+    Defaults to ``self-hosted, macOS, <local_audit_runner_label>`` when
+    ``owner_surface.local_audit_runner_labels`` is omitted so existing macOS
+    workflows stay byte-for-byte identical.
+    """
+
+    if isinstance(labels, str):
+        items = _csv_items(labels)
+    else:
+        items = tuple(str(item).strip() for item in labels if str(item).strip())
+    if not items:
+        return f"self-hosted, macOS, {_yaml_runner_label(local_audit_runner_label)}"
+    return ", ".join(_yaml_runner_label(item) for item in items)
+
+
 def _yaml_scalar(value: Any) -> str:
-    return json.dumps(str(value))
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 def _shell_literal(value: Any) -> str:
@@ -695,6 +755,30 @@ def _owner_surface_config(config: Mapping[str, Any]) -> dict[str, str]:
         if key == "lane_runner_labels":
             rendered[key] = ",".join(_lane_runner_label_items(surface.get(key)))
             continue
+        if key == "local_audit_runner_labels":
+            raw_labels = surface.get(key)
+            if key in surface and raw_labels is not None:
+                if isinstance(raw_labels, list) and any(
+                    isinstance(item, str) and "," in item for item in raw_labels
+                ):
+                    raise ConfigError(
+                        "owner_surface.local_audit_runner_labels items must not contain commas"
+                    )
+                normalized_items = _csv_items(raw_labels)
+                if not normalized_items:
+                    raise ConfigError(
+                        "owner_surface.local_audit_runner_labels must specify at least one "
+                        "runner label including 'self-hosted'"
+                    )
+                if "self-hosted" not in {item.lower() for item in normalized_items}:
+                    raise ConfigError(
+                        "owner_surface.local_audit_runner_labels must include 'self-hosted' "
+                        "so local CLI audits never target GitHub-hosted runners"
+                    )
+                rendered[key] = ",".join(normalized_items)
+            else:
+                rendered[key] = ""
+            continue
         if key in {"phase_labels", "lane_runner_trusted_authors"}:
             rendered[key] = _csv_value(surface.get(key), default)
             continue
@@ -705,6 +789,28 @@ def _owner_surface_config(config: Mapping[str, Any]) -> dict[str, str]:
         rendered[key] = str(value).strip() if value is not None else default
         if not rendered[key]:
             rendered[key] = default
+    if rendered.get("local_audit_runner_label") and "," in rendered["local_audit_runner_label"]:
+        raise ConfigError("owner_surface.local_audit_runner_label must not contain commas")
+    if rendered.get("local_audit_runner_labels"):
+        label_items = _csv_items(rendered["local_audit_runner_labels"])
+        explicit_singular = str(surface.get("local_audit_runner_label") or "").strip()
+        if explicit_singular:
+            if explicit_singular.lower() not in {item.lower() for item in label_items}:
+                raise ConfigError(
+                    f"owner_surface.local_audit_runner_label ({explicit_singular!r}) must appear in "
+                    "owner_surface.local_audit_runner_labels so gate-health monitors the same "
+                    "runner as generated workflows"
+                )
+        else:
+            custom = [
+                item
+                for item in label_items
+                if item.lower() not in _BUILTIN_SELF_HOSTED_RUNNER_LABELS
+            ]
+            if custom:
+                rendered["local_audit_runner_label"] = custom[0]
+            elif label_items:
+                rendered["local_audit_runner_label"] = label_items[-1]
     return rendered
 
 
@@ -848,6 +954,7 @@ def _local_audit_workflow_entry(
     entries: tuple[dict[str, str], ...],
     *,
     local_audit_runner_label: str = LOCAL_AUDIT_RUNNER_LABEL,
+    local_audit_runner_labels: Sequence[str] | str = "",
     local_audit_runner_enabled_var: str = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
     gate_enabled: bool = True,
 ) -> dict[str, str]:
@@ -866,6 +973,10 @@ def _local_audit_workflow_entry(
         "local_audit_label_match": _local_audit_label_expression(entries, "event"),
         "local_audit_label_contains": _local_audit_label_expression(entries, "pull_request"),
         "local_audit_runner_label": local_audit_runner_label,
+        "local_audit_runner_labels": _local_audit_runner_labels_yaml(
+            local_audit_runner_labels,
+            local_audit_runner_label,
+        ),
         "local_audit_runner_enabled_var": local_audit_runner_enabled_var,
         "local_audit_token_env_assignments": token_assignments,
         "local_audit_legacy_trigger": (
@@ -952,6 +1063,14 @@ def _gate_health_workflow_entry(
         "gate_health_max_wait_minutes": owner_surface["gate_health_max_wait_minutes"],
         "gate_health_liveness_minutes": owner_surface["gate_health_liveness_minutes"],
         "local_audit_runner_label": owner_surface["local_audit_runner_label"] if include_local_audit_runner else "",
+        "local_audit_runner_labels_csv": (
+            (
+                owner_surface["local_audit_runner_labels"]
+                or f"self-hosted,macOS,{owner_surface['local_audit_runner_label']}"
+            )
+            if include_local_audit_runner
+            else ""
+        ),
         "needs_owner_label": owner_surface["needs_owner_label"],
         "owner_sitting_label": owner_surface["owner_sitting_label"],
         "owner_login": owner_surface["owner_login"],
@@ -2067,8 +2186,18 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__LOCAL_AUDIT_LANES_JSON__": str(entry.get("local_audit_lanes_json") or "[]"),
         "__LOCAL_AUDIT_LEGACY_TRIGGER__": str(entry.get("local_audit_legacy_trigger") or ""),
         "__LOCAL_AUDIT_RUNNER_LABEL__": str(entry.get("local_audit_runner_label") or ""),
+        "__LOCAL_AUDIT_RUNNER_LABELS__": str(
+            entry.get("local_audit_runner_labels")
+            or _local_audit_runner_labels_yaml(
+                "",
+                str(entry.get("local_audit_runner_label") or LOCAL_AUDIT_RUNNER_LABEL),
+            )
+        ),
         "__LOCAL_AUDIT_RUNNER_LABEL_YAML__": _yaml_scalar(
             entry.get("local_audit_runner_label") or ""
+        ),
+        "__LOCAL_AUDIT_RUNNER_LABELS_YAML__": _yaml_scalar(
+            entry.get("local_audit_runner_labels_csv") or ""
         ),
         "__LOCAL_AUDIT_RUNNER_ENABLED_VAR__": str(
             entry.get("local_audit_runner_enabled_var")
@@ -2957,6 +3086,7 @@ def render_init_plan(
             _local_audit_workflow_entry(
                 local_audit_entries,
                 local_audit_runner_label=owner_surface["local_audit_runner_label"],
+                local_audit_runner_labels=owner_surface["local_audit_runner_labels"],
                 local_audit_runner_enabled_var=owner_surface[
                     "local_audit_runner_enabled_var"
                 ],

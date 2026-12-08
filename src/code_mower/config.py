@@ -645,13 +645,78 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 label_value = owner_surface_map.get(key)
                 if label_value is not None and label_value != "":
                     _require_safe_label(label_value, f"owner_surface.{key}", issues)
-        for key in ("phase_labels", "lane_runner_labels"):
+        for key in ("phase_labels", "lane_runner_labels", "local_audit_runner_labels"):
             if key in owner_surface_map:
                 _validate_safe_label_items(
                     owner_surface_map.get(key),
                     f"owner_surface.{key}",
                     issues,
                 )
+        raw_audit_labels = owner_surface_map.get("local_audit_runner_labels")
+        raw_audit_label = owner_surface_map.get("local_audit_runner_label")
+        if isinstance(raw_audit_label, str) and "," in raw_audit_label:
+            issues.append(
+                ConfigIssue(
+                    "owner_surface.local_audit_runner_label",
+                    "must not contain commas",
+                )
+            )
+        if "local_audit_runner_labels" in owner_surface_map and raw_audit_labels is not None:
+            if isinstance(raw_audit_labels, str):
+                audit_label_items = [
+                    part.strip() for part in raw_audit_labels.split(",") if part.strip()
+                ]
+            elif isinstance(raw_audit_labels, list):
+                comma_items = [
+                    index
+                    for index, item in enumerate(raw_audit_labels)
+                    if isinstance(item, str) and "," in item
+                ]
+                for index in comma_items:
+                    issues.append(
+                        ConfigIssue(
+                            f"owner_surface.local_audit_runner_labels[{index}]",
+                            "runner label items must not contain commas",
+                        )
+                    )
+                audit_label_items = (
+                    None
+                    if comma_items
+                    else [
+                        str(item).strip()
+                        for item in raw_audit_labels
+                        if isinstance(item, str) and item.strip()
+                    ]
+                )
+            else:
+                audit_label_items = None
+            if audit_label_items is not None:
+                if not audit_label_items:
+                    issues.append(
+                        ConfigIssue(
+                            "owner_surface.local_audit_runner_labels",
+                            "must specify at least one runner label including 'self-hosted'",
+                        )
+                    )
+                elif "self-hosted" not in {item.lower() for item in audit_label_items}:
+                    issues.append(
+                        ConfigIssue(
+                            "owner_surface.local_audit_runner_labels",
+                            "must include 'self-hosted' so local CLI audits never target GitHub-hosted runners",
+                        )
+                    )
+                elif raw_audit_label not in (None, "") and isinstance(raw_audit_label, str):
+                    singular = raw_audit_label.strip()
+                    if singular and singular.lower() not in {
+                        item.lower() for item in audit_label_items
+                    }:
+                        issues.append(
+                            ConfigIssue(
+                                "owner_surface.local_audit_runner_label",
+                                "must match one of owner_surface.local_audit_runner_labels "
+                                "so gate-health monitors the same runner as generated workflows",
+                            )
+                        )
         for key in (
             "weekly_cron",
             "gate_health_cron",

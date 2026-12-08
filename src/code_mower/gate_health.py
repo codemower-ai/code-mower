@@ -496,28 +496,68 @@ def recent_alert_keys(
     return keys
 
 
-def runner_alert(runners: Sequence[dict[str, Any]], runner_label: str) -> Alert | None:
-    if not runner_label:
+def _normalize_runner_labels(
+    runner_label: str = "",
+    runner_labels: Sequence[str] | str | None = None,
+) -> tuple[str, ...]:
+    raw_items: list[str] = []
+    if isinstance(runner_labels, str):
+        raw_items.extend(part.strip() for part in runner_labels.split(",") if part.strip())
+    elif runner_labels is not None:
+        raw_items.extend(str(item).strip() for item in runner_labels if str(item).strip())
+    if not raw_items and runner_label:
+        raw_items.extend(part.strip() for part in str(runner_label).split(",") if part.strip())
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        lowered = item.lower()
+        if lowered not in seen:
+            seen.add(lowered)
+            deduped.append(item)
+    return tuple(deduped)
+
+
+def runner_alert(
+    runners: Sequence[dict[str, Any]],
+    runner_label: str,
+    *,
+    runner_labels: Sequence[str] | str | None = None,
+) -> Alert | None:
+    required = _normalize_runner_labels(runner_label, runner_labels)
+    if not required:
         return None
+    required_lower = {label.lower() for label in required}
     relevant = [
         runner
         for runner in runners
-        if runner_label
-        in {str(label.get("name") or "") for label in runner.get("labels") or []}
+        if required_lower.issubset(
+            {str(label.get("name") or "").lower() for label in runner.get("labels") or []}
+        )
     ]
     offline = [runner for runner in relevant if runner.get("status") != "online"]
+    label_desc = ", ".join(required)
     if not relevant:
+        detail = (
+            f"No self-hosted runner has label `{required[0]}`."
+            if len(required) == 1
+            else f"No self-hosted runner has all required labels `{label_desc}`."
+        )
         return Alert(
             "runner-missing",
             "Code Mower audit runner missing",
-            f"No self-hosted runner has label `{runner_label}`.",
+            detail,
         )
     if offline and not any(runner.get("status") == "online" for runner in relevant):
         names = ", ".join(str(runner.get("name") or runner.get("id")) for runner in offline)
+        detail = (
+            f"No `{required[0]}` runner is online. Offline: {names}."
+            if len(required) == 1
+            else f"No runner matching `{label_desc}` is online. Offline: {names}."
+        )
         return Alert(
             "runner-offline",
             "Code Mower audit runner offline",
-            f"No `{runner_label}` runner is online. Offline: {names}.",
+            detail,
         )
     return None
 
@@ -628,6 +668,7 @@ def evaluate(
     stale_minutes: int,
     dedupe_hours: int,
     runner_label: str,
+    runner_labels: Sequence[str] | str | None = None,
     commits: dict[int, Sequence[dict[str, Any]]] | None = None,
     repo: str = "",
     tokens: Sequence[GitHubToken] = (),
@@ -640,7 +681,7 @@ def evaluate(
     recent = recent_alert_keys(status_comments, now, dedupe_hours)
     alerts = [
         alert
-        for alert in [runner_alert(runners, runner_label)]
+        for alert in [runner_alert(runners, runner_label, runner_labels=runner_labels)]
         if alert and alert.key not in recent
     ]
     cutoff = now - timedelta(minutes=stale_minutes)
@@ -1093,6 +1134,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--runner-label",
         default=os.environ.get("CODE_MOWER_LOCAL_AUDIT_RUNNER_LABEL", ""),
     )
+    parser.add_argument(
+        "--runner-labels",
+        default=os.environ.get("CODE_MOWER_LOCAL_AUDIT_RUNNER_LABELS", ""),
+    )
     parser.add_argument("--runner-token-env", default="CODE_MOWER_GATE_HEALTH_RUNNER_TOKEN")
     parser.add_argument(
         "--runner-check",
@@ -1282,11 +1327,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         fetch_failures.append("runners")
         runners = []
         if args.alert_runner_api_unavailable and "runner-api-unavailable" not in recent:
+            target_labels = ", ".join(
+                _normalize_runner_labels(args.runner_label, args.runner_labels)
+            ) or args.runner_label
             extra_alerts.append(
                 Alert(
                     "runner-api-unavailable",
                     "Code Mower audit runner status unavailable",
-                    f"Could not read self-hosted runners for `{args.runner_label}`: {exc}.",
+                    f"Could not read self-hosted runners for `{target_labels}`: {exc}.",
                 )
             )
     workflow_runs = fetch_recent_workflow_runs(args.repo, fetch_failures)
@@ -1315,6 +1363,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         stale_minutes=args.stale_minutes,
         dedupe_hours=args.dedupe_hours,
         runner_label=args.runner_label if runner_inventory_available else "",
+        runner_labels=args.runner_labels if runner_inventory_available else "",
         commits=commits,
         repo=args.repo,
         tokens=(GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")),),
