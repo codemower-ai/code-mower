@@ -1,0 +1,839 @@
+"""High-level shared ACP v1 stdio client with capability negotiation."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+import inspect
+import time
+from typing import Any
+
+from .env import PreparedAcpEnvironment, prepare_acp_environment
+from .errors import (
+    AcpAuthRequiredError,
+    AcpCancelledError,
+    AcpConfigError,
+    AcpError,
+    AcpPermissionPausedError,
+    AcpProtocolError,
+    AcpTimeoutError,
+    AcpTransportError,
+    AcpUnsupportedCapabilityError,
+    AcpUnsupportedVersionError,
+)
+from .models import (
+    SUPPORTED_PROTOCOL_VERSIONS,
+    AcpAgentDescriptor,
+    AcpClientLimits,
+    AcpPermissionDecision,
+    AcpPermissionRequest,
+    AcpPromptResult,
+    AcpRunBinding,
+    AcpUpdateEvent,
+    NegotiatedCapabilities,
+    capability_is_supported,
+)
+from .policy import (
+    PermissionPolicy,
+    default_permission_policy,
+    find_option_by_id,
+    find_reject_option_id,
+)
+from .sdk import acp_sdk_info
+from .transport import JsonRpcResponseError, JsonRpcStdioTransport
+
+UpdateCallback = Callable[[AcpUpdateEvent], Any | Awaitable[Any]]
+ClientMethodHandler = Callable[[dict[str, Any]], Any | Awaitable[Any]]
+
+
+def _sanitize_auth_methods(raw_methods: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(raw_methods, list):
+        return ()
+    sanitized: list[dict[str, Any]] = []
+    for entry in raw_methods:
+        if not isinstance(entry, Mapping):
+            continue
+        item: dict[str, Any] = {}
+        for key in ("id", "name", "description", "type"):
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                item[key] = value.strip()[:160]
+        if item:
+            sanitized.append(item)
+    return tuple(sanitized)
+
+
+def _normalize_prompt_blocks(prompt: str | Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    if isinstance(prompt, str):
+        if not prompt:
+            raise AcpConfigError("prompt text must not be empty")
+        return [{"type": "text", "text": prompt}]
+    if isinstance(prompt, Sequence):
+        blocks = [dict(block) for block in prompt if isinstance(block, Mapping)]
+        if len(blocks) != len(prompt) or not blocks:
+            raise AcpConfigError("prompt must be a non-empty string or list of content block objects")
+        return blocks
+    raise AcpConfigError("prompt must be a string or sequence of ACP content blocks")
+
+
+def _extract_chunk_text(update_payload: Mapping[str, Any]) -> str:
+    kind = str(update_payload.get("sessionUpdate") or "")
+    if kind != "agent_message_chunk":
+        return ""
+    content = update_payload.get("content")
+    if isinstance(content, Mapping) and content.get("type") == "text":
+        text = content.get("text")
+        return text if isinstance(text, str) else ""
+    if isinstance(content, str):
+        return content
+    return ""
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+class AcpClient:
+    """Reusable ACP v1 stdio client for Code Mower builders and reviewers.
+
+    Key guarantees:
+    - Launches configured `argv` without a shell under an explicit allowlisted env.
+    - Negotiates only supported ACP protocol versions and required capabilities.
+    - Reports unsupported optional capabilities as absent; fails closed on missing
+      required capabilities.
+    - Always opens a fresh session via `session/new` (never loading a builder's
+      conversation for a reviewer run).
+    - Routes `session/request_permission` through an explicit policy callback
+      (fail-closed owner-action pause by default; never blanket auto-approval).
+    - Rejects unauthorized client callbacks (`fs/*`, `terminal/*`, etc.) unless
+      explicitly registered by the execution layer.
+    - Separates runtime/transport failures cleanly from review verdicts.
+    """
+
+    def __init__(
+        self,
+        descriptor: AcpAgentDescriptor,
+        binding: AcpRunBinding,
+        *,
+        limits: AcpClientLimits | None = None,
+        permission_policy: PermissionPolicy | None = None,
+        client_handlers: Mapping[str, ClientMethodHandler] | None = None,
+    ) -> None:
+        self.descriptor = descriptor
+        self.binding = binding
+        self.limits = limits or AcpClientLimits()
+        self._permission_policy: PermissionPolicy = permission_policy or default_permission_policy
+        self._client_handlers: dict[str, ClientMethodHandler] = dict(client_handlers or {})
+
+        self._prepared_env: PreparedAcpEnvironment | None = None
+        self._transport: JsonRpcStdioTransport | None = None
+        self._negotiated: NegotiatedCapabilities | None = None
+        self._active_sessions: list[str] = []
+
+        self._update_queue: asyncio.Queue[AcpUpdateEvent] = asyncio.Queue(
+            maxsize=self.limits.max_update_queue
+        )
+        self._update_seq = 0
+        self._dropped_updates = 0
+        self._queue_error: AcpError | None = None
+
+        self._pause_trigger = asyncio.Event()
+        self._pause_error: AcpPermissionPausedError | None = None
+        self._permission_events: list[dict[str, Any]] = []
+        self._observed_tool_activity = False
+        self._observed_approved_permission = False
+        self._closed = False
+
+    @property
+    def negotiated(self) -> NegotiatedCapabilities | None:
+        return self._negotiated
+
+    @property
+    def pid(self) -> int | None:
+        return self._transport.pid if self._transport is not None else None
+
+    async def __aenter__(self) -> "AcpClient":
+        await self.start()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    async def start(self) -> NegotiatedCapabilities:
+        """Spawn the configured ACP process and complete `initialize` negotiation."""
+
+        if self._negotiated is not None:
+            return self._negotiated
+        if self._closed:
+            raise AcpTransportError("ACP client is already closed")
+
+        self._prepared_env = prepare_acp_environment(self.descriptor, self.binding)
+        self._transport = JsonRpcStdioTransport(
+            argv=self.descriptor.argv,
+            cwd=self.binding.checkout_path,
+            env=self._prepared_env.env,
+            limits=self.limits,
+            on_notification=self._handle_notification,
+            on_request=self._handle_agent_request,
+        )
+        try:
+            await self._transport.start()
+            response = await self._transport.send_request(
+                "initialize",
+                {
+                    "protocolVersion": max(self.descriptor.protocol_versions),
+                    "clientCapabilities": dict(self.descriptor.client_capabilities),
+                    "clientInfo": {
+                        "name": self.descriptor.adapter_name,
+                        "version": self.descriptor.adapter_version,
+                    },
+                },
+                timeout_s=self.limits.startup_timeout_s,
+                stage="initialize",
+            )
+            negotiated = self._validate_initialize_response(response)
+            self._negotiated = negotiated
+            return negotiated
+        except BaseException:
+            await self.close()
+            raise
+
+    def _validate_initialize_response(self, response: Any) -> NegotiatedCapabilities:
+        if not isinstance(response, Mapping):
+            raise AcpProtocolError("ACP initialize response must be a JSON object")
+
+        protocol_version = response.get("protocolVersion")
+        allowed_versions = tuple(sorted(set(self.descriptor.protocol_versions) & SUPPORTED_PROTOCOL_VERSIONS))
+        if type(protocol_version) is not int or protocol_version not in allowed_versions:
+            raise AcpUnsupportedVersionError(
+                f"ACP agent negotiated unsupported protocolVersion={protocol_version!r}; "
+                f"supported versions: {list(allowed_versions)}",
+                negotiated_version=protocol_version,
+                supported_versions=allowed_versions,
+            )
+
+        raw_caps_obj = response.get("agentCapabilities")
+        if raw_caps_obj is None:
+            raw_caps: dict[str, Any] = {}
+        elif isinstance(raw_caps_obj, Mapping):
+            raw_caps = dict(raw_caps_obj)
+        else:
+            raise AcpProtocolError("ACP initialize agentCapabilities must be a JSON object")
+
+        missing_required = tuple(
+            cap
+            for cap in self.descriptor.required_capabilities
+            if not capability_is_supported(raw_caps, cap)
+        )
+        if missing_required:
+            raise AcpUnsupportedCapabilityError(
+                "ACP agent does not advertise required capabilities: "
+                + ", ".join(missing_required),
+                missing_capabilities=missing_required,
+                advertised_capabilities=raw_caps,
+            )
+
+        supported_optional = tuple(
+            cap
+            for cap in self.descriptor.optional_capabilities
+            if capability_is_supported(raw_caps, cap)
+        )
+        absent_optional = tuple(
+            cap
+            for cap in self.descriptor.optional_capabilities
+            if cap not in supported_optional
+        )
+
+        agent_info = response.get("agentInfo")
+        if not isinstance(agent_info, Mapping):
+            agent_info = {}
+        agent_name = str(agent_info.get("name") or self.descriptor.agent_id).strip()
+        agent_version = str(agent_info.get("version") or "unknown").strip() or "unknown"
+        auth_methods = _sanitize_auth_methods(response.get("authMethods"))
+        supports_close = capability_is_supported(raw_caps, "session.close")
+
+        return NegotiatedCapabilities(
+            protocol_version=protocol_version,
+            agent_name=agent_name,
+            agent_version=agent_version,
+            raw_capabilities=raw_caps,
+            supported_required=self.descriptor.required_capabilities,
+            supported_optional=supported_optional,
+            absent_optional=absent_optional,
+            auth_methods=auth_methods,
+            supports_session_close=supports_close,
+        )
+
+    async def new_session(self) -> str:
+        """Open a fresh isolated session via `session/new` (never `session/load`)."""
+
+        if self._transport is None or self._negotiated is None:
+            raise AcpTransportError("ACP client must be started before creating a session")
+
+        # Reviewer sessions never inherit descriptor-default or ambient MCP servers.
+        if self.binding.role == "reviewer":
+            effective_mcp = [dict(server) for server in self.binding.allowed_mcp_servers]
+        else:
+            effective_mcp = [
+                dict(server)
+                for server in (*self.descriptor.mcp_servers, *self.binding.allowed_mcp_servers)
+            ]
+
+        try:
+            response = await self._transport.send_request(
+                "session/new",
+                {
+                    "cwd": str(self.binding.checkout_path),
+                    "mcpServers": effective_mcp,
+                },
+                timeout_s=self.limits.startup_timeout_s,
+                stage="session_new",
+            )
+        except AcpAuthRequiredError as exc:
+            raise AcpAuthRequiredError(
+                str(exc),
+                auth_methods=self._negotiated.auth_methods,
+                rpc_code=exc.rpc_code,
+            ) from exc
+
+        if not isinstance(response, Mapping):
+            raise AcpProtocolError("ACP session/new response must be a JSON object")
+        session_id = response.get("sessionId")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise AcpProtocolError("ACP session/new response missing non-empty sessionId")
+        session_id = session_id.strip()
+        self._active_sessions.append(session_id)
+        return session_id
+
+    async def cancel(self, session_id: str) -> None:
+        """Send an ACP `session/cancel` notification for `session_id`."""
+
+        if self._transport is None or not self._transport.is_running:
+            return
+        await self._transport.send_notification("session/cancel", {"sessionId": session_id})
+
+    async def close_session(self, session_id: str) -> None:
+        """Close `session_id` via `session/close` when advertised by the agent."""
+
+        if session_id in self._active_sessions:
+            self._active_sessions.remove(session_id)
+        if (
+            self._transport is None
+            or self._negotiated is None
+            or not self._negotiated.supports_session_close
+            or not self._transport.is_running
+        ):
+            return
+        try:
+            await self._transport.send_request(
+                "session/close",
+                {"sessionId": session_id},
+                timeout_s=min(2.0, self.limits.cancel_timeout_s),
+                stage="close",
+            )
+        except AcpError:
+            # Close is best-effort during teardown; process-group cleanup still runs.
+            return
+
+    async def prompt(
+        self,
+        session_id: str,
+        prompt: str | Sequence[Mapping[str, Any]],
+        *,
+        on_update: UpdateCallback | None = None,
+        timeout_s: float | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AcpPromptResult:
+        """Execute one bounded `session/prompt` turn with streaming & policy enforcement."""
+
+        if self._transport is None or self._negotiated is None:
+            raise AcpTransportError("ACP client must be started before prompting")
+
+        blocks = _normalize_prompt_blocks(prompt)
+        effective_timeout = self.limits.run_timeout_s if timeout_s is None else float(timeout_s)
+        if effective_timeout <= 0:
+            raise AcpConfigError("timeout_s must be positive")
+
+        self._pause_trigger.clear()
+        self._pause_error = None
+        self._permission_events = []
+        self._observed_tool_activity = False
+        self._observed_approved_permission = False
+        self._queue_error = None
+        dropped_before = self._dropped_updates
+
+        collected: list[AcpUpdateEvent] = []
+        consumer_stop = asyncio.Event()
+        consumer_error: list[BaseException] = []
+
+        async def _consume_updates() -> None:
+            try:
+                while True:
+                    if consumer_stop.is_set() and self._update_queue.empty():
+                        break
+                    try:
+                        event = await asyncio.wait_for(self._update_queue.get(), timeout=0.05)
+                    except TimeoutError:
+                        continue
+                    try:
+                        if event.session_id == session_id:
+                            collected.append(event)
+                            if on_update is not None:
+                                await _maybe_await(on_update(event))
+                    finally:
+                        self._update_queue.task_done()
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:  # pragma: no cover - defensive
+                consumer_error.append(exc)
+
+        started_at = time.monotonic()
+        consumer_task = asyncio.create_task(_consume_updates(), name="acp-update-consumer")
+        rpc_task = asyncio.create_task(
+            self._transport.send_request(
+                "session/prompt",
+                {"sessionId": session_id, "prompt": blocks},
+                # Allow prompt()'s asyncio.wait to own the primary run deadline so
+                # _cancel_and_quiesce can observe a cooperative cancelled response.
+                timeout_s=effective_timeout + self.limits.cancel_timeout_s + 5.0,
+                stage="prompt",
+            ),
+            name="acp-prompt-rpc",
+        )
+        pause_task = asyncio.create_task(self._pause_trigger.wait(), name="acp-pause-wait")
+        cancel_task = (
+            asyncio.create_task(cancel_event.wait(), name="acp-cancel-wait")
+            if cancel_event is not None
+            else None
+        )
+
+        wait_set: set[asyncio.Task[Any]] = {rpc_task, pause_task}
+        if cancel_task is not None:
+            wait_set.add(cancel_task)
+
+        try:
+            done, _pending = await asyncio.wait(
+                wait_set,
+                timeout=effective_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if pause_task in done and self._pause_error is not None:
+                quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
+                uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+                paused = self._pause_error
+                raise AcpPermissionPausedError(
+                    str(paused),
+                    session_id=paused.session_id,
+                    tool_call=paused.tool_call,
+                    options=paused.options,
+                    reason=paused.reason,
+                    quiesced=quiesced,
+                    forced_kill=forced_kill,
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                )
+
+            if cancel_task is not None and cancel_task in done:
+                quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
+                uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+                raise AcpCancelledError(
+                    "ACP prompt cancelled"
+                    + (
+                        " and quiesced cleanly"
+                        if quiesced
+                        else "; isolated agent process terminated after cancel timeout"
+                    ),
+                    session_id=session_id,
+                    quiesced=quiesced,
+                    forced_kill=forced_kill,
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                )
+
+            if rpc_task not in done:
+                quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
+                uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+                raise AcpTimeoutError(
+                    f"ACP session/prompt timed out after {effective_timeout}s",
+                    stage="prompt",
+                    timeout_s=effective_timeout,
+                    detail={"quiesced": quiesced, "forced_kill": forced_kill},
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                )
+
+            try:
+                response = rpc_task.result()
+            except AcpAuthRequiredError as exc:
+                raise AcpAuthRequiredError(
+                    str(exc),
+                    auth_methods=self._negotiated.auth_methods,
+                    rpc_code=exc.rpc_code,
+                ) from exc
+            except AcpTimeoutError as exc:
+                quiesced, forced_kill = await self._cancel_and_quiesce(session_id, None)
+                uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+                raise AcpTimeoutError(
+                    str(exc),
+                    stage="prompt",
+                    timeout_s=effective_timeout,
+                    detail={"quiesced": quiesced, "forced_kill": forced_kill},
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                ) from exc
+
+            if self._pause_error is not None:
+                paused = self._pause_error
+                uncertain = self._compute_uncertain_mutation(quiesced=True)
+                raise AcpPermissionPausedError(
+                    str(paused),
+                    session_id=paused.session_id,
+                    tool_call=paused.tool_call,
+                    options=paused.options,
+                    reason=paused.reason,
+                    quiesced=True,
+                    forced_kill=False,
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                )
+
+            consumer_stop.set()
+            await consumer_task
+
+            if self._queue_error is not None:
+                raise self._queue_error
+            if consumer_error:
+                raise AcpTransportError(
+                    f"ACP update consumer callback failed: {consumer_error[0]}"
+                ) from consumer_error[0]
+
+            if not isinstance(response, Mapping):
+                raise AcpProtocolError("ACP session/prompt response must be a JSON object")
+            stop_reason = response.get("stopReason")
+            if not isinstance(stop_reason, str) or not stop_reason.strip():
+                raise AcpProtocolError("ACP session/prompt response missing stopReason")
+            stop_reason = stop_reason.strip()
+
+            text_parts = [_extract_chunk_text(ev.payload) for ev in collected]
+            output_text = "".join(text_parts)
+            if not output_text and isinstance(response.get("text"), str):
+                output_text = response["text"]
+
+            sdk_meta = acp_sdk_info()
+            elapsed_s = round(time.monotonic() - started_at, 6)
+            return AcpPromptResult(
+                session_id=session_id,
+                stop_reason=stop_reason,
+                output_text=output_text,
+                updates=tuple(collected),
+                dropped_updates=self._dropped_updates - dropped_before,
+                permission_events=tuple(self._permission_events),
+                negotiated=self._negotiated,
+                binding_summary=self.binding.summary(),
+                provenance={
+                    "transport": "acp_stdio",
+                    "protocol_version": self._negotiated.protocol_version,
+                    "agent_id": self.descriptor.agent_id,
+                    "agent_name": self._negotiated.agent_name,
+                    "agent_version": self._negotiated.agent_version,
+                    "model_id": self.descriptor.model_id,
+                    "adapter_name": self.descriptor.adapter_name,
+                    "adapter_version": self.descriptor.adapter_version,
+                    "sdk_installed": sdk_meta["installed"],
+                    "sdk_version": sdk_meta["version"],
+                },
+                stderr_excerpt=self._transport.stderr_excerpt,
+                stderr_truncated=self._transport.stderr_truncated,
+                elapsed_s=elapsed_s,
+                verdict=None,
+            )
+        except asyncio.CancelledError:
+            quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
+            uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+            raise AcpCancelledError(
+                "ACP prompt task cancelled externally",
+                session_id=session_id,
+                quiesced=quiesced,
+                forced_kill=forced_kill,
+                uncertain_mutation=uncertain,
+                reconciliation_required=uncertain,
+            ) from None
+        finally:
+            consumer_stop.set()
+            for task in (pause_task, cancel_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            if not rpc_task.done():
+                rpc_task.cancel()
+            if not consumer_task.done():
+                consumer_task.cancel()
+            await asyncio.gather(
+                *(t for t in (pause_task, cancel_task, rpc_task, consumer_task) if t is not None),
+                return_exceptions=True,
+            )
+
+    def _compute_uncertain_mutation(self, *, quiesced: bool) -> bool:
+        return bool(
+            self.binding.role == "builder"
+            or not quiesced
+            or self._observed_approved_permission
+            or self._observed_tool_activity
+        )
+
+    async def _cancel_and_quiesce(
+        self,
+        session_id: str,
+        rpc_task: asyncio.Task[Any] | None,
+    ) -> tuple[bool, bool]:
+        """Send `session/cancel` and wait for quiescence or force-kill the process group."""
+
+        if self._transport is not None:
+            await self._transport.wait_inflight_callbacks(
+                timeout_s=min(0.5, self.limits.cancel_timeout_s)
+            )
+        try:
+            await self.cancel(session_id)
+        except AcpError:
+            pass
+
+        quiesced = False
+        if rpc_task is not None:
+            if rpc_task.done():
+                quiesced = True
+            else:
+                try:
+                    await asyncio.wait_for(asyncio.shield(rpc_task), timeout=self.limits.cancel_timeout_s)
+                    quiesced = True
+                except (TimeoutError, AcpError, asyncio.CancelledError):
+                    quiesced = False
+                except Exception:
+                    quiesced = False
+        forced_kill = False
+        if not quiesced and self._transport is not None:
+            forced_kill = True
+            await self._transport.force_kill_process_group()
+        return quiesced, forced_kill
+
+    def _handle_notification(self, method: str, params: dict[str, Any]) -> None:
+        if method != "session/update":
+            return
+        session_id = str(params.get("sessionId") or "")
+        raw_update = params.get("update")
+        update_payload = dict(raw_update) if isinstance(raw_update, Mapping) else {}
+        kind = str(update_payload.get("sessionUpdate") or "unknown")
+        if kind in {"tool_call", "tool_call_update"}:
+            self._observed_tool_activity = True
+        self._update_seq += 1
+        event = AcpUpdateEvent(
+            sequence=self._update_seq,
+            session_id=session_id,
+            kind=kind,
+            payload=update_payload,
+        )
+        try:
+            self._update_queue.put_nowait(event)
+        except asyncio.QueueFull:
+            if self.limits.queue_overflow_policy == "drop_oldest":
+                try:
+                    self._update_queue.get_nowait()
+                    self._update_queue.task_done()
+                except asyncio.QueueEmpty:
+                    pass
+                self._dropped_updates += 1
+                try:
+                    self._update_queue.put_nowait(event)
+                except asyncio.QueueFull:
+                    self._dropped_updates += 1
+            else:
+                err = AcpTransportError(
+                    f"ACP update queue exceeded max_update_queue ({self.limits.max_update_queue})",
+                    code="acp_update_queue_overflow",
+                    detail={"max_update_queue": self.limits.max_update_queue},
+                )
+                self._queue_error = err
+                raise err from None
+
+    async def _handle_agent_request(
+        self,
+        method: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        if method == "session/request_permission":
+            return await self._handle_permission_request(params)
+        handler = self._client_handlers.get(method)
+        if handler is None:
+            raise JsonRpcResponseError(
+                rpc_code=-32601,
+                rpc_message=(
+                    f"Client method {method!r} is not authorized by Code Mower execution layer"
+                ),
+            )
+        result = await _maybe_await(handler(params))
+        if not isinstance(result, Mapping):
+            raise JsonRpcResponseError(
+                rpc_code=-32603,
+                rpc_message=f"Client handler for {method!r} returned non-object response",
+            )
+        return dict(result)
+
+    async def _handle_permission_request(self, params: dict[str, Any]) -> dict[str, Any]:
+        session_id = str(params.get("sessionId") or "")
+        raw_tool_call = params.get("toolCall")
+        tool_call = dict(raw_tool_call) if isinstance(raw_tool_call, Mapping) else {}
+        raw_options = params.get("options")
+        options = tuple(
+            dict(opt) for opt in (raw_options if isinstance(raw_options, list) else [])
+            if isinstance(opt, Mapping)
+        )
+        request = AcpPermissionRequest(
+            session_id=session_id,
+            tool_call=tool_call,
+            options=options,
+            role=self.binding.role,
+            job_id=self.binding.job_id,
+            checkout_path=str(self.binding.checkout_path),
+        )
+        try:
+            decision = await _maybe_await(self._permission_policy(request))
+            if not isinstance(decision, AcpPermissionDecision):
+                decision = AcpPermissionDecision.pause_for_owner(
+                    "permission policy returned invalid decision object"
+                )
+        except Exception as exc:
+            decision = AcpPermissionDecision.pause_for_owner(
+                f"permission policy callback raised error: {exc}"
+            )
+
+        event_record = {
+            "session_id": session_id,
+            "tool_call_id": str(tool_call.get("toolCallId") or ""),
+            "tool_call_title": str(tool_call.get("title") or ""),
+            "tool_call_kind": str(tool_call.get("kind") or ""),
+            "action": decision.action,
+            "option_id": decision.option_id,
+            "reason": decision.reason,
+            "requires_owner_action": decision.requires_owner_action,
+        }
+        self._permission_events.append(event_record)
+
+        if decision.action == "approve":
+            matched = find_option_by_id(options, decision.option_id)
+            if matched is None:
+                # Fail closed: never authorize an optionId not offered by the agent.
+                self._pause_error = AcpPermissionPausedError(
+                    f"Permission policy approved unknown optionId {decision.option_id!r}; failing closed",
+                    session_id=session_id,
+                    tool_call=tool_call,
+                    options=options,
+                    reason="invalid_option_id",
+                )
+                self._pause_trigger.set()
+                return {"outcome": {"outcome": "cancelled"}}
+            self._observed_approved_permission = True
+            return {
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": str(matched["optionId"]),
+                }
+            }
+
+        if decision.action == "deny":
+            chosen_id = decision.option_id
+            if chosen_id is not None and find_option_by_id(options, chosen_id) is None:
+                chosen_id = None
+            if chosen_id is None:
+                chosen_id = find_reject_option_id(options)
+            if chosen_id is not None:
+                return {
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": chosen_id,
+                    }
+                }
+            return {"outcome": {"outcome": "cancelled"}}
+
+        # pause_for_owner: respond cancelled on the wire so the agent cannot proceed,
+        # and signal prompt() to cancel/quiesce and surface AcpPermissionPausedError.
+        self._pause_error = AcpPermissionPausedError(
+            decision.reason or "ACP permission request paused for owner action",
+            session_id=session_id,
+            tool_call=tool_call,
+            options=options,
+            reason=decision.reason,
+        )
+        self._pause_trigger.set()
+        return {"outcome": {"outcome": "cancelled"}}
+
+    async def run_once(
+        self,
+        prompt: str | Sequence[Mapping[str, Any]],
+        *,
+        on_update: UpdateCallback | None = None,
+        timeout_s: float | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AcpPromptResult:
+        """Start, open one fresh session, execute one prompt, and clean up."""
+
+        try:
+            await self.start()
+            session_id = await self.new_session()
+            try:
+                return await self.prompt(
+                    session_id,
+                    prompt,
+                    on_update=on_update,
+                    timeout_s=timeout_s,
+                    cancel_event=cancel_event,
+                )
+            finally:
+                await self.close_session(session_id)
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        """Close active sessions, terminate the child process group, and clean env."""
+
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            for session_id in list(self._active_sessions):
+                await self.close_session(session_id)
+        finally:
+            if self._transport is not None:
+                await self._transport.close()
+            if self._prepared_env is not None:
+                self._prepared_env.cleanup()
+
+
+def run_acp_prompt(
+    descriptor: AcpAgentDescriptor,
+    binding: AcpRunBinding,
+    prompt: str | Sequence[Mapping[str, Any]],
+    *,
+    limits: AcpClientLimits | None = None,
+    permission_policy: PermissionPolicy | None = None,
+    client_handlers: Mapping[str, ClientMethodHandler] | None = None,
+    on_update: UpdateCallback | None = None,
+    timeout_s: float | None = None,
+) -> AcpPromptResult:
+    """Synchronous convenience wrapper for executing a single isolated ACP prompt."""
+
+    async def _run() -> AcpPromptResult:
+        client = AcpClient(
+            descriptor,
+            binding,
+            limits=limits,
+            permission_policy=permission_policy,
+            client_handlers=client_handlers,
+        )
+        return await client.run_once(
+            prompt,
+            on_update=on_update,
+            timeout_s=timeout_s,
+        )
+
+    return asyncio.run(_run())

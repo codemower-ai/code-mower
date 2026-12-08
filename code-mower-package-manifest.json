@@ -54,6 +54,11 @@
     },
     {
       "kind": "doc",
+      "source": "docs/acp-transport.md",
+      "target": "docs/acp-transport.md"
+    },
+    {
+      "kind": "doc",
       "source": "docs/adr-1096-operator-rescope.md",
       "target": "docs/adr-1096-operator-rescope.md"
     },
@@ -436,6 +441,46 @@
       "kind": "package",
       "source": "generated",
       "target": "src/code_mower/__init__.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/acp/__init__.py",
+      "target": "src/code_mower/acp/__init__.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/acp/client.py",
+      "target": "src/code_mower/acp/client.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/acp/env.py",
+      "target": "src/code_mower/acp/env.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/acp/errors.py",
+      "target": "src/code_mower/acp/errors.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/acp/models.py",
+      "target": "src/code_mower/acp/models.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/acp/policy.py",
+      "target": "src/code_mower/acp/policy.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/acp/sdk.py",
+      "target": "src/code_mower/acp/sdk.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/acp/transport.py",
+      "target": "src/code_mower/acp/transport.py"
     },
     {
       "kind": "adapter",

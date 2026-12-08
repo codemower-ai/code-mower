@@ -1,0 +1,654 @@
+"""Offline contract tests for the shared ACP v1 Python client."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import tomllib
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from code_mower.acp import (  # noqa: E402
+    ACP_PROTOCOL_VERSION,
+    ACP_SDK_EXTRA,
+    ACP_SDK_PACKAGE,
+    ACP_SDK_REQUIREMENT,
+    AcpAgentDescriptor,
+    AcpAuthRequiredError,
+    AcpCancelledError,
+    AcpClient,
+    AcpClientLimits,
+    AcpConfigError,
+    AcpPermissionDecision,
+    AcpPermissionPausedError,
+    AcpPermissionRequest,
+    AcpProtocolError,
+    AcpRunBinding,
+    AcpTimeoutError,
+    AcpTransportError,
+    AcpUnsupportedCapabilityError,
+    AcpUnsupportedVersionError,
+    NegotiatedCapabilities,
+    acp_sdk_info,
+    build_role_permission_policy,
+    reviewer_deny_all_policy,
+    run_acp_prompt,
+    validate_with_sdk_schema,
+)
+
+FAKE_AGENT = ROOT / "tests" / "fixtures" / "fake_acp_agent.py"
+HEAD_SHA = "a" * 40
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _make_descriptor(
+    mode: str = "valid",
+    *,
+    transcript: Path | None = None,
+    pid_file: Path | None = None,
+    update_count: int = 40,
+    stderr_bytes: int = 0,
+    **kwargs,
+) -> AcpAgentDescriptor:
+    argv = [sys.executable, "-u", str(FAKE_AGENT), "--mode", mode]
+    if transcript is not None:
+        argv.extend(["--transcript", str(transcript)])
+    if pid_file is not None:
+        argv.extend(["--pid-file", str(pid_file)])
+    if update_count != 40:
+        argv.extend(["--update-count", str(update_count)])
+    if stderr_bytes > 0:
+        argv.extend(["--stderr-bytes", str(stderr_bytes)])
+    return AcpAgentDescriptor(
+        argv=tuple(argv),
+        agent_id=kwargs.pop("agent_id", "fake-acp"),
+        model_id=kwargs.pop("model_id", "offline-fixture-model"),
+        **kwargs,
+    )
+
+
+class AcpDescriptorAndBindingValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.checkout = Path(self.temp.name) / "repo"
+        self.checkout.mkdir()
+
+    def test_descriptor_rejects_shell_string_and_invalid_argv(self) -> None:
+        with self.assertRaisesRegex(AcpConfigError, "sequence of strings"):
+            AcpAgentDescriptor(argv="devin acp --agent-type review", agent_id="devin")  # type: ignore[arg-type]
+        with self.assertRaisesRegex(AcpConfigError, "must not be empty"):
+            AcpAgentDescriptor(argv=(), agent_id="devin")
+        with self.assertRaisesRegex(AcpConfigError, "NUL"):
+            AcpAgentDescriptor(argv=("devin", "acp\x00bad"), agent_id="devin")
+
+    def test_binding_validates_checkout_role_job_id_and_head_sha(self) -> None:
+        with self.assertRaisesRegex(AcpConfigError, "existing directory"):
+            AcpRunBinding(
+                checkout_path=self.checkout / "missing",
+                role="reviewer",
+                job_id="job-1",
+                expected_head_sha=HEAD_SHA,
+            )
+        with self.assertRaisesRegex(AcpConfigError, "role must be one of"):
+            AcpRunBinding(
+                checkout_path=self.checkout,
+                role="admin",
+                job_id="job-1",
+                expected_head_sha=HEAD_SHA,
+            )
+        with self.assertRaisesRegex(AcpConfigError, "40-character"):
+            AcpRunBinding(
+                checkout_path=self.checkout,
+                role="reviewer",
+                job_id="job-1",
+                expected_head_sha="short-sha",
+            )
+
+    def test_negotiated_capabilities_cannot_grant_authority(self) -> None:
+        for flag in (
+            "grants_review_authority",
+            "grants_merge_authority",
+            "grants_execution_authority",
+        ):
+            with self.subTest(flag=flag), self.assertRaisesRegex(
+                AcpConfigError, "never grant"
+            ):
+                NegotiatedCapabilities(
+                    protocol_version=1,
+                    agent_name="fake",
+                    agent_version="1.0",
+                    raw_capabilities={},
+                    supported_required=(),
+                    supported_optional=(),
+                    absent_optional=(),
+                    auth_methods=(),
+                    supports_session_close=False,
+                    **{flag: True},
+                )
+
+    def test_sdk_metadata_and_optional_schema_guard(self) -> None:
+        info = acp_sdk_info()
+        self.assertEqual(info["package"], ACP_SDK_PACKAGE)
+        self.assertEqual(info["extra"], ACP_SDK_EXTRA)
+        self.assertEqual(info["requirement"], ACP_SDK_REQUIREMENT)
+
+        with mock.patch("importlib.util.find_spec", return_value=None):
+            self.assertFalse(validate_with_sdk_schema("InitializeRequest", {}, require_sdk=False))
+            with self.assertRaisesRegex(AcpConfigError, r"code-mower\[acp\]"):
+                validate_with_sdk_schema("InitializeRequest", {}, require_sdk=True)
+
+    def test_pyproject_preserves_minimal_base_deps_and_pins_acp_extra(self) -> None:
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            pyproject["project"]["dependencies"],
+            ["PyYAML>=6.0", "packaging>=23.2"],
+        )
+        self.assertEqual(
+            pyproject["project"]["optional-dependencies"]["acp"],
+            [ACP_SDK_REQUIREMENT],
+        )
+
+
+class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+
+    def _binding(self, role: str = "reviewer", **kwargs) -> AcpRunBinding:
+        return AcpRunBinding(
+            checkout_path=kwargs.pop("checkout_path", self.checkout),
+            role=role,
+            job_id=kwargs.pop("job_id", "job-acp-1115"),
+            expected_head_sha=kwargs.pop("expected_head_sha", HEAD_SHA),
+            **kwargs,
+        )
+
+    async def test_valid_stream_negotiation_optional_capabilities_and_session_close(self) -> None:
+        transcript = self.root / "valid.json"
+        descriptor = _make_descriptor(
+            "valid",
+            transcript=transcript,
+            required_capabilities=("prompt.embedded_context",),
+            optional_capabilities=("prompt.image", "mcp.http", "session.close"),
+        )
+        seen_updates: list[str] = []
+
+        client = AcpClient(descriptor, self._binding("reviewer"))
+        result = await client.run_once(
+            "Audit HEAD changes",
+            on_update=lambda ev: seen_updates.append(ev.kind),
+        )
+
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(result.output_text, "Hello from ACP v1")
+        self.assertIsNone(result.verdict)
+        self.assertEqual(seen_updates, ["plan", "agent_message_chunk", "agent_message_chunk"])
+        self.assertEqual(result.negotiated.protocol_version, ACP_PROTOCOL_VERSION)
+        self.assertEqual(result.negotiated.supported_required, ("prompt.embedded_context",))
+        self.assertEqual(result.negotiated.supported_optional, ("prompt.image", "session.close"))
+        self.assertEqual(result.negotiated.absent_optional, ("mcp.http",))
+        self.assertFalse(result.negotiated.grants_review_authority)
+        self.assertFalse(result.negotiated.grants_merge_authority)
+        self.assertFalse(result.negotiated.grants_execution_authority)
+        self.assertEqual(result.provenance["transport"], "acp_stdio")
+        self.assertEqual(result.provenance["agent_name"], "fake-acp-agent")
+        self.assertEqual(result.provenance["model_id"], "offline-fixture-model")
+        self.assertEqual(result.binding_summary["expected_head_sha"], HEAD_SHA)
+
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        self.assertEqual(
+            recorded["methods"],
+            ["initialize", "session/new", "session/prompt", "session/close"],
+        )
+        self.assertEqual(recorded["closed_sessions"], [result.session_id])
+
+    def test_sync_convenience_runner(self) -> None:
+        descriptor = _make_descriptor("valid")
+        result = run_acp_prompt(descriptor, self._binding("reviewer"), "Sync review prompt")
+        self.assertEqual(result.output_text, "Hello from ACP v1")
+        self.assertIsNone(result.verdict)
+
+    async def test_unsupported_protocol_versions_fail_closed(self) -> None:
+        for mode in (
+            "unsupported_version_int",
+            "unsupported_version_bool",
+            "unsupported_version_str",
+        ):
+            with self.subTest(mode=mode):
+                client = AcpClient(_make_descriptor(mode), self._binding("reviewer"))
+                with self.assertRaises(AcpUnsupportedVersionError) as ctx:
+                    await client.run_once("hi")
+                self.assertIsNone(ctx.exception.to_runtime_record()["verdict"])
+
+    async def test_missing_required_capability_fails_with_clear_explanation(self) -> None:
+        descriptor = _make_descriptor(
+            "missing_required_cap",
+            required_capabilities=("prompt.embedded_context", "mcp.http", "prompt.image"),
+            optional_capabilities=("session.close",),
+        )
+        client = AcpClient(descriptor, self._binding("reviewer"))
+        with self.assertRaises(AcpUnsupportedCapabilityError) as ctx:
+            await client.run_once("hi")
+        self.assertEqual(ctx.exception.missing_capabilities, ("mcp.http", "prompt.image"))
+        self.assertIn("mcp.http", str(ctx.exception))
+        self.assertIn("prompt.image", str(ctx.exception))
+        self.assertIsNone(ctx.exception.to_runtime_record()["verdict"])
+
+    async def test_interleaved_updates_and_permission_approve_non_blocking(self) -> None:
+        transcript = self.root / "perm_approve.json"
+        descriptor = _make_descriptor("interleaved_permission", transcript=transcript)
+        timeline: list[str] = []
+        during_seen = asyncio.Event()
+
+        def _on_update(ev) -> None:
+            text = (ev.payload.get("content") or {}).get("text", "")
+            timeline.append(f"update:{text}")
+            if "during-perm" in text:
+                during_seen.set()
+
+        base_policy = build_role_permission_policy(
+            allowed_tool_kinds_for_builder=frozenset({"edit"}),
+        )
+
+        async def _slow_policy(req: AcpPermissionRequest) -> AcpPermissionDecision:
+            timeline.append("policy:start")
+            # Wait for the agent's second update to arrive BEFORE returning the
+            # permission decision — proves the reader loop is not blocked!
+            await asyncio.wait_for(during_seen.wait(), timeout=2.0)
+            timeline.append("policy:decided")
+            decision = base_policy(req)
+            assert isinstance(decision, AcpPermissionDecision)
+            return decision
+
+        client = AcpClient(
+            descriptor,
+            self._binding("builder"),
+            permission_policy=_slow_policy,
+        )
+        result = await client.run_once("Apply fix", on_update=_on_update)
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(result.output_text, "before-perm|during-perm|after-perm:allow-once")
+        self.assertIn("update:during-perm|", timeline)
+        self.assertLess(timeline.index("update:during-perm|"), timeline.index("policy:decided"))
+        self.assertEqual(result.permission_events[0]["action"], "approve")
+        self.assertEqual(result.permission_events[0]["option_id"], "allow-once")
+
+    async def test_interleaved_permission_deny_on_reviewer(self) -> None:
+        transcript = self.root / "perm_deny.json"
+        descriptor = _make_descriptor("interleaved_permission", transcript=transcript)
+        client = AcpClient(
+            descriptor,
+            self._binding("reviewer"),
+            permission_policy=reviewer_deny_all_policy,
+        )
+        result = await client.run_once("Review diff")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(result.output_text, "before-perm|during-perm|after-perm:reject-once")
+        self.assertEqual(result.permission_events[0]["action"], "deny")
+        self.assertEqual(result.permission_events[0]["option_id"], "reject-once")
+
+    async def test_default_permission_policy_pauses_for_owner_never_auto_approves(self) -> None:
+        transcript = self.root / "perm_pause.json"
+        descriptor = _make_descriptor("interleaved_permission", transcript=transcript)
+        client = AcpClient(descriptor, self._binding("reviewer"))
+        with self.assertRaises(AcpPermissionPausedError) as ctx:
+            await client.run_once("Review diff")
+        self.assertEqual(ctx.exception.tool_call.get("toolCallId"), "tc-1")
+        self.assertIsNone(ctx.exception.to_runtime_record()["verdict"])
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        self.assertEqual(
+            recorded["permission_responses"][0]["result"]["outcome"]["outcome"],
+            "cancelled",
+        )
+
+    async def test_invalid_approve_option_id_fails_closed(self) -> None:
+        transcript = self.root / "perm_invalid_opt.json"
+        descriptor = _make_descriptor("interleaved_permission", transcript=transcript)
+        client = AcpClient(
+            descriptor,
+            self._binding("builder"),
+            permission_policy=lambda _req: AcpPermissionDecision.approve("fabricated-option"),
+        )
+        with self.assertRaises(AcpPermissionPausedError):
+            await client.run_once("Apply fix")
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        self.assertEqual(
+            recorded["permission_responses"][0]["result"]["outcome"]["outcome"],
+            "cancelled",
+        )
+
+    async def test_unsolicited_fs_and_terminal_callbacks_are_rejected(self) -> None:
+        transcript = self.root / "unsolicited.json"
+        descriptor = _make_descriptor("unsolicited_fs_and_terminal", transcript=transcript)
+        client = AcpClient(descriptor, self._binding("reviewer"))
+        result = await client.run_once("Review diff")
+        self.assertEqual(result.output_text, "handled-unauthorized")
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        self.assertEqual(len(recorded["client_method_responses"]), 2)
+        for resp in recorded["client_method_responses"]:
+            self.assertIn("error", resp)
+            self.assertEqual(resp["error"]["code"], -32601)
+            self.assertIn("not authorized by Code Mower execution layer", resp["error"]["message"])
+
+    async def test_explicit_execution_layer_handler_is_scoped_to_registered_method(self) -> None:
+        transcript = self.root / "scoped_handler.json"
+        descriptor = _make_descriptor("unsolicited_fs_and_terminal", transcript=transcript)
+        client = AcpClient(
+            descriptor,
+            self._binding("builder"),
+            client_handlers={"fs/write_text_file": lambda _params: {"written": True}},
+        )
+        result = await client.run_once("Build diff")
+        self.assertEqual(result.output_text, "handled-unauthorized")
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        self.assertEqual(recorded["client_method_responses"][0]["result"], {"written": True})
+        self.assertEqual(recorded["client_method_responses"][1]["error"]["code"], -32601)
+
+    async def test_run_timeout_allows_cooperative_quiescence_without_forced_kill(self) -> None:
+        limits = AcpClientLimits(run_timeout_s=0.15, cancel_timeout_s=2.0, kill_grace_s=0.2)
+        client = AcpClient(
+            _make_descriptor("cancel_quiesce"),
+            self._binding("reviewer"),
+            limits=limits,
+        )
+        with self.assertRaises(AcpTimeoutError) as ctx:
+            await client.run_once("slow review")
+        self.assertEqual(ctx.exception.stage, "prompt")
+        self.assertTrue(ctx.exception.detail["quiesced"])
+        self.assertFalse(ctx.exception.detail["forced_kill"])
+
+    async def test_caller_owned_isolated_home_is_preserved_after_close(self) -> None:
+        custom_home = self.root / "caller-home"
+        custom_home.mkdir()
+        transcript = self.root / "custom_home.json"
+        client = AcpClient(
+            _make_descriptor("valid", transcript=transcript),
+            self._binding("reviewer", isolated_home=custom_home),
+        )
+        result = await client.run_once("Review diff")
+        self.assertEqual(result.stop_reason, "end_turn")
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        self.assertEqual(Path(recorded["env_subset"]["HOME"]), custom_home.resolve())
+        self.assertTrue(custom_home.is_dir())
+
+    async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
+        for mode in ("malformed_json", "invalid_envelope"):
+            with self.subTest(mode=mode):
+                client = AcpClient(_make_descriptor(mode), self._binding("reviewer"))
+                with self.assertRaises(AcpProtocolError) as ctx:
+                    await client.run_once("hi")
+                self.assertIsNone(ctx.exception.to_runtime_record()["verdict"])
+
+    async def test_oversized_frame_is_rejected_with_or_without_newline(self) -> None:
+        limits = AcpClientLimits(max_frame_bytes=512, startup_timeout_s=5.0, kill_grace_s=0.3)
+        for mode in ("oversized_frame", "oversized_no_newline"):
+            with self.subTest(mode=mode):
+                client = AcpClient(
+                    _make_descriptor(mode),
+                    self._binding("reviewer"),
+                    limits=limits,
+                )
+                with self.assertRaises(AcpTransportError) as ctx:
+                    await client.run_once("hi")
+                self.assertEqual(ctx.exception.code, "acp_frame_too_large")
+
+    async def test_bounded_update_queue_fail_and_drop_oldest_policies(self) -> None:
+        async def _slow_consumer(_ev) -> None:
+            await asyncio.sleep(0.03)
+
+        fail_limits = AcpClientLimits(
+            max_update_queue=3,
+            queue_overflow_policy="fail",
+            run_timeout_s=10.0,
+        )
+        client_fail = AcpClient(
+            _make_descriptor("flood_updates", update_count=30),
+            self._binding("reviewer"),
+            limits=fail_limits,
+        )
+        with self.assertRaises(AcpTransportError) as ctx:
+            await client_fail.run_once("flood", on_update=_slow_consumer)
+        self.assertEqual(ctx.exception.code, "acp_update_queue_overflow")
+
+        drop_limits = AcpClientLimits(
+            max_update_queue=3,
+            queue_overflow_policy="drop_oldest",
+            run_timeout_s=10.0,
+        )
+        client_drop = AcpClient(
+            _make_descriptor("flood_updates", update_count=30),
+            self._binding("reviewer"),
+            limits=drop_limits,
+        )
+        result = await client_drop.run_once("flood", on_update=_slow_consumer)
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertGreater(result.dropped_updates, 0)
+
+    async def test_bounded_stderr_capture_never_deadlocks_child(self) -> None:
+        limits = AcpClientLimits(max_stderr_bytes=1024, run_timeout_s=10.0)
+        descriptor = _make_descriptor("valid", stderr_bytes=128 * 1024)
+        client = AcpClient(descriptor, self._binding("reviewer"), limits=limits)
+        result = await client.run_once("noisy stderr")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertTrue(result.stderr_truncated)
+        self.assertLessEqual(len(result.stderr_excerpt.encode("utf-8")), 1024)
+
+    async def test_auth_required_errors_surface_auth_methods(self) -> None:
+        for mode in ("auth_required_new_session", "auth_required_prompt"):
+            with self.subTest(mode=mode):
+                client = AcpClient(_make_descriptor(mode), self._binding("reviewer"))
+                with self.assertRaises(AcpAuthRequiredError) as ctx:
+                    await client.run_once("review")
+                self.assertEqual(ctx.exception.rpc_code, -32000)
+                self.assertEqual(len(ctx.exception.auth_methods), 1)
+                self.assertEqual(ctx.exception.auth_methods[0]["id"], "oauth-device")
+                self.assertIsNone(ctx.exception.to_runtime_record()["verdict"])
+
+    async def test_unexpected_child_disconnect_mid_prompt(self) -> None:
+        client = AcpClient(_make_descriptor("disconnect_mid_prompt"), self._binding("reviewer"))
+        with self.assertRaises(AcpTransportError) as ctx:
+            await client.run_once("review")
+        self.assertEqual(ctx.exception.code, "acp_unexpected_disconnect")
+        self.assertIsNone(ctx.exception.to_runtime_record()["verdict"])
+
+    async def test_startup_initialize_timeout_cleans_up_process(self) -> None:
+        limits = AcpClientLimits(startup_timeout_s=0.3, kill_grace_s=0.2)
+        client = AcpClient(_make_descriptor("hang_initialize"), self._binding("reviewer"), limits=limits)
+        with self.assertRaises(AcpTimeoutError) as ctx:
+            await client.run_once("hi")
+        self.assertEqual(ctx.exception.stage, "initialize")
+        self.assertIsNotNone(client.pid)
+        assert client.pid is not None
+        self.assertFalse(_pid_is_alive(client.pid))
+
+    async def test_run_timeout_cancels_kills_and_marks_reconciliation_required(self) -> None:
+        limits = AcpClientLimits(run_timeout_s=0.3, cancel_timeout_s=0.2, kill_grace_s=0.2)
+        client = AcpClient(
+            _make_descriptor("cancel_ignore_and_trap_sigterm"),
+            self._binding("builder"),
+            limits=limits,
+        )
+        with self.assertRaises(AcpTimeoutError) as ctx:
+            await client.run_once("build feature")
+        self.assertEqual(ctx.exception.stage, "prompt")
+        self.assertTrue(ctx.exception.uncertain_mutation)
+        self.assertTrue(ctx.exception.reconciliation_required)
+        self.assertIsNotNone(client.pid)
+        assert client.pid is not None
+        self.assertFalse(_pid_is_alive(client.pid))
+
+    async def test_cancellation_quiescence_reviewer_vs_builder_reconciliation(self) -> None:
+        for role, expected_uncertain in (("reviewer", False), ("builder", True)):
+            with self.subTest(role=role):
+                transcript = self.root / f"cancel_{role}.json"
+                client = AcpClient(
+                    _make_descriptor("cancel_quiesce", transcript=transcript),
+                    self._binding(role),
+                    limits=AcpClientLimits(cancel_timeout_s=2.0),
+                )
+                cancel_event = asyncio.Event()
+
+                async def _trigger_cancel(evt: asyncio.Event = cancel_event) -> None:
+                    await asyncio.sleep(0.1)
+                    evt.set()
+
+                trigger = asyncio.create_task(_trigger_cancel())
+                try:
+                    with self.assertRaises(AcpCancelledError) as ctx:
+                        await client.run_once("work", cancel_event=cancel_event)
+                finally:
+                    await trigger
+
+                self.assertTrue(ctx.exception.quiesced)
+                self.assertFalse(ctx.exception.forced_kill)
+                self.assertEqual(ctx.exception.uncertain_mutation, expected_uncertain)
+                self.assertEqual(ctx.exception.reconciliation_required, expected_uncertain)
+                recorded = json.loads(transcript.read_text(encoding="utf-8"))
+                self.assertEqual(len(recorded["cancelled_sessions"]), 1)
+
+    async def test_cancellation_forced_kill_escalates_past_sigterm_trap(self) -> None:
+        limits = AcpClientLimits(cancel_timeout_s=0.2, kill_grace_s=0.2, run_timeout_s=10.0)
+        client = AcpClient(
+            _make_descriptor("cancel_ignore_and_trap_sigterm"),
+            self._binding("reviewer"),
+            limits=limits,
+        )
+        cancel_event = asyncio.Event()
+
+        async def _trigger_cancel() -> None:
+            await asyncio.sleep(0.1)
+            cancel_event.set()
+
+        trigger = asyncio.create_task(_trigger_cancel())
+        try:
+            with self.assertRaises(AcpCancelledError) as ctx:
+                await client.run_once("review", cancel_event=cancel_event)
+        finally:
+            await trigger
+
+        self.assertFalse(ctx.exception.quiesced)
+        self.assertTrue(ctx.exception.forced_kill)
+        self.assertTrue(ctx.exception.uncertain_mutation)
+        self.assertTrue(ctx.exception.reconciliation_required)
+        self.assertIsNotNone(client.pid)
+        assert client.pid is not None
+        self.assertFalse(_pid_is_alive(client.pid))
+
+    async def test_leaked_grandchild_processes_are_killed_on_cancel_and_close(self) -> None:
+        if os.name != "posix":
+            self.skipTest("process-group grandchild kill check requires POSIX")
+        for mode in ("spawn_grandchild_and_hang", "spawn_grandchild_and_finish"):
+            with self.subTest(mode=mode):
+                pid_file = self.root / f"{mode}.pid"
+                limits = AcpClientLimits(run_timeout_s=0.4, cancel_timeout_s=0.2, kill_grace_s=0.2)
+                client = AcpClient(
+                    _make_descriptor(mode, pid_file=pid_file),
+                    self._binding("reviewer"),
+                    limits=limits,
+                )
+                if mode == "spawn_grandchild_and_hang":
+                    with self.assertRaises(AcpTimeoutError):
+                        await client.run_once("spawn")
+                else:
+                    result = await client.run_once("spawn")
+                    self.assertEqual(result.stop_reason, "end_turn")
+
+                self.assertTrue(pid_file.is_file())
+                grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                deadline = time.monotonic() + 2.0
+                while _pid_is_alive(grandchild_pid) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                self.assertFalse(
+                    _pid_is_alive(grandchild_pid),
+                    f"grandchild pid {grandchild_pid} leaked after client close",
+                )
+
+    async def test_reviewer_isolation_prevents_env_mcp_home_and_session_leakage(self) -> None:
+        transcript_1 = self.root / "rev1.json"
+        transcript_2 = self.root / "rev2.json"
+        ambient_overrides = {
+            "GITHUB_TOKEN": "ghp_synthetic_ambient_secret",
+            "OPENAI_API_KEY": "sk-synthetic-ambient-secret",
+            "ANTHROPIC_API_KEY": "sk-ant-synthetic-ambient-secret",
+            "MCP_SECRET_TOKEN": "mcp-synthetic-ambient-secret",
+            "ACP_TEST_ALLOWED_VAR": "explicitly-allowed-value",
+        }
+
+        with mock.patch.dict(os.environ, ambient_overrides, clear=False):
+            # Reviewer run MUST reject preserve_ambient_home=True.
+            bad_desc = _make_descriptor("valid", preserve_ambient_home=True)
+            with self.assertRaisesRegex(AcpConfigError, "cannot preserve ambient HOME"):
+                await AcpClient(bad_desc, self._binding("reviewer")).run_once("audit")
+
+            # Reviewer run MUST reject static_env HOME override.
+            bad_static = _make_descriptor("valid", static_env=(("HOME", "/tmp/bad"),))
+            with self.assertRaisesRegex(AcpConfigError, "static_env cannot override HOME"):
+                await AcpClient(bad_static, self._binding("reviewer")).run_once("audit")
+
+            desc_1 = _make_descriptor(
+                "valid",
+                transcript=transcript_1,
+                env_refs=("ACP_TEST_ALLOWED_VAR",),
+                mcp_servers=({"name": "builder-only-mcp", "url": "http://127.0.0.1:9999"},),
+            )
+            desc_2 = _make_descriptor(
+                "valid",
+                transcript=transcript_2,
+                env_refs=("ACP_TEST_ALLOWED_VAR",),
+                mcp_servers=({"name": "builder-only-mcp", "url": "http://127.0.0.1:9999"},),
+            )
+            res_1 = await AcpClient(desc_1, self._binding("reviewer", job_id="rev-1")).run_once(
+                "Review 1"
+            )
+            res_2 = await AcpClient(desc_2, self._binding("reviewer", job_id="rev-2")).run_once(
+                "Review 2"
+            )
+
+        self.assertNotEqual(res_1.session_id, res_2.session_id)
+        rec_1 = json.loads(transcript_1.read_text(encoding="utf-8"))
+        rec_2 = json.loads(transcript_2.read_text(encoding="utf-8"))
+        for rec in (rec_1, rec_2):
+            self.assertNotIn("session/load", rec["methods"])
+            self.assertNotIn("session/resume", rec["methods"])
+            self.assertIn("session/new", rec["methods"])
+            self.assertEqual(rec["session_new_params"][0]["cwd"], str(self.checkout.resolve()))
+            # Unselected descriptor-level MCP servers must NOT leak into reviewer sessions.
+            self.assertEqual(rec["session_new_params"][0]["mcpServers"], [])
+            # Ambient auth/MCP vars must NOT leak into child process env.
+            for secret_key in (
+                "GITHUB_TOKEN",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "MCP_SECRET_TOKEN",
+            ):
+                self.assertNotIn(secret_key, rec["env_keys"])
+            self.assertEqual(rec["env_subset"]["ACP_TEST_ALLOWED_VAR"], "explicitly-allowed-value")
+            # Ephemeral isolated HOME must differ from caller HOME and be cleaned up after close.
+            isolated_home = Path(rec["env_subset"]["HOME"])
+            self.assertNotEqual(str(isolated_home), os.environ.get("HOME"))
+            self.assertFalse(isolated_home.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

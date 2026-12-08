@@ -1,5 +1,12 @@
 # Code Mower ACP Bridge Spike
 
+> **Canonical transport reference:** The shared ACP v1 stdio client,
+> capability negotiation contract, and optional `code-mower[acp]` installation
+> requirement are documented in [Code Mower ACP v1 Stdio Transport](acp-transport.md)
+> (implemented in `code_mower.acp` for `#1115`). This note preserves the
+> supporting research context and lane-promotion guardrails; `acp_bridge`
+> remains manual and informational with no merge authority.
+
 Agent Client Protocol is a JSON-RPC-over-stdio protocol for driving coding-agent CLIs through a provider-neutral client. Code Mower should treat it as a research lane until one provider can run a full head-bound audit through it without weakening the existing audit invariants.
 
 ## Goal
