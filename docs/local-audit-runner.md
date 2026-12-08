@@ -201,11 +201,16 @@ publication:
 
 When enabled on a verified public repository:
 
-- Only a strictly bounded list (at most 10 entries) of sanitized fields leaves the runner:
-  `finding_id`, `severity` (`P0`–`P3`), repo-relative `file`, `line`, and single-line ASCII `title`.
-- Raw diffs, source excerpts, prompts, transcripts, stdout/stderr, local temp/home paths,
-  workflow commands, HTML comments, and secret/credential patterns are stripped/redacted during
-  projection and hard-rejected at publication validation.
+- Full review details remain local on the audit host; only a strictly bounded list (at most 10 entries,
+  sorted `P0` through `P3` before truncation) of minimized fields leaves the runner:
+  `finding_id`, `severity` (`P0`–`P3`), repo-relative `file`, `line`, and concise single-line plain-English
+  `title` (at most 120 characters).
+- Opt-in finding titles apply **best-effort automated redaction and minimization** (stripping or rejecting
+  raw diffs, code-like excerpts, quoted literals, backtick snippets, high-entropy token-like strings,
+  prompts, transcripts, stdout/stderr, absolute filesystem paths, markdown links/images, HTML tags,
+  `@mentions`, workflow commands, and known secret patterns). Pattern-based redaction is defense-in-depth,
+  not a cryptographic guarantee against all model-generated prose, so enable this flag only on public
+  repositories where concise minimized titles are acceptable.
 - The canonical JSON payload (including `findings`) is covered by the exact `Code Mower reviewer seal <digest>`
   step and publication receipt, so finding summaries cannot be tampered with in transit or by editing the comment.
 - Requesting or submitting structured findings on a private repository (or any repository whose visibility
@@ -225,8 +230,10 @@ code-mower mcp audit-verdict-get --repo OWNER/REPO --pr 123 --head-sha <40-char-
 - Inputs are strictly validated (`owner/repo` slug, positive integer `pr`, 40-character lowercase hex `head_sha`,
   and allowlisted `lane`), and lookups enforce strict path containment under the configured verdict cache root
   (`CODE_MOWER_VERDICT_ARTIFACT_DIR` or `~/.cache/code-mower-audits/verdicts`) with zero path traversal or symlink escape.
-- Responses return only structured sanitized verdict metadata and bounded findings (`finding_id`, `severity`,
-  `file`, `line`, `title`), never raw transcripts, `comment_body`, local filesystem paths, environment variables, or tokens.
+- Responses return only structured verdict metadata and bounded findings (`finding_id`, `severity`,
+  `file`, `line`, `title`) processed through the same best-effort automated redaction and minimization;
+  full review prose (`comment_body`), raw transcripts, local filesystem paths, environment variables,
+  and tokens are omitted. Context-bound artifacts are refused so they remain on the authorized context path.
 
 The publisher runs immutable default-branch code on GitHub's hosted runner and
 never checks out a PR. It creates a neutral reservation, rechecks the head,

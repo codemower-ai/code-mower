@@ -2,9 +2,11 @@
 """Strictly read-only MCP server exposing local audit verdicts (`audit_verdict_get`).
 
 Designed for private and public repositories where builder agents need bounded,
-sanitized verdict metadata and findings without leaking code context to GitHub
+minimized verdict metadata and findings without leaking code context to GitHub
 or exposing raw transcripts, local filesystem paths, environment variables, or
-tokens. All mutation tools are intentionally out of scope.
+tokens. Full review prose stays in the local artifact; titles apply best-effort
+automated redaction and minimization. All mutation tools are intentionally out
+of scope.
 """
 
 from __future__ import annotations

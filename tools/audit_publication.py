@@ -1,8 +1,10 @@
 """Local audit publication through a default-branch workflow.
 
-Metadata-only by default; optionally includes a bounded, sanitized finding
+Metadata-only by default; optionally includes a bounded, minimized finding
 summary table only on verified public repositories when explicitly enabled via
-`publication.include_structured_findings: true`.
+`publication.include_structured_findings: true`. Full review details remain
+local on the audit host; opt-in titles apply best-effort automated redaction
+and minimization rather than a cryptographic guarantee.
 
 This module is also shipped as a standalone tools helper. Keep it stdlib-only:
 no PR checkout, installed package, or submitted Python participates in trust.
@@ -38,10 +40,11 @@ MAX_EVENT_BYTES = 128 * 1024
 MAX_FINDINGS = 10
 MAX_FINDING_ID_CHARS = 48
 MAX_FINDING_FILE_CHARS = 160
-MAX_FINDING_TITLE_CHARS = 140
+MAX_FINDING_TITLE_CHARS = 120
 MAX_FINDING_LINE = 1_000_000
 REDACTED_PATH = "[redacted-path]"
 REDACTED_VALUE = "[redacted]"
+REDACTED_TITLE = "[redacted finding title]"
 LABEL_RUN_ATTEMPTS = 60
 LABEL_RUN_DELAY = 2
 MAX_AGE = 24 * 60 * 60
@@ -124,6 +127,13 @@ MARKDOWN_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 GITHUB_MENTION_RE = re.compile(
     r"(?:^|(?<=[^A-Za-z0-9_]))@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?)"
 )
+BACKTICK_SNIPPET_RE = re.compile(r"`[^`\r\n]*`")
+QUOTED_LITERAL_RE = re.compile(
+    r'(?:"[^"\r\n]+"|(?:^|(?<=[\s(\[=:,;]))\'[^\'\r\n]+\'(?=$|[\s)\],;:.]))'
+)
+CODE_EXCERPT_CHARS_RE = re.compile(r"[={};]")
+HEX_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{20,}$")
+NON_PATH_SYMBOL_CHARS = frozenset("+=!@#$%^&*~?")
 UNSAFE_EXCERPT_PATTERNS = (
     re.compile(r"```"),
     re.compile(r"\bdiff --git\b"),
@@ -136,6 +146,9 @@ UNSAFE_EXCERPT_PATTERNS = (
     HTML_TAG_RE,
     ANGLE_AUTOLINK_RE,
     GITHUB_MENTION_RE,
+    BACKTICK_SNIPPET_RE,
+    QUOTED_LITERAL_RE,
+    CODE_EXCERPT_CHARS_RE,
 )
 
 
@@ -269,8 +282,67 @@ def positive(value):
     return type(value) is int and 0 < value < 2**53
 
 
-def contains_unsafe_finding_text(text):
+def _is_high_entropy_token(token):
+    core = token.strip(".,:()[]<>\"'`")
+    if len(core) < 20:
+        return False
+    if HEX_TOKEN_RE.fullmatch(core) or any(
+        HEX_TOKEN_RE.fullmatch(part) for part in re.split(r"[_.:/-]", core)
+    ):
+        return True
+    has_upper = any("A" <= ch <= "Z" for ch in core)
+    has_lower = any("a" <= ch <= "z" for ch in core)
+    has_digit = any("0" <= ch <= "9" for ch in core)
+    has_nonpath_symbol = any(ch in NON_PATH_SYMBOL_CHARS for ch in core)
+    if has_nonpath_symbol and (has_upper or has_lower or has_digit):
+        return True
+    prev_cls = ""
+    digit_letter_transitions = 0
+    lower_to_upper = 0
+    non_camel_transitions = 0
+    digit_count = 0
+    for ch in core:
+        if "A" <= ch <= "Z":
+            cls = "U"
+        elif "a" <= ch <= "z":
+            cls = "L"
+        elif "0" <= ch <= "9":
+            cls = "D"
+            digit_count += 1
+        else:
+            prev_cls = ""
+            continue
+        if prev_cls and prev_cls != cls:
+            if prev_cls == "D" or cls == "D":
+                digit_letter_transitions += 1
+                non_camel_transitions += 1
+            elif prev_cls == "L" and cls == "U":
+                lower_to_upper += 1
+                non_camel_transitions += 1
+        prev_cls = cls
+    if has_upper and has_lower and has_digit:
+        if "/" not in core and "." not in core:
+            return True
+        if non_camel_transitions >= 4:
+            return True
+    if has_digit and (has_upper or has_lower):
+        if digit_letter_transitions >= 3:
+            return True
+        if digit_count >= 6 and len(set(core)) >= 12 and "/" not in core:
+            return True
+    if has_upper and has_lower and lower_to_upper >= 6:
+        return True
+    return False
+
+
+def _contains_high_entropy_token(text):
+    return any(_is_high_entropy_token(part) for part in text.split())
+
+
+def contains_unsafe_finding_text(text, *, check_high_entropy=True):
     if not isinstance(text, str):
+        return True
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text):
         return True
     if ANSI_ESCAPE_RE.search(text) or LOCAL_PATH_RE.search(text):
         return True
@@ -280,6 +352,8 @@ def contains_unsafe_finding_text(text):
     for pattern in UNSAFE_EXCERPT_PATTERNS:
         if pattern.search(text):
             return True
+    if check_high_entropy and _contains_high_entropy_token(text):
+        return True
     return False
 
 
@@ -312,12 +386,15 @@ def sanitize_finding_file(raw_file, *, strip_diff_prefix=False):
 
 
 def sanitize_finding_title(raw_title):
+    """Best-effort automated minimization and redaction for finding titles."""
     if not isinstance(raw_title, str):
-        return REDACTED_VALUE
+        return REDACTED_TITLE
     text = ANSI_ESCAPE_RE.sub(" ", raw_title)
+    text = text.replace("\u2014", "-").replace("\u2013", "-")
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", text)
+    text = text.encode("ascii", "ignore").decode("ascii")
     text = re.sub(r"```[\s\S]*?```", REDACTED_VALUE, text)
     text = text.replace("```", REDACTED_VALUE)
-    text = text.replace("\u2014", "-").replace("\u2013", "-")
     text = MARKDOWN_IMAGE_RE.sub(REDACTED_VALUE, text)
     text = MARKDOWN_LINK_RE.sub(r"\1", text)
     text = ANGLE_AUTOLINK_RE.sub(REDACTED_VALUE, text)
@@ -326,16 +403,26 @@ def sanitize_finding_title(raw_title):
     text = LOCAL_PATH_RE.sub(REDACTED_PATH, text)
     for pattern in SECRET_OR_DENYLIST_PATTERNS:
         text = pattern.sub(REDACTED_VALUE, text)
+    # Free-form code excerpts or raw diffs/transcripts fail closed to a fixed placeholder.
+    if (
+        CODE_EXCERPT_CHARS_RE.search(text)
+        or re.search(r"\bdiff --git\b|@@\s*-\d+", text)
+    ):
+        return REDACTED_TITLE
+    text = BACKTICK_SNIPPET_RE.sub(REDACTED_VALUE, text)
+    text = QUOTED_LITERAL_RE.sub(REDACTED_VALUE, text)
     for pattern in UNSAFE_EXCERPT_PATTERNS:
         text = pattern.sub(REDACTED_VALUE, text)
-    text = text.replace("|", "/").replace("`", "")
-    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
-    text = text.encode("ascii", "ignore").decode("ascii")
+    text = " ".join(
+        REDACTED_VALUE if _is_high_entropy_token(part) else part
+        for part in text.split()
+    )
+    text = text.replace("|", "/").replace("`", "").replace('"', "")
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > MAX_FINDING_TITLE_CHARS:
         text = text[: MAX_FINDING_TITLE_CHARS - 3].rstrip() + "..."
     if not text or contains_unsafe_finding_text(text):
-        return REDACTED_VALUE
+        return REDACTED_TITLE
     return text
 
 
@@ -446,7 +533,7 @@ def extract_sanitized_findings_with_metadata(artifact):
         raw_id = item.get("finding_id")
         if (
             isinstance(raw_id, str)
-            and not contains_unsafe_finding_text(raw_id)
+            and not contains_unsafe_finding_text(raw_id, check_high_entropy=False)
             and FINDING_ID_RE.fullmatch(raw_id)
             and raw_id not in seen_ids
         ):
@@ -504,7 +591,7 @@ def validate_findings(findings):
         title = item["title"]
         require(
             isinstance(finding_id, str)
-            and not contains_unsafe_finding_text(finding_id),
+            and not contains_unsafe_finding_text(finding_id, check_high_entropy=False),
             "unsafe finding payload",
         )
         require(
@@ -610,19 +697,21 @@ def parse_publication_include_structured_findings(text):
         if in_publication:
             if publication_indent is None:
                 publication_indent = indent
-            if indent != publication_indent or sep is None:
-                continue
+            require(
+                indent == publication_indent and sep is not None,
+                "invalid publication config",
+            )
             key = stripped[:sep].strip()
             val_text = stripped[sep + 1 :].strip()
-            if key == "include_structured_findings":
-                require(not seen_flag, "invalid publication config")
-                if val_text in {"true", "True"}:
-                    flag_value = True
-                elif val_text in {"false", "False"}:
-                    flag_value = False
-                else:
-                    raise Refused("invalid publication config")
-                seen_flag = True
+            require(key == "include_structured_findings", "invalid publication config")
+            require(not seen_flag, "invalid publication config")
+            if val_text in {"true", "True"}:
+                flag_value = True
+            elif val_text in {"false", "False"}:
+                flag_value = False
+            else:
+                raise Refused("invalid publication config")
+            seen_flag = True
     return flag_value
 
 

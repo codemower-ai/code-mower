@@ -63,7 +63,8 @@ audit:
 
 # Optional publication policy. Default is metadata-only (off).
 # Set include_structured_findings: true only on verified public repositories to
-# include a bounded, sanitized finding table in attested audit comments.
+# include a bounded, minimized finding table in attested audit comments (full
+# review details remain local; titles use best-effort automated redaction).
 # Private repositories always fail closed; use the read-only MCP tool
 # `audit_verdict_get` for private-repo verdict lookups.
 # publication:

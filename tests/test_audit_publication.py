@@ -2120,7 +2120,9 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
                 "  version: 1\n  publication:\n    other:\n      include_structured_findings: true\n",
                 encoding="utf-8",
             )
-            self.assertFalse(pub.read_publication_include_structured_findings(cfg_indented_nested))
+            with self.assertRaises(pub.Refused) as ctx:
+                pub.read_publication_include_structured_findings(cfg_indented_nested)
+            self.assertEqual(pub.refusal_code(ctx.exception), "INVALID_PUBLICATION_CONFIG")
 
             # Duplicate include_structured_findings keys or duplicate publication blocks fail closed.
             cfg_dup_key = Path(tmp) / "dup_key.yml"
@@ -2141,12 +2143,26 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             with self.assertRaises(pub.Refused):
                 pub.read_publication_include_structured_findings(cfg_dup_block)
 
-            cfg_nested = Path(tmp) / "nested.yml"
-            cfg_nested.write_text(
-                "version: 1\npublication:\n  other:\n    include_structured_findings: true\n",
-                encoding="utf-8",
-            )
-            self.assertFalse(pub.read_publication_include_structured_findings(cfg_nested))
+            # Unrecognized keys inside `publication:` (nested or sibling) fail closed to match config.py.
+            for name, content in (
+                (
+                    "nested.yml",
+                    "version: 1\npublication:\n  other:\n    include_structured_findings: true\n",
+                ),
+                (
+                    "unknown_only.yml",
+                    "version: 1\npublication:\n  unknown_flag: true\n",
+                ),
+                (
+                    "unknown_with_valid.yml",
+                    "version: 1\npublication:\n  include_structured_findings: true\n  extra_key: false\n",
+                ),
+            ):
+                cfg_unknown = Path(tmp) / name
+                cfg_unknown.write_text(content, encoding="utf-8")
+                with self.subTest(name=name), self.assertRaises(pub.Refused) as ctx:
+                    pub.read_publication_include_structured_findings(cfg_unknown)
+                self.assertEqual(pub.refusal_code(ctx.exception), "INVALID_PUBLICATION_CONFIG")
 
             cfg_invalid = Path(tmp) / "invalid.yml"
             cfg_invalid.write_text(
@@ -2440,6 +2456,17 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ping @octocat about issue"}],
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ping @org/security-team"}],
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "<https://evil.example>"}],
+            # Code excerpts, quoted literals, inline backtick code, high-entropy tokens, control chars, and >120 chars.
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "if (x = 1) { return 0; }"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "assign token = value"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": 'leaked "quoted_literal" here'}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "leaked 'single_quoted' here"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "calls `secret_fn()` directly"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "token AbCdEf0123456789XyZ987 leaked"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "jwt eyJhbGciOiJIUzI1NiIsInR5cCI6"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "digest deadbeef0123456789abcdef"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "control\x85char"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "a" * (pub.MAX_FINDING_TITLE_CHARS + 1)}],
             # Secret-shaped or arbitrary finding_id values must be rejected.
             [{"finding_id": "AKIA1234567890ABCDEF", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ok"}],
             [{"finding_id": "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ok"}],
@@ -2470,9 +2497,9 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             "service.py",
         )
 
-        # Legitimate math comparisons stay readable.
-        math_title = pub.sanitize_finding_title("Missing validation when seats <= 0 or total < 0")
-        self.assertEqual(math_title, "Missing validation when seats <= 0 or total < 0")
+        # Legitimate math comparisons without assignment stay readable.
+        math_title = pub.sanitize_finding_title("Missing validation when seats < 1 or total < 0")
+        self.assertEqual(math_title, "Missing validation when seats < 1 or total < 0")
         pub.validate_findings(
             [{"finding_id": "F1", "severity": "P1", "file": "a/billing.py", "line": 10, "title": math_title}]
         )
@@ -2708,7 +2735,7 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
 
         redacted_title = pub.sanitize_finding_title(
             "Leak at /srv/ci/workspace/src/app.py and /mnt/builds/repo/file.py "
-            r"plus C:\builds\app.py and \\fileserver\share\secret.txt; see src/foo.py"
+            r"plus C:\builds\app.py and \\fileserver\share\secret.txt, see src/foo.py"
         )
         for leaked in (
             "/srv/ci/workspace/src/app.py",
@@ -3113,6 +3140,69 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
                         pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED"
                     )
                     self.assertEqual(api_revoked.writes, [])
+
+    def test_sanitize_redacts_code_excerpts_high_entropy_tokens_and_caps_title_at_120(self):
+        self.assertEqual(pub.MAX_FINDING_TITLE_CHARS, 120)
+
+        # Free-form code excerpts fail closed to the fixed placeholder.
+        for code_like in (
+            "if (x = 1) { return 'secret'; }",
+            "auth_header = bearer_val",
+            "drop_table();",
+            "dict literal {a: b} leaks state",
+        ):
+            with self.subTest(code_like=code_like):
+                self.assertEqual(pub.sanitize_finding_title(code_like), pub.REDACTED_TITLE)
+
+        # Backtick code snippets and quoted literals are redacted while surrounding prose survives.
+        snippet_clean = pub.sanitize_finding_title(
+            "Calls `internal_secret_fn(x)` with \"literal_val\" and 'other_val'"
+        )
+        for leaked in ("internal_secret_fn", "literal_val", "other_val", "`", '"'):
+            self.assertNotIn(leaked, snippet_clean)
+        self.assertIn("Calls", snippet_clean)
+        pub.validate_findings(
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 5, "title": snippet_clean}]
+        )
+
+        # High-entropy token-like strings (>= 20 chars) are redacted.
+        for token in (
+            "AbCdEf0123456789XyZ987",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6",
+            "deadbeef0123456789abcdef",
+            "tok_8f3a9c2e7b1d4f6a8c0e",
+            "a1b2c3d4e5f6g7h8i9j0k1l2",
+            "x9K2$mP7!qR4@vW8#zB3",
+        ):
+            with self.subTest(token=token):
+                cleaned = pub.sanitize_finding_title(f"Unexpected value {token} in header")
+                self.assertNotIn(token, cleaned)
+                self.assertIn(pub.REDACTED_VALUE, cleaned)
+                pub.validate_findings(
+                    [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 5, "title": cleaned}]
+                )
+
+        # Legitimate contractions, repo paths, and code identifiers remain intact.
+        for safe_title in (
+            "Don't skip auth check in tests/test_1152_findings.py",
+            "Missing guard in src/v2/AuthHandlerService.py",
+            "Invalid include_structured_findings in StructuredFindingsPublicationTests",
+        ):
+            with self.subTest(safe_title=safe_title):
+                self.assertEqual(pub.sanitize_finding_title(safe_title), safe_title)
+                pub.validate_findings(
+                    [{"finding_id": "F1", "severity": "P2", "file": "src/v2/AuthHandlerService.py", "line": 9, "title": safe_title}]
+                )
+
+        # Non-ASCII / C1 control characters are stripped and overly long titles cap at 120 chars.
+        ctrl_clean = pub.sanitize_finding_title("Control\x85and \u202ebidi\x9btitle")
+        self.assertEqual(ctrl_clean, "Control and bidi title")
+        long_clean = pub.sanitize_finding_title("Missing validation on " + ("word " * 40))
+        self.assertLessEqual(len(long_clean), 120)
+        self.assertTrue(long_clean.endswith("..."))
+        pub.validate_findings(
+            [{"finding_id": "F1", "severity": "P2", "file": "src/a.py", "line": 1, "title": long_clean}]
+        )
 
 
 if __name__ == "__main__":
