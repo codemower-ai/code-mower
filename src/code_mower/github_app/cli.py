@@ -12,6 +12,7 @@ Entrypoints:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -101,6 +102,84 @@ def resolve_serve_port(
     if type(port) is not int or not (1 <= port <= 65535):
         raise ValueError(f"invalid {label}; expected an integer port between 1 and 65535")
     return port
+
+
+def _extract_cmdline_port(argv_tokens: Sequence[str]) -> int | None:
+    """Extract the effective ``--port`` CLI override from a tokenized command line."""
+
+    found: str | None = None
+    idx = 0
+    total = len(argv_tokens)
+    while idx < total:
+        token = argv_tokens[idx]
+        if token == "--":
+            break
+        if token == "--port":
+            if idx + 1 < total:
+                found = argv_tokens[idx + 1]
+                idx += 2
+                continue
+        elif token.startswith("--port="):
+            found = token.split("=", 1)[1]
+        idx += 1
+    if found is None:
+        return None
+    parsed = int(found.strip())
+    if not (1 <= parsed <= 65535):
+        raise ValueError(f"invalid --port in process cmdline: {found!r}")
+    return parsed
+
+
+def resolve_healthcheck_port(
+    cli_port: int | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    proc_cmdline_path: str | Path = "/proc/1/cmdline",
+) -> int:
+    """Resolve the active serving port for container healthchecks.
+
+    Precedence:
+    1. Explicit ``cli_port`` argument passed to ``healthcheck --port``.
+    2. Explicit ``--port`` argument in PID 1's ``/proc/1/cmdline`` (when readable).
+    3. ``CODE_MOWER_GITHUB_APP_PORT`` -> ``PORT`` -> default ``8080``.
+    """
+
+    if cli_port is not None:
+        return resolve_serve_port(cli_port, env=env)
+    try:
+        raw_cmdline = Path(proc_cmdline_path).read_bytes()
+    except OSError:
+        raw_cmdline = b""
+    if raw_cmdline:
+        tokens = [
+            chunk.decode("utf-8", errors="ignore")
+            for chunk in raw_cmdline.split(b"\x00")
+            if chunk
+        ]
+        cmdline_port = _extract_cmdline_port(tokens)
+        if cmdline_port is not None:
+            return cmdline_port
+    return resolve_serve_port(None, env=env)
+
+
+def run_healthcheck_probe(
+    *,
+    host: str = "127.0.0.1",
+    port: int,
+    timeout: float = 3.0,
+) -> bool:
+    """Probe ``GET /healthz`` on the local serving port; return True iff HTTP 200."""
+
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/healthz")
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
 
 
 def _parse_csv_or_repeated(
@@ -670,6 +749,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     profile_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    health_parser = subparsers.add_parser(
+        "healthcheck",
+        help="Probe the local /healthz endpoint on the active serving port.",
+    )
+    health_parser.add_argument("--host", default="127.0.0.1", help="Healthcheck target host.")
+    health_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Optional explicit port (defaults to PID 1 --port, env port, or 8080).",
+    )
+    health_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=3.0,
+        help="Probe timeout in seconds (default: 3.0).",
+    )
+
     return parser
 
 
@@ -728,6 +825,19 @@ def main(
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     source = env if env is not None else os.environ
+
+    if args.subcommand == "healthcheck":
+        try:
+            probe_port = resolve_healthcheck_port(args.port, env=source)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        healthy = run_healthcheck_probe(
+            host=args.host,
+            port=probe_port,
+            timeout=max(0.1, float(args.timeout)),
+        )
+        return 0 if healthy else 1
 
     if args.subcommand == "profile-check":
         profile = get_profile(args.profile)

@@ -5439,8 +5439,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
         self.assertIn("USER 10001:10001", dockerfile)
         self.assertIn('ENTRYPOINT ["python", "-m", "code_mower.github_app"]', dockerfile)
         self.assertIn('CMD ["serve", "--host", "0.0.0.0"]', dockerfile)
-        self.assertIn("CODE_MOWER_GITHUB_APP_PORT", dockerfile)
-        self.assertIn("os.environ.get('PORT')", dockerfile)
+        self.assertIn('CMD ["python", "-m", "code_mower.github_app", "healthcheck"]', dockerfile)
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", dockerfile)
         self.assertIn(".[github-app]", dockerfile)
 
@@ -5978,6 +5977,142 @@ class CliServerAndPackagingTests(unittest.TestCase):
                 rc = github_app_cli.main(bad_argv, env=bad_env)
             self.assertEqual(rc, 2)
             self.assertIn("error:", err_buf.getvalue().lower())
+
+    def test_cli_healthcheck_port_resolution_and_probe(self) -> None:
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # 1. Explicit --port in PID 1 cmdline overrides env vars.
+            cmdline_space = tmp_dir / "cmdline_space"
+            cmdline_space.write_bytes(
+                b"\x00".join(
+                    [
+                        b"python",
+                        b"-m",
+                        b"code_mower.github_app",
+                        b"serve",
+                        b"--host",
+                        b"0.0.0.0",
+                        b"--port",
+                        b"9090",
+                    ]
+                )
+                + b"\x00"
+            )
+            self.assertEqual(
+                github_app_cli.resolve_healthcheck_port(
+                    env={"PORT": "9000", github_app_cli.ENV_PORT: "8443"},
+                    proc_cmdline_path=cmdline_space,
+                ),
+                9090,
+            )
+
+            # 2. Repeated --port=value flags pick the last value (matching argparse).
+            cmdline_eq = tmp_dir / "cmdline_eq"
+            cmdline_eq.write_bytes(
+                b"\x00".join(
+                    [
+                        b"python",
+                        b"-m",
+                        b"code_mower.github_app",
+                        b"serve",
+                        b"--port=8080",
+                        b"--port=9191",
+                    ]
+                )
+            )
+            self.assertEqual(
+                github_app_cli.resolve_healthcheck_port(
+                    env={"PORT": "9000"},
+                    proc_cmdline_path=cmdline_eq,
+                ),
+                9191,
+            )
+
+            # 3. Explicit cli_port overrides PID 1 cmdline.
+            self.assertEqual(
+                github_app_cli.resolve_healthcheck_port(
+                    7777,
+                    env={"PORT": "9000"},
+                    proc_cmdline_path=cmdline_eq,
+                ),
+                7777,
+            )
+
+            # 4. Cmdline without --port falls back to CODE_MOWER_GITHUB_APP_PORT -> PORT -> 8080.
+            cmdline_default = tmp_dir / "cmdline_default"
+            cmdline_default.write_bytes(
+                b"\x00".join(
+                    [b"python", b"-m", b"code_mower.github_app", b"serve", b"--host", b"0.0.0.0"]
+                )
+            )
+            self.assertEqual(
+                github_app_cli.resolve_healthcheck_port(
+                    env={"PORT": "9000", github_app_cli.ENV_PORT: "8443"},
+                    proc_cmdline_path=cmdline_default,
+                ),
+                8443,
+            )
+            self.assertEqual(
+                github_app_cli.resolve_healthcheck_port(
+                    env={"PORT": "9000"},
+                    proc_cmdline_path=cmdline_default,
+                ),
+                9000,
+            )
+            self.assertEqual(
+                github_app_cli.resolve_healthcheck_port(
+                    env={},
+                    proc_cmdline_path=tmp_dir / "missing_cmdline",
+                ),
+                8080,
+            )
+
+            # 5. Invalid --port in PID 1 cmdline raises ValueError cleanly.
+            cmdline_bad = tmp_dir / "cmdline_bad"
+            cmdline_bad.write_bytes(b"python\x00serve\x00--port\x0070000\x00")
+            with self.assertRaises(ValueError):
+                github_app_cli.resolve_healthcheck_port(env={}, proc_cmdline_path=cmdline_bad)
+
+        # 6. End-to-end healthcheck CLI subcommand against loopback server (200 -> 0, 503 -> 1).
+        server = FakeGitHubServer(profile_name="shadow")
+        server.set_pr("acme/widget", 4, head_sha=SHA_A)
+        config = _make_config(profile_name="shadow", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        http_server = github_app_cli.create_webhook_http_server(
+            reconciler, host="127.0.0.1", port=0
+        )
+        ephemeral_port = http_server.server_address[1]
+        thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            self.assertEqual(
+                github_app_cli.main(["healthcheck", "--port", str(ephemeral_port)], env={}),
+                0,
+            )
+            provider.record_auth_failure(403, endpoint="/app/installations/789012/access_tokens")
+            self.assertEqual(
+                github_app_cli.main(["healthcheck", "--port", str(ephemeral_port)], env={}),
+                1,
+            )
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                self.assertEqual(
+                    github_app_cli.main(["healthcheck", "--port", "0"], env={}),
+                    1,
+                )
+            self.assertIn("error:", err_buf.getvalue().lower())
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            thread.join(timeout=5.0)
 
     def test_cli_parses_and_wires_trusted_reviewer_identities_and_owner_logins(self) -> None:
         from contextlib import redirect_stderr

@@ -43,7 +43,7 @@ WORKDIR /
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["python", "-c", "import http.client, os, sys; port = int((os.environ.get('CODE_MOWER_GITHUB_APP_PORT') or os.environ.get('PORT') or '8080').strip()); conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3); conn.request('GET', '/healthz'); resp = conn.getresponse(); sys.exit(0 if resp.status == 200 else 1)"]
+    CMD ["python", "-m", "code_mower.github_app", "healthcheck"]
 
 ENTRYPOINT ["python", "-m", "code_mower.github_app"]
 CMD ["serve", "--host", "0.0.0.0"]
