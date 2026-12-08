@@ -65,6 +65,8 @@ def _resolve_repo_checkout(
     repo_root: Path | None,
     checkout_repo_slug: str,
     repo_source: str,
+    fallback_checkout_root: Path | None = None,
+    fallback_checkout_slug: str = "",
 ) -> Path | None:
     """Return the local checkout directory that belongs to ``slug``, or ``None``."""
 
@@ -82,20 +84,23 @@ def _resolve_repo_checkout(
                 elif from_config:
                     return _resolve_git_toplevel(candidate)
 
-    if repo_root is None:
-        return None
-    if checkout_repo_slug:
-        return (
-            _resolve_git_toplevel(repo_root)
-            if checkout_repo_slug.casefold() == slug.casefold()
-            else None
-        )
+    if repo_root is not None:
+        if checkout_repo_slug:
+            if checkout_repo_slug.casefold() == slug.casefold():
+                return _resolve_git_toplevel(repo_root)
+        elif (
+            from_config
+            and repo_count == 1
+            and (repo_root / "code-mower.yml").is_file()
+        ):
+            return _resolve_git_toplevel(repo_root)
+
     if (
-        from_config
-        and repo_count == 1
-        and (repo_root / "code-mower.yml").is_file()
+        fallback_checkout_root is not None
+        and fallback_checkout_slug
+        and fallback_checkout_slug.casefold() == slug.casefold()
     ):
-        return _resolve_git_toplevel(repo_root)
+        return _resolve_git_toplevel(fallback_checkout_root)
     return None
 
 
@@ -112,6 +117,7 @@ def check_github_setup(
     repo_root: Path | None = None,
     repo_source: str = "",
     checkout_repo_slug: str | None = None,
+    fallback_checkout_root: Path | None = None,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     gh_path = shutil.which("gh")
@@ -165,6 +171,14 @@ def check_github_setup(
         if checkout_repo_slug is not None
         else (detect_repo_slug(repo_root) if repo_root is not None else "")
     )
+    resolved_fallback_slug = (
+        detect_repo_slug(fallback_checkout_root)
+        if (
+            fallback_checkout_root is not None
+            and fallback_checkout_root != repo_root
+        )
+        else ""
+    )
     private_repos: list[str] = []
     unknown_visibility_repos: list[str] = []
     for repo in repos:
@@ -190,6 +204,8 @@ def check_github_setup(
             repo_root=repo_root,
             checkout_repo_slug=resolved_checkout_slug,
             repo_source=repo_source,
+            fallback_checkout_root=fallback_checkout_root,
+            fallback_checkout_slug=resolved_fallback_slug,
         )
         checks.extend(
             [

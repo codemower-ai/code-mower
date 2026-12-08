@@ -446,6 +446,11 @@ def run_doctor(
                     else None
                 ),
                 repo_source=repo_source,
+                fallback_checkout_root=(
+                    Path.cwd()
+                    if (not packaged_observer_plan or bool(checkout_present))
+                    else None
+                ),
             )
         )
 

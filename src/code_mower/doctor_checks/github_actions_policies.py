@@ -7,6 +7,7 @@ import fnmatch
 import json
 from pathlib import Path
 import re
+import shlex
 from typing import Any, Mapping, Sequence
 
 from .common import (
@@ -821,9 +822,11 @@ def _policy_remediation(
             f"{', '.join(required_events)}.{missing_note} (see docs/github-setup.md)."
         )
     policy_json = json.dumps(recommended_policy, separators=(",", ":"))
+    endpoint_arg = shlex.quote(f"repos/{slug}/actions/policies")
+    policy_arg = shlex.quote(policy_json)
     prefix = (
         f"Could not read GitHub Actions policies for {slug}; verify with a "
-        f"repository admin token via `gh api repos/{slug}/actions/policies`. "
+        f"repository admin token via `gh api {endpoint_arg}`. "
         if api_unavailable
         else ""
     )
@@ -832,7 +835,7 @@ def _policy_remediation(
         "workflows on public repositories by default unless an active repository "
         "or organization Actions policy allows them. Create an active scoped "
         f"policy at https://github.com/{slug}/settings/actions/rules or via "
-        f"`gh api -X POST repos/{slug}/actions/policies --input - <<< '{policy_json}'` "
+        f"`gh api -X POST {endpoint_arg} --input - <<< {policy_arg}` "
         "(see docs/github-setup.md)."
     )
 

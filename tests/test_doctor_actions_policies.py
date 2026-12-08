@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
+import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -401,6 +404,37 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
         self.assertIn("repos/owner/repo/actions/policies", str(check.remediation))
         self.assertIn("pull_request_target", str(check.remediation))
         self.assertIn("workflow_dispatch", str(check.remediation))
+
+    def test_remediation_shell_quotes_workflow_filename_with_apostrophe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            workflows = repo_root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "team's-audit.yml").write_text(
+                "name: Team Audit\non: pull_request_target\njobs:\n  a: {}\n",
+                encoding="utf-8",
+            )
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=({"total_count": 0, "policies": []}, {"returncode": 0}),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "fail")
+        match = re.search(r"`(gh api -X POST [^`]+)`", str(check.remediation))
+        self.assertIsNotNone(match)
+        assert match is not None
+        tokens = shlex.split(match.group(1))
+        self.assertEqual(tokens[:6], ["gh", "api", "-X", "POST", "repos/owner/repo/actions/policies", "--input"])
+        self.assertEqual(tokens[6:8], ["-", "<<<"])
+        self.assertEqual(len(tokens), 9)
+        self.assertEqual(json.loads(tokens[8]), check.detail["recommended_policy"])
 
     def test_missing_policy_is_owner_action_warning_during_adoption(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1600,6 +1634,77 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
                     lanes=[],
                     http_timeout=5,
                     repo_root=nested_dir,
+                )
+
+        policy_checks = [
+            check
+            for check in checks
+            if check.name == "github.actions.pull_request_target_policy"
+        ]
+        self.assertEqual(len(policy_checks), 1)
+        self.assertEqual(policy_checks[0].status, "pass")
+        self.assertEqual(len(policy_checks[0].detail["installed_workflows"]), 4)
+
+    def test_check_github_setup_uses_verified_fallback_cwd_with_external_config(self) -> None:
+        dummy_pass = DoctorCheck(name="github.dummy", status=STATUS_PASS, message="ok")
+        metadata = GitHubRepoMetadata(
+            slug="owner/target-repo",
+            is_private=False,
+            default_branch="main",
+            payload={"private": False, "default_branch": "main", "permissions": {"admin": True}},
+        )
+        metadata_check = DoctorCheck(
+            name="github.repo.metadata",
+            status=STATUS_PASS,
+            message="owner/target-repo is reachable (public repository)",
+        )
+        with tempfile.TemporaryDirectory() as tmp_cfg, tempfile.TemporaryDirectory() as tmp_target:
+            external_cfg_dir = Path(tmp_cfg)
+            target_repo_root = Path(tmp_target)
+            subprocess.run(["git", "-C", str(target_repo_root), "init", "-q"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(target_repo_root),
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/owner/target-repo.git",
+                ],
+                check=True,
+            )
+            _write_standard_prt_workflows(target_repo_root)
+            nested_cwd = target_repo_root / "src"
+            nested_cwd.mkdir(parents=True)
+            with (
+                mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+                mock.patch(
+                    "code_mower.doctor_checks.github.check_repo_metadata",
+                    return_value=(metadata_check, metadata),
+                ),
+                mock.patch("code_mower.doctor_checks.github.check_repo_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_actions_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_recent_actions_billing_blocks", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_actions_cost_sample", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_branch_protection", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_recent_pr_diff_median", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_human_automation_token", return_value=dummy_pass),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    return_value=(
+                        {"total_count": 1, "policies": [_full_active_policy()]},
+                        {"returncode": 0},
+                    ),
+                ),
+            ):
+                checks = check_github_setup(
+                    config={"repositories": [{"slug": "owner/target-repo", "default_branch": "main"}]},
+                    lanes=[],
+                    http_timeout=5,
+                    repo_root=external_cfg_dir,
+                    repo_source="explicit",
+                    fallback_checkout_root=nested_cwd,
                 )
 
         policy_checks = [
