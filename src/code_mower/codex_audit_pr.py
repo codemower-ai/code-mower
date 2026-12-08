@@ -2465,6 +2465,12 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                 parsed.quarantine_reason if parsed.verdict == "UNKNOWN" else None
             ),
         )
+        private_context_active = private_context is not None and private_context.private
+        structured_findings = (
+            None
+            if private_context_active
+            else (parsed.structured_findings or None)
+        )
         artifact_path = write_audit_verdict_artifact(
             lane_id="codex-audit",
             repo=repo,
@@ -2476,7 +2482,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             comment_body=comment_body,
             quarantine_reason=quarantine_reason,
             duration_seconds=time.monotonic() - audit_started,
-            findings=parsed.structured_findings or None,
+            findings=structured_findings,
         )
         result.verdict_artifact_path = artifact_path
         if artifact_path is not None:

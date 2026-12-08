@@ -186,6 +186,63 @@ class AuditVerdictGetLookupTests(unittest.TestCase):
             )
             self.assertFalse(missing_lane["found"])
 
+    def test_recognizes_devin_cli_lane_id_and_normalizes_or_rejects_created_at(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "verdicts"
+            root.mkdir()
+            devin_path = _write_fixture_artifact(
+                root,
+                lane_id="devin_cli",
+                verdict="BLOCKED",
+                findings=[
+                    {
+                        "finding_id": "F1",
+                        "severity": "P1",
+                        "file": "a/devin_target.py",
+                        "line": 27,
+                        "title": "Unbounded retry loop",
+                    }
+                ],
+            )
+            # Offset ISO-8601 timestamp is normalized to UTC Z.
+            data = json.loads(devin_path.read_text(encoding="utf-8"))
+            data["created_at"] = "2026-10-01T12:30:00+02:00"
+            devin_path.write_text(json.dumps(data), encoding="utf-8")
+
+            for requested_lane in ("devin", "devin-cli", "devin_cli"):
+                with self.subTest(requested_lane=requested_lane):
+                    res = mcp_server.audit_verdict_get(
+                        REPO, 42, HEAD, requested_lane, cache_root=root
+                    )
+                    self.assertTrue(res["found"])
+                    self.assertEqual(res["lane"], "devin-cli")
+                    self.assertEqual(res["lane_id"], "devin_cli")
+                    self.assertEqual(res["created_at"], "2026-10-01T10:30:00Z")
+                    self.assertEqual(res["findings"][0]["file"], "a/devin_target.py")
+
+            # Malformed or naive created_at timestamps are rejected/skipped.
+            for bad_ts in ("not-a-timestamp", "2026-10-01T10:30:00", "2026-10-01\nInjected", ""):
+                with self.subTest(bad_ts=bad_ts):
+                    bad_data = dict(data, created_at=bad_ts)
+                    devin_path.write_text(json.dumps(bad_data), encoding="utf-8")
+                    res = mcp_server.audit_verdict_get(
+                        REPO, 42, HEAD, "devin-cli", cache_root=root
+                    )
+                    self.assertFalse(res["found"])
+
+    def test_claude_blocked_artifact_with_empty_findings_list_falls_back_to_comment_body(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "verdicts"
+            root.mkdir()
+            _write_fixture_artifact(root, lane_id="claude-audit", verdict="BLOCKED", findings=[])
+            res = mcp_server.audit_verdict_get(REPO, 42, HEAD, "claude", cache_root=root)
+            self.assertTrue(res["found"])
+            self.assertEqual(res["verdict"], "BLOCKED")
+            self.assertEqual(res["finding_count"], 1)
+            self.assertEqual(res["findings"][0]["severity"], "P1")
+            self.assertEqual(res["findings"][0]["file"], "src/auth.py")
+            self.assertEqual(res["findings"][0]["line"], 19)
+
     def test_invalid_inputs_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "verdicts"

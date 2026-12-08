@@ -202,6 +202,118 @@ class ContextAuditTests(unittest.TestCase):
                 verdict_artifacts.repost_audit_verdict_artifact(result.verdict_artifact_path, token='test-authorization')
             post.assert_not_called()
 
+    def test_private_context_blocks_structured_findings_from_ordinary_verdict_cache(self):
+        private_finding = {
+            'severity': 'P1',
+            'title': 'Private requirement violated for secret tenant',
+            'file': 'src/app.py',
+            'line': 7,
+            'detail': 'Private source excerpt must stay in authorized context store.',
+        }
+        for host in ('claude', 'codex'):
+            with self.subTest(host=host):
+                f = self.fixture
+                cap = claude if host == 'claude' else codex
+                config_type = claude.ClaudeAuditConfig if host == 'claude' else codex.AuditConfig
+                checkout = f.store.root.parent / f'audit-checkout-{host}'
+                base = pinned_repo(checkout)
+                cfg = config_type(
+                    'test-authorization',
+                    {'owner/repo': checkout},
+                    include_plan_context=False,
+                    include_decision_context=False,
+                )
+                pr = complete_pr({'head': {'sha': f.head, 'ref': 'human/fix'}, 'title': 'Fix'})
+                with ExitStack() as stack:
+                    stack.enter_context(redirect_stderr(io.StringIO()))
+                    stack.enter_context(mock.patch.dict(os.environ, {
+                        'PYTEST_CURRENT_TEST': '',
+                        'GITHUB_RUN_ID': '',
+                        'CODE_MOWER_VERDICT_ARTIFACT_DIR': str(f.store.root / f'verdicts-{host}'),
+                    }))
+                    stack.enter_context(mock.patch.object(context_audit, 'ContextStore', return_value=f.store))
+                    stack.enter_context(mock.patch.object(context_packets, '_backend', return_value=f.backend))
+                    stack.enter_context(mock.patch.object(cap, 'fetch_pull_request', return_value=pr))
+                    stack.enter_context(mock.patch.object(cap, 'fetch_issue_comments', side_effect=lambda *a, **k: self.comments))
+                    stack.enter_context(mock.patch.object(cap, '_decision_authorities_for_repo', return_value=('controller',)))
+                    stack.enter_context(mock.patch.object(cap, 'post_pr_comment', return_value={'html_url': 'https://github.test/comment/1'}))
+                    if host == 'claude':
+                        diff = claude.DiffContext(
+                            'src/app.py | 1 +',
+                            'diff --git a/src/app.py b/src/app.py',
+                            ('src/app.py',),
+                            False,
+                            1000,
+                            1000,
+                            40,
+                            40,
+                            fetched_base_ref=base,
+                        )
+                        stack.enter_context(mock.patch.object(claude, '_build_diff_context', return_value=diff))
+                        stack.enter_context(mock.patch.object(claude.code_mower_prompts, 'load_review_prompt', return_value=''))
+                        stack.enter_context(mock.patch.object(
+                            claude,
+                            'run_claude_audit',
+                            return_value=(
+                                claude.ClaudeVerdict(
+                                    verdict='BLOCKED',
+                                    prose=self.prose,
+                                    p1_count=1,
+                                    findings=(private_finding,),
+                                ),
+                                self.prose,
+                                '',
+                            ),
+                        ))
+                        stack.enter_context(mock.patch.object(claude, '_write_claude_raw_output_sidecar'))
+                        stack.enter_context(mock.patch.object(claude, '_dump_claude_cli_failure', return_value=None))
+                        result = claude.audit_pr(cfg, 'owner/repo', 42)
+                    else:
+                        diag = codex.ReviewContextDiagnostics(
+                            base_ref=cfg.base_ref,
+                            head_sha=f.head,
+                            changed_file_count=1,
+                            diff_bytes=40,
+                            requested_max_bytes=1000,
+                            hard_limit_bytes=1000,
+                            included_diff_bytes=40,
+                            effective_budget_usd='2',
+                        )
+                        for name, value in (
+                            ('preflight_codex_cli', 'test-cli'),
+                            ('_discover_venv', None),
+                            ('_fetch_pr_head', None),
+                            ('_fetch_base_ref', None),
+                            ('_remove_worktree', None),
+                            ('_create_temp_worktree', checkout),
+                            ('_build_review_context_diagnostics', diag),
+                        ):
+                            stack.enter_context(mock.patch.object(codex, name, return_value=value))
+                        stack.enter_context(mock.patch.object(codex, 'run_codex_review', return_value=(self.prose, '')))
+                        stack.enter_context(mock.patch.object(
+                            codex,
+                            'run_codex_verdict_structuring',
+                            return_value=(
+                                codex.CodexVerdict(
+                                    verdict='BLOCKED',
+                                    prose=self.prose,
+                                    p1_count=1,
+                                    structured_findings=(private_finding,),
+                                ),
+                                self.prose,
+                                '',
+                            ),
+                        ))
+                        stack.enter_context(mock.patch.object(codex, 'dump_cli_failure', return_value=None))
+                        result = codex.audit_pr(cfg, 'owner/repo', 42)
+
+                self.assertEqual(result.verdict, 'BLOCKED')
+                self.assertIsNotNone(result.verdict_artifact_path)
+                stored = json.loads(result.verdict_artifact_path.read_text(encoding='utf-8'))
+                self.assertNotIn('findings', stored)
+                self.assertNotIn('Private requirement violated', json.dumps(stored))
+                self.assertNotIn('Private source excerpt', json.dumps(stored))
+
 
 @unittest.skipUnless(os.name == 'posix', 'private store requires POSIX')
 class GraphIndependentReviewTargetTests(unittest.TestCase):

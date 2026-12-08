@@ -2354,6 +2354,12 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "has | pipe"}],
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "<!-- comment -->"}],
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "line1\nline2"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "see [evil](https://evil.example)"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "![img](https://evil.example/a.png)"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "<script>alert(1)</script>"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ping @octocat about issue"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ping @org/security-team"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "<https://evil.example>"}],
             # Structural / count violations
             [
                 {"finding_id": f"F{i}", "severity": "P2", "file": "src/a.py", "line": i, "title": "ok"}
@@ -2369,6 +2375,80 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             with self.subTest(findings=findings[0]), self.assertRaises(pub.Refused):
                 text = pub.canonical(base | {"findings": findings})
                 pub.validate(text, pub.digest(text), now=NOW)
+
+    def test_sanitize_preserves_legitimate_a_b_prefixes_and_neutralizes_markdown_html_mentions(self):
+        self.assertEqual(pub.sanitize_finding_file("a/service.py"), "a/service.py")
+        self.assertEqual(pub.sanitize_finding_file("b/handler.py"), "b/handler.py")
+        self.assertEqual(pub.sanitize_finding_file("./a/service.py"), "a/service.py")
+        self.assertEqual(
+            pub.sanitize_finding_file("a/service.py", strip_diff_prefix=True),
+            "service.py",
+        )
+
+        # Legitimate math comparisons stay readable.
+        math_title = pub.sanitize_finding_title("Missing validation when seats <= 0 or total < 0")
+        self.assertEqual(math_title, "Missing validation when seats <= 0 or total < 0")
+        pub.validate_findings(
+            [{"finding_id": "F1", "severity": "P1", "file": "a/billing.py", "line": 10, "title": math_title}]
+        )
+
+        # Markdown links/images, HTML tags, autolinks, and @mentions are neutralized.
+        cleaned = pub.sanitize_finding_title(
+            "Check [docs](https://evil.example) ![x](https://evil.example/p.png) "
+            "<img src=x> <https://evil.example> notify @octocat and @org/team"
+        )
+        for forbidden in ("https://evil.example", "![", "](", "<img", "@octocat", "@org/team"):
+            self.assertNotIn(forbidden, cleaned)
+        self.assertIn("docs", cleaned)
+        self.assertIn("octocat", cleaned)
+        pub.validate_findings(
+            [{"finding_id": "F1", "severity": "P2", "file": "b/handler.py", "line": 5, "title": cleaned}]
+        )
+
+    def test_claude_blocked_artifact_recovers_findings_even_when_findings_field_empty_or_strings(self):
+        from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact
+
+        # Passing rendered strings to write_audit_verdict_artifact omits `findings` instead of writing `[]`.
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"CODE_MOWER_VERDICT_ARTIFACT_DIR": tmp}):
+                path = write_audit_verdict_artifact(
+                    lane_id="claude-audit",
+                    repo=REPO,
+                    pr_number=42,
+                    head_sha_start=HEAD,
+                    head_sha_end=HEAD,
+                    verdict="BLOCKED",
+                    trailer=pub.trailer(artifact("claude", verdict="BLOCKED")),
+                    comment_body=(
+                        "## Claude audit (merge-authority lane)\n\n"
+                        f"Head SHA: `{HEAD}`\n"
+                        "Findings:\n\n"
+                        "- [P1] Bypass skips required reviewer verdict -- `a/auth.py:12`\n\n"
+                        f"{pub.trailer(artifact('claude', verdict='BLOCKED'))}\n"
+                    ),
+                    findings=["- [P1] Bypass skips required reviewer verdict -- `a/auth.py:12`"],  # type: ignore[list-item]
+                )
+            assert path is not None
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("findings", stored)
+
+        # Even if an artifact explicitly contains `"findings": []` on a BLOCKED Claude verdict,
+        # extract_sanitized_findings falls back to the rendered `[P*]` lines in comment_body.
+        local = self._local_blocked(lane="claude", findings=[])
+        projected = pub.project_local(
+            local,
+            self.PUBLIC_REPO,
+            lane="claude",
+            now=NOW,
+            include_structured_findings=True,
+        )
+        self.assertEqual(len(projected["findings"]), 1)
+        self.assertEqual(projected["findings"][0]["severity"], "P1")
+        self.assertEqual(projected["findings"][0]["file"], "src/webhook.py")
+        self.assertEqual(projected["findings"][0]["line"], 42)
+        rendered = pub.render(projected, run_for(projected), 91)
+        self.assertIn("| F1 | P1 | `src/webhook.py` | 42 |", rendered)
+        self.assertNotIn("Sanitized findings summary (public repository opt-in): none.", rendered)
 
 
 if __name__ == "__main__":

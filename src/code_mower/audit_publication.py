@@ -100,6 +100,13 @@ SECRET_OR_DENYLIST_PATTERNS = (
     re.compile(r"https?://[^/\s:@]+:[^/\s@]+@"),
     re.compile(r"[?&](?:token|access_token|api_key|key|secret|password|sig|signature)=[^\s&#]+", flags=re.IGNORECASE),
 )
+HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^>]*)?/?>")
+ANGLE_AUTOLINK_RE = re.compile(r"<(?:https?|mailto):[^>]+>", flags=re.IGNORECASE)
+MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+MARKDOWN_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+GITHUB_MENTION_RE = re.compile(
+    r"(?:^|(?<=[^A-Za-z0-9_]))@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?)"
+)
 UNSAFE_EXCERPT_PATTERNS = (
     re.compile(r"```"),
     re.compile(r"\bdiff --git\b"),
@@ -108,6 +115,10 @@ UNSAFE_EXCERPT_PATTERNS = (
     re.compile(r"\b(?:stdout|stderr|transcript|system prompt|user prompt)\s*:", flags=re.IGNORECASE),
     re.compile(r"<!--|-->"),
     re.compile(r"::[a-zA-Z0-9_-]+::"),
+    re.compile(r"!?\[[^\]]*\]\([^)]*\)"),
+    HTML_TAG_RE,
+    ANGLE_AUTOLINK_RE,
+    GITHUB_MENTION_RE,
 )
 
 
@@ -255,7 +266,7 @@ def contains_unsafe_finding_text(text):
     return False
 
 
-def sanitize_finding_file(raw_file):
+def sanitize_finding_file(raw_file, *, strip_diff_prefix=False):
     if not isinstance(raw_file, str):
         return REDACTED_PATH
     cleaned = raw_file.strip().strip("`'\"")
@@ -271,7 +282,7 @@ def sanitize_finding_file(raw_file):
     cleaned = cleaned.replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    if cleaned.startswith(("a/", "b/")):
+    if strip_diff_prefix and cleaned.startswith(("a/", "b/")):
         cleaned = cleaned[2:]
     if (
         not cleaned
@@ -290,6 +301,11 @@ def sanitize_finding_title(raw_title):
     text = re.sub(r"```[\s\S]*?```", REDACTED_VALUE, text)
     text = text.replace("```", REDACTED_VALUE)
     text = text.replace("\u2014", "-").replace("\u2013", "-")
+    text = MARKDOWN_IMAGE_RE.sub(REDACTED_VALUE, text)
+    text = MARKDOWN_LINK_RE.sub(r"\1", text)
+    text = ANGLE_AUTOLINK_RE.sub(REDACTED_VALUE, text)
+    text = HTML_TAG_RE.sub(" ", text)
+    text = GITHUB_MENTION_RE.sub(r"\1", text)
     text = LOCAL_PATH_RE.sub(REDACTED_PATH, text)
     for pattern in SECRET_OR_DENYLIST_PATTERNS:
         text = pattern.sub(REDACTED_VALUE, text)
@@ -309,11 +325,14 @@ def sanitize_finding_title(raw_title):
 def extract_sanitized_findings(artifact):
     """Extract and sanitize bounded finding summaries from a local artifact."""
     raw_items = []
-    if isinstance(artifact.get("findings"), list):
+    has_findings_list = isinstance(artifact.get("findings"), list)
+    if has_findings_list:
         for item in artifact["findings"]:
             if isinstance(item, dict):
                 raw_items.append(item)
-    else:
+    if not raw_items and (
+        not has_findings_list or str(artifact.get("verdict") or "").upper() == "BLOCKED"
+    ):
         body = artifact.get("comment_body")
         if isinstance(body, str):
             for match in FINDING_LINE_RE.finditer(body):

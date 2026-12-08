@@ -297,7 +297,9 @@ def write_audit_verdict_artifact(
         payload["quarantine_reason"] = quarantine_reason
     if findings is not None:
         normalized_findings: list[dict[str, Any]] = []
+        raw_count = 0
         for idx, item in enumerate(findings, start=1):
+            raw_count += 1
             if not isinstance(item, Mapping):
                 continue
             entry: dict[str, Any] = {
@@ -310,7 +312,8 @@ def write_audit_verdict_artifact(
             if isinstance(item.get("detail"), str) and item.get("detail"):
                 entry["detail"] = item["detail"]
             normalized_findings.append(entry)
-        payload["findings"] = normalized_findings
+        if normalized_findings or raw_count == 0:
+            payload["findings"] = normalized_findings
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(

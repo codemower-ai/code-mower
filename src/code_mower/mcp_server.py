@@ -16,7 +16,7 @@ import os
 import re
 import stat
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
@@ -47,10 +47,11 @@ ALLOWED_LANES: dict[str, tuple[str, tuple[str, ...]]] = {
     "codex-audit": ("codex", ("codex-audit",)),
     "claude": ("claude", ("claude-audit",)),
     "claude-audit": ("claude", ("claude-audit",)),
-    "devin": ("devin-cli", ("devin-cli-audit", "devin-audit")),
-    "devin-cli": ("devin-cli", ("devin-cli-audit", "devin-audit")),
-    "devin-audit": ("devin-cli", ("devin-cli-audit", "devin-audit")),
-    "devin-cli-audit": ("devin-cli", ("devin-cli-audit", "devin-audit")),
+    "devin": ("devin-cli", ("devin_cli", "devin-cli-audit", "devin-audit")),
+    "devin-cli": ("devin-cli", ("devin_cli", "devin-cli-audit", "devin-audit")),
+    "devin_cli": ("devin-cli", ("devin_cli", "devin-cli-audit", "devin-audit")),
+    "devin-audit": ("devin-cli", ("devin_cli", "devin-cli-audit", "devin-audit")),
+    "devin-cli-audit": ("devin-cli", ("devin_cli", "devin-cli-audit", "devin-audit")),
     "antigravity": ("antigravity", ("antigravity-audit", "antigravity-cli-audit")),
     "antigravity-cli": ("antigravity", ("antigravity-audit", "antigravity-cli-audit")),
     "antigravity-audit": ("antigravity", ("antigravity-audit", "antigravity-cli-audit")),
@@ -249,13 +250,20 @@ def _read_contained_json_file(path: Path, *, resolved_root: Path) -> dict[str, A
         raise VerdictLookupError("INVALID_ARTIFACT", "verdict artifact failed schema validation") from None
 
 
-def _created_at_sort_key(payload: dict[str, Any], filename: str) -> tuple[float, str]:
-    raw_ts = str(payload.get("created_at") or "")
+def _parse_utc_timestamp(raw_ts: Any) -> tuple[float, str] | None:
+    if not isinstance(raw_ts, str):
+        return None
+    text = raw_ts.strip()
+    if not text or len(text) > 64 or "\n" in text or "\r" in text:
+        return None
     try:
-        ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()
-    except (ValueError, OverflowError):
-        ts = 0.0
-    return (ts, filename)
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    utc = parsed.astimezone(timezone.utc)
+    return (utc.timestamp(), utc.isoformat().replace("+00:00", "Z"))
 
 
 def audit_verdict_get(
@@ -340,6 +348,7 @@ def audit_verdict_get(
 
     best_key: tuple[float, str] | None = None
     best_payload: dict[str, Any] | None = None
+    best_created_at: str = ""
 
     for entry in entries:
         # Enforce containment and symlink refusal on every candidate file in head_dir.
@@ -360,10 +369,15 @@ def audit_verdict_get(
             continue
         if payload.get("quarantined") is True or payload.get("quarantine_reason"):
             continue
-        key = _created_at_sort_key(payload, entry.name)
+        parsed_ts = _parse_utc_timestamp(payload.get("created_at"))
+        if parsed_ts is None:
+            continue
+        ts_value, normalized_created_at = parsed_ts
+        key = (ts_value, entry.name)
         if best_key is None or key > best_key:
             best_key = key
             best_payload = payload
+            best_created_at = normalized_created_at
 
     if best_payload is None:
         return {
@@ -394,7 +408,7 @@ def audit_verdict_get(
         "lane": canonical_lane,
         "lane_id": str(best_payload.get("lane_id") or ""),
         "verdict": str(best_payload.get("verdict") or "").upper(),
-        "created_at": str(best_payload.get("created_at") or ""),
+        "created_at": best_created_at,
         "duration_seconds": duration if isinstance(duration, (int, float)) and not isinstance(duration, bool) else None,
         "finding_count": total_findings,
         "findings_truncated": total_findings > len(sanitized_findings),

@@ -1810,6 +1810,15 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             comment_body=comment_body,
             fixture_reason=final_fixture_reason if parsed.verdict == "UNKNOWN" else None,
         )
+        private_context_active = private_context is not None and private_context.private
+        structured_findings = (
+            None
+            if private_context_active
+            else (
+                tuple(item for item in parsed.findings if isinstance(item, dict))
+                or None
+            )
+        )
         artifact_path = write_audit_verdict_artifact(
             lane_id="claude-audit",
             repo=repo,
@@ -1821,7 +1830,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             comment_body=comment_body,
             quarantine_reason=quarantine_reason,
             duration_seconds=time.monotonic() - audit_started,
-            findings=parsed.findings or None,
+            findings=structured_findings,
         )
         result.verdict_artifact_path = artifact_path
         if artifact_path is not None:
