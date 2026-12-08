@@ -95,9 +95,28 @@ DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
     "CODEOWNERS",
     ".code-mower/",
 )
+RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
+    {
+        "human",
+        "claude",
+        "codex",
+        "devin",
+        "cursor",
+        "antigravity",
+        "gemini",
+        "grok",
+        "hermes",
+        "muse",
+    }
+)
 _AUDIT_LANE_ALIASES: Mapping[str, str] = {
     "claude-audit": "claude",
+    "claude-code": "claude",
     "devin-cli": "devin",
+    "devin-cloud": "devin",
+    "devin-api-v3": "devin",
+    "antigravity-cli": "antigravity",
+    "muse-cli": "muse",
     "grok-bot": "cursor",
 }
 _AUDIT_RUN_MARKER_RE = re.compile(
@@ -1180,12 +1199,38 @@ def default_metadata_gate_evaluator(
             reasons=("ci_missing",),
         )
 
-    # Identify builder lanes for strict author exclusion.
-    builder_lanes = {
-        _normalize_audit_lane(label.split(":", 1)[1])
-        for label in label_set
-        if label.startswith("builder:") and label.split(":", 1)[1].strip()
-    }
+    # Identify recognized builder lanes for strict author exclusion and provenance enforcement.
+    raw_builder_labels = [
+        label for label in label_set if label.lower().startswith("builder:")
+    ]
+    parsed_builder_lanes: set[str] = set()
+    unknown_builder_labels: list[str] = []
+    for label in raw_builder_labels:
+        suffix = label.split(":", 1)[1].strip()
+        normalized = _normalize_audit_lane(suffix)
+        if normalized in RECOGNIZED_BUILDER_LANES:
+            parsed_builder_lanes.add(normalized)
+        else:
+            unknown_builder_labels.append(label)
+
+    if not parsed_builder_lanes or unknown_builder_labels:
+        detail = (
+            f"unrecognized builder label(s): {', '.join(sorted(unknown_builder_labels)[:3])}"
+            if unknown_builder_labels
+            else "missing recognized builder:<lane> label"
+        )
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=(
+                f"Waiting for builder provenance on {snapshot.head_sha[:7]}: {detail}"
+            )[:140],
+            reasons=("builder_provenance_missing",),
+        )
+    # builder:human establishes non-agent human provenance without excluding AI audit lanes.
+    builder_lanes = parsed_builder_lanes - {"human"}
     needed_lanes = sorted(
         {
             _normalize_audit_lane(label[len("needs-") : -len("-audit")])

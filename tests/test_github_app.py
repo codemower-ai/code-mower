@@ -5502,6 +5502,76 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertIn("protected_path_owner_approval_required", res_301.verdict.reasons)
         self.assertEqual(server4.statuses[("acme/widget", SHA_A)][0]["state"], "pending")
 
+    def test_evaluator_requires_recognized_builder_provenance_label(self) -> None:
+        base_checks = (
+            {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+            {
+                "id": 4001,
+                "name": "code-mower/audit/codex",
+                "head_sha": SHA_A,
+                "status": "completed",
+                "conclusion": "success",
+                "app": {"slug": "dedicated-reviewer-app"},
+            },
+            {
+                "id": 4002,
+                "name": "code-mower/audit/claude",
+                "head_sha": SHA_A,
+                "status": "completed",
+                "conclusion": "success",
+                "app": {"slug": "dedicated-reviewer-app"},
+            },
+        )
+
+        def _eval_with_labels(labels: tuple[str, ...], *, checks: tuple[dict[str, Any], ...] = base_checks) -> Any:
+            snap = PullRequestSnapshot(
+                repo="acme/widget",
+                repo_id=101,
+                pr_number=401,
+                head_sha=SHA_A,
+                state="open",
+                draft=False,
+                author="contributor",
+                labels=labels,
+                head_ref="feat/provenance",
+                base_ref="main",
+                updated_at="2026-12-07T00:00:00Z",
+                default_branch="main",
+                changed_files=(ChangedFileMetadata("src/app.py", "modified", 2, 1),),
+                check_runs=checks,
+            )
+            return default_metadata_gate_evaluator(
+                snap,
+                trusted_audit_app_slugs=("dedicated-reviewer-app",),
+            )
+
+        # 1. Missing, empty, or unrecognized builder: labels MUST fail closed as pending!
+        for bad_labels in (
+            (),
+            ("needs-claude-audit",),
+            ("builder:",),
+            ("builder:   ",),
+            ("builder:mystery-agent",),
+            ("builder:human", "builder:mystery-agent"),
+        ):
+            verdict = _eval_with_labels(bad_labels)
+            self.assertEqual(verdict.state, "pending", msg=f"labels={bad_labels!r}")
+            self.assertEqual(verdict.reasons, ("builder_provenance_missing",))
+
+        # 2. Recognized builder:human establishes non-agent provenance without excluding AI lanes.
+        human_verdict = _eval_with_labels(("builder:human",))
+        self.assertEqual(human_verdict.state, "success")
+
+        # 3. Recognized builder:antigravity succeeds with independent Codex/Claude audits.
+        ag_verdict = _eval_with_labels(("builder:antigravity",))
+        self.assertEqual(ag_verdict.state, "success")
+
+        # 4. Strict author exclusion still prevents self-audit for builder:codex with only codex audit.
+        codex_only_checks = base_checks[:2]
+        self_verdict = _eval_with_labels(("builder:codex",), checks=codex_only_checks)
+        self.assertEqual(self_verdict.state, "pending")
+        self.assertEqual(self_verdict.reasons, ("independent_review_required",))
+
     def test_poll_once_isolates_transient_token_exchange_502_while_revocation_still_halts(
         self,
     ) -> None:
