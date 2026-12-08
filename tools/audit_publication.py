@@ -458,8 +458,23 @@ def _strip_yaml_comment(line):
     return line
 
 
+def _mapping_separator_index(text):
+    in_single = False
+    in_double = False
+    for index, ch in enumerate(text):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == ":" and not in_single and not in_double:
+            if index == len(text) - 1 or text[index + 1].isspace():
+                return index
+    return None
+
+
 def parse_publication_include_structured_findings(text):
     """Parse publication.include_structured_findings from code-mower.yml text."""
+    root_indent = None
     in_publication = False
     publication_indent = None
     publication_blocks = 0
@@ -470,20 +485,25 @@ def parse_publication_include_structured_findings(text):
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if indent == 0:
-            if stripped == "publication:":
+        require(not line[:indent].replace(" ", ""), "invalid publication config")
+        stripped = line[indent:]
+        require(not stripped.startswith("\t"), "invalid publication config")
+        if root_indent is None:
+            root_indent = indent
+        require(indent >= root_indent, "invalid publication config")
+        sep = _mapping_separator_index(stripped)
+        if indent == root_indent:
+            if sep is not None and stripped[:sep].strip() == "publication":
                 publication_blocks += 1
                 require(publication_blocks == 1, "invalid publication config")
-                in_publication = True
-                publication_indent = None
-            elif stripped.startswith("publication:"):
-                publication_blocks += 1
-                require(publication_blocks == 1, "invalid publication config")
-                rest = stripped.split(":", 1)[1].strip()
-                require(rest in {"{}", "null", "None", "~"}, "invalid publication config")
-                in_publication = False
-                publication_indent = None
+                rest = stripped[sep + 1 :].strip()
+                if not rest:
+                    in_publication = True
+                    publication_indent = None
+                else:
+                    require(rest in {"{}", "null", "None", "~"}, "invalid publication config")
+                    in_publication = False
+                    publication_indent = None
             else:
                 in_publication = False
                 publication_indent = None
@@ -491,12 +511,12 @@ def parse_publication_include_structured_findings(text):
         if in_publication:
             if publication_indent is None:
                 publication_indent = indent
-            if indent != publication_indent or ":" not in stripped:
+            if indent != publication_indent or sep is None:
                 continue
-            key, val = stripped.split(":", 1)
-            if key.strip() == "include_structured_findings":
+            key = stripped[:sep].strip()
+            val_text = stripped[sep + 1 :].strip()
+            if key == "include_structured_findings":
                 require(not seen_flag, "invalid publication config")
-                val_text = val.strip()
                 if val_text in {"true", "True"}:
                     flag_value = True
                 elif val_text in {"false", "False"}:

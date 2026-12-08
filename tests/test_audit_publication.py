@@ -2085,6 +2085,35 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
                 cfg_null.write_text(f"version: 1\npublication: {scalar}\n", encoding="utf-8")
                 self.assertFalse(pub.read_publication_include_structured_findings(cfg_null))
 
+            # Whitespace before ':' and consistent root indentation match _YamlSubsetParser.
+            cfg_spaced = Path(tmp) / "spaced.yml"
+            cfg_spaced.write_text(
+                "version: 1\npublication :\n  include_structured_findings : true\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(pub.read_publication_include_structured_findings(cfg_spaced))
+
+            cfg_indented_root = Path(tmp) / "indented_root.yml"
+            cfg_indented_root.write_text(
+                "  version: 1\n  publication:\n    include_structured_findings : true\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(pub.read_publication_include_structured_findings(cfg_indented_root))
+
+            cfg_indented_null = Path(tmp) / "indented_null.yml"
+            cfg_indented_null.write_text(
+                "  version: 1\n  publication : None\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(pub.read_publication_include_structured_findings(cfg_indented_null))
+
+            cfg_indented_nested = Path(tmp) / "indented_nested.yml"
+            cfg_indented_nested.write_text(
+                "  version: 1\n  publication:\n    other:\n      include_structured_findings: true\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(pub.read_publication_include_structured_findings(cfg_indented_nested))
+
             # Duplicate include_structured_findings keys or duplicate publication blocks fail closed.
             cfg_dup_key = Path(tmp) / "dup_key.yml"
             cfg_dup_key.write_text(
