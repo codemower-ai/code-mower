@@ -318,6 +318,39 @@ requests, comments, checks, and Actions metadata. If `doctor --github` reports
 recent Actions billing blocks or expensive labeler workflows, review
 [docs/github-setup.md](github-setup.md) before enabling hosted reviewer lanes.
 
+## Public-Repo `pull_request_target` Workflows Fail With `startup_failure` And 0 Jobs
+
+Starting 2026-12-02, GitHub blocks `pull_request_target` workflows on public
+repositories by default unless an active repository or organization Actions
+policy allows them. When no active policy covers Code Mower's
+`pull_request_target` workflows (`code-mower-gate.yml`,
+`local-audit-request.yml`, `claude-clear-stale.yml`, `codex-clear-stale.yml`),
+runs end immediately with `startup_failure` and 0 jobs, preventing automatic
+label-triggered audits and gate recomputes.
+
+Verify the repository policy posture with:
+
+```bash
+code-mower doctor --github --json
+gh api repos/OWNER/REPO/actions/policies
+```
+
+Check the `github.actions.pull_request_target_policy` result:
+
+- **Missing or inactive policy**: ensure the policy has
+  `"enforcement": "active"` and lists every installed `pull_request_target`
+  workflow under `conditions.workflow_path.include`.
+- **Missing allowed events**: include `pull_request_target`, `issue_comment`,
+  `workflow_run`, and `workflow_dispatch` under `restrict_action_events`
+  `parameters.allowed_events` so `code-mower-gate.yml` and clear-stale
+  workflows are not blocked on their companion triggers.
+- **HTTP 403 or 404 when inspecting policies**: rerun with a repository admin
+  token or inspect `https://github.com/OWNER/REPO/settings/actions/rules`
+  directly.
+
+See [Public-Repo `pull_request_target` Actions Policy](github-setup.md#public-repo-pull_request_target-actions-policy)
+for the exact `gh api -X POST repos/OWNER/REPO/actions/policies` payload.
+
 ## Manual Audit Wrapper Fails Before Reviewing
 
 Direct Codex and Claude audit wrapper runs need two things that are easy to

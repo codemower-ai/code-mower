@@ -229,6 +229,64 @@ only when they operate on event metadata and base-branch workflow code. Audit
 execution should happen in a trusted local runner or another explicitly trusted
 environment.
 
+### Public-Repo `pull_request_target` Actions Policy
+
+Starting 2026-12-02, GitHub blocks `pull_request_target` workflows on public
+repositories by default unless an active repository or organization Actions
+policy explicitly allows them. Without that policy, Code Mower's
+`pull_request_target` workflows (`.github/workflows/code-mower-gate.yml`,
+`.github/workflows/local-audit-request.yml`,
+`.github/workflows/claude-clear-stale.yml`, and
+`.github/workflows/codex-clear-stale.yml`, plus any additional generated
+`pull_request_target` workflows) immediately fail with `startup_failure` and
+0 jobs.
+
+Create a minimal scoped active Actions policy covering only those workflows and
+their required triggers (`pull_request_target`, `issue_comment`, `workflow_run`,
+and `workflow_dispatch`):
+
+```bash
+gh api -X POST repos/OWNER/REPO/actions/policies --input - <<'EOF'
+{
+  "name": "Allow Code Mower pull_request_target workflows",
+  "target": "actions",
+  "enforcement": "active",
+  "conditions": {
+    "workflow_path": {
+      "include": [
+        ".github/workflows/code-mower-gate.yml",
+        ".github/workflows/local-audit-request.yml",
+        ".github/workflows/claude-clear-stale.yml",
+        ".github/workflows/codex-clear-stale.yml"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "restrict_action_events",
+      "parameters": {
+        "allowed_events": [
+          "pull_request_target",
+          "issue_comment",
+          "workflow_run",
+          "workflow_dispatch"
+        ]
+      }
+    }
+  ]
+}
+EOF
+```
+
+`code-mower doctor --github` inspects `GET /repos/OWNER/REPO/actions/policies`
+on public repositories whenever `.github/workflows/` contains
+`pull_request_target` workflows, verifies that an active policy covers each
+installed workflow and its required triggers, and skips private repositories
+where this default block does not apply. If your token lacks repository
+Administration read permission (`403`/`404`), doctor warns without failing and
+prints the verification command and minimal scoped policy.
+
 ## Private Repositories
 
 Private repositories work, but each provider needs explicit access:

@@ -3,10 +3,40 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from typing import Any, Mapping
 
 from .privacy import auth_probe_output_detail
+
+_SAFE_HTTP_STATUS_CODES = frozenset({401, 403, 404, 422, 429, 500, 502, 503, 504})
+_HTTP_STATUS_PATTERN = re.compile(r"\bHTTP\s+(\d{3})\b")
+
+
+def _sanitized_http_status(*texts: str) -> int | None:
+    """Extract only an allowlisted numeric HTTP status code from gh api output."""
+
+    for text in texts:
+        if not text:
+            continue
+        match = _HTTP_STATUS_PATTERN.search(text)
+        if match:
+            code = int(match.group(1))
+            if code in _SAFE_HTTP_STATUS_CODES:
+                return code
+        stripped = text.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, Mapping):
+                raw_status = parsed.get("status")
+                if isinstance(raw_status, (int, str)) and str(raw_status).isdigit():
+                    code = int(str(raw_status))
+                    if code in _SAFE_HTTP_STATUS_CODES:
+                        return code
+    return None
 
 
 def _github_api_payload(
@@ -32,6 +62,9 @@ def _github_api_payload(
         **auth_probe_output_detail(output),
     }
     if completed.returncode != 0:
+        http_status = _sanitized_http_status(completed.stderr or "", completed.stdout or "")
+        if http_status is not None:
+            detail["http_status"] = http_status
         return None, detail
     try:
         payload = json.loads(completed.stdout or "{}")

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import shutil
+import subprocess
 from typing import Any, Mapping, Sequence
 
 from code_mower import audit_limits as code_mower_audit_limits
 
+from .adoption import detect_repo_slug
 from .common import (
     ACTIONS_COST_SAMPLE_DEFAULT,
     DoctorCheck,
@@ -19,6 +23,7 @@ from .github_actions import (
     _check_recent_actions_billing_blocks,
 )
 from .github_actions_permissions import check_actions_permissions
+from .github_actions_policies import check_pull_request_target_policy
 from .github_branch import check_branch_protection
 from .github_config import configured_repositories, selected_saas_or_hosted_lanes
 from .github_human_token import check_gate_automerge_token, check_human_automation_token
@@ -28,6 +33,75 @@ from .github_repo import (
     check_repo_metadata,
     check_repo_permissions,
 )
+
+
+def _resolve_git_toplevel(path: Path) -> Path:
+    """Return the Git worktree root for ``path``, or ``path`` if not inside one."""
+
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return path
+    if completed.returncode == 0:
+        toplevel = completed.stdout.strip()
+        if toplevel:
+            candidate = Path(toplevel)
+            if candidate.is_dir():
+                return candidate
+    return path
+
+
+def _resolve_repo_checkout(
+    repo: Mapping[str, Any],
+    *,
+    slug: str,
+    repo_count: int,
+    repo_root: Path | None,
+    checkout_repo_slug: str,
+    repo_source: str,
+    fallback_checkout_root: Path | None = None,
+    fallback_checkout_slug: str = "",
+) -> Path | None:
+    """Return the local checkout directory that belongs to ``slug``, or ``None``."""
+
+    from_config = repo_source in {"", "config"}
+    local_path_env = str(repo.get("local_path_env") or "").strip()
+    if local_path_env:
+        configured_path = os.environ.get(local_path_env, "").strip()
+        if configured_path:
+            candidate = Path(configured_path).expanduser()
+            if candidate.is_dir():
+                candidate_slug = detect_repo_slug(candidate)
+                if candidate_slug:
+                    if candidate_slug.casefold() == slug.casefold():
+                        return _resolve_git_toplevel(candidate)
+                elif from_config:
+                    return _resolve_git_toplevel(candidate)
+
+    if repo_root is not None:
+        if checkout_repo_slug:
+            if checkout_repo_slug.casefold() == slug.casefold():
+                return _resolve_git_toplevel(repo_root)
+        elif (
+            from_config
+            and repo_count == 1
+            and (repo_root / "code-mower.yml").is_file()
+        ):
+            return _resolve_git_toplevel(repo_root)
+
+    if (
+        fallback_checkout_root is not None
+        and fallback_checkout_slug
+        and fallback_checkout_slug.casefold() == slug.casefold()
+    ):
+        return _resolve_git_toplevel(fallback_checkout_root)
+    return None
 
 
 def check_github_setup(
@@ -40,6 +114,10 @@ def check_github_setup(
     adoption_posture: str = "reviewer-gate",
     pilot_mode: str = "manual",
     shareable: bool = False,
+    repo_root: Path | None = None,
+    repo_source: str = "",
+    checkout_repo_slug: str | None = None,
+    fallback_checkout_root: Path | None = None,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     gh_path = shutil.which("gh")
@@ -88,6 +166,19 @@ def check_github_setup(
     selected_saas_or_hosted = selected_saas_or_hosted_lanes(lanes)
     has_merge_authority = any(bool(lane.get("merge_authority")) for _lane_id, lane in lanes)
     audit_limit_settings = code_mower_audit_limits.audit_limits_from_config(config)
+    resolved_checkout_slug = (
+        checkout_repo_slug
+        if checkout_repo_slug is not None
+        else (detect_repo_slug(repo_root) if repo_root is not None else "")
+    )
+    resolved_fallback_slug = (
+        detect_repo_slug(fallback_checkout_root)
+        if (
+            fallback_checkout_root is not None
+            and fallback_checkout_root != repo_root
+        )
+        else ""
+    )
     private_repos: list[str] = []
     unknown_visibility_repos: list[str] = []
     for repo in repos:
@@ -106,6 +197,16 @@ def check_github_setup(
         if metadata.is_private:
             private_repos.append(slug)
 
+        target_repo_root = _resolve_repo_checkout(
+            repo,
+            slug=slug,
+            repo_count=len(repos),
+            repo_root=repo_root,
+            checkout_repo_slug=resolved_checkout_slug,
+            repo_source=repo_source,
+            fallback_checkout_root=fallback_checkout_root,
+            fallback_checkout_slug=resolved_fallback_slug,
+        )
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),
@@ -113,6 +214,15 @@ def check_github_setup(
                     gh_path=gh_path,
                     slug=slug,
                     http_timeout=http_timeout,
+                ),
+                check_pull_request_target_policy(
+                    gh_path=gh_path,
+                    slug=slug,
+                    is_private=metadata.is_private,
+                    repo_root=target_repo_root,
+                    http_timeout=http_timeout,
+                    adoption=adoption,
+                    adoption_posture=adoption_posture,
                 ),
                 _check_recent_actions_billing_blocks(
                     gh_path=gh_path,

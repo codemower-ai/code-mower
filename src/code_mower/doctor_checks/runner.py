@@ -440,6 +440,17 @@ def run_doctor(
                 adoption_posture=adoption_posture,
                 pilot_mode=pilot_mode,
                 shareable=packaged_observer_plan,
+                repo_root=(
+                    repo_root
+                    if (not packaged_observer_plan or bool(checkout_present))
+                    else None
+                ),
+                repo_source=repo_source,
+                fallback_checkout_root=(
+                    Path.cwd()
+                    if (not packaged_observer_plan or bool(checkout_present))
+                    else None
+                ),
             )
         )
 
