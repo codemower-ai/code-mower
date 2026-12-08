@@ -2419,6 +2419,11 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
         unsafe_findings = [
             [{"finding_id": "F1", "severity": "P1", "file": "/private/var/folders/x/a.py", "line": 1, "title": "ok"}],
             [{"finding_id": "F1", "severity": "P1", "file": "/tmp/work/a.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "/srv/ci/workspace/src/app.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "path /srv/ci/workspace/src/app.py leaked"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "path /mnt/builds/repo/file.py leaked"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": r"path C:\builds\repo\app.py leaked"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": r"path \\fileserver\share\app.py leaked"}],
             [{"finding_id": "F1", "severity": "P1", "file": "../escape.py", "line": 1, "title": "ok"}],
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "leaks ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"}],
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "-----BEGIN " + "RSA PRIVATE KEY-----"}],
@@ -2687,6 +2692,102 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             self.assertLessEqual(len(path2.read_bytes()), MAX_LOCAL_ARTIFACT_BYTES)
             loaded2 = pub.read_local(path2)
             self.assertEqual(loaded2["verdict"], "BLOCKED")
+
+    def test_redacts_arbitrary_absolute_paths_and_sorts_severity_before_truncation(self):
+        from code_mower import mcp_server
+        from code_mower.provider_runners.verdict_artifacts import (
+            MAX_ARTIFACT_FINDINGS,
+            write_audit_verdict_artifact,
+        )
+
+        # 1. Arbitrary POSIX / Windows / UNC absolute paths are redacted while repo-relative paths survive.
+        self.assertEqual(pub.sanitize_finding_file("/srv/ci/workspace/src/app.py"), pub.REDACTED_PATH)
+        self.assertEqual(pub.sanitize_finding_file("/mnt/builds/repo/file.py"), pub.REDACTED_PATH)
+        self.assertEqual(pub.sanitize_finding_file(r"\\fileserver\share\app.py"), pub.REDACTED_PATH)
+        self.assertEqual(pub.sanitize_finding_file("src/foo.py"), "src/foo.py")
+
+        redacted_title = pub.sanitize_finding_title(
+            "Leak at /srv/ci/workspace/src/app.py and /mnt/builds/repo/file.py "
+            r"plus C:\builds\app.py and \\fileserver\share\secret.txt; see src/foo.py"
+        )
+        for leaked in (
+            "/srv/ci/workspace/src/app.py",
+            "/mnt/builds/repo/file.py",
+            r"C:\builds\app.py",
+            r"\\fileserver\share\secret.txt",
+        ):
+            self.assertNotIn(leaked, redacted_title)
+        self.assertIn("src/foo.py", redacted_title)
+        pub.validate_findings(
+            [{"finding_id": "F1", "severity": "P1", "file": "src/foo.py", "line": 3, "title": redacted_title}]
+        )
+
+        # 2. 12 P3 findings followed by 1 P1 blocker -> P1 appears first in bounded 10-item summary.
+        mixed = [
+            {
+                "severity": "P3",
+                "file": f"src/minor_{i}.py",
+                "line": i,
+                "title": f"Minor style note {i}",
+            }
+            for i in range(1, 13)
+        ] + [
+            {
+                "severity": "P1",
+                "file": "src/auth.py",
+                "line": 99,
+                "title": "Critical auth bypass blocker",
+            }
+        ]
+        extracted, total = pub.extract_sanitized_findings({"findings": mixed})
+        self.assertEqual(total, 13)
+        self.assertEqual(len(extracted), pub.MAX_FINDINGS)
+        self.assertEqual(extracted[0]["severity"], "P1")
+        self.assertEqual(extracted[0]["file"], "src/auth.py")
+        self.assertEqual(extracted[0]["title"], "Critical auth bypass blocker")
+        self.assertEqual(extracted[1]["title"], "Minor style note 1")
+
+        # 3. 55 P3 findings followed by 1 P0 and 1 P1 -> P0 and P1 survive the 50-item artifact cap
+        #    and surface first in MCP audit_verdict_get.
+        many = [
+            {
+                "severity": "P3",
+                "file": f"src/note_{i}.py",
+                "line": i,
+                "title": f"Note {i}",
+            }
+            for i in range(1, 56)
+        ] + [
+            {"severity": "P1", "file": "src/gate.py", "line": 42, "title": "P1 blocker"},
+            {"severity": "P0", "file": "src/sec.py", "line": 7, "title": "P0 security blocker"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"CODE_MOWER_VERDICT_ARTIFACT_DIR": tmp}):
+                saved = write_audit_verdict_artifact(
+                    lane_id="codex-audit",
+                    repo=REPO,
+                    pr_number=42,
+                    head_sha_start=HEAD,
+                    head_sha_end=HEAD,
+                    verdict="BLOCKED",
+                    trailer=pub.trailer(artifact("codex", verdict="BLOCKED")),
+                    comment_body="## Codex audit (merge-authority lane)\n\n",
+                    findings=many,
+                )
+            assert saved is not None
+            stored = pub.read_local(saved)
+            self.assertEqual(len(stored["findings"]), MAX_ARTIFACT_FINDINGS)
+            self.assertEqual(stored["findings_total"], 57)
+            self.assertTrue(stored["findings_truncated"])
+            self.assertEqual(stored["findings"][0]["severity"], "P0")
+            self.assertEqual(stored["findings"][1]["severity"], "P1")
+
+            mcp_res = mcp_server.audit_verdict_get(REPO, 42, HEAD, "codex", cache_root=tmp)
+            self.assertTrue(mcp_res["found"])
+            self.assertEqual(mcp_res["finding_count"], 57)
+            self.assertTrue(mcp_res["findings_truncated"])
+            self.assertEqual(mcp_res["findings"][0]["severity"], "P0")
+            self.assertEqual(mcp_res["findings"][1]["severity"], "P1")
 
     def test_claude_blocked_artifact_recovers_findings_even_when_findings_field_empty_or_strings(self):
         from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact

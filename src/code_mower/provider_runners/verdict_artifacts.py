@@ -24,6 +24,7 @@ ARTIFACT_STAGE_HEADROOM_BYTES = 4096
 MAX_ARTIFACT_FINDINGS = 50
 MAX_ARTIFACT_FINDING_FILE_CHARS = 500
 MAX_ARTIFACT_FINDING_TITLE_CHARS = 300
+FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 AUDIT_PASS_VERDICT_VALUES = frozenset(
     {"completed", "done", "pass", "passed", "success", "succeeded"}
 )
@@ -310,18 +311,23 @@ def write_audit_verdict_artifact(
         payload["quarantine_reason"] = quarantine_reason
     if findings is not None:
         lane_for_id = lane_id[:-len("-audit")] if lane_id.endswith("-audit") else lane_id
-        normalized_findings: list[dict[str, Any]] = []
         raw_count = 0
-        valid_mapping_count = 0
-        truncated = False
+        mapping_items: list[tuple[int, Mapping[str, Any]]] = []
         for idx, item in enumerate(findings, start=1):
             raw_count += 1
-            if not isinstance(item, Mapping):
-                continue
-            valid_mapping_count += 1
-            if len(normalized_findings) >= MAX_ARTIFACT_FINDINGS:
-                truncated = True
-                continue
+            if isinstance(item, Mapping):
+                mapping_items.append((idx, item))
+        valid_mapping_count = len(mapping_items)
+        # Stably sort P0 < P1 < P2 < P3 < unknown before capping so higher-severity
+        # findings are preserved when artifacts are truncated by count or byte budget.
+        mapping_items.sort(
+            key=lambda pair: FINDING_SEVERITY_RANK.get(
+                str(pair[1].get("severity") or "").strip().upper(), 4
+            )
+        )
+        truncated = valid_mapping_count > MAX_ARTIFACT_FINDINGS
+        normalized_findings: list[dict[str, Any]] = []
+        for idx, item in mapping_items[:MAX_ARTIFACT_FINDINGS]:
             title_text = str(item.get("title") or "")
             file_text = str(item.get("file") or "")
             raw_id = item.get("finding_id")

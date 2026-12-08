@@ -64,6 +64,7 @@ FIELDS = frozenset(
 OPTIONAL_FIELDS = frozenset({"findings"})
 FINDING_FIELDS = frozenset({"finding_id", "severity", "file", "line", "title"})
 FINDING_SEVERITIES = ("P0", "P1", "P2", "P3")
+FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 MARKER = "<!-- CODE_MOWER_AUDIT_PUBLICATION: "
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -81,9 +82,11 @@ AUDIT_FINDINGS_MARKER_RE = re.compile(
 )
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 LOCAL_PATH_RE = re.compile(
-    r"(?:^|(?<=[\s'\"(\[:=,]))"
-    r"(?:/(?:private/(?:var|tmp)|tmp|var/(?:folders|tmp)|Users|home|root|etc|opt|Library|Volumes)/[^\s'\"`<>|)]*"
-    r"|(?:[A-Za-z]:\\|~/|file://)[^\s'\"`<>|)]*)"
+    r"(?:(?<![A-Za-z0-9_.:/-])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+"
+    r"|(?<![A-Za-z0-9_.:/-])~/[^\s'\"`<>|)]*"
+    r"|file://[^\s'\"`<>|)]*"
+    r"|(?<![A-Za-z0-9_.:/-])[A-Za-z]:[\\/][^\s'\"`<>|)]*"
+    r"|(?<![A-Za-z0-9_.:/-])\\\\[A-Za-z0-9._-]+\\[^\s'\"`<>|)]*)"
 )
 SECRET_OR_DENYLIST_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -393,16 +396,19 @@ def extract_sanitized_findings(artifact):
         body = artifact.get("comment_body")
         if isinstance(body, str):
             raw_items = _extract_marker_findings(body) or _extract_bullet_findings(body)
-    sanitized = []
-    seen_ids = set()
-    total_valid = 0
-    for idx, item in enumerate(raw_items, start=1):
+    valid_items = []
+    for item in raw_items:
         severity = str(item.get("severity") or "").strip().upper()
         if severity not in FINDING_SEVERITIES:
             continue
-        total_valid += 1
-        if len(sanitized) >= MAX_FINDINGS:
-            continue
+        valid_items.append((severity, item))
+    # Stably sort P0 < P1 < P2 < P3 before capping so blocking findings are never
+    # crowded out by lower-severity entries.
+    valid_items.sort(key=lambda pair: FINDING_SEVERITY_RANK.get(pair[0], 4))
+    sanitized = []
+    seen_ids = set()
+    total_valid = len(valid_items)
+    for idx, (severity, item) in enumerate(valid_items[:MAX_FINDINGS], start=1):
         raw_id = item.get("finding_id")
         if (
             isinstance(raw_id, str)
