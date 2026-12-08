@@ -4903,6 +4903,167 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(shadow_err.verdict.state, "pending")
         self.assertEqual(shadow_server.posted_statuses, [])
 
+    def test_poll_once_isolates_transient_token_exchange_502_while_revocation_still_halts(
+        self,
+    ) -> None:
+        # 1. Transient HTTP 502 during installation-token exchange on repo 1 MUST be isolated as
+        #    status="error" ("auth_unavailable") so repo 2 still reconciles once token exchange
+        #    recovers (without halting the provider)!
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr("acme/first", 1, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_pr("acme/second", 2, head_sha=SHA_B, labels=("builder:codex",))
+        server.set_checks(
+            "acme/second",
+            SHA_B,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 972,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_B,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        auth_calls = {"n": 0}
+
+        def flaky_repo_auth_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            auth_calls["n"] += 1
+            if auth_calls["n"] == 1:
+                return _json_response(502, {"message": "Bad Gateway"})
+            return server.auth_transport(method, url, headers, body, timeout)
+
+        config = _make_config(
+            profile_name="active",
+            repos=("acme/first", "acme/second"),
+            app_slug="code-mower-app",
+        )
+        provider = InstallationTokenProvider(
+            config,
+            transport=flaky_repo_auth_transport,
+            signer=_dummy_signer,
+            clock=server.clock,
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            clock=server.clock,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+
+        sweep = reconciler.poll_once()
+        self.assertFalse(sweep.halted)
+        self.assertFalse(provider.is_halted)
+        by_repo = {r.repo: r for r in sweep.repositories}
+        self.assertEqual(by_repo["acme/first"].status, "error")
+        self.assertEqual(by_repo["acme/first"].error, "auth_unavailable")
+        self.assertEqual(by_repo["acme/second"].status, "reconciled")
+        self.assertEqual(by_repo["acme/second"].pr_results[0].status, "published")
+        self.assertEqual(by_repo["acme/second"].pr_results[0].verdict.state, "success")
+
+        # 2. Transient token-exchange failure mid-sweep (between PR #1 and PR #2 in one repo)
+        #    MUST isolate PR #1 as status="error" while PR #2 still reconciles!
+        server_pr = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server_pr.set_pr("acme/widget", 1, head_sha=SHA_A, labels=("builder:codex",))
+        server_pr.set_pr("acme/widget", 2, head_sha=SHA_B, labels=("builder:codex",))
+        for sha, cid in ((SHA_A, 981), (SHA_B, 982)):
+            server_pr.set_checks(
+                "acme/widget",
+                sha,
+                [
+                    {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                    {
+                        "id": cid,
+                        "name": "code-mower/audit/claude",
+                        "head_sha": sha,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"slug": "dedicated-reviewer-app"},
+                    },
+                ],
+            )
+        pr_auth_calls = {"n": 0}
+
+        def flaky_pr_auth_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            pr_auth_calls["n"] += 1
+            if pr_auth_calls["n"] == 2:
+                return _json_response(503, {"message": "Service Unavailable"})
+            # Issue short-lived token (301s) on first call so advancing clock triggers refresh.
+            return _token_response(
+                expires_at=datetime.fromtimestamp(server_pr.clock() + 301, tz=timezone.utc),
+                permissions=dict(server_pr.profile.required_permissions),
+            )
+
+        cfg_pr = _make_config(
+            profile_name="active", repos=("acme/widget",), app_slug="code-mower-app"
+        )
+        prov_pr = InstallationTokenProvider(
+            cfg_pr,
+            transport=flaky_pr_auth_transport,
+            signer=_dummy_signer,
+            clock=server_pr.clock,
+        )
+        cli_pr = GitHubAppClient(
+            prov_pr,
+            transport=server_pr.api_transport,
+            clock=server_pr.clock,
+            sleep=server_pr.clock.sleep,
+        )
+        rec_pr = Reconciler(
+            cli_pr,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            clock=server_pr.clock,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        orig_get_pr = rec_pr.client.get_pull_request
+        advanced = {"done": False}
+
+        def expire_token_before_pr1(repo: str, pr_number: int, **kw: Any) -> Any:
+            if pr_number == 1 and not advanced["done"]:
+                advanced["done"] = True
+                # Advance past token refresh skew so PR #1 triggers token refresh #2 (HTTP 503).
+                server_pr.clock.advance(50)
+            return orig_get_pr(repo, pr_number, **kw)
+
+        rec_pr.client.get_pull_request = expire_token_before_pr1  # type: ignore[method-assign]
+        sweep_pr = rec_pr.poll_once()
+        self.assertFalse(sweep_pr.halted)
+        self.assertFalse(prov_pr.is_halted)
+        by_pr = {item.pr_number: item for item in sweep_pr.repositories[0].pr_results}
+        self.assertEqual(by_pr[1].status, "error")
+        self.assertEqual(by_pr[1].error, "auth_unavailable")
+        self.assertEqual(by_pr[2].status, "published")
+        self.assertEqual(by_pr[2].verdict.state, "success")
+
+        # 3. Permanent revocation (InstallationRevokedError) STILL halts the sweep immediately!
+        rev_server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        rev_server.revoked = True
+        rev_rec = self._make_reconciler(
+            rev_server, profile_name="active", repos=("acme/first", "acme/second")
+        )
+        rev_sweep = rev_rec.poll_once()
+        self.assertTrue(rev_sweep.halted)
+        self.assertTrue(rev_rec.client.token_provider.is_halted)
+        self.assertEqual(len(rev_sweep.repositories), 1)
+        self.assertEqual(rev_sweep.repositories[0].status, "halted")
+
     def test_poll_once_force_refreshes_and_clears_stale_etag_consistently(self) -> None:
         server = FakeGitHubServer(profile_name="shadow")
         server.set_pr("acme/widget", 1, head_sha=SHA_A, etag='W/"v1"')

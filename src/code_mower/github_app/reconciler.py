@@ -38,6 +38,7 @@ from typing import Any
 
 from .. import audit_publication
 from .auth import (
+    GitHubAppAuthError,
     GitHubAppRateLimitError,
     InstallationPermissionError,
     InstallationRevokedError,
@@ -124,6 +125,22 @@ def _utc_iso(ts: float) -> str:
         .isoformat()
         .replace("+00:00", "Z")
     )
+
+
+_FATAL_AUTH_ERRORS = (
+    InstallationRevokedError,
+    InstallationPermissionError,
+    MutationsHaltedError,
+    RepositoryNotAllowedError,
+)
+
+
+def _transient_error_label(exc: GitHubAPIError | GitHubAppAuthError) -> str:
+    if isinstance(exc, GitHubAPIError):
+        return f"HTTP {exc.status}"
+    if isinstance(exc, GitHubAppRateLimitError):
+        return f"HTTP {exc.http_status}"
+    return "auth_unavailable"
 
 
 class DeliveryDeduplicator:
@@ -1715,9 +1732,10 @@ class Reconciler:
                 slug,
                 include_pr_number=primary_pr_number,
             )
-        except (GitHubAPIError, GitHubAppRateLimitError) as exc:
-            status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
-            return [], [f"peer_discovery: HTTP {status_code}"]
+        except _FATAL_AUTH_ERRORS:
+            raise
+        except (GitHubAPIError, GitHubAppAuthError) as exc:
+            return [], [f"peer_discovery: {_transient_error_label(exc)}"]
 
         peer_nums: list[int] = []
         for pr in live_pulls:
@@ -1733,9 +1751,10 @@ class Reconciler:
         for peer_num in sorted(set(peer_nums)):
             try:
                 peer_pr = self._client.get_pull_request(slug, peer_num)
-            except (GitHubAPIError, GitHubAppRateLimitError) as exc:
-                status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
-                incomplete_peers.append(f"#{peer_num}: HTTP {status_code}")
+            except _FATAL_AUTH_ERRORS:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError) as exc:
+                incomplete_peers.append(f"#{peer_num}: {_transient_error_label(exc)}")
                 continue
             if peer_pr is None:
                 incomplete_peers.append(f"#{peer_num}: missing_snapshot")
@@ -1771,9 +1790,10 @@ class Reconciler:
                         self._set_pr_head_locked(slug, peer_num, confirmed_peer_head)
                     continue
                 peer_verdict = self._evaluator(peer_snapshot)
-            except (GitHubAPIError, GitHubAppRateLimitError) as exc:
-                status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
-                incomplete_peers.append(f"#{peer_num}: HTTP {status_code}")
+            except _FATAL_AUTH_ERRORS:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError) as exc:
+                incomplete_peers.append(f"#{peer_num}: {_transient_error_label(exc)}")
                 continue
             with self._checkpoint_lock:
                 self._set_pr_verdict_locked(slug, peer_num, peer_verdict)
@@ -2262,12 +2282,12 @@ class Reconciler:
                         # comments, and changed-file metadata so a push racing with
                         # /pulls/{n}/files cannot publish a verdict from mixed-HEAD metadata.
                         confirmed_pr = self._client.get_pull_request(slug, pr_number)
-                    except (GitHubAPIError, GitHubAppRateLimitError) as exc:
+                    except _FATAL_AUTH_ERRORS:
+                        raise
+                    except (GitHubAPIError, GitHubAppAuthError) as exc:
                         # Fail closed: invalidate any stale code-mower/gate 'success' standing
                         # on expected_lock_head before returning status="error".
-                        status_code = (
-                            exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
-                        )
+                        err_label = _transient_error_label(exc)
                         withheld = GateVerdict(
                             repo=slug,
                             pr_number=pr_number,
@@ -2275,7 +2295,7 @@ class Reconciler:
                             state="pending",
                             description=(
                                 f"Withheld gate status for {expected_lock_head[:7]}: "
-                                f"primary evaluation incomplete (HTTP {status_code})"
+                                f"primary evaluation incomplete ({err_label})"
                             )[:140],
                             reasons=("primary_evaluation_incomplete",),
                         )
@@ -2294,7 +2314,9 @@ class Reconciler:
                                     context=withheld.context,
                                     target_url=withheld.target_url,
                                 )
-                            except (GitHubAPIError, GitHubAppRateLimitError):
+                            except _FATAL_AUTH_ERRORS:
+                                raise
+                            except (GitHubAPIError, GitHubAppAuthError):
                                 pub_err = None
                         return PrReconcileResult(
                             repo=slug,
@@ -2306,7 +2328,7 @@ class Reconciler:
                             verdict=withheld,
                             publish_result=pub_err,
                             stale_expected_head=is_stale_expected,
-                            error=f"HTTP {status_code}",
+                            error=err_label,
                         )
                     if (
                         confirmed_pr is None
@@ -2380,7 +2402,9 @@ class Reconciler:
                                     context=withheld.context,
                                     target_url=withheld.target_url,
                                 )
-                            except (GitHubAPIError, GitHubAppRateLimitError):
+                            except _FATAL_AUTH_ERRORS:
+                                raise
+                            except (GitHubAPIError, GitHubAppAuthError):
                                 # If GitHub itself is unreachable, still return status="error".
                                 pub_err = None
                         return PrReconcileResult(
@@ -2562,9 +2586,11 @@ class Reconciler:
                     )
                 )
                 break
-            except (GitHubAPIError, GitHubAppRateLimitError) as exc:
-                # Isolate transient repo-level API/rate-limit failure so other repos continue.
-                status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
+            except RepositoryNotAllowedError:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError) as exc:
+                # Isolate transient repo-level API, rate-limit, or 5xx/network token-exchange
+                # failures so remaining repositories still converge.
                 repo_results.append(
                     RepoPollResult(
                         repo=slug,
@@ -2572,7 +2598,7 @@ class Reconciler:
                         not_modified=False,
                         etag=None,
                         open_pr_count=0,
-                        error=f"HTTP {status_code}",
+                        error=_transient_error_label(exc),
                     )
                 )
                 continue
@@ -2595,11 +2621,27 @@ class Reconciler:
                         pr_num,
                         source="poll",
                     )
-                except (GitHubAPIError, GitHubAppRateLimitError) as exc:
-                    # Isolate single-PR transient API errors so remaining PRs still converge.
-                    status_code = (
-                        exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
+                except (
+                    InstallationRevokedError,
+                    InstallationPermissionError,
+                    MutationsHaltedError,
+                ) as exc:
+                    with self._checkpoint_lock:
+                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", "")
+                    pr_res = PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_num,
+                        head_sha=cached_head,
+                        source="poll",
+                        profile=self._client.profile.name,
+                        status="halted",
+                        owner_action=exc.diagnostic,
                     )
+                except RepositoryNotAllowedError:
+                    raise
+                except (GitHubAPIError, GitHubAppAuthError) as exc:
+                    # Isolate single-PR transient API, rate-limit, or 5xx/network token-exchange
+                    # errors so remaining PRs and repositories still converge.
                     with self._checkpoint_lock:
                         cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", "")
                     pr_res = PrReconcileResult(
@@ -2609,7 +2651,7 @@ class Reconciler:
                         source="poll",
                         profile=self._client.profile.name,
                         status="error",
-                        error=f"HTTP {status_code}",
+                        error=_transient_error_label(exc),
                     )
                 pr_results.append(pr_res)
                 if pr_res.status == "halted":
