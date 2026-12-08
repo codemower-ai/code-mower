@@ -18,6 +18,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -2154,7 +2155,20 @@ class FakeGitHubServer:
 
         if method == "GET" and len(tail) == 3 and tail[0] == "commits" and tail[2] == "statuses":
             sha = tail[1].lower()
-            return _json_response(200, list(self.statuses.get((slug, sha), [])))
+            all_statuses = list(self.statuses.get((slug, sha), []))
+            params = parse_qs(_query)
+            per_page = int(params.get("per_page", ["100"])[0])
+            page = int(params.get("page", ["1"])[0])
+            start = (page - 1) * per_page
+            end = start + per_page
+            page_items = all_statuses[start:end]
+            resp_headers: dict[str, str] = {}
+            if end < len(all_statuses):
+                resp_headers["link"] = (
+                    f'<https://api.github.com/repos/{slug}/commits/{sha}/statuses'
+                    f'?per_page={per_page}&page={page + 1}>; rel="next"'
+                )
+            return _json_response(200, page_items, headers=resp_headers)
 
         if method == "GET" and len(tail) == 3 and tail[0] == "actions" and tail[1] == "runs":
             run_id = int(tail[2])
@@ -4902,6 +4916,101 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(shadow_err.status, "error")
         self.assertEqual(shadow_err.verdict.state, "pending")
         self.assertEqual(shadow_server.posted_statuses, [])
+
+    def test_truncated_commit_status_history_fails_closed_and_still_publishes_pending(
+        self,
+    ) -> None:
+        # Case A: Commit has >1,000 commit statuses (exceeding max_pages=10) with a stale
+        # 'code-mower/gate: success' standing near the top of page 1.
+        # list_commit_statuses() MUST still fail closed on truncation, AND active-mode error
+        # recovery MUST still publish fail-closed 'pending' via bounded status lookup!
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr("acme/widget", 97, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 970,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        ok_res = reconciler.reconcile_pr("acme/widget", 97, source="poll")
+        self.assertEqual(ok_res.status, "published")
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
+
+        # Append 1,050 older unrelated statuses behind the standing 'code-mower/gate: success'.
+        server.statuses[("acme/widget", SHA_A)].extend(
+            {"context": f"ci/noise-{idx}", "state": "success", "description": "ok"}
+            for idx in range(1050)
+        )
+        with self.assertRaises(GitHubAPIError):
+            reconciler.client.list_commit_statuses("acme/widget", SHA_A)
+
+        err_res = reconciler.reconcile_pr("acme/widget", 97, source="poll")
+        self.assertEqual(err_res.status, "error")
+        self.assertEqual(err_res.verdict.state, "pending")
+        self.assertEqual(err_res.verdict.reasons, ("primary_evaluation_incomplete",))
+        self.assertIsNotNone(err_res.publish_result)
+        self.assertEqual(err_res.publish_result.action, "published")
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["context"], GATE_STATUS_CONTEXT)
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "pending")
+
+        # Repeat poll on the same truncated commit MUST stay idempotent (no duplicate POST!).
+        posted_count = len(server.posted_statuses)
+        repeat_res = reconciler.reconcile_pr("acme/widget", 97, source="poll")
+        self.assertEqual(repeat_res.status, "error")
+        self.assertIsNotNone(repeat_res.publish_result)
+        self.assertEqual(repeat_res.publish_result.action, "skipped_unchanged")
+        self.assertEqual(len(server.posted_statuses), posted_count)
+
+        # Case B: Stale 'code-mower/gate: success' is buried past page 10 behind 1,050 newer
+        # unrelated statuses -> bounded lookup returns None (does NOT raise truncation error)
+        # and active-mode error recovery STILL publishes fail-closed 'pending'!
+        server2 = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server2.set_pr("acme/widget", 98, head_sha=SHA_B, labels=("builder:codex",))
+        server2.statuses[("acme/widget", SHA_B)] = [
+            {"context": f"ci/newer-{idx}", "state": "success", "description": "ok"}
+            for idx in range(1050)
+        ] + [
+            {
+                "context": GATE_STATUS_CONTEXT,
+                "state": "success",
+                "description": "stale green",
+                "creator": {"login": "code-mower-app[bot]"},
+            }
+        ]
+        rec2 = self._make_reconciler(
+            server2,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        buried_res = rec2.reconcile_pr("acme/widget", 98, source="poll")
+        self.assertEqual(buried_res.status, "error")
+        self.assertEqual(buried_res.verdict.state, "pending")
+        self.assertIsNotNone(buried_res.publish_result)
+        self.assertEqual(buried_res.publish_result.action, "published")
+        self.assertEqual(server2.statuses[("acme/widget", SHA_B)][0]["context"], GATE_STATUS_CONTEXT)
+        self.assertEqual(server2.statuses[("acme/widget", SHA_B)][0]["state"], "pending")
+
+        # Next poll finds the newly published 'pending' at index 0 on page 1 -> skipped_unchanged!
+        buried_repeat = rec2.reconcile_pr("acme/widget", 98, source="poll")
+        self.assertEqual(buried_repeat.status, "error")
+        self.assertIsNotNone(buried_repeat.publish_result)
+        self.assertEqual(buried_repeat.publish_result.action, "skipped_unchanged")
 
     def test_poll_once_isolates_transient_token_exchange_502_while_revocation_still_halts(
         self,

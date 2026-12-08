@@ -981,6 +981,56 @@ class GitHubAppClient:
             )
         return statuses
 
+    def find_latest_commit_status_for_context(
+        self,
+        repo: str,
+        head_sha: str,
+        context: str,
+        *,
+        per_page: int = 100,
+        max_pages: int = 10,
+    ) -> dict[str, Any] | None:
+        """Return the newest commit status for ``context`` using bounded pagination.
+
+        GitHub returns ``GET /commits/{sha}/statuses`` in reverse chronological
+        order (newest first). This lookup is intended strictly for idempotent
+        status publication (never for exhaustive gate evaluation):
+        - Stops immediately as soon as the first matching ``context`` is seen.
+        - If ``context`` is not found within ``max_pages`` (e.g., commits with
+          >1,000 statuses), returns ``None`` instead of raising a truncation
+          error so fail-closed status publication can still proceed safely.
+        """
+
+        prefix = self._repo_prefix(repo)
+        if not _SHA40_RE.match(str(head_sha or "")):
+            raise ValueError(f"head_sha must be a 40-char hex SHA: {head_sha!r}")
+        cleaned_context = str(context or "").strip()
+        if not cleaned_context:
+            raise ValueError("context must be non-empty")
+        for page in range(1, max_pages + 1):
+            path = (
+                f"{prefix}/commits/{head_sha}/statuses"
+                f"?per_page={per_page}&page={page}"
+            )
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError(
+                    "GET", path, 502, "commit statuses response was not a JSON array"
+                )
+            page_items = resp.payload
+            for item in page_items:
+                if isinstance(item, dict) and str(item.get("context") or "") == cleaned_context:
+                    return item
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
+            if not has_more or not page_items:
+                return None
+        return None
+
     def list_issue_comments(
         self,
         repo: str,
@@ -1173,10 +1223,8 @@ class GitHubAppClient:
                 f"ADR #1146 authorizes only {GATE_STATUS_CONTEXT!r}"
             )
 
-        existing = self.list_commit_statuses(slug, head_sha)
-        latest_matching = next(
-            (item for item in existing if str(item.get("context") or "") == cleaned_context),
-            None,
+        latest_matching = self.find_latest_commit_status_for_context(
+            slug, head_sha, cleaned_context
         )
         expected_creator = self.status_creator_login
         if latest_matching is not None and expected_creator:
