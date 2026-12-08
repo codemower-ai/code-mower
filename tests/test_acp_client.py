@@ -169,15 +169,44 @@ class AcpDescriptorAndBindingValidationTests(unittest.TestCase):
                 )
 
     def test_sdk_metadata_and_optional_schema_guard(self) -> None:
+        import importlib.metadata
+
         info = acp_sdk_info()
         self.assertEqual(info["package"], ACP_SDK_PACKAGE)
         self.assertEqual(info["extra"], ACP_SDK_EXTRA)
         self.assertEqual(info["requirement"], ACP_SDK_REQUIREMENT)
 
-        with mock.patch("importlib.util.find_spec", return_value=None):
+        # Unrelated `acp` module on sys.path must NOT count as installed without distribution metadata.
+        with (
+            mock.patch(
+                "importlib.metadata.version",
+                side_effect=importlib.metadata.PackageNotFoundError(ACP_SDK_PACKAGE),
+            ),
+            mock.patch("importlib.util.find_spec", return_value=object()),
+        ):
+            uninstalled = acp_sdk_info()
+            self.assertFalse(uninstalled["installed"])
+            self.assertEqual(uninstalled["version"], "")
             self.assertFalse(validate_with_sdk_schema("InitializeRequest", {}, require_sdk=False))
             with self.assertRaisesRegex(AcpConfigError, r"code-mower\[acp\]"):
                 validate_with_sdk_schema("InitializeRequest", {}, require_sdk=True)
+
+        # Installed distribution with broken/missing acp.schema returns False when optional and raises when required.
+        for import_err in (ImportError("no schema"), AttributeError("missing attr")):
+            with self.subTest(err=type(import_err).__name__):
+                with (
+                    mock.patch("importlib.metadata.version", return_value="1.2.3"),
+                    mock.patch("importlib.util.find_spec", return_value=object()),
+                    mock.patch("importlib.import_module", side_effect=import_err),
+                ):
+                    installed = acp_sdk_info()
+                    self.assertTrue(installed["installed"])
+                    self.assertEqual(installed["version"], "1.2.3")
+                    self.assertFalse(
+                        validate_with_sdk_schema("InitializeRequest", {}, require_sdk=False)
+                    )
+                    with self.assertRaisesRegex(AcpConfigError, r"acp\.schema"):
+                        validate_with_sdk_schema("InitializeRequest", {}, require_sdk=True)
 
     def test_pyproject_preserves_minimal_base_deps_and_pins_acp_extra(self) -> None:
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -687,6 +716,63 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(ctx.exception.detail.get("forced_kill"))
                 self.assertEqual(ctx.exception.uncertain_mutation, expected_uncertain)
                 self.assertEqual(ctx.exception.reconciliation_required, expected_uncertain)
+
+    async def test_cancel_and_quiesce_rejects_malformed_prompt_response_and_force_kills(
+        self,
+    ) -> None:
+        limits = AcpClientLimits(run_timeout_s=5.0, cancel_timeout_s=1.0, kill_grace_s=0.2)
+        client = AcpClient(
+            _make_descriptor("cancel_malformed_response"),
+            self._binding("reviewer"),
+            limits=limits,
+        )
+        await client.start()
+        session_id = await client.new_session()
+        pid = client.pid
+        assert pid is not None
+        cancel_event = asyncio.Event()
+
+        async def _trigger_cancel_on_update(_ev) -> None:
+            cancel_event.set()
+
+        try:
+            with self.assertRaises(AcpCancelledError) as ctx:
+                await client.prompt(
+                    session_id,
+                    "cancel malformed",
+                    on_update=_trigger_cancel_on_update,
+                    cancel_event=cancel_event,
+                )
+            self.assertFalse(ctx.exception.quiesced)
+            self.assertTrue(ctx.exception.forced_kill)
+            self.assertTrue(ctx.exception.uncertain_mutation)
+            self.assertTrue(ctx.exception.reconciliation_required)
+            self.assertFalse(_pid_is_alive(pid))
+        finally:
+            await client.close()
+
+        # Also validate already-done rpc_task payloads in _cancel_and_quiesce.
+        client_done = AcpClient(
+            _make_descriptor("valid"),
+            self._binding("reviewer"),
+            limits=limits,
+        )
+        await client_done.start()
+        done_session = await client_done.new_session()
+        done_pid = client_done.pid
+        assert done_pid is not None
+        try:
+            bad_done_task = asyncio.create_task(asyncio.sleep(0, result="not-a-dict"))
+            await bad_done_task
+            quiesced, forced_kill = await client_done._cancel_and_quiesce(
+                done_session,
+                bad_done_task,
+            )
+            self.assertFalse(quiesced)
+            self.assertTrue(forced_kill)
+            self.assertFalse(_pid_is_alive(done_pid))
+        finally:
+            await client_done.close()
 
     async def test_interrupted_builder_prompts_mark_reconciliation_preserving_error_type(
         self,

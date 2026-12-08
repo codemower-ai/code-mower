@@ -24,7 +24,20 @@ ACP_SDK_REQUIREMENT = "agent-client-protocol>=1.0.0,<2"
 def acp_sdk_info() -> dict[str, Any]:
     """Return privacy-safe installation metadata for the optional ACP Python SDK."""
 
-    spec = importlib.util.find_spec(ACP_SDK_MODULE)
+    try:
+        version = importlib.metadata.version(ACP_SDK_PACKAGE)
+    except importlib.metadata.PackageNotFoundError:
+        return {
+            "installed": False,
+            "package": ACP_SDK_PACKAGE,
+            "extra": ACP_SDK_EXTRA,
+            "requirement": ACP_SDK_REQUIREMENT,
+            "version": "",
+        }
+    try:
+        spec = importlib.util.find_spec(ACP_SDK_MODULE)
+    except (ImportError, ValueError):
+        spec = None
     if spec is None:
         return {
             "installed": False,
@@ -33,11 +46,6 @@ def acp_sdk_info() -> dict[str, Any]:
             "requirement": ACP_SDK_REQUIREMENT,
             "version": "",
         }
-    version = ""
-    try:
-        version = importlib.metadata.version(ACP_SDK_PACKAGE)
-    except importlib.metadata.PackageNotFoundError:
-        version = "unknown"
     return {
         "installed": True,
         "package": ACP_SDK_PACKAGE,
@@ -69,7 +77,14 @@ def validate_with_sdk_schema(
                 "to enable official ACP SDK schema validation"
             )
         return False
-    schema_module = importlib.import_module(f"{ACP_SDK_MODULE}.schema")
+    try:
+        schema_module = importlib.import_module(f"{ACP_SDK_MODULE}.schema")
+    except (ImportError, AttributeError) as exc:
+        if require_sdk:
+            raise AcpConfigError(
+                f"ACP SDK module '{ACP_SDK_MODULE}.schema' is unavailable: {exc}"
+            ) from exc
+        return False
     model_cls = getattr(schema_module, model_name, None)
     if model_cls is None:
         raise AcpConfigError(f"ACP SDK schema model not found: {model_name}")

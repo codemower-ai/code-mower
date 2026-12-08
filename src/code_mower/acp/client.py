@@ -96,6 +96,23 @@ def _extract_chunk_text(update_payload: Mapping[str, Any]) -> str:
     return ""
 
 
+def _validate_prompt_response(response: Any) -> str:
+    """Validate an ACP v1 `session/prompt` result object and return its stopReason."""
+
+    if not isinstance(response, Mapping):
+        raise AcpProtocolError("ACP session/prompt response must be a JSON object")
+    stop_reason = response.get("stopReason")
+    if (
+        not isinstance(stop_reason, str)
+        or stop_reason.strip() not in SUPPORTED_STOP_REASONS
+    ):
+        raise AcpProtocolError(
+            f"ACP session/prompt response has unsupported stopReason={stop_reason!r}; "
+            f"supported values: {sorted(SUPPORTED_STOP_REASONS)}"
+        )
+    return stop_reason.strip()
+
+
 def _is_async_callable(fn: Callable[..., Any]) -> bool:
     target: Any = fn
     while isinstance(target, functools.partial):
@@ -731,22 +748,11 @@ class AcpClient:
                 self._mark_reconciliation_if_uncertain(turn, err)
                 raise err from consumer_error[0]
 
-            if not isinstance(response, Mapping):
-                err = AcpProtocolError("ACP session/prompt response must be a JSON object")
-                self._mark_reconciliation_if_uncertain(turn, err)
-                raise err
-            stop_reason = response.get("stopReason")
-            if (
-                not isinstance(stop_reason, str)
-                or stop_reason.strip() not in SUPPORTED_STOP_REASONS
-            ):
-                err = AcpProtocolError(
-                    f"ACP session/prompt response has unsupported stopReason={stop_reason!r}; "
-                    f"supported values: {sorted(SUPPORTED_STOP_REASONS)}"
-                )
-                self._mark_reconciliation_if_uncertain(turn, err)
-                raise err
-            stop_reason = stop_reason.strip()
+            try:
+                stop_reason = _validate_prompt_response(response)
+            except AcpProtocolError as exc:
+                self._mark_reconciliation_if_uncertain(turn, exc)
+                raise
             if stop_reason == "cancelled" and (
                 self.binding.role == "builder"
                 or turn.observed_approved_permission
@@ -1070,15 +1076,28 @@ class AcpClient:
 
         quiesced = False
         if rpc_task is not None and cancel_sent:
+            response: Any = None
+            has_response = False
             if rpc_task.done():
-                quiesced = not rpc_task.cancelled() and rpc_task.exception() is None
+                if not rpc_task.cancelled() and rpc_task.exception() is None:
+                    response = rpc_task.result()
+                    has_response = True
             else:
                 try:
-                    await asyncio.wait_for(asyncio.shield(rpc_task), timeout=self.limits.cancel_timeout_s)
-                    quiesced = True
+                    response = await asyncio.wait_for(
+                        asyncio.shield(rpc_task),
+                        timeout=self.limits.cancel_timeout_s,
+                    )
+                    has_response = True
                 except (TimeoutError, AcpError, asyncio.CancelledError):
-                    quiesced = False
+                    has_response = False
                 except Exception:
+                    has_response = False
+            if has_response:
+                try:
+                    _validate_prompt_response(response)
+                    quiesced = True
+                except AcpProtocolError:
                     quiesced = False
         forced_kill = False
         if not quiesced and self._transport is not None:

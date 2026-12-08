@@ -555,6 +555,20 @@ class FakeAcpAgent:
             self.send_result(req_id, {"stopReason": "end_turn"})
             return
 
+        if self.mode == "cancel_malformed_response":
+            self.send_update(
+                session_id,
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "working..."},
+                },
+            )
+            if self.cancel_event.wait(timeout=10.0):
+                self.send_result(req_id, {"stopReason": "bogus_vendor_cancel"})
+                return
+            self.send_result(req_id, {"stopReason": "end_turn"})
+            return
+
         if self.mode == "cancel_with_burst_then_clean":
             self.prompt_counter += 1
             if self.prompt_counter == 1:
