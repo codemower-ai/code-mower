@@ -1438,6 +1438,75 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(AcpProtocolError, "missing non-empty sessionId"):
             await bad_client.run_once("review")
 
+    async def test_cancellation_during_cleanup_resources_still_kills_process_and_cleans_home(
+        self,
+    ) -> None:
+        client = AcpClient(_make_descriptor("valid"), self._binding("reviewer"))
+        await client.start()
+        assert client._prepared_env is not None
+        ephemeral_home = client._prepared_env.ephemeral_home_dir
+        assert ephemeral_home is not None and ephemeral_home.is_dir()
+        pid = client.pid
+        assert pid is not None
+        assert client._transport is not None
+        close_entered = asyncio.Event()
+
+        async def _slow_transport_close() -> None:
+            close_entered.set()
+            await asyncio.sleep(5.0)
+
+        with mock.patch.object(
+            client._transport,
+            "close",
+            side_effect=_slow_transport_close,
+        ):
+            close_task = asyncio.create_task(client.close())
+            await asyncio.wait_for(close_entered.wait(), timeout=2.0)
+            close_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await close_task
+
+        self.assertFalse(ephemeral_home.exists())
+        deadline = time.monotonic() + 2.0
+        while _pid_is_alive(pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        self.assertFalse(_pid_is_alive(pid))
+
+    async def test_update_consumer_exits_immediately_without_polling_delay(self) -> None:
+        client = AcpClient(_make_descriptor("valid"), self._binding("reviewer"))
+        await client.start()
+        try:
+            session_id = await client.new_session()
+            started = time.monotonic()
+            for idx in range(5):
+                result = await client.prompt(session_id, f"fast prompt {idx}")
+                self.assertEqual(result.output_text, "Hello from ACP v1")
+            elapsed = time.monotonic() - started
+            # 5 turns with a 50ms polling floor would take >= 250ms; event-driven wakeup is fast.
+            self.assertLess(elapsed, 0.2)
+        finally:
+            await client.close()
+
+    def test_stderr_excerpt_enforces_max_stderr_bytes_after_utf8_replacement_decoding(
+        self,
+    ) -> None:
+        from code_mower.acp import transport as transport_mod
+
+        for raw_bytes in (b"\xff\xff\xff\xff\xff", b"abc\xe2\x82"):
+            with self.subTest(raw=raw_bytes):
+                transport = transport_mod.JsonRpcStdioTransport(
+                    argv=("fake",),
+                    cwd=self.checkout,
+                    env={},
+                    limits=AcpClientLimits(max_stderr_bytes=5),
+                    on_notification=lambda _m, _p: None,
+                    on_request=mock.AsyncMock(return_value={}),
+                )
+                transport._stderr_buf = bytearray(raw_bytes)
+                excerpt = transport.stderr_excerpt
+                self.assertLessEqual(len(excerpt.encode("utf-8")), 5)
+                self.assertTrue(transport.stderr_truncated)
+
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
         for mode in ("malformed_json", "invalid_envelope"):
             with self.subTest(mode=mode):

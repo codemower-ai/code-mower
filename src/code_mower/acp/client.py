@@ -447,12 +447,37 @@ class AcpClient:
                 nonlocal dropped_retained_updates
                 try:
                     while True:
-                        if consumer_stop.is_set() and self._update_queue.empty():
+                        if not self._update_queue.empty():
+                            event = self._update_queue.get_nowait()
+                        elif consumer_stop.is_set():
                             break
-                        try:
-                            event = await asyncio.wait_for(self._update_queue.get(), timeout=0.05)
-                        except TimeoutError:
-                            continue
+                        else:
+                            get_task = asyncio.create_task(self._update_queue.get())
+                            stop_task = asyncio.create_task(consumer_stop.wait())
+                            try:
+                                done_wait, _pending_wait = await asyncio.wait(
+                                    {get_task, stop_task},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                            finally:
+                                for waiter in (get_task, stop_task):
+                                    if not waiter.done():
+                                        waiter.cancel()
+                                await asyncio.gather(
+                                    get_task,
+                                    stop_task,
+                                    return_exceptions=True,
+                                )
+                            if (
+                                get_task in done_wait
+                                and not get_task.cancelled()
+                                and get_task.exception() is None
+                            ):
+                                event = get_task.result()
+                            elif not get_task.cancelled() and get_task.exception() is None:
+                                event = get_task.result()
+                            else:
+                                continue
                         try:
                             if event.session_id == session_id:
                                 if len(collected) < self.limits.max_retained_updates:
@@ -1133,10 +1158,19 @@ class AcpClient:
     async def _cleanup_resources(self) -> None:
         """Idempotently close transport and remove any ephemeral home directory."""
 
-        if self._transport is not None:
-            await self._transport.close()
-        if self._prepared_env is not None:
-            self._prepared_env.cleanup()
+        cancelled = False
+        try:
+            if self._transport is not None:
+                try:
+                    await self._transport.close()
+                except asyncio.CancelledError:
+                    cancelled = True
+                    self._transport.kill_process_group_nowait()
+        finally:
+            if self._prepared_env is not None:
+                self._prepared_env.cleanup()
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def close(self) -> None:
         """Close active sessions, terminate the child process group, and clean env."""

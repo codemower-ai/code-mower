@@ -124,11 +124,19 @@ class JsonRpcStdioTransport:
 
     @property
     def stderr_excerpt(self) -> str:
-        return self._stderr_buf.decode("utf-8", errors="replace")
+        text = self._stderr_buf.decode("utf-8", errors="replace")
+        max_bytes = self._limits.max_stderr_bytes
+        encoded = text.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return text
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
     @property
     def stderr_truncated(self) -> bool:
-        return self._stderr_truncated
+        if self._stderr_truncated:
+            return True
+        decoded = self._stderr_buf.decode("utf-8", errors="replace")
+        return len(decoded.encode("utf-8")) > self._limits.max_stderr_bytes
 
     async def start(self) -> None:
         if self._closed:
