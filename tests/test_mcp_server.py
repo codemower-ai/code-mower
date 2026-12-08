@@ -757,6 +757,58 @@ class McpProtocolAndCliTests(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.code, "PATH_CONTAINMENT")
 
+    def test_string_pr_number_matches_and_vanishing_file_during_scan_is_skipped(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "verdicts"
+            root.mkdir()
+            older_path = _write_fixture_artifact(
+                root,
+                verdict="BLOCKED",
+                findings=[
+                    {
+                        "finding_id": "F1",
+                        "severity": "P1",
+                        "file": "src/auth.py",
+                        "line": 15,
+                        "title": "String PR number artifact survives scan",
+                    }
+                ],
+            )
+            data = json.loads(older_path.read_text(encoding="utf-8"))
+            data["pr_number"] = "42"
+            data["created_at"] = "2026-10-01T10:00:00Z"
+            older_path.write_text(json.dumps(data), encoding="utf-8")
+
+            # 1. Valid cached artifact with numeric string pr_number ("42") matches PR 42.
+            res = mcp_server.audit_verdict_get(REPO, 42, HEAD, "claude", cache_root=root)
+            self.assertTrue(res["found"])
+            self.assertEqual(res["pr"], 42)
+            self.assertEqual(res["verdict"], "BLOCKED")
+            self.assertEqual(res["findings"][0]["finding_id"], "F1")
+
+            # 2. If a newer candidate file disappears between directory enumeration and
+            #    resolve(strict=True), lookup skips it cleanly and still returns the remaining artifact.
+            vanishing_path = older_path.parent / "20261001T110000Z-claude-audit-pass.json"
+            vanishing_data = dict(data, created_at="2026-10-01T11:00:00Z", verdict="PASS")
+            vanishing_path.write_text(json.dumps(vanishing_data), encoding="utf-8")
+
+            real_resolve = Path.resolve
+
+            def _vanish_on_resolve(self_path: Path, strict: bool = False) -> Path:
+                if strict and self_path.name == vanishing_path.name and self_path.exists():
+                    self_path.unlink()
+                return real_resolve(self_path, strict=strict)
+
+            with patch.object(Path, "resolve", _vanish_on_resolve):
+                res_after_vanish = mcp_server.audit_verdict_get(
+                    REPO, 42, HEAD, "claude", cache_root=root
+                )
+            self.assertTrue(res_after_vanish["found"])
+            self.assertEqual(res_after_vanish["verdict"], "BLOCKED")
+            self.assertEqual(res_after_vanish["findings"][0]["finding_id"], "F1")
+
 
 if __name__ == "__main__":
     unittest.main()

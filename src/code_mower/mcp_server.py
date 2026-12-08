@@ -200,7 +200,13 @@ def _ensure_contained_segment(parent: Path, segment: str, *, resolved_root: Path
             "symlink inside verdict cache directory is refused",
         )
     if candidate.exists():
-        resolved = candidate.resolve(strict=True)
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            raise VerdictLookupError(
+                "INVALID_ARTIFACT",
+                "unable to access verdict cache path",
+            ) from None
         if not resolved.is_relative_to(resolved_root):
             raise VerdictLookupError(
                 "PATH_CONTAINMENT",
@@ -215,7 +221,10 @@ def _read_contained_json_file(path: Path, *, resolved_root: Path) -> dict[str, A
             "PATH_CONTAINMENT",
             "symlink verdict artifact is refused",
         )
-    resolved = path.resolve(strict=True)
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        raise VerdictLookupError("INVALID_ARTIFACT", "unable to read verdict artifact") from None
     if not resolved.is_relative_to(resolved_root):
         raise VerdictLookupError(
             "PATH_CONTAINMENT",
@@ -251,6 +260,16 @@ def _read_contained_json_file(path: Path, *, resolved_root: Path) -> dict[str, A
         return validate_audit_verdict_artifact_payload(payload)
     except ValueError:
         raise VerdictLookupError("INVALID_ARTIFACT", "verdict artifact failed schema validation") from None
+
+
+def _normalize_stored_pr_number(raw_pr: Any) -> int | None:
+    if isinstance(raw_pr, bool) or not isinstance(raw_pr, (int, str)):
+        return None
+    try:
+        parsed = int(raw_pr)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
 
 
 def _parse_utc_timestamp(raw_ts: Any) -> tuple[float, str] | None:
@@ -389,18 +408,19 @@ def audit_verdict_get(
 
     for head_dir, entry in entries:
         # Enforce containment and symlink refusal on every candidate file in head_dir.
-        _ensure_contained_segment(head_dir, entry.name, resolved_root=resolved_root)
         try:
+            _ensure_contained_segment(head_dir, entry.name, resolved_root=resolved_root)
             payload = _read_contained_json_file(entry, resolved_root=resolved_root)
         except VerdictLookupError as exc:
             if exc.code in {"PATH_CONTAINMENT", "PATH_TRAVERSAL"}:
                 raise
             continue
         stored_repo = payload.get("repo")
+        stored_pr = _normalize_stored_pr_number(payload.get("pr_number"))
         if (
             not isinstance(stored_repo, str)
             or stored_repo.casefold() != repo_folded
-            or payload.get("pr_number") != pr
+            or stored_pr != pr
             or payload.get("head_sha_start") != head_sha
             or payload.get("head_sha_end") != head_sha
             or payload.get("lane_id") not in accepted_lane_ids
