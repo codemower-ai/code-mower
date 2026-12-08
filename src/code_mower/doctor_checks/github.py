@@ -45,6 +45,7 @@ def _resolve_repo_checkout(
 ) -> Path | None:
     """Return the local checkout directory that belongs to ``slug``, or ``None``."""
 
+    from_config = repo_source in {"", "config"}
     local_path_env = str(repo.get("local_path_env") or "").strip()
     if local_path_env:
         configured_path = os.environ.get(local_path_env, "").strip()
@@ -55,7 +56,7 @@ def _resolve_repo_checkout(
                 if candidate_slug:
                     if candidate_slug.casefold() == slug.casefold():
                         return candidate
-                elif repo_source != "explicit":
+                elif from_config:
                     return candidate
 
     if repo_root is None:
@@ -63,7 +64,7 @@ def _resolve_repo_checkout(
     if checkout_repo_slug:
         return repo_root if checkout_repo_slug.casefold() == slug.casefold() else None
     if (
-        repo_source != "explicit"
+        from_config
         and repo_count == 1
         and (repo_root / "code-mower.yml").is_file()
     ):

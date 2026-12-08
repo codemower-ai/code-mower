@@ -10,6 +10,7 @@ from unittest import mock
 from code_mower.doctor_checks.github import check_github_setup
 from code_mower.doctor_checks.github_actions_policies import (
     _extract_triggers_stdlib,
+    _extract_triggers_stdlib_checked,
     check_pull_request_target_policy,
     discover_pull_request_target_workflows,
     extract_workflow_triggers,
@@ -156,6 +157,21 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
             "jobs:\n"
             "  a: {}\n"
         )
+        nested_flow_1 = (
+            "name: Nested Flow 1\n"
+            "on: {pull_request_target: {}, workflow_dispatch: {}}\n"
+            "jobs:\n"
+            "  a: {}\n"
+        )
+        nested_flow_2 = (
+            "name: Nested Flow 2\n"
+            "on: {\n"
+            "  workflow_dispatch: {inputs: {pr: {required: true}}},\n"
+            "  pull_request_target: {types: [opened, synchronize]},\n"
+            "}\n"
+            "jobs:\n"
+            "  a: {}\n"
+        )
         for parser in (extract_workflow_triggers, _extract_triggers_stdlib):
             with self.subTest(parser=parser.__name__):
                 self.assertEqual(
@@ -181,12 +197,46 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
                     ("pull_request_target", "issue_comment"),
                 )
                 self.assertEqual(
+                    parser(nested_flow_1),
+                    ("pull_request_target", "workflow_dispatch"),
+                )
+                self.assertEqual(
+                    parser(nested_flow_2),
+                    ("workflow_dispatch", "pull_request_target"),
+                )
+                self.assertEqual(
                     parser(
                         "on:\n  repository_dispatch:\njobs:\n  a:\n    steps:\n"
                         "      - run: echo pull_request_target\n"
                     ),
                     ("repository_dispatch",),
                 )
+
+    def test_malformed_unbalanced_flow_workflow_warns_instead_of_skipping(self) -> None:
+        malformed = "name: Bad\non: {pull_request_target: {types: [opened}\njobs:\n  a: {}\n"
+        self.assertIsNone(_extract_triggers_stdlib_checked(malformed))
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            workflows = repo_root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "malformed.yml").write_text(malformed, encoding="utf-8")
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+            ) as api_mock:
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        api_mock.assert_not_called()
+        self.assertEqual(check.status, "warn")
+        self.assertEqual(
+            check.detail["unreadable_workflows"],
+            [{"workflow": ".github/workflows/malformed.yml", "error_type": "WorkflowParseError"}],
+        )
 
     def test_discover_workflows_in_source_repo_ignores_non_prt_workflow(self) -> None:
         discovered = discover_pull_request_target_workflows(ROOT)
@@ -1189,6 +1239,83 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
         self.assertEqual(policy_checks[0].status, "skip")
         self.assertEqual(policy_checks[0].detail["reason"], "no_local_checkout")
         api_mock.assert_not_called()
+
+    def test_git_remote_inferred_repo_prefers_verified_cwd_over_unverified_inherited_local_path_env(
+        self,
+    ) -> None:
+        dummy_pass = DoctorCheck(name="github.dummy", status=STATUS_PASS, message="ok")
+        metadata = GitHubRepoMetadata(
+            slug="owner/inferred",
+            is_private=False,
+            default_branch="main",
+            payload={"private": False, "default_branch": "main", "permissions": {"admin": True}},
+        )
+        metadata_check = DoctorCheck(
+            name="github.repo.metadata",
+            status=STATUS_PASS,
+            message="owner/inferred is reachable (public repository)",
+        )
+        with tempfile.TemporaryDirectory() as tmp_inherited, tempfile.TemporaryDirectory() as tmp_cwd:
+            inherited_dir = Path(tmp_inherited)
+            cwd_dir = Path(tmp_cwd)
+            # Inherited dir has an extra unrelated PRT workflow that cwd does NOT have.
+            (inherited_dir / ".github" / "workflows").mkdir(parents=True)
+            (inherited_dir / ".github" / "workflows" / "unrelated.yml").write_text(
+                "on: pull_request_target\njobs:\n  a: {}\n",
+                encoding="utf-8",
+            )
+            _write_standard_prt_workflows(cwd_dir)
+            with (
+                mock.patch.dict(os.environ, {"INHERITED_REPO_PATH": str(inherited_dir)}),
+                mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+                mock.patch("code_mower.doctor_checks.github.detect_repo_slug", return_value=""),
+                mock.patch(
+                    "code_mower.doctor_checks.github.check_repo_metadata",
+                    return_value=(metadata_check, metadata),
+                ),
+                mock.patch("code_mower.doctor_checks.github.check_repo_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_actions_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_recent_actions_billing_blocks", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_actions_cost_sample", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_branch_protection", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_recent_pr_diff_median", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_human_automation_token", return_value=dummy_pass),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    return_value=(
+                        {"total_count": 1, "policies": [_full_active_policy()]},
+                        {"returncode": 0},
+                    ),
+                ),
+            ):
+                checks = check_github_setup(
+                    config={
+                        "repositories": [
+                            {
+                                "slug": "owner/inferred",
+                                "default_branch": "main",
+                                "local_path_env": "INHERITED_REPO_PATH",
+                            }
+                        ]
+                    },
+                    lanes=[],
+                    http_timeout=5,
+                    repo_root=cwd_dir,
+                    repo_source="git_remote",
+                    checkout_repo_slug="owner/inferred",
+                )
+
+        policy_checks = [
+            check
+            for check in checks
+            if check.name == "github.actions.pull_request_target_policy"
+        ]
+        self.assertEqual(len(policy_checks), 1)
+        self.assertEqual(policy_checks[0].status, "pass")
+        self.assertNotIn(
+            ".github/workflows/unrelated.yml",
+            policy_checks[0].detail["installed_workflows"],
+        )
 
 
 if __name__ == "__main__":

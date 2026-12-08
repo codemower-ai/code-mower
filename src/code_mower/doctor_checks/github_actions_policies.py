@@ -90,11 +90,14 @@ def _clean_yaml_scalar(value: str) -> str:
     return text
 
 
-def _extract_triggers_with_pyyaml(content: str) -> tuple[str, ...] | None:
+_PYYAML_UNAVAILABLE = object()
+
+
+def _extract_triggers_with_pyyaml(content: str) -> tuple[str, ...] | None | object:
     try:
         import yaml
     except ImportError:
-        return None
+        return _PYYAML_UNAVAILABLE
     try:
         parsed = yaml.safe_load(content)
     except yaml.YAMLError:
@@ -128,7 +131,173 @@ def _extract_triggers_with_pyyaml(content: str) -> tuple[str, ...] | None:
     return tuple(dict.fromkeys(events))
 
 
-def _extract_triggers_stdlib(content: str) -> tuple[str, ...]:
+def _extract_balanced_flow(
+    lines: Sequence[str],
+    start_index: int,
+    inline_value: str,
+    open_ch: str,
+    close_ch: str,
+) -> str | None:
+    """Return inner text of a balanced ``[...]`` or ``{...}`` flow construct, or ``None``."""
+
+    chunks = [inline_value]
+    cursor = start_index + 1
+    while True:
+        combined = "\n".join(chunks)
+        in_single = False
+        in_double = False
+        escaped = False
+        depth = 0
+        index = 0
+        length = len(combined)
+        while index < length:
+            ch = combined[index]
+            if in_single:
+                if ch == "'":
+                    if index + 1 < length and combined[index + 1] == "'":
+                        index += 2
+                        continue
+                    in_single = False
+            elif in_double:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+            else:
+                if ch == "'":
+                    in_single = True
+                elif ch == '"':
+                    in_double = True
+                elif ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        trailing = combined[index + 1 :].strip()
+                        if trailing:
+                            return None
+                        return combined[1:index]
+                    if depth < 0:
+                        return None
+            index += 1
+        if cursor >= len(lines):
+            return None
+        chunks.append(_strip_yaml_comment(lines[cursor]).strip())
+        cursor += 1
+
+
+def _split_top_level_flow_items(inner: str) -> list[str] | None:
+    """Split flow sequence/mapping items on top-level commas, respecting nesting and quotes."""
+
+    items: list[str] = []
+    current: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    brace_depth = 0
+    bracket_depth = 0
+    index = 0
+    length = len(inner)
+    while index < length:
+        ch = inner[index]
+        if in_single:
+            current.append(ch)
+            if ch == "'":
+                if index + 1 < length and inner[index + 1] == "'":
+                    current.append(inner[index + 1])
+                    index += 2
+                    continue
+                in_single = False
+        elif in_double:
+            current.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+                current.append(ch)
+            elif ch == '"':
+                in_double = True
+                current.append(ch)
+            elif ch == "{":
+                brace_depth += 1
+                current.append(ch)
+            elif ch == "}":
+                brace_depth -= 1
+                if brace_depth < 0:
+                    return None
+                current.append(ch)
+            elif ch == "[":
+                bracket_depth += 1
+                current.append(ch)
+            elif ch == "]":
+                bracket_depth -= 1
+                if bracket_depth < 0:
+                    return None
+                current.append(ch)
+            elif ch == "," and brace_depth == 0 and bracket_depth == 0:
+                items.append("".join(current))
+                current = []
+            else:
+                current.append(ch)
+        index += 1
+    if in_single or in_double or brace_depth != 0 or bracket_depth != 0:
+        return None
+    tail = "".join(current)
+    if tail.strip():
+        items.append(tail)
+    return items
+
+
+def _flow_mapping_entry_key(entry: str) -> str | None:
+    in_single = False
+    in_double = False
+    escaped = False
+    brace_depth = 0
+    bracket_depth = 0
+    index = 0
+    length = len(entry)
+    while index < length:
+        ch = entry[index]
+        if in_single:
+            if ch == "'":
+                if index + 1 < length and entry[index + 1] == "'":
+                    index += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                bracket_depth -= 1
+            elif ch == ":" and brace_depth == 0 and bracket_depth == 0:
+                return _clean_yaml_scalar(entry[:index])
+        index += 1
+    return None
+
+
+def _extract_triggers_stdlib_checked(content: str) -> tuple[str, ...] | None:
     lines = content.splitlines()
     on_index: int | None = None
     inline_value = ""
@@ -149,29 +318,31 @@ def _extract_triggers_stdlib(content: str) -> tuple[str, ...]:
     events: list[str] = []
     if inline_value:
         if inline_value.startswith("["):
-            combined = inline_value
-            cursor = on_index + 1
-            while "]" not in combined and cursor < len(lines):
-                combined += " " + _strip_yaml_comment(lines[cursor]).strip()
-                cursor += 1
-            if "]" in combined:
-                inner = combined[1 : combined.index("]")]
-                for item in inner.split(","):
-                    name = _clean_yaml_scalar(item)
-                    if name:
-                        events.append(name)
+            inner = _extract_balanced_flow(lines, on_index, inline_value, "[", "]")
+            if inner is None:
+                return None
+            items = _split_top_level_flow_items(inner)
+            if items is None:
+                return None
+            for item in items:
+                name = _clean_yaml_scalar(item)
+                if name:
+                    events.append(name)
         elif inline_value.startswith("{"):
-            combined = inline_value
-            cursor = on_index + 1
-            while "}" not in combined and cursor < len(lines):
-                combined += " " + _strip_yaml_comment(lines[cursor]).strip()
-                cursor += 1
-            if "}" in combined:
-                inner = combined[1 : combined.index("}")]
-                for entry in inner.split(","):
-                    key = _clean_yaml_scalar(entry.split(":", 1)[0])
-                    if key:
-                        events.append(key)
+            inner = _extract_balanced_flow(lines, on_index, inline_value, "{", "}")
+            if inner is None:
+                return None
+            items = _split_top_level_flow_items(inner)
+            if items is None:
+                return None
+            for entry in items:
+                if not entry.strip():
+                    continue
+                key = _flow_mapping_entry_key(entry)
+                if key is None:
+                    return None
+                if key:
+                    events.append(key)
         else:
             name = _clean_yaml_scalar(inline_value)
             if name:
@@ -202,18 +373,32 @@ def _extract_triggers_stdlib(content: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(events))
 
 
+def _extract_triggers_stdlib(content: str) -> tuple[str, ...]:
+    parsed = _extract_triggers_stdlib_checked(content)
+    return () if parsed is None else parsed
+
+
+def _extract_workflow_triggers_checked(content: str) -> tuple[str, ...] | None:
+    parsed = _extract_triggers_with_pyyaml(content)
+    if parsed is _PYYAML_UNAVAILABLE:
+        return _extract_triggers_stdlib_checked(content)
+    if parsed is None:
+        return None
+    assert isinstance(parsed, tuple)
+    return parsed
+
+
 def extract_workflow_triggers(content: str) -> tuple[str, ...]:
     """Return top-level GitHub Actions trigger event names from workflow YAML.
 
     Uses PyYAML (``yaml.safe_load``) when available so multiline flow sequences,
-    zero-indented block sequences, and YAML 1.1 ``on`` / ``True`` keys parse
-    reliably, with a pure-stdlib fallback for environments without PyYAML.
+    nested flow mappings, zero-indented block sequences, and YAML 1.1 ``on`` /
+    ``True`` keys parse reliably, with a pure-stdlib fallback for environments
+    without PyYAML.
     """
 
-    parsed = _extract_triggers_with_pyyaml(content)
-    if parsed is not None:
-        return parsed
-    return _extract_triggers_stdlib(content)
+    parsed = _extract_workflow_triggers_checked(content)
+    return () if parsed is None else parsed
 
 
 def scan_pull_request_target_workflows(
@@ -244,7 +429,12 @@ def scan_pull_request_target_workflows(
                 {"workflow": rel_path, "error_type": exc.__class__.__name__}
             )
             continue
-        triggers = extract_workflow_triggers(content)
+        triggers = _extract_workflow_triggers_checked(content)
+        if triggers is None:
+            unreadable.append(
+                {"workflow": rel_path, "error_type": "WorkflowParseError"}
+            )
+            continue
         if PULL_REQUEST_TARGET_EVENT not in triggers:
             continue
         discovered.append(InstalledPrtWorkflow(path=rel_path, triggers=triggers))
