@@ -1399,6 +1399,7 @@ def _pr_metadata_fingerprint(pr_payload: Mapping[str, Any]) -> tuple[Any, ...]:
         labels,
         bool(pr_payload.get("draft", False)),
         str(base_obj.get("ref") or ""),
+        str(base_obj.get("sha") or "").lower(),
         changed_files,
         str(head_obj.get("ref") or ""),
         str((pr_payload.get("user") or {}).get("login") or ""),

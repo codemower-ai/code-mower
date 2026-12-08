@@ -1930,6 +1930,7 @@ class FakeGitHubServer:
         state: str = "open",
         draft: bool = False,
         base_ref: str = "main",
+        base_sha: str = "0" * 40,
         repo_id: int = 101,
         updated_at: str = "2026-12-07T00:00:00Z",
         etag: str | None = None,
@@ -1945,6 +1946,7 @@ class FakeGitHubServer:
             "head": {"sha": head_sha, "ref": f"feat/pr-{pr_number}"},
             "base": {
                 "ref": base_ref,
+                "sha": base_sha,
                 "repo": {"id": repo_id, "full_name": slug, "default_branch": "main"},
             },
         }
@@ -5431,6 +5433,74 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertIn("metadata_drifted", res_201_err.error or "")
         self.assertEqual(res_201_err.verdict.state, "error")
         self.assertEqual(server3.statuses[("acme/widget", SHA_C)][0]["state"], "error")
+
+        # 5. Base branch advances (base.sha changes mid-collection with identical head.sha,
+        #    base.ref, labels, draft, and changed_files count) -> MUST trigger drift retry and
+        #    evaluate the updated diff (catching a protected workflow file exposed by the new base)!
+        server4 = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server4.set_pr(
+            "acme/widget",
+            301,
+            head_sha=SHA_A,
+            labels=("builder:codex",),
+            base_ref="main",
+            base_sha="1" * 40,
+        )
+        server4.files[("acme/widget", 301)] = [
+            {"filename": "src/app.py", "status": "modified", "additions": 2, "deletions": 1}
+        ]
+        server4.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 3301,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        rec4 = self._make_reconciler(
+            server4,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        orig_files4 = rec4.client.list_pull_files_metadata
+        base_moved = {"done": False}
+
+        def advance_base_sha_once(repo: str, pr_number: int, **kw: Any) -> list[dict[str, Any]]:
+            files = orig_files4(repo, pr_number, **kw)
+            if pr_number == 301 and not base_moved["done"]:
+                base_moved["done"] = True
+                server4.set_pr(
+                    "acme/widget",
+                    301,
+                    head_sha=SHA_A,
+                    labels=("builder:codex",),
+                    base_ref="main",
+                    base_sha="2" * 40,
+                )
+                server4.files[("acme/widget", 301)] = [
+                    {
+                        "filename": ".github/workflows/ci.yml",
+                        "status": "modified",
+                        "additions": 1,
+                        "deletions": 0,
+                    }
+                ]
+            return files
+
+        rec4.client.list_pull_files_metadata = advance_base_sha_once  # type: ignore[method-assign]
+        res_301 = rec4.reconcile_pr("acme/widget", 301, source="poll")
+        self.assertEqual(res_301.status, "published")
+        self.assertEqual(res_301.verdict.state, "pending")
+        self.assertIn("protected_path_owner_approval_required", res_301.verdict.reasons)
+        self.assertEqual(server4.statuses[("acme/widget", SHA_A)][0]["state"], "pending")
 
     def test_poll_once_isolates_transient_token_exchange_502_while_revocation_still_halts(
         self,
