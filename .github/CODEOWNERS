@@ -1,0 +1,23 @@
+# Protected paths requiring explicit maintainer review.
+# See https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Ownership, repository configuration, and GitHub Actions workflows
+/.github/CODEOWNERS @codemower-ai/maintainers
+/.github/workflows/ @codemower-ai/maintainers
+/code-mower.yml @codemower-ai/maintainers
+
+# Shipped package source, gate/audit/policy/lineage core, and packaged templates
+/src/code_mower/ @codemower-ai/maintainers
+
+# Standalone workflow, audit, trailer, and gate-support tooling
+/tools/ @codemower-ai/maintainers
+
+# Architecture Decision Records
+/docs/adr-*.md @codemower-ai/maintainers
+
+# Packaging, manifests, release metadata, and CI/hygiene/release scripts
+/pyproject.toml @codemower-ai/maintainers
+/MANIFEST.in @codemower-ai/maintainers
+/release.yml @codemower-ai/maintainers
+/code-mower-package-manifest.json @codemower-ai/maintainers
+/scripts/ @codemower-ai/maintainers
