@@ -520,7 +520,7 @@ class ContractTests(unittest.TestCase):
             api = MemoryGitHub()
             mutate(api.source)
             with self.subTest(index=index), self.assertRaises(pub.Refused):
-                pub.publish(event_for(api.value), environment(), api, now=NOW)
+                pub.publish(event_for(api.value), environment(), api, now=NOW, sleep=lambda _: None)
             self.assertEqual(api.writes, [])
         # Even a correctly hashed fabricated PASS cannot reuse a BLOCKED seal.
         api = MemoryGitHub(artifact(verdict="BLOCKED"))
@@ -3246,6 +3246,77 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
         pub.validate_findings(
             [{"finding_id": "F1", "severity": "P2", "file": "src/a.py", "line": 1, "title": long_clean}]
         )
+
+
+class SealPropagationRetryTests(unittest.TestCase):
+    def _lagging_api(self, value, step_snapshots):
+        api = MemoryGitHub(value)
+        api.auto_publish = True
+        original_pages = api.pages
+        calls = {"jobs": 0}
+
+        def pages(path, key=None):
+            if path == f"/actions/runs/{value['source_run_id']}/attempts/{value['source_run_attempt']}/jobs":
+                idx = min(calls["jobs"], len(step_snapshots) - 1)
+                calls["jobs"] += 1
+                api.source["jobs"][0]["steps"] = deepcopy(step_snapshots[idx])
+            return original_pages(path, key)
+
+        api.pages = pages
+        return api, calls
+
+    def test_submit_value_recovers_from_transient_seal_propagation_lag(self):
+        value = artifact(created_at=int(time.time()))
+        seal = dict(name=pub.seal_name(value), status="completed", conclusion="success")
+        snapshots = [
+            [],
+            [dict(name=pub.seal_name(value), status="in_progress", conclusion=None)],
+            [seal],
+        ]
+        api, calls = self._lagging_api(value, snapshots)
+        sleeps = []
+
+        posted = pub.submit_value(value, io=api, sleep=sleeps.append)
+
+        self.assertEqual(posted["id"], 91)
+        # 3 attempts during submit_value seal check + 3 checks inside auto_publish.
+        self.assertEqual(calls["jobs"], 6)
+        self.assertEqual(sleeps, list(pub.SEAL_PROPAGATION_RETRY_DELAYS[:2]))
+
+    def test_verify_source_fails_closed_when_transient_lag_exhausts_retries(self):
+        value = artifact(created_at=int(time.time()))
+        api, calls = self._lagging_api(value, [[]])
+        sleeps = []
+
+        with self.assertRaises(pub.Refused) as ctx:
+            pub.verify_source(api, value, REPOSITORY, sleep=sleeps.append)
+
+        self.assertEqual(
+            pub.refusal_code(ctx.exception), "SOURCE_REVIEWER_SEAL_MISSING_OR_AMBIGUOUS"
+        )
+        self.assertEqual(calls["jobs"], len(pub.SEAL_PROPAGATION_RETRY_DELAYS) + 1)
+        self.assertEqual(sleeps, list(pub.SEAL_PROPAGATION_RETRY_DELAYS))
+
+    def test_verify_source_does_not_retry_permanent_mismatch_or_failure(self):
+        value = artifact(created_at=int(time.time()))
+        cases = (
+            ("wrong_digest", [dict(name=pub.SEAL_PREFIX + "0" * 64, status="completed", conclusion="success")], None),
+            ("failed_seal", [dict(name=pub.seal_name(value), status="completed", conclusion="failure")], None),
+            ("completed_job_no_seal", [], "completed"),
+        )
+        for label, steps, job_status in cases:
+            with self.subTest(label=label):
+                api, calls = self._lagging_api(value, [steps])
+                if job_status is not None:
+                    api.source["jobs"][0]["status"] = job_status
+                sleeps = []
+                with self.assertRaises(pub.Refused) as ctx:
+                    pub.verify_source(api, value, REPOSITORY, sleep=sleeps.append)
+                self.assertEqual(
+                    pub.refusal_code(ctx.exception), "SOURCE_REVIEWER_SEAL_MISSING_OR_AMBIGUOUS"
+                )
+                self.assertEqual(calls["jobs"], 1)
+                self.assertEqual(sleeps, [])
 
 
 if __name__ == "__main__":
