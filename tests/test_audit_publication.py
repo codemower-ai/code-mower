@@ -2644,11 +2644,14 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             self.assertLessEqual(len(raw_bytes), MAX_LOCAL_ARTIFACT_BYTES)
             loaded = pub.read_local(path)
             self.assertLessEqual(len(loaded["findings"]), MAX_ARTIFACT_FINDINGS)
+            self.assertEqual(loaded["findings_total"], 60)
             self.assertTrue(loaded.get("findings_truncated"))
             self.assertTrue(all("detail" not in item for item in loaded["findings"]))
             mcp_result = mcp_server.audit_verdict_get(REPO, 42, HEAD, "codex", cache_root=tmp)
             self.assertTrue(mcp_result["found"])
             self.assertEqual(mcp_result["verdict"], "BLOCKED")
+            self.assertEqual(mcp_result["finding_count"], 60)
+            self.assertTrue(mcp_result["findings_truncated"])
             self.assertEqual(len(mcp_result["findings"]), pub.MAX_FINDINGS)
 
         # 2. Near-ceiling comment_body (~1,018 KiB) trims/omits findings so total JSON stays <= 1 MiB.

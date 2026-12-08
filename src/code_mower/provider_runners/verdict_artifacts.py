@@ -254,6 +254,13 @@ def validate_audit_verdict_artifact_payload(payload: Any) -> dict[str, Any]:
             not isinstance(item, dict) for item in raw_findings
         ):
             raise ValueError("verdict artifact field findings must be a list of objects")
+    if "findings_total" in payload and payload.get("findings_total") is not None:
+        findings_total = payload.get("findings_total")
+        if isinstance(findings_total, bool) or not isinstance(findings_total, int) or findings_total < 0:
+            raise ValueError("verdict artifact field findings_total must be a non-negative integer")
+    if "findings_truncated" in payload and payload.get("findings_truncated") is not None:
+        if not isinstance(payload.get("findings_truncated"), bool):
+            raise ValueError("verdict artifact field findings_truncated must be a boolean")
     return payload
 
 
@@ -305,11 +312,13 @@ def write_audit_verdict_artifact(
         lane_for_id = lane_id[:-len("-audit")] if lane_id.endswith("-audit") else lane_id
         normalized_findings: list[dict[str, Any]] = []
         raw_count = 0
+        valid_mapping_count = 0
         truncated = False
         for idx, item in enumerate(findings, start=1):
             raw_count += 1
             if not isinstance(item, Mapping):
                 continue
+            valid_mapping_count += 1
             if len(normalized_findings) >= MAX_ARTIFACT_FINDINGS:
                 truncated = True
                 continue
@@ -335,8 +344,8 @@ def write_audit_verdict_artifact(
             normalized_findings.append(entry)
         if normalized_findings or raw_count == 0:
             payload["findings"] = normalized_findings
-            if truncated:
-                payload["findings_truncated"] = True
+            payload["findings_total"] = valid_mapping_count
+            payload["findings_truncated"] = truncated
 
     serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     size_budget = MAX_LOCAL_ARTIFACT_BYTES - ARTIFACT_STAGE_HEADROOM_BYTES
@@ -351,9 +360,10 @@ def write_audit_verdict_artifact(
                 payload.pop("findings", None)
                 payload["findings_truncated"] = True
             serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-        if len(serialized.encode("utf-8")) > size_budget:
+        if len(serialized.encode("utf-8")) > MAX_LOCAL_ARTIFACT_BYTES:
             payload.pop("findings", None)
             payload.pop("findings_truncated", None)
+            payload.pop("findings_total", None)
             serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
     try:

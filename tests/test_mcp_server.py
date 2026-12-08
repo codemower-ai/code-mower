@@ -379,6 +379,36 @@ class AuditVerdictGetLookupTests(unittest.TestCase):
             self.assertEqual(res["created_at"], "2026-10-01T10:00:00Z")
             self.assertEqual(res["findings"][0]["title"], "Real audit finding")
 
+    def test_preserves_findings_total_and_propagates_upstream_findings_truncated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "verdicts"
+            root.mkdir()
+            artifact_path = _write_fixture_artifact(
+                root,
+                lane_id="codex-audit",
+                verdict="BLOCKED",
+                findings=[
+                    {
+                        "finding_id": f"F{idx}",
+                        "severity": "P1",
+                        "file": f"src/mod_{idx}.py",
+                        "line": idx,
+                        "title": f"Truncated finding {idx}",
+                    }
+                    for idx in range(1, 6)
+                ],
+            )
+            data = json.loads(artifact_path.read_text(encoding="utf-8"))
+            data["findings_total"] = 60
+            data["findings_truncated"] = True
+            artifact_path.write_text(json.dumps(data), encoding="utf-8")
+
+            res = mcp_server.audit_verdict_get(REPO, 42, HEAD, "codex", cache_root=root)
+            self.assertTrue(res["found"])
+            self.assertEqual(len(res["findings"]), 5)
+            self.assertEqual(res["finding_count"], 60)
+            self.assertTrue(res["findings_truncated"])
+
     def test_invalid_inputs_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "verdicts"

@@ -417,6 +417,14 @@ def audit_verdict_get(
             "sanitized verdict findings failed validation",
         ) from None
 
+    raw_total = best_payload.get("findings_total")
+    artifact_findings_total = (
+        raw_total if type(raw_total) is int and 0 <= raw_total <= audit_publication.MAX_FINDING_LINE else 0
+    )
+    finding_count = max(total_findings, artifact_findings_total, len(sanitized_findings))
+    upstream_truncated = best_payload.get("findings_truncated") is True
+    findings_truncated = upstream_truncated or (len(sanitized_findings) < finding_count)
+
     duration = best_payload.get("duration_seconds")
     return {
         "schema": MCP_VERDICT_SCHEMA,
@@ -429,8 +437,8 @@ def audit_verdict_get(
         "verdict": str(best_payload.get("verdict") or "").upper(),
         "created_at": best_created_at,
         "duration_seconds": duration if isinstance(duration, (int, float)) and not isinstance(duration, bool) else None,
-        "finding_count": total_findings,
-        "findings_truncated": total_findings > len(sanitized_findings),
+        "finding_count": finding_count,
+        "findings_truncated": findings_truncated,
         "findings": sanitized_findings,
     }
 

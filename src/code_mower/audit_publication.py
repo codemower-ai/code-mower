@@ -431,6 +431,9 @@ def extract_sanitized_findings(artifact):
                 "title": sanitize_finding_title(item.get("title")),
             }
         )
+    raw_total = artifact.get("findings_total")
+    if type(raw_total) is int and 0 <= raw_total <= MAX_FINDING_LINE:
+        total_valid = max(total_valid, raw_total)
     return sanitized, total_valid
 
 
