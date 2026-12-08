@@ -81,7 +81,7 @@ AUDIT_FINDINGS_MARKER_RE = re.compile(
     r"<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->"
 )
 FINDING_COUNTS_HEADER_RE = re.compile(
-    r"^\s*Findings:\s*P0=(\d+),\s*P1=(\d+),\s*P2=(\d+),\s*P3=(\d+)\s*$",
+    r"^\s*Findings:\s*P0=(\d+),\s*P1=(\d+),\s*P2=(\d+),\s*P3=(\d+)(?:\s*\([^)\r\n]*\))?\s*$",
     flags=re.MULTILINE,
 )
 OMITTED_FINDINGS_RE = re.compile(

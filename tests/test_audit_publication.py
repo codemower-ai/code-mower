@@ -2882,6 +2882,29 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
         self.assertEqual(total, 1)
         self.assertTrue(truncated)
 
+        # Real provider-generated headers include a parenthetical blocker-policy suffix
+        # (both ASCII `->` from Claude and Unicode `→` from Codex).
+        for provider_header in (
+            "Findings: P0=0, P1=1, P2=0, P3=59 (blocker policy: any P0/P1/P2 -> BLOCKED)",
+            "Findings: P0=0, P1=1, P2=0, P3=59 (blocker policy: any P0/P1/P2 \u2192 BLOCKED)",
+        ):
+            with self.subTest(provider_header=provider_header):
+                provider_body = (
+                    "## Codex audit (merge-authority lane)\n\n"
+                    f"Head SHA: `{HEAD}`\n"
+                    f"{provider_header}\n\n"
+                    "Summary:\nProvider-rendered review.\n\n"
+                    "Findings:\n\n"
+                    "- [P1] Legacy blocker -- `src/f_1.py:1`\n\n"
+                    f"{pub.trailer(artifact('codex', verdict='BLOCKED'))}\n"
+                )
+                s2, total2, trunc2 = pub.extract_sanitized_findings_with_metadata(
+                    {"verdict": "BLOCKED", "comment_body": provider_body}
+                )
+                self.assertEqual(len(s2), 1)
+                self.assertEqual(total2, 60)
+                self.assertTrue(trunc2)
+
     def test_claude_blocked_artifact_recovers_findings_even_when_findings_field_empty_or_strings(self):
         from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact
 
