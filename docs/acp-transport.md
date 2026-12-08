@@ -45,18 +45,25 @@ newline-delimited JSON-RPC 2.0 over `stdio`:
   `reviewer`), `job_id`, and 40-character `expected_head_sha`. Reviewer runs
   never call `session/load` or `session/resume` on a builder conversation.
 - **Streaming and non-blocking callbacks (`session/prompt`, `session/update`,
-  `session/request_permission`):** Incoming agent-to-client requests run on
-  bounded concurrent tasks so permission callbacks never stall stdout framing.
-  The default permission policy (`default_permission_policy`) fails closed and
-  pauses for owner action (`AcpPermissionPausedError`) rather than blanket
-  auto-approving. Unsolicited `fs/*` or `terminal/*` client requests are
+  `session/request_permission`):** Each `AcpClient` permits at most one active
+  `prompt()` turn at a time (concurrent `prompt()` calls on the same client
+  fail closed with `AcpProtocolError` so per-turn permission and update state
+  cannot collide). Incoming agent-to-client requests run on bounded concurrent
+  tasks with a strict `max_pending_callbacks` cap (overflows return JSON-RPC
+  error `-32001`) so permission callbacks never stall stdout framing or grow
+  unboundedly. The default permission policy (`default_permission_policy`) fails
+  closed and pauses for owner action (`AcpPermissionPausedError`) rather than
+  blanket auto-approving. Unsolicited `fs/*` or `terminal/*` client requests are
   rejected unless explicitly authorized by the execution layer.
 - **Strict bounds and cleanup (`session/cancel`, `session/close`):** Enforces
   incremental `max_frame_bytes`, bounded `max_update_queue`, bounded
-  `max_stderr_bytes`, and startup/run/cancel/kill timeouts. Cancellation sends
+  `max_stderr_bytes`, and startup/run/cancel/kill timeouts across both stdin
+  writes/drains and update-consumer draining. Cancellation sends
   `session/cancel`, waits up to `cancel_timeout_s` for quiescence, and
   escalates to full POSIX process-group termination (`SIGTERM` -> grace ->
-  `SIGKILL`) so no child or grandchild processes leak. Uncertain mutations set
+  `SIGKILL`) so no child or grandchild processes leak. Any interrupted builder
+  prompt or uncertain mutation (including mid-prompt disconnects, protocol
+  errors, timeouts, or non-quiesced cancellations) sets
   `uncertain_mutation=True` and `reconciliation_required=True` so Code Mower
   reconciles state instead of blindly replaying.
 - **Runtime error vs. review verdict separation:** Every `AcpPromptResult` and

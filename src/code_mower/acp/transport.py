@@ -188,9 +188,15 @@ class JsonRpcStdioTransport:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
         self._pending[req_id] = future
+        deadline = time.monotonic() + timeout_s
         try:
-            await self._write_frame(payload)
-            return await asyncio.wait_for(future, timeout=timeout_s)
+            await self._write_frame(
+                payload,
+                timeout_s=max(0.0, deadline - time.monotonic()),
+                stage=stage,
+            )
+            remaining = max(0.0, deadline - time.monotonic())
+            return await asyncio.wait_for(future, timeout=remaining)
         except TimeoutError as exc:
             self._pending.pop(req_id, None)
             raise AcpTimeoutError(
@@ -206,6 +212,9 @@ class JsonRpcStdioTransport:
         self,
         method: str,
         params: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+        stage: str = "cancel",
     ) -> None:
         if self._closed or self._proc is None or self._proc.stdin is None:
             return
@@ -215,9 +224,16 @@ class JsonRpcStdioTransport:
         }
         if params is not None:
             payload["params"] = params
-        await self._write_frame(payload)
+        effective_timeout = self._limits.cancel_timeout_s if timeout_s is None else timeout_s
+        await self._write_frame(payload, timeout_s=effective_timeout, stage=stage)
 
-    async def _write_frame(self, payload: Mapping[str, Any]) -> None:
+    async def _write_frame(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        timeout_s: float | None = None,
+        stage: str = "write",
+    ) -> None:
         raw = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode(
             "utf-8"
         )
@@ -227,16 +243,43 @@ class JsonRpcStdioTransport:
             )
         if self._proc is None or self._proc.stdin is None:
             raise AcpTransportError("ACP stdin pipe is unavailable")
-        async with self._write_lock:
-            if self._proc.stdin.is_closing():
+
+        deadline = None if timeout_s is None else (time.monotonic() + timeout_s)
+        acquired = False
+        try:
+            if deadline is None:
+                await self._write_lock.acquire()
+            else:
+                await asyncio.wait_for(
+                    self._write_lock.acquire(),
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
+            acquired = True
+            if self._proc is None or self._proc.stdin is None or self._proc.stdin.is_closing():
                 raise AcpTransportError("ACP stdin pipe is closed")
-            try:
-                self._proc.stdin.write(raw)
-                await self._proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-                err = AcpTransportError(f"Failed writing to ACP agent stdin: {exc}")
-                self._fail_pending(err)
-                raise err from exc
+            self._proc.stdin.write(raw)
+            drain_coro = self._proc.stdin.drain()
+            if deadline is None:
+                await drain_coro
+            else:
+                await asyncio.wait_for(
+                    drain_coro,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
+        except TimeoutError as exc:
+            assert timeout_s is not None
+            raise AcpTimeoutError(
+                f"Timed out writing ACP frame to agent stdin after {timeout_s}s",
+                stage=stage,
+                timeout_s=timeout_s,
+            ) from exc
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            err = AcpTransportError(f"Failed writing to ACP agent stdin: {exc}")
+            self._fail_pending(err)
+            raise err from exc
+        finally:
+            if acquired:
+                self._write_lock.release()
 
     async def _read_next_frame(self) -> bytes | None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -306,7 +349,7 @@ class JsonRpcStdioTransport:
                     raise AcpProtocolError(
                         "Invalid JSON-RPC 2.0 envelope from ACP agent"
                     )
-                self._dispatch_message(message)
+                await self._dispatch_message(message)
         except asyncio.CancelledError:
             raise
         except AcpError as exc:
@@ -329,7 +372,7 @@ class JsonRpcStdioTransport:
                 )
                 self._fail_pending(err)
 
-    def _dispatch_message(self, message: dict[str, Any]) -> None:
+    async def _dispatch_message(self, message: dict[str, Any]) -> None:
         has_method = "method" in message
         has_id = "id" in message
 
@@ -342,6 +385,25 @@ class JsonRpcStdioTransport:
                 params = {}
             if not isinstance(params, dict):
                 raise AcpProtocolError(f"Incoming request {method!r} params must be an object")
+            if len(self._callback_tasks) >= self._limits.max_pending_callbacks:
+                overflow_response: dict[str, Any] = {
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "error": {
+                        "code": -32001,
+                        "message": (
+                            "ACP client pending callback capacity exceeded "
+                            f"({self._limits.max_pending_callbacks})"
+                        ),
+                    },
+                }
+                if not self._closed and not self._closing:
+                    await self._write_frame(
+                        overflow_response,
+                        timeout_s=min(2.0, self._limits.cancel_timeout_s),
+                        stage="callback_overflow_response",
+                    )
+                return
             task = asyncio.create_task(
                 self._handle_incoming_request(message["id"], method, params),
                 name=f"acp-cb-{method}",
@@ -443,7 +505,11 @@ class JsonRpcStdioTransport:
                 }
             if not self._closed and not self._closing:
                 try:
-                    await self._write_frame(response)
+                    await self._write_frame(
+                        response,
+                        timeout_s=min(2.0, self._limits.cancel_timeout_s),
+                        stage="callback_response",
+                    )
                 except AcpError:
                     pass
 

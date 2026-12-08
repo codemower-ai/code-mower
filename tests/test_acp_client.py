@@ -392,6 +392,179 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Path(recorded["env_subset"]["HOME"]), custom_home.resolve())
         self.assertTrue(custom_home.is_dir())
 
+    async def test_request_and_cancel_stdin_drain_timeouts_terminate_hung_process(self) -> None:
+        limits = AcpClientLimits(
+            startup_timeout_s=0.3,
+            run_timeout_s=0.25,
+            cancel_timeout_s=0.15,
+            kill_grace_s=0.2,
+        )
+        client = AcpClient(
+            _make_descriptor("valid"),
+            self._binding("builder"),
+            limits=limits,
+        )
+        await client.start()
+        session_id = await client.new_session()
+        assert client._transport is not None
+        assert client._transport._proc is not None
+        assert client._transport._proc.stdin is not None
+        pid = client.pid
+        assert pid is not None
+
+        async def _wedged_drain() -> None:
+            await asyncio.sleep(30.0)
+
+        try:
+            with mock.patch.object(
+                client._transport._proc.stdin, "drain", side_effect=_wedged_drain
+            ):
+                # Direct request write timeout must fail within timeout_s instead of hanging.
+                with self.assertRaises(AcpTimeoutError) as req_ctx:
+                    await client._transport.send_request(
+                        "session/new",
+                        {"cwd": str(self.checkout), "mcpServers": []},
+                        timeout_s=0.15,
+                        stage="session_new",
+                    )
+                self.assertEqual(req_ctx.exception.stage, "session_new")
+
+                # Prompt + cancel on wedged stdin must time out and force-kill the child.
+                with self.assertRaises(AcpTimeoutError) as prompt_ctx:
+                    await client.prompt(session_id, "build with wedged stdin")
+                self.assertEqual(prompt_ctx.exception.stage, "prompt")
+                self.assertTrue(prompt_ctx.exception.uncertain_mutation)
+                self.assertTrue(prompt_ctx.exception.reconciliation_required)
+        finally:
+            await client.close()
+
+        self.assertFalse(_pid_is_alive(pid))
+
+    async def test_update_consumer_draining_is_bounded_by_run_deadline(self) -> None:
+        limits = AcpClientLimits(run_timeout_s=0.25, cancel_timeout_s=0.2, kill_grace_s=0.2)
+        client = AcpClient(
+            _make_descriptor("flood_updates", update_count=10),
+            self._binding("builder"),
+            limits=limits,
+        )
+
+        async def _very_slow_consumer(_ev) -> None:
+            await asyncio.sleep(0.5)
+
+        with self.assertRaises(AcpTimeoutError) as ctx:
+            await client.run_once("slow consumer", on_update=_very_slow_consumer)
+        self.assertEqual(ctx.exception.stage, "prompt")
+        self.assertEqual(ctx.exception.detail.get("phase"), "update_consumer")
+        self.assertTrue(ctx.exception.uncertain_mutation)
+        self.assertTrue(ctx.exception.reconciliation_required)
+        assert client.pid is not None
+        self.assertFalse(_pid_is_alive(client.pid))
+
+    async def test_interrupted_builder_prompts_mark_reconciliation_preserving_error_type(
+        self,
+    ) -> None:
+        # 1) Mid-prompt disconnect preserves AcpTransportError and flags reconciliation.
+        client_disc = AcpClient(
+            _make_descriptor("disconnect_mid_prompt"),
+            self._binding("builder"),
+        )
+        with self.assertRaises(AcpTransportError) as disc_ctx:
+            await client_disc.run_once("edit repo")
+        self.assertEqual(disc_ctx.exception.code, "acp_unexpected_disconnect")
+        self.assertTrue(disc_ctx.exception.uncertain_mutation)
+        self.assertTrue(disc_ctx.exception.reconciliation_required)
+        self.assertTrue(disc_ctx.exception.to_runtime_record()["reconciliation_required"])
+
+        # 2) Mid-prompt protocol error preserves AcpProtocolError and flags reconciliation.
+        client_proto = AcpClient(
+            _make_descriptor("malformed_mid_prompt"),
+            self._binding("builder"),
+        )
+        with self.assertRaises(AcpProtocolError) as proto_ctx:
+            await client_proto.run_once("edit repo")
+        self.assertTrue(proto_ctx.exception.uncertain_mutation)
+        self.assertTrue(proto_ctx.exception.reconciliation_required)
+
+        # 3) Reviewer auth rejection with zero tool activity stays clean (no uncertain mutation).
+        client_auth = AcpClient(
+            _make_descriptor("auth_required_prompt"),
+            self._binding("reviewer"),
+        )
+        with self.assertRaises(AcpAuthRequiredError) as auth_ctx:
+            await client_auth.run_once("review repo")
+        self.assertFalse(auth_ctx.exception.uncertain_mutation)
+        self.assertFalse(auth_ctx.exception.reconciliation_required)
+
+    async def test_pending_callback_capacity_is_strictly_bounded(self) -> None:
+        transcript = self.root / "burst_callbacks.json"
+        descriptor = _make_descriptor("burst_callbacks", transcript=transcript)
+        limits = AcpClientLimits(
+            max_concurrent_callbacks=1,
+            max_pending_callbacks=2,
+            run_timeout_s=10.0,
+        )
+        active = 0
+        max_seen_pending = 0
+        client = AcpClient(
+            descriptor,
+            self._binding("reviewer"),
+            limits=limits,
+        )
+
+        async def _slow_deny(req: AcpPermissionRequest) -> AcpPermissionDecision:
+            nonlocal active, max_seen_pending
+            active += 1
+            assert client._transport is not None
+            max_seen_pending = max(max_seen_pending, len(client._transport._callback_tasks))
+            try:
+                await asyncio.sleep(0.15)
+                return reviewer_deny_all_policy(req)
+            finally:
+                active -= 1
+
+        client._permission_policy = _slow_deny
+        result = await client.run_once("burst test")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(result.output_text, "burst-complete")
+        self.assertLessEqual(max_seen_pending, 2)
+
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        responses = recorded["permission_responses"]
+        self.assertEqual(len(responses), 6)
+        overflow_errors = [
+            resp for resp in responses
+            if isinstance(resp, dict)
+            and isinstance(resp.get("error"), dict)
+            and resp["error"].get("code") == -32001
+        ]
+        self.assertGreaterEqual(len(overflow_errors), 4)
+
+    async def test_concurrent_prompts_on_same_client_are_rejected(self) -> None:
+        client = AcpClient(
+            _make_descriptor("cancel_quiesce"),
+            self._binding("reviewer"),
+            limits=AcpClientLimits(cancel_timeout_s=2.0),
+        )
+        await client.start()
+        session_id = await client.new_session()
+        cancel_event = asyncio.Event()
+        first_task = asyncio.create_task(
+            client.prompt(session_id, "first prompt", cancel_event=cancel_event)
+        )
+        try:
+            await asyncio.sleep(0.05)
+            with self.assertRaisesRegex(AcpProtocolError, "only one active prompt"):
+                await client.prompt(session_id, "overlapping prompt")
+            cancel_event.set()
+            with self.assertRaises(AcpCancelledError) as cancel_ctx:
+                await first_task
+            self.assertTrue(cancel_ctx.exception.quiesced)
+        finally:
+            if not first_task.done():
+                cancel_event.set()
+                await asyncio.gather(first_task, return_exceptions=True)
+            await client.close()
+
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
         for mode in ("malformed_json", "invalid_envelope"):
             with self.subTest(mode=mode):

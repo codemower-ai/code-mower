@@ -233,6 +233,50 @@ class FakeAcpAgent:
             time.sleep(0.05)
             os._exit(2)
 
+        if self.mode == "malformed_mid_prompt":
+            self.send_update(
+                session_id,
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "started-edit"},
+                },
+            )
+            self.send_raw("{broken json mid prompt\n")
+            return
+
+        if self.mode == "burst_callbacks":
+            req_ids: list[int] = []
+            for idx in range(6):
+                cid, _evt = self.call_client(
+                    "session/request_permission",
+                    {
+                        "sessionId": session_id,
+                        "toolCall": {
+                            "toolCallId": f"tc-burst-{idx}",
+                            "title": f"Burst edit {idx}",
+                            "kind": "edit",
+                        },
+                        "options": [
+                            {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                        ],
+                    },
+                )
+                req_ids.append(cid)
+            for cid in req_ids:
+                resp = self.wait_client_response(cid, timeout=5.0)
+                self.transcript["permission_responses"].append(resp)
+            self.save_transcript()
+            self.send_update(
+                session_id,
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "burst-complete"},
+                },
+            )
+            self.send_result(req_id, {"stopReason": "end_turn"})
+            return
+
         if self.mode == "interleaved_permission":
             self.send_update(
                 session_id,

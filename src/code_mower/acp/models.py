@@ -22,6 +22,7 @@ DEFAULT_RUN_TIMEOUT_S = 300.0
 DEFAULT_CANCEL_TIMEOUT_S = 5.0
 DEFAULT_KILL_GRACE_S = 2.0
 DEFAULT_MAX_CONCURRENT_CALLBACKS = 16
+DEFAULT_MAX_PENDING_CALLBACKS = 32
 
 VALID_ROLES = frozenset({"builder", "reviewer"})
 VALID_QUEUE_OVERFLOW_POLICIES = frozenset({"fail", "drop_oldest"})
@@ -134,6 +135,7 @@ class AcpClientLimits:
     cancel_timeout_s: float = DEFAULT_CANCEL_TIMEOUT_S
     kill_grace_s: float = DEFAULT_KILL_GRACE_S
     max_concurrent_callbacks: int = DEFAULT_MAX_CONCURRENT_CALLBACKS
+    max_pending_callbacks: int = DEFAULT_MAX_PENDING_CALLBACKS
     queue_overflow_policy: str = "fail"
 
     def __post_init__(self) -> None:
@@ -142,6 +144,7 @@ class AcpClientLimits:
             "max_update_queue",
             "max_stderr_bytes",
             "max_concurrent_callbacks",
+            "max_pending_callbacks",
         ):
             value = getattr(self, attr)
             if type(value) is not int or value <= 0:

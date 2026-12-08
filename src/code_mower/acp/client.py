@@ -144,6 +144,7 @@ class AcpClient:
         self._permission_events: list[dict[str, Any]] = []
         self._observed_tool_activity = False
         self._observed_approved_permission = False
+        self._prompt_in_flight = False
         self._closed = False
 
     @property
@@ -312,7 +313,12 @@ class AcpClient:
 
         if self._transport is None or not self._transport.is_running:
             return
-        await self._transport.send_notification("session/cancel", {"sessionId": session_id})
+        await self._transport.send_notification(
+            "session/cancel",
+            {"sessionId": session_id},
+            timeout_s=self.limits.cancel_timeout_s,
+            stage="cancel",
+        )
 
     async def close_session(self, session_id: str) -> None:
         """Close `session_id` via `session/close` when advertised by the agent."""
@@ -350,12 +356,18 @@ class AcpClient:
 
         if self._transport is None or self._negotiated is None:
             raise AcpTransportError("ACP client must be started before prompting")
+        if self._prompt_in_flight:
+            raise AcpProtocolError(
+                "AcpClient allows only one active prompt() at a time; "
+                "wait for the in-flight prompt to settle or open a separate AcpClient"
+            )
 
         blocks = _normalize_prompt_blocks(prompt)
         effective_timeout = self.limits.run_timeout_s if timeout_s is None else float(timeout_s)
         if effective_timeout <= 0:
             raise AcpConfigError("timeout_s must be positive")
 
+        self._prompt_in_flight = True
         self._pause_trigger.clear()
         self._pause_error = None
         self._permission_events = []
@@ -390,6 +402,7 @@ class AcpClient:
                 consumer_error.append(exc)
 
         started_at = time.monotonic()
+        deadline = started_at + effective_timeout
         consumer_task = asyncio.create_task(_consume_updates(), name="acp-update-consumer")
         rpc_task = asyncio.create_task(
             self._transport.send_request(
@@ -484,6 +497,9 @@ class AcpClient:
                     uncertain_mutation=uncertain,
                     reconciliation_required=uncertain,
                 ) from exc
+            except AcpError as exc:
+                self._mark_reconciliation_if_uncertain(exc)
+                raise
 
             if self._pause_error is not None:
                 paused = self._pause_error
@@ -501,20 +517,45 @@ class AcpClient:
                 )
 
             consumer_stop.set()
-            await consumer_task
+            remaining_drain = max(0.0, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(consumer_task, timeout=remaining_drain)
+            except TimeoutError as exc:
+                consumer_task.cancel()
+                quiesced, forced_kill = await self._cancel_and_quiesce(session_id, None)
+                uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+                raise AcpTimeoutError(
+                    f"ACP update consumer exceeded run deadline ({effective_timeout}s)",
+                    stage="prompt",
+                    timeout_s=effective_timeout,
+                    detail={
+                        "quiesced": quiesced,
+                        "forced_kill": forced_kill,
+                        "phase": "update_consumer",
+                    },
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                ) from exc
 
             if self._queue_error is not None:
+                self._mark_reconciliation_if_uncertain(self._queue_error)
                 raise self._queue_error
             if consumer_error:
-                raise AcpTransportError(
+                err = AcpTransportError(
                     f"ACP update consumer callback failed: {consumer_error[0]}"
-                ) from consumer_error[0]
+                )
+                self._mark_reconciliation_if_uncertain(err)
+                raise err from consumer_error[0]
 
             if not isinstance(response, Mapping):
-                raise AcpProtocolError("ACP session/prompt response must be a JSON object")
+                err = AcpProtocolError("ACP session/prompt response must be a JSON object")
+                self._mark_reconciliation_if_uncertain(err)
+                raise err
             stop_reason = response.get("stopReason")
             if not isinstance(stop_reason, str) or not stop_reason.strip():
-                raise AcpProtocolError("ACP session/prompt response missing stopReason")
+                err = AcpProtocolError("ACP session/prompt response missing stopReason")
+                self._mark_reconciliation_if_uncertain(err)
+                raise err
             stop_reason = stop_reason.strip()
 
             text_parts = [_extract_chunk_text(ev.payload) for ev in collected]
@@ -562,6 +603,7 @@ class AcpClient:
                 reconciliation_required=uncertain,
             ) from None
         finally:
+            self._prompt_in_flight = False
             consumer_stop.set()
             for task in (pause_task, cancel_task):
                 if task is not None and not task.done():
@@ -574,6 +616,17 @@ class AcpClient:
                 *(t for t in (pause_task, cancel_task, rpc_task, consumer_task) if t is not None),
                 return_exceptions=True,
             )
+
+    def _mark_reconciliation_if_uncertain(self, exc: AcpError) -> None:
+        """Mark failed in-flight mutation-capable prompts for reconciliation."""
+
+        if (
+            self.binding.role == "builder"
+            or self._observed_approved_permission
+            or self._observed_tool_activity
+        ):
+            exc.uncertain_mutation = True
+            exc.reconciliation_required = True
 
     def _compute_uncertain_mutation(self, *, quiesced: bool) -> bool:
         return bool(
@@ -594,13 +647,14 @@ class AcpClient:
             await self._transport.wait_inflight_callbacks(
                 timeout_s=min(0.5, self.limits.cancel_timeout_s)
             )
+        cancel_sent = True
         try:
             await self.cancel(session_id)
         except AcpError:
-            pass
+            cancel_sent = False
 
         quiesced = False
-        if rpc_task is not None:
+        if rpc_task is not None and cancel_sent:
             if rpc_task.done():
                 quiesced = True
             else:
