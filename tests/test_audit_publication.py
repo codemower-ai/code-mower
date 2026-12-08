@@ -2080,6 +2080,11 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             )
             self.assertFalse(pub.read_publication_include_structured_findings(cfg_cap_false))
 
+            for scalar in ("None", "null", "~", "{}"):
+                cfg_null = Path(tmp) / f"null_{scalar.replace('{', 'b').replace('}', 'b')}.yml"
+                cfg_null.write_text(f"version: 1\npublication: {scalar}\n", encoding="utf-8")
+                self.assertFalse(pub.read_publication_include_structured_findings(cfg_null))
+
             # Duplicate include_structured_findings keys or duplicate publication blocks fail closed.
             cfg_dup_key = Path(tmp) / "dup_key.yml"
             cfg_dup_key.write_text(
@@ -2547,6 +2552,147 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
         rendered = pub.render(projected, run_for(projected), 91)
         self.assertIn("| F1 | P1 | `src/webhook.py` | 42 |", rendered)
         self.assertNotIn("Sanitized findings summary (public repository opt-in): none.", rendered)
+
+    def test_submit_verifies_default_branch_policy_before_transmitting_findings(self):
+        import base64
+
+        now_ts = int(time.time())
+        local = self._local_blocked(
+            lane="claude",
+            findings=[
+                {
+                    "finding_id": "F1",
+                    "severity": "P1",
+                    "file": "src/webhook.py",
+                    "line": 42,
+                    "title": "Blocked finding must not leak on local-only opt-in",
+                }
+            ],
+        )
+        local["created_at"] = datetime_text(now_ts)
+        meta_value = pub.project_local(local, self.PUBLIC_REPO, lane="claude", now=now_ts)
+        rich_value = pub.project_local(
+            local,
+            self.PUBLIC_REPO,
+            lane="claude",
+            now=now_ts,
+            include_structured_findings=True,
+        )
+
+        class DefaultBranchGitHub(MemoryGitHub):
+            def __init__(self, value, default_branch_yaml):
+                super().__init__(value)
+                self.repository = deepcopy(StructuredFindingsPublicationTests.PUBLIC_REPO)
+                self.default_branch_yaml = default_branch_yaml
+
+            def request(self, path, *, method="GET", body=None):
+                if method == "GET" and path == "/contents/code-mower.yml?ref=main":
+                    if self.default_branch_yaml is None:
+                        raise HTTPError(
+                            "https://api.github.com/contents/code-mower.yml",
+                            404,
+                            "Not Found",
+                            {},
+                            BytesIO(b"{}"),
+                        )
+                    encoded = base64.b64encode(
+                        self.default_branch_yaml.encode("utf-8")
+                    ).decode("ascii")
+                    return {
+                        "type": "file",
+                        "encoding": "base64",
+                        "size": len(self.default_branch_yaml.encode("utf-8")),
+                        "content": encoded,
+                    }
+                return super().request(path, method=method, body=body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_cfg = root / "code-mower.yml"
+            local_cfg.write_text(
+                "version: 1\npublication:\n  include_structured_findings: true\n",
+                encoding="utf-8",
+            )
+            artifact_path = root / "verdict.json"
+            artifact_path.write_text(json.dumps(local), encoding="utf-8")
+            env = {"CODE_MOWER_PUBLICATION_CONFIG": str(local_cfg)}
+
+            # 1. Local checkout says true, but default branch has false or 404 -> fails closed
+            #    to metadata-only (zero findings transmitted on /dispatches).
+            for remote_yaml in (
+                "version: 1\npublication:\n  include_structured_findings: false\n",
+                None,
+            ):
+                with self.subTest(remote_yaml=remote_yaml):
+                    api = DefaultBranchGitHub(meta_value, remote_yaml)
+                    api.auto_publish = True
+                    posted = pub.submit(
+                        artifact_path,
+                        token="fixture",
+                        lane="claude",
+                        io=api,
+                        env=env,
+                        sleep=lambda _: None,
+                    )
+                    outbound = next(w[2] for w in api.writes if w[1] == "/dispatches")
+                    dispatched = json.loads(outbound["client_payload"]["artifact"])
+                    self.assertNotIn("findings", dispatched)
+                    self.assertNotIn("Blocked finding", json.dumps(outbound))
+                    self.assertIn("Review details remain in the local audit artifact.", posted["body"])
+
+            # 2. Explicit include_structured_findings=True refuses when default branch is disabled.
+            api_refuse = DefaultBranchGitHub(rich_value, "version: 1\npublication: None\n")
+            with self.assertRaises(pub.Refused) as ctx:
+                pub.submit(
+                    artifact_path,
+                    token="fixture",
+                    lane="claude",
+                    io=api_refuse,
+                    env=env,
+                    include_structured_findings=True,
+                    sleep=lambda _: None,
+                )
+            self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
+            self.assertEqual(api_refuse.writes, [])
+
+            # 3. When default branch ALSO enables include_structured_findings on verified public repo,
+            #    sanitized findings are dispatched and sealed cleanly.
+            api_ok = DefaultBranchGitHub(
+                rich_value,
+                "version: 1\npublication:\n  include_structured_findings: true\n",
+            )
+            api_ok.auto_publish = False
+
+            def _auto_dispatch(path, *, method="GET", body=None):
+                if method == "POST" and path == "/dispatches":
+                    api_ok.writes.append((method, path, body))
+                    pub.publish(
+                        {
+                            "action": pub.EVENT,
+                            "repository": api_ok.repository,
+                            "client_payload": body["client_payload"],
+                        },
+                        environment() | env,
+                        api_ok,
+                        now=now_ts,
+                    )
+                    api_ok.run.update(status="completed", conclusion="success")
+                    return None
+                return DefaultBranchGitHub.request(api_ok, path, method=method, body=body)
+
+            with patch.object(api_ok, "request", side_effect=_auto_dispatch):
+                posted_ok = pub.submit(
+                    artifact_path,
+                    token="fixture",
+                    lane="claude",
+                    io=api_ok,
+                    env=env,
+                    sleep=lambda _: None,
+                )
+            outbound_ok = next(w[2] for w in api_ok.writes if w[1] == "/dispatches")
+            dispatched_ok = json.loads(outbound_ok["client_payload"]["artifact"])
+            self.assertEqual(len(dispatched_ok["findings"]), 1)
+            self.assertIn("| F1 | P1 | `src/webhook.py` | 42 |", posted_ok["body"])
 
 
 if __name__ == "__main__":

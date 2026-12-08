@@ -397,6 +397,12 @@ def audit_verdict_get(
             "lane": canonical_lane,
         }
 
+    if "CODE_MOWER_CONTEXT_REVIEW:" in str(best_payload.get("comment_body") or ""):
+        raise VerdictLookupError(
+            "CONTEXT_BOUND_ARTIFACT",
+            "context-bound verdict artifacts require the authorized context path",
+        )
+
     sanitized_findings, total_findings = audit_publication.extract_sanitized_findings(best_payload)
     try:
         audit_publication.validate_findings(sanitized_findings)

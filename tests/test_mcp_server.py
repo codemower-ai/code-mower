@@ -288,6 +288,49 @@ class AuditVerdictGetLookupTests(unittest.TestCase):
             self.assertEqual(res["findings"][0]["finding_id"], "F1")
             self.assertNotIn(secret_id, json.dumps(res))
 
+    def test_refuses_context_bound_verdict_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "verdicts"
+            root.mkdir()
+            _write_fixture_artifact(
+                root,
+                lane_id="claude-audit",
+                verdict="PASS",
+                findings=None,
+                comment_body=(
+                    "## Claude audit (merge-authority lane)\n\n"
+                    f"Head SHA: `{HEAD}`\n"
+                    "Verdict: PASS\n"
+                    '<!-- CODE_MOWER_CONTEXT_REVIEW: {"schema":"code_mower.contextReview.v1","required":true} -->\n'
+                    "<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->\n"
+                ),
+            )
+            with self.assertRaises(mcp_server.VerdictLookupError) as ctx:
+                mcp_server.audit_verdict_get(REPO, 42, HEAD, "claude", cache_root=root)
+            self.assertEqual(ctx.exception.code, "CONTEXT_BOUND_ARTIFACT")
+
+            server = mcp_server.ReadOnlyMcpServer(cache_root=root)
+            resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "audit_verdict_get",
+                        "arguments": {
+                            "repo": REPO,
+                            "pr": 42,
+                            "head_sha": HEAD,
+                            "lane": "claude",
+                        },
+                    },
+                }
+            )
+            assert resp is not None
+            self.assertTrue(resp["result"]["isError"])
+            payload = json.loads(resp["result"]["content"][0]["text"])
+            self.assertEqual(payload["error"], "CONTEXT_BOUND_ARTIFACT")
+
     def test_invalid_inputs_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "verdicts"

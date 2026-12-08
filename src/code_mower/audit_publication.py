@@ -10,6 +10,7 @@ no PR checkout, installed package, or submitted Python participates in trust.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -456,19 +458,8 @@ def _strip_yaml_comment(line):
     return line
 
 
-def read_publication_include_structured_findings(config_path):
-    """Read publication.include_structured_findings from a trusted code-mower.yml."""
-    path = Path(config_path)
-    if not path.exists():
-        return False
-    require(path.is_file() and not path.is_symlink(), "invalid publication config")
-    with path.open("rb") as stream:
-        raw = stream.read(MAX_CONFIG_BYTES + 1)
-    require(len(raw) <= MAX_CONFIG_BYTES, "invalid publication config")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise Refused("invalid publication config") from None
+def parse_publication_include_structured_findings(text):
+    """Parse publication.include_structured_findings from code-mower.yml text."""
     in_publication = False
     publication_indent = None
     publication_blocks = 0
@@ -490,7 +481,7 @@ def read_publication_include_structured_findings(config_path):
                 publication_blocks += 1
                 require(publication_blocks == 1, "invalid publication config")
                 rest = stripped.split(":", 1)[1].strip()
-                require(rest in {"{}", "null", "~"}, "invalid publication config")
+                require(rest in {"{}", "null", "None", "~"}, "invalid publication config")
                 in_publication = False
                 publication_indent = None
             else:
@@ -514,6 +505,52 @@ def read_publication_include_structured_findings(config_path):
                     raise Refused("invalid publication config")
                 seen_flag = True
     return flag_value
+
+
+def read_publication_include_structured_findings(config_path):
+    """Read publication.include_structured_findings from a trusted code-mower.yml."""
+    path = Path(config_path)
+    if not path.exists():
+        return False
+    require(path.is_file() and not path.is_symlink(), "invalid publication config")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_CONFIG_BYTES + 1)
+    require(len(raw) <= MAX_CONFIG_BYTES, "invalid publication config")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("invalid publication config") from None
+    return parse_publication_include_structured_findings(text)
+
+
+def _default_branch_include_structured_findings(io, repository):
+    """Verify publication.include_structured_findings from the repo's default branch."""
+    default_branch = repository.get("default_branch")
+    if not isinstance(default_branch, str) or not default_branch:
+        return False
+    ref = urllib.parse.quote(default_branch, safe="")
+    try:
+        entry = io.request(f"/contents/code-mower.yml?ref={ref}")
+    except (urllib.error.URLError, Refused, OSError, KeyError, TypeError, ValueError):
+        return False
+    if (
+        not isinstance(entry, dict)
+        or entry.get("type") != "file"
+        or entry.get("encoding") != "base64"
+        or not isinstance(entry.get("content"), str)
+    ):
+        return False
+    size = entry.get("size")
+    if type(size) is int and size > MAX_CONFIG_BYTES:
+        return False
+    try:
+        raw = base64.b64decode(entry["content"].encode("ascii"), validate=False)
+        if len(raw) > MAX_CONFIG_BYTES:
+            return False
+        text = raw.decode("utf-8")
+        return parse_publication_include_structured_findings(text)
+    except (ValueError, UnicodeDecodeError, Refused):
+        return False
 
 
 def resolve_include_structured_findings(env, *, include_structured_findings=None):
@@ -1117,9 +1154,16 @@ def submit(
     artifact = read_local(path)
     io = io or GitHub(artifact.get("repo"), token)
     repository = io.request("")
-    include_findings = resolve_include_structured_findings(
+    requested_findings = resolve_include_structured_findings(
         env, include_structured_findings=include_structured_findings
     )
+    if requested_findings:
+        default_branch_enabled = _default_branch_include_structured_findings(io, repository)
+        if include_structured_findings is True:
+            require(default_branch_enabled, "structured findings not enabled")
+        include_findings = default_branch_enabled
+    else:
+        include_findings = False
     value = project_local(
         artifact,
         repository,
