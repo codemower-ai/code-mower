@@ -411,6 +411,7 @@ class AcpClient:
         pause_task: asyncio.Task[bool] | None = None
         cancel_task: asyncio.Task[bool] | None = None
         prompt_succeeded = False
+        propagating_error: AcpError | None = None
 
         try:
             self._clear_update_queue()
@@ -563,7 +564,7 @@ class AcpClient:
 
             consumer_stop.set()
             remaining_drain = max(0.0, deadline - time.monotonic())
-            drain_wait: set[asyncio.Task[Any]] = {consumer_task}
+            drain_wait: set[asyncio.Task[Any]] = {consumer_task, pause_task}
             if cancel_task is not None:
                 drain_wait.add(cancel_task)
             drain_done, _drain_pending = await asyncio.wait(
@@ -571,6 +572,21 @@ class AcpClient:
                 timeout=remaining_drain,
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if pause_task in drain_done and turn.pause_error is not None:
+                consumer_task.cancel()
+                paused = turn.pause_error
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=True)
+                raise AcpPermissionPausedError(
+                    str(paused),
+                    session_id=paused.session_id,
+                    tool_call=paused.tool_call,
+                    options=paused.options,
+                    reason=paused.reason,
+                    quiesced=True,
+                    forced_kill=False,
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                )
             if cancel_task is not None and cancel_task in drain_done:
                 consumer_task.cancel()
                 uncertain = self._compute_uncertain_mutation(turn, quiesced=True)
@@ -599,6 +615,20 @@ class AcpClient:
                     reconciliation_required=uncertain,
                 )
 
+            if turn.pause_error is not None:
+                paused = turn.pause_error
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=True)
+                raise AcpPermissionPausedError(
+                    str(paused),
+                    session_id=paused.session_id,
+                    tool_call=paused.tool_call,
+                    options=paused.options,
+                    reason=paused.reason,
+                    quiesced=True,
+                    forced_kill=False,
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                )
             if consumer_task.cancelled():
                 err = AcpTransportError(
                     "ACP update consumer task was cancelled before finishing update processing",
@@ -669,14 +699,18 @@ class AcpClient:
         except asyncio.CancelledError:
             quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
             uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
-            raise AcpCancelledError(
+            propagating_error = AcpCancelledError(
                 "ACP prompt task cancelled externally",
                 session_id=session_id,
                 quiesced=quiesced,
                 forced_kill=forced_kill,
                 uncertain_mutation=uncertain,
                 reconciliation_required=uncertain,
-            ) from None
+            )
+            raise propagating_error from None
+        except AcpError as exc:
+            propagating_error = exc
+            raise
         finally:
             turn.active = False
             consumer_stop.set()
@@ -715,6 +749,17 @@ class AcpClient:
                 if self._transport is not None:
                     await self._transport.force_kill_process_group()
                 await self.close()
+                if propagating_error is not None:
+                    propagating_error.uncertain_mutation = True
+                    propagating_error.reconciliation_required = True
+                    propagating_error.detail["teardown_timed_out"] = True
+                    propagating_error.detail["tainted"] = True
+                    if hasattr(propagating_error, "quiesced"):
+                        propagating_error.quiesced = False
+                        propagating_error.detail["quiesced"] = False
+                    if hasattr(propagating_error, "forced_kill"):
+                        propagating_error.forced_kill = True
+                        propagating_error.detail["forced_kill"] = True
             self._prompt_in_flight = False
             if cleanup_timed_out and prompt_succeeded:
                 uncertain = self._compute_uncertain_mutation(turn, quiesced=False)
@@ -722,7 +767,12 @@ class AcpClient:
                     f"ACP prompt teardown timed out after {self.limits.cancel_timeout_s}s",
                     stage="cancel",
                     timeout_s=self.limits.cancel_timeout_s,
-                    detail={"phase": "teardown", "tainted": True},
+                    detail={
+                        "phase": "teardown",
+                        "tainted": True,
+                        "quiesced": False,
+                        "forced_kill": True,
+                    },
                     uncertain_mutation=uncertain,
                     reconciliation_required=uncertain,
                 )
@@ -803,17 +853,14 @@ class AcpClient:
     def _handle_notification(self, method: str, params: dict[str, Any]) -> None:
         if method != "session/update":
             return
+        turn = self._active_turn
         session_id = str(params.get("sessionId") or "")
+        if turn is None or not turn.active or session_id != turn.session_id:
+            return
         raw_update = params.get("update")
         update_payload = dict(raw_update) if isinstance(raw_update, Mapping) else {}
         kind = str(update_payload.get("sessionUpdate") or "unknown")
-        turn = self._active_turn
-        if (
-            kind in {"tool_call", "tool_call_update"}
-            and turn is not None
-            and turn.active
-            and session_id == turn.session_id
-        ):
+        if kind in {"tool_call", "tool_call_update"}:
             turn.observed_tool_activity = True
         self._update_seq += 1
         event = AcpUpdateEvent(

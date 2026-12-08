@@ -384,6 +384,53 @@ class FakeAcpAgent:
             self.send_result(req_id, {"stopReason": "end_turn"})
             return
 
+        if self.mode == "async_permission_during_drain":
+            for idx in range(3):
+                self.send_update(
+                    session_id,
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"chunk-{idx}|"},
+                    },
+                )
+            self.call_client(
+                "session/request_permission",
+                {
+                    "sessionId": session_id,
+                    "toolCall": {
+                        "toolCallId": "tc-drain-pause",
+                        "title": "Late permission during drain",
+                        "kind": "edit",
+                    },
+                    "options": [
+                        {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                    ],
+                },
+            )
+            # Return immediately without waiting for the permission response so the
+            # client enters update-draining while the permission callback is pending.
+            self.send_result(req_id, {"stopReason": "end_turn"})
+            return
+
+        if self.mode == "foreign_session_update_flood":
+            for idx in range(50):
+                self.send_update(
+                    "foreign-session-999",
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"noise-{idx}"},
+                    },
+                )
+            self.send_update(
+                session_id,
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "clean-active-update"},
+                },
+            )
+            self.send_result(req_id, {"stopReason": "end_turn"})
+            return
+
         if self.mode == "flood_updates":
             for index in range(self.update_count):
                 self.send_update(

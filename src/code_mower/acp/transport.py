@@ -562,8 +562,9 @@ class JsonRpcStdioTransport:
         except PermissionError:
             return True
 
-    def _signal_group(self, sig: int) -> None:
-        if os.name == "posix" and self._pgid is not None:
+    def _signal_group(self, *, force: bool) -> None:
+        if os.name == "posix" and self._pgid is not None and hasattr(os, "killpg"):
+            sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
             try:
                 os.killpg(self._pgid, sig)
                 return
@@ -573,7 +574,7 @@ class JsonRpcStdioTransport:
                 pass
         if self._proc is not None and self._proc.returncode is None:
             try:
-                if sig == signal.SIGKILL:
+                if force:
                     self._proc.kill()
                 else:
                     self._proc.terminate()
@@ -612,7 +613,7 @@ class JsonRpcStdioTransport:
         if self._proc is None:
             return
         if self._proc.returncode is None or self._pgid_alive():
-            self._signal_group(signal.SIGTERM)
+            self._signal_group(force=False)
             deadline = time.monotonic() + self._limits.kill_grace_s
             if self._proc.returncode is None:
                 try:
@@ -627,7 +628,7 @@ class JsonRpcStdioTransport:
                 await asyncio.sleep(0.02)
 
             if self._proc.returncode is None or self._pgid_alive():
-                self._signal_group(signal.SIGKILL)
+                self._signal_group(force=True)
                 if self._proc.returncode is None:
                     try:
                         await asyncio.wait_for(self._proc.wait(), timeout=2.0)

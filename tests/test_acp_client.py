@@ -1063,6 +1063,139 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ctx.exception.uncertain_mutation, expected_uncertain)
                 self.assertEqual(ctx.exception.reconciliation_required, expected_uncertain)
 
+    async def test_teardown_timeout_updates_propagating_cancel_error_reconciliation_flags(
+        self,
+    ) -> None:
+        update_started = asyncio.Event()
+        release_consumer = asyncio.Event()
+
+        async def _uncooperative_consumer(_ev) -> None:
+            update_started.set()
+            while not release_consumer.is_set():
+                try:
+                    await release_consumer.wait()
+                except asyncio.CancelledError:
+                    continue
+
+        # Reviewer cooperative cancel starts with quiesced=True, forced_kill=False,
+        # reconciliation_required=False; teardown timeout must flip all of them!
+        client = AcpClient(
+            _make_descriptor("cancel_quiesce"),
+            self._binding("reviewer"),
+            limits=AcpClientLimits(cancel_timeout_s=0.15, kill_grace_s=0.15),
+        )
+        await client.start()
+        session_id = await client.new_session()
+        cancel_event = asyncio.Event()
+        try:
+            async def _trigger_cancel() -> None:
+                await asyncio.wait_for(update_started.wait(), timeout=2.0)
+                cancel_event.set()
+
+            canceller = asyncio.create_task(_trigger_cancel())
+            try:
+                with self.assertRaises(AcpCancelledError) as ctx:
+                    await client.prompt(
+                        session_id,
+                        "review",
+                        on_update=_uncooperative_consumer,
+                        cancel_event=cancel_event,
+                    )
+            finally:
+                await canceller
+
+            self.assertFalse(ctx.exception.quiesced)
+            self.assertTrue(ctx.exception.forced_kill)
+            self.assertTrue(ctx.exception.uncertain_mutation)
+            self.assertTrue(ctx.exception.reconciliation_required)
+            self.assertTrue(ctx.exception.detail.get("teardown_timed_out"))
+            self.assertTrue(client._tainted)
+        finally:
+            release_consumer.set()
+            await asyncio.sleep(0.05)
+            await client.close()
+
+    async def test_permission_pause_during_update_draining_raises_pause_error(self) -> None:
+        async def _slow_update(_ev) -> None:
+            await asyncio.sleep(0.25)
+
+        async def _delayed_pause(_req: AcpPermissionRequest) -> AcpPermissionDecision:
+            await asyncio.sleep(0.05)
+            return AcpPermissionDecision.pause_for_owner("late pause during drain")
+
+        client = AcpClient(
+            _make_descriptor("async_permission_during_drain"),
+            self._binding("reviewer"),
+            limits=AcpClientLimits(run_timeout_s=5.0, cancel_timeout_s=1.0),
+            permission_policy=_delayed_pause,
+        )
+        with self.assertRaises(AcpPermissionPausedError) as ctx:
+            await client.run_once("review", on_update=_slow_update)
+        self.assertEqual(ctx.exception.tool_call.get("toolCallId"), "tc-drain-pause")
+        self.assertIn("late pause during drain", str(ctx.exception))
+
+    async def test_unrelated_session_updates_are_filtered_before_enqueueing(self) -> None:
+        limits = AcpClientLimits(
+            max_update_queue=2,
+            queue_overflow_policy="fail",
+            run_timeout_s=5.0,
+        )
+        client = AcpClient(
+            _make_descriptor("foreign_session_update_flood"),
+            self._binding("reviewer"),
+            limits=limits,
+        )
+        result = await client.run_once("review")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(result.output_text, "clean-active-update")
+        self.assertEqual(len(result.updates), 1)
+        self.assertEqual(result.dropped_updates, 0)
+
+    async def test_non_posix_force_kill_escalates_without_sigkill_attribute(self) -> None:
+        from types import SimpleNamespace
+        from code_mower.acp import transport as transport_mod
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.pid = 4242
+                self.returncode: int | None = None
+                self.terminated = False
+                self.killed = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            async def wait(self) -> int:
+                while self.returncode is None:
+                    await asyncio.sleep(0.01)
+                return self.returncode
+
+        fake_proc = _FakeProc()
+        transport = transport_mod.JsonRpcStdioTransport(
+            argv=("fake",),
+            cwd=self.checkout,
+            env={},
+            limits=AcpClientLimits(kill_grace_s=0.05),
+            on_notification=lambda _m, _p: None,
+            on_request=mock.AsyncMock(return_value={}),
+        )
+        transport._proc = fake_proc  # type: ignore[assignment]
+
+        fake_signal = SimpleNamespace(SIGTERM=15)  # No SIGKILL attribute (Windows behavior)
+        with (
+            mock.patch.object(transport_mod.os, "name", "nt"),
+            mock.patch.object(transport_mod, "signal", fake_signal),
+        ):
+            await transport.force_kill_process_group()
+
+        self.assertTrue(fake_proc.terminated)
+        self.assertTrue(fake_proc.killed)
+        self.assertEqual(fake_proc.returncode, -9)
+
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
         for mode in ("malformed_json", "invalid_envelope"):
             with self.subTest(mode=mode):
