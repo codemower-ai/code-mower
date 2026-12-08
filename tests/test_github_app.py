@@ -192,6 +192,7 @@ def _make_config(
     repos: tuple[str, ...] = ("acme/widget",),
     allow_checks_write: bool = False,
     allow_actions_read: bool = False,
+    app_slug: str | None = None,
 ) -> GitHubAppConfig:
     return GitHubAppConfig(
         app_id="123456",
@@ -201,6 +202,7 @@ def _make_config(
         profile=get_profile(profile_name),
         allow_checks_write=allow_checks_write,
         allow_actions_read=allow_actions_read,
+        app_slug=app_slug,
     )
 
 
@@ -1208,9 +1210,10 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
                 return _json_response(200, list(current_statuses))
             if method == "POST" and url.endswith(f"/statuses/{SHA_A}"):
                 payload = json.loads(body.decode("utf-8")) if body else {}
-                posted.append(payload)
-                current_statuses.insert(0, payload)
-                return _json_response(201, payload)
+                stored = {**payload, "creator": {"login": "code-mower-app[bot]"}}
+                posted.append(stored)
+                current_statuses.insert(0, stored)
+                return _json_response(201, stored)
             raise AssertionError(f"unexpected call: {method} {url}")
 
         # Shadow profile refuses status publication completely.
@@ -1221,12 +1224,24 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
             )
         self.assertEqual(posted, [])
 
-        # Active profile publishes first time, skips identical second time.
+        # Existing matching status from a DIFFERENT publisher (e.g. github-actions[bot] during
+        # migration) MUST NOT be skipped; App publishes under its own identity and learns its
+        # creator login from the 201 response, then skips identical subsequent publishes!
+        current_statuses.insert(
+            0,
+            {
+                "context": GATE_STATUS_CONTEXT,
+                "state": "success",
+                "description": "Gate passed",
+                "creator": {"login": "github-actions[bot]"},
+            },
+        )
         active_client, _ = self._build_client(transport, profile_name="active")
         first = active_client.publish_commit_status_idempotent(
             "acme/widget", SHA_A, state="success", description="Gate passed"
         )
         self.assertEqual(first.action, "published")
+        self.assertEqual(active_client.status_creator_login, "code-mower-app[bot]")
         self.assertEqual(len(posted), 1)
 
         second = active_client.publish_commit_status_idempotent(
@@ -1234,6 +1249,48 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         )
         self.assertEqual(second.action, "skipped_unchanged")
         self.assertEqual(len(posted), 1)
+
+        # Fresh client with explicit app_slug skips its own App's status immediately, but
+        # publishes if another publisher overwrote the latest status!
+        config_with_slug = _make_config(
+            profile_name="active", repos=("acme/widget",), app_slug="code-mower-app"
+        )
+        slug_clock = FakeClock()
+        slug_provider = InstallationTokenProvider(
+            config_with_slug,
+            transport=lambda *a: _token_response(
+                expires_at=datetime.fromtimestamp(slug_clock() + 3600, tz=timezone.utc),
+                permissions=dict(PROFILE_ACTIVE.required_permissions),
+            ),
+            signer=_dummy_signer,
+            clock=slug_clock,
+        )
+        slug_client = GitHubAppClient(
+            slug_provider, transport=transport, clock=slug_clock, sleep=slug_clock.sleep
+        )
+        self.assertEqual(slug_client.status_creator_login, "code-mower-app[bot]")
+        self.assertEqual(
+            slug_client.publish_commit_status_idempotent(
+                "acme/widget", SHA_A, state="success", description="Gate passed"
+            ).action,
+            "skipped_unchanged",
+        )
+        # Status with missing/unknown creator fails safe by publishing!
+        current_statuses.insert(
+            0,
+            {
+                "context": GATE_STATUS_CONTEXT,
+                "state": "success",
+                "description": "Gate passed",
+            },
+        )
+        self.assertEqual(
+            slug_client.publish_commit_status_idempotent(
+                "acme/widget", SHA_A, state="success", description="Gate passed"
+            ).action,
+            "published",
+        )
+        self.assertEqual(len(posted), 2)
 
         # ADR #1146 restricts publish_commit_status_idempotent strictly to code-mower/gate!
         for bad_context in ("code-mower/audit/claude", "ci/unit", ""):
@@ -1245,7 +1302,7 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
                     description="forged",
                     context=bad_context,
                 )
-        self.assertEqual(len(posted), 1)
+        self.assertEqual(len(posted), 2)
 
     def test_client_request_enforces_allowlist_and_permitted_mutation_endpoints(self) -> None:
         calls: list[tuple[str, str]] = []
@@ -1841,9 +1898,11 @@ class FakeGitHubServer:
         *,
         profile_name: str = "active",
         allow_actions_read: bool = False,
+        app_bot_login: str = "code-mower-app[bot]",
     ) -> None:
         self.profile = get_profile(profile_name)
         self.allow_actions_read = allow_actions_read
+        self.app_bot_login = app_bot_login
         self.clock = FakeClock(1_770_000_000.0)
         self.prs: dict[tuple[str, int], dict[str, Any]] = {}
         self.check_runs: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -2123,9 +2182,10 @@ class FakeGitHubServer:
         if method == "POST" and len(tail) == 2 and tail[0] == "statuses":
             sha = tail[1].lower()
             payload = json.loads(body.decode("utf-8")) if body else {}
-            self.posted_statuses.append((slug, sha, payload))
-            self.statuses.setdefault((slug, sha), []).insert(0, payload)
-            return _json_response(201, payload)
+            stored = {**payload, "creator": {"login": self.app_bot_login}}
+            self.posted_statuses.append((slug, sha, stored))
+            self.statuses.setdefault((slug, sha), []).insert(0, stored)
+            return _json_response(201, stored)
 
         raise AssertionError(f"unhandled mock GitHub API request: {method} {path}")
 
@@ -4783,6 +4843,65 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(reconciled_after[4].status, "published")
         self.assertEqual(reconciled_after[4].verdict.state, "success")
         self.assertEqual(server2.statuses[("acme/widget", SHA_C)][0]["state"], "success")
+
+    def test_primary_evaluation_api_error_invalidates_stale_gate_success_to_pending(self) -> None:
+        # 1. Active profile: PR #95 already has a passing 'code-mower/gate: success' standing on
+        #    SHA_A. When a subsequent primary evaluation hits a non-auth HTTP 500 while fetching
+        #    PR metadata (e.g., /pulls/95/files), reconciler MUST publish fail-closed 'pending'
+        #    to immediately invalidate the stale 'success' before returning status='error'!
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr("acme/widget", 95, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 950,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        ok_res = reconciler.reconcile_pr("acme/widget", 95, source="poll")
+        self.assertEqual(ok_res.status, "published")
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
+
+        # Now inject a non-auth HTTP 500 during _build_snapshot() (list_pull_files_metadata).
+        def failing_files(repo: str, pr_number: int, **kw: Any) -> list[dict[str, Any]]:
+            del repo, pr_number, kw
+            raise GitHubAPIError("GET", "/repos/acme/widget/pulls/95/files", 500, "Server Error")
+
+        reconciler.client.list_pull_files_metadata = failing_files  # type: ignore[method-assign]
+        err_res = reconciler.reconcile_pr("acme/widget", 95, source="poll")
+        self.assertEqual(err_res.status, "error")
+        self.assertEqual(err_res.error, "HTTP 500")
+        self.assertIsNotNone(err_res.verdict)
+        self.assertEqual(err_res.verdict.state, "pending")
+        self.assertEqual(err_res.verdict.reasons, ("primary_evaluation_incomplete",))
+        self.assertIsNotNone(err_res.publish_result)
+        self.assertEqual(err_res.publish_result.action, "published")
+        # Stale 'success' on GitHub was immediately invalidated to 'pending'!
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "pending")
+
+        # 2. Shadow profile: same primary API error returns status='error' with zero mutations!
+        shadow_server = FakeGitHubServer(profile_name="shadow", allow_actions_read=False)
+        shadow_server.set_pr("acme/widget", 96, head_sha=SHA_A, labels=("builder:codex",))
+        shadow_rec = self._make_reconciler(shadow_server, profile_name="shadow")
+        shadow_rec.client.list_pull_files_metadata = failing_files  # type: ignore[method-assign]
+        shadow_err = shadow_rec.reconcile_pr("acme/widget", 96, source="poll")
+        self.assertEqual(shadow_err.status, "error")
+        self.assertEqual(shadow_err.verdict.state, "pending")
+        self.assertEqual(shadow_server.posted_statuses, [])
 
     def test_poll_once_force_refreshes_and_clears_stale_etag_consistently(self) -> None:
         server = FakeGitHubServer(profile_name="shadow")

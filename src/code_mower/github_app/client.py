@@ -331,6 +331,7 @@ class GitHubAppClient:
         max_backoff_seconds: float = DEFAULT_MAX_BACKOFF_SECONDS,
         timeout_seconds: float = 30.0,
         actions_read_enabled: bool | None = None,
+        status_creator_login: str | None = None,
     ) -> None:
         self._token_provider = token_provider
         self._allowlist = allowlist or token_provider.config.repository_allowlist
@@ -339,6 +340,10 @@ class GitHubAppClient:
             token_provider.config.allow_actions_read
             if actions_read_enabled is None
             else bool(actions_read_enabled)
+        )
+        self._status_creator_lock = threading.Lock()
+        self._status_creator_login: str | None = self._resolve_initial_status_creator(
+            status_creator_login, token_provider.config.app_slug
         )
         self._api_base_url = token_provider.config.api_base_url
         self._transport = transport or _default_api_transport
@@ -354,6 +359,24 @@ class GitHubAppClient:
         self._rate_limit_lock = threading.Lock()
         self._rate_limit_until: float | None = None
         self._backoff_events: deque[dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BACKOFF_EVENTS)
+
+    @staticmethod
+    def _resolve_initial_status_creator(
+        explicit_login: str | None,
+        app_slug: str | None,
+    ) -> str | None:
+        cleaned_login = str(explicit_login or "").strip().lower()
+        if cleaned_login:
+            return cleaned_login
+        cleaned_slug = str(app_slug or "").strip().lower()
+        if not cleaned_slug:
+            return None
+        return cleaned_slug if cleaned_slug.endswith("[bot]") else f"{cleaned_slug}[bot]"
+
+    @property
+    def status_creator_login(self) -> str | None:
+        with self._status_creator_lock:
+            return self._status_creator_login
 
     @property
     def allowlist(self) -> RepositoryAllowlist:
@@ -1155,11 +1178,24 @@ class GitHubAppClient:
             (item for item in existing if str(item.get("context") or "") == cleaned_context),
             None,
         )
-        if latest_matching is not None:
+        expected_creator = self.status_creator_login
+        if latest_matching is not None and expected_creator:
+            creator_obj = latest_matching.get("creator")
+            existing_creator = (
+                str(creator_obj.get("login") or "").strip().lower()
+                if isinstance(creator_obj, Mapping)
+                else ""
+            )
+            same_creator = bool(existing_creator and existing_creator == expected_creator)
             same_state = str(latest_matching.get("state") or "").lower() == normalized_state
             same_desc = str(latest_matching.get("description") or "") == bounded_description
             existing_url = latest_matching.get("target_url") or None
-            if same_state and same_desc and existing_url == (target_url or None):
+            if (
+                same_creator
+                and same_state
+                and same_desc
+                and existing_url == (target_url or None)
+            ):
                 return StatusPublishResult(
                     repo=slug,
                     head_sha=head_sha,
@@ -1178,7 +1214,15 @@ class GitHubAppClient:
         }
         if target_url:
             payload["target_url"] = target_url
-        self.request("POST", f"{prefix}/statuses/{head_sha}", body=payload)
+        resp = self.request("POST", f"{prefix}/statuses/{head_sha}", body=payload)
+        if isinstance(resp.payload, Mapping):
+            resp_creator = resp.payload.get("creator")
+            if isinstance(resp_creator, Mapping):
+                learned_login = str(resp_creator.get("login") or "").strip().lower()
+                if learned_login:
+                    with self._status_creator_lock:
+                        if self._status_creator_login is None:
+                            self._status_creator_login = learned_login
         return StatusPublishResult(
             repo=slug,
             head_sha=head_sha,

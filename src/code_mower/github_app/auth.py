@@ -502,6 +502,7 @@ class GitHubAppConfig:
     allow_checks_write: bool = False
     allow_actions_read: bool = False
     signing_backend: str = "auto"
+    app_slug: str | None = None
 
     def __post_init__(self) -> None:
         cleaned_app_id = str(self.app_id or "").strip()
@@ -518,6 +519,8 @@ class GitHubAppConfig:
         if type(self.refresh_skew_seconds) is not int or not 0 <= self.refresh_skew_seconds <= 1800:
             raise GitHubAppAuthError("refresh_skew_seconds must be between 0 and 1800")
         object.__setattr__(self, "api_base_url", _validate_api_base_url(self.api_base_url))
+        cleaned_slug = str(self.app_slug or "").strip().lower() or None
+        object.__setattr__(self, "app_slug", cleaned_slug)
 
     def __repr__(self) -> str:
         return (

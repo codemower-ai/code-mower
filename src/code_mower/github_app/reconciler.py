@@ -2256,11 +2256,58 @@ class Reconciler:
                         # this stale lock and re-coordinate under the actual snapshot HEAD.
                         return _HeadMoved(head_sha=fresh_head, repo_id=fresh_repo_id)
 
-                    snapshot = self._build_snapshot(slug, fresh_pr)
-                    # Revalidate PR state and head.sha AFTER collecting checks, statuses,
-                    # comments, and changed-file metadata so a push racing with
-                    # /pulls/{n}/files cannot publish a verdict from mixed-HEAD metadata.
-                    confirmed_pr = self._client.get_pull_request(slug, pr_number)
+                    try:
+                        snapshot = self._build_snapshot(slug, fresh_pr)
+                        # Revalidate PR state and head.sha AFTER collecting checks, statuses,
+                        # comments, and changed-file metadata so a push racing with
+                        # /pulls/{n}/files cannot publish a verdict from mixed-HEAD metadata.
+                        confirmed_pr = self._client.get_pull_request(slug, pr_number)
+                    except (GitHubAPIError, GitHubAppRateLimitError) as exc:
+                        # Fail closed: invalidate any stale code-mower/gate 'success' standing
+                        # on expected_lock_head before returning status="error".
+                        status_code = (
+                            exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
+                        )
+                        withheld = GateVerdict(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=expected_lock_head,
+                            state="pending",
+                            description=(
+                                f"Withheld gate status for {expected_lock_head[:7]}: "
+                                f"primary evaluation incomplete (HTTP {status_code})"
+                            )[:140],
+                            reasons=("primary_evaluation_incomplete",),
+                        )
+                        pub_err: StatusPublishResult | None = None
+                        if (
+                            self._client.profile.mutations_enabled
+                            and not self._client.token_provider.is_halted
+                            and expected_lock_head
+                        ):
+                            try:
+                                pub_err = self._client.publish_commit_status_idempotent(
+                                    slug,
+                                    expected_lock_head,
+                                    state=withheld.state,
+                                    description=withheld.description,
+                                    context=withheld.context,
+                                    target_url=withheld.target_url,
+                                )
+                            except (GitHubAPIError, GitHubAppRateLimitError):
+                                pub_err = None
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=expected_lock_head,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="error",
+                            verdict=withheld,
+                            publish_result=pub_err,
+                            stale_expected_head=is_stale_expected,
+                            error=f"HTTP {status_code}",
+                        )
                     if (
                         confirmed_pr is None
                         or str(confirmed_pr.get("state") or "").lower() != "open"
