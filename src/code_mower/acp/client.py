@@ -335,7 +335,6 @@ class AcpClient:
         session_id = response.get("sessionId")
         if not isinstance(session_id, str) or not session_id.strip():
             raise AcpProtocolError("ACP session/new response missing non-empty sessionId")
-        session_id = session_id.strip()
         self._active_sessions.append(session_id)
         return session_id
 
@@ -745,7 +744,14 @@ class AcpClient:
             prompt_succeeded = True
             return result
         except asyncio.CancelledError:
-            quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
+            try:
+                quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
+            except asyncio.CancelledError:
+                quiesced, forced_kill = False, True
+                self._tainted = True
+                self._taint_reason = "prompt cancellation quiescence interrupted by caller"
+                if self._transport is not None:
+                    self._transport.kill_process_group_nowait()
             uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
             propagating_error = AcpCancelledError(
                 "ACP prompt task cancelled externally",
@@ -764,52 +770,87 @@ class AcpClient:
             consumer_stop.set()
             cleanup_deadline = time.monotonic() + self.limits.cancel_timeout_s
             cleanup_timed_out = False
+            teardown_cancelled = False
             for task in (pause_task, cancel_task, rpc_task, consumer_task):
                 if task is not None and not task.done():
                     task.cancel()
             active_tasks = [
                 t for t in (pause_task, cancel_task, rpc_task, consumer_task) if t is not None
             ]
-            if active_tasks:
-                done_tasks, pending_tasks = await asyncio.wait(
-                    active_tasks,
-                    timeout=max(0.0, cleanup_deadline - time.monotonic()),
-                )
-                for done_task in done_tasks:
-                    if not done_task.cancelled():
-                        done_task.exception()
-                if pending_tasks:
+            try:
+                try:
+                    if active_tasks:
+                        done_tasks, pending_tasks = await asyncio.wait(
+                            active_tasks,
+                            timeout=max(0.0, cleanup_deadline - time.monotonic()),
+                        )
+                        for done_task in done_tasks:
+                            if not done_task.cancelled():
+                                done_task.exception()
+                        if pending_tasks:
+                            cleanup_timed_out = True
+                    if self._transport is not None:
+                        callbacks_settled = await self._transport.cancel_inflight_callbacks(
+                            timeout_s=max(0.0, cleanup_deadline - time.monotonic())
+                        )
+                        if not callbacks_settled:
+                            cleanup_timed_out = True
+                except asyncio.CancelledError:
+                    teardown_cancelled = True
                     cleanup_timed_out = True
-            if self._transport is not None:
-                callbacks_settled = await self._transport.cancel_inflight_callbacks(
-                    timeout_s=max(0.0, cleanup_deadline - time.monotonic())
-                )
-                if not callbacks_settled:
-                    cleanup_timed_out = True
-            self._clear_update_queue()
-            if self._active_turn is turn:
-                self._active_turn = None
-            if cleanup_timed_out:
-                self._tainted = True
-                self._taint_reason = (
-                    f"prompt teardown timed out after {self.limits.cancel_timeout_s}s"
-                )
-                if self._transport is not None:
-                    await self._transport.force_kill_process_group()
-                await self.close()
-                if propagating_error is not None:
-                    propagating_error.uncertain_mutation = True
-                    propagating_error.reconciliation_required = True
-                    propagating_error.detail["teardown_timed_out"] = True
-                    propagating_error.detail["tainted"] = True
-                    if hasattr(propagating_error, "quiesced"):
-                        propagating_error.quiesced = False
-                        propagating_error.detail["quiesced"] = False
-                    if hasattr(propagating_error, "forced_kill"):
-                        propagating_error.forced_kill = True
-                        propagating_error.detail["forced_kill"] = True
-            self._prompt_in_flight = False
-            if cleanup_timed_out and prompt_succeeded:
+                    self._tainted = True
+                    self._taint_reason = "prompt teardown cancelled by caller"
+                    if self._transport is not None:
+                        self._transport.kill_process_group_nowait()
+                    try:
+                        await asyncio.shield(self.close())
+                    except BaseException:
+                        pass
+
+                if cleanup_timed_out and not teardown_cancelled:
+                    self._tainted = True
+                    self._taint_reason = (
+                        f"prompt teardown timed out after {self.limits.cancel_timeout_s}s"
+                    )
+                    try:
+                        if self._transport is not None:
+                            await self._transport.force_kill_process_group()
+                        await self.close()
+                    except asyncio.CancelledError:
+                        teardown_cancelled = True
+                        if self._transport is not None:
+                            self._transport.kill_process_group_nowait()
+            finally:
+                self._clear_update_queue()
+                if self._active_turn is turn:
+                    self._active_turn = None
+                self._prompt_in_flight = False
+
+            if cleanup_timed_out and propagating_error is not None:
+                propagating_error.uncertain_mutation = True
+                propagating_error.reconciliation_required = True
+                propagating_error.detail["teardown_timed_out"] = True
+                propagating_error.detail["tainted"] = True
+                if teardown_cancelled:
+                    propagating_error.detail["teardown_cancelled"] = True
+                if hasattr(propagating_error, "quiesced"):
+                    propagating_error.quiesced = False
+                    propagating_error.detail["quiesced"] = False
+                if hasattr(propagating_error, "forced_kill"):
+                    propagating_error.forced_kill = True
+                    propagating_error.detail["forced_kill"] = True
+
+            if teardown_cancelled and propagating_error is None:
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=False)
+                raise AcpCancelledError(
+                    "ACP prompt task cancelled during teardown",
+                    session_id=session_id,
+                    quiesced=False,
+                    forced_kill=True,
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                ) from None
+            if cleanup_timed_out and prompt_succeeded and not teardown_cancelled:
                 uncertain = self._compute_uncertain_mutation(turn, quiesced=False)
                 raise AcpTimeoutError(
                     f"ACP prompt teardown timed out after {self.limits.cancel_timeout_s}s",

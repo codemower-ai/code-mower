@@ -1370,6 +1370,74 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         recorded = json.loads(transcript.read_text(encoding="utf-8"))
         self.assertNotIn("session/prompt", recorded["methods"])
 
+    async def test_caller_cancel_during_teardown_clears_guards_and_preserves_reconciliation(
+        self,
+    ) -> None:
+        client = AcpClient(
+            _make_descriptor("valid"),
+            self._binding("builder"),
+            limits=AcpClientLimits(cancel_timeout_s=2.0, kill_grace_s=0.15),
+        )
+        await client.start()
+        session_id = await client.new_session()
+        pid = client.pid
+        assert pid is not None
+        assert client._transport is not None
+        teardown_entered = asyncio.Event()
+
+        async def _slow_callback_teardown(*, timeout_s: float | None = None) -> bool:
+            teardown_entered.set()
+            await asyncio.sleep(5.0)
+            return True
+
+        try:
+            with mock.patch.object(
+                client._transport,
+                "cancel_inflight_callbacks",
+                side_effect=_slow_callback_teardown,
+            ):
+                prompt_task = asyncio.create_task(client.prompt(session_id, "build"))
+                await asyncio.wait_for(teardown_entered.wait(), timeout=2.0)
+                prompt_task.cancel()
+                with self.assertRaises(AcpCancelledError) as ctx:
+                    await prompt_task
+
+            self.assertFalse(ctx.exception.quiesced)
+            self.assertTrue(ctx.exception.forced_kill)
+            self.assertTrue(ctx.exception.uncertain_mutation)
+            self.assertTrue(ctx.exception.reconciliation_required)
+            self.assertIsNone(client._active_turn)
+            self.assertFalse(client._prompt_in_flight)
+            self.assertTrue(client._tainted)
+            deadline = time.monotonic() + 2.0
+            while _pid_is_alive(pid) and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            self.assertFalse(_pid_is_alive(pid))
+        finally:
+            await client.close()
+
+    async def test_opaque_session_id_is_preserved_verbatim_and_whitespace_only_rejected(
+        self,
+    ) -> None:
+        transcript = self.root / "opaque_sid.json"
+        client = AcpClient(
+            _make_descriptor("opaque_session_id", transcript=transcript),
+            self._binding("reviewer"),
+        )
+        result = await client.run_once("review")
+        self.assertTrue(result.session_id.startswith("  sess/opaque:"))
+        self.assertTrue(result.session_id.endswith("  "))
+        self.assertEqual(result.output_text, "Hello from ACP v1")
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        self.assertEqual(recorded["closed_sessions"], [result.session_id])
+
+        bad_client = AcpClient(
+            _make_descriptor("whitespace_session_id"),
+            self._binding("reviewer"),
+        )
+        with self.assertRaisesRegex(AcpProtocolError, "missing non-empty sessionId"):
+            await bad_client.run_once("review")
+
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
         for mode in ("malformed_json", "invalid_envelope"):
             with self.subTest(mode=mode):

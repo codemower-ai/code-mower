@@ -205,8 +205,14 @@ class FakeAcpAgent:
                 data={"code": "auth_required"},
             )
             return
+        if self.mode == "whitespace_session_id":
+            self.send_result(req_id, {"sessionId": "   "})
+            return
         self.session_counter += 1
-        session_id = f"sess-{os.getpid()}-{self.session_counter}"
+        if self.mode == "opaque_session_id":
+            session_id = f"  sess/opaque:{os.getpid()}-{self.session_counter}  "
+        else:
+            session_id = f"sess-{os.getpid()}-{self.session_counter}"
         self.send_result(req_id, {"sessionId": session_id})
 
     def handle_prompt(self, req_id: Any, params: dict[str, Any]) -> None:

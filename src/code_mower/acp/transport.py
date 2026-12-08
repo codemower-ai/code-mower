@@ -613,6 +613,11 @@ class JsonRpcStdioTransport:
                 task.exception()
         return not pending
 
+    def kill_process_group_nowait(self) -> None:
+        """Immediately send a non-blocking force-kill signal to the process group."""
+
+        self._signal_group(force=True)
+
     async def force_kill_process_group(self) -> None:
         """Terminate the entire child process group (SIGTERM -> grace -> SIGKILL)."""
 
