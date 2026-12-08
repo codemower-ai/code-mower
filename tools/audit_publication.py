@@ -1182,6 +1182,10 @@ def submit_value(value, *, io, timeout=900, clock=time.monotonic, sleep=time.sle
             repository.get("private") is False,
             "structured findings refused on non-public repository",
         )
+        require(
+            _default_branch_include_structured_findings(io, repository),
+            "structured findings not enabled",
+        )
     verify_source(io, value, repository)
     current_pr(io, value)
     require(

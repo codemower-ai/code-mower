@@ -2694,6 +2694,21 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             self.assertEqual(len(dispatched_ok["findings"]), 1)
             self.assertIn("| F1 | P1 | `src/webhook.py` | 42 |", posted_ok["body"])
 
+            # 4. Direct submit_value() (e.g. submit-staged after owner disables default-branch
+            #    opt-in mid-run) rechecks default-branch consent before dispatching.
+            for revoked_yaml in (
+                "version: 1\npublication:\n  include_structured_findings: false\n",
+                None,
+            ):
+                with self.subTest(revoked_yaml=revoked_yaml):
+                    api_revoked = DefaultBranchGitHub(rich_value, revoked_yaml)
+                    with self.assertRaises(pub.Refused) as ctx:
+                        pub.submit_value(rich_value, io=api_revoked, sleep=lambda _: None)
+                    self.assertEqual(
+                        pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED"
+                    )
+                    self.assertEqual(api_revoked.writes, [])
+
 
 if __name__ == "__main__":
     unittest.main()

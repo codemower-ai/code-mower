@@ -25,6 +25,7 @@ from . import audit_publication
 from .provider_runners.verdict_artifacts import (
     _safe_artifact_slug,
     _verdict_artifact_root,
+    is_fixture_verdict_artifact,
     validate_audit_verdict_artifact_payload,
 )
 
@@ -375,7 +376,11 @@ def audit_verdict_get(
             or payload.get("lane_id") not in accepted_lane_ids
         ):
             continue
-        if payload.get("quarantined") is True or payload.get("quarantine_reason"):
+        if (
+            payload.get("quarantined") is True
+            or payload.get("quarantine_reason")
+            or is_fixture_verdict_artifact(payload)
+        ):
             continue
         parsed_ts = _parse_utc_timestamp(payload.get("created_at"))
         if parsed_ts is None:
@@ -453,14 +458,14 @@ class ReadOnlyMcpServer:
         if not isinstance(method, str) or not method:
             return None if is_notification else _jsonrpc_error(request_id, -32600, "Invalid Request")
 
-        if method == "notifications/initialized":
+        if is_notification:
             return None
 
         params = message.get("params")
         if params is None:
             params = {}
         if not isinstance(params, dict):
-            return None if is_notification else _jsonrpc_error(request_id, -32602, "Invalid params")
+            return _jsonrpc_error(request_id, -32602, "Invalid params")
 
         if method == "initialize":
             requested_version = params.get("protocolVersion")

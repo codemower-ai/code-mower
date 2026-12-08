@@ -331,6 +331,54 @@ class AuditVerdictGetLookupTests(unittest.TestCase):
             payload = json.loads(resp["result"]["content"][0]["text"])
             self.assertEqual(payload["error"], "CONTEXT_BOUND_ARTIFACT")
 
+    def test_excludes_legacy_fixture_shaped_artifacts_without_quarantine_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "verdicts"
+            root.mkdir()
+            real_path = _write_fixture_artifact(
+                root,
+                lane_id="claude-audit",
+                verdict="BLOCKED",
+                findings=[
+                    {
+                        "finding_id": "F1",
+                        "severity": "P1",
+                        "file": "src/auth.py",
+                        "line": 19,
+                        "title": "Real audit finding",
+                    }
+                ],
+            )
+            real_data = json.loads(real_path.read_text(encoding="utf-8"))
+            real_data["created_at"] = "2026-10-01T10:00:00Z"
+            real_path.write_text(json.dumps(real_data), encoding="utf-8")
+
+            # Newer legacy fixture-shaped artifact with NO quarantined/quarantine_reason fields.
+            fixture_path = real_path.parent / "20261001T120000Z-claude-audit-blocked.json"
+            fixture_data = {
+                "schema": "code_mower.auditVerdictArtifact.v1",
+                "lane_id": "claude-audit",
+                "repo": REPO,
+                "pr_number": 42,
+                "head_sha_start": HEAD,
+                "head_sha_end": HEAD,
+                "verdict": "BLOCKED",
+                "trailer": "<!-- CLAUDE_AUDIT_STATE: claude-audit-blocked -->",
+                "comment_body": (
+                    "## Claude audit (merge-authority lane)\n\n"
+                    "Summary:\n\ntest\n\nFindings:\n\n- [P1] test -- `a.py:1`\n\n"
+                    "<!-- CLAUDE_AUDIT_STATE: claude-audit-blocked -->\n"
+                ),
+                "created_at": "2026-10-01T12:00:00Z",
+                "posted_comment_url": None,
+            }
+            fixture_path.write_text(json.dumps(fixture_data), encoding="utf-8")
+
+            res = mcp_server.audit_verdict_get(REPO, 42, HEAD, "claude", cache_root=root)
+            self.assertTrue(res["found"])
+            self.assertEqual(res["created_at"], "2026-10-01T10:00:00Z")
+            self.assertEqual(res["findings"][0]["title"], "Real audit finding")
+
     def test_invalid_inputs_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "verdicts"
@@ -484,6 +532,32 @@ class McpProtocolAndCliTests(unittest.TestCase):
         )
         assert extra is not None
         self.assertEqual(extra["error"]["code"], -32602)
+
+    def test_notifications_suppress_responses_across_all_methods(self) -> None:
+        server = mcp_server.ReadOnlyMcpServer()
+        notifications = [
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "method": "ping"},
+            {"jsonrpc": "2.0", "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {
+                    "name": "audit_verdict_get",
+                    "arguments": {"repo": REPO, "pr": 42, "head_sha": HEAD, "lane": "claude"},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "unknown/method"},
+        ]
+        for msg in notifications:
+            with self.subTest(method=msg["method"]):
+                self.assertIsNone(server.handle_message(msg))
+
+        stdin = BytesIO(("\n".join(json.dumps(m) for m in notifications) + "\n").encode("utf-8"))
+        stdout = StringIO()
+        self.assertEqual(server.serve_stdio(stdin=stdin, stdout=stdout), 0)
+        self.assertEqual(stdout.getvalue(), "")
 
     def test_stdio_round_trip_and_cli_subcommand(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
