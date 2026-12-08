@@ -7,16 +7,30 @@ import math
 import os
 import re
 import sys
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from ..decisions import stable_finding_id
+except ImportError:
+    try:
+        from code_mower.decisions import stable_finding_id
+    except ImportError:  # pragma: no cover - direct script execution fallback
+        from decisions import stable_finding_id  # type: ignore
 from .comments import AUDIT_RUN_TRAILER_RE, bind_actions_run_comment_id
 from .github_pr import edit_pr_comment, post_pr_comment
 
 VERDICT_ARTIFACT_SCHEMA = "code_mower.auditVerdictArtifact.v1"
 VERDICT_ARTIFACT_DIR_ENV = "CODE_MOWER_VERDICT_ARTIFACT_DIR"
 VERDICT_QUARANTINE_DIR_ENV = "CODE_MOWER_VERDICT_QUARANTINE_DIR"
+MAX_LOCAL_ARTIFACT_BYTES = 1024 * 1024
+ARTIFACT_STAGE_HEADROOM_BYTES = 4096
+MAX_ARTIFACT_FINDINGS = 50
+MAX_ARTIFACT_FINDING_FILE_CHARS = 500
+MAX_ARTIFACT_FINDING_TITLE_CHARS = 300
+FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 AUDIT_PASS_VERDICT_VALUES = frozenset(
     {"completed", "done", "pass", "passed", "success", "succeeded"}
 )
@@ -241,6 +255,19 @@ def validate_audit_verdict_artifact_payload(payload: Any) -> dict[str, Any]:
             raise ValueError(
                 "verdict artifact field duration_seconds must be finite and non-negative"
             )
+    if "findings" in payload and payload.get("findings") is not None:
+        raw_findings = payload.get("findings")
+        if not isinstance(raw_findings, list) or any(
+            not isinstance(item, dict) for item in raw_findings
+        ):
+            raise ValueError("verdict artifact field findings must be a list of objects")
+    if "findings_total" in payload and payload.get("findings_total") is not None:
+        findings_total = payload.get("findings_total")
+        if isinstance(findings_total, bool) or not isinstance(findings_total, int) or findings_total < 0:
+            raise ValueError("verdict artifact field findings_total must be a non-negative integer")
+    if "findings_truncated" in payload and payload.get("findings_truncated") is not None:
+        if not isinstance(payload.get("findings_truncated"), bool):
+            raise ValueError("verdict artifact field findings_truncated must be a boolean")
     return payload
 
 
@@ -256,6 +283,7 @@ def write_audit_verdict_artifact(
     comment_body: str,
     quarantine_reason: str | None = None,
     duration_seconds: float | None = None,
+    findings: Sequence[Mapping[str, Any]] | None = None,
 ) -> Path | None:
     """Persist the rendered audit comment before posting to GitHub."""
 
@@ -287,12 +315,72 @@ def write_audit_verdict_artifact(
     if quarantine_reason:
         payload["quarantined"] = True
         payload["quarantine_reason"] = quarantine_reason
+    if findings is not None:
+        lane_for_id = lane_id[:-len("-audit")] if lane_id.endswith("-audit") else lane_id
+        raw_count = 0
+        mapping_items: list[tuple[int, Mapping[str, Any]]] = []
+        for idx, item in enumerate(findings, start=1):
+            raw_count += 1
+            if isinstance(item, Mapping):
+                mapping_items.append((idx, item))
+        valid_mapping_count = len(mapping_items)
+        # Stably sort P0 < P1 < P2 < P3 < unknown before capping so higher-severity
+        # findings are preserved when artifacts are truncated by count or byte budget.
+        mapping_items.sort(
+            key=lambda pair: FINDING_SEVERITY_RANK.get(
+                str(pair[1].get("severity") or "").strip().upper(), 4
+            )
+        )
+        truncated = valid_mapping_count > MAX_ARTIFACT_FINDINGS
+        normalized_findings: list[dict[str, Any]] = []
+        for idx, item in mapping_items[:MAX_ARTIFACT_FINDINGS]:
+            title_text = str(item.get("title") or "")
+            file_text = str(item.get("file") or "")
+            raw_id = item.get("finding_id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                finding_id = raw_id.strip()
+            else:
+                finding_id = (
+                    stable_finding_id(lane_for_id, title_text, file_text)
+                    or f"F{idx}"
+                )
+            bounded_file = " ".join(file_text.split())[:MAX_ARTIFACT_FINDING_FILE_CHARS]
+            bounded_title = " ".join(title_text.split())[:MAX_ARTIFACT_FINDING_TITLE_CHARS]
+            entry: dict[str, Any] = {
+                "finding_id": finding_id,
+                "severity": str(item.get("severity") or ""),
+                "file": bounded_file,
+                "line": int(item.get("line")) if isinstance(item.get("line"), int) and not isinstance(item.get("line"), bool) else 0,
+                "title": bounded_title,
+            }
+            normalized_findings.append(entry)
+        if normalized_findings or raw_count == 0:
+            payload["findings"] = normalized_findings
+            payload["findings_total"] = valid_mapping_count
+            payload["findings_truncated"] = truncated
+
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    size_budget = MAX_LOCAL_ARTIFACT_BYTES - ARTIFACT_STAGE_HEADROOM_BYTES
+    if "findings" in payload and len(serialized.encode("utf-8")) > size_budget:
+        kept = list(payload["findings"])
+        while kept and len(serialized.encode("utf-8")) > size_budget:
+            kept.pop()
+            if kept:
+                payload["findings"] = kept
+                payload["findings_truncated"] = True
+            else:
+                payload.pop("findings", None)
+                payload["findings_truncated"] = True
+            serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        if len(serialized.encode("utf-8")) > MAX_LOCAL_ARTIFACT_BYTES:
+            payload.pop("findings", None)
+            payload.pop("findings_truncated", None)
+            payload.pop("findings_total", None)
+            serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        path.write_text(serialized, encoding="utf-8")
         return path
     except OSError as exc:
         print(

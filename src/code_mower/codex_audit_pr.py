@@ -319,6 +319,7 @@ class CodexVerdict:
     p2_count: int = 0
     p3_count: int = 0
     findings: List[str] = field(default_factory=list)  # raw [P*] finding lines
+    structured_findings: Tuple[Dict[str, Any], ...] = ()
     # Local-only diagnostic for structured verdict self-inconsistency
     # (e.g. verdict=pass but P2 findings are present). This is not
     # rendered into the public PR comment; audit_pr() logs it to stderr.
@@ -667,6 +668,7 @@ def parse_structured_codex_verdict(data: Any) -> CodexVerdict:
         p2_count=p_counts[2],
         p3_count=p_counts[3],
         findings=finding_lines,
+        structured_findings=tuple(dict(finding) for finding in raw_findings),
         mismatch_note=mismatch_note,
     )
 
@@ -2463,6 +2465,27 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                 parsed.quarantine_reason if parsed.verdict == "UNKNOWN" else None
             ),
         )
+        private_context_active = private_context is not None and private_context.private
+        structured_findings = (
+            None
+            if private_context_active
+            else (
+                tuple(
+                    {
+                        **item,
+                        "finding_id": item.get("finding_id")
+                        or code_mower_decisions.stable_finding_id(
+                            "codex",
+                            _one_line(str(item.get("title") or ""), MAX_FINDING_TITLE_CHARS),
+                            _one_line(str(item.get("file") or ""), MAX_FINDING_FILE_CHARS),
+                        ),
+                    }
+                    for item in parsed.structured_findings
+                    if isinstance(item, dict)
+                )
+                or None
+            )
+        )
         artifact_path = write_audit_verdict_artifact(
             lane_id="codex-audit",
             repo=repo,
@@ -2474,6 +2497,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             comment_body=comment_body,
             quarantine_reason=quarantine_reason,
             duration_seconds=time.monotonic() - audit_started,
+            findings=structured_findings,
         )
         result.verdict_artifact_path = artifact_path
         if artifact_path is not None:

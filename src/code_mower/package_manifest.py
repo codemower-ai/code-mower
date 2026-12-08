@@ -70,6 +70,7 @@ PACKAGE_FILES = (
     ("src/code_mower/context_store.py", "src/code_mower/context_store.py", "core"),
     ("src/code_mower/context_connections.py", "src/code_mower/context_connections.py", "core"),
     ("src/code_mower/coworker_mcp.py", "src/code_mower/coworker_mcp.py", "core"),
+    ("src/code_mower/mcp_server.py", "src/code_mower/mcp_server.py", "core"),
     ("src/code_mower/coworker_retrieval.py", "src/code_mower/coworker_retrieval.py", "core"),
     ("src/code_mower/context_packets.py", "src/code_mower/context_packets.py", "core"),
     ("src/code_mower/context_review.py", "src/code_mower/context_review.py", "core"),

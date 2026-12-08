@@ -74,6 +74,7 @@ from . import local_llm_audit_pr
 from . import local_llm_bakeoff
 from . import local_llm_calibration
 from . import local_llm_profiles
+from . import mcp_server as code_mower_mcp_server
 from . import migration as code_mower_migration
 from . import muse_cli_audit_pr
 from . import next_steps as code_mower_next_steps
@@ -475,6 +476,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "lane-delivery": "Validate local builder lane delivery, handoff, and cleanup.",
     "lanes": "Show active PR lanes, gate state, local boards, and next action.",
     "local-llm": "Probe and run local OpenAI-compatible model lanes.",
+    "mcp": "Run the read-only MCP server or look up sanitized local audit verdicts.",
     "migration": "Rehearse standalone package and wrapper migration paths.",
     "merge-plan": "Inspect merge-readiness signals and lane labels.",
     "muse-cli": "Run a Muse CLI structured audit lane.",
@@ -629,6 +631,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "lane-delivery": code_mower_lane_delivery.main,
     "lanes": code_mower_lane_status.main,
     "local-llm": _local_llm_main,
+    "mcp": code_mower_mcp_server.main,
     "migration": code_mower_migration.main,
     "merge-plan": code_mower_merge.main,
     "muse-cli": muse_cli_audit_pr.main,

@@ -169,6 +169,14 @@ class MemoryGitHub:
                 return deepcopy(self.pr)
             if path == "/actions/runs/700":
                 return deepcopy(self.source)
+            if path.startswith("/contents/code-mower.yml?ref="):
+                raise HTTPError(
+                    "https://api.github.com" + path,
+                    404,
+                    "Not Found",
+                    {},
+                    BytesIO(b"{}"),
+                )
             if path.startswith("/actions/runs/"):
                 number = int(path.rsplit("/", 1)[1])
                 return deepcopy(next((run for run in self.runs if run["id"] == number), self.run))
@@ -1992,6 +2000,1251 @@ urllib.request.urlopen=response
             package.committed_package_manifest_text(
                 package.generate_committed_package_manifest(ROOT)
             ),
+        )
+
+
+class StructuredFindingsPublicationTests(unittest.TestCase):
+    PUBLIC_REPO = REPOSITORY | {"private": False}
+    PRIVATE_REPO = REPOSITORY | {"private": True}
+
+    def _local_blocked(self, lane="claude", *, findings=None, comment_extra=""):
+        value = artifact(lane, verdict="BLOCKED", created_at=NOW)
+        body = (
+            f"## {lane.title()} audit (merge-authority lane)\n\n"
+            f"Head SHA: `{HEAD}`\n"
+            "Findings: P0=0, P1=1, P2=0, P3=0\n\n"
+            "Summary:\nRaw prose that must never leave the runner.\n\n"
+            "Findings:\n\n"
+            "- [P1] Missing auth check on webhook route -- `src/webhook.py:42`\n"
+            f"{comment_extra}\n"
+            f"{pub.trailer(value)}\n"
+        )
+        local = {
+            "schema": "code_mower.auditVerdictArtifact.v1",
+            "repo": REPO,
+            "pr_number": 42,
+            "lane_id": lane + "-audit",
+            "head_sha_start": HEAD,
+            "head_sha_end": HEAD,
+            "verdict": "BLOCKED",
+            "created_at": datetime_text(NOW),
+            "trailer": pub.trailer(value),
+            "comment_body": body,
+            "posted_comment_url": None,
+            "source_run_id": 700,
+            "source_run_attempt": 1,
+            "source_job_id": 701,
+        }
+        if findings is not None:
+            local["findings"] = findings
+        return local
+
+    def test_config_validation_for_publication_include_structured_findings(self):
+        starter = ROOT / "src/code_mower/templates/code-mower.example.yml"
+        base = config.load_config(starter)
+        self.assertEqual(config.validate_config(base), [])
+        self.assertEqual(
+            config.publication_settings_from_config(base),
+            {"include_structured_findings": False},
+        )
+
+        enabled = deepcopy(base) | {"publication": {"include_structured_findings": True}}
+        self.assertEqual(config.validate_config(enabled), [])
+        self.assertEqual(
+            config.publication_settings_from_config(enabled),
+            {"include_structured_findings": True},
+        )
+
+        bad_type = deepcopy(base) | {"publication": {"include_structured_findings": "true"}}
+        issues = config.validate_config(bad_type)
+        self.assertTrue(
+            any(i.path == "publication.include_structured_findings" for i in issues),
+            issues,
+        )
+
+        bad_key = deepcopy(base) | {"publication": {"unknown_flag": True}}
+        issues = config.validate_config(bad_key)
+        self.assertTrue(any(i.path == "publication.unknown_flag" for i in issues), issues)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_true = Path(tmp) / "true.yml"
+            cfg_true.write_text(
+                "version: 1\npublication:\n  include_structured_findings: true # opt-in\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(pub.read_publication_include_structured_findings(cfg_true))
+
+            cfg_cap_true = Path(tmp) / "cap_true.yml"
+            cfg_cap_true.write_text(
+                "version: 1\npublication:\n  include_structured_findings: True\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(pub.read_publication_include_structured_findings(cfg_cap_true))
+
+            cfg_cap_false = Path(tmp) / "cap_false.yml"
+            cfg_cap_false.write_text(
+                "version: 1\npublication:\n  include_structured_findings: False\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(pub.read_publication_include_structured_findings(cfg_cap_false))
+
+            for scalar in ("None", "null", "~", "{}"):
+                cfg_null = Path(tmp) / f"null_{scalar.replace('{', 'b').replace('}', 'b')}.yml"
+                cfg_null.write_text(f"version: 1\npublication: {scalar}\n", encoding="utf-8")
+                self.assertFalse(pub.read_publication_include_structured_findings(cfg_null))
+
+            # Whitespace before ':' and consistent root indentation match _YamlSubsetParser.
+            cfg_spaced = Path(tmp) / "spaced.yml"
+            cfg_spaced.write_text(
+                "version: 1\npublication :\n  include_structured_findings : true\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(pub.read_publication_include_structured_findings(cfg_spaced))
+
+            cfg_indented_root = Path(tmp) / "indented_root.yml"
+            cfg_indented_root.write_text(
+                "  version: 1\n  publication:\n    include_structured_findings : true\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(pub.read_publication_include_structured_findings(cfg_indented_root))
+
+            cfg_indented_null = Path(tmp) / "indented_null.yml"
+            cfg_indented_null.write_text(
+                "  version: 1\n  publication : None\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(pub.read_publication_include_structured_findings(cfg_indented_null))
+
+            cfg_indented_nested = Path(tmp) / "indented_nested.yml"
+            cfg_indented_nested.write_text(
+                "  version: 1\n  publication:\n    other:\n      include_structured_findings: true\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(pub.Refused) as ctx:
+                pub.read_publication_include_structured_findings(cfg_indented_nested)
+            self.assertEqual(pub.refusal_code(ctx.exception), "INVALID_PUBLICATION_CONFIG")
+
+            # Duplicate include_structured_findings keys or duplicate publication blocks fail closed.
+            cfg_dup_key = Path(tmp) / "dup_key.yml"
+            cfg_dup_key.write_text(
+                "version: 1\npublication:\n  include_structured_findings: true\n  include_structured_findings: false\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(pub.Refused):
+                pub.read_publication_include_structured_findings(cfg_dup_key)
+
+            cfg_dup_block = Path(tmp) / "dup_block.yml"
+            cfg_dup_block.write_text(
+                "version: 1\npublication:\n  include_structured_findings: true\n"
+                "audit:\n  max_diff_bytes: 180000\n"
+                "publication:\n  include_structured_findings: false\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(pub.Refused):
+                pub.read_publication_include_structured_findings(cfg_dup_block)
+
+            # Unrecognized keys inside `publication:` (nested or sibling) fail closed to match config.py.
+            for name, content in (
+                (
+                    "nested.yml",
+                    "version: 1\npublication:\n  other:\n    include_structured_findings: true\n",
+                ),
+                (
+                    "unknown_only.yml",
+                    "version: 1\npublication:\n  unknown_flag: true\n",
+                ),
+                (
+                    "unknown_with_valid.yml",
+                    "version: 1\npublication:\n  include_structured_findings: true\n  extra_key: false\n",
+                ),
+            ):
+                cfg_unknown = Path(tmp) / name
+                cfg_unknown.write_text(content, encoding="utf-8")
+                with self.subTest(name=name), self.assertRaises(pub.Refused) as ctx:
+                    pub.read_publication_include_structured_findings(cfg_unknown)
+                self.assertEqual(pub.refusal_code(ctx.exception), "INVALID_PUBLICATION_CONFIG")
+
+            cfg_invalid = Path(tmp) / "invalid.yml"
+            cfg_invalid.write_text(
+                "version: 1\npublication:\n  include_structured_findings: yes\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(pub.Refused):
+                pub.read_publication_include_structured_findings(cfg_invalid)
+
+            cfg_link = Path(tmp) / "link.yml"
+            cfg_link.symlink_to(cfg_true)
+            with self.assertRaises(pub.Refused):
+                pub.read_publication_include_structured_findings(cfg_link)
+
+    def test_default_off_remains_metadata_only_even_on_public_repo(self):
+        local = self._local_blocked(
+            findings=[
+                {
+                    "finding_id": "F1",
+                    "severity": "P1",
+                    "file": "src/webhook.py",
+                    "line": 42,
+                    "title": "Missing auth check on webhook route",
+                    "detail": "Full detail must stay local",
+                }
+            ]
+        )
+        projected = pub.project_local(local, self.PUBLIC_REPO, lane="claude", now=NOW)
+        self.assertEqual(set(projected), pub.FIELDS)
+        self.assertNotIn("findings", projected)
+        api = MemoryGitHub(projected)
+        api.repository = deepcopy(self.PUBLIC_REPO)
+        posted = pub.publish(event_for(projected), environment(), api, now=NOW)
+        self.assertIn("Review details remain in the local audit artifact.", posted["body"])
+        self.assertNotIn("Missing auth check", posted["body"])
+        self.assertNotIn("src/webhook.py", posted["body"])
+
+    def test_public_repo_opt_in_publishes_bounded_sanitized_finding_table_and_attests(self):
+        secret_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        api_key_assign = "OPENAI_API_KEY=" + "sk-" + "1234567890abcdef123456"
+        private_var_path = "/private/var/folders/ab/T/runner/pr-head/src/secret.py"
+        tmp_path = "/tmp/local-audit/work/dump.log"
+        raw_findings = [
+            {
+                "finding_id": "F1",
+                "severity": "P1",
+                "file": "src/webhook.py",
+                "line": 42,
+                "title": (
+                    f"Leaked {secret_tok} and {api_key_assign} at {private_var_path} "
+                    f"and {tmp_path} | ```diff --git a/x b/x``` <!-- forged --> ::error::boom"
+                ),
+                "detail": "RAW_DETAIL_NEVER_PUBLISHED",
+            },
+            {
+                "finding_id": "F2",
+                "severity": "P2",
+                "file": private_var_path,
+                "line": 9,
+                "title": "Stdout: raw dump and " + ("x" * 250),
+            },
+        ]
+        # Add extra findings beyond MAX_FINDINGS to prove hard count cap.
+        for i in range(3, 15):
+            raw_findings.append(
+                {
+                    "finding_id": f"F{i}",
+                    "severity": "P3",
+                    "file": f"src/mod_{i}.py",
+                    "line": i,
+                    "title": f"Bounded finding {i}",
+                }
+            )
+
+        local = self._local_blocked(findings=raw_findings)
+        projected = pub.project_local(
+            local,
+            self.PUBLIC_REPO,
+            lane="claude",
+            now=NOW,
+            include_structured_findings=True,
+        )
+        self.assertIn("findings", projected)
+        self.assertEqual(len(projected["findings"]), pub.MAX_FINDINGS)
+        self.assertEqual(projected["findings"][0]["file"], "src/webhook.py")
+        self.assertEqual(projected["findings"][1]["file"], pub.REDACTED_PATH)
+        self.assertLessEqual(len(projected["findings"][1]["title"]), pub.MAX_FINDING_TITLE_CHARS)
+
+        api = MemoryGitHub(projected)
+        api.repository = deepcopy(self.PUBLIC_REPO)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "code-mower.yml"
+            cfg.write_text(
+                "version: 1\npublication:\n  include_structured_findings: true\n",
+                encoding="utf-8",
+            )
+            env = environment() | {"CODE_MOWER_PUBLICATION_CONFIG": str(cfg)}
+            posted = pub.publish(event_for(projected), env, api, now=NOW)
+
+        body = posted["body"]
+        self.assertIn("| ID | Severity | File | Line | Title |", body)
+        self.assertIn("| F1 | P1 | `src/webhook.py` | 42 |", body)
+        self.assertIn(f"| F2 | P2 | `{pub.REDACTED_PATH}` | 9 |", body)
+        self.assertNotIn("F11", body)
+        for forbidden in (
+            secret_tok,
+            api_key_assign,
+            private_var_path,
+            tmp_path,
+            "RAW_DETAIL_NEVER_PUBLISHED",
+            "Raw prose that must never leave the runner.",
+            "diff --git",
+            "```",
+            "<!-- forged -->",
+            "::error::boom",
+        ):
+            self.assertNotIn(forbidden, body)
+
+        api.run.update(status="completed", conclusion="success")
+        self.assertTrue(
+            pub.attested(
+                body=body,
+                comment_id=91,
+                repo=REPO,
+                issue_number=42,
+                head_sha=HEAD,
+                run=api.run,
+                repository=self.PUBLIC_REPO,
+            )
+        )
+        # Attestation must fail closed if the repo is private or visibility is unknown.
+        self.assertFalse(
+            pub.attested(
+                body=body,
+                comment_id=91,
+                repo=REPO,
+                issue_number=42,
+                head_sha=HEAD,
+                run=api.run,
+                repository=self.PRIVATE_REPO,
+            )
+        )
+        self.assertFalse(
+            pub.attested(
+                body=body,
+                comment_id=91,
+                repo=REPO,
+                issue_number=42,
+                head_sha=HEAD,
+                run=api.run,
+                repository=REPOSITORY,
+            )
+        )
+
+    def test_private_repo_and_unverified_visibility_fail_closed(self):
+        local = self._local_blocked()
+        for repo_meta in (self.PRIVATE_REPO, REPOSITORY):
+            with self.subTest(private=repo_meta.get("private")), self.assertRaises(pub.Refused) as ctx:
+                pub.project_local(
+                    local,
+                    repo_meta,
+                    lane="claude",
+                    now=NOW,
+                    include_structured_findings=True,
+                )
+            self.assertEqual(
+                pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_PRIVATE_REPO"
+            )
+
+        # Even if an artifact with findings was projected on a public repo,
+        # publish() refuses if the repo is private or if opt-in is disabled.
+        projected = pub.project_local(
+            local,
+            self.PUBLIC_REPO,
+            lane="claude",
+            now=NOW,
+            include_structured_findings=True,
+        )
+        api_priv = MemoryGitHub(projected)
+        api_priv.repository = deepcopy(self.PRIVATE_REPO)
+        with self.assertRaises(pub.Refused) as ctx:
+            pub.publish(
+                event_for(projected),
+                environment(),
+                api_priv,
+                now=NOW,
+                include_structured_findings=True,
+            )
+        self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_PRIVATE_REPO")
+        self.assertEqual(api_priv.writes, [])
+
+        api_off = MemoryGitHub(projected)
+        api_off.repository = deepcopy(self.PUBLIC_REPO)
+        with self.assertRaises(pub.Refused) as ctx:
+            pub.publish(
+                event_for(projected),
+                environment(),
+                api_off,
+                now=NOW,
+                include_structured_findings=False,
+            )
+        self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
+        self.assertEqual(api_off.writes, [])
+
+    def test_seal_and_comment_tampering_on_findings_is_rejected(self):
+        local = self._local_blocked(
+            findings=[
+                {
+                    "finding_id": "F1",
+                    "severity": "P1",
+                    "file": "src/webhook.py",
+                    "line": 42,
+                    "title": "Original blocking finding",
+                }
+            ]
+        )
+        projected = pub.project_local(
+            local,
+            self.PUBLIC_REPO,
+            lane="claude",
+            now=NOW,
+            include_structured_findings=True,
+        )
+        tampered = deepcopy(projected)
+        tampered["findings"][0]["title"] = "Tampered finding in transit"
+
+        # Source job sealed `projected`; submitting `tampered` (even with recomputed
+        # client_payload digest) fails source seal verification.
+        api = MemoryGitHub(projected)
+        api.repository = deepcopy(self.PUBLIC_REPO)
+        with self.assertRaises(pub.Refused) as ctx:
+            pub.publish(
+                event_for(tampered),
+                environment(),
+                api,
+                now=NOW,
+                include_structured_findings=True,
+            )
+        self.assertEqual(
+            pub.refusal_code(ctx.exception), "SOURCE_REVIEWER_SEAL_MISSING_OR_AMBIGUOUS"
+        )
+        self.assertEqual(api.writes, [])
+
+        # Editing the rendered table in a published comment breaks attestation.
+        posted = pub.publish(
+            event_for(projected),
+            environment(),
+            api,
+            now=NOW,
+            include_structured_findings=True,
+        )
+        api.run.update(status="completed", conclusion="success")
+        edited_body = posted["body"].replace(
+            "Original blocking finding", "Edited table text", 1
+        )
+        self.assertFalse(
+            pub.attested(
+                body=edited_body,
+                comment_id=91,
+                repo=REPO,
+                issue_number=42,
+                head_sha=HEAD,
+                run=api.run,
+                repository=self.PUBLIC_REPO,
+            )
+        )
+
+    def test_adversarial_unredacted_findings_rejected_by_validate(self):
+        base = artifact(verdict="BLOCKED")
+        unsafe_findings = [
+            [{"finding_id": "F1", "severity": "P1", "file": "/private/var/folders/x/a.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "/tmp/work/a.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "/srv/ci/workspace/src/app.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "path /srv/ci/workspace/src/app.py leaked"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "path /mnt/builds/repo/file.py leaked"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": r"path C:\builds\repo\app.py leaked"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": r"path \\fileserver\share\app.py leaked"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "../escape.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "leaks ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "-----BEGIN " + "RSA PRIVATE KEY-----"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "diff --git a/x b/x"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "@@ -1,2 +1,2 @@ hunk"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "```python code```"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "transcript: raw"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "has | pipe"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "<!-- comment -->"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "line1\nline2"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "see [evil](https://evil.example)"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "![img](https://evil.example/a.png)"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "<script>alert(1)</script>"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ping @octocat about issue"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ping @org/security-team"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "<https://evil.example>"}],
+            # Code excerpts, quoted literals, inline backtick code, high-entropy tokens, control chars, and >120 chars.
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "if (x = 1) { return 0; }"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "assign token = value"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": 'leaked "quoted_literal" here'}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "leaked 'single_quoted' here"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "calls `secret_fn()` directly"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "token AbCdEf0123456789XyZ987 leaked"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "jwt eyJhbGciOiJIUzI1NiIsInR5cCI6"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "digest deadbeef0123456789abcdef"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "control\x85char"}],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "a" * (pub.MAX_FINDING_TITLE_CHARS + 1)}],
+            # Secret-shaped or arbitrary finding_id values must be rejected.
+            [{"finding_id": "AKIA1234567890ABCDEF", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "sk-proj-1234567890abcdef12", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "secret_value_leak", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ok"}],
+            # Structural / count violations
+            [
+                {"finding_id": f"F{i}", "severity": "P2", "file": "src/a.py", "line": i, "title": "ok"}
+                for i in range(1, pub.MAX_FINDINGS + 2)
+            ],
+            [
+                {"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "a"},
+                {"finding_id": "F1", "severity": "P1", "file": "src/b.py", "line": 2, "title": "b"},
+            ],
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "a", "detail": "extra"}],
+        ]
+        for findings in unsafe_findings:
+            with self.subTest(findings=findings[0]), self.assertRaises(pub.Refused):
+                text = pub.canonical(base | {"findings": findings})
+                pub.validate(text, pub.digest(text), now=NOW)
+
+    def test_sanitize_preserves_legitimate_a_b_prefixes_and_neutralizes_markdown_html_mentions(self):
+        self.assertEqual(pub.sanitize_finding_file("a/service.py"), "a/service.py")
+        self.assertEqual(pub.sanitize_finding_file("b/handler.py"), "b/handler.py")
+        self.assertEqual(pub.sanitize_finding_file("./a/service.py"), "a/service.py")
+        self.assertEqual(
+            pub.sanitize_finding_file("a/service.py", strip_diff_prefix=True),
+            "service.py",
+        )
+
+        # Legitimate math comparisons without assignment stay readable.
+        math_title = pub.sanitize_finding_title("Missing validation when seats < 1 or total < 0")
+        self.assertEqual(math_title, "Missing validation when seats < 1 or total < 0")
+        pub.validate_findings(
+            [{"finding_id": "F1", "severity": "P1", "file": "a/billing.py", "line": 10, "title": math_title}]
+        )
+
+        # Markdown links/images, HTML tags, autolinks, and @mentions are neutralized.
+        cleaned = pub.sanitize_finding_title(
+            "Check [docs](https://evil.example) ![x](https://evil.example/p.png) "
+            "<img src=x> <https://evil.example> notify @octocat and @org/team"
+        )
+        for forbidden in ("https://evil.example", "![", "](", "<img", "@octocat", "@org/team"):
+            self.assertNotIn(forbidden, cleaned)
+        self.assertIn("docs", cleaned)
+        self.assertIn("octocat", cleaned)
+        pub.validate_findings(
+            [{"finding_id": "F1", "severity": "P2", "file": "b/handler.py", "line": 5, "title": cleaned}]
+        )
+        # Stable hashed finding IDs (20-char digest from decisions.stable_finding_id) remain
+        # accepted end-to-end, while secret-shaped IDs are replaced.
+        from code_mower.decisions import stable_finding_id
+        from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact
+
+        expected_claude_id = stable_finding_id("claude", "Second valid title", "b/handler.py")
+        self.assertRegex(expected_claude_id, r"^claude:[0-9a-f]{20}$")
+        pub.validate_findings(
+            [{"finding_id": expected_claude_id, "severity": "P1", "file": "b/handler.py", "line": 10, "title": "ok"}]
+        )
+        sanitized, _ = pub.extract_sanitized_findings(
+            {
+                "findings": [
+                    {
+                        "finding_id": "AKIA1234567890ABCDEF",
+                        "severity": "P1",
+                        "file": "a/billing.py",
+                        "line": 10,
+                        "title": "Valid title",
+                    },
+                    {
+                        "finding_id": expected_claude_id,
+                        "severity": "P2",
+                        "file": "b/handler.py",
+                        "line": 20,
+                        "title": "Second valid title",
+                    },
+                ]
+            }
+        )
+        self.assertEqual(sanitized[0]["finding_id"], "F1")
+        self.assertEqual(sanitized[1]["finding_id"], expected_claude_id)
+
+        # write_audit_verdict_artifact computes stable <lane>:<hex> IDs matching decisions.py.
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"CODE_MOWER_VERDICT_ARTIFACT_DIR": tmp}):
+                saved = write_audit_verdict_artifact(
+                    lane_id="codex-audit",
+                    repo=REPO,
+                    pr_number=42,
+                    head_sha_start=HEAD,
+                    head_sha_end=HEAD,
+                    verdict="BLOCKED",
+                    trailer=pub.trailer(artifact("codex", verdict="BLOCKED")),
+                    comment_body="## Codex audit (merge-authority lane)\n\n",
+                    findings=[
+                        {
+                            "severity": "P1",
+                            "file": "b/handler.py",
+                            "line": 20,
+                            "title": "Second valid title",
+                        }
+                    ],
+                )
+            assert saved is not None
+            stored = json.loads(saved.read_text(encoding="utf-8"))
+            expected_codex_id = stable_finding_id("codex", "Second valid title", "b/handler.py")
+            self.assertEqual(stored["findings"][0]["finding_id"], expected_codex_id)
+            extracted, _ = pub.extract_sanitized_findings(stored)
+            self.assertEqual(extracted[0]["finding_id"], expected_codex_id)
+
+    def test_legacy_comment_body_retains_stable_finding_ids_and_spaced_file_locations(self):
+        from code_mower.decisions import render_audit_findings_marker, stable_finding_id
+
+        stable_id_1 = stable_finding_id("claude", "Broken link in guide", "docs/my file.md")
+        stable_id_2 = stable_finding_id("claude", "Missing guard", "src/app.py")
+
+        # 1. Bullet fallback without embedded marker preserves `Finding ID:` lines and
+        #    parses backtick-delimited paths containing spaces (sanitizing the file path
+        #    without dropping the finding).
+        legacy_bullets = {
+            "verdict": "BLOCKED",
+            "comment_body": (
+                "## Claude audit (merge-authority lane)\n\n"
+                "Findings:\n\n"
+                "- [P1] Broken link in guide -- `docs/my file.md:12`\n"
+                f"  Finding ID: `{stable_id_1}`\n"
+                "  Detail text.\n"
+                "- [P2] Missing guard -- `src/app.py:45`\n"
+                f"  Finding ID: `{stable_id_2}`\n"
+                "- [P2] Secret ID must be replaced -- `src/other.py:8`\n"
+                "  Finding ID: `AKIA1234567890ABCDEF`\n"
+            ),
+        }
+        extracted, total = pub.extract_sanitized_findings(legacy_bullets)
+        self.assertEqual(total, 3)
+        self.assertEqual(len(extracted), 3)
+        self.assertEqual(extracted[0]["finding_id"], stable_id_1)
+        self.assertEqual(extracted[0]["line"], 12)
+        self.assertEqual(extracted[0]["file"], pub.REDACTED_PATH)
+        self.assertEqual(extracted[0]["title"], "Broken link in guide")
+        self.assertEqual(extracted[1]["finding_id"], stable_id_2)
+        self.assertEqual(extracted[1]["file"], "src/app.py")
+        self.assertEqual(extracted[1]["line"], 45)
+        self.assertEqual(extracted[2]["finding_id"], "F3")
+        pub.validate_findings(extracted)
+
+        # 2. Embedded CODE_MOWER_AUDIT_FINDINGS marker is decoded and retains stable IDs.
+        marker = render_audit_findings_marker(
+            lane="codex",
+            findings=[
+                {
+                    "severity": "P1",
+                    "title": "Spaced path finding",
+                    "file": "docs/my file.md",
+                    "line": 12,
+                }
+            ],
+            complete=True,
+        )
+        expected_marker_id = stable_finding_id("codex", "Spaced path finding", "docs/my file.md")
+        legacy_marker = {
+            "verdict": "BLOCKED",
+            "comment_body": f"## Codex audit (merge-authority lane)\n\n{marker}\n",
+        }
+        marker_extracted, marker_total = pub.extract_sanitized_findings(legacy_marker)
+        self.assertEqual(marker_total, 1)
+        self.assertEqual(marker_extracted[0]["finding_id"], expected_marker_id)
+        self.assertEqual(marker_extracted[0]["line"], 12)
+        self.assertEqual(marker_extracted[0]["file"], pub.REDACTED_PATH)
+        pub.validate_findings(marker_extracted)
+
+    def test_large_codex_verdict_artifact_stays_within_1mib_reader_limit(self):
+        from code_mower import mcp_server
+        from code_mower.provider_runners.verdict_artifacts import (
+            MAX_ARTIFACT_FINDINGS,
+            MAX_LOCAL_ARTIFACT_BYTES,
+            write_audit_verdict_artifact,
+        )
+
+        # 1. Large ~850 KiB comment_body + 60 findings with huge detail blobs must omit detail,
+        #    cap findings count, stay <= 1 MiB, and load cleanly via read_local() and MCP.
+        large_body = (
+            "## Codex audit (merge-authority lane)\n\n"
+            f"Head SHA: `{HEAD}`\n"
+            "Summary:\n" + ("S" * (850 * 1024)) + "\n\n"
+            "Findings:\n\n"
+            "- [P1] Blocking defect -- `src/core.py:12`\n\n"
+            f"{pub.trailer(artifact('codex', verdict='BLOCKED'))}\n"
+        )
+        huge_findings = [
+            {
+                "severity": "P1",
+                "file": f"src/file_{idx}.py",
+                "line": idx,
+                "title": f"Finding {idx} " + ("T" * 500),
+                "detail": "D" * (20 * 1024),
+            }
+            for idx in range(1, 61)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"CODE_MOWER_VERDICT_ARTIFACT_DIR": tmp}):
+                path = write_audit_verdict_artifact(
+                    lane_id="codex-audit",
+                    repo=REPO,
+                    pr_number=42,
+                    head_sha_start=HEAD,
+                    head_sha_end=HEAD,
+                    verdict="BLOCKED",
+                    trailer=pub.trailer(artifact("codex", verdict="BLOCKED")),
+                    comment_body=large_body,
+                    findings=huge_findings,
+                )
+            assert path is not None
+            raw_bytes = path.read_bytes()
+            self.assertLessEqual(len(raw_bytes), MAX_LOCAL_ARTIFACT_BYTES)
+            loaded = pub.read_local(path)
+            self.assertLessEqual(len(loaded["findings"]), MAX_ARTIFACT_FINDINGS)
+            self.assertEqual(loaded["findings_total"], 60)
+            self.assertTrue(loaded.get("findings_truncated"))
+            self.assertTrue(all("detail" not in item for item in loaded["findings"]))
+            mcp_result = mcp_server.audit_verdict_get(REPO, 42, HEAD, "codex", cache_root=tmp)
+            self.assertTrue(mcp_result["found"])
+            self.assertEqual(mcp_result["verdict"], "BLOCKED")
+            self.assertEqual(mcp_result["finding_count"], 60)
+            self.assertTrue(mcp_result["findings_truncated"])
+            self.assertEqual(len(mcp_result["findings"]), pub.MAX_FINDINGS)
+
+        # 2. Near-ceiling comment_body (~1,018 KiB) trims/omits findings so total JSON stays <= 1 MiB.
+        near_ceiling_body = (
+            "## Codex audit (merge-authority lane)\n\n"
+            f"Head SHA: `{HEAD}`\n"
+            "Summary:\n" + ("B" * (1018 * 1024)) + "\n\n"
+            "- [P1] Near ceiling blocker -- `src/core.py:7`\n\n"
+            f"{pub.trailer(artifact('codex', verdict='BLOCKED'))}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"CODE_MOWER_VERDICT_ARTIFACT_DIR": tmp}):
+                path2 = write_audit_verdict_artifact(
+                    lane_id="codex-audit",
+                    repo=REPO,
+                    pr_number=42,
+                    head_sha_start=HEAD,
+                    head_sha_end=HEAD,
+                    verdict="BLOCKED",
+                    trailer=pub.trailer(artifact("codex", verdict="BLOCKED")),
+                    comment_body=near_ceiling_body,
+                    findings=huge_findings,
+                )
+            assert path2 is not None
+            self.assertLessEqual(len(path2.read_bytes()), MAX_LOCAL_ARTIFACT_BYTES)
+            loaded2 = pub.read_local(path2)
+            self.assertEqual(loaded2["verdict"], "BLOCKED")
+
+    def test_redacts_arbitrary_absolute_paths_and_sorts_severity_before_truncation(self):
+        from code_mower import mcp_server
+        from code_mower.provider_runners.verdict_artifacts import (
+            MAX_ARTIFACT_FINDINGS,
+            write_audit_verdict_artifact,
+        )
+
+        # 1. Arbitrary POSIX / Windows / UNC absolute paths are redacted while repo-relative paths survive.
+        self.assertEqual(pub.sanitize_finding_file("/srv/ci/workspace/src/app.py"), pub.REDACTED_PATH)
+        self.assertEqual(pub.sanitize_finding_file("/mnt/builds/repo/file.py"), pub.REDACTED_PATH)
+        self.assertEqual(pub.sanitize_finding_file(r"\\fileserver\share\app.py"), pub.REDACTED_PATH)
+        self.assertEqual(pub.sanitize_finding_file("src/foo.py"), "src/foo.py")
+
+        redacted_title = pub.sanitize_finding_title(
+            "Leak at /srv/ci/workspace/src/app.py and /mnt/builds/repo/file.py "
+            r"plus C:\builds\app.py and \\fileserver\share\secret.txt, see src/foo.py"
+        )
+        for leaked in (
+            "/srv/ci/workspace/src/app.py",
+            "/mnt/builds/repo/file.py",
+            r"C:\builds\app.py",
+            r"\\fileserver\share\secret.txt",
+        ):
+            self.assertNotIn(leaked, redacted_title)
+        self.assertIn("src/foo.py", redacted_title)
+        pub.validate_findings(
+            [{"finding_id": "F1", "severity": "P1", "file": "src/foo.py", "line": 3, "title": redacted_title}]
+        )
+
+        # 2. 12 P3 findings followed by 1 P1 blocker -> P1 appears first in bounded 10-item summary.
+        mixed = [
+            {
+                "severity": "P3",
+                "file": f"src/minor_{i}.py",
+                "line": i,
+                "title": f"Minor style note {i}",
+            }
+            for i in range(1, 13)
+        ] + [
+            {
+                "severity": "P1",
+                "file": "src/auth.py",
+                "line": 99,
+                "title": "Critical auth bypass blocker",
+            }
+        ]
+        extracted, total = pub.extract_sanitized_findings({"findings": mixed})
+        self.assertEqual(total, 13)
+        self.assertEqual(len(extracted), pub.MAX_FINDINGS)
+        self.assertEqual(extracted[0]["severity"], "P1")
+        self.assertEqual(extracted[0]["file"], "src/auth.py")
+        self.assertEqual(extracted[0]["title"], "Critical auth bypass blocker")
+        self.assertEqual(extracted[1]["title"], "Minor style note 1")
+
+        # 3. 55 P3 findings followed by 1 P0 and 1 P1 -> P0 and P1 survive the 50-item artifact cap
+        #    and surface first in MCP audit_verdict_get.
+        many = [
+            {
+                "severity": "P3",
+                "file": f"src/note_{i}.py",
+                "line": i,
+                "title": f"Note {i}",
+            }
+            for i in range(1, 56)
+        ] + [
+            {"severity": "P1", "file": "src/gate.py", "line": 42, "title": "P1 blocker"},
+            {"severity": "P0", "file": "src/sec.py", "line": 7, "title": "P0 security blocker"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"CODE_MOWER_VERDICT_ARTIFACT_DIR": tmp}):
+                saved = write_audit_verdict_artifact(
+                    lane_id="codex-audit",
+                    repo=REPO,
+                    pr_number=42,
+                    head_sha_start=HEAD,
+                    head_sha_end=HEAD,
+                    verdict="BLOCKED",
+                    trailer=pub.trailer(artifact("codex", verdict="BLOCKED")),
+                    comment_body="## Codex audit (merge-authority lane)\n\n",
+                    findings=many,
+                )
+            assert saved is not None
+            stored = pub.read_local(saved)
+            self.assertEqual(len(stored["findings"]), MAX_ARTIFACT_FINDINGS)
+            self.assertEqual(stored["findings_total"], 57)
+            self.assertTrue(stored["findings_truncated"])
+            self.assertEqual(stored["findings"][0]["severity"], "P0")
+            self.assertEqual(stored["findings"][1]["severity"], "P1")
+
+            mcp_res = mcp_server.audit_verdict_get(REPO, 42, HEAD, "codex", cache_root=tmp)
+            self.assertTrue(mcp_res["found"])
+            self.assertEqual(mcp_res["finding_count"], 57)
+            self.assertTrue(mcp_res["findings_truncated"])
+            self.assertEqual(mcp_res["findings"][0]["severity"], "P0")
+            self.assertEqual(mcp_res["findings"][1]["severity"], "P1")
+
+    def test_direct_script_invocation_of_audit_runners_succeeds(self):
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+        for script in ("src/code_mower/claude_audit_pr.py", "src/code_mower/codex_audit_pr.py"):
+            with self.subTest(script=script):
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / script), "--help"],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_legacy_artifact_preserves_complete_false_and_omitted_finding_counts(self):
+        from code_mower import mcp_server
+        from code_mower.decisions import render_audit_findings_marker
+
+        # Legacy 60-finding artifact: 50 rendered in marker with complete=False,
+        # Findings header totaling 60, plus omitted notice for 10 additional findings.
+        rendered_50 = [
+            {
+                "severity": "P1" if idx == 1 else "P3",
+                "title": f"Legacy finding {idx}",
+                "file": f"src/f_{idx}.py",
+                "line": idx,
+            }
+            for idx in range(1, 51)
+        ]
+        marker = render_audit_findings_marker(
+            lane="codex",
+            findings=rendered_50,
+            complete=False,
+        )
+        body = (
+            "## Codex audit (merge-authority lane)\n\n"
+            f"Head SHA: `{HEAD}`\n"
+            "Findings: P0=0, P1=1, P2=0, P3=59\n\n"
+            "Summary:\nLegacy large review.\n\n"
+            "Findings:\n\n"
+            f"{marker}\n\n"
+            "- [P1] Legacy finding 1 -- `src/f_1.py:1`\n\n"
+            "... 10 additional finding(s) omitted from the comment "
+            "to stay within GitHub's comment limits.\n\n"
+            f"{pub.trailer(artifact('codex', verdict='BLOCKED'))}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            head_dir = Path(tmp) / "owner__repo" / "pr-42" / HEAD[:16]
+            head_dir.mkdir(parents=True)
+            legacy_file = head_dir / "20261001T100000Z-codex-audit-blocked.json"
+            legacy_file.write_text(
+                json.dumps(
+                    {
+                        "schema": "code_mower.auditVerdictArtifact.v1",
+                        "lane_id": "codex-audit",
+                        "repo": REPO,
+                        "pr_number": 42,
+                        "head_sha_start": HEAD,
+                        "head_sha_end": HEAD,
+                        "verdict": "BLOCKED",
+                        "trailer": pub.trailer(artifact("codex", verdict="BLOCKED")),
+                        "comment_body": body,
+                        "created_at": "2026-10-01T10:00:00Z",
+                        "posted_comment_url": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = mcp_server.audit_verdict_get(REPO, 42, HEAD, "codex", cache_root=tmp)
+            self.assertTrue(res["found"])
+            self.assertEqual(res["finding_count"], 60)
+            self.assertTrue(res["findings_truncated"])
+            self.assertEqual(len(res["findings"]), pub.MAX_FINDINGS)
+
+        # Even if a legacy marker holds only 3 items with complete=False and no header,
+        # complete=False alone still propagates findings_truncated=True.
+        incomplete_marker = render_audit_findings_marker(
+            lane="claude",
+            findings=[
+                {"severity": "P1", "title": "First", "file": "src/a.py", "line": 1},
+            ],
+            complete=False,
+        )
+        sanitized, total, truncated = pub.extract_sanitized_findings_with_metadata(
+            {
+                "verdict": "BLOCKED",
+                "comment_body": f"## Claude audit (merge-authority lane)\n\n{incomplete_marker}\n",
+            }
+        )
+        self.assertEqual(len(sanitized), 1)
+        self.assertEqual(total, 1)
+        self.assertTrue(truncated)
+
+        # Real provider-generated headers include a parenthetical blocker-policy suffix
+        # (both ASCII `->` from Claude and Unicode `→` from Codex).
+        for provider_header in (
+            "Findings: P0=0, P1=1, P2=0, P3=59 (blocker policy: any P0/P1/P2 -> BLOCKED)",
+            "Findings: P0=0, P1=1, P2=0, P3=59 (blocker policy: any P0/P1/P2 \u2192 BLOCKED)",
+        ):
+            with self.subTest(provider_header=provider_header):
+                provider_body = (
+                    "## Codex audit (merge-authority lane)\n\n"
+                    f"Head SHA: `{HEAD}`\n"
+                    f"{provider_header}\n\n"
+                    "Summary:\nProvider-rendered review.\n\n"
+                    "Findings:\n\n"
+                    "- [P1] Legacy blocker -- `src/f_1.py:1`\n\n"
+                    f"{pub.trailer(artifact('codex', verdict='BLOCKED'))}\n"
+                )
+                s2, total2, trunc2 = pub.extract_sanitized_findings_with_metadata(
+                    {"verdict": "BLOCKED", "comment_body": provider_body}
+                )
+                self.assertEqual(len(s2), 1)
+                self.assertEqual(total2, 60)
+                self.assertTrue(trunc2)
+
+    def test_claude_blocked_artifact_recovers_findings_even_when_findings_field_empty_or_strings(self):
+        from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact
+
+        # Passing rendered strings to write_audit_verdict_artifact omits `findings` instead of writing `[]`.
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"CODE_MOWER_VERDICT_ARTIFACT_DIR": tmp}):
+                path = write_audit_verdict_artifact(
+                    lane_id="claude-audit",
+                    repo=REPO,
+                    pr_number=42,
+                    head_sha_start=HEAD,
+                    head_sha_end=HEAD,
+                    verdict="BLOCKED",
+                    trailer=pub.trailer(artifact("claude", verdict="BLOCKED")),
+                    comment_body=(
+                        "## Claude audit (merge-authority lane)\n\n"
+                        f"Head SHA: `{HEAD}`\n"
+                        "Findings:\n\n"
+                        "- [P1] Bypass skips required reviewer verdict -- `a/auth.py:12`\n\n"
+                        f"{pub.trailer(artifact('claude', verdict='BLOCKED'))}\n"
+                    ),
+                    findings=["- [P1] Bypass skips required reviewer verdict -- `a/auth.py:12`"],  # type: ignore[list-item]
+                )
+            assert path is not None
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("findings", stored)
+
+        # Even if an artifact explicitly contains `"findings": []` on a BLOCKED Claude verdict,
+        # extract_sanitized_findings falls back to the rendered `[P*]` lines in comment_body.
+        local = self._local_blocked(lane="claude", findings=[])
+        projected = pub.project_local(
+            local,
+            self.PUBLIC_REPO,
+            lane="claude",
+            now=NOW,
+            include_structured_findings=True,
+        )
+        self.assertEqual(len(projected["findings"]), 1)
+        self.assertEqual(projected["findings"][0]["severity"], "P1")
+        self.assertEqual(projected["findings"][0]["file"], "src/webhook.py")
+        self.assertEqual(projected["findings"][0]["line"], 42)
+        rendered = pub.render(projected, run_for(projected), 91)
+        self.assertIn("| F1 | P1 | `src/webhook.py` | 42 |", rendered)
+        self.assertNotIn("Sanitized findings summary (public repository opt-in): none.", rendered)
+
+    def test_submit_verifies_default_branch_policy_before_transmitting_findings(self):
+        import base64
+
+        now_ts = int(time.time())
+        local = self._local_blocked(
+            lane="claude",
+            findings=[
+                {
+                    "finding_id": "F1",
+                    "severity": "P1",
+                    "file": "src/webhook.py",
+                    "line": 42,
+                    "title": "Blocked finding must not leak on local-only opt-in",
+                }
+            ],
+        )
+        local["created_at"] = datetime_text(now_ts)
+        meta_value = pub.project_local(local, self.PUBLIC_REPO, lane="claude", now=now_ts)
+        rich_value = pub.project_local(
+            local,
+            self.PUBLIC_REPO,
+            lane="claude",
+            now=now_ts,
+            include_structured_findings=True,
+        )
+
+        class DefaultBranchGitHub(MemoryGitHub):
+            def __init__(self, value, default_branch_yaml):
+                super().__init__(value)
+                self.repository = deepcopy(StructuredFindingsPublicationTests.PUBLIC_REPO)
+                self.default_branch_yaml = default_branch_yaml
+
+            def request(self, path, *, method="GET", body=None):
+                if method == "GET" and path == "/contents/code-mower.yml?ref=main":
+                    if self.default_branch_yaml is None:
+                        raise HTTPError(
+                            "https://api.github.com/contents/code-mower.yml",
+                            404,
+                            "Not Found",
+                            {},
+                            BytesIO(b"{}"),
+                        )
+                    encoded = base64.b64encode(
+                        self.default_branch_yaml.encode("utf-8")
+                    ).decode("ascii")
+                    return {
+                        "type": "file",
+                        "encoding": "base64",
+                        "size": len(self.default_branch_yaml.encode("utf-8")),
+                        "content": encoded,
+                    }
+                return super().request(path, method=method, body=body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_cfg = root / "code-mower.yml"
+            local_cfg.write_text(
+                "version: 1\npublication:\n  include_structured_findings: true\n",
+                encoding="utf-8",
+            )
+            artifact_path = root / "verdict.json"
+            artifact_path.write_text(json.dumps(local), encoding="utf-8")
+            env = {"CODE_MOWER_PUBLICATION_CONFIG": str(local_cfg)}
+
+            # 1. Local checkout says true, but default branch has false or 404 -> fails closed
+            #    to metadata-only (zero findings transmitted on /dispatches).
+            for remote_yaml in (
+                "version: 1\npublication:\n  include_structured_findings: false\n",
+                None,
+            ):
+                with self.subTest(remote_yaml=remote_yaml):
+                    api = DefaultBranchGitHub(meta_value, remote_yaml)
+                    api.auto_publish = True
+                    posted = pub.submit(
+                        artifact_path,
+                        token="fixture",
+                        lane="claude",
+                        io=api,
+                        env=env,
+                        sleep=lambda _: None,
+                    )
+                    outbound = next(w[2] for w in api.writes if w[1] == "/dispatches")
+                    dispatched = json.loads(outbound["client_payload"]["artifact"])
+                    self.assertNotIn("findings", dispatched)
+                    self.assertNotIn("Blocked finding", json.dumps(outbound))
+                    self.assertIn("Review details remain in the local audit artifact.", posted["body"])
+
+            # 2. Explicit include_structured_findings=True refuses when default branch is disabled.
+            api_refuse = DefaultBranchGitHub(rich_value, "version: 1\npublication: None\n")
+            with self.assertRaises(pub.Refused) as ctx:
+                pub.submit(
+                    artifact_path,
+                    token="fixture",
+                    lane="claude",
+                    io=api_refuse,
+                    env=env,
+                    include_structured_findings=True,
+                    sleep=lambda _: None,
+                )
+            self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
+            self.assertEqual(api_refuse.writes, [])
+
+            # 3. Off-runner / other-cwd submit() (empty cwd with NO local code-mower.yml and
+            #    no CODE_MOWER_PUBLICATION_CONFIG) still consults default-branch policy directly
+            #    and dispatches sealed sanitized findings when enabled on a verified public repo.
+            empty_cwd = root / "empty-cwd"
+            empty_cwd.mkdir()
+            api_ok = DefaultBranchGitHub(
+                rich_value,
+                "version: 1\npublication:\n  include_structured_findings: true\n",
+            )
+            api_ok.auto_publish = False
+
+            def _auto_dispatch(path, *, method="GET", body=None):
+                if method == "POST" and path == "/dispatches":
+                    api_ok.writes.append((method, path, body))
+                    pub.publish(
+                        {
+                            "action": pub.EVENT,
+                            "repository": api_ok.repository,
+                            "client_payload": body["client_payload"],
+                        },
+                        environment() | env,
+                        api_ok,
+                        now=now_ts,
+                    )
+                    api_ok.run.update(status="completed", conclusion="success")
+                    return None
+                return DefaultBranchGitHub.request(api_ok, path, method=method, body=body)
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(empty_cwd)
+                with patch.object(api_ok, "request", side_effect=_auto_dispatch):
+                    posted_ok = pub.submit(
+                        artifact_path,
+                        token="fixture",
+                        lane="claude",
+                        io=api_ok,
+                        env={},
+                        sleep=lambda _: None,
+                    )
+            finally:
+                os.chdir(old_cwd)
+            outbound_ok = next(w[2] for w in api_ok.writes if w[1] == "/dispatches")
+            dispatched_ok = json.loads(outbound_ok["client_payload"]["artifact"])
+            self.assertEqual(len(dispatched_ok["findings"]), 1)
+            self.assertIn("| F1 | P1 | `src/webhook.py` | 42 |", posted_ok["body"])
+
+            # 4. Direct submit_value() (e.g. submit-staged after owner disables default-branch
+            #    opt-in mid-run) rechecks default-branch consent before dispatching.
+            for revoked_yaml in (
+                "version: 1\npublication:\n  include_structured_findings: false\n",
+                None,
+            ):
+                with self.subTest(revoked_yaml=revoked_yaml):
+                    api_revoked = DefaultBranchGitHub(rich_value, revoked_yaml)
+                    with self.assertRaises(pub.Refused) as ctx:
+                        pub.submit_value(rich_value, io=api_revoked, sleep=lambda _: None)
+                    self.assertEqual(
+                        pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED"
+                    )
+                    self.assertEqual(api_revoked.writes, [])
+
+            # 5. Retrying a metadata-only sealed artifact AFTER default branch enables
+            #    include_structured_findings preserves the original metadata-only projection
+            #    so its digest still matches the source job seal.
+            api_retry_meta = DefaultBranchGitHub(
+                meta_value,
+                "version: 1\npublication:\n  include_structured_findings: true\n",
+            )
+            api_retry_meta.auto_publish = True
+            posted_retry = pub.submit(
+                artifact_path,
+                token="fixture",
+                lane="claude",
+                io=api_retry_meta,
+                env=env,
+                sleep=lambda _: None,
+            )
+            outbound_retry = next(w[2] for w in api_retry_meta.writes if w[1] == "/dispatches")
+            dispatched_retry = json.loads(outbound_retry["client_payload"]["artifact"])
+            self.assertNotIn("findings", dispatched_retry)
+            self.assertEqual(
+                outbound_retry["client_payload"]["digest"],
+                pub.digest(pub.canonical(meta_value)),
+            )
+            self.assertIn("Review details remain in the local audit artifact.", posted_retry["body"])
+
+            # 6. Retrying a findings-sealed artifact AFTER default branch disables
+            #    include_structured_findings fails closed without publishing disallowed findings.
+            api_retry_revoked = DefaultBranchGitHub(
+                rich_value,
+                "version: 1\npublication:\n  include_structured_findings: false\n",
+            )
+            with self.assertRaises(pub.Refused) as ctx:
+                pub.submit(
+                    artifact_path,
+                    token="fixture",
+                    lane="claude",
+                    io=api_retry_revoked,
+                    env=env,
+                    sleep=lambda _: None,
+                )
+            self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
+            self.assertEqual(api_retry_revoked.writes, [])
+
+    def test_sanitize_redacts_code_excerpts_high_entropy_tokens_and_caps_title_at_120(self):
+        self.assertEqual(pub.MAX_FINDING_TITLE_CHARS, 120)
+
+        # Free-form code excerpts fail closed to the fixed placeholder.
+        for code_like in (
+            "if (x = 1) { return 'secret'; }",
+            "auth_header = bearer_val",
+            "drop_table();",
+            "dict literal {a: b} leaks state",
+        ):
+            with self.subTest(code_like=code_like):
+                self.assertEqual(pub.sanitize_finding_title(code_like), pub.REDACTED_TITLE)
+
+        # Backtick code snippets and quoted literals are redacted while surrounding prose survives.
+        snippet_clean = pub.sanitize_finding_title(
+            "Calls `internal_secret_fn(x)` with \"literal_val\" and 'other_val'"
+        )
+        for leaked in ("internal_secret_fn", "literal_val", "other_val", "`", '"'):
+            self.assertNotIn(leaked, snippet_clean)
+        self.assertIn("Calls", snippet_clean)
+        pub.validate_findings(
+            [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 5, "title": snippet_clean}]
+        )
+
+        # High-entropy token-like strings (>= 20 chars) are redacted.
+        for token in (
+            "AbCdEf0123456789XyZ987",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6",
+            "deadbeef0123456789abcdef",
+            "tok_8f3a9c2e7b1d4f6a8c0e",
+            "a1b2c3d4e5f6g7h8i9j0k1l2",
+            "x9K2$mP7!qR4@vW8#zB3",
+        ):
+            with self.subTest(token=token):
+                cleaned = pub.sanitize_finding_title(f"Unexpected value {token} in header")
+                self.assertNotIn(token, cleaned)
+                self.assertIn(pub.REDACTED_VALUE, cleaned)
+                pub.validate_findings(
+                    [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 5, "title": cleaned}]
+                )
+
+        # Legitimate contractions, repo paths, and code identifiers remain intact.
+        for safe_title in (
+            "Don't skip auth check in tests/test_1152_findings.py",
+            "Missing guard in src/v2/AuthHandlerService.py",
+            "Invalid include_structured_findings in StructuredFindingsPublicationTests",
+        ):
+            with self.subTest(safe_title=safe_title):
+                self.assertEqual(pub.sanitize_finding_title(safe_title), safe_title)
+                pub.validate_findings(
+                    [{"finding_id": "F1", "severity": "P2", "file": "src/v2/AuthHandlerService.py", "line": 9, "title": safe_title}]
+                )
+
+        # Non-ASCII / C1 control characters are stripped and overly long titles cap at 120 chars.
+        ctrl_clean = pub.sanitize_finding_title("Control\x85and \u202ebidi\x9btitle")
+        self.assertEqual(ctrl_clean, "Control and bidi title")
+        long_clean = pub.sanitize_finding_title("Missing validation on " + ("word " * 40))
+        self.assertLessEqual(len(long_clean), 120)
+        self.assertTrue(long_clean.endswith("..."))
+        pub.validate_findings(
+            [{"finding_id": "F1", "severity": "P2", "file": "src/a.py", "line": 1, "title": long_clean}]
         )
 
 

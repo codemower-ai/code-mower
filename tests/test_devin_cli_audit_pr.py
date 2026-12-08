@@ -139,6 +139,140 @@ class TestDevinCliAuditPass(_DevinCliAuditTestCase):
         self.assertTrue(post.called)
         self.assertIn("Head SHA:", result.comment_body)
 
+    def test_pass_with_p3_finding_persists_findings_for_mcp_lookup(self) -> None:
+        from code_mower import mcp_server
+
+        self._write_fake(
+            json.dumps(
+                {
+                    "verdict": "pass",
+                    "summary": "Safe to merge with one minor note.",
+                    "findings": [
+                        {
+                            "severity": "P3",
+                            "title": "Minor naming suggestion in helper",
+                            "file": "file.py",
+                            "line": 1,
+                            "detail": "Consider renaming for clarity.",
+                        }
+                    ],
+                }
+            )
+        )
+        with tempfile.TemporaryDirectory() as artifact_dir:
+            with mock.patch.dict(
+                os.environ,
+                {"CODE_MOWER_VERDICT_ARTIFACT_DIR": artifact_dir},
+                clear=False,
+            ), mock.patch(
+                "code_mower.devin_cli_audit_pr.fetch_pull_request",
+                return_value=self._pr_meta(),
+            ), mock.patch(
+                "code_mower.devin_cli_audit_pr.post_pr_comment",
+                return_value={"id": 123},
+            ):
+                result = devin_cli_audit.audit_pr(self._config())
+
+            self.assertEqual(result.verdict, "PASS")
+            self.assertIsNotNone(result.verdict_artifact_path)
+            assert result.verdict_artifact_path is not None
+            saved = json.loads(result.verdict_artifact_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["findings_total"], 1)
+            self.assertEqual(len(saved["findings"]), 1)
+            self.assertEqual(saved["findings"][0]["severity"], "P3")
+
+            looked_up = mcp_server.audit_verdict_get(
+                "owner/repo",
+                1,
+                self.head_sha,
+                "devin-cli",
+                cache_root=artifact_dir,
+            )
+            self.assertTrue(looked_up["found"])
+            self.assertEqual(looked_up["verdict"], "PASS")
+            self.assertEqual(looked_up["finding_count"], 1)
+            self.assertEqual(len(looked_up["findings"]), 1)
+            self.assertEqual(looked_up["findings"][0]["severity"], "P3")
+            self.assertEqual(looked_up["findings"][0]["file"], "file.py")
+            self.assertEqual(
+                looked_up["findings"][0]["title"],
+                "Minor naming suggestion in helper",
+            )
+
+    def test_over_50_findings_preserves_late_p1_and_total_count_in_artifact_and_mcp(self) -> None:
+        from code_mower import mcp_server
+
+        many_findings = [
+            {
+                "severity": "P3",
+                "title": f"Advisory style note {idx}",
+                "file": "file.py",
+                "line": idx,
+                "detail": f"Advisory detail {idx}.",
+            }
+            for idx in range(1, 56)
+        ] + [
+            {
+                "severity": "P1",
+                "title": "Critical auth bypass after fifty notes",
+                "file": "file.py",
+                "line": 1,
+                "detail": "Missing authorization guard on endpoint.",
+            }
+        ]
+        self._write_fake(
+            json.dumps(
+                {
+                    "verdict": "blocked",
+                    "summary": "Blocked by P1 after 55 P3 notes.",
+                    "findings": many_findings,
+                }
+            )
+        )
+        with tempfile.TemporaryDirectory() as artifact_dir:
+            with mock.patch.dict(
+                os.environ,
+                {"CODE_MOWER_VERDICT_ARTIFACT_DIR": artifact_dir},
+                clear=False,
+            ), mock.patch(
+                "code_mower.devin_cli_audit_pr.fetch_pull_request",
+                return_value=self._pr_meta(),
+            ), mock.patch(
+                "code_mower.devin_cli_audit_pr.post_pr_comment",
+                return_value={"id": 123},
+            ):
+                result = devin_cli_audit.audit_pr(self._config())
+
+            self.assertEqual(result.verdict, "BLOCKED")
+            self.assertIsNotNone(result.verdict_artifact_path)
+            assert result.verdict_artifact_path is not None
+            saved = json.loads(result.verdict_artifact_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["findings_total"], 56)
+            self.assertTrue(saved["findings_truncated"])
+            self.assertEqual(len(saved["findings"]), 50)
+            self.assertEqual(saved["findings"][0]["severity"], "P1")
+            self.assertEqual(
+                saved["findings"][0]["title"],
+                "Critical auth bypass after fifty notes",
+            )
+
+            looked_up = mcp_server.audit_verdict_get(
+                "owner/repo",
+                1,
+                self.head_sha,
+                "devin-cli",
+                cache_root=artifact_dir,
+            )
+            self.assertTrue(looked_up["found"])
+            self.assertEqual(looked_up["verdict"], "BLOCKED")
+            self.assertEqual(looked_up["finding_count"], 56)
+            self.assertTrue(looked_up["findings_truncated"])
+            self.assertEqual(looked_up["findings"][0]["severity"], "P1")
+            self.assertEqual(
+                looked_up["findings"][0]["title"],
+                "Critical auth bypass after fifty notes",
+            )
+
     def test_known_blocked(self) -> None:
         self._write_fake(
             json.dumps(

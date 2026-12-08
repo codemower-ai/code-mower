@@ -1,4 +1,10 @@
-"""Metadata-only local audit publication through a default-branch workflow.
+"""Local audit publication through a default-branch workflow.
+
+Metadata-only by default; optionally includes a bounded, minimized finding
+summary table only on verified public repositories when explicitly enabled via
+`publication.include_structured_findings: true`. Full review details remain
+local on the audit host; opt-in titles apply best-effort automated redaction
+and minimization rather than a cryptographic guarantee.
 
 This module is also shipped as a standalone tools helper. Keep it stdlib-only:
 no PR checkout, installed package, or submitted Python participates in trust.
@@ -6,6 +12,7 @@ no PR checkout, installed package, or submitted Python participates in trust.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -13,6 +20,7 @@ from pathlib import Path
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -23,8 +31,20 @@ WORKFLOW_NAME = "Code Mower Local Audit Publication"
 EVENT = "code-mower-local-audit"
 LABEL_EVENT = "code-mower-local-audit-published"
 SOURCE_WORKFLOW = ".github/workflows/local-cli-audit.yml"
-MAX_BYTES = 2048
+MAX_BYTES = 6144
+MAX_METADATA_BYTES = 2048
+MAX_COMMENT_BYTES = 16384
+MAX_METADATA_COMMENT_BYTES = 4096
+MAX_CONFIG_BYTES = 128 * 1024
 MAX_EVENT_BYTES = 128 * 1024
+MAX_FINDINGS = 10
+MAX_FINDING_ID_CHARS = 48
+MAX_FINDING_FILE_CHARS = 160
+MAX_FINDING_TITLE_CHARS = 120
+MAX_FINDING_LINE = 1_000_000
+REDACTED_PATH = "[redacted-path]"
+REDACTED_VALUE = "[redacted]"
+REDACTED_TITLE = "[redacted finding title]"
 LABEL_RUN_ATTEMPTS = 60
 LABEL_RUN_DELAY = 2
 MAX_AGE = 24 * 60 * 60
@@ -44,10 +64,92 @@ FIELDS = frozenset(
         "source_job_id",
     }
 )
+OPTIONAL_FIELDS = frozenset({"findings"})
+FINDING_FIELDS = frozenset({"finding_id", "severity", "file", "line", "title"})
+FINDING_SEVERITIES = ("P0", "P1", "P2", "P3")
+FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 MARKER = "<!-- CODE_MOWER_AUDIT_PUBLICATION: "
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RECEIPT = re.compile(r"Local audit pr=([1-9][0-9]*) comment=([1-9][0-9]*) digest=([0-9a-f]{64})")
+FINDING_ID_RE = re.compile(r"^(?:F[1-9][0-9]{0,3}|[a-z][a-z0-9-]{0,19}:[0-9a-f]{6,24})$")
+SAFE_RELATIVE_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+FINDING_LINE_RE = re.compile(
+    r"^\s*-\s*\[(?P<severity>P[0-3])\]\s*(?P<title>.*?)\s*(?:--|—)\s*"
+    r"(?:`(?P<quoted_loc>[^`\r\n]+)`|(?P<bare_loc>[^\s`\r\n]+))\s*$"
+)
+FINDING_ID_LINE_RE = re.compile(r"^\s*Finding ID:\s*`?(?P<finding_id>[^`\s]+)`?\s*$")
+FINDING_LOCATION_LINE_RE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)$")
+AUDIT_FINDINGS_MARKER_RE = re.compile(
+    r"<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->"
+)
+FINDING_COUNTS_HEADER_RE = re.compile(
+    r"^\s*Findings:\s*P0=(\d+),\s*P1=(\d+),\s*P2=(\d+),\s*P3=(\d+)(?:\s*\([^)\r\n]*\))?\s*$",
+    flags=re.MULTILINE,
+)
+OMITTED_FINDINGS_RE = re.compile(
+    r"^\s*\.\.\.\s*(\d+)\s+additional finding\(s\) omitted\b",
+    flags=re.MULTILINE,
+)
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+LOCAL_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_.:/-])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+"
+    r"|(?<![A-Za-z0-9_.:/-])~/[^\s'\"`<>|)]*"
+    r"|file://[^\s'\"`<>|)]*"
+    r"|(?<![A-Za-z0-9_.:/-])[A-Za-z]:[\\/][^\s'\"`<>|)]*"
+    r"|(?<![A-Za-z0-9_.:/-])\\\\[A-Za-z0-9._-]+\\[^\s'\"`<>|)]*)"
+)
+SECRET_OR_DENYLIST_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(
+        r"\b(?:"
+        r"GITHUB_TOKEN|GH_TOKEN|GEMINI_API_KEY|GOOGLE_API_KEY|"
+        r"ANTHROPIC_API_KEY|OPENAI_API_KEY|DISPATCH_TOKEN|CODE_MOWER_CLOUD_TOKEN"
+        r")\s*[:=]\s*['\"]?[A-Za-z0-9_./+=-]{8,}"
+    ),
+    re.compile(
+        r"\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+        r"\s*[:=]\s*['\"]?[A-Za-z0-9_./+=-]{8,}"
+    ),
+    re.compile(
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+        r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+        r"AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b"
+    ),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._+/=-]{12,}", flags=re.IGNORECASE),
+    re.compile(r"https?://[^/\s:@]+:[^/\s@]+@"),
+    re.compile(r"[?&](?:token|access_token|api_key|key|secret|password|sig|signature)=[^\s&#]+", flags=re.IGNORECASE),
+)
+HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^>]*)?/?>")
+ANGLE_AUTOLINK_RE = re.compile(r"<(?:https?|mailto):[^>]+>", flags=re.IGNORECASE)
+MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+MARKDOWN_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+GITHUB_MENTION_RE = re.compile(
+    r"(?:^|(?<=[^A-Za-z0-9_]))@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?)"
+)
+BACKTICK_SNIPPET_RE = re.compile(r"`[^`\r\n]*`")
+QUOTED_LITERAL_RE = re.compile(
+    r'(?:"[^"\r\n]+"|(?:^|(?<=[\s(\[=:,;]))\'[^\'\r\n]+\'(?=$|[\s)\],;:.]))'
+)
+CODE_EXCERPT_CHARS_RE = re.compile(r"[={};]")
+HEX_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{20,}$")
+NON_PATH_SYMBOL_CHARS = frozenset("+=!@#$%^&*~?")
+UNSAFE_EXCERPT_PATTERNS = (
+    re.compile(r"```"),
+    re.compile(r"\bdiff --git\b"),
+    re.compile(r"@@\s*-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@"),
+    re.compile(r"(?:^|\s)(?:\+\+\+\s+b/|---\s+a/)"),
+    re.compile(r"\b(?:stdout|stderr|transcript|system prompt|user prompt)\s*:", flags=re.IGNORECASE),
+    re.compile(r"<!--|-->"),
+    re.compile(r"::[a-zA-Z0-9_-]+::"),
+    re.compile(r"!?\[[^\]]*\]\([^)]*\)"),
+    HTML_TAG_RE,
+    ANGLE_AUTOLINK_RE,
+    GITHUB_MENTION_RE,
+    BACKTICK_SNIPPET_RE,
+    QUOTED_LITERAL_RE,
+    CODE_EXCERPT_CHARS_RE,
+)
 
 
 class Refused(ValueError):
@@ -77,6 +179,8 @@ REFUSAL_CODES = {
     "invalid dispatch schema": "INVALID_DISPATCH_SCHEMA",
     "invalid local artifact": "INVALID_LOCAL_ARTIFACT",
     "invalid local artifact timestamp": "INVALID_LOCAL_ARTIFACT_TIMESTAMP",
+    "invalid publication config": "INVALID_PUBLICATION_CONFIG",
+    "invalid publication findings": "INVALID_PUBLICATION_FINDINGS",
     "invalid publication schema": "INVALID_PUBLICATION_SCHEMA",
     "invalid publishing run": "INVALID_PUBLISHING_RUN",
     "invalid repository": "INVALID_REPOSITORY",
@@ -106,7 +210,10 @@ REFUSAL_CODES = {
     "run lookup mismatch": "RUN_LOOKUP_MISMATCH",
     "source reviewer seal missing or ambiguous": "SOURCE_REVIEWER_SEAL_MISSING_OR_AMBIGUOUS",
     "source reviewer job missing or ambiguous": "SOURCE_REVIEWER_JOB_MISSING_OR_AMBIGUOUS",
+    "structured findings not enabled": "STRUCTURED_FINDINGS_NOT_ENABLED",
+    "structured findings refused on non-public repository": "STRUCTURED_FINDINGS_PRIVATE_REPO",
     "unexpected publishing identity": "UNEXPECTED_PUBLISHING_IDENTITY",
+    "unsafe finding payload": "UNSAFE_FINDING_PAYLOAD",
     "unsupported publication command": "UNSUPPORTED_PUBLICATION_COMMAND",
     "unsupported publication schema": "UNSUPPORTED_PUBLICATION_SCHEMA",
     "unsupported reviewer lane": "UNSUPPORTED_REVIEWER_LANE",
@@ -175,9 +282,506 @@ def positive(value):
     return type(value) is int and 0 < value < 2**53
 
 
+def _is_high_entropy_token(token):
+    core = token.strip(".,:()[]<>\"'`")
+    if len(core) < 20:
+        return False
+    if HEX_TOKEN_RE.fullmatch(core) or any(
+        HEX_TOKEN_RE.fullmatch(part) for part in re.split(r"[_.:/-]", core)
+    ):
+        return True
+    has_upper = any("A" <= ch <= "Z" for ch in core)
+    has_lower = any("a" <= ch <= "z" for ch in core)
+    has_digit = any("0" <= ch <= "9" for ch in core)
+    has_nonpath_symbol = any(ch in NON_PATH_SYMBOL_CHARS for ch in core)
+    if has_nonpath_symbol and (has_upper or has_lower or has_digit):
+        return True
+    prev_cls = ""
+    digit_letter_transitions = 0
+    lower_to_upper = 0
+    non_camel_transitions = 0
+    digit_count = 0
+    for ch in core:
+        if "A" <= ch <= "Z":
+            cls = "U"
+        elif "a" <= ch <= "z":
+            cls = "L"
+        elif "0" <= ch <= "9":
+            cls = "D"
+            digit_count += 1
+        else:
+            prev_cls = ""
+            continue
+        if prev_cls and prev_cls != cls:
+            if prev_cls == "D" or cls == "D":
+                digit_letter_transitions += 1
+                non_camel_transitions += 1
+            elif prev_cls == "L" and cls == "U":
+                lower_to_upper += 1
+                non_camel_transitions += 1
+        prev_cls = cls
+    if has_upper and has_lower and has_digit:
+        if "/" not in core and "." not in core:
+            return True
+        if non_camel_transitions >= 4:
+            return True
+    if has_digit and (has_upper or has_lower):
+        if digit_letter_transitions >= 3:
+            return True
+        if digit_count >= 6 and len(set(core)) >= 12 and "/" not in core:
+            return True
+    if has_upper and has_lower and lower_to_upper >= 6:
+        return True
+    return False
+
+
+def _contains_high_entropy_token(text):
+    return any(_is_high_entropy_token(part) for part in text.split())
+
+
+def contains_unsafe_finding_text(text, *, check_high_entropy=True):
+    if not isinstance(text, str):
+        return True
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text):
+        return True
+    if ANSI_ESCAPE_RE.search(text) or LOCAL_PATH_RE.search(text):
+        return True
+    for pattern in SECRET_OR_DENYLIST_PATTERNS:
+        if pattern.search(text):
+            return True
+    for pattern in UNSAFE_EXCERPT_PATTERNS:
+        if pattern.search(text):
+            return True
+    if check_high_entropy and _contains_high_entropy_token(text):
+        return True
+    return False
+
+
+def sanitize_finding_file(raw_file, *, strip_diff_prefix=False):
+    if not isinstance(raw_file, str):
+        return REDACTED_PATH
+    cleaned = raw_file.strip().strip("`'\"")
+    if not cleaned:
+        return REDACTED_PATH
+    if (
+        cleaned.startswith(("/", "~", "\\", "file://"))
+        or re.match(r"^[A-Za-z]:", cleaned)
+        or LOCAL_PATH_RE.search(cleaned)
+        or contains_unsafe_finding_text(cleaned)
+    ):
+        return REDACTED_PATH
+    cleaned = cleaned.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if strip_diff_prefix and cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    if (
+        not cleaned
+        or len(cleaned) > MAX_FINDING_FILE_CHARS
+        or ".." in cleaned.split("/")
+        or not SAFE_RELATIVE_PATH_RE.fullmatch(cleaned)
+    ):
+        return REDACTED_PATH
+    return cleaned
+
+
+def sanitize_finding_title(raw_title):
+    """Best-effort automated minimization and redaction for finding titles."""
+    if not isinstance(raw_title, str):
+        return REDACTED_TITLE
+    text = ANSI_ESCAPE_RE.sub(" ", raw_title)
+    text = text.replace("\u2014", "-").replace("\u2013", "-")
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", text)
+    text = text.encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"```[\s\S]*?```", REDACTED_VALUE, text)
+    text = text.replace("```", REDACTED_VALUE)
+    text = MARKDOWN_IMAGE_RE.sub(REDACTED_VALUE, text)
+    text = MARKDOWN_LINK_RE.sub(r"\1", text)
+    text = ANGLE_AUTOLINK_RE.sub(REDACTED_VALUE, text)
+    text = HTML_TAG_RE.sub(" ", text)
+    text = GITHUB_MENTION_RE.sub(r"\1", text)
+    text = LOCAL_PATH_RE.sub(REDACTED_PATH, text)
+    for pattern in SECRET_OR_DENYLIST_PATTERNS:
+        text = pattern.sub(REDACTED_VALUE, text)
+    # Free-form code excerpts or raw diffs/transcripts fail closed to a fixed placeholder.
+    if (
+        CODE_EXCERPT_CHARS_RE.search(text)
+        or re.search(r"\bdiff --git\b|@@\s*-\d+", text)
+    ):
+        return REDACTED_TITLE
+    text = BACKTICK_SNIPPET_RE.sub(REDACTED_VALUE, text)
+    text = QUOTED_LITERAL_RE.sub(REDACTED_VALUE, text)
+    for pattern in UNSAFE_EXCERPT_PATTERNS:
+        text = pattern.sub(REDACTED_VALUE, text)
+    text = " ".join(
+        REDACTED_VALUE if _is_high_entropy_token(part) else part
+        for part in text.split()
+    )
+    text = text.replace("|", "/").replace("`", "").replace('"', "")
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > MAX_FINDING_TITLE_CHARS:
+        text = text[: MAX_FINDING_TITLE_CHARS - 3].rstrip() + "..."
+    if not text or contains_unsafe_finding_text(text):
+        return REDACTED_TITLE
+    return text
+
+
+def _extract_marker_findings(body):
+    match = AUDIT_FINDINGS_MARKER_RE.search(body)
+    if match is None:
+        return [], False
+    token = match.group(1)
+    if not token or len(token) > 64 * 1024:
+        return [], False
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        if len(raw) > 64 * 1024:
+            return [], False
+        payload = decode(raw.decode("utf-8"), 64 * 1024)
+    except (ValueError, UnicodeDecodeError, Refused):
+        return [], False
+    if not isinstance(payload, dict) or not isinstance(payload.get("findings"), list):
+        return [], False
+    items = [item for item in payload["findings"] if isinstance(item, dict)]
+    incomplete = payload.get("complete") is False
+    return items, incomplete
+
+
+def _extract_bullet_findings(body):
+    items = []
+    current = None
+    for line in body.splitlines():
+        match = FINDING_LINE_RE.match(line)
+        if match is not None:
+            loc = (match.group("quoted_loc") or match.group("bare_loc") or "").strip()
+            loc_match = FINDING_LOCATION_LINE_RE.match(loc)
+            if loc_match is not None:
+                file_part = loc_match.group("file").strip()
+                line_num = int(loc_match.group("line"))
+            else:
+                file_part = loc
+                line_num = 0
+            current = {
+                "severity": match.group("severity"),
+                "title": match.group("title"),
+                "file": file_part,
+                "line": line_num,
+            }
+            items.append(current)
+            continue
+        if current is not None and "finding_id" not in current:
+            id_match = FINDING_ID_LINE_RE.match(line)
+            if id_match is not None:
+                current["finding_id"] = id_match.group("finding_id")
+            elif line.lstrip().startswith("- "):
+                current = None
+    return items
+
+
+def _extract_legacy_comment_totals(body, extracted_count):
+    total = extracted_count
+    truncated = False
+    header_match = FINDING_COUNTS_HEADER_RE.search(body)
+    if header_match is not None:
+        header_sum = sum(int(group) for group in header_match.groups())
+        if 0 <= header_sum <= MAX_FINDING_LINE:
+            total = max(total, header_sum)
+            if header_sum > extracted_count:
+                truncated = True
+    omitted_match = OMITTED_FINDINGS_RE.search(body)
+    if omitted_match is not None:
+        omitted = int(omitted_match.group(1))
+        if 0 < omitted <= MAX_FINDING_LINE:
+            total = max(total, min(extracted_count + omitted, MAX_FINDING_LINE))
+            truncated = True
+    return total, truncated
+
+
+def extract_sanitized_findings_with_metadata(artifact):
+    """Extract sanitized findings plus accurate total count and truncation flag."""
+    raw_items = []
+    legacy_total = 0
+    legacy_truncated = False
+    has_findings_list = isinstance(artifact.get("findings"), list)
+    if has_findings_list:
+        for item in artifact["findings"]:
+            if isinstance(item, dict):
+                raw_items.append(item)
+    if not raw_items and (
+        not has_findings_list or str(artifact.get("verdict") or "").upper() == "BLOCKED"
+    ):
+        body = artifact.get("comment_body")
+        if isinstance(body, str):
+            marker_items, marker_incomplete = _extract_marker_findings(body)
+            raw_items = marker_items or _extract_bullet_findings(body)
+            legacy_total, body_truncated = _extract_legacy_comment_totals(body, len(raw_items))
+            legacy_truncated = marker_incomplete or body_truncated
+    valid_items = []
+    for item in raw_items:
+        severity = str(item.get("severity") or "").strip().upper()
+        if severity not in FINDING_SEVERITIES:
+            continue
+        valid_items.append((severity, item))
+    # Stably sort P0 < P1 < P2 < P3 before capping so blocking findings are never
+    # crowded out by lower-severity entries.
+    valid_items.sort(key=lambda pair: FINDING_SEVERITY_RANK.get(pair[0], 4))
+    sanitized = []
+    seen_ids = set()
+    total_valid = max(len(valid_items), legacy_total)
+    for idx, (severity, item) in enumerate(valid_items[:MAX_FINDINGS], start=1):
+        raw_id = item.get("finding_id")
+        if (
+            isinstance(raw_id, str)
+            and not contains_unsafe_finding_text(raw_id, check_high_entropy=False)
+            and FINDING_ID_RE.fullmatch(raw_id)
+            and raw_id not in seen_ids
+        ):
+            finding_id = raw_id
+        else:
+            finding_id = f"F{len(sanitized) + 1}"
+            while finding_id in seen_ids:
+                idx += 1
+                finding_id = f"F{idx}"
+        seen_ids.add(finding_id)
+        raw_line = item.get("line", 0)
+        if type(raw_line) is int and 0 <= raw_line <= MAX_FINDING_LINE:
+            line = raw_line
+        else:
+            line = 0
+        sanitized.append(
+            {
+                "finding_id": finding_id,
+                "severity": severity,
+                "file": sanitize_finding_file(item.get("file")),
+                "line": line,
+                "title": sanitize_finding_title(item.get("title")),
+            }
+        )
+    raw_total = artifact.get("findings_total")
+    if type(raw_total) is int and 0 <= raw_total <= MAX_FINDING_LINE:
+        total_valid = max(total_valid, raw_total)
+    total_valid = max(total_valid, len(sanitized))
+    upstream_truncated = artifact.get("findings_truncated") is True
+    truncated = upstream_truncated or legacy_truncated or (len(sanitized) < total_valid)
+    return sanitized, total_valid, truncated
+
+
+def extract_sanitized_findings(artifact):
+    """Extract and sanitize bounded finding summaries from a local artifact."""
+    sanitized, total_valid, _ = extract_sanitized_findings_with_metadata(artifact)
+    return sanitized, total_valid
+
+
+def validate_findings(findings):
+    require(
+        isinstance(findings, list) and len(findings) <= MAX_FINDINGS,
+        "invalid publication findings",
+    )
+    seen_ids = set()
+    for item in findings:
+        require(
+            isinstance(item, dict) and set(item) == FINDING_FIELDS,
+            "invalid publication findings",
+        )
+        finding_id = item["finding_id"]
+        severity = item["severity"]
+        file_path = item["file"]
+        line = item["line"]
+        title = item["title"]
+        require(
+            isinstance(finding_id, str)
+            and not contains_unsafe_finding_text(finding_id, check_high_entropy=False),
+            "unsafe finding payload",
+        )
+        require(
+            FINDING_ID_RE.fullmatch(finding_id) is not None
+            and finding_id not in seen_ids,
+            "invalid publication findings",
+        )
+        seen_ids.add(finding_id)
+        require(severity in FINDING_SEVERITIES, "invalid publication findings")
+        require(
+            type(line) is int and 0 <= line <= MAX_FINDING_LINE,
+            "invalid publication findings",
+        )
+        require(
+            isinstance(file_path, str)
+            and 1 <= len(file_path) <= MAX_FINDING_FILE_CHARS
+            and (
+                file_path == REDACTED_PATH
+                or (
+                    SAFE_RELATIVE_PATH_RE.fullmatch(file_path) is not None
+                    and ".." not in file_path.split("/")
+                    and not contains_unsafe_finding_text(file_path)
+                )
+            ),
+            "unsafe finding payload",
+        )
+        require(
+            isinstance(title, str)
+            and 1 <= len(title) <= MAX_FINDING_TITLE_CHARS
+            and title == title.strip()
+            and all(32 <= ord(ch) <= 126 for ch in title)
+            and "|" not in title
+            and "`" not in title
+            and not contains_unsafe_finding_text(title),
+            "unsafe finding payload",
+        )
+
+
+def _strip_yaml_comment(line):
+    in_single = False
+    in_double = False
+    for index, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if index == 0 or line[index - 1].isspace():
+                return line[:index]
+    return line
+
+
+def _mapping_separator_index(text):
+    in_single = False
+    in_double = False
+    for index, ch in enumerate(text):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == ":" and not in_single and not in_double:
+            if index == len(text) - 1 or text[index + 1].isspace():
+                return index
+    return None
+
+
+def parse_publication_include_structured_findings(text):
+    """Parse publication.include_structured_findings from code-mower.yml text."""
+    root_indent = None
+    in_publication = False
+    publication_indent = None
+    publication_blocks = 0
+    seen_flag = False
+    flag_value = False
+    for raw_line in text.splitlines():
+        line = _strip_yaml_comment(raw_line).rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        require(not line[:indent].replace(" ", ""), "invalid publication config")
+        stripped = line[indent:]
+        require(not stripped.startswith("\t"), "invalid publication config")
+        if root_indent is None:
+            root_indent = indent
+        require(indent >= root_indent, "invalid publication config")
+        sep = _mapping_separator_index(stripped)
+        if indent == root_indent:
+            if sep is not None and stripped[:sep].strip() == "publication":
+                publication_blocks += 1
+                require(publication_blocks == 1, "invalid publication config")
+                rest = stripped[sep + 1 :].strip()
+                if not rest:
+                    in_publication = True
+                    publication_indent = None
+                else:
+                    require(rest in {"{}", "null", "None", "~"}, "invalid publication config")
+                    in_publication = False
+                    publication_indent = None
+            else:
+                in_publication = False
+                publication_indent = None
+            continue
+        if in_publication:
+            if publication_indent is None:
+                publication_indent = indent
+            require(
+                indent == publication_indent and sep is not None,
+                "invalid publication config",
+            )
+            key = stripped[:sep].strip()
+            val_text = stripped[sep + 1 :].strip()
+            require(key == "include_structured_findings", "invalid publication config")
+            require(not seen_flag, "invalid publication config")
+            if val_text in {"true", "True"}:
+                flag_value = True
+            elif val_text in {"false", "False"}:
+                flag_value = False
+            else:
+                raise Refused("invalid publication config")
+            seen_flag = True
+    return flag_value
+
+
+def read_publication_include_structured_findings(config_path):
+    """Read publication.include_structured_findings from a trusted code-mower.yml."""
+    path = Path(config_path)
+    if not path.exists():
+        return False
+    require(path.is_file() and not path.is_symlink(), "invalid publication config")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_CONFIG_BYTES + 1)
+    require(len(raw) <= MAX_CONFIG_BYTES, "invalid publication config")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("invalid publication config") from None
+    return parse_publication_include_structured_findings(text)
+
+
+def _default_branch_include_structured_findings(io, repository):
+    """Verify publication.include_structured_findings from the repo's default branch."""
+    default_branch = repository.get("default_branch")
+    if not isinstance(default_branch, str) or not default_branch:
+        return False
+    ref = urllib.parse.quote(default_branch, safe="")
+    try:
+        entry = io.request(f"/contents/code-mower.yml?ref={ref}")
+    except (urllib.error.URLError, Refused, OSError, KeyError, TypeError, ValueError):
+        return False
+    if (
+        not isinstance(entry, dict)
+        or entry.get("type") != "file"
+        or entry.get("encoding") != "base64"
+        or not isinstance(entry.get("content"), str)
+    ):
+        return False
+    size = entry.get("size")
+    if type(size) is int and size > MAX_CONFIG_BYTES:
+        return False
+    try:
+        raw = base64.b64decode(entry["content"].encode("ascii"), validate=False)
+        if len(raw) > MAX_CONFIG_BYTES:
+            return False
+        text = raw.decode("utf-8")
+        return parse_publication_include_structured_findings(text)
+    except (ValueError, UnicodeDecodeError, Refused):
+        return False
+
+
+def resolve_include_structured_findings(env, *, include_structured_findings=None):
+    if include_structured_findings is not None:
+        require(type(include_structured_findings) is bool, "invalid publication config")
+        return include_structured_findings
+    config_env = (env or {}).get("CODE_MOWER_PUBLICATION_CONFIG", "").strip()
+    if config_env:
+        return read_publication_include_structured_findings(config_env)
+    support_path = (env or {}).get("SUPPORT_PATH", "").strip()
+    if support_path:
+        return read_publication_include_structured_findings(Path(support_path) / "code-mower.yml")
+    return read_publication_include_structured_findings(Path("code-mower.yml"))
+
+
 def validate(text, expected_digest, *, now=None):
     value = decode(text)
-    require(isinstance(value, dict) and set(value) == FIELDS, "invalid publication schema")
+    require(
+        isinstance(value, dict) and FIELDS <= set(value) <= (FIELDS | OPTIONAL_FIELDS),
+        "invalid publication schema",
+    )
+    if "findings" not in value:
+        require(len(text.encode("utf-8")) <= MAX_METADATA_BYTES, "input size limit")
     require(value["schema"] == SCHEMA, "unsupported publication schema")
     require(canonical(value) == text, "noncanonical publication bytes")
     require(
@@ -205,6 +809,8 @@ def validate(text, expected_digest, *, now=None):
     require(positive(value["created_at"]), "invalid artifact timestamp")
     if now is not None:
         require(0 <= now - value["created_at"] <= MAX_AGE, "artifact stale or future dated")
+    if "findings" in value:
+        validate_findings(value["findings"])
     return value
 
 
@@ -216,15 +822,8 @@ def seal_name(value):
     return "Code Mower reviewer seal " + digest(canonical(value))
 
 
-def verify_source(io, value, repository):
-    """Require a completed seal step in a default-branch reviewer job.
-
-    Dispatch credentials cannot write Actions job/step records. The enclosing
-    job may still be waiting for publication, so only the seal must be terminal.
-    repository_dispatch always runs default-branch code, including the source
-    wrapper. Unlike pull_request_target there is no alternate base-ref workflow
-    that a builder can replace. The sealed digest binds the actual reviewed head.
-    """
+def _load_verified_source_job(io, value, repository):
+    """Fetch and validate the default-branch source audit run and bound lane jobs."""
     source = io.request(f"/actions/runs/{value['source_run_id']}")
     require(
         source.get("id") == value["source_run_id"]
@@ -248,6 +847,10 @@ def verify_source(io, value, repository):
         and job.get("run_attempt") == value["source_run_attempt"]
         and job.get("name") == f"audit ({value['lane']})"
     ]
+    return source, lane_jobs
+
+
+def _source_job_matches_seal(lane_jobs, value):
     bound = [job for job in lane_jobs if job.get("id") == value["source_job_id"]]
     sealed = [
         job
@@ -259,8 +862,21 @@ def verify_source(io, value, repository):
             for step in job.get("steps", [])
         )
     ]
+    return len(bound) == 1 and len(sealed) == 1 and sealed[0].get("id") == value["source_job_id"]
+
+
+def verify_source(io, value, repository):
+    """Require a completed seal step in a default-branch reviewer job.
+
+    Dispatch credentials cannot write Actions job/step records. The enclosing
+    job may still be waiting for publication, so only the seal must be terminal.
+    repository_dispatch always runs default-branch code, including the source
+    wrapper. Unlike pull_request_target there is no alternate base-ref workflow
+    that a builder can replace. The sealed digest binds the actual reviewed head.
+    """
+    source, lane_jobs = _load_verified_source_job(io, value, repository)
     require(
-        len(bound) == 1 and len(sealed) == 1 and sealed[0].get("id") == value["source_job_id"],
+        _source_job_matches_seal(lane_jobs, value),
         "source reviewer seal missing or ambiguous",
     )
     return source
@@ -314,16 +930,38 @@ def reservation(value):
     return f"<!-- CODE_MOWER_AUDIT_RESERVATION: sha256={digest(canonical(value))} -->"
 
 
+def _render_findings_section(findings):
+    if not findings:
+        return "Sanitized findings summary (public repository opt-in): none.\n"
+    rows = [
+        "Sanitized findings summary (public repository opt-in; full review details remain in the local audit artifact):",
+        "",
+        "| ID | Severity | File | Line | Title |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for item in findings:
+        rows.append(
+            f"| {item['finding_id']} | {item['severity']} | `{item['file']}` | "
+            f"{item['line']} | {item['title']} |"
+        )
+    return "\n".join(rows) + "\n\n"
+
+
 def render(value, run, comment_id):
     require(positive(run.get("id")) and positive(comment_id), "invalid run/comment id")
     require(
         isinstance(run.get("head_sha"), str) and SHA.fullmatch(run["head_sha"]),
         "invalid workflow SHA",
     )
+    if "findings" in value:
+        validate_findings(value["findings"])
+        details_block = _render_findings_section(value["findings"])
+    else:
+        details_block = "Review details remain in the local audit artifact.\n"
     body = (
         f"## {value['lane'].title()} audit (merge-authority lane)\n\n"
         f"Head SHA: `{value['head_sha_start']}`\nVerdict: {value['verdict']}\n"
-        "Review details remain in the local audit artifact.\n"
+        f"{details_block}"
         f"Publication workflow: `{WORKFLOW}` at `{run['head_sha']}`\n"
         f"{MARKER}{canonical(value)} -->\n{reservation(value)}\n"
         f"<!-- CODE_MOWER_AUDIT_RUN: run_id={run['id']} comment_id={comment_id} -->\n"
@@ -336,10 +974,19 @@ def render(value, run, comment_id):
 
 
 def metadata(body):
-    require(isinstance(body, str) and len(body.encode("utf-8")) <= 4096, "invalid comment size")
+    require(
+        isinstance(body, str) and len(body.encode("utf-8")) <= MAX_COMMENT_BYTES,
+        "invalid comment size",
+    )
     require(body.count(MARKER) == 1, "missing or repeated publication metadata")
     text = body.split(MARKER, 1)[1].split(" -->", 1)[0]
-    return validate(text, digest(text))
+    value = validate(text, digest(text))
+    if "findings" not in value:
+        require(
+            len(body.encode("utf-8")) <= MAX_METADATA_COMMENT_BYTES,
+            "invalid comment size",
+        )
+    return value
 
 
 def verify_run(run, repository, *, run_id=None, terminal=False):
@@ -382,6 +1029,11 @@ def attested(*, body, comment_id, repo, issue_number, head_sha, run, repository)
     try:
         verify_run(run, repository, terminal=True)
         value = metadata(body)
+        if "findings" in value:
+            require(
+                repository.get("private") is False,
+                "structured findings refused on non-public repository",
+            )
         require(
             repository.get("full_name") == repo and value["repository_id"] == repository.get("id"),
             "wrong repository",
@@ -468,7 +1120,7 @@ def recent_runs(io, value):
     )
 
 
-def publish(event, env, io, *, now=None):
+def publish(event, env, io, *, now=None, include_structured_findings=None):
     require(
         env.get("GITHUB_EVENT_NAME") == "repository_dispatch" and event.get("action") == EVENT,
         "wrong dispatch event",
@@ -492,6 +1144,16 @@ def publish(event, env, io, *, now=None):
         and event.get("repository", {}).get("id") == value["repository_id"],
         "wrong dispatch repository",
     )
+    include_findings = resolve_include_structured_findings(
+        env, include_structured_findings=include_structured_findings
+    )
+    if "findings" in value:
+        require(include_findings, "structured findings not enabled")
+    if include_findings or "findings" in value:
+        require(
+            repository.get("private") is False,
+            "structured findings refused on non-public repository",
+        )
     default_ref = "refs/heads/" + repository["default_branch"]
     require(
         env.get("GITHUB_REF") == default_ref
@@ -560,8 +1222,14 @@ def publish(event, env, io, *, now=None):
         raise
 
 
-def project_local(artifact, repository, *, lane, now):
+def project_local(artifact, repository, *, lane, now, include_structured_findings=False):
     """Project fields explicitly; never upload the local artifact or its prose."""
+    require(type(include_structured_findings) is bool, "invalid publication config")
+    if include_structured_findings:
+        require(
+            repository.get("private") is False,
+            "structured findings refused on non-public repository",
+        )
     require(
         isinstance(artifact, dict)
         and artifact.get("schema") == "code_mower.auditVerdictArtifact.v1",
@@ -605,6 +1273,9 @@ def project_local(artifact, repository, *, lane, now):
         "source_run_attempt": artifact.get("source_run_attempt"),
         "source_job_id": artifact.get("source_job_id"),
     }
+    if include_structured_findings:
+        sanitized, _ = extract_sanitized_findings(artifact)
+        value["findings"] = sanitized
     text = canonical(value)
     validate(text, digest(text), now=now)
     require(
@@ -640,7 +1311,7 @@ def unavailable_notice(path, lane):
     )
 
 
-def stage(path, *, token, lane, env=None, io=None):
+def stage(path, *, token, lane, env=None, io=None, include_structured_findings=None):
     """Save metadata locally; a later trusted step seals it before dispatch."""
     env = os.environ if env is None else env
     artifact = read_local(path)
@@ -669,24 +1340,117 @@ def stage(path, *, token, lane, env=None, io=None):
         source_run_attempt=run_attempt,
         source_job_id=source_job["id"],
     )
-    value = project_local(artifact, repository, lane=lane, now=int(time.time()))
+    include_findings = resolve_include_structured_findings(
+        env, include_structured_findings=include_structured_findings
+    )
+    value = project_local(
+        artifact,
+        repository,
+        lane=lane,
+        now=int(time.time()),
+        include_structured_findings=include_findings,
+    )
     current_pr(io, value)
     Path(path).write_text(json.dumps(artifact, indent=2, sort_keys=True) + "\n")
     Path(env["CODE_MOWER_AUDIT_STAGE_PATH"]).write_text(canonical(value), encoding="ascii")
     return {"body": "Local audit staged; awaiting trusted workflow publication.", "html_url": ""}
 
 
-def submit(path, *, token, lane, timeout=900, io=None, clock=time.monotonic, sleep=time.sleep):
+def submit(
+    path,
+    *,
+    token,
+    lane,
+    timeout=900,
+    io=None,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    env=None,
+    include_structured_findings=None,
+):
     artifact = read_local(path)
     io = io or GitHub(artifact.get("repo"), token)
     repository = io.request("")
-    value = project_local(artifact, repository, lane=lane, now=int(time.time()))
+    now_ts = int(time.time())
+    if include_structured_findings is False:
+        value = project_local(
+            artifact,
+            repository,
+            lane=lane,
+            now=now_ts,
+            include_structured_findings=False,
+        )
+    elif include_structured_findings is True:
+        require(
+            _default_branch_include_structured_findings(io, repository),
+            "structured findings not enabled",
+        )
+        value = project_local(
+            artifact,
+            repository,
+            lane=lane,
+            now=now_ts,
+            include_structured_findings=True,
+        )
+    elif include_structured_findings is None:
+        default_enabled = _default_branch_include_structured_findings(io, repository)
+        meta_value = project_local(
+            artifact,
+            repository,
+            lane=lane,
+            now=now_ts,
+            include_structured_findings=False,
+        )
+        if default_enabled:
+            rich_value = project_local(
+                artifact,
+                repository,
+                lane=lane,
+                now=now_ts,
+                include_structured_findings=True,
+            )
+            _, lane_jobs = _load_verified_source_job(io, meta_value, repository)
+            if _source_job_matches_seal(lane_jobs, rich_value):
+                value = rich_value
+            elif _source_job_matches_seal(lane_jobs, meta_value):
+                value = meta_value
+            else:
+                raise Refused("source reviewer seal missing or ambiguous")
+        else:
+            _, lane_jobs = _load_verified_source_job(io, meta_value, repository)
+            if _source_job_matches_seal(lane_jobs, meta_value):
+                value = meta_value
+            else:
+                if repository.get("private") is False:
+                    rich_value = project_local(
+                        artifact,
+                        repository,
+                        lane=lane,
+                        now=now_ts,
+                        include_structured_findings=True,
+                    )
+                    require(
+                        not _source_job_matches_seal(lane_jobs, rich_value),
+                        "structured findings not enabled",
+                    )
+                raise Refused("source reviewer seal missing or ambiguous")
+    else:
+        raise Refused("invalid publication config")
     return submit_value(value, io=io, timeout=timeout, clock=clock, sleep=sleep)
 
 
 def submit_value(value, *, io, timeout=900, clock=time.monotonic, sleep=time.sleep):
     repository = io.request("")
     validate(canonical(value), digest(canonical(value)), now=int(time.time()))
+    if "findings" in value:
+        require(
+            repository.get("private") is False,
+            "structured findings refused on non-public repository",
+        )
+        require(
+            _default_branch_include_structured_findings(io, repository),
+            "structured findings not enabled",
+        )
     verify_source(io, value, repository)
     current_pr(io, value)
     require(
@@ -895,6 +1659,16 @@ def main():
                 "wrong staging binding",
             )
             current_pr(io, value)
+            if "findings" in value:
+                require(
+                    resolve_include_structured_findings(env),
+                    "structured findings not enabled",
+                )
+                repository = io.request("")
+                require(
+                    repository.get("private") is False,
+                    "structured findings refused on non-public repository",
+                )
             if sys.argv[1:] == ["prepare-seal"]:
                 with Path(env["GITHUB_OUTPUT"]).open("a") as output:
                     output.write(f"digest={digest(raw)}\n")
