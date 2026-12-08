@@ -344,32 +344,92 @@ def _extract_triggers_stdlib_checked(content: str) -> tuple[str, ...] | None:
                 if key:
                     events.append(key)
         else:
+            if inline_value.startswith(("&", "*", "|", ">", "?", "!")):
+                return None
             name = _clean_yaml_scalar(inline_value)
-            if name:
-                events.append(name)
+            if not name or any(ch.isspace() for ch in name):
+                return None
+            events.append(name)
         return tuple(dict.fromkeys(events))
 
+    block_kind: str | None = None
     child_indent: int | None = None
-    for raw_line in lines[on_index + 1 :]:
+    for offset, raw_line in enumerate(lines[on_index + 1 :], start=on_index + 1):
         cleaned = _strip_yaml_comment(raw_line).rstrip()
         stripped = cleaned.lstrip()
         if not stripped:
             continue
         indent = len(cleaned) - len(stripped)
-        if indent == 0 and not stripped.startswith("-"):
+        if indent == 0 and not (
+            stripped.startswith("-") and block_kind in {None, "sequence"}
+        ):
             break
         if child_indent is None:
             child_indent = indent
-        if indent != child_indent:
+            if stripped.startswith("["):
+                inner = _extract_balanced_flow(lines, offset, stripped, "[", "]")
+                if inner is None:
+                    return None
+                items = _split_top_level_flow_items(inner)
+                if items is None:
+                    return None
+                for item in items:
+                    name = _clean_yaml_scalar(item)
+                    if name:
+                        events.append(name)
+                return tuple(dict.fromkeys(events))
+            if stripped.startswith("{"):
+                inner = _extract_balanced_flow(lines, offset, stripped, "{", "}")
+                if inner is None:
+                    return None
+                items = _split_top_level_flow_items(inner)
+                if items is None:
+                    return None
+                for entry in items:
+                    if not entry.strip():
+                        continue
+                    key = _flow_mapping_entry_key(entry)
+                    if key is None:
+                        return None
+                    if key:
+                        events.append(key)
+                return tuple(dict.fromkeys(events))
+        if indent < child_indent:
+            return None
+        if indent > child_indent:
+            if block_kind == "scalar":
+                return None
             continue
-        if stripped.startswith("-"):
+        if stripped.startswith("-") and (len(stripped) == 1 or stripped[1].isspace()):
+            if block_kind not in {None, "sequence"}:
+                return None
+            block_kind = "sequence"
             item = _clean_yaml_scalar(stripped[1:])
-            if item:
-                events.append(item)
+            if (
+                not item
+                or any(ch in item for ch in "{}[]")
+                or item.startswith(("&", "*", "|", ">", "?", "!"))
+            ):
+                return None
+            events.append(item)
         elif ":" in stripped:
+            if block_kind not in {None, "mapping"}:
+                return None
+            block_kind = "mapping"
             key = _clean_yaml_scalar(stripped.split(":", 1)[0])
-            if key:
-                events.append(key)
+            if not key or key.startswith(("&", "*", "?", "!")):
+                return None
+            events.append(key)
+        else:
+            if block_kind is not None:
+                return None
+            if stripped.startswith(("&", "*", "|", ">", "?", "!")):
+                return None
+            scalar = _clean_yaml_scalar(stripped)
+            if not scalar or any(ch.isspace() for ch in scalar):
+                return None
+            block_kind = "scalar"
+            events.append(scalar)
     return tuple(dict.fromkeys(events))
 
 

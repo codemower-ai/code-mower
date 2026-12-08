@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import subprocess
 from typing import Any, Mapping, Sequence
 
 from code_mower import audit_limits as code_mower_audit_limits
@@ -34,6 +35,28 @@ from .github_repo import (
 )
 
 
+def _resolve_git_toplevel(path: Path) -> Path:
+    """Return the Git worktree root for ``path``, or ``path`` if not inside one."""
+
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return path
+    if completed.returncode == 0:
+        toplevel = completed.stdout.strip()
+        if toplevel:
+            candidate = Path(toplevel)
+            if candidate.is_dir():
+                return candidate
+    return path
+
+
 def _resolve_repo_checkout(
     repo: Mapping[str, Any],
     *,
@@ -55,20 +78,24 @@ def _resolve_repo_checkout(
                 candidate_slug = detect_repo_slug(candidate)
                 if candidate_slug:
                     if candidate_slug.casefold() == slug.casefold():
-                        return candidate
+                        return _resolve_git_toplevel(candidate)
                 elif from_config:
-                    return candidate
+                    return _resolve_git_toplevel(candidate)
 
     if repo_root is None:
         return None
     if checkout_repo_slug:
-        return repo_root if checkout_repo_slug.casefold() == slug.casefold() else None
+        return (
+            _resolve_git_toplevel(repo_root)
+            if checkout_repo_slug.casefold() == slug.casefold()
+            else None
+        )
     if (
         from_config
         and repo_count == 1
         and (repo_root / "code-mower.yml").is_file()
     ):
-        return repo_root
+        return _resolve_git_toplevel(repo_root)
     return None
 
 

@@ -172,6 +172,13 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
             "jobs:\n"
             "  a: {}\n"
         )
+        indented_scalar = (
+            "name: Indented Scalar\n"
+            "on:\n"
+            "  pull_request_target # comment\n"
+            "jobs:\n"
+            "  a: {}\n"
+        )
         for parser in (extract_workflow_triggers, _extract_triggers_stdlib):
             with self.subTest(parser=parser.__name__):
                 self.assertEqual(
@@ -205,12 +212,29 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
                     ("workflow_dispatch", "pull_request_target"),
                 )
                 self.assertEqual(
+                    parser(indented_scalar),
+                    ("pull_request_target",),
+                )
+                self.assertEqual(
                     parser(
                         "on:\n  repository_dispatch:\njobs:\n  a:\n    steps:\n"
                         "      - run: echo pull_request_target\n"
                     ),
                     ("repository_dispatch",),
                 )
+
+    def test_fallback_parser_rejects_unsupported_block_scalar_and_multiline_scalars(self) -> None:
+        self.assertIsNone(
+            _extract_triggers_stdlib_checked("on:\n  |\n  pull_request_target\njobs:\n  a: {}\n")
+        )
+        self.assertIsNone(
+            _extract_triggers_stdlib_checked(
+                "on:\n  pull_request_target\n  workflow_dispatch\njobs:\n  a: {}\n"
+            )
+        )
+        self.assertIsNone(
+            _extract_triggers_stdlib_checked("on: |\n  pull_request_target\njobs:\n  a: {}\n")
+        )
 
     def test_malformed_unbalanced_flow_workflow_warns_instead_of_skipping(self) -> None:
         malformed = "name: Bad\non: {pull_request_target: {types: [opened}\njobs:\n  a: {}\n"
@@ -1399,6 +1423,74 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
             ".github/workflows/unrelated.yml",
             policy_checks[0].detail["installed_workflows"],
         )
+
+    def test_check_github_setup_resolves_git_toplevel_from_subdirectory(self) -> None:
+        dummy_pass = DoctorCheck(name="github.dummy", status=STATUS_PASS, message="ok")
+        metadata = GitHubRepoMetadata(
+            slug="owner/subdir-repo",
+            is_private=False,
+            default_branch="main",
+            payload={"private": False, "default_branch": "main", "permissions": {"admin": True}},
+        )
+        metadata_check = DoctorCheck(
+            name="github.repo.metadata",
+            status=STATUS_PASS,
+            message="owner/subdir-repo is reachable (public repository)",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            subprocess.run(["git", "-C", str(repo_root), "init", "-q"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/owner/subdir-repo.git",
+                ],
+                check=True,
+            )
+            _write_standard_prt_workflows(repo_root)
+            nested_dir = repo_root / "packages" / "subapp"
+            nested_dir.mkdir(parents=True)
+            with (
+                mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+                mock.patch(
+                    "code_mower.doctor_checks.github.check_repo_metadata",
+                    return_value=(metadata_check, metadata),
+                ),
+                mock.patch("code_mower.doctor_checks.github.check_repo_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_actions_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_recent_actions_billing_blocks", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_actions_cost_sample", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_branch_protection", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_recent_pr_diff_median", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_human_automation_token", return_value=dummy_pass),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    return_value=(
+                        {"total_count": 1, "policies": [_full_active_policy()]},
+                        {"returncode": 0},
+                    ),
+                ),
+            ):
+                checks = check_github_setup(
+                    config={"repositories": [{"slug": "owner/subdir-repo", "default_branch": "main"}]},
+                    lanes=[],
+                    http_timeout=5,
+                    repo_root=nested_dir,
+                )
+
+        policy_checks = [
+            check
+            for check in checks
+            if check.name == "github.actions.pull_request_target_policy"
+        ]
+        self.assertEqual(len(policy_checks), 1)
+        self.assertEqual(policy_checks[0].status, "pass")
+        self.assertEqual(len(policy_checks[0].detail["installed_workflows"]), 4)
 
 
 if __name__ == "__main__":
