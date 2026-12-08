@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from unittest import mock
 
 from code_mower.doctor_checks.github import check_github_setup
 from code_mower.doctor_checks.github_actions_policies import (
+    _extract_triggers_stdlib,
     check_pull_request_target_policy,
     discover_pull_request_target_workflows,
     extract_workflow_triggers,
@@ -137,29 +139,54 @@ def _full_active_policy(
 
 class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
     def test_extract_workflow_triggers_supports_all_yaml_on_forms(self) -> None:
-        self.assertEqual(
-            extract_workflow_triggers("on: pull_request_target\njobs:\n  a: {}\n"),
-            ("pull_request_target",),
+        multiline_flow = (
+            "name: Multiline Flow\n"
+            "on: [\n"
+            "  pull_request_target,\n"
+            "  workflow_dispatch,\n"
+            "]\n"
+            "jobs:\n"
+            "  a: {}\n"
         )
-        self.assertEqual(
-            extract_workflow_triggers(
-                "on: [pull_request_target, workflow_dispatch] # comment\n"
-            ),
-            ("pull_request_target", "workflow_dispatch"),
+        zero_indent_seq = (
+            "name: Zero Indent Seq\n"
+            "on:\n"
+            "- pull_request_target\n"
+            "- issue_comment\n"
+            "jobs:\n"
+            "  a: {}\n"
         )
-        self.assertEqual(
-            extract_workflow_triggers(
-                "'on':\n  - pull_request_target\n  - issue_comment\njobs:\n  a: {}\n"
-            ),
-            ("pull_request_target", "issue_comment"),
-        )
-        self.assertEqual(
-            extract_workflow_triggers(
-                "on:\n  repository_dispatch:\njobs:\n  a:\n    steps:\n"
-                "      - run: echo pull_request_target\n"
-            ),
-            ("repository_dispatch",),
-        )
+        for parser in (extract_workflow_triggers, _extract_triggers_stdlib):
+            with self.subTest(parser=parser.__name__):
+                self.assertEqual(
+                    parser("on: pull_request_target\njobs:\n  a: {}\n"),
+                    ("pull_request_target",),
+                )
+                self.assertEqual(
+                    parser("on: [pull_request_target, workflow_dispatch] # comment\n"),
+                    ("pull_request_target", "workflow_dispatch"),
+                )
+                self.assertEqual(
+                    parser(
+                        "'on':\n  - pull_request_target\n  - issue_comment\njobs:\n  a: {}\n"
+                    ),
+                    ("pull_request_target", "issue_comment"),
+                )
+                self.assertEqual(
+                    parser(multiline_flow),
+                    ("pull_request_target", "workflow_dispatch"),
+                )
+                self.assertEqual(
+                    parser(zero_indent_seq),
+                    ("pull_request_target", "issue_comment"),
+                )
+                self.assertEqual(
+                    parser(
+                        "on:\n  repository_dispatch:\njobs:\n  a:\n    steps:\n"
+                        "      - run: echo pull_request_target\n"
+                    ),
+                    ("repository_dispatch",),
+                )
 
     def test_discover_workflows_in_source_repo_ignores_non_prt_workflow(self) -> None:
         discovered = discover_pull_request_target_workflows(ROOT)
@@ -592,6 +619,141 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
         self.assertIn("could not inspect 1 active GitHub Actions policy", check.message)
         self.assertTrue(check.detail["owner_action"])
 
+    def test_unread_second_active_policy_warns_instead_of_passing(self) -> None:
+        summary_list = {
+            "total_count": 2,
+            "policies": [
+                _full_active_policy(policy_id=26284),
+                {
+                    "id": 99999,
+                    "name": "Org restriction policy",
+                    "target": "actions",
+                    "enforcement": "active",
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with (
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    return_value=(summary_list, {"returncode": 0}),
+                ),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_json",
+                    return_value=(
+                        None,
+                        {
+                            "endpoint": "repos/owner/repo/actions/policies/99999",
+                            "returncode": 1,
+                            "http_status": 403,
+                            "output_redacted": True,
+                            "output_line_count": 1,
+                        },
+                    ),
+                ),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "warn")
+        self.assertIn("could not inspect 1 active GitHub Actions policy", check.message)
+        self.assertEqual(len(check.detail["incomplete_policy_checks"]), 1)
+
+    def test_truncated_policy_listing_warns_instead_of_pass_or_fail(self) -> None:
+        page_item = _full_active_policy(policy_id=26284)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                side_effect=[
+                    ({"total_count": 10, "policies": [page_item]}, {"returncode": 0}),
+                    ({"total_count": 10, "policies": []}, {"returncode": 0}),
+                ],
+            ):
+                empty_next_page = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=({"total_count": 10, "policies": [page_item]}, {"returncode": 0}),
+            ):
+                hit_page_cap = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                side_effect=[
+                    ({"total_count": 2, "policies": [page_item]}, {"returncode": 0}),
+                    ({"unexpected": "shape"}, {"returncode": 0}),
+                ],
+            ):
+                malformed_next_page = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(empty_next_page.status, "warn")
+        self.assertTrue(empty_next_page.detail["policies_check"]["truncated"])
+        self.assertEqual(
+            empty_next_page.detail["policies_check"]["truncation_reason"],
+            "empty_page_before_total_count",
+        )
+        self.assertEqual(hit_page_cap.status, "warn")
+        self.assertTrue(hit_page_cap.detail["policies_check"]["truncated"])
+        self.assertEqual(
+            hit_page_cap.detail["policies_check"]["truncation_reason"],
+            "page_limit_reached",
+        )
+        self.assertEqual(malformed_next_page.status, "warn")
+        self.assertEqual(
+            malformed_next_page.detail["policies_check"]["parse_error"],
+            "missing_policies_list",
+        )
+
+    def test_complete_multi_page_policy_listing_passes(self) -> None:
+        inactive_page1 = _full_active_policy(policy_id=1, enforcement="disabled")
+        active_page2 = _full_active_policy(policy_id=2, enforcement="active")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                side_effect=[
+                    ({"total_count": 2, "policies": [inactive_page1]}, {"returncode": 0}),
+                    ({"total_count": 2, "policies": [active_page2]}, {"returncode": 0}),
+                ],
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "pass")
+        self.assertEqual(check.detail["policy_count"], 2)
+        self.assertEqual(check.detail["matching_policy_ids"], [2])
+
     def test_github_api_payload_records_sanitized_http_status_only(self) -> None:
         completed = subprocess.CompletedProcess(
             args=["gh", "api", "repos/owner/repo/actions/policies"],
@@ -614,9 +776,85 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
         self.assertTrue(detail["output_redacted"])
         self.assertNotIn("Resource not accessible", str(detail))
 
-    def test_check_github_setup_runs_policy_check_with_repo_root(self) -> None:
+    def test_check_github_setup_matches_checkout_identity_and_local_path_env(self) -> None:
+        dummy_pass = DoctorCheck(name="github.dummy", status=STATUS_PASS, message="ok")
+
+        def fake_metadata(*, slug: str, **_kwargs: object):
+            return (
+                DoctorCheck(
+                    name="github.repo.metadata",
+                    status=STATUS_PASS,
+                    message=f"{slug} is reachable (public repository)",
+                ),
+                GitHubRepoMetadata(
+                    slug=slug,
+                    is_private=False,
+                    default_branch="main",
+                    payload={"private": False, "default_branch": "main", "permissions": {"admin": True}},
+                ),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_current, tempfile.TemporaryDirectory() as tmp_sibling:
+            current_root = Path(tmp_current)
+            sibling_root = Path(tmp_sibling)
+            _write_standard_prt_workflows(current_root)
+            _write_standard_prt_workflows(sibling_root)
+            with (
+                mock.patch.dict(os.environ, {"SIBLING_REPO_PATH": str(sibling_root)}),
+                mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+                mock.patch("code_mower.doctor_checks.github.detect_repo_slug", return_value=""),
+                mock.patch(
+                    "code_mower.doctor_checks.github.check_repo_metadata",
+                    side_effect=fake_metadata,
+                ),
+                mock.patch("code_mower.doctor_checks.github.check_repo_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_actions_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_recent_actions_billing_blocks", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_actions_cost_sample", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_branch_protection", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_recent_pr_diff_median", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_human_automation_token", return_value=dummy_pass),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    return_value=(
+                        {"total_count": 1, "policies": [_full_active_policy()]},
+                        {"returncode": 0},
+                    ),
+                ) as api_mock,
+            ):
+                checks = check_github_setup(
+                    config={
+                        "repositories": [
+                            {"slug": "owner/unmatched", "default_branch": "main"},
+                            {"slug": "owner/current", "default_branch": "main"},
+                            {
+                                "slug": "owner/sibling",
+                                "default_branch": "main",
+                                "local_path_env": "SIBLING_REPO_PATH",
+                            },
+                        ]
+                    },
+                    lanes=[],
+                    http_timeout=5,
+                    repo_root=current_root,
+                    checkout_repo_slug="owner/current",
+                )
+
+        by_repo = {
+            check.detail["repo"]: check
+            for check in checks
+            if check.name == "github.actions.pull_request_target_policy"
+        }
+        self.assertEqual(by_repo["owner/unmatched"].status, "skip")
+        self.assertEqual(by_repo["owner/unmatched"].detail["reason"], "no_local_checkout")
+        self.assertEqual(by_repo["owner/current"].status, "pass")
+        self.assertEqual(by_repo["owner/sibling"].status, "pass")
+        self.assertEqual(api_mock.call_count, 2)
+
+    def test_check_github_setup_explicit_other_repo_skips_mismatched_checkout(self) -> None:
+        dummy_pass = DoctorCheck(name="github.dummy", status=STATUS_PASS, message="ok")
         metadata = GitHubRepoMetadata(
-            slug="owner/repo",
+            slug="other/repo",
             is_private=False,
             default_branch="main",
             payload={"private": False, "default_branch": "main", "permissions": {"admin": True}},
@@ -624,9 +862,8 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
         metadata_check = DoctorCheck(
             name="github.repo.metadata",
             status=STATUS_PASS,
-            message="owner/repo is reachable (public repository)",
+            message="other/repo is reachable (public repository)",
         )
-        dummy_pass = DoctorCheck(name="github.dummy", status=STATUS_PASS, message="ok")
         with tempfile.TemporaryDirectory() as tmp:
             repo_root = Path(tmp)
             _write_standard_prt_workflows(repo_root)
@@ -645,17 +882,15 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
                 mock.patch("code_mower.doctor_checks.github.check_human_automation_token", return_value=dummy_pass),
                 mock.patch(
                     "code_mower.doctor_checks.github_actions_policies._github_api_payload",
-                    return_value=(
-                        {"total_count": 1, "policies": [_full_active_policy()]},
-                        {"returncode": 0},
-                    ),
-                ),
+                ) as api_mock,
             ):
                 checks = check_github_setup(
-                    config={"repositories": [{"slug": "owner/repo", "default_branch": "main"}]},
+                    config={"repositories": [{"slug": "other/repo", "default_branch": "main"}]},
                     lanes=[],
                     http_timeout=5,
                     repo_root=repo_root,
+                    repo_source="explicit",
+                    checkout_repo_slug="owner/current",
                 )
 
         policy_checks = [
@@ -664,7 +899,9 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
             if check.name == "github.actions.pull_request_target_policy"
         ]
         self.assertEqual(len(policy_checks), 1)
-        self.assertEqual(policy_checks[0].status, "pass")
+        self.assertEqual(policy_checks[0].status, "skip")
+        self.assertEqual(policy_checks[0].detail["reason"], "no_local_checkout")
+        api_mock.assert_not_called()
 
 
 if __name__ == "__main__":

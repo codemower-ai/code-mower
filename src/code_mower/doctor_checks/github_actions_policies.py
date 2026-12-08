@@ -85,14 +85,45 @@ def _clean_yaml_scalar(value: str) -> str:
     return text
 
 
-def extract_workflow_triggers(content: str) -> tuple[str, ...]:
-    """Return top-level GitHub Actions trigger event names from workflow YAML.
+def _extract_triggers_with_pyyaml(content: str) -> tuple[str, ...] | None:
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        parsed = yaml.safe_load(content)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return ()
+    # YAML 1.1 (used by PyYAML) parses unquoted `on:` as boolean True.
+    on_value: Any = None
+    if "on" in parsed:
+        on_value = parsed["on"]
+    else:
+        for key, value in parsed.items():
+            if key is True:
+                on_value = value
+                break
+    if on_value is None:
+        return ()
+    events: list[str] = []
+    if isinstance(on_value, str):
+        name = on_value.strip()
+        if name:
+            events.append(name)
+    elif isinstance(on_value, list):
+        for item in on_value:
+            if isinstance(item, str) and item.strip():
+                events.append(item.strip())
+    elif isinstance(on_value, Mapping):
+        for key in on_value:
+            if isinstance(key, str) and key.strip():
+                events.append(key.strip())
+    return tuple(dict.fromkeys(events))
 
-    Uses a pure stdlib parser for the top-level ``on:`` block so doctor stays
-    usable without optional third-party YAML packages and never false-positives
-    on ``pull_request_target`` references inside ``jobs:`` or shell scripts.
-    """
 
+def _extract_triggers_stdlib(content: str) -> tuple[str, ...]:
     lines = content.splitlines()
     on_index: int | None = None
     inline_value = ""
@@ -112,18 +143,30 @@ def extract_workflow_triggers(content: str) -> tuple[str, ...]:
 
     events: list[str] = []
     if inline_value:
-        if inline_value.startswith("[") and inline_value.endswith("]"):
-            inner = inline_value[1:-1]
-            for item in inner.split(","):
-                name = _clean_yaml_scalar(item)
-                if name:
-                    events.append(name)
-        elif inline_value.startswith("{") and inline_value.endswith("}"):
-            inner = inline_value[1:-1]
-            for entry in inner.split(","):
-                key = _clean_yaml_scalar(entry.split(":", 1)[0])
-                if key:
-                    events.append(key)
+        if inline_value.startswith("["):
+            combined = inline_value
+            cursor = on_index + 1
+            while "]" not in combined and cursor < len(lines):
+                combined += " " + _strip_yaml_comment(lines[cursor]).strip()
+                cursor += 1
+            if "]" in combined:
+                inner = combined[1 : combined.index("]")]
+                for item in inner.split(","):
+                    name = _clean_yaml_scalar(item)
+                    if name:
+                        events.append(name)
+        elif inline_value.startswith("{"):
+            combined = inline_value
+            cursor = on_index + 1
+            while "}" not in combined and cursor < len(lines):
+                combined += " " + _strip_yaml_comment(lines[cursor]).strip()
+                cursor += 1
+            if "}" in combined:
+                inner = combined[1 : combined.index("}")]
+                for entry in inner.split(","):
+                    key = _clean_yaml_scalar(entry.split(":", 1)[0])
+                    if key:
+                        events.append(key)
         else:
             name = _clean_yaml_scalar(inline_value)
             if name:
@@ -137,7 +180,7 @@ def extract_workflow_triggers(content: str) -> tuple[str, ...]:
         if not stripped:
             continue
         indent = len(cleaned) - len(stripped)
-        if indent == 0:
+        if indent == 0 and not stripped.startswith("-"):
             break
         if child_indent is None:
             child_indent = indent
@@ -152,6 +195,20 @@ def extract_workflow_triggers(content: str) -> tuple[str, ...]:
             if key:
                 events.append(key)
     return tuple(dict.fromkeys(events))
+
+
+def extract_workflow_triggers(content: str) -> tuple[str, ...]:
+    """Return top-level GitHub Actions trigger event names from workflow YAML.
+
+    Uses PyYAML (``yaml.safe_load``) when available so multiline flow sequences,
+    zero-indented block sequences, and YAML 1.1 ``on`` / ``True`` keys parse
+    reliably, with a pure-stdlib fallback for environments without PyYAML.
+    """
+
+    parsed = _extract_triggers_with_pyyaml(content)
+    if parsed is not None:
+        return parsed
+    return _extract_triggers_stdlib(content)
 
 
 def discover_pull_request_target_workflows(
@@ -299,11 +356,15 @@ def _fetch_repo_actions_policies(
 
     all_policies = list(policies)
     page_size = len(policies)
+    expected_total = total_count
     page = 2
+    truncation_reason = ""
+    if expected_total is not None and len(all_policies) < expected_total and page_size == 0:
+        truncation_reason = "empty_first_page"
     while (
-        total_count is not None
+        expected_total is not None
         and page_size > 0
-        and len(all_policies) < total_count
+        and len(all_policies) < expected_total
         and page <= _MAX_POLICY_PAGES
     ):
         page_payload, page_detail = _github_api_payload(
@@ -313,11 +374,23 @@ def _fetch_repo_actions_policies(
         )
         if page_payload is None:
             return None, page_detail
-        page_items, _ = _extract_policy_list(page_payload)
+        page_items, page_total = _extract_policy_list(page_payload)
+        if page_items is None:
+            page_detail["parse_error"] = "missing_policies_list"
+            return None, page_detail
+        if page_total is not None and page_total > expected_total:
+            expected_total = page_total
         if not page_items:
+            truncation_reason = "empty_page_before_total_count"
             break
         all_policies.extend(page_items)
         page += 1
+    if expected_total is not None and len(all_policies) < expected_total:
+        detail["truncated"] = True
+        detail["loaded_policy_count"] = len(all_policies)
+        detail["total_count"] = expected_total
+        detail["truncation_reason"] = truncation_reason or "page_limit_reached"
+        return None, detail
     return all_policies, detail
 
 
@@ -515,7 +588,13 @@ def check_pull_request_target_policy(
     )
     if policy_summaries is None:
         http_status = list_detail.get("http_status")
-        if http_status == 403:
+        if list_detail.get("truncated"):
+            loaded = list_detail.get("loaded_policy_count", 0)
+            total = list_detail.get("total_count", "?")
+            reason_text = (
+                f"incomplete policy listing: loaded {loaded} of {total} policies"
+            )
+        elif http_status == 403:
             reason_text = "HTTP 403; repository Administration read permission may be required"
         elif http_status == 404:
             reason_text = "HTTP 404; Actions policies API unavailable or insufficient token scope"
@@ -586,26 +665,6 @@ def check_pull_request_target_policy(
         matching_policy_ids,
     ) = _evaluate_active_policies(workflows, active_policies)
 
-    if not missing_workflows and not missing_events_by_workflow:
-        return DoctorCheck(
-            name="github.actions.pull_request_target_policy",
-            status=STATUS_PASS,
-            message=(
-                f"{slug} has an active GitHub Actions policy allowing all "
-                f"{len(workflows)} installed pull_request_target workflow(s)"
-            ),
-            detail={
-                **base_detail,
-                "policy_count": len(policy_summaries),
-                "active_policy_count": len(active_policies),
-                "inactive_policy_count": len(inactive_policies),
-                "matching_policy_ids": matching_policy_ids,
-                "covered_workflows": covered_workflows,
-                "missing_workflows": [],
-                "missing_events_by_workflow": {},
-            },
-        )
-
     if incomplete_policy_checks:
         return DoctorCheck(
             name="github.actions.pull_request_target_policy",
@@ -632,6 +691,26 @@ def check_pull_request_target_policy(
                 recommended_policy=recommended_policy,
                 api_unavailable=True,
             ),
+        )
+
+    if not missing_workflows and not missing_events_by_workflow:
+        return DoctorCheck(
+            name="github.actions.pull_request_target_policy",
+            status=STATUS_PASS,
+            message=(
+                f"{slug} has an active GitHub Actions policy allowing all "
+                f"{len(workflows)} installed pull_request_target workflow(s)"
+            ),
+            detail={
+                **base_detail,
+                "policy_count": len(policy_summaries),
+                "active_policy_count": len(active_policies),
+                "inactive_policy_count": len(inactive_policies),
+                "matching_policy_ids": matching_policy_ids,
+                "covered_workflows": covered_workflows,
+                "missing_workflows": [],
+                "missing_events_by_workflow": {},
+            },
         )
 
     status = (

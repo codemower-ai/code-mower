@@ -1139,6 +1139,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/doctor_checks/github_actions_policies.py",
+      "target": "src/code_mower/doctor_checks/github_actions_policies.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/doctor_checks/github_api.py",
       "target": "src/code_mower/doctor_checks/github_api.py"
     },

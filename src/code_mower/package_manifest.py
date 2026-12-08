@@ -185,6 +185,11 @@ PACKAGE_FILES = (
         "core",
     ),
     (
+        "src/code_mower/doctor_checks/github_actions_policies.py",
+        "src/code_mower/doctor_checks/github_actions_policies.py",
+        "core",
+    ),
+    (
         "src/code_mower/doctor_checks/github_actions_cost.py",
         "src/code_mower/doctor_checks/github_actions_cost.py",
         "core",

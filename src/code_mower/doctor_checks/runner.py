@@ -445,6 +445,7 @@ def run_doctor(
                     if (not packaged_observer_plan or bool(checkout_present))
                     else None
                 ),
+                repo_source=repo_source,
             )
         )
 

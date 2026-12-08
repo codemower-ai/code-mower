@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 from typing import Any, Mapping, Sequence
 
 from code_mower import audit_limits as code_mower_audit_limits
 
+from .adoption import detect_repo_slug
 from .common import (
     ACTIONS_COST_SAMPLE_DEFAULT,
     DoctorCheck,
@@ -32,6 +34,40 @@ from .github_repo import (
 )
 
 
+def _resolve_repo_checkout(
+    repo: Mapping[str, Any],
+    *,
+    slug: str,
+    repo_count: int,
+    repo_root: Path | None,
+    checkout_repo_slug: str,
+    repo_source: str,
+) -> Path | None:
+    """Return the local checkout directory that belongs to ``slug``, or ``None``."""
+
+    local_path_env = str(repo.get("local_path_env") or "").strip()
+    if local_path_env:
+        configured_path = os.environ.get(local_path_env, "").strip()
+        if configured_path:
+            candidate = Path(configured_path).expanduser()
+            if candidate.is_dir():
+                candidate_slug = detect_repo_slug(candidate)
+                if not candidate_slug or candidate_slug.casefold() == slug.casefold():
+                    return candidate
+
+    if repo_root is None:
+        return None
+    if checkout_repo_slug:
+        return repo_root if checkout_repo_slug.casefold() == slug.casefold() else None
+    if (
+        repo_source != "explicit"
+        and repo_count == 1
+        and (repo_root / "code-mower.yml").is_file()
+    ):
+        return repo_root
+    return None
+
+
 def check_github_setup(
     *,
     config: Mapping[str, Any],
@@ -43,6 +79,8 @@ def check_github_setup(
     pilot_mode: str = "manual",
     shareable: bool = False,
     repo_root: Path | None = None,
+    repo_source: str = "",
+    checkout_repo_slug: str | None = None,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     gh_path = shutil.which("gh")
@@ -91,9 +129,14 @@ def check_github_setup(
     selected_saas_or_hosted = selected_saas_or_hosted_lanes(lanes)
     has_merge_authority = any(bool(lane.get("merge_authority")) for _lane_id, lane in lanes)
     audit_limit_settings = code_mower_audit_limits.audit_limits_from_config(config)
+    resolved_checkout_slug = (
+        checkout_repo_slug
+        if checkout_repo_slug is not None
+        else (detect_repo_slug(repo_root) if repo_root is not None else "")
+    )
     private_repos: list[str] = []
     unknown_visibility_repos: list[str] = []
-    for index, repo in enumerate(repos):
+    for repo in repos:
         slug = str(repo.get("slug") or "")
         metadata_check, metadata = check_repo_metadata(
             gh_path=gh_path,
@@ -109,7 +152,14 @@ def check_github_setup(
         if metadata.is_private:
             private_repos.append(slug)
 
-        target_repo_root = repo_root if (len(repos) == 1 or index == 0) else None
+        target_repo_root = _resolve_repo_checkout(
+            repo,
+            slug=slug,
+            repo_count=len(repos),
+            repo_root=repo_root,
+            checkout_repo_slug=resolved_checkout_slug,
+            repo_source=repo_source,
+        )
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),
