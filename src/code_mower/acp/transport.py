@@ -588,15 +588,23 @@ class JsonRpcStdioTransport:
             return
         await asyncio.wait(tasks, timeout=timeout_s)
 
-    async def cancel_inflight_callbacks(self) -> None:
-        """Cancel and await all outstanding agent-to-client callback tasks."""
+    async def cancel_inflight_callbacks(self, *, timeout_s: float | None = None) -> bool:
+        """Cancel and await outstanding callbacks; return False if any remain after timeout."""
 
         tasks = list(self._callback_tasks)
         for task in tasks:
             if not task.done():
                 task.cancel()
-        if tasks:
+        if not tasks:
+            return True
+        if timeout_s is None:
             await asyncio.gather(*tasks, return_exceptions=True)
+            return True
+        done, pending = await asyncio.wait(tasks, timeout=timeout_s)
+        for task in done:
+            if not task.cancelled():
+                task.exception()
+        return not pending
 
     async def force_kill_process_group(self) -> None:
         """Terminate the entire child process group (SIGTERM -> grace -> SIGKILL)."""
@@ -664,7 +672,10 @@ class JsonRpcStdioTransport:
             if not task.done():
                 task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            done, _pending = await asyncio.wait(tasks, timeout=self._limits.cancel_timeout_s)
+            for task in done:
+                if not task.cancelled():
+                    task.exception()
         self._callback_tasks.clear()
 
         if self._pending:

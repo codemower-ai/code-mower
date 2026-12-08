@@ -966,6 +966,103 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.permission_events_truncated)
         self.assertEqual(result.dropped_permission_events, 4)
 
+    async def test_teardown_timeout_taints_client_and_blocks_reuse(self) -> None:
+        callback_started = asyncio.Event()
+        release_callback = asyncio.Event()
+
+        async def _uncooperative_policy(_req: AcpPermissionRequest) -> AcpPermissionDecision:
+            callback_started.set()
+            while not release_callback.is_set():
+                try:
+                    await release_callback.wait()
+                except asyncio.CancelledError:
+                    # Intentionally suppress cancellation to exercise bounded teardown timeout.
+                    continue
+            return AcpPermissionDecision.deny()
+
+        client = AcpClient(
+            _make_descriptor("interleaved_permission"),
+            self._binding("builder"),
+            limits=AcpClientLimits(cancel_timeout_s=0.15, kill_grace_s=0.15),
+            permission_policy=_uncooperative_policy,
+        )
+        await client.start()
+        session_id = await client.new_session()
+        pid = client.pid
+        assert pid is not None
+        cancel_event = asyncio.Event()
+        try:
+            async def _trigger_cancel() -> None:
+                await asyncio.wait_for(callback_started.wait(), timeout=2.0)
+                cancel_event.set()
+
+            canceller = asyncio.create_task(_trigger_cancel())
+            started = time.monotonic()
+            try:
+                with self.assertRaises(AcpCancelledError):
+                    await client.prompt(session_id, "build", cancel_event=cancel_event)
+            finally:
+                await canceller
+
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 3.0)
+            self.assertTrue(client._tainted)
+            self.assertFalse(_pid_is_alive(pid))
+            with self.assertRaises(AcpTransportError):
+                await client.new_session()
+            with self.assertRaises(AcpTransportError):
+                await client.prompt(session_id, "reused")
+            with self.assertRaises(AcpTransportError):
+                await client.start()
+        finally:
+            release_callback.set()
+            await asyncio.sleep(0.05)
+            await client.close()
+
+    async def test_foreign_session_permission_request_is_cancelled_without_invoking_policy(
+        self,
+    ) -> None:
+        transcript = self.root / "foreign_perm.json"
+        policy_calls = 0
+
+        def _counting_policy(req: AcpPermissionRequest) -> AcpPermissionDecision:
+            nonlocal policy_calls
+            policy_calls += 1
+            return reviewer_deny_all_policy(req)
+
+        client = AcpClient(
+            _make_descriptor("foreign_session_permission", transcript=transcript),
+            self._binding("reviewer"),
+            permission_policy=_counting_policy,
+        )
+        result = await client.run_once("review")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(result.output_text, "foreign-rejected")
+        self.assertEqual(policy_calls, 0)
+        self.assertEqual(result.permission_events, ())
+
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        self.assertEqual(
+            recorded["permission_responses"][0]["result"]["outcome"]["outcome"],
+            "cancelled",
+        )
+
+    async def test_cancelled_update_consumer_fails_turn_with_reconciliation(self) -> None:
+        for role, expected_uncertain in (("reviewer", False), ("builder", True)):
+            with self.subTest(role=role):
+                async def _raising_cancel(_ev) -> None:
+                    raise asyncio.CancelledError()
+
+                client = AcpClient(
+                    _make_descriptor("flood_updates", update_count=5),
+                    self._binding(role),
+                )
+                with self.assertRaises(AcpTransportError) as ctx:
+                    await client.run_once("stream", on_update=_raising_cancel)
+                self.assertEqual(ctx.exception.code, "acp_update_consumer_cancelled")
+                self.assertEqual(ctx.exception.uncertain_mutation, expected_uncertain)
+                self.assertEqual(ctx.exception.reconciliation_required, expected_uncertain)
+
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
         for mode in ("malformed_json", "invalid_envelope"):
             with self.subTest(mode=mode):

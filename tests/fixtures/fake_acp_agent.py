@@ -356,6 +356,34 @@ class FakeAcpAgent:
             self.send_result(req_id, {"stopReason": "end_turn"})
             return
 
+        if self.mode == "foreign_session_permission":
+            perm_id, _evt = self.call_client(
+                "session/request_permission",
+                {
+                    "sessionId": "foreign-other-session",
+                    "toolCall": {
+                        "toolCallId": "tc-foreign",
+                        "title": "Foreign session write",
+                        "kind": "edit",
+                    },
+                    "options": [
+                        {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                    ],
+                },
+            )
+            resp = self.wait_client_response(perm_id, timeout=3.0)
+            self.transcript["permission_responses"].append(resp)
+            self.save_transcript()
+            self.send_update(
+                session_id,
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "foreign-rejected"},
+                },
+            )
+            self.send_result(req_id, {"stopReason": "end_turn"})
+            return
+
         if self.mode == "flood_updates":
             for index in range(self.update_count):
                 self.send_update(

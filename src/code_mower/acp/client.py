@@ -157,6 +157,8 @@ class AcpClient:
         self._active_turn: _PromptTurnState | None = None
         self._start_lock = asyncio.Lock()
         self._prompt_in_flight = False
+        self._tainted = False
+        self._taint_reason = ""
         self._closed = False
 
     @property
@@ -180,6 +182,10 @@ class AcpClient:
         async with self._start_lock:
             if self._closed:
                 raise AcpTransportError("ACP client is already closed")
+            if self._tainted:
+                raise AcpTransportError(
+                    f"ACP client is non-reusable after incomplete teardown: {self._taint_reason}"
+                )
             if self._negotiated is not None:
                 return self._negotiated
 
@@ -285,6 +291,10 @@ class AcpClient:
 
         if self._transport is None or self._negotiated is None:
             raise AcpTransportError("ACP client must be started before creating a session")
+        if self._tainted:
+            raise AcpTransportError(
+                f"ACP client is non-reusable after incomplete teardown: {self._taint_reason}"
+            )
 
         # Reviewer sessions never inherit descriptor-default or ambient MCP servers.
         if self.binding.role == "reviewer":
@@ -369,6 +379,10 @@ class AcpClient:
 
         if self._transport is None or self._negotiated is None:
             raise AcpTransportError("ACP client must be started before prompting")
+        if self._tainted:
+            raise AcpTransportError(
+                f"ACP client is non-reusable after incomplete teardown: {self._taint_reason}"
+            )
         if self._prompt_in_flight:
             raise AcpProtocolError(
                 "AcpClient allows only one active prompt() at a time; "
@@ -396,6 +410,7 @@ class AcpClient:
         rpc_task: asyncio.Task[Any] | None = None
         pause_task: asyncio.Task[bool] | None = None
         cancel_task: asyncio.Task[bool] | None = None
+        prompt_succeeded = False
 
         try:
             self._clear_update_queue()
@@ -584,6 +599,13 @@ class AcpClient:
                     reconciliation_required=uncertain,
                 )
 
+            if consumer_task.cancelled():
+                err = AcpTransportError(
+                    "ACP update consumer task was cancelled before finishing update processing",
+                    code="acp_update_consumer_cancelled",
+                )
+                self._mark_reconciliation_if_uncertain(turn, err)
+                raise err
             if turn.queue_error is not None:
                 self._mark_reconciliation_if_uncertain(turn, turn.queue_error)
                 raise turn.queue_error
@@ -612,7 +634,7 @@ class AcpClient:
 
             sdk_meta = acp_sdk_info()
             elapsed_s = round(time.monotonic() - started_at, 6)
-            return AcpPromptResult(
+            result = AcpPromptResult(
                 session_id=session_id,
                 stop_reason=stop_reason,
                 output_text=output_text,
@@ -642,6 +664,8 @@ class AcpClient:
                 dropped_permission_events=turn.dropped_permission_events,
                 verdict=None,
             )
+            prompt_succeeded = True
+            return result
         except asyncio.CancelledError:
             quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
             uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
@@ -656,6 +680,8 @@ class AcpClient:
         finally:
             turn.active = False
             consumer_stop.set()
+            cleanup_deadline = time.monotonic() + self.limits.cancel_timeout_s
+            cleanup_timed_out = False
             for task in (pause_task, cancel_task, rpc_task, consumer_task):
                 if task is not None and not task.done():
                     task.cancel()
@@ -663,13 +689,43 @@ class AcpClient:
                 t for t in (pause_task, cancel_task, rpc_task, consumer_task) if t is not None
             ]
             if active_tasks:
-                await asyncio.gather(*active_tasks, return_exceptions=True)
+                done_tasks, pending_tasks = await asyncio.wait(
+                    active_tasks,
+                    timeout=max(0.0, cleanup_deadline - time.monotonic()),
+                )
+                for done_task in done_tasks:
+                    if not done_task.cancelled():
+                        done_task.exception()
+                if pending_tasks:
+                    cleanup_timed_out = True
             if self._transport is not None:
-                await self._transport.cancel_inflight_callbacks()
+                callbacks_settled = await self._transport.cancel_inflight_callbacks(
+                    timeout_s=max(0.0, cleanup_deadline - time.monotonic())
+                )
+                if not callbacks_settled:
+                    cleanup_timed_out = True
             self._clear_update_queue()
             if self._active_turn is turn:
                 self._active_turn = None
+            if cleanup_timed_out:
+                self._tainted = True
+                self._taint_reason = (
+                    f"prompt teardown timed out after {self.limits.cancel_timeout_s}s"
+                )
+                if self._transport is not None:
+                    await self._transport.force_kill_process_group()
+                await self.close()
             self._prompt_in_flight = False
+            if cleanup_timed_out and prompt_succeeded:
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=False)
+                raise AcpTimeoutError(
+                    f"ACP prompt teardown timed out after {self.limits.cancel_timeout_s}s",
+                    stage="cancel",
+                    timeout_s=self.limits.cancel_timeout_s,
+                    detail={"phase": "teardown", "tainted": True},
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                )
 
     def _clear_update_queue(self) -> None:
         """Drain abandoned queued updates so they cannot leak into later prompts."""
@@ -752,7 +808,12 @@ class AcpClient:
         update_payload = dict(raw_update) if isinstance(raw_update, Mapping) else {}
         kind = str(update_payload.get("sessionUpdate") or "unknown")
         turn = self._active_turn
-        if kind in {"tool_call", "tool_call_update"} and turn is not None and turn.active:
+        if (
+            kind in {"tool_call", "tool_call_update"}
+            and turn is not None
+            and turn.active
+            and session_id == turn.session_id
+        ):
             turn.observed_tool_activity = True
         self._update_seq += 1
         event = AcpUpdateEvent(
@@ -811,6 +872,8 @@ class AcpClient:
     async def _handle_permission_request(self, params: dict[str, Any]) -> dict[str, Any]:
         turn = self._active_turn
         session_id = str(params.get("sessionId") or "")
+        if turn is None or not turn.active or session_id != turn.session_id:
+            return {"outcome": {"outcome": "cancelled"}}
         raw_tool_call = params.get("toolCall")
         tool_call = dict(raw_tool_call) if isinstance(raw_tool_call, Mapping) else {}
         raw_options = params.get("options")
@@ -837,7 +900,7 @@ class AcpClient:
                 f"permission policy callback raised error: {exc}"
             )
 
-        if turn is None or not turn.active:
+        if not turn.active or self._active_turn is not turn:
             return {"outcome": {"outcome": "cancelled"}}
 
         event_record = {
