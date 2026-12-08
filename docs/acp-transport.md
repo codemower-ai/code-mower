@@ -75,10 +75,12 @@ newline-delimited JSON-RPC 2.0 over `stdio`:
   `cancel_timeout_s` for quiescence, and escalates to full POSIX process-group
   termination (`SIGTERM` -> grace -> `SIGKILL`) so no child or grandchild
   processes leak. Any interrupted builder prompt or uncertain mutation
-  (including mid-prompt disconnects, protocol errors, timeouts, or
-  non-quiesced cancellations) sets `uncertain_mutation=True` and
+  (including mid-prompt disconnects, protocol errors, timeouts, non-quiesced
+  cancellations, or agent-reported `stopReason: "cancelled"` on a
+  mutation-capable turn) sets `uncertain_mutation=True` and
   `reconciliation_required=True` so Code Mower reconciles state instead of
-  blindly replaying.
+  blindly replaying. Pre-set `cancel_event` stops dispatch before sending
+  `session/prompt` with `reconciliation_required=False`.
 - **Runtime error vs. review verdict separation:** Every `AcpPromptResult` and
   every `AcpError.to_runtime_record()` sets `verdict=None`. Downstream runners
   (`#1116`–`#1118`) validate structured output and provenance separately before

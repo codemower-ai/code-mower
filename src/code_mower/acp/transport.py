@@ -131,6 +131,8 @@ class JsonRpcStdioTransport:
         return self._stderr_truncated
 
     async def start(self) -> None:
+        if self._closed:
+            raise AcpTransportError("ACP transport is already closed")
         if self._started:
             return
         self._started = True
@@ -159,6 +161,10 @@ class JsonRpcStdioTransport:
 
         if os.name == "posix" and self._proc.pid is not None:
             self._pgid = self._proc.pid
+
+        if self._closed:
+            await self.force_kill_process_group()
+            raise AcpTransportError("ACP transport was closed during startup")
 
         self._reader_task = asyncio.create_task(self._read_stdout_loop(), name="acp-stdout-reader")
         self._stderr_task = asyncio.create_task(self._drain_stderr_loop(), name="acp-stderr-drain")
@@ -641,8 +647,7 @@ class JsonRpcStdioTransport:
     async def close(self) -> None:
         """Close stdin, guarantee process-group termination, and join tasks."""
 
-        if self._closed:
-            return
+        already_closed = self._closed
         self._closing = True
         self._closed = True
 
@@ -653,7 +658,7 @@ class JsonRpcStdioTransport:
             except OSError:
                 pass
 
-        if self._proc is not None and self._proc.returncode is None:
+        if not already_closed and self._proc is not None and self._proc.returncode is None:
             try:
                 await asyncio.wait_for(
                     self._proc.wait(),

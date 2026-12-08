@@ -1287,6 +1287,89 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ctx.exception.uncertain_mutation, expected_uncertain)
                 self.assertEqual(ctx.exception.reconciliation_required, expected_uncertain)
 
+    async def test_close_racing_with_start_kills_spawned_subprocess_and_cleans_home(
+        self,
+    ) -> None:
+        orig_exec = asyncio.create_subprocess_exec
+        spawned_pids: list[int] = []
+        exec_entered = asyncio.Event()
+        allow_return = asyncio.Event()
+
+        async def _racing_exec(*args, **kwargs):
+            proc = await orig_exec(*args, **kwargs)
+            spawned_pids.append(proc.pid)
+            exec_entered.set()
+            await allow_return.wait()
+            return proc
+
+        client = AcpClient(_make_descriptor("valid"), self._binding("reviewer"))
+        with mock.patch("asyncio.create_subprocess_exec", side_effect=_racing_exec):
+            start_task = asyncio.create_task(client.start())
+            await asyncio.wait_for(exec_entered.wait(), timeout=2.0)
+            assert client._prepared_env is not None
+            ephemeral_home = client._prepared_env.ephemeral_home_dir
+            assert ephemeral_home is not None
+
+            # Close runs concurrently while create_subprocess_exec has not returned yet.
+            await client.close()
+            allow_return.set()
+
+            with self.assertRaisesRegex(AcpTransportError, "closed during startup"):
+                await start_task
+
+        self.assertEqual(len(spawned_pids), 1)
+        deadline = time.monotonic() + 2.0
+        while _pid_is_alive(spawned_pids[0]) and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        self.assertFalse(_pid_is_alive(spawned_pids[0]))
+        self.assertFalse(ephemeral_home.exists())
+
+    async def test_agent_reported_cancelled_stop_reason_requires_reconciliation_for_builder(
+        self,
+    ) -> None:
+        builder_client = AcpClient(
+            _make_descriptor("agent_self_cancelled"),
+            self._binding("builder"),
+        )
+        with self.assertRaises(AcpCancelledError) as ctx:
+            await builder_client.run_once("apply edit")
+        self.assertTrue(ctx.exception.quiesced)
+        self.assertFalse(ctx.exception.forced_kill)
+        self.assertTrue(ctx.exception.uncertain_mutation)
+        self.assertTrue(ctx.exception.reconciliation_required)
+        self.assertEqual(ctx.exception.stop_reason, "cancelled")
+
+        reviewer_client = AcpClient(
+            _make_descriptor("agent_self_cancelled"),
+            self._binding("reviewer"),
+        )
+        result = await reviewer_client.run_once("read-only review")
+        self.assertEqual(result.stop_reason, "cancelled")
+        self.assertIsNone(result.verdict)
+
+    async def test_preset_cancel_event_stops_before_dispatching_prompt(self) -> None:
+        transcript = self.root / "preset_cancel.json"
+        client = AcpClient(
+            _make_descriptor("valid", transcript=transcript),
+            self._binding("builder"),
+        )
+        await client.start()
+        try:
+            session_id = await client.new_session()
+            cancel_event = asyncio.Event()
+            cancel_event.set()
+            with self.assertRaises(AcpCancelledError) as ctx:
+                await client.prompt(session_id, "build", cancel_event=cancel_event)
+            self.assertTrue(ctx.exception.quiesced)
+            self.assertFalse(ctx.exception.forced_kill)
+            self.assertFalse(ctx.exception.uncertain_mutation)
+            self.assertFalse(ctx.exception.reconciliation_required)
+        finally:
+            await client.close()
+
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        self.assertNotIn("session/prompt", recorded["methods"])
+
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
         for mode in ("malformed_json", "invalid_envelope"):
             with self.subTest(mode=mode):

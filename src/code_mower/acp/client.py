@@ -203,6 +203,8 @@ class AcpClient:
             )
             try:
                 await self._transport.start()
+                if self._closed:
+                    raise AcpTransportError("ACP client was closed during startup")
                 response = await self._transport.send_request(
                     "initialize",
                     {
@@ -216,11 +218,14 @@ class AcpClient:
                     timeout_s=self.limits.startup_timeout_s,
                     stage="initialize",
                 )
+                if self._closed:
+                    raise AcpTransportError("ACP client was closed during startup")
                 negotiated = self._validate_initialize_response(response)
                 self._negotiated = negotiated
                 return negotiated
             except BaseException:
-                await self.close()
+                self._closed = True
+                await self._cleanup_resources()
                 raise
 
     def _validate_initialize_response(self, response: Any) -> NegotiatedCapabilities:
@@ -409,6 +414,16 @@ class AcpClient:
             ):
                 raise AcpConfigError("timeout_s must be a finite positive number")
             effective_timeout = float(timeout_s)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise AcpCancelledError(
+                "ACP prompt cancelled before dispatch",
+                session_id=session_id,
+                quiesced=True,
+                forced_kill=False,
+                uncertain_mutation=False,
+                reconciliation_required=False,
+            )
 
         self._prompt_in_flight = True
         turn = _PromptTurnState(session_id=session_id)
@@ -674,6 +689,21 @@ class AcpClient:
                 self._mark_reconciliation_if_uncertain(turn, err)
                 raise err
             stop_reason = stop_reason.strip()
+            if stop_reason == "cancelled" and (
+                self.binding.role == "builder"
+                or turn.observed_approved_permission
+                or turn.observed_tool_activity
+            ):
+                raise AcpCancelledError(
+                    "ACP agent reported cancelled turn after mutation-capable prompt; "
+                    "reconciliation is required",
+                    session_id=session_id,
+                    quiesced=True,
+                    forced_kill=False,
+                    uncertain_mutation=True,
+                    reconciliation_required=True,
+                    stop_reason="cancelled",
+                )
 
             text_parts = [_extract_chunk_text(ev.payload) for ev in collected]
             output_text = "".join(text_parts)
@@ -1059,21 +1089,26 @@ class AcpClient:
         finally:
             await self.close()
 
+    async def _cleanup_resources(self) -> None:
+        """Idempotently close transport and remove any ephemeral home directory."""
+
+        if self._transport is not None:
+            await self._transport.close()
+        if self._prepared_env is not None:
+            self._prepared_env.cleanup()
+
     async def close(self) -> None:
         """Close active sessions, terminate the child process group, and clean env."""
 
-        if self._closed:
-            return
+        already_closed = self._closed
         self._closed = True
         try:
-            for session_id in list(self._active_sessions):
-                await self.close_session(session_id)
+            if not already_closed:
+                for session_id in list(self._active_sessions):
+                    await self.close_session(session_id)
             self._active_sessions.clear()
         finally:
-            if self._transport is not None:
-                await self._transport.close()
-            if self._prepared_env is not None:
-                self._prepared_env.cleanup()
+            await self._cleanup_resources()
 
 
 def run_acp_prompt(

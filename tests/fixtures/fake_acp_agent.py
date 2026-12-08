@@ -477,6 +477,17 @@ class FakeAcpAgent:
             self.send_result(req_id, {"stopReason": "invented_vendor_status"})
             return
 
+        if self.mode == "agent_self_cancelled":
+            self.send_update(
+                session_id,
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "partial before self-cancel"},
+                },
+            )
+            self.send_result(req_id, {"stopReason": "cancelled"})
+            return
+
         if self.mode == "flood_updates":
             for index in range(self.update_count):
                 self.send_update(
