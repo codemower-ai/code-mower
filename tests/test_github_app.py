@@ -624,19 +624,114 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         # Page 1's ETag must NOT have been cached after page 2 failed!
         self.assertEqual(client.export_etags(), {})
 
-        # Next sweep succeeds across all pages and sends NO stale If-None-Match,
-        # then commits page 1's ETag once pagination completes cleanly.
+        # Next sweep succeeds across all pages and sends NO stale If-None-Match.
+        # Because the listing spans >1 page (page 1 full + page 2 terminal), page 1's ETag
+        # must NOT be cached as a collection-wide validator!
         fail_page_2["fail"] = False
         pulls, not_mod, etag = client.list_open_pulls("acme/widget", per_page=1)
         self.assertFalse(not_mod)
         self.assertEqual(len(pulls), 1)
-        self.assertEqual(etag, 'W/"multi-v1"')
+        self.assertIsNone(etag)
         self.assertNotIn("If-None-Match", seen_headers[2])
-        self.assertIn('W/"multi-v1"', client.export_etags().values())
+        self.assertEqual(client.export_etags(), {})
 
-        # Subsequent sweep now gets 304 Not Modified cleanly.
-        _, not_mod_after, _ = client.list_open_pulls("acme/widget", per_page=1)
-        self.assertTrue(not_mod_after)
+    def test_multipage_pulls_never_caches_page1_etag_and_evicts_prior_etag(self) -> None:
+        seen_headers: list[dict[str, str]] = []
+        mode = {"pages": 1}
+
+        def transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, body, timeout
+            seen_headers.append(dict(headers))
+            if "&page=1" in url:
+                if mode["pages"] == 1:
+                    return _json_response(
+                        200,
+                        [{"number": 1, "head": {"sha": SHA_A}}],
+                        headers={"etag": 'W/"one-page-v1"'},
+                    )
+                return _json_response(
+                    200,
+                    [
+                        {"number": 1, "head": {"sha": SHA_A}},
+                        {"number": 2, "head": {"sha": SHA_B}},
+                    ],
+                    headers={
+                        "etag": 'W/"multi-page-v2"',
+                        "link": '<https://api.github.com/repos/acme/widget/pulls?page=2>; rel="next"',
+                    },
+                )
+            if "&page=2" in url:
+                return _json_response(200, [{"number": 3, "head": {"sha": SHA_C}}])
+            raise AssertionError(f"unexpected url: {url}")
+
+        client, _ = self._build_client(transport, profile_name="shadow")
+        # 1. Single-page listing (1 < per_page=2) caches page 1's ETag.
+        pulls1, not_mod1, etag1 = client.list_open_pulls("acme/widget", per_page=2)
+        self.assertFalse(not_mod1)
+        self.assertEqual(len(pulls1), 1)
+        self.assertEqual(etag1, 'W/"one-page-v1"')
+        self.assertIn('W/"one-page-v1"', client.export_etags().values())
+
+        # 2. Repo grows to 2 pages -> prior ETag is evicted and page 1's ETag is NOT cached.
+        mode["pages"] = 2
+        pulls2, not_mod2, etag2 = client.list_open_pulls("acme/widget", per_page=2)
+        self.assertFalse(not_mod2)
+        self.assertEqual([p["number"] for p in pulls2], [1, 2, 3])
+        self.assertIsNone(etag2)
+        self.assertEqual(client.export_etags(), {})
+
+        # 3. Next poll does NOT send If-None-Match, so page 2 changes are always observed.
+        pulls3, _, _ = client.list_open_pulls("acme/widget", per_page=2)
+        self.assertEqual(len(pulls3), 3)
+        self.assertNotIn("If-None-Match", seen_headers[3])
+
+    def test_list_open_pulls_truncation_raises_and_marks_sweep_error(self) -> None:
+        def full_pages_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, headers, body, timeout
+            if "&page=1" in url:
+                return _json_response(
+                    200,
+                    [{"number": 1, "head": {"sha": SHA_A}}],
+                    headers={"etag": 'W/"trunc-1"'},
+                )
+            if "&page=2" in url:
+                return _json_response(
+                    200,
+                    [{"number": 2, "head": {"sha": SHA_B}}],
+                    headers={
+                        "link": '<https://api.github.com/repos/acme/widget/pulls?page=3>; rel="next"'
+                    },
+                )
+            raise AssertionError(f"unexpected url: {url}")
+
+        client, clock = self._build_client(full_pages_transport, profile_name="shadow")
+        with self.assertRaises(GitHubAPIError) as exc_ctx:
+            client.list_open_pulls("acme/widget", per_page=1, max_pages=2)
+        self.assertIn("pagination limit", str(exc_ctx.exception))
+        self.assertEqual(client.export_etags(), {})
+
+        # End-to-end: poll_once surfaces repo status="error" and reconcile --once exits 1.
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=clock)
+        orig_list = client.list_open_pulls
+        client.list_open_pulls = lambda repo, **kw: orig_list(repo, per_page=1, max_pages=2, **kw)  # type: ignore[method-assign]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = github_app_cli.main(["reconcile", "--once", "--json"], reconciler=reconciler)
+        self.assertEqual(rc, 1)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["repositories"][0]["status"], "error")
 
     def test_rate_limit_backoff_distinguishes_rate_limit_403_from_revocation_403(self) -> None:
         clock = FakeClock(1_770_000_000.0)
@@ -1525,6 +1620,123 @@ class ReconciliationFixturesTests(unittest.TestCase):
             commit_statuses=({"context": "code-mower/audit/codex", "state": "success"},),
         )
         self.assertEqual(default_metadata_gate_evaluator(self_audit_b).state, "pending")
+
+    def test_audit_check_run_ordering_prefers_newer_in_progress_rerun_over_older_completed(
+        self,
+    ) -> None:
+        # Older completed PASS run has completed_at set; newer in-progress rerun has
+        # completed_at=None and later started_at -> MUST yield pending, NOT stale success!
+        rerun_in_progress = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=19,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "needs-claude-audit"),
+            head_ref="feat/rerun",
+            base_ref="main",
+            updated_at="2026-12-07T00:05:00Z",
+            check_runs=(
+                {
+                    "id": 100,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-07T00:00:00Z",
+                    "completed_at": "2026-12-07T00:02:00Z",
+                },
+                {
+                    "id": 200,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "started_at": "2026-12-07T00:04:00Z",
+                    "completed_at": None,
+                },
+            ),
+        )
+        verdict_in_progress = default_metadata_gate_evaluator(rerun_in_progress)
+        self.assertEqual(verdict_in_progress.state, "pending")
+        self.assertEqual(verdict_in_progress.reasons, ("audit_pending",))
+
+        # Newly queued rerun with started_at=None and higher check-run ID also overrides stale PASS.
+        rerun_queued = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=19,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "needs-claude-audit"),
+            head_ref="feat/rerun",
+            base_ref="main",
+            updated_at="2026-12-07T00:05:00Z",
+            check_runs=(
+                {
+                    "id": 100,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-07T00:00:00Z",
+                    "completed_at": "2026-12-07T00:02:00Z",
+                },
+                {
+                    "id": 250,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "queued",
+                    "conclusion": None,
+                    "started_at": None,
+                    "completed_at": None,
+                },
+            ),
+        )
+        verdict_queued = default_metadata_gate_evaluator(rerun_queued)
+        self.assertEqual(verdict_queued.state, "pending")
+        self.assertEqual(verdict_queued.reasons, ("audit_pending",))
+
+        # Once the newer rerun completes with success, the gate passes cleanly.
+        rerun_completed = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=19,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "needs-claude-audit"),
+            head_ref="feat/rerun",
+            base_ref="main",
+            updated_at="2026-12-07T00:06:00Z",
+            check_runs=(
+                {
+                    "id": 100,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "started_at": "2026-12-07T00:00:00Z",
+                    "completed_at": "2026-12-07T00:02:00Z",
+                },
+                {
+                    "id": 200,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-07T00:04:00Z",
+                    "completed_at": "2026-12-07T00:06:00Z",
+                },
+            ),
+        )
+        verdict_done = default_metadata_gate_evaluator(rerun_completed)
+        self.assertEqual(verdict_done.state, "success")
 
     def test_commit_statuses_included_in_ci_verdict_latest_per_context(self) -> None:
         # Failing CI commit status blocks gate even with passing check_runs + exact-HEAD audit.

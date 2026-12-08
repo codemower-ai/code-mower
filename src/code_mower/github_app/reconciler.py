@@ -418,8 +418,9 @@ def extract_exact_head_audit_verdicts(
         elif state == "pending":
             verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pending")
 
-    # 2. Exact-HEAD check runs (latest per lane by completion/start/id/index).
-    latest_check_by_lane: dict[str, tuple[tuple[str, str, int, int], str]] = {}
+    # 2. Exact-HEAD check runs (latest per lane by execution recency: started_at/id,
+    #    NOT completed_at first so an in-progress/queued rerun overrides a stale completed run).
+    latest_check_by_lane: dict[str, tuple[tuple[str, int, int], str]] = {}
     for index, run in enumerate(snapshot.check_runs):
         name = str(run.get("name") or "").strip()
         if not name.startswith(AUDIT_STATUS_PREFIX):
@@ -440,16 +441,22 @@ def extract_exact_head_audit_verdicts(
             mapped = "blocked"
         else:
             mapped = "pending"
+        started_at = str(run.get("started_at") or "").strip()
         run_id = run.get("id") if type(run.get("id")) is int else 0
-        sort_key = (
-            str(run.get("completed_at") or ""),
-            str(run.get("started_at") or ""),
-            run_id,
-            index,
-        )
+        cand_key = (started_at, run_id, index)
         prev = latest_check_by_lane.get(lane)
-        if prev is None or sort_key >= prev[0]:
-            latest_check_by_lane[lane] = (sort_key, mapped)
+        if prev is None:
+            is_newer = True
+        else:
+            prev_started, prev_id, prev_idx = prev[0]
+            if started_at and prev_started:
+                is_newer = cand_key >= prev[0]
+            elif run_id > 0 and prev_id > 0:
+                is_newer = (run_id, index) >= (prev_id, prev_idx)
+            else:
+                is_newer = cand_key >= prev[0]
+        if is_newer:
+            latest_check_by_lane[lane] = (cand_key, mapped)
     for lane, (_key, mapped) in latest_check_by_lane.items():
         verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
 

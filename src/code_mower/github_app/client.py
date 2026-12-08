@@ -55,6 +55,7 @@ VALID_COMMIT_STATUS_STATES: frozenset[str] = frozenset(
     {"error", "failure", "pending", "success"}
 )
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_LINK_NEXT_RE = re.compile(r';\s*rel="next"', re.IGNORECASE)
 _MAX_DESCRIPTION_CHARS = 140
 
 
@@ -196,6 +197,7 @@ class GitHubAPIResponse:
     not_modified: bool
     etag: str | None
     rate_limit: RateLimitInfo
+    has_next_page: bool = False
 
 
 @dataclass(frozen=True)
@@ -314,6 +316,10 @@ class GitHubAppClient:
             self._etags.move_to_end(path)
             while len(self._etags) > self._max_etag_entries:
                 self._etags.popitem(last=False)
+
+    def clear_cached_etag(self, path: str) -> None:
+        with self._etag_lock:
+            self._etags.pop(path, None)
 
     def export_etags(self) -> dict[str, str]:
         with self._etag_lock:
@@ -468,12 +474,15 @@ class GitHubAppClient:
                     )
                     self._sleep(delay)
 
+            link_header = str(raw_response.headers.get("link") or "")
+            has_next_page = bool(_LINK_NEXT_RE.search(link_header))
             return GitHubAPIResponse(
                 status=raw_response.status,
                 payload=decoded,
                 not_modified=False,
                 etag=response_etag,
                 rate_limit=rate_limit,
+                has_next_page=has_next_page,
             )
 
     def _repo_prefix(self, repo: str) -> str:
@@ -496,6 +505,7 @@ class GitHubAppClient:
         first_etag: str | None = None
         page1_path = ""
         reached_terminal_page = False
+        single_page = False
         for page in range(1, max_pages + 1):
             path = (
                 f"{prefix}/pulls?state=open&sort=updated&direction=desc"
@@ -515,12 +525,28 @@ class GitHubAppClient:
                     return [], True, first_etag
             page_items = resp.payload if isinstance(resp.payload, list) else []
             items.extend(item for item in page_items if isinstance(item, dict))
-            if len(page_items) < per_page:
+            has_more = resp.has_next_page or len(page_items) >= per_page
+            if not has_more:
                 reached_terminal_page = True
+                single_page = page == 1
                 break
-        if use_etag and reached_terminal_page and page1_path and first_etag:
+        if not reached_terminal_page:
+            if page1_path:
+                self.clear_cached_etag(page1_path)
+            raise GitHubAPIError(
+                "GET",
+                page1_path or f"{prefix}/pulls",
+                502,
+                f"open PR listing exceeded max_pages={max_pages} pagination limit",
+            )
+        if use_etag and single_page and page1_path and first_etag:
             self.set_cached_etag(page1_path, first_etag)
-        return items, False, first_etag if reached_terminal_page else None
+            return items, False, first_etag
+        # Multi-page collections cannot be validated by page 1's ETag alone;
+        # evict any stale single-page ETag so page 2+ changes are never skipped.
+        if page1_path:
+            self.clear_cached_etag(page1_path)
+        return items, False, None
 
     def get_pull_request(
         self,
