@@ -408,16 +408,18 @@ class GitHubAppClient:
             else None
         )
         url = f"{self._api_base_url}{path}"
-        refreshed_on_401 = False
+        retried_on_401 = False
+        force_refresh_next = False
         rate_limit_attempt = 0
 
         while True:
             try:
-                token = self._token_provider.get_token(force_refresh=refreshed_on_401)
+                token = self._token_provider.get_token(force_refresh=force_refresh_next)
             except GitHubAppRateLimitError as exc:
                 if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
                     self._record_rate_limit_deadline(exc.retry_after_seconds)
                 raise
+            force_refresh_next = False
             headers: dict[str, str] = {
                 "Accept": accept,
                 "Authorization": f"Bearer {token.token}",
@@ -496,9 +498,10 @@ class GitHubAppClient:
                 rate_limit_attempt += 1
                 continue
 
-            if raw_response.status == 401 and not refreshed_on_401:
+            if raw_response.status == 401 and not retried_on_401:
                 # Try one forced token refresh in case the installation token expired early.
-                refreshed_on_401 = True
+                retried_on_401 = True
+                force_refresh_next = True
                 continue
 
             if raw_response.status in {401, 403} or (
@@ -571,8 +574,11 @@ class GitHubAppClient:
         per_page: int = 50,
         max_pages: int = 10,
         use_etag: bool = True,
+        update_etag: bool | None = None,
     ) -> tuple[list[dict[str, Any]], bool, str | None]:
         """List open pull requests for an allowlisted repository with ETag support."""
+
+        should_update_etag = use_etag if update_etag is None else update_etag
 
         prefix = self._repo_prefix(repo)
         items: list[dict[str, Any]] = []
@@ -624,7 +630,7 @@ class GitHubAppClient:
                 502,
                 f"open PR listing exceeded max_pages={max_pages} pagination limit",
             )
-        if use_etag:
+        if should_update_etag:
             if single_page and page1_path and first_etag:
                 self.set_cached_etag(page1_path, first_etag)
                 return items, False, first_etag

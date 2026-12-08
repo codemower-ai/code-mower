@@ -1870,6 +1870,7 @@ class Reconciler:
                 pulls, not_modified, etag = self._client.list_open_pulls(
                     slug,
                     use_etag=(not force),
+                    update_etag=True,
                 )
             except (
                 InstallationRevokedError,

@@ -1248,6 +1248,37 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         self.assertEqual(pulls, [])
         self.assertEqual(calls["n"], 2)
 
+    def test_401_then_rate_limit_retry_does_not_force_redundant_token_refresh(self) -> None:
+        clock = FakeClock(1_770_000_000.0)
+        attempts = {"n": 0}
+
+        def transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return _json_response(401, {"message": "Bad credentials"})
+            if attempts["n"] == 2:
+                return _json_response(
+                    429,
+                    {"message": "You have exceeded a secondary rate limit."},
+                    headers={"Retry-After": "2"},
+                )
+            return _json_response(200, [])
+
+        client, _ = self._build_client(transport, clock=clock)
+        pulls, _, _ = client.list_open_pulls("acme/widget")
+        self.assertEqual(pulls, [])
+        self.assertEqual(attempts["n"], 3)
+        # 1 initial token fetch + 1 forced refresh on 401 = 2 total (NOT 3 on the 429 retry!).
+        self.assertEqual(client.token_provider.token_refresh_count, 2)
+        self.assertEqual(clock.sleeps, [2.0])
+
 
 class WebhookAndDispatcherTests(unittest.TestCase):
     def test_hmac_sha256_verification_and_metadata_only_parsing(self) -> None:
@@ -3173,6 +3204,34 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(res.status, "published")
         self.assertEqual(res.verdict.state, "success")
         self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
+
+    def test_poll_once_force_refreshes_and_clears_stale_etag_consistently(self) -> None:
+        server = FakeGitHubServer(profile_name="shadow")
+        server.set_pr("acme/widget", 1, head_sha=SHA_A, etag='W/"v1"')
+        reconciler = self._make_reconciler(server, profile_name="shadow")
+
+        # Initial sweep caches ETag W/"v1".
+        sweep1 = reconciler.poll_once()
+        self.assertEqual(sweep1.repositories[0].etag, 'W/"v1"')
+        self.assertIn('W/"v1"', reconciler.checkpoint.etags.values())
+
+        # Server advances to W/"v2"; forced sweep bypasses 304 and refreshes cached ETag to W/"v2".
+        server.set_pr("acme/widget", 2, head_sha=SHA_B, etag='W/"v2"')
+        sweep2 = reconciler.poll_once(force=True)
+        self.assertFalse(sweep2.repositories[0].not_modified)
+        self.assertEqual(sweep2.repositories[0].etag, 'W/"v2"')
+        self.assertEqual(list(reconciler.checkpoint.etags.values()), ['W/"v2"'])
+
+        # Subsequent normal sweep validates against fresh W/"v2" -> 304 Not Modified!
+        sweep3 = reconciler.poll_once()
+        self.assertTrue(sweep3.repositories[0].not_modified)
+        self.assertEqual(sweep3.repositories[0].etag, 'W/"v2"')
+
+        # Forced sweep returning no ETag clears any prior stale cached ETag.
+        server.repo_etags["acme/widget"] = ""
+        sweep4 = reconciler.poll_once(force=True)
+        self.assertFalse(sweep4.repositories[0].not_modified)
+        self.assertEqual(reconciler.checkpoint.etags, {})
 
 
 class CliServerAndPackagingTests(unittest.TestCase):
