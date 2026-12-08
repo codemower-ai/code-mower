@@ -1069,9 +1069,29 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
                 )
             with mock.patch(
                 "code_mower.doctor_checks.github_actions_policies._github_api_payload",
-                return_value=({"total_count": 10, "policies": [page_item]}, {"returncode": 0}),
+                side_effect=[
+                    (
+                        {"total_count": 10, "policies": [_full_active_policy(policy_id=idx)]},
+                        {"returncode": 0},
+                    )
+                    for idx in range(1, 7)
+                ],
             ):
                 hit_page_cap = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                side_effect=[
+                    ({"total_count": 2, "policies": [page_item]}, {"returncode": 0}),
+                    ({"total_count": 2, "policies": [page_item]}, {"returncode": 0}),
+                ],
+            ):
+                duplicate_page = check_pull_request_target_policy(
                     gh_path="/usr/bin/gh",
                     slug="owner/repo",
                     is_private=False,
@@ -1105,6 +1125,14 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
             hit_page_cap.detail["policies_check"]["truncation_reason"],
             "page_limit_reached",
         )
+        self.assertEqual(duplicate_page.status, "warn")
+        self.assertTrue(duplicate_page.detail["policies_check"]["truncated"])
+        self.assertEqual(
+            duplicate_page.detail["policies_check"]["truncation_reason"],
+            "duplicate_policy_page",
+        )
+        self.assertEqual(duplicate_page.detail["policies_check"]["loaded_policy_count"], 1)
+        self.assertEqual(duplicate_page.detail["policies_check"]["total_count"], 2)
         self.assertEqual(malformed_next_page.status, "warn")
         self.assertEqual(
             malformed_next_page.detail["policies_check"]["parse_error"],

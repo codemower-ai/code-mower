@@ -621,6 +621,18 @@ def _extract_policy_list(payload: Any) -> tuple[list[Mapping[str, Any]] | None, 
     return None, None
 
 
+def _policy_identity_key(policy: Mapping[str, Any]) -> str | None:
+    policy_id = policy.get("id")
+    if isinstance(policy_id, int) and not isinstance(policy_id, bool):
+        return f"id:{policy_id}"
+    if isinstance(policy_id, str) and policy_id.strip():
+        return f"id:{policy_id.strip()}"
+    node_id = policy.get("node_id")
+    if isinstance(node_id, str) and node_id.strip():
+        return f"node_id:{node_id.strip()}"
+    return None
+
+
 def _fetch_repo_actions_policies(
     *,
     gh_path: str,
@@ -639,17 +651,45 @@ def _fetch_repo_actions_policies(
         detail["parse_error"] = "missing_policies_list"
         return None, detail
 
-    all_policies = list(policies)
+    unique_policies: list[Mapping[str, Any]] = []
+    seen_keys: set[str] = set()
+    missing_identity = False
+
+    def _record_page(items: Sequence[Mapping[str, Any]]) -> int:
+        nonlocal missing_identity
+        added = 0
+        for item in items:
+            key = _policy_identity_key(item)
+            if key is None:
+                missing_identity = True
+                continue
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            unique_policies.append(item)
+            added += 1
+        return added
+
+    _record_page(policies)
     page_size = len(policies)
     expected_total = total_count
     page = 2
     truncation_reason = ""
-    if expected_total is not None and len(all_policies) < expected_total and page_size == 0:
+    if missing_identity and (
+        expected_total is not None and len(unique_policies) < expected_total
+    ):
+        truncation_reason = "missing_policy_identity"
+    elif (
+        expected_total is not None
+        and len(unique_policies) < expected_total
+        and page_size == 0
+    ):
         truncation_reason = "empty_first_page"
     while (
-        expected_total is not None
+        not truncation_reason
+        and expected_total is not None
         and page_size > 0
-        and len(all_policies) < expected_total
+        and len(unique_policies) < expected_total
         and page <= _MAX_POLICY_PAGES
     ):
         page_payload, page_detail = _github_api_payload(
@@ -668,15 +708,23 @@ def _fetch_repo_actions_policies(
         if not page_items:
             truncation_reason = "empty_page_before_total_count"
             break
-        all_policies.extend(page_items)
+        added = _record_page(page_items)
+        if missing_identity:
+            truncation_reason = "missing_policy_identity"
+            break
+        if added == 0:
+            truncation_reason = "duplicate_policy_page"
+            break
         page += 1
-    if expected_total is not None and len(all_policies) < expected_total:
+    if truncation_reason or (
+        expected_total is not None and len(unique_policies) < expected_total
+    ):
         detail["truncated"] = True
-        detail["loaded_policy_count"] = len(all_policies)
+        detail["loaded_policy_count"] = len(unique_policies)
         detail["total_count"] = expected_total
         detail["truncation_reason"] = truncation_reason or "page_limit_reached"
         return None, detail
-    return all_policies, detail
+    return unique_policies, detail
 
 
 def recommended_pull_request_target_policy(
