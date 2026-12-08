@@ -5438,6 +5438,9 @@ class CliServerAndPackagingTests(unittest.TestCase):
         dockerfile = (ROOT / "docker/gate.Dockerfile").read_text(encoding="utf-8")
         self.assertIn("USER 10001:10001", dockerfile)
         self.assertIn('ENTRYPOINT ["python", "-m", "code_mower.github_app"]', dockerfile)
+        self.assertIn('CMD ["serve", "--host", "0.0.0.0"]', dockerfile)
+        self.assertIn("CODE_MOWER_GITHUB_APP_PORT", dockerfile)
+        self.assertIn("os.environ.get('PORT')", dockerfile)
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", dockerfile)
         self.assertIn(".[github-app]", dockerfile)
 
@@ -5936,6 +5939,45 @@ class CliServerAndPackagingTests(unittest.TestCase):
             "skipped_unchanged",
         )
         self.assertEqual(len(server.posted_statuses), 1)
+
+    def test_cli_resolve_serve_port_precedence_and_validation(self) -> None:
+        from contextlib import redirect_stderr
+
+        self.assertEqual(github_app_cli.resolve_serve_port(None, env={}), 8080)
+        self.assertEqual(github_app_cli.resolve_serve_port(None, env={"PORT": "9090"}), 9090)
+        self.assertEqual(
+            github_app_cli.resolve_serve_port(
+                None,
+                env={"PORT": "9090", github_app_cli.ENV_PORT: "8443"},
+            ),
+            8443,
+        )
+        self.assertEqual(
+            github_app_cli.resolve_serve_port(
+                7070,
+                env={"PORT": "9090", github_app_cli.ENV_PORT: "8443"},
+            ),
+            7070,
+        )
+
+        base_env = {
+            github_app_cli.ENV_APP_ID: "123456",
+            github_app_cli.ENV_INSTALLATION_ID: "789012",
+            github_app_cli.ENV_PRIVATE_KEY: "dummy-pem",
+            github_app_cli.ENV_REPO_ALLOWLIST: "acme/widget",
+            github_app_cli.ENV_WEBHOOK_SIGNING_KEY: WEBHOOK_HMAC_FIXTURE,
+        }
+        for bad_argv, bad_env in (
+            (["serve"], {**base_env, github_app_cli.ENV_PORT: "not-a-port"}),
+            (["serve"], {**base_env, "PORT": "0"}),
+            (["serve"], {**base_env, github_app_cli.ENV_PORT: "70000"}),
+            (["serve", "--port", "0"], base_env),
+        ):
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = github_app_cli.main(bad_argv, env=bad_env)
+            self.assertEqual(rc, 2)
+            self.assertIn("error:", err_buf.getvalue().lower())
 
     def test_cli_parses_and_wires_trusted_reviewer_identities_and_owner_logins(self) -> None:
         from contextlib import redirect_stderr

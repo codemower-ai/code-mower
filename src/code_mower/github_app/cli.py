@@ -61,11 +61,46 @@ ENV_PROFILE = "CODE_MOWER_GITHUB_APP_PROFILE"
 ENV_REPO_ALLOWLIST = "CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST"
 ENV_API_BASE_URL = "CODE_MOWER_GITHUB_APP_API_BASE_URL"
 ENV_POLL_INTERVAL = "CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS"
+ENV_PORT = "CODE_MOWER_GITHUB_APP_PORT"
+ENV_CLOUD_PORT = "PORT"
 ENV_CALLBACK_URL = "CODE_MOWER_GITHUB_APP_CALLBACK_URL"
 ENV_ACTIONS_READ = "CODE_MOWER_GITHUB_APP_ACTIONS_READ"
 ENV_TRUSTED_AUDIT_APP_SLUGS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS"
 ENV_TRUSTED_AUDIT_CREATORS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_CREATORS"
 ENV_OWNER_LOGINS = "CODE_MOWER_GITHUB_APP_OWNER_LOGINS"
+
+
+def resolve_serve_port(
+    cli_port: int | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Resolve and validate the HTTP serving port from CLI flag, env vars, or default 8080."""
+
+    source = env if env is not None else os.environ
+    if cli_port is not None:
+        port = cli_port
+        label = "--port"
+    else:
+        raw_app_port = source.get(ENV_PORT)
+        raw_cloud_port = source.get(ENV_CLOUD_PORT)
+        if raw_app_port is not None and raw_app_port != "":
+            raw_port = raw_app_port
+            label = ENV_PORT
+        elif raw_cloud_port is not None and raw_cloud_port != "":
+            raw_port = raw_cloud_port
+            label = ENV_CLOUD_PORT
+        else:
+            return 8080
+        try:
+            port = int(str(raw_port).strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid {label}; expected an integer port between 1 and 65535"
+            ) from exc
+    if type(port) is not int or not (1 <= port <= 65535):
+        raise ValueError(f"invalid {label}; expected an integer port between 1 and 65535")
+    return port
 
 
 def _parse_csv_or_repeated(
@@ -605,7 +640,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_app_args(serve_parser)
     serve_parser.add_argument("--host", default="0.0.0.0", help="HTTP bind host.")
-    serve_parser.add_argument("--port", type=int, default=8080, help="HTTP bind port.")
+    serve_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"HTTP bind port (env: {ENV_PORT} or {ENV_CLOUD_PORT}, default: 8080).",
+    )
     serve_parser.add_argument(
         "--poll-interval-seconds",
         type=int,
@@ -767,6 +807,7 @@ def main(
             print("error: --poll-interval-seconds must be >= 10", file=sys.stderr)
             return 2
         try:
+            serve_port = resolve_serve_port(args.port, env=source)
             active_reconciler = reconciler or _build_reconciler_from_args(
                 args,
                 env=source,
@@ -796,7 +837,7 @@ def main(
         server = create_webhook_http_server(
             active_reconciler,
             host=args.host,
-            port=args.port,
+            port=serve_port,
             poll_status=poll_status,
         )
         try:

@@ -76,6 +76,7 @@ Subscribe the GitHub App webhook to these events (subscribe to `workflow_run` on
 | `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` | No | Comma-separated repository owner GitHub logins (or repeat `--owner-login`) whose exact-HEAD `APPROVED` PR review unblocks protected-path and test-integrity guardrails |
 | `CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET` | For `serve` | HMAC-SHA256 webhook secret (`X-Hub-Signature-256`) |
 | `CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS` | No | Periodic polling interval in seconds (default `120`, minimum `10`) |
+| `CODE_MOWER_GITHUB_APP_PORT` or `PORT` | No | HTTP bind port for `serve` and container `HEALTHCHECK` (`CODE_MOWER_GITHUB_APP_PORT` takes precedence over `PORT`; default `8080`; overrides stay aligned automatically on Cloud Run and Docker) |
 | `CODE_MOWER_GITHUB_APP_CALLBACK_URL` | No | Optional HTTPS callback URL for `HttpCallbackTaskDispatcher` (omit for default `InlineTaskDispatcher`) |
 
 ### 3. Verify With Single-Shot `--once` Reconciliation
@@ -118,7 +119,7 @@ docker run --rm --read-only -p 8080:8080 \
   -e CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET="$WEBHOOK_SECRET" \
   -v /path/to/app-key.pem:/run/secrets/github-app.pem:ro \
   -e CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE="/run/secrets/github-app.pem" \
-  code-mower-github-app:local serve --host 0.0.0.0 --port 8080
+  code-mower-github-app:local serve --host 0.0.0.0
 ```
 
 ### Pluggable Task Dispatch
