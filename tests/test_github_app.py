@@ -33,6 +33,7 @@ from code_mower.github_app import (
     DeliveryDeduplicator,
     EvaluationCoordinator,
     GitHubAppAuthError,
+    GitHubAPIError,
     GitHubAppClient,
     GitHubAppConfig,
     HttpCallbackTaskDispatcher,
@@ -588,6 +589,54 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         self.assertEqual(pulls2, [])
         self.assertEqual(etag2, 'W/"etag-v1"')
         self.assertEqual(seen_headers[1]["If-None-Match"], 'W/"etag-v1"')
+
+    def test_paginated_pulls_does_not_cache_etag_when_subsequent_page_fails(self) -> None:
+        seen_headers: list[dict[str, str]] = []
+        fail_page_2 = {"fail": True}
+
+        def transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, body, timeout
+            seen_headers.append(dict(headers))
+            if "&page=1" in url:
+                if headers.get("If-None-Match") == 'W/"multi-v1"':
+                    return RawHttpResponse(status=304, headers={"etag": 'W/"multi-v1"'}, body=b"")
+                return _json_response(
+                    200,
+                    [{"number": 1, "head": {"sha": SHA_A}}],
+                    headers={"etag": 'W/"multi-v1"'},
+                )
+            if "&page=2" in url:
+                if fail_page_2["fail"]:
+                    return _json_response(500, {"message": "transient error on page 2"})
+                return _json_response(200, [])
+            raise AssertionError(f"unexpected url: {url}")
+
+        client, _ = self._build_client(transport, profile_name="shadow")
+        with self.assertRaises(GitHubAPIError):
+            client.list_open_pulls("acme/widget", per_page=1)
+
+        # Page 1's ETag must NOT have been cached after page 2 failed!
+        self.assertEqual(client.export_etags(), {})
+
+        # Next sweep succeeds across all pages and sends NO stale If-None-Match,
+        # then commits page 1's ETag once pagination completes cleanly.
+        fail_page_2["fail"] = False
+        pulls, not_mod, etag = client.list_open_pulls("acme/widget", per_page=1)
+        self.assertFalse(not_mod)
+        self.assertEqual(len(pulls), 1)
+        self.assertEqual(etag, 'W/"multi-v1"')
+        self.assertNotIn("If-None-Match", seen_headers[2])
+        self.assertIn('W/"multi-v1"', client.export_etags().values())
+
+        # Subsequent sweep now gets 304 Not Modified cleanly.
+        _, not_mod_after, _ = client.list_open_pulls("acme/widget", per_page=1)
+        self.assertTrue(not_mod_after)
 
     def test_rate_limit_backoff_distinguishes_rate_limit_403_from_revocation_403(self) -> None:
         clock = FakeClock(1_770_000_000.0)
@@ -1760,6 +1809,43 @@ class CliServerAndPackagingTests(unittest.TestCase):
         sweep = json.loads(out.getvalue())
         self.assertFalse(sweep["halted"])
         self.assertEqual(sweep["repositories"][0]["pr_results"][0]["status"], "published")
+
+        # When a PR encounters a non-auth API error (incomplete sweep), reconcile --once exits 1.
+        server_err = FakeGitHubServer(profile_name="active")
+        server_err.set_pr("acme/widget", 8, head_sha=SHA_A)
+        server_err.pr_error_status[("acme/widget", 8)] = 500
+        err_provider = InstallationTokenProvider(
+            config, transport=server_err.auth_transport, signer=_dummy_signer, clock=server_err.clock
+        )
+        err_client = GitHubAppClient(
+            err_provider,
+            transport=server_err.api_transport,
+            clock=server_err.clock,
+            sleep=server_err.clock.sleep,
+        )
+        err_reconciler = Reconciler(
+            err_client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server_err.clock
+        )
+        out_err = io.StringIO()
+        with redirect_stdout(out_err):
+            rc_err = github_app_cli.main(
+                ["reconcile", "--once", "--json"], reconciler=err_reconciler
+            )
+        self.assertEqual(rc_err, 1)
+        err_payload = json.loads(out_err.getvalue())
+        self.assertFalse(err_payload["halted"])
+        self.assertEqual(err_payload["repositories"][0]["pr_results"][0]["status"], "error")
+
+        # Repo-level transient 503 also returns exit code 1.
+        server_err.repo_list_error_status["acme/widget"] = 503
+        out_repo_err = io.StringIO()
+        with redirect_stdout(out_repo_err):
+            rc_repo_err = github_app_cli.main(
+                ["reconcile", "--once", "--force", "--json"], reconciler=err_reconciler
+            )
+        self.assertEqual(rc_repo_err, 1)
+        repo_err_payload = json.loads(out_repo_err.getvalue())
+        self.assertEqual(repo_err_payload["repositories"][0]["status"], "error")
 
         # When revoked, reconcile --once returns exit code 2 with owner_action.
         server.revoked = True

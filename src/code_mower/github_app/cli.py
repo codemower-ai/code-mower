@@ -38,7 +38,7 @@ from .profiles import (
     PermissionProfileError,
     get_profile,
 )
-from .reconciler import ReconciliationCheckpoint, Reconciler
+from .reconciler import PollSweepReport, ReconciliationCheckpoint, Reconciler
 from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerificationError
 
 ENV_APP_ID = "CODE_MOWER_GITHUB_APP_ID"
@@ -194,6 +194,13 @@ class BackgroundPollStatus:
             }
 
 
+def _report_has_errors(report: PollSweepReport) -> bool:
+    return any(
+        repo.status == "error" or any(pr.status == "error" for pr in repo.pr_results)
+        for repo in report.repositories
+    )
+
+
 def run_background_poll_cycle(
     reconciler: Reconciler,
     poll_status: BackgroundPollStatus,
@@ -226,11 +233,7 @@ def run_background_poll_cycle(
         poll_status.record_halted()
         return
 
-    has_repo_or_pr_error = any(
-        repo.status == "error" or any(pr.status == "error" for pr in repo.pr_results)
-        for repo in report.repositories
-    )
-    if has_repo_or_pr_error:
+    if _report_has_errors(report):
         failures = poll_status.record_error("PartialSweepError")
         print(
             json.dumps(
@@ -523,7 +526,11 @@ def main(
             )
             if report.owner_action is not None:
                 print(f"owner_action: {report.owner_action.owner_action}", file=sys.stderr)
-        return 2 if report.halted else 0
+        if report.halted:
+            return 2
+        if _report_has_errors(report):
+            return 1
+        return 0
 
     if args.subcommand == "serve":
         secret = (args.webhook_secret or source.get(ENV_WEBHOOK_SIGNING_KEY, "")).strip()

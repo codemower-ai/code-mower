@@ -331,6 +331,7 @@ class GitHubAppClient:
         *,
         body: Mapping[str, Any] | None = None,
         use_etag: bool = False,
+        store_etag: bool = True,
         accept: str = "application/vnd.github+json",
         halt_on_not_found: bool = False,
     ) -> GitHubAPIResponse:
@@ -433,7 +434,7 @@ class GitHubAppClient:
             if not 200 <= raw_response.status < 300:
                 raise GitHubAPIError(upper_method, path, raw_response.status)
 
-            if upper_method == "GET" and use_etag and response_etag:
+            if upper_method == "GET" and use_etag and store_etag and response_etag:
                 self.set_cached_etag(path, response_etag)
 
             if not raw_response.body:
@@ -493,6 +494,8 @@ class GitHubAppClient:
         prefix = self._repo_prefix(repo)
         items: list[dict[str, Any]] = []
         first_etag: str | None = None
+        page1_path = ""
+        reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = (
                 f"{prefix}/pulls?state=open&sort=updated&direction=desc"
@@ -502,17 +505,22 @@ class GitHubAppClient:
                 "GET",
                 path,
                 use_etag=(use_etag and page == 1),
+                store_etag=False,
                 halt_on_not_found=True,
             )
             if page == 1:
+                page1_path = path
                 first_etag = resp.etag
                 if resp.not_modified:
                     return [], True, first_etag
             page_items = resp.payload if isinstance(resp.payload, list) else []
             items.extend(item for item in page_items if isinstance(item, dict))
             if len(page_items) < per_page:
+                reached_terminal_page = True
                 break
-        return items, False, first_etag
+        if use_etag and reached_terminal_page and page1_path and first_etag:
+            self.set_cached_etag(page1_path, first_etag)
+        return items, False, first_etag if reached_terminal_page else None
 
     def get_pull_request(
         self,
