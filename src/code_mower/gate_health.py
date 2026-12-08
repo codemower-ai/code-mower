@@ -113,6 +113,8 @@ def has_head_bound_terminal(
     for comment in reversed(comments):
         author = str(((comment.get("user") or {}).get("login")) or "")
         body = str(comment.get("body") or "")
+        if head_marker not in body or not any(suffix in body for suffix in suffixes):
+            continue
         if not trusted_comment_author(
             repo=repo,
             lane=lane,
@@ -124,8 +126,7 @@ def has_head_bound_terminal(
             tokens=tokens,
         ):
             continue
-        if head_marker in body and any(suffix in body for suffix in suffixes):
-            return True
+        return True
     return False
 
 

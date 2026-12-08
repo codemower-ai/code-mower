@@ -1468,6 +1468,430 @@ urllib.request.urlopen=response
                         wrapper_boundary(Path(tmp) / "repo", lane, policy(), pr, []), allowed
                     )
 
+    def test_publication_and_direct_comments_short_circuit_stale_sha_with_zero_api_calls(self):
+        from code_mower import provider_runners
+
+        stale_head = "c" * 40
+        current_head = HEAD
+        self.assertNotEqual(stale_head, current_head)
+        value, api, comment, _, _ = self.setup_case("codex", "PASS")
+        calls = {"run": 0, "jobs": 0, "repo": 0, "pulls": 0}
+
+        def count_run(run_id):
+            calls["run"] += 1
+            return api.run
+
+        def count_jobs(run_id):
+            calls["jobs"] += 1
+            return api.run["publication_jobs"]
+
+        def count_repo():
+            calls["repo"] += 1
+            return REPOSITORY
+
+        def count_pulls(sha):
+            calls["pulls"] += 1
+            return [{"number": 42, "head": {"sha": sha}}]
+
+        token = (lib.GitHubToken("fixture", "fixture"),)
+        workflows = (".github/workflows/local-cli-audit.yml", pub.WORKFLOW)
+
+        # 1. Stale-SHA publication comment returns False with ZERO lookups.
+        self.assertFalse(
+            lib.github_actions_comment_attested(
+                repo=REPO,
+                body=comment["body"],
+                comment_id=comment["id"],
+                issue_number=42,
+                head_sha=stale_head,
+                workflow_paths=workflows,
+                tokens=token,
+                actions_run_lookup=count_run,
+                jobs_lookup=count_jobs,
+                repository_lookup=count_repo,
+                commit_pull_requests_lookup=count_pulls,
+            )
+        )
+        self.assertEqual(calls, {"run": 0, "jobs": 0, "repo": 0, "pulls": 0})
+
+        # 2. Wrong-PR publication comment returns False with ZERO lookups.
+        self.assertFalse(
+            lib.github_actions_comment_attested(
+                repo=REPO,
+                body=comment["body"],
+                comment_id=comment["id"],
+                issue_number=999,
+                head_sha=current_head,
+                workflow_paths=workflows,
+                tokens=token,
+                actions_run_lookup=count_run,
+                jobs_lookup=count_jobs,
+                repository_lookup=count_repo,
+                commit_pull_requests_lookup=count_pulls,
+            )
+        )
+        self.assertEqual(calls, {"run": 0, "jobs": 0, "repo": 0, "pulls": 0})
+
+        # 3. Untrusted publication workflow returns False with ZERO lookups.
+        self.assertFalse(
+            lib.github_actions_comment_attested(
+                repo=REPO,
+                body=comment["body"],
+                comment_id=comment["id"],
+                issue_number=42,
+                head_sha=current_head,
+                workflow_paths=(".github/workflows/local-cli-audit.yml",),
+                tokens=token,
+                actions_run_lookup=count_run,
+                jobs_lookup=count_jobs,
+                repository_lookup=count_repo,
+                commit_pull_requests_lookup=count_pulls,
+            )
+        )
+        self.assertEqual(calls, {"run": 0, "jobs": 0, "repo": 0, "pulls": 0})
+
+        # 4. Malformed publication payload returns False with ZERO lookups even if body_sha256 matches.
+        bad_pub_body = provider_runners.bind_actions_run_comment_id(
+            f"Head SHA: `{current_head}`\n"
+            f"{pub.MARKER}{{\"bad\":true}} -->\n"
+            "<!-- CODE_MOWER_AUDIT_RUN: run_id=800 -->\n"
+            "<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n",
+            comment_id=91,
+        )
+        self.assertFalse(
+            lib.github_actions_comment_attested(
+                repo=REPO,
+                body=bad_pub_body,
+                comment_id=91,
+                issue_number=42,
+                head_sha=current_head,
+                workflow_paths=workflows,
+                tokens=token,
+                actions_run_lookup=count_run,
+                jobs_lookup=count_jobs,
+                repository_lookup=count_repo,
+                commit_pull_requests_lookup=count_pulls,
+            )
+        )
+        self.assertEqual(calls, {"run": 0, "jobs": 0, "repo": 0, "pulls": 0})
+
+        # 5. Stale-SHA direct (non-publication) comment returns False with ZERO lookups.
+        stale_direct_body = provider_runners.bind_actions_run_comment_id(
+            "## Codex audit (merge-authority lane)\n\n"
+            f"Head SHA: `{stale_head}`\n"
+            "<!-- CODE_MOWER_AUDIT_RUN: run_id=801 -->\n"
+            "<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n",
+            comment_id=92,
+        )
+        self.assertFalse(
+            lib.github_actions_comment_attested(
+                repo=REPO,
+                body=stale_direct_body,
+                comment_id=92,
+                issue_number=42,
+                head_sha=current_head,
+                workflow_paths=workflows,
+                tokens=token,
+                actions_run_lookup=count_run,
+                jobs_lookup=count_jobs,
+                repository_lookup=count_repo,
+                commit_pull_requests_lookup=count_pulls,
+            )
+        )
+        self.assertEqual(calls, {"run": 0, "jobs": 0, "repo": 0, "pulls": 0})
+
+        # 6. Current-SHA publication comment still passes full attestation and fails closed on wrong repo.
+        self.assertTrue(
+            lib.github_actions_comment_attested(
+                repo=REPO,
+                body=comment["body"],
+                comment_id=comment["id"],
+                issue_number=42,
+                head_sha=current_head,
+                workflow_paths=workflows,
+                tokens=token,
+                actions_run_lookup=count_run,
+                jobs_lookup=count_jobs,
+                repository_lookup=count_repo,
+                commit_pull_requests_lookup=count_pulls,
+            )
+        )
+        self.assertEqual(calls, {"run": 1, "jobs": 1, "repo": 1, "pulls": 0})
+
+        self.assertFalse(
+            lib.github_actions_comment_attested(
+                repo="other/repo",
+                body=comment["body"],
+                comment_id=comment["id"],
+                issue_number=42,
+                head_sha=current_head,
+                workflow_paths=workflows,
+                tokens=token,
+                actions_run_lookup=count_run,
+                jobs_lookup=count_jobs,
+                repository_lookup=count_repo,
+                commit_pull_requests_lookup=count_pulls,
+            )
+        )
+
+        # 7. Current-SHA direct comment (full SHA, abbreviated SHA, and without Head SHA) still attests.
+        direct_run = {
+            "id": 802,
+            "path": ".github/workflows/local-cli-audit.yml",
+            "event": "pull_request_target",
+            "head_sha": current_head,
+            "pull_requests": [{"number": 42, "head": {"sha": current_head}}],
+        }
+        for comment_id, head_line in (
+            (93, f"Head SHA: `{current_head}`\n"),
+            (94, f"Head SHA: `{current_head[:12]}`\n"),
+            (95, ""),
+        ):
+            direct_body = provider_runners.bind_actions_run_comment_id(
+                f"## Codex audit\n{head_line}"
+                "<!-- CODE_MOWER_AUDIT_RUN: run_id=802 -->\n"
+                "<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n",
+                comment_id=comment_id,
+            )
+            self.assertTrue(
+                lib.github_actions_comment_attested(
+                    repo=REPO,
+                    body=direct_body,
+                    comment_id=comment_id,
+                    issue_number=42,
+                    head_sha=current_head,
+                    workflow_paths=workflows,
+                    tokens=token,
+                    actions_run_lookup=lambda _rid: direct_run,
+                )
+            )
+
+    def test_gate_caches_attestation_lookups_and_avoids_n_plus_1_across_rounds(self):
+        # Execute the real standalone gate Python block against 3 stale rounds x 2 lanes
+        # plus 1 current round x 2 lanes, counting every GitHub API lookup.
+        cfg = config.load_config(ROOT / "src/code_mower/templates/code-mower.example.yml")
+        stale_heads = ["1" * 40, "2" * 40, "3" * 40]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "product"
+            init.apply_init_plan(
+                init.render_init_plan(cfg, package_mode=True, repo_root=ROOT),
+                dest,
+                source_root=ROOT,
+            )
+            _, api_cur_codex, cur_codex_comment, lineage, identity = self.setup_case("codex", "PASS")
+            runs_by_id = {}
+            all_comments = [lineage]
+            next_run_id = 810
+            next_comment_id = 100
+            for idx, sha in enumerate(stale_heads):
+                for lane_name in ("codex", "claude"):
+                    val = artifact(
+                        lane=lane_name,
+                        verdict="BLOCKED",
+                        head_sha_start=sha,
+                        head_sha_end=sha,
+                        source_job_id=710 + idx * 2 + (0 if lane_name == "codex" else 1),
+                    )
+                    run = {
+                        **api_cur_codex.run,
+                        "id": next_run_id,
+                        "publication_jobs": [
+                            {
+                                "run_id": next_run_id,
+                                "status": "completed",
+                                "conclusion": "success",
+                                "name": pub.receipt_name(val, next_comment_id),
+                            }
+                        ],
+                    }
+                    runs_by_id[str(next_run_id)] = run
+                    all_comments.append(
+                        {
+                            "id": next_comment_id,
+                            "user": {"login": "github-actions[bot]"},
+                            "body": pub.render(val, run, next_comment_id),
+                            "created_at": f"2026-12-07T00:0{idx}:00Z",
+                            "updated_at": f"2026-12-07T00:0{idx}:00Z",
+                        }
+                    )
+                    next_run_id += 1
+                    next_comment_id += 1
+
+            # Current round: Codex + Claude PASS.
+            runs_by_id[str(api_cur_codex.run["id"])] = api_cur_codex.run
+            all_comments.append(cur_codex_comment)
+            cur_claude_val = artifact(lane="claude", verdict="PASS", source_job_id=799)
+            cur_claude_run_id = 899
+            cur_claude_comment_id = 199
+            cur_claude_run = {
+                **api_cur_codex.run,
+                "id": cur_claude_run_id,
+                "publication_jobs": [
+                    {
+                        "run_id": cur_claude_run_id,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "name": pub.receipt_name(cur_claude_val, cur_claude_comment_id),
+                    }
+                ],
+            }
+            runs_by_id[str(cur_claude_run_id)] = cur_claude_run
+            all_comments.append(
+                {
+                    "id": cur_claude_comment_id,
+                    "user": {"login": "github-actions[bot]"},
+                    "body": pub.render(cur_claude_val, cur_claude_run, cur_claude_comment_id),
+                    "created_at": "2026-12-07T00:10:00Z",
+                    "updated_at": "2026-12-07T00:10:00Z",
+                }
+            )
+
+            api_cur_codex.pr["labels"].extend(
+                [{"name": "codex-audit-done"}, {"name": "claude-audit-done"}]
+            )
+            raw = (dest / ".github/workflows/code-mower-gate.yml").read_text()
+            block = raw.split(
+                'python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<\'PY\'\n',
+                1,
+            )[1].split("\n          PY", 1)[0]
+            fixture = {"runs": runs_by_id, "repository": REPOSITORY}
+            fixture_path = root / "api.json"
+            fixture_path.write_text(json.dumps(fixture))
+            log_path = root / "calls.json"
+            program = """import sys,json,io,urllib.request
+from pathlib import Path
+sys.path.insert(0,str(Path.cwd()))
+fixture=json.loads(Path(sys.argv.pop(1)).read_text())
+log_path=Path(sys.argv.pop(1))
+seen=[]
+def response(req,**kwargs):
+    url=req.full_url
+    seen.append(url)
+    log_path.write_text(json.dumps(seen))
+    if '/jobs?' in url:
+        run_id=url.split('/actions/runs/',1)[1].split('/jobs',1)[0]
+        data={'total_count':1,'jobs':fixture['runs'][run_id]['publication_jobs']}
+    elif '/actions/runs/' in url:
+        run_id=url.split('/actions/runs/',1)[1]
+        data=fixture['runs'][run_id]
+    elif url.endswith('/repos/owner/repo'):
+        data=fixture['repository']
+    else:
+        raise AssertionError(url)
+    return io.BytesIO(json.dumps(data).encode())
+urllib.request.urlopen=response
+""" + textwrap.dedent(block)
+            paths = []
+            for name, payload in [
+                ("labels", api_cur_codex.pr["labels"]),
+                ("comments", [all_comments]),
+                ("events", []),
+                ("pr", api_cur_codex.pr),
+                ("runs", []),
+            ]:
+                path = root / (name + ".json")
+                path.write_text(json.dumps(payload))
+                paths.append(str(path))
+            lanes = [
+                {
+                    "id": x,
+                    "author_lane": x,
+                    "done": x + "-audit-done",
+                    "blocked": x + "-audit-blocked",
+                    "bot_authors": "github-actions[bot]",
+                    "github_actions_workflows": pub.WORKFLOW,
+                }
+                for x in ("codex", "claude")
+            ]
+            env = os.environ | {
+                "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps(identity),
+                "CODE_MOWER_GATE_LANES_JSON": json.dumps(lanes),
+                "CODE_MOWER_DECISION_AUTHORITIES": "same-owner",
+                "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "",
+                "HEAD_SHA": HEAD,
+                "PR_NUMBER": "42",
+                "GITHUB_REPOSITORY": REPO,
+                "GH_TOKEN": "fixture",
+                "CODE_MOWER_OWNER_LOGIN": "",
+                "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "",
+            }
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    program,
+                    str(fixture_path),
+                    str(log_path),
+                    *paths,
+                ],
+                cwd=dest,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            states = {
+                line.split("=", 1)[0]: shlex.split(line.split("=", 1)[1])[0]
+                for line in result.stdout.splitlines()
+                if "=" in line
+            }
+            self.assertEqual(states["gate_state"], "success", result.stdout)
+            self.assertEqual(json.loads(states["history_warning_heads"]), stale_heads)
+            called_urls = json.loads(log_path.read_text())
+            repo_calls = [u for u in called_urls if u.endswith("/repos/owner/repo")]
+            run_calls = [u for u in called_urls if "/actions/runs/" in u and "/jobs?" not in u]
+            job_calls = [u for u in called_urls if "/jobs?" in u]
+            # Repository metadata is fetched once per gate run, never per comment/lane.
+            self.assertEqual(len(repo_calls), 1, called_urls)
+            # 2 current-head runs (codex + claude) + 3 unique stale heads (deduped across lanes) = 5 runs,
+            # each fetched once despite blocked + in_flight + missing + history_warning passes.
+            self.assertEqual(len(run_calls), 5, called_urls)
+            self.assertEqual(len(set(run_calls)), 5, called_urls)
+            self.assertEqual(len(job_calls), 5, called_urls)
+            self.assertEqual(len(set(job_calls)), 5, called_urls)
+
+    def test_gate_workflow_has_per_pr_job_concurrency_group(self):
+        import yaml
+
+        expected_group = (
+            "code-mower-gate-${{ "
+            "(github.event_name == 'pull_request_target' && github.event.action == 'synchronize' "
+            "&& format('sync-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || "
+            "(github.event_name == 'pull_request_target' "
+            "&& format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || "
+            "(github.event_name == 'workflow_dispatch' "
+            "&& format('dispatch-{0}-{1}', github.event.inputs.pr_number, github.event.inputs.head_sha)) || "
+            "((github.event.issue.number || github.event.workflow_run.pull_requests[0].number) "
+            "&& format('live-pr-{0}', github.event.issue.number || github.event.workflow_run.pull_requests[0].number)) || "
+            "(github.event.workflow_run.head_branch "
+            "&& github.event.workflow_run.head_branch != github.event.repository.default_branch "
+            "&& format('live-branch-{0}-{1}', github.event.workflow_run.head_repository.full_name || github.repository, github.event.workflow_run.head_branch)) || "
+            "format('live-run-{0}', github.run_id) }}"
+        )
+        for rel_path in (
+            "src/code_mower/templates/workflows/code-mower-gate.yml.j2",
+            ".github/workflows/code-mower-gate.yml",
+        ):
+            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIn(expected_group, text, rel_path)
+            self.assertIn("cancel-in-progress: false", text, rel_path)
+        parsed = yaml.safe_load(
+            (ROOT / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8")
+        )
+        # Job-level concurrency guarantees ignored issue_comment events skipped by jobs.gate.if
+        # never enter the PR queue, synchronize runs live in a dedicated sync-<pr> group so
+        # Clear stale Code Mower gate override cannot be evicted by other events, and
+        # workflow_dispatch runs are head-scoped so stale dispatches cannot evict live PR runs.
+        self.assertNotIn("concurrency", parsed)
+        self.assertEqual(
+            parsed["jobs"]["gate"]["concurrency"],
+            {"group": expected_group, "cancel-in-progress": False},
+        )
+
     def test_publication_workflow_uses_per_digest_concurrency_and_preserves_replay_guard(self):
         expected_group = (
             "group: code-mower-local-audit-publication-"

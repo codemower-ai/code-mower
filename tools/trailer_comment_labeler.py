@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 if __package__ and __package__.startswith("code_mower"):
     from . import decisions as code_mower_decisions
     from .audit_labeler_lib import (
+        GitHubActionsAttestationCache,
         LaneConfig,
         GitHubToken,
         LabelDecision,
@@ -41,6 +42,7 @@ else:
     try:
         from tools import decisions as code_mower_decisions
         from tools.audit_labeler_lib import (
+            GitHubActionsAttestationCache,
             LaneConfig,
             GitHubToken,
             LabelDecision,
@@ -61,6 +63,7 @@ else:
     except ImportError:  # pragma: no cover - direct `python tools/foo.py` execution
         import decisions as code_mower_decisions  # type: ignore
         from audit_labeler_lib import (
+            GitHubActionsAttestationCache,
             LaneConfig,
             GitHubToken,
             LabelDecision,
@@ -347,16 +350,40 @@ def _latest_current_audit_comment(
     commit_pull_requests_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]],
     decision_records: Sequence[code_mower_decisions.DecisionRecord],
     include_requeues: bool = False,
+    repository_lookup: Optional[Callable[[], Mapping[str, Any]]] = None,
+    jobs_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
 ) -> tuple[Optional[Mapping[str, Any]], Optional[str]]:
-    latest: Mapping[str, Any] | None = None
-    latest_status: Optional[str] = None
     allowed_statuses = {"done", "blocked", "needs"} if include_requeues else {"done", "blocked"}
-    for comment in issue_comments:
+    ordered_comments = sorted(
+        enumerate(issue_comments),
+        key=lambda pair: (_comment_sort_key(pair[1]), -pair[0]),
+        reverse=True,
+    )
+    for _index, comment in ordered_comments:
         author = str(((comment.get("user") or {}).get("login")) or "")
         if author.lower() not in config.comment_authors():
             continue
         body = str(comment.get("body") or "")
+        if (
+            config.is_configured_comment_author(author)
+            and not config.is_default_comment_author(author)
+            and not has_authoritative_trailer(body, config)
+        ):
+            continue
+        status = classify_audit_comment(
+            body,
+            config,
+            decision_records=decision_records,
+        )
+        if status not in allowed_statuses:
+            continue
         reviewed_sha = extract_reviewed_sha(body)
+        if status != "needs" and not reviewed_sha:
+            continue
+        if reviewed_sha and not sha_matches_reviewed_head(reviewed_sha, current_head_sha):
+            if not include_requeues:
+                continue
+            status = "needs"
         attested_head_sha = (
             reviewed_sha
             if include_requeues
@@ -376,31 +403,12 @@ def _latest_current_audit_comment(
             tokens=tokens,
             actions_run_lookup=actions_run_lookup,
             commit_pull_requests_lookup=commit_pull_requests_lookup,
+            repository_lookup=repository_lookup,
+            jobs_lookup=jobs_lookup,
         ):
             continue
-        if (
-            config.is_configured_comment_author(author)
-            and not config.is_default_comment_author(author)
-            and not has_authoritative_trailer(body, config)
-        ):
-            continue
-        status = classify_audit_comment(
-            body,
-            config,
-            decision_records=decision_records,
-        )
-        if status not in allowed_statuses:
-            continue
-        if status != "needs" and not reviewed_sha:
-            continue
-        if reviewed_sha and not sha_matches_reviewed_head(reviewed_sha, current_head_sha):
-            if not include_requeues:
-                continue
-            status = "needs"
-        if latest is None or _comment_sort_key(comment) > _comment_sort_key(latest):
-            latest = comment
-            latest_status = status
-    return latest, latest_status
+        return comment, status
+    return None, None
 
 
 def _is_latest_current_terminal_comment(
@@ -415,6 +423,8 @@ def _is_latest_current_terminal_comment(
     actions_run_lookup: Optional[Callable[[str], Mapping[str, Any]]],
     commit_pull_requests_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]],
     decision_authorities: Sequence[str],
+    repository_lookup: Optional[Callable[[], Mapping[str, Any]]] = None,
+    jobs_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
 ) -> bool:
     if not issue_comments or not current_head_sha:
         return True
@@ -434,6 +444,8 @@ def _is_latest_current_terminal_comment(
         actions_run_lookup=actions_run_lookup,
         commit_pull_requests_lookup=commit_pull_requests_lookup,
         decision_records=decision_records,
+        repository_lookup=repository_lookup,
+        jobs_lookup=jobs_lookup,
     )
     if latest is None:
         return True
@@ -450,10 +462,25 @@ def resolve_label_decision(
     github_actions_workflows: Sequence[str] = (),
     actions_run_lookup: Optional[Callable[[str], Mapping[str, Any]]] = None,
     commit_pull_requests_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+    repository_lookup: Optional[Callable[[], Mapping[str, Any]]] = None,
+    jobs_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     issue_comments: Sequence[Mapping[str, Any]] | None = None,
     decision_authorities: Sequence[str] = (),
     current_labels: Sequence[str] | None = None,
 ) -> tuple[Optional[LabelDecision], str]:
+    if repo and tokens:
+        cache = GitHubActionsAttestationCache(
+            repo=repo,
+            tokens=tokens,
+            actions_run_lookup=actions_run_lookup,
+            commit_pull_requests_lookup=commit_pull_requests_lookup,
+            repository_lookup=repository_lookup,
+            jobs_lookup=jobs_lookup,
+        )
+        actions_run_lookup = cache.actions_run
+        commit_pull_requests_lookup = cache.commit_pull_requests
+        repository_lookup = cache.repository
+        jobs_lookup = cache.jobs
     action = str(event.get("action") or "")
     is_decision_event = _is_decision_comment_event(event)
     if action not in {"created", "edited"} and not (action == "deleted" and is_decision_event):
@@ -499,6 +526,8 @@ def resolve_label_decision(
             commit_pull_requests_lookup=commit_pull_requests_lookup,
             decision_records=decision_records,
             include_requeues=True,
+            repository_lookup=repository_lookup,
+            jobs_lookup=jobs_lookup,
         )
         if latest is None:
             return None, "no current-head terminal audit comment to reconcile"
@@ -548,16 +577,26 @@ def resolve_label_decision(
 
     if author.lower() not in config.comment_authors():
         return None, f"ignored comment author: {author}"
+    reviewed_sha = extract_reviewed_sha(body)
+    event_attested_head_sha = (
+        reviewed_sha
+        if reviewed_sha
+        and current_head_sha
+        and not sha_matches_reviewed_head(reviewed_sha, current_head_sha)
+        else (current_head_sha or "")
+    )
     if author.lower() == "github-actions[bot]" and not github_actions_comment_attested(
         repo=repo,
         body=body,
         comment_id=comment.get("id"),
         issue_number=issue_number,
-        head_sha=current_head_sha or "",
+        head_sha=event_attested_head_sha,
         workflow_paths=github_actions_workflows,
         tokens=tokens,
         actions_run_lookup=actions_run_lookup,
         commit_pull_requests_lookup=commit_pull_requests_lookup,
+        repository_lookup=repository_lookup,
+        jobs_lookup=jobs_lookup,
     ):
         return None, "github-actions[bot] audit comment is not run-attested"
 
@@ -599,10 +638,24 @@ def resolve_label_decision(
     if exclusion:
         return None, exclusion
 
-    reviewed_sha = extract_reviewed_sha(body)
     if status != "needs" and not reviewed_sha:
         return None, "audit result is missing Head SHA"
     if reviewed_sha and current_head_sha and not sha_matches_reviewed_head(reviewed_sha, current_head_sha):
+        if not _is_latest_current_terminal_comment(
+            event_comment={**comment, "issue_number": issue_number},
+            issue_comments=issue_comments,
+            current_head_sha=current_head_sha,
+            config=config,
+            repo=repo,
+            tokens=tokens,
+            github_actions_workflows=github_actions_workflows,
+            actions_run_lookup=actions_run_lookup,
+            commit_pull_requests_lookup=commit_pull_requests_lookup,
+            decision_authorities=decision_authorities,
+            repository_lookup=repository_lookup,
+            jobs_lookup=jobs_lookup,
+        ):
+            return None, "newer current-head audit verdict already exists"
         return LabelDecision(
             issue_number=issue_number,
             add_label=config.needs_label,
@@ -631,6 +684,8 @@ def resolve_label_decision(
         actions_run_lookup=actions_run_lookup,
         commit_pull_requests_lookup=commit_pull_requests_lookup,
         decision_authorities=decision_authorities,
+        repository_lookup=repository_lookup,
+        jobs_lookup=jobs_lookup,
     ):
         return None, "newer current-head audit verdict already exists"
 
@@ -670,6 +725,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     lineage = None
     page_cap = int(os.environ.get("CODE_MOWER_LABELER_COMMENT_PAGE_CAP", "10"))
     tokens = config.github_tokens_from_env()
+    attestation_cache = GitHubActionsAttestationCache(repo=repo, tokens=tokens)
     if not os.environ.get("DRY_RUN"):
         if not tokens:
             token_names = " or ".join(config.token_env_vars)
@@ -734,10 +790,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             repo=repo,
                             tokens=tokens,
                             github_actions_workflows=github_actions_workflows_for_lineage,
-                            actions_run_lookup=None,
-                            commit_pull_requests_lookup=None,
                             decision_records=lineage_decisions,
                             include_requeues=True,
+                            **attestation_cache.lookup_kwargs(),
                         )
                         if latest_verdict is not None and latest_verdict_status in {"done", "blocked"}:
                             verdict_comment = latest_verdict
@@ -748,7 +803,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             comment_id=verdict_comment.get("id"), issue_number=issue_number,
                             head_sha=current_head_sha,
                             workflow_paths=github_actions_workflows_for_lineage,
-                            tokens=tokens)
+                            tokens=tokens,
+                            **attestation_cache.lookup_kwargs())
                     )
                     lineage = lineage_from_environment(repo, issue_number, pr_current,
                         lineage_core.History(issue_comments), reviewer=args.lane,
@@ -777,6 +833,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         issue_comments=issue_comments,
         decision_authorities=code_mower_decisions.decision_authorities_from_env(),
         current_labels=current_labels,
+        **attestation_cache.lookup_kwargs(),
     )
     if decision is None:
         print(f"skip: {reason}")
@@ -811,6 +868,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if fresh_head_sha != current_head_sha:
             print("skip: PR head changed before applying reconciled audit label")
             return 0
+        fresh_attestation_cache = GitHubActionsAttestationCache(repo=repo, tokens=tokens)
         fresh_decision, fresh_reason = resolve_label_decision(
             event,
             current_head_sha=fresh_head_sha,
@@ -821,6 +879,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             issue_comments=fresh_comments,
             decision_authorities=code_mower_decisions.decision_authorities_from_env(),
             current_labels=fresh_labels,
+            **fresh_attestation_cache.lookup_kwargs(),
         )
         if fresh_decision is None:
             print(f"skip: {fresh_reason}")
