@@ -109,10 +109,27 @@ def _validate_env_names(names: tuple[str, ...], field_name: str) -> None:
             )
 
 
+def _parse_capability_path(capability: str) -> tuple[str, ...] | None:
+    if not isinstance(capability, str):
+        return None
+    canonical = capability.strip()
+    if not canonical:
+        return None
+    alias = CAPABILITY_PATH_ALIASES.get(canonical)
+    if alias is not None:
+        return alias
+    segments = canonical.split(".")
+    if any(not segment or segment != segment.strip() for segment in segments):
+        return None
+    return tuple(segments)
+
+
 def _validate_capability_names(names: tuple[str, ...], field_name: str) -> None:
     for name in names:
-        if not isinstance(name, str) or not name.strip():
-            raise AcpConfigError(f"{field_name} entries must be non-empty strings")
+        if _parse_capability_path(name) is None:
+            raise AcpConfigError(
+                f"{field_name} contains invalid capability name: {name!r}"
+            )
 
 
 def _validate_mcp_servers(
@@ -137,12 +154,9 @@ def capability_is_supported(
 
     if not isinstance(agent_capabilities, Mapping):
         return False
-    canonical = capability.strip()
-    if not canonical:
-        return False
-    path = CAPABILITY_PATH_ALIASES.get(canonical)
+    path = _parse_capability_path(capability)
     if path is None:
-        path = tuple(part for part in canonical.split(".") if part)
+        return False
     current: Any = agent_capabilities
     for segment in path:
         if not isinstance(current, Mapping):

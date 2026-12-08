@@ -522,7 +522,7 @@ class AcpClient:
                 else None
             )
 
-            wait_set: set[asyncio.Task[Any]] = {rpc_task, pause_task}
+            wait_set: set[asyncio.Task[Any]] = {rpc_task, pause_task, consumer_task}
             if cancel_task is not None:
                 wait_set.add(cancel_task)
 
@@ -561,6 +561,33 @@ class AcpClient:
                     session_id=session_id,
                     quiesced=quiesced,
                     forced_kill=forced_kill,
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                )
+
+            if consumer_task in done and rpc_task not in done:
+                quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
+                if consumer_task.cancelled():
+                    raise AcpTransportError(
+                        "ACP update consumer task was cancelled before finishing update processing",
+                        code="acp_update_consumer_cancelled",
+                        detail={"quiesced": quiesced, "forced_kill": forced_kill},
+                        uncertain_mutation=uncertain,
+                        reconciliation_required=uncertain,
+                    )
+                if consumer_error:
+                    raise AcpTransportError(
+                        f"ACP update consumer callback failed: {consumer_error[0]}",
+                        code="acp_update_consumer_failed",
+                        detail={"quiesced": quiesced, "forced_kill": forced_kill},
+                        uncertain_mutation=uncertain,
+                        reconciliation_required=uncertain,
+                    ) from consumer_error[0]
+                raise AcpTransportError(
+                    "ACP update consumer exited unexpectedly while prompt was active",
+                    code="acp_update_consumer_failed",
+                    detail={"quiesced": quiesced, "forced_kill": forced_kill},
                     uncertain_mutation=uncertain,
                     reconciliation_required=uncertain,
                 )
@@ -655,15 +682,14 @@ class AcpClient:
                 )
             if consumer_task not in drain_done:
                 consumer_task.cancel()
-                quiesced, forced_kill = await self._cancel_and_quiesce(session_id, None)
-                uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=True)
                 raise AcpTimeoutError(
                     f"ACP update consumer exceeded run deadline ({effective_timeout}s)",
                     stage="prompt",
                     timeout_s=effective_timeout,
                     detail={
-                        "quiesced": quiesced,
-                        "forced_kill": forced_kill,
+                        "quiesced": True,
+                        "forced_kill": False,
                         "phase": "update_consumer",
                     },
                     uncertain_mutation=uncertain,
@@ -873,9 +899,14 @@ class AcpClient:
                     propagating_error.detail["teardown_cancelled"] = True
                 if hasattr(propagating_error, "quiesced"):
                     propagating_error.quiesced = False
-                    propagating_error.detail["quiesced"] = False
                 if hasattr(propagating_error, "forced_kill"):
                     propagating_error.forced_kill = True
+                if hasattr(propagating_error, "quiesced") or "quiesced" in propagating_error.detail:
+                    propagating_error.detail["quiesced"] = False
+                if (
+                    hasattr(propagating_error, "forced_kill")
+                    or "forced_kill" in propagating_error.detail
+                ):
                     propagating_error.detail["forced_kill"] = True
 
             if teardown_cancelled and propagating_error is None:

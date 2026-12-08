@@ -381,6 +381,40 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.negotiated.absent_optional, ("loadSession", "prompt.image"))
         self.assertTrue(result.negotiated.supports_session_close)
 
+    def test_malformed_dotted_capability_names_are_rejected(self) -> None:
+        caps = {
+            "loadSession": True,
+            "promptCapabilities": {"image": True},
+            "sessionCapabilities": {"close": {}},
+        }
+        malformed_names = (
+            "",
+            "   ",
+            ".",
+            "..",
+            ".loadSession",
+            "..loadSession",
+            "promptCapabilities..image",
+            "promptCapabilities.image.",
+            "promptCapabilities. image",
+            "prompt.",
+        )
+        for bad in malformed_names:
+            with self.subTest(bad=bad):
+                self.assertFalse(capability_is_supported(caps, bad))
+                with self.assertRaises(AcpConfigError):
+                    AcpAgentDescriptor(
+                        agent_id="bad-cap",
+                        argv=(sys.executable, "-V"),
+                        required_capabilities=(bad,),
+                    )
+                with self.assertRaises(AcpConfigError):
+                    AcpAgentDescriptor(
+                        agent_id="bad-opt-cap",
+                        argv=(sys.executable, "-V"),
+                        optional_capabilities=(bad,),
+                    )
+
     async def test_interleaved_updates_and_permission_approve_non_blocking(self) -> None:
         transcript = self.root / "perm_approve.json"
         descriptor = _make_descriptor("interleaved_permission", transcript=transcript)
@@ -581,10 +615,78 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
             await client.run_once("slow consumer", on_update=_very_slow_consumer)
         self.assertEqual(ctx.exception.stage, "prompt")
         self.assertEqual(ctx.exception.detail.get("phase"), "update_consumer")
+        self.assertTrue(ctx.exception.detail.get("quiesced"))
+        self.assertFalse(ctx.exception.detail.get("forced_kill"))
         self.assertTrue(ctx.exception.uncertain_mutation)
         self.assertTrue(ctx.exception.reconciliation_required)
         assert client.pid is not None
         self.assertFalse(_pid_is_alive(client.pid))
+
+    async def test_update_drain_timeout_preserves_quiescence_and_session_reuse_for_reviewer(
+        self,
+    ) -> None:
+        limits = AcpClientLimits(run_timeout_s=0.2, cancel_timeout_s=0.5, kill_grace_s=0.2)
+        client = AcpClient(
+            _make_descriptor("valid"),
+            self._binding("reviewer"),
+            limits=limits,
+        )
+        await client.start()
+        session_id = await client.new_session()
+        pid = client.pid
+        assert pid is not None
+
+        async def _slow_async_consumer(_ev) -> None:
+            await asyncio.sleep(2.0)
+
+        try:
+            with self.assertRaises(AcpTimeoutError) as ctx:
+                await client.prompt(
+                    session_id,
+                    "first slow drain",
+                    on_update=_slow_async_consumer,
+                )
+            self.assertEqual(ctx.exception.stage, "prompt")
+            self.assertEqual(ctx.exception.detail.get("phase"), "update_consumer")
+            self.assertTrue(ctx.exception.detail.get("quiesced"))
+            self.assertFalse(ctx.exception.detail.get("forced_kill"))
+            self.assertFalse(ctx.exception.uncertain_mutation)
+            self.assertFalse(ctx.exception.reconciliation_required)
+            # Agent process remains healthy and the session can be reused immediately.
+            self.assertTrue(_pid_is_alive(pid))
+            followup = await client.prompt(session_id, "healthy follow-up")
+            self.assertEqual(followup.stop_reason, "end_turn")
+            self.assertEqual(followup.output_text, "Hello from ACP v1")
+        finally:
+            await client.close()
+
+    async def test_update_consumer_failure_during_active_prompt_cancels_immediately(
+        self,
+    ) -> None:
+        for role, expected_uncertain in (("reviewer", False), ("builder", True)):
+            with self.subTest(role=role):
+                limits = AcpClientLimits(run_timeout_s=8.0, cancel_timeout_s=2.0, kill_grace_s=0.2)
+                client = AcpClient(
+                    _make_descriptor("cancel_quiesce"),
+                    self._binding(role),
+                    limits=limits,
+                )
+
+                async def _failing_consumer(_ev) -> None:
+                    raise RuntimeError("consumer exploded mid-prompt")
+
+                started = time.monotonic()
+                with self.assertRaises(AcpTransportError) as ctx:
+                    await client.run_once("long prompt", on_update=_failing_consumer)
+                elapsed = time.monotonic() - started
+                # Must cancel and return immediately rather than waiting for the 8s run_timeout_s.
+                self.assertLess(elapsed, 2.5)
+                self.assertEqual(ctx.exception.code, "acp_update_consumer_failed")
+                self.assertIn("consumer exploded mid-prompt", str(ctx.exception))
+                self.assertTrue(ctx.exception.detail.get("quiesced"))
+                self.assertFalse(ctx.exception.detail.get("forced_kill"))
+                self.assertEqual(ctx.exception.uncertain_mutation, expected_uncertain)
+                self.assertEqual(ctx.exception.reconciliation_required, expected_uncertain)
 
     async def test_interrupted_builder_prompts_mark_reconciliation_preserving_error_type(
         self,
