@@ -822,15 +822,8 @@ def seal_name(value):
     return "Code Mower reviewer seal " + digest(canonical(value))
 
 
-def verify_source(io, value, repository):
-    """Require a completed seal step in a default-branch reviewer job.
-
-    Dispatch credentials cannot write Actions job/step records. The enclosing
-    job may still be waiting for publication, so only the seal must be terminal.
-    repository_dispatch always runs default-branch code, including the source
-    wrapper. Unlike pull_request_target there is no alternate base-ref workflow
-    that a builder can replace. The sealed digest binds the actual reviewed head.
-    """
+def _load_verified_source_job(io, value, repository):
+    """Fetch and validate the default-branch source audit run and bound lane jobs."""
     source = io.request(f"/actions/runs/{value['source_run_id']}")
     require(
         source.get("id") == value["source_run_id"]
@@ -854,6 +847,10 @@ def verify_source(io, value, repository):
         and job.get("run_attempt") == value["source_run_attempt"]
         and job.get("name") == f"audit ({value['lane']})"
     ]
+    return source, lane_jobs
+
+
+def _source_job_matches_seal(lane_jobs, value):
     bound = [job for job in lane_jobs if job.get("id") == value["source_job_id"]]
     sealed = [
         job
@@ -865,8 +862,21 @@ def verify_source(io, value, repository):
             for step in job.get("steps", [])
         )
     ]
+    return len(bound) == 1 and len(sealed) == 1 and sealed[0].get("id") == value["source_job_id"]
+
+
+def verify_source(io, value, repository):
+    """Require a completed seal step in a default-branch reviewer job.
+
+    Dispatch credentials cannot write Actions job/step records. The enclosing
+    job may still be waiting for publication, so only the seal must be terminal.
+    repository_dispatch always runs default-branch code, including the source
+    wrapper. Unlike pull_request_target there is no alternate base-ref workflow
+    that a builder can replace. The sealed digest binds the actual reviewed head.
+    """
+    source, lane_jobs = _load_verified_source_job(io, value, repository)
     require(
-        len(bound) == 1 and len(sealed) == 1 and sealed[0].get("id") == value["source_job_id"],
+        _source_job_matches_seal(lane_jobs, value),
         "source reviewer seal missing or ambiguous",
     )
     return source
@@ -1361,25 +1371,71 @@ def submit(
     artifact = read_local(path)
     io = io or GitHub(artifact.get("repo"), token)
     repository = io.request("")
+    now_ts = int(time.time())
     if include_structured_findings is False:
-        include_findings = False
+        value = project_local(
+            artifact,
+            repository,
+            lane=lane,
+            now=now_ts,
+            include_structured_findings=False,
+        )
     elif include_structured_findings is True:
         require(
             _default_branch_include_structured_findings(io, repository),
             "structured findings not enabled",
         )
-        include_findings = True
+        value = project_local(
+            artifact,
+            repository,
+            lane=lane,
+            now=now_ts,
+            include_structured_findings=True,
+        )
     elif include_structured_findings is None:
-        include_findings = _default_branch_include_structured_findings(io, repository)
+        default_enabled = _default_branch_include_structured_findings(io, repository)
+        meta_value = project_local(
+            artifact,
+            repository,
+            lane=lane,
+            now=now_ts,
+            include_structured_findings=False,
+        )
+        if default_enabled:
+            rich_value = project_local(
+                artifact,
+                repository,
+                lane=lane,
+                now=now_ts,
+                include_structured_findings=True,
+            )
+            _, lane_jobs = _load_verified_source_job(io, meta_value, repository)
+            if _source_job_matches_seal(lane_jobs, rich_value):
+                value = rich_value
+            elif _source_job_matches_seal(lane_jobs, meta_value):
+                value = meta_value
+            else:
+                raise Refused("source reviewer seal missing or ambiguous")
+        else:
+            _, lane_jobs = _load_verified_source_job(io, meta_value, repository)
+            if _source_job_matches_seal(lane_jobs, meta_value):
+                value = meta_value
+            else:
+                if repository.get("private") is False:
+                    rich_value = project_local(
+                        artifact,
+                        repository,
+                        lane=lane,
+                        now=now_ts,
+                        include_structured_findings=True,
+                    )
+                    require(
+                        not _source_job_matches_seal(lane_jobs, rich_value),
+                        "structured findings not enabled",
+                    )
+                raise Refused("source reviewer seal missing or ambiguous")
     else:
         raise Refused("invalid publication config")
-    value = project_local(
-        artifact,
-        repository,
-        lane=lane,
-        now=int(time.time()),
-        include_structured_findings=include_findings,
-    )
     return submit_value(value, io=io, timeout=timeout, clock=clock, sleep=sleep)
 
 

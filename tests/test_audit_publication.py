@@ -3141,6 +3141,49 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
                     )
                     self.assertEqual(api_revoked.writes, [])
 
+            # 5. Retrying a metadata-only sealed artifact AFTER default branch enables
+            #    include_structured_findings preserves the original metadata-only projection
+            #    so its digest still matches the source job seal.
+            api_retry_meta = DefaultBranchGitHub(
+                meta_value,
+                "version: 1\npublication:\n  include_structured_findings: true\n",
+            )
+            api_retry_meta.auto_publish = True
+            posted_retry = pub.submit(
+                artifact_path,
+                token="fixture",
+                lane="claude",
+                io=api_retry_meta,
+                env=env,
+                sleep=lambda _: None,
+            )
+            outbound_retry = next(w[2] for w in api_retry_meta.writes if w[1] == "/dispatches")
+            dispatched_retry = json.loads(outbound_retry["client_payload"]["artifact"])
+            self.assertNotIn("findings", dispatched_retry)
+            self.assertEqual(
+                outbound_retry["client_payload"]["digest"],
+                pub.digest(pub.canonical(meta_value)),
+            )
+            self.assertIn("Review details remain in the local audit artifact.", posted_retry["body"])
+
+            # 6. Retrying a findings-sealed artifact AFTER default branch disables
+            #    include_structured_findings fails closed without publishing disallowed findings.
+            api_retry_revoked = DefaultBranchGitHub(
+                rich_value,
+                "version: 1\npublication:\n  include_structured_findings: false\n",
+            )
+            with self.assertRaises(pub.Refused) as ctx:
+                pub.submit(
+                    artifact_path,
+                    token="fixture",
+                    lane="claude",
+                    io=api_retry_revoked,
+                    env=env,
+                    sleep=lambda _: None,
+                )
+            self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
+            self.assertEqual(api_retry_revoked.writes, [])
+
     def test_sanitize_redacts_code_excerpts_high_entropy_tokens_and_caps_title_at_120(self):
         self.assertEqual(pub.MAX_FINDING_TITLE_CHARS, 120)
 

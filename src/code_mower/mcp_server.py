@@ -269,6 +269,31 @@ def _parse_utc_timestamp(raw_ts: Any) -> tuple[float, str] | None:
     return (utc.timestamp(), utc.isoformat().replace("+00:00", "Z"))
 
 
+def _matching_repo_dirs(resolved_root: Path, repo_slug: str) -> list[Path]:
+    """Resolve case-insensitive matches for `<owner>__<repo>` directly under `resolved_root`."""
+    _ensure_contained_segment(resolved_root, repo_slug, resolved_root=resolved_root)
+    target_folded = repo_slug.casefold()
+    try:
+        children = sorted(resolved_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        raise VerdictLookupError("INVALID_ARTIFACT", "unable to list verdict cache root") from None
+    matches: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for child in children:
+        if child.name.casefold() != target_folded:
+            continue
+        candidate = _ensure_contained_segment(
+            resolved_root, child.name, resolved_root=resolved_root
+        )
+        if not candidate.is_dir():
+            raise VerdictLookupError("PATH_CONTAINMENT", "invalid repository cache directory")
+        resolved = candidate.resolve(strict=True)
+        if resolved not in seen_resolved:
+            seen_resolved.add(resolved)
+            matches.append(candidate)
+    return matches
+
+
 def audit_verdict_get(
     repo: str,
     pr: int,
@@ -298,11 +323,12 @@ def audit_verdict_get(
         raise VerdictLookupError("PATH_CONTAINMENT", "verdict cache root must be a directory")
 
     repo_slug = _safe_artifact_slug(repo.replace("/", "__"))
+    repo_folded = repo.casefold()
     pr_segment = f"pr-{pr}"
     head_slug = _safe_artifact_slug(head_sha[:16])
 
-    repo_dir = _ensure_contained_segment(resolved_root, repo_slug, resolved_root=resolved_root)
-    if not repo_dir.exists():
+    repo_dirs = _matching_repo_dirs(resolved_root, repo_slug)
+    if not repo_dirs:
         return {
             "schema": MCP_VERDICT_SCHEMA,
             "found": False,
@@ -311,24 +337,23 @@ def audit_verdict_get(
             "head_sha": head_sha,
             "lane": canonical_lane,
         }
-    if not repo_dir.is_dir():
-        raise VerdictLookupError("PATH_CONTAINMENT", "invalid repository cache directory")
 
-    pr_dir = _ensure_contained_segment(repo_dir, pr_segment, resolved_root=resolved_root)
-    if not pr_dir.exists():
-        return {
-            "schema": MCP_VERDICT_SCHEMA,
-            "found": False,
-            "repo": repo,
-            "pr": pr,
-            "head_sha": head_sha,
-            "lane": canonical_lane,
-        }
-    if not pr_dir.is_dir():
-        raise VerdictLookupError("PATH_CONTAINMENT", "invalid pull request cache directory")
+    head_dirs: list[Path] = []
+    for repo_dir in repo_dirs:
+        pr_dir = _ensure_contained_segment(repo_dir, pr_segment, resolved_root=resolved_root)
+        if not pr_dir.exists():
+            continue
+        if not pr_dir.is_dir():
+            raise VerdictLookupError("PATH_CONTAINMENT", "invalid pull request cache directory")
 
-    head_dir = _ensure_contained_segment(pr_dir, head_slug, resolved_root=resolved_root)
-    if not head_dir.exists():
+        head_dir = _ensure_contained_segment(pr_dir, head_slug, resolved_root=resolved_root)
+        if not head_dir.exists():
+            continue
+        if not head_dir.is_dir():
+            raise VerdictLookupError("PATH_CONTAINMENT", "invalid head cache directory")
+        head_dirs.append(head_dir)
+
+    if not head_dirs:
         return {
             "schema": MCP_VERDICT_SCHEMA,
             "found": False,
@@ -337,23 +362,24 @@ def audit_verdict_get(
             "head_sha": head_sha,
             "lane": canonical_lane,
         }
-    if not head_dir.is_dir():
-        raise VerdictLookupError("PATH_CONTAINMENT", "invalid head cache directory")
 
     lane_tokens = tuple(f"-{_safe_artifact_slug(lane_id)}-" for lane_id in accepted_lane_ids)
-    try:
-        all_json_entries = sorted(
-            (entry for entry in head_dir.iterdir() if entry.name.endswith(".json")),
-            key=lambda p: p.name,
-            reverse=True,
-        )
-    except OSError:
-        raise VerdictLookupError("INVALID_ARTIFACT", "unable to list verdict cache directory") from None
+    all_json_entries: list[tuple[Path, Path]] = []
+    for head_dir in head_dirs:
+        try:
+            for entry in head_dir.iterdir():
+                if entry.name.endswith(".json"):
+                    all_json_entries.append((head_dir, entry))
+        except OSError:
+            raise VerdictLookupError(
+                "INVALID_ARTIFACT", "unable to list verdict cache directory"
+            ) from None
+    all_json_entries.sort(key=lambda item: (item[1].name, str(item[0])), reverse=True)
 
     lane_entries = [
-        entry
-        for entry in all_json_entries
-        if any(token in entry.name for token in lane_tokens)
+        item
+        for item in all_json_entries
+        if any(token in item[1].name for token in lane_tokens)
     ]
     entries = (lane_entries if lane_entries else all_json_entries)[:MAX_SCAN_FILES]
 
@@ -361,7 +387,7 @@ def audit_verdict_get(
     best_payload: dict[str, Any] | None = None
     best_created_at: str = ""
 
-    for entry in entries:
+    for head_dir, entry in entries:
         # Enforce containment and symlink refusal on every candidate file in head_dir.
         _ensure_contained_segment(head_dir, entry.name, resolved_root=resolved_root)
         try:
@@ -370,8 +396,10 @@ def audit_verdict_get(
             if exc.code in {"PATH_CONTAINMENT", "PATH_TRAVERSAL"}:
                 raise
             continue
+        stored_repo = payload.get("repo")
         if (
-            payload.get("repo") != repo
+            not isinstance(stored_repo, str)
+            or stored_repo.casefold() != repo_folded
             or payload.get("pr_number") != pr
             or payload.get("head_sha_start") != head_sha
             or payload.get("head_sha_end") != head_sha

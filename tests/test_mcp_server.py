@@ -717,6 +717,46 @@ class McpProtocolAndCliTests(unittest.TestCase):
             self.assertEqual(bad_code, 1)
             self.assertEqual(json.loads(bad_err.getvalue())["error"], "INVALID_INPUT")
 
+    def test_case_insensitive_repo_matching_and_symlink_containment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "verdicts"
+            root.mkdir()
+            _write_fixture_artifact(
+                root,
+                repo="Owner/Private-Repo",
+                findings=[
+                    {
+                        "finding_id": "F1",
+                        "severity": "P1",
+                        "file": "src/auth.py",
+                        "line": 12,
+                        "title": "Case-insensitive repo lookup works",
+                    }
+                ],
+            )
+            for query_repo in ("owner/private-repo", "OWNER/PRIVATE-REPO", "Owner/Private-Repo"):
+                with self.subTest(query_repo=query_repo):
+                    result = mcp_server.audit_verdict_get(
+                        query_repo, 42, HEAD, "claude", cache_root=root
+                    )
+                    self.assertTrue(result["found"])
+                    self.assertEqual(result["repo"], query_repo)
+                    self.assertEqual(result["verdict"], "BLOCKED")
+                    self.assertEqual(result["findings"][0]["finding_id"], "F1")
+
+        # Mixed-case symlink under cache root must still fail closed with PATH_CONTAINMENT.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "verdicts"
+            root.mkdir()
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (root / "Owner__Private-Repo").symlink_to(outside)
+            with self.assertRaises(mcp_server.VerdictLookupError) as ctx:
+                mcp_server.audit_verdict_get(
+                    "owner/private-repo", 42, HEAD, "claude", cache_root=root
+                )
+            self.assertEqual(ctx.exception.code, "PATH_CONTAINMENT")
+
 
 if __name__ == "__main__":
     unittest.main()
