@@ -523,7 +523,8 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Dedicated external reviewer GitHub App slug(s) trusted for code-mower/audit/<lane> "
-            "check runs/statuses (repeatable or comma-separated; github-actions forbidden; "
+            "check runs via app.slug (repeatable or comma-separated; github-actions forbidden; "
+            "commit statuses require --trusted-audit-creator; "
             f"env: {ENV_TRUSTED_AUDIT_APP_SLUGS})"
         ),
     )
@@ -533,8 +534,8 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Dedicated external reviewer bot login(s) trusted for code-mower/audit/<lane> "
-            "commit statuses (repeatable or comma-separated; github-actions[bot] forbidden; "
-            f"env: {ENV_TRUSTED_AUDIT_CREATORS})"
+            "commit statuses via creator.login (repeatable or comma-separated; "
+            f"github-actions[bot] forbidden; env: {ENV_TRUSTED_AUDIT_CREATORS})"
         ),
     )
     parser.add_argument(
