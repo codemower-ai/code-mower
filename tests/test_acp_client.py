@@ -1196,6 +1196,97 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fake_proc.killed)
         self.assertEqual(fake_proc.returncode, -9)
 
+    async def test_prompt_rejects_unknown_or_closed_session_before_sending_rpc(self) -> None:
+        transcript = self.root / "session_ownership.json"
+        client = AcpClient(
+            _make_descriptor("valid", transcript=transcript),
+            self._binding("reviewer"),
+        )
+        await client.start()
+        try:
+            session_id = await client.new_session()
+            with self.assertRaisesRegex(AcpProtocolError, "Unknown or closed ACP session_id"):
+                await client.prompt("foreign-builder-session", "audit")
+            await client.close_session(session_id)
+            with self.assertRaisesRegex(AcpProtocolError, "Unknown or closed ACP session_id"):
+                await client.prompt(session_id, "audit after close")
+        finally:
+            await client.close()
+
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        self.assertNotIn("session/prompt", recorded["methods"])
+
+    async def test_explicit_permission_deny_never_selects_allow_option(self) -> None:
+        # 1) Deny naming an allow_once option falls back to reject_once.
+        transcript_1 = self.root / "deny_allow_opt.json"
+        client_1 = AcpClient(
+            _make_descriptor("interleaved_permission", transcript=transcript_1),
+            self._binding("reviewer"),
+            permission_policy=lambda _req: AcpPermissionDecision.deny(option_id="allow-once"),
+        )
+        res_1 = await client_1.run_once("review")
+        self.assertEqual(res_1.output_text, "before-perm|during-perm|after-perm:reject-once")
+        rec_1 = json.loads(transcript_1.read_text(encoding="utf-8"))
+        self.assertEqual(
+            rec_1["permission_responses"][0]["result"]["outcome"],
+            {"outcome": "selected", "optionId": "reject-once"},
+        )
+
+        # 2) Deny naming an allow_once option when NO reject option exists falls back to cancelled.
+        transcript_2 = self.root / "deny_allow_only.json"
+        client_2 = AcpClient(
+            _make_descriptor("allow_only_permission", transcript=transcript_2),
+            self._binding("reviewer"),
+            permission_policy=lambda _req: AcpPermissionDecision.deny(option_id="allow-once"),
+        )
+        res_2 = await client_2.run_once("review")
+        self.assertEqual(res_2.stop_reason, "end_turn")
+        rec_2 = json.loads(transcript_2.read_text(encoding="utf-8"))
+        self.assertEqual(
+            rec_2["permission_responses"][0]["result"]["outcome"],
+            {"outcome": "cancelled"},
+        )
+
+        # 3) Approve naming a reject_once option fails closed.
+        transcript_3 = self.root / "approve_reject_opt.json"
+        client_3 = AcpClient(
+            _make_descriptor("interleaved_permission", transcript=transcript_3),
+            self._binding("builder"),
+            permission_policy=lambda _req: AcpPermissionDecision.approve("reject-once"),
+        )
+        with self.assertRaises(AcpPermissionPausedError):
+            await client_3.run_once("build")
+        rec_3 = json.loads(transcript_3.read_text(encoding="utf-8"))
+        self.assertEqual(
+            rec_3["permission_responses"][0]["result"]["outcome"],
+            {"outcome": "cancelled"},
+        )
+
+    async def test_fatal_transport_error_during_update_draining_is_propagated(self) -> None:
+        async def _slow_drain(_ev) -> None:
+            await asyncio.sleep(0.05)
+
+        client = AcpClient(
+            _make_descriptor("malformed_after_prompt_response"),
+            self._binding("builder"),
+        )
+        with self.assertRaises(AcpProtocolError) as ctx:
+            await client.run_once("build", on_update=_slow_drain)
+        self.assertTrue(ctx.exception.uncertain_mutation)
+        self.assertTrue(ctx.exception.reconciliation_required)
+
+    async def test_unrecognized_stop_reason_fails_closed(self) -> None:
+        for role, expected_uncertain in (("reviewer", False), ("builder", True)):
+            with self.subTest(role=role):
+                client = AcpClient(
+                    _make_descriptor("invalid_stop_reason"),
+                    self._binding(role),
+                )
+                with self.assertRaisesRegex(AcpProtocolError, "unsupported stopReason") as ctx:
+                    await client.run_once("work")
+                self.assertEqual(ctx.exception.uncertain_mutation, expected_uncertain)
+                self.assertEqual(ctx.exception.reconciliation_required, expected_uncertain)
+
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
         for mode in ("malformed_json", "invalid_envelope"):
             with self.subTest(mode=mode):

@@ -25,6 +25,7 @@ from .errors import (
 )
 from .models import (
     SUPPORTED_PROTOCOL_VERSIONS,
+    SUPPORTED_STOP_REASONS,
     AcpAgentDescriptor,
     AcpClientLimits,
     AcpPermissionDecision,
@@ -36,6 +37,8 @@ from .models import (
     capability_is_supported,
 )
 from .policy import (
+    ALLOW_OPTION_KINDS,
+    REJECT_OPTION_KINDS,
     PermissionPolicy,
     default_permission_policy,
     find_option_by_id,
@@ -383,6 +386,11 @@ class AcpClient:
             raise AcpTransportError(
                 f"ACP client is non-reusable after incomplete teardown: {self._taint_reason}"
             )
+        if session_id not in self._active_sessions:
+            raise AcpProtocolError(
+                f"Unknown or closed ACP session_id {session_id!r}; "
+                "open a fresh session with new_session() before prompting"
+            )
         if self._prompt_in_flight:
             raise AcpProtocolError(
                 "AcpClient allows only one active prompt() at a time; "
@@ -636,6 +644,10 @@ class AcpClient:
                 )
                 self._mark_reconciliation_if_uncertain(turn, err)
                 raise err
+            if self._transport.fatal_error is not None:
+                fatal = self._transport.fatal_error
+                self._mark_reconciliation_if_uncertain(turn, fatal)
+                raise fatal
             if turn.queue_error is not None:
                 self._mark_reconciliation_if_uncertain(turn, turn.queue_error)
                 raise turn.queue_error
@@ -651,8 +663,14 @@ class AcpClient:
                 self._mark_reconciliation_if_uncertain(turn, err)
                 raise err
             stop_reason = response.get("stopReason")
-            if not isinstance(stop_reason, str) or not stop_reason.strip():
-                err = AcpProtocolError("ACP session/prompt response missing stopReason")
+            if (
+                not isinstance(stop_reason, str)
+                or stop_reason.strip() not in SUPPORTED_STOP_REASONS
+            ):
+                err = AcpProtocolError(
+                    f"ACP session/prompt response has unsupported stopReason={stop_reason!r}; "
+                    f"supported values: {sorted(SUPPORTED_STOP_REASONS)}"
+                )
                 self._mark_reconciliation_if_uncertain(turn, err)
                 raise err
             stop_reason = stop_reason.strip()
@@ -967,10 +985,10 @@ class AcpClient:
 
         if decision.action == "approve":
             matched = find_option_by_id(options, decision.option_id)
-            if matched is None:
-                # Fail closed: never authorize an optionId not offered by the agent.
+            if matched is None or matched.get("kind") not in ALLOW_OPTION_KINDS:
+                # Fail closed: never authorize an optionId that is unknown or not an allow option.
                 turn.pause_error = AcpPermissionPausedError(
-                    f"Permission policy approved unknown optionId {decision.option_id!r}; failing closed",
+                    f"Permission policy approved non-allow or unknown optionId {decision.option_id!r}; failing closed",
                     session_id=session_id,
                     tool_call=tool_call,
                     options=options,
@@ -988,8 +1006,10 @@ class AcpClient:
 
         if decision.action == "deny":
             chosen_id = decision.option_id
-            if chosen_id is not None and find_option_by_id(options, chosen_id) is None:
-                chosen_id = None
+            if chosen_id is not None:
+                matched = find_option_by_id(options, chosen_id)
+                if matched is None or matched.get("kind") not in REJECT_OPTION_KINDS:
+                    chosen_id = None
             if chosen_id is None:
                 chosen_id = find_reject_option_id(options)
             if chosen_id is not None:
@@ -1048,6 +1068,7 @@ class AcpClient:
         try:
             for session_id in list(self._active_sessions):
                 await self.close_session(session_id)
+            self._active_sessions.clear()
         finally:
             if self._transport is not None:
                 await self._transport.close()

@@ -16,6 +16,9 @@ PermissionPolicy = Callable[
     AcpPermissionDecision | Awaitable[AcpPermissionDecision],
 ]
 
+ALLOW_OPTION_KINDS = frozenset({"allow_once", "allow_always"})
+REJECT_OPTION_KINDS = frozenset({"reject_once", "reject_always"})
+
 
 def find_option_by_id(
     options: tuple[dict[str, Any], ...],

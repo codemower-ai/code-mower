@@ -30,6 +30,9 @@ DEFAULT_MAX_RETAINED_PERMISSION_EVENTS = 1000
 VALID_ROLES = frozenset({"builder", "reviewer"})
 VALID_QUEUE_OVERFLOW_POLICIES = frozenset({"fail", "drop_oldest"})
 VALID_PERMISSION_ACTIONS = frozenset({"approve", "deny", "pause_for_owner"})
+SUPPORTED_STOP_REASONS = frozenset(
+    {"end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"}
+)
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

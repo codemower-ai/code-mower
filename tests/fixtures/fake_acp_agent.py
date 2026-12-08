@@ -431,6 +431,52 @@ class FakeAcpAgent:
             self.send_result(req_id, {"stopReason": "end_turn"})
             return
 
+        if self.mode == "allow_only_permission":
+            perm_id, _evt = self.call_client(
+                "session/request_permission",
+                {
+                    "sessionId": session_id,
+                    "toolCall": {
+                        "toolCallId": "tc-allow-only",
+                        "title": "Allow-only mutation",
+                        "kind": "edit",
+                    },
+                    "options": [
+                        {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                    ],
+                },
+            )
+            resp = self.wait_client_response(perm_id, timeout=3.0)
+            self.transcript["permission_responses"].append(resp)
+            self.save_transcript()
+            self.send_result(req_id, {"stopReason": "end_turn"})
+            return
+
+        if self.mode == "malformed_after_prompt_response":
+            for idx in range(3):
+                self.send_update(
+                    session_id,
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"chunk-{idx}|"},
+                    },
+                )
+            self.send_result(req_id, {"stopReason": "end_turn"})
+            time.sleep(0.02)
+            self.send_raw("{malformed json during drain\n")
+            return
+
+        if self.mode == "invalid_stop_reason":
+            self.send_update(
+                session_id,
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "done?"},
+                },
+            )
+            self.send_result(req_id, {"stopReason": "invented_vendor_status"})
+            return
+
         if self.mode == "flood_updates":
             for index in range(self.update_count):
                 self.send_update(

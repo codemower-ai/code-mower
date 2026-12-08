@@ -42,8 +42,11 @@ newline-delimited JSON-RPC 2.0 over `stdio`:
   optional capabilities are reported in `NegotiatedCapabilities.absent_optional`.
 - **Fresh isolated sessions (`session/new`):** Every run opens a new session
   bound to the caller's isolated checkout (`cwd`), role (`builder` or
-  `reviewer`), `job_id`, and 40-character `expected_head_sha`. Reviewer runs
-  never call `session/load` or `session/resume` on a builder conversation.
+  `reviewer`), `job_id`, and 40-character `expected_head_sha`. `prompt()`
+  verifies the `session_id` belongs to an active session opened on that client
+  and validates `stopReason` against the ACP v1 enum (`end_turn`, `max_tokens`,
+  `max_turn_requests`, `refusal`, `cancelled`). Reviewer runs never call
+  `session/load` or `session/resume` on a builder conversation.
 - **Streaming and non-blocking callbacks (`session/prompt`, `session/update`,
   `session/request_permission`):** Each `AcpClient` permits at most one active
   `prompt()` turn at a time (concurrent `prompt()` calls on the same client
