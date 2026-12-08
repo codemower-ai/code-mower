@@ -353,6 +353,7 @@ class ChangedFileMetadata:
     status: str = "modified"
     additions: int = 0
     deletions: int = 0
+    previous_filename: str | None = None
 
 
 def _normalize_changed_file_entry(
@@ -370,11 +371,16 @@ def _normalize_changed_file_entry(
             return None
         additions = entry.get("additions")
         deletions = entry.get("deletions")
+        raw_prev = entry.get("previous_filename")
+        previous_filename = (
+            raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
+        )
         return ChangedFileMetadata(
             filename=filename,
             status=str(entry.get("status") or "modified").strip().lower(),
             additions=additions if type(additions) is int and additions >= 0 else 0,
             deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
+            previous_filename=previous_filename,
         )
     if isinstance(entry, tuple) and len(entry) >= 1:
         filename = str(entry[0] or "").strip()
@@ -383,11 +389,16 @@ def _normalize_changed_file_entry(
         status = str(entry[1] or "modified").strip().lower() if len(entry) > 1 else "modified"
         raw_add = entry[2] if len(entry) > 2 else 0
         raw_del = entry[3] if len(entry) > 3 else 0
+        raw_prev = entry[4] if len(entry) > 4 else None
+        previous_filename = (
+            raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
+        )
         return ChangedFileMetadata(
             filename=filename,
             status=status,
             additions=raw_add if type(raw_add) is int and raw_add >= 0 else 0,
             deletions=raw_del if type(raw_del) is int and raw_del >= 0 else 0,
+            previous_filename=previous_filename,
         )
     return None
 
@@ -439,7 +450,14 @@ def _is_test_file_path(filename: str) -> bool:
 
 
 def _triggers_test_integrity_guard(entry: ChangedFileMetadata) -> bool:
-    if not _is_test_file_path(entry.filename):
+    current_is_test = _is_test_file_path(entry.filename)
+    prev_is_test = bool(
+        entry.previous_filename and _is_test_file_path(entry.previous_filename)
+    )
+    if prev_is_test and not current_is_test:
+        # Renaming a test file out of test paths disables test coverage without owner approval.
+        return True
+    if not current_is_test and not prev_is_test:
         return False
     return entry.status == "removed" or (entry.deletions > 0 and entry.additions == 0)
 
@@ -1272,9 +1290,14 @@ def default_metadata_gate_evaluator(
         if not has_owner_approval:
             protected_hits = sorted(
                 {
-                    entry.filename
+                    path
                     for entry in normalized_files
-                    if _matches_protected_path(entry.filename, protected_path_prefixes)
+                    for path in (
+                        (entry.filename, entry.previous_filename)
+                        if entry.previous_filename
+                        else (entry.filename,)
+                    )
+                    if _matches_protected_path(path, protected_path_prefixes)
                 }
             )
             if protected_hits:
@@ -1291,7 +1314,13 @@ def default_metadata_gate_evaluator(
                 )
             test_integrity_hits = sorted(
                 {
-                    entry.filename
+                    (
+                        entry.previous_filename
+                        if entry.previous_filename
+                        and _is_test_file_path(entry.previous_filename)
+                        and not _is_test_file_path(entry.filename)
+                        else entry.filename
+                    )
                     for entry in normalized_files
                     if _triggers_test_integrity_guard(entry)
                 }
@@ -1502,6 +1531,7 @@ class Reconciler:
         )
         self._head_locks_guard = threading.Lock()
         self._head_locks: dict[tuple[str, str], _RefCountedLock] = {}
+        self._cached_open_pulls_by_repo: dict[str, tuple[Mapping[str, Any], ...]] = {}
         with self._checkpoint_lock:
             self._prune_checkpoint_bounds_locked()
             if self._checkpoint.etags:
@@ -1596,14 +1626,37 @@ class Reconciler:
         """
 
         target_sha = head_sha.lower()
-        if sweep_open_pulls is not None:
-            live_pulls: Sequence[Mapping[str, Any]] = sweep_open_pulls
+        with self._checkpoint_lock:
+            cached_inventory = (
+                tuple(sweep_open_pulls)
+                if sweep_open_pulls is not None
+                else self._cached_open_pulls_by_repo.get(slug)
+            )
+
+        # Always verify peer inventory freshness via conditional ETag GET inside the
+        # coordination lock before evaluating/publishing:
+        # - HTTP 304 Not Modified costs zero GitHub API rate-limit quota and reuses
+        #   cached_inventory without repaginating the repo.
+        # - HTTP 200 OK refreshes cached_inventory immediately whenever any PR was
+        #   created, closed, or retargeted since the sweep started.
+        try:
+            fresh_pulls, not_modified, _ = self._client.list_open_pulls(
+                slug,
+                use_etag=(cached_inventory is not None),
+                update_etag=True,
+            )
+        except (GitHubAPIError, GitHubAppRateLimitError) as exc:
+            status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
+            return [], [f"peer_discovery: HTTP {status_code}"]
+
+        if not_modified and cached_inventory is not None:
+            live_pulls: Sequence[Mapping[str, Any]] = cached_inventory
+            inventory_refreshed = False
         else:
-            try:
-                live_pulls, _, _ = self._client.list_open_pulls(slug, use_etag=False)
-            except (GitHubAPIError, GitHubAppRateLimitError) as exc:
-                status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
-                return [], [f"peer_discovery: HTTP {status_code}"]
+            live_pulls = tuple(fresh_pulls)
+            inventory_refreshed = True
+            with self._checkpoint_lock:
+                self._cached_open_pulls_by_repo[slug] = tuple(live_pulls)
 
         live_open_numbers: list[int] = []
         live_heads: list[tuple[int, str]] = []
@@ -1618,7 +1671,7 @@ class Reconciler:
                 live_heads.append((pr_num, pr_head))
             if pr_num != primary_pr_number and pr_head == target_sha:
                 peer_nums.append(pr_num)
-        if sweep_open_pulls is None:
+        if inventory_refreshed:
             with self._checkpoint_lock:
                 self._replace_repo_open_prs_locked(
                     slug, [*live_open_numbers, primary_pr_number]
@@ -1878,7 +1931,7 @@ class Reconciler:
 
         # Commit-level webhook without PR number (e.g., status/workflow_run): find matching open PRs.
         try:
-            pulls, _, _ = self._client.list_open_pulls(slug, use_etag=False)
+            pulls, _, _ = self._client.list_open_pulls(slug, use_etag=False, update_etag=True)
         except (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError) as exc:
             return [
                 PrReconcileResult(
@@ -1891,6 +1944,8 @@ class Reconciler:
                     owner_action=exc.diagnostic,
                 )
             ]
+        with self._checkpoint_lock:
+            self._cached_open_pulls_by_repo[slug] = tuple(pulls)
 
         results: list[PrReconcileResult] = []
         for pr in pulls:
@@ -1950,12 +2005,17 @@ class Reconciler:
                     continue
                 additions = item.get("additions")
                 deletions = item.get("deletions")
+                raw_prev = item.get("previous_filename")
+                previous_filename = (
+                    raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
+                )
                 parsed_files.append(
                     ChangedFileMetadata(
                         filename=str(item["filename"]),
                         status=str(item.get("status") or "modified").strip().lower(),
                         additions=additions if type(additions) is int and additions >= 0 else 0,
                         deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
+                        previous_filename=previous_filename,
                     )
                 )
             # Fail closed when PR changed_files count is missing/invalid, exceeds GitHub's
@@ -2462,6 +2522,7 @@ class Reconciler:
                             latest_updated = updated_at
                     self._replace_repo_open_prs_locked(slug, target_pr_numbers)
                     sweep_open_pulls = tuple(pulls)
+                    self._cached_open_pulls_by_repo[slug] = sweep_open_pulls
 
             pr_results: list[PrReconcileResult] = []
             halted_diag: OwnerActionDiagnostic | None = None

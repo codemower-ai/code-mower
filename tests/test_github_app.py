@@ -3521,13 +3521,16 @@ class ReconciliationFixturesTests(unittest.TestCase):
             reconciler = self._make_reconciler(server, profile_name="active")
             if reverse_order:
                 orig_list = reconciler.client.list_open_pulls
-                reconciler.client.list_open_pulls = (  # type: ignore[method-assign]
-                    lambda repo, _orig=orig_list, **kw: (
-                        list(reversed(_orig(repo, **kw)[0])),
-                        False,
-                        'W/"rev"',
-                    )
-                )
+
+                def _reversed_list(
+                    repo: str,
+                    _orig: Any = orig_list,
+                    **kw: Any,
+                ) -> Any:
+                    pulls, not_modified, etag = _orig(repo, **kw)
+                    return list(reversed(pulls)), not_modified, etag
+
+                reconciler.client.list_open_pulls = _reversed_list  # type: ignore[method-assign]
 
             sweep = reconciler.poll_once()
             self.assertFalse(sweep.halted)
@@ -4448,10 +4451,12 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(by_pr[2].status, "shadow_observed")
         self.assertEqual(by_pr[2].verdict.state, "failure")
 
-    def test_poll_once_reuses_sweep_open_pulls_without_repeating_repo_listing_per_pr(self) -> None:
+    def test_poll_once_reuses_sweep_open_pulls_via_304_and_refreshes_on_mid_sweep_peer(
+        self,
+    ) -> None:
         server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
         for num, sha in ((1, SHA_A), (2, SHA_B), (3, SHA_C), (4, SHA_A)):
-            server.set_pr("acme/widget", num, head_sha=sha, labels=("builder:codex",))
+            server.set_pr("acme/widget", num, head_sha=sha, labels=("builder:codex",), etag='W/"s1"')
             server.set_checks(
                 "acme/widget",
                 sha,
@@ -4473,27 +4478,171 @@ class ReconciliationFixturesTests(unittest.TestCase):
             allow_actions_read=False,
             trusted_audit_app_slugs=("dedicated-reviewer-app",),
         )
-        list_calls = {"n": 0}
+        list_outcomes: list[bool] = []  # True == 304 Not Modified, False == 200 OK
         orig_list = reconciler.client.list_open_pulls
 
-        def counting_list(repo: str, **kw: Any) -> Any:
-            list_calls["n"] += 1
-            return orig_list(repo, **kw)
+        def tracking_list(repo: str, **kw: Any) -> Any:
+            pulls, not_modified, etag = orig_list(repo, **kw)
+            list_outcomes.append(not_modified)
+            return pulls, not_modified, etag
 
-        reconciler.client.list_open_pulls = counting_list  # type: ignore[method-assign]
+        reconciler.client.list_open_pulls = tracking_list  # type: ignore[method-assign]
 
-        # Sweep 1 (HTTP 200 with 4 open PRs, including shared-HEAD #1 & #4):
-        # MUST invoke list_open_pulls exactly ONCE (not 1 + 4 = 5 times)!
+        # 1. Sweep 1 (4 open PRs, unchanged ETag): ONLY the initial sweep call returns 200 OK;
+        #    every per-PR conditional peer check gets HTTP 304 Not Modified (zero rate-limit burn)!
         sweep1 = reconciler.poll_once()
         self.assertFalse(sweep1.halted)
         self.assertEqual(len(sweep1.repositories[0].pr_results), 4)
-        self.assertEqual(list_calls["n"], 1)
+        self.assertEqual(list_outcomes.count(False), 1)
+        self.assertEqual(list_outcomes.count(True), 4)
 
-        # Sweep 2 (HTTP 304 Not Modified with cached PR heads):
-        # MUST invoke list_open_pulls exactly ONCE more (total 2)!
-        sweep2 = reconciler.poll_once()
-        self.assertTrue(sweep2.repositories[0].not_modified)
-        self.assertEqual(list_calls["n"], 2)
+        # 2. Mid-sweep creation of a NEW blocked peer PR #5 sharing SHA_A (bumping repo ETag):
+        #    When PR #1 evaluates during Sweep 2, conditional If-None-Match receives HTTP 200 OK,
+        #    refreshes peer inventory inside the coordination lock, discovers PR #5, and publishes
+        #    'failure' instead of stale 'success'!
+        list_outcomes.clear()
+        server2 = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server2.set_pr("acme/widget", 1, head_sha=SHA_A, labels=("builder:codex",), etag='W/"v1"')
+        server2.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 921,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        rec2 = self._make_reconciler(
+            server2,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        orig_get_pr2 = rec2.client.get_pull_request
+        injected = {"done": False}
+
+        def inject_mid_sweep_peer(repo: str, pr_number: int, **kw: Any) -> Any:
+            if pr_number == 1 and not injected["done"]:
+                injected["done"] = True
+                # New blocked peer PR #5 opens on SHA_A right after poll_once() listed PR #1!
+                server2.set_pr(
+                    "acme/widget",
+                    5,
+                    head_sha=SHA_A,
+                    labels=("builder:codex", "claude-audit-blocked"),
+                    etag='W/"v2"',
+                )
+            return orig_get_pr2(repo, pr_number, **kw)
+
+        rec2.client.get_pull_request = inject_mid_sweep_peer  # type: ignore[method-assign]
+        sweep_mid = rec2.poll_once()
+        self.assertFalse(sweep_mid.halted)
+        self.assertEqual(sweep_mid.repositories[0].pr_results[0].verdict.state, "failure")
+        self.assertEqual(server2.statuses[("acme/widget", SHA_A)][0]["state"], "failure")
+
+    def test_renamed_files_preserve_previous_filename_for_protected_and_test_guards(self) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr(
+            "acme/widget",
+            75,
+            head_sha=SHA_A,
+            labels=("builder:codex", "needs-claude-audit"),
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 750,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+            owner_logins=("repo-owner",),
+        )
+
+        # 1. Renaming a protected workflow file out of .github/workflows/ MUST require owner approval!
+        server.files[("acme/widget", 75)] = [
+            {
+                "filename": "notes/ci.yml",
+                "previous_filename": ".github/workflows/ci.yml",
+                "status": "renamed",
+                "additions": 0,
+                "deletions": 0,
+            }
+        ]
+        res_prot_rename = reconciler.reconcile_pr("acme/widget", 75, source="poll")
+        self.assertEqual(res_prot_rename.verdict.state, "pending")
+        self.assertEqual(
+            res_prot_rename.verdict.reasons, ("protected_path_owner_approval_required",)
+        )
+        self.assertIn(".github/workflows/ci.yml", res_prot_rename.verdict.description)
+
+        # 2. Renaming a test file out of tests/ MUST trigger test_integrity_guard_triggered!
+        server.files[("acme/widget", 75)] = [
+            {
+                "filename": "notes/disabled_auth.txt",
+                "previous_filename": "tests/test_auth.py",
+                "status": "renamed",
+                "additions": 0,
+                "deletions": 0,
+            }
+        ]
+        res_test_rename = reconciler.reconcile_pr("acme/widget", 75, source="poll")
+        self.assertEqual(res_test_rename.verdict.state, "failure")
+        self.assertEqual(res_test_rename.verdict.reasons, ("test_integrity_guard_triggered",))
+        self.assertIn("tests/test_auth.py", res_test_rename.verdict.description)
+
+        # 3. Pure rename staying inside tests/ (with no net deletions) passes cleanly!
+        server.files[("acme/widget", 75)] = [
+            {
+                "filename": "tests/test_auth_v2.py",
+                "previous_filename": "tests/test_auth.py",
+                "status": "renamed",
+                "additions": 0,
+                "deletions": 0,
+            }
+        ]
+        res_test_move_ok = reconciler.reconcile_pr("acme/widget", 75, source="poll")
+        self.assertEqual(res_test_move_ok.verdict.state, "success")
+
+        # 4. Exact-HEAD owner APPROVED review unblocks protected-path rename cleanly!
+        server.files[("acme/widget", 75)] = [
+            {
+                "filename": "notes/ci.yml",
+                "previous_filename": ".github/workflows/ci.yml",
+                "status": "renamed",
+                "additions": 0,
+                "deletions": 0,
+            }
+        ]
+        server.reviews[("acme/widget", 75)] = [
+            {
+                "id": 751,
+                "user": {"login": "repo-owner"},
+                "state": "APPROVED",
+                "commit_id": SHA_A,
+                "submitted_at": "2026-12-07T01:00:00Z",
+            }
+        ]
+        res_owner_ok = reconciler.reconcile_pr("acme/widget", 75, source="poll")
+        self.assertEqual(res_owner_ok.verdict.state, "success")
 
     def test_poll_once_force_refreshes_and_clears_stale_etag_consistently(self) -> None:
         server = FakeGitHubServer(profile_name="shadow")
