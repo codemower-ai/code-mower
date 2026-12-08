@@ -21,15 +21,15 @@ universal prompt in [Orchestrator Prompt Pack](orchestrator-prompt-pack.md) so
 it reports the same active command, exact version, posture-specific doctor,
 lanes status, and owner click-list as the primary orchestrator.
 
-## 2. Upgrade The Tool To v1.6.1
+## 2. Upgrade The Tool To v1.6.2
 
 Upgrade the installer that owns the active command before generating or
 comparing setup. Running `setup-drift` under an older release only compares the
 repository with that older release's packaged files.
 
-`v1.6.1` is published on canonical PyPI and the
-[v1.6.1 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.6.1);
-confirm `code-mower==1.6.1` resolves on your selected package index before
+Confirm `v1.6.2` is published on canonical PyPI and the
+[v1.6.2 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.6.2),
+and that `code-mower==1.6.2` resolves on your selected package index before
 running either upgrade block.
 
 For an existing pipx install:
@@ -37,7 +37,7 @@ For an existing pipx install:
 ```bash
 python3.12 --version
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
-PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==1.6.1
+PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==1.6.2
 hash -r
 command -v code-mower
 code-mower --version
@@ -47,14 +47,14 @@ For an existing uv tool install:
 
 ```bash
 uv python install 3.12
-uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==1.6.1
+uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==1.6.2
 hash -r
 command -v code-mower
 code-mower --version
 ```
 
 Run only the block for the installer that should keep owning the command. The
-final line must print `code-mower 1.6.1`, and `command -v` must still identify
+final line must print `code-mower 1.6.2`, and `command -v` must still identify
 that installer. If it does not, resolve the competing pipx/uv/checkout path
 before changing repository files. This is the tool upgrade; the reviewed
 repository setup upgrade follows below.

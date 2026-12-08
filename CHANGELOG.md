@@ -7,7 +7,16 @@ later entries are regular releases.
 
 ## Unreleased
 
-- Support Antigravity as a first-class owner-directed orchestrator:
+## 1.6.2 — workflow, audit, Antigravity orchestrator, and release-binding reliability
+
+Code Mower 1.6.2 consolidates workflow and audit reliability fixes, first-class
+owner-directed Antigravity orchestrator support, doctor and contextual Codex
+audit fixes, hardened release-event candidate binding, and gate/labeler
+rate-limit and concurrency protection. See the
+[release notes](docs/v162-release-notes.md) and the
+[qualification contract](docs/v162-qualification.md).
+
+- Support Antigravity as a first-class owner-directed orchestrator (#1135):
   - Add `antigravity` to guided private context hosts/recipients (`context_delivery`,
     `context_prepare`, `context_guided`, `context_command`).
   - Support explicit `role_policy.<product>.<role>.owner_override: true` (reported
@@ -24,14 +33,38 @@ later entries are regular releases.
   - Add `antigravity` to `builder_identity` (labels, branch prefixes, trailers),
     set `Participant("antigravity").builder_lane = "antigravity"`, and update
     canonical provider/session/qualification documentation.
-- Default the generated gate-health workflow to an hourly schedule
-  (`owner_surface.gate_health_cron: "7 * * * *"`) instead of every 15 minutes.
+- Default the generated gate-health workflow to an hourly schedule (#1128,
+  `owner_surface.gate_health_cron: "7 * * * *"`) instead of every 15 minutes.
   On private repositories each run bills a full hosted minute, so the old
   default spent about 2,900 Actions minutes a month per repository. Repos that
   set `gate_health_cron` keep their value; set `"*/15 * * * *"` to restore
   faster alerting. Each run judges the state at that moment, so on the hourly
   default a stall that runs past its threshold but clears before the next run
   raises no alert.
+- Harden local audit publication and gate workflows: scope
+  `local-audit-publication.yml` concurrency per artifact digest (#1130/#1138),
+  paginate remaining PR label reads in `code-mower-gate` (#1131/#1140),
+  dispatch local review after `clear-stale` requeue (#1132/#1139), recompute
+  gate and audit labels on `CODE_MOWER_DECISION` comments (#1133/#1137), and
+  dispatch gate recomputation from an `always()` finalizer (#1134/#1141).
+- Eliminate gate and labeler GitHub REST rate-limit amplification (#1153/#1154):
+  short-circuit stale-SHA, wrong-PR, and untrusted comments before API lookups,
+  cache per-pass lookups via `GitHubActionsAttestationCache` with a fresh final
+  reconciliation cache and superseding current-head protection, and isolate
+  `code-mower-gate.yml` job concurrency across disjoint head- and
+  type-namespaced groups.
+- Pass repository configuration to `lane_transport()` in `doctor` checks
+  (#1136/#1145), annotate 1-based diff line numbers in contextual
+  `codex exec -` reviews (#1142/#1147), and close `urllib.error.HTTPError`
+  responses in `github_request()` to eliminate Python 3.14 `ResourceWarning`
+  leaks (#1150).
+- Derive release-event candidate runs from the exact validated release commit
+  SHA via paginated `scripts/release_candidate.py resolve-run` (verifying
+  `total_count` pagination completeness and remote tag peel) instead of reading
+  a mutable cross-release repository variable (#1125/#1148).
+- Accept the `#1096` v1.7 Operator re-scope ADR (#1146) and publish the
+  refreshed v2 strategy synthesis and roadmap (#1126, #1143, #1144, #1149,
+  #1155).
 
 ## 1.6.1 — runner and merge-authorization reliability
 
