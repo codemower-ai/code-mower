@@ -109,6 +109,7 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
     + r"`\s*at\s*`([0-9a-f]{40})`"
 )
 _MAX_PUBLICATION_RUNS_PER_PR = 5
+GITHUB_PULL_FILES_API_CAP = 3000
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
 PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 FAILING_CHECK_CONCLUSIONS = frozenset(
@@ -460,6 +461,7 @@ class PullRequestSnapshot:
     updated_at: str
     default_branch: str = ""
     changed_files: tuple[ChangedFileMetadata | Mapping[str, Any] | tuple[Any, ...] | str, ...] | None = None
+    changed_files_incomplete: bool = False
     check_runs: tuple[Mapping[str, Any], ...] = ()
     commit_statuses: tuple[Mapping[str, Any], ...] = ()
     comments: tuple[Mapping[str, Any], ...] = ()
@@ -1230,10 +1232,22 @@ def default_metadata_gate_evaluator(
         )
 
     # ADR #1146 / #1096 metadata-only policy guardrails before publishing success:
-    # (a) changed-file metadata must be available when required,
+    # (a) changed-file metadata must be available and complete when required,
     # (b) protected-path edits require explicit owner approval,
     # (c) test deletions/emptying trigger the test-integrity guard without owner approval.
-    if require_changed_files and snapshot.changed_files is None:
+    if require_changed_files and (snapshot.changed_files_incomplete or snapshot.changed_files is None):
+        if snapshot.changed_files_incomplete:
+            return GateVerdict(
+                repo=snapshot.repo,
+                pr_number=snapshot.pr_number,
+                head_sha=snapshot.head_sha,
+                state="pending",
+                description=(
+                    f"Policy evidence incomplete: changed-file metadata truncated or count "
+                    f"mismatched for {snapshot.head_sha[:7]}."
+                )[:140],
+                reasons=("changed_file_metadata_incomplete",),
+            )
         return GateVerdict(
             repo=snapshot.repo,
             pr_number=snapshot.pr_number,
@@ -1911,7 +1925,14 @@ class Reconciler:
         commit_statuses = tuple(self._client.list_commit_statuses(slug, head_sha))
 
         changed_files: tuple[ChangedFileMetadata, ...] | None = None
+        changed_files_incomplete = False
         if self._fetch_files_metadata:
+            raw_declared_count = pr_payload.get("changed_files")
+            declared_changed_files = (
+                raw_declared_count
+                if type(raw_declared_count) is int and raw_declared_count >= 0
+                else None
+            )
             raw_files = self._client.list_pull_files_metadata(slug, pr_number)
             parsed_files: list[ChangedFileMetadata] = []
             for item in raw_files:
@@ -1927,7 +1948,17 @@ class Reconciler:
                         deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
                     )
                 )
-            changed_files = tuple(parsed_files)
+            # Fail closed when PR changed_files count is missing/invalid, exceeds GitHub's
+            # 3,000-file API cap, or does not match the fetched changed-file inventory exactly.
+            if (
+                declared_changed_files is None
+                or declared_changed_files > GITHUB_PULL_FILES_API_CAP
+                or len(parsed_files) != declared_changed_files
+            ):
+                changed_files = None
+                changed_files_incomplete = True
+            else:
+                changed_files = tuple(parsed_files)
 
         comments: tuple[Mapping[str, Any], ...] = ()
         if self._fetch_comments_metadata:
@@ -1994,6 +2025,7 @@ class Reconciler:
             updated_at=str(pr_payload.get("updated_at") or ""),
             default_branch=default_branch,
             changed_files=changed_files,
+            changed_files_incomplete=changed_files_incomplete,
             check_runs=check_runs,
             commit_statuses=commit_statuses,
             comments=comments,

@@ -150,15 +150,16 @@ def _sha_or_none(value: Any) -> str | None:
     return None
 
 
-def _first_pr_number(pull_requests: Any) -> int | None:
+def _single_pr_number_or_none(pull_requests: Any) -> int | None:
     if not isinstance(pull_requests, list):
         return None
-    for item in pull_requests:
-        if isinstance(item, Mapping):
-            num = _positive_int_or_none(item.get("number"))
-            if num is not None:
-                return num
-    return None
+    numbers = {
+        num
+        for item in pull_requests
+        if isinstance(item, Mapping)
+        and (num := _positive_int_or_none(item.get("number"))) is not None
+    }
+    return next(iter(numbers)) if len(numbers) == 1 else None
 
 
 def parse_webhook_event(
@@ -227,21 +228,16 @@ def parse_webhook_event(
         issue_obj = payload.get("issue")
         if isinstance(issue_obj, Mapping) and isinstance(issue_obj.get("pull_request"), Mapping):
             pr_number = _positive_int_or_none(issue_obj.get("number"))
-    elif event_type == "check_run":
-        cr_obj = payload.get("check_run")
-        if isinstance(cr_obj, Mapping):
-            head_sha = _sha_or_none(cr_obj.get("head_sha"))
-            pr_number = _first_pr_number(cr_obj.get("pull_requests"))
-    elif event_type == "check_suite":
-        cs_obj = payload.get("check_suite")
-        if isinstance(cs_obj, Mapping):
-            head_sha = _sha_or_none(cs_obj.get("head_sha"))
-            pr_number = _first_pr_number(cs_obj.get("pull_requests"))
-    elif event_type == "workflow_run":
-        wr_obj = payload.get("workflow_run")
-        if isinstance(wr_obj, Mapping):
-            head_sha = _sha_or_none(wr_obj.get("head_sha"))
-            pr_number = _first_pr_number(wr_obj.get("pull_requests"))
+    elif event_type in {"check_run", "check_suite", "workflow_run"}:
+        commit_obj = payload.get(event_type)
+        if isinstance(commit_obj, Mapping):
+            head_sha = _sha_or_none(commit_obj.get("head_sha"))
+            # Route commit-level events through commit-SHA reconciliation (pr_number=None)
+            # so execute_task reconciles ALL open PRs pointing at head_sha instead of only
+            # pull_requests[0]. Fall back to a PR number only when head_sha is absent and
+            # a single unambiguous PR is referenced.
+            if head_sha is None:
+                pr_number = _single_pr_number_or_none(commit_obj.get("pull_requests"))
     elif event_type == "status":
         head_sha = _sha_or_none(payload.get("sha"))
     elif event_type == "installation_repositories":

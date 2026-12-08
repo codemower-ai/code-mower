@@ -2072,7 +2072,10 @@ class FakeGitHubServer:
             pr = self.prs.get((slug, pr_num))
             if pr is None:
                 return _json_response(404, {"message": "Not Found"})
-            return _json_response(200, pr)
+            pr_payload = dict(pr)
+            if "changed_files" not in pr_payload:
+                pr_payload["changed_files"] = len(self.files.get((slug, pr_num), []))
+            return _json_response(200, pr_payload)
 
         if method == "GET" and len(tail) == 3 and tail[0] == "issues" and tail[2] == "comments":
             pr_num = int(tail[1])
@@ -4252,6 +4255,155 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(res_revoked.status, "published")
         self.assertEqual(res_revoked.verdict.state, "pending")
         self.assertEqual(res_revoked.verdict.reasons, ("protected_path_owner_approval_required",))
+
+    def test_changed_file_metadata_completeness_fails_closed_on_truncation_or_mismatch(
+        self,
+    ) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr(
+            "acme/widget",
+            74,
+            head_sha=SHA_A,
+            labels=("builder:codex", "needs-claude-audit"),
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 740,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+
+        # 1. Exact count match (including 0 files when empty) passes cleanly!
+        server.files[("acme/widget", 74)] = []
+        server.prs[("acme/widget", 74)]["changed_files"] = 0
+        res_empty = reconciler.reconcile_pr("acme/widget", 74, source="poll")
+        self.assertEqual(res_empty.verdict.state, "success")
+
+        server.files[("acme/widget", 74)] = [
+            {"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0},
+            {"filename": "src/b.py", "status": "modified", "additions": 2, "deletions": 1},
+        ]
+        server.prs[("acme/widget", 74)]["changed_files"] = 2
+        res_exact = reconciler.reconcile_pr("acme/widget", 74, source="poll")
+        self.assertEqual(res_exact.verdict.state, "success")
+
+        # 2. Declared count exceeds returned files (including >3,000 GitHub cap), missing count,
+        #    or non-int/bool changed_files MUST fail closed to pending!
+        for bad_declared in (3, 3050, None, True, -1, "2"):
+            server.prs[("acme/widget", 74)]["changed_files"] = bad_declared
+            res_incomplete = reconciler.reconcile_pr("acme/widget", 74, source="poll")
+            self.assertEqual(res_incomplete.verdict.state, "pending")
+            self.assertEqual(
+                res_incomplete.verdict.reasons, ("changed_file_metadata_incomplete",)
+            )
+            self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "pending")
+
+    def test_commit_level_webhooks_reconcile_all_matching_open_prs_not_just_first(self) -> None:
+        # Shadow mode with 2 open PRs (#81, #82) and 1 closed PR (#80) all referencing SHA_A.
+        # Even if check_run/check_suite/workflow_run lists closed #80 first or multiple PRs,
+        # routing by head_sha (pr_number=None) MUST reconcile ALL open PRs at SHA_A!
+        server = FakeGitHubServer(profile_name="shadow", allow_actions_read=False)
+        server.set_pr("acme/widget", 80, head_sha=SHA_A, state="closed", labels=("builder:codex",))
+        server.set_pr("acme/widget", 81, head_sha=SHA_A, state="open", labels=("builder:codex",))
+        server.set_pr("acme/widget", 82, head_sha=SHA_A, state="open", labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 810,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="shadow",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+
+        for idx, event_type in enumerate(("check_run", "check_suite", "workflow_run"), start=1):
+            payload_bytes = json.dumps(
+                {
+                    "action": "completed",
+                    "repository": {"id": 101, "full_name": "acme/widget"},
+                    event_type: {
+                        "head_sha": SHA_A,
+                        "pull_requests": [{"number": 80}, {"number": 81}, {"number": 82}],
+                    },
+                }
+            ).encode("utf-8")
+            headers = self._signed_headers(
+                payload_bytes,
+                delivery_id=f"deliv-commit-evt-{idx}",
+                event_type=event_type,
+            )
+            parsed = parse_webhook_event(headers, payload_bytes, secret=WEBHOOK_HMAC_FIXTURE)
+            self.assertIsNone(parsed.pr_number)
+            self.assertEqual(parsed.head_sha, SHA_A)
+
+            outcome = reconciler.handle_webhook(headers, payload_bytes)
+            self.assertEqual(outcome.status, "dispatched")
+            self.assertIsNotNone(outcome.dispatch_receipt)
+            reconciled_prs = sorted(
+                item.pr_number for item in outcome.dispatch_receipt.result
+            )
+            self.assertEqual(reconciled_prs, [81, 82])
+            self.assertTrue(
+                all(item.verdict.state == "success" for item in outcome.dispatch_receipt.result)
+            )
+
+        # Fallback when head_sha is absent: single PR falls back cleanly; ambiguous multi-PR ignored.
+        no_sha_single = json.dumps(
+            {
+                "action": "completed",
+                "repository": {"id": 101, "full_name": "acme/widget"},
+                "check_run": {"pull_requests": [{"number": 81}]},
+            }
+        ).encode("utf-8")
+        ev_single = parse_webhook_event(
+            self._signed_headers(no_sha_single, delivery_id="d-nosha-1", event_type="check_run"),
+            no_sha_single,
+            secret=WEBHOOK_HMAC_FIXTURE,
+        )
+        self.assertEqual(ev_single.pr_number, 81)
+        self.assertIsNone(ev_single.head_sha)
+
+        no_sha_multi = json.dumps(
+            {
+                "action": "completed",
+                "repository": {"id": 101, "full_name": "acme/widget"},
+                "check_run": {"pull_requests": [{"number": 81}, {"number": 82}]},
+            }
+        ).encode("utf-8")
+        ev_multi = parse_webhook_event(
+            self._signed_headers(no_sha_multi, delivery_id="d-nosha-2", event_type="check_run"),
+            no_sha_multi,
+            secret=WEBHOOK_HMAC_FIXTURE,
+        )
+        self.assertIsNone(ev_multi.pr_number)
+        self.assertIsNone(ev_multi.head_sha)
 
     def test_poll_once_force_refreshes_and_clears_stale_etag_consistently(self) -> None:
         server = FakeGitHubServer(profile_name="shadow")
