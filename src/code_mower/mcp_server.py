@@ -408,7 +408,9 @@ def audit_verdict_get(
             "context-bound verdict artifacts require the authorized context path",
         )
 
-    sanitized_findings, total_findings = audit_publication.extract_sanitized_findings(best_payload)
+    sanitized_findings, finding_count, findings_truncated = (
+        audit_publication.extract_sanitized_findings_with_metadata(best_payload)
+    )
     try:
         audit_publication.validate_findings(sanitized_findings)
     except audit_publication.Refused:
@@ -416,14 +418,6 @@ def audit_verdict_get(
             "INVALID_ARTIFACT",
             "sanitized verdict findings failed validation",
         ) from None
-
-    raw_total = best_payload.get("findings_total")
-    artifact_findings_total = (
-        raw_total if type(raw_total) is int and 0 <= raw_total <= audit_publication.MAX_FINDING_LINE else 0
-    )
-    finding_count = max(total_findings, artifact_findings_total, len(sanitized_findings))
-    upstream_truncated = best_payload.get("findings_truncated") is True
-    findings_truncated = upstream_truncated or (len(sanitized_findings) < finding_count)
 
     duration = best_payload.get("duration_seconds")
     return {

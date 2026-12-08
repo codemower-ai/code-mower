@@ -80,6 +80,14 @@ FINDING_LOCATION_LINE_RE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)$")
 AUDIT_FINDINGS_MARKER_RE = re.compile(
     r"<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->"
 )
+FINDING_COUNTS_HEADER_RE = re.compile(
+    r"^\s*Findings:\s*P0=(\d+),\s*P1=(\d+),\s*P2=(\d+),\s*P3=(\d+)\s*$",
+    flags=re.MULTILINE,
+)
+OMITTED_FINDINGS_RE = re.compile(
+    r"^\s*\.\.\.\s*(\d+)\s+additional finding\(s\) omitted\b",
+    flags=re.MULTILINE,
+)
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 LOCAL_PATH_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_.:/-])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+"
@@ -334,21 +342,23 @@ def sanitize_finding_title(raw_title):
 def _extract_marker_findings(body):
     match = AUDIT_FINDINGS_MARKER_RE.search(body)
     if match is None:
-        return []
+        return [], False
     token = match.group(1)
     if not token or len(token) > 64 * 1024:
-        return []
+        return [], False
     padded = token + "=" * (-len(token) % 4)
     try:
         raw = base64.urlsafe_b64decode(padded.encode("ascii"))
         if len(raw) > 64 * 1024:
-            return []
+            return [], False
         payload = decode(raw.decode("utf-8"), 64 * 1024)
     except (ValueError, UnicodeDecodeError, Refused):
-        return []
+        return [], False
     if not isinstance(payload, dict) or not isinstance(payload.get("findings"), list):
-        return []
-    return [item for item in payload["findings"] if isinstance(item, dict)]
+        return [], False
+    items = [item for item in payload["findings"] if isinstance(item, dict)]
+    incomplete = payload.get("complete") is False
+    return items, incomplete
 
 
 def _extract_bullet_findings(body):
@@ -382,9 +392,30 @@ def _extract_bullet_findings(body):
     return items
 
 
-def extract_sanitized_findings(artifact):
-    """Extract and sanitize bounded finding summaries from a local artifact."""
+def _extract_legacy_comment_totals(body, extracted_count):
+    total = extracted_count
+    truncated = False
+    header_match = FINDING_COUNTS_HEADER_RE.search(body)
+    if header_match is not None:
+        header_sum = sum(int(group) for group in header_match.groups())
+        if 0 <= header_sum <= MAX_FINDING_LINE:
+            total = max(total, header_sum)
+            if header_sum > extracted_count:
+                truncated = True
+    omitted_match = OMITTED_FINDINGS_RE.search(body)
+    if omitted_match is not None:
+        omitted = int(omitted_match.group(1))
+        if 0 < omitted <= MAX_FINDING_LINE:
+            total = max(total, min(extracted_count + omitted, MAX_FINDING_LINE))
+            truncated = True
+    return total, truncated
+
+
+def extract_sanitized_findings_with_metadata(artifact):
+    """Extract sanitized findings plus accurate total count and truncation flag."""
     raw_items = []
+    legacy_total = 0
+    legacy_truncated = False
     has_findings_list = isinstance(artifact.get("findings"), list)
     if has_findings_list:
         for item in artifact["findings"]:
@@ -395,7 +426,10 @@ def extract_sanitized_findings(artifact):
     ):
         body = artifact.get("comment_body")
         if isinstance(body, str):
-            raw_items = _extract_marker_findings(body) or _extract_bullet_findings(body)
+            marker_items, marker_incomplete = _extract_marker_findings(body)
+            raw_items = marker_items or _extract_bullet_findings(body)
+            legacy_total, body_truncated = _extract_legacy_comment_totals(body, len(raw_items))
+            legacy_truncated = marker_incomplete or body_truncated
     valid_items = []
     for item in raw_items:
         severity = str(item.get("severity") or "").strip().upper()
@@ -407,7 +441,7 @@ def extract_sanitized_findings(artifact):
     valid_items.sort(key=lambda pair: FINDING_SEVERITY_RANK.get(pair[0], 4))
     sanitized = []
     seen_ids = set()
-    total_valid = len(valid_items)
+    total_valid = max(len(valid_items), legacy_total)
     for idx, (severity, item) in enumerate(valid_items[:MAX_FINDINGS], start=1):
         raw_id = item.get("finding_id")
         if (
@@ -440,6 +474,15 @@ def extract_sanitized_findings(artifact):
     raw_total = artifact.get("findings_total")
     if type(raw_total) is int and 0 <= raw_total <= MAX_FINDING_LINE:
         total_valid = max(total_valid, raw_total)
+    total_valid = max(total_valid, len(sanitized))
+    upstream_truncated = artifact.get("findings_truncated") is True
+    truncated = upstream_truncated or legacy_truncated or (len(sanitized) < total_valid)
+    return sanitized, total_valid, truncated
+
+
+def extract_sanitized_findings(artifact):
+    """Extract and sanitize bounded finding summaries from a local artifact."""
+    sanitized, total_valid, _ = extract_sanitized_findings_with_metadata(artifact)
     return sanitized, total_valid
 
 

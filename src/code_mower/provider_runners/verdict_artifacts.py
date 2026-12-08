@@ -12,7 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..decisions import stable_finding_id
+try:
+    from ..decisions import stable_finding_id
+except ImportError:
+    try:
+        from code_mower.decisions import stable_finding_id
+    except ImportError:  # pragma: no cover - direct script execution fallback
+        from decisions import stable_finding_id  # type: ignore
 from .comments import AUDIT_RUN_TRAILER_RE, bind_actions_run_comment_id
 from .github_pr import edit_pr_comment, post_pr_comment
 

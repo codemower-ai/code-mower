@@ -2789,6 +2789,99 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             self.assertEqual(mcp_res["findings"][0]["severity"], "P0")
             self.assertEqual(mcp_res["findings"][1]["severity"], "P1")
 
+    def test_direct_script_invocation_of_audit_runners_succeeds(self):
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+        for script in ("src/code_mower/claude_audit_pr.py", "src/code_mower/codex_audit_pr.py"):
+            with self.subTest(script=script):
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / script), "--help"],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_legacy_artifact_preserves_complete_false_and_omitted_finding_counts(self):
+        from code_mower import mcp_server
+        from code_mower.decisions import render_audit_findings_marker
+
+        # Legacy 60-finding artifact: 50 rendered in marker with complete=False,
+        # Findings header totaling 60, plus omitted notice for 10 additional findings.
+        rendered_50 = [
+            {
+                "severity": "P1" if idx == 1 else "P3",
+                "title": f"Legacy finding {idx}",
+                "file": f"src/f_{idx}.py",
+                "line": idx,
+            }
+            for idx in range(1, 51)
+        ]
+        marker = render_audit_findings_marker(
+            lane="codex",
+            findings=rendered_50,
+            complete=False,
+        )
+        body = (
+            "## Codex audit (merge-authority lane)\n\n"
+            f"Head SHA: `{HEAD}`\n"
+            "Findings: P0=0, P1=1, P2=0, P3=59\n\n"
+            "Summary:\nLegacy large review.\n\n"
+            "Findings:\n\n"
+            f"{marker}\n\n"
+            "- [P1] Legacy finding 1 -- `src/f_1.py:1`\n\n"
+            "... 10 additional finding(s) omitted from the comment "
+            "to stay within GitHub's comment limits.\n\n"
+            f"{pub.trailer(artifact('codex', verdict='BLOCKED'))}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            head_dir = Path(tmp) / "owner__repo" / "pr-42" / HEAD[:16]
+            head_dir.mkdir(parents=True)
+            legacy_file = head_dir / "20261001T100000Z-codex-audit-blocked.json"
+            legacy_file.write_text(
+                json.dumps(
+                    {
+                        "schema": "code_mower.auditVerdictArtifact.v1",
+                        "lane_id": "codex-audit",
+                        "repo": REPO,
+                        "pr_number": 42,
+                        "head_sha_start": HEAD,
+                        "head_sha_end": HEAD,
+                        "verdict": "BLOCKED",
+                        "trailer": pub.trailer(artifact("codex", verdict="BLOCKED")),
+                        "comment_body": body,
+                        "created_at": "2026-10-01T10:00:00Z",
+                        "posted_comment_url": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = mcp_server.audit_verdict_get(REPO, 42, HEAD, "codex", cache_root=tmp)
+            self.assertTrue(res["found"])
+            self.assertEqual(res["finding_count"], 60)
+            self.assertTrue(res["findings_truncated"])
+            self.assertEqual(len(res["findings"]), pub.MAX_FINDINGS)
+
+        # Even if a legacy marker holds only 3 items with complete=False and no header,
+        # complete=False alone still propagates findings_truncated=True.
+        incomplete_marker = render_audit_findings_marker(
+            lane="claude",
+            findings=[
+                {"severity": "P1", "title": "First", "file": "src/a.py", "line": 1},
+            ],
+            complete=False,
+        )
+        sanitized, total, truncated = pub.extract_sanitized_findings_with_metadata(
+            {
+                "verdict": "BLOCKED",
+                "comment_body": f"## Claude audit (merge-authority lane)\n\n{incomplete_marker}\n",
+            }
+        )
+        self.assertEqual(len(sanitized), 1)
+        self.assertEqual(total, 1)
+        self.assertTrue(truncated)
+
     def test_claude_blocked_artifact_recovers_findings_even_when_findings_field_empty_or_strings(self):
         from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact
 
