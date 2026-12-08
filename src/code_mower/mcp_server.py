@@ -40,7 +40,7 @@ MAX_ARTIFACT_BYTES = 1024 * 1024
 MAX_SCAN_FILES = 200
 
 REPO_SLUG_RE = re.compile(
-    r"^(?P<owner>[A-Za-z0-9][A-Za-z0-9._-]{0,99})/(?P<name>[A-Za-z0-9][A-Za-z0-9._-]{0,99})$"
+    r"^(?P<owner>[A-Za-z0-9][A-Za-z0-9._-]{0,99})/(?P<name>[A-Za-z0-9._-]{1,100})$"
 )
 HEAD_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 

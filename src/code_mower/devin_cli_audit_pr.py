@@ -1155,6 +1155,7 @@ def _write_artifact(
     trailer: str,
     comment_body: str,
     duration_seconds: float,
+    findings: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Optional[Path]:
     return write_audit_verdict_artifact(
         lane_id=lane_id,
@@ -1166,6 +1167,7 @@ def _write_artifact(
         trailer=trailer,
         comment_body=comment_body,
         duration_seconds=duration_seconds,
+        findings=findings,
     )
 
 
@@ -1356,6 +1358,7 @@ def _do_audit_pr(config: AuditConfig) -> AuditResult:
         trailer=trailer,
         comment_body=comment_body,
         duration_seconds=duration,
+        findings=parsed.findings if parsed.verdict in {"PASS", "BLOCKED"} else None,
     )
 
     return AuditResult(

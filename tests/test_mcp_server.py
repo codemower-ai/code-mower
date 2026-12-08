@@ -416,6 +416,7 @@ class AuditVerdictGetLookupTests(unittest.TestCase):
             bad_cases = [
                 # Invalid repo slugs / traversal
                 ("../etc", 42, HEAD, "claude"),
+                ("owner/.", 42, HEAD, "claude"),
                 ("owner/..", 42, HEAD, "claude"),
                 ("owner/repo/extra", 42, HEAD, "claude"),
                 ("owner/a..b", 42, HEAD, "claude"),
@@ -808,6 +809,40 @@ class McpProtocolAndCliTests(unittest.TestCase):
             self.assertTrue(res_after_vanish["found"])
             self.assertEqual(res_after_vanish["verdict"], "BLOCKED")
             self.assertEqual(res_after_vanish["findings"][0]["finding_id"], "F1")
+
+    def test_accepts_dot_prefixed_repo_names_and_rejects_dot_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "verdicts"
+            root.mkdir()
+            _write_fixture_artifact(
+                root,
+                repo="OWNER/.github",
+                findings=[
+                    {
+                        "finding_id": "F1",
+                        "severity": "P2",
+                        "file": "workflows/ci.yml",
+                        "line": 7,
+                        "title": "Dot-prefixed repository name supported",
+                    }
+                ],
+            )
+            for query_repo in ("OWNER/.github", "owner/.github"):
+                with self.subTest(query_repo=query_repo):
+                    res = mcp_server.audit_verdict_get(
+                        query_repo, 42, HEAD, "claude", cache_root=root
+                    )
+                    self.assertTrue(res["found"])
+                    self.assertEqual(res["repo"], query_repo)
+                    self.assertEqual(res["findings"][0]["file"], "workflows/ci.yml")
+
+            for traversal_repo in ("OWNER/.", "OWNER/.."):
+                with self.subTest(traversal_repo=traversal_repo):
+                    with self.assertRaises(mcp_server.VerdictLookupError) as ctx:
+                        mcp_server.audit_verdict_get(
+                            traversal_repo, 42, HEAD, "claude", cache_root=root
+                        )
+                    self.assertEqual(ctx.exception.code, "PATH_TRAVERSAL")
 
 
 if __name__ == "__main__":
