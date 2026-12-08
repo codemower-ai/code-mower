@@ -209,7 +209,7 @@ def inspect(dist: Path):
         # inventory. A mixed marker (Python/platform OR extra) can install by
         # default and must not accidentally hide an added Slack dependency.
         base_deps = [dep for dep in deps if not re.fullmatch(
-            r"extra\s*==\s*['\"](?:coworker|test)['\"]", dep.partition(";")[2].strip())]
+            r"extra\s*==\s*['\"](?:coworker|github-app|test)['\"]", dep.partition(";")[2].strip())]
         require(sorted(dep.lower().split(">=")[0] for dep in base_deps) == ["packaging", "pyyaml"],
                 "unexpected base dependencies")
         for module in MODULES:

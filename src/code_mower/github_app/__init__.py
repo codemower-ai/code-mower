@@ -57,6 +57,8 @@ from .profiles import (
     validate_granted_permissions,
 )
 from .reconciler import (
+    AUDIT_STATUS_PREFIX,
+    DEFAULT_TRUSTED_AUDIT_AUTHORS,
     DeliveryDeduplicator,
     EvaluationCoordinator,
     GateVerdict,
@@ -68,6 +70,7 @@ from .reconciler import (
     RepoPollResult,
     WebhookHandleResult,
     default_metadata_gate_evaluator,
+    extract_exact_head_audit_verdicts,
 )
 from .webhook import (
     MAX_WEBHOOK_BYTES,
@@ -80,10 +83,12 @@ from .webhook import (
 )
 
 __all__ = [
+    "AUDIT_STATUS_PREFIX",
     "DB_FREE_POST_BOUNDED_STATUS_ADDENDUM",
     "DEFAULT_API_BASE_URL",
     "DEFAULT_JWT_TTL_SECONDS",
     "DEFAULT_REFRESH_SKEW_SECONDS",
+    "DEFAULT_TRUSTED_AUDIT_AUTHORS",
     "DENIED_OPERATIONS",
     "DispatchReceipt",
     "DeliveryDeduplicator",
@@ -134,6 +139,7 @@ __all__ = [
     "compute_backoff_seconds",
     "compute_webhook_signature",
     "default_metadata_gate_evaluator",
+    "extract_exact_head_audit_verdicts",
     "get_profile",
     "is_rate_limit_response",
     "mint_app_jwt",

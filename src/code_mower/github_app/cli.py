@@ -16,10 +16,12 @@ import json
 import os
 import sys
 import threading
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from .auth import (
     DEFAULT_API_BASE_URL,
@@ -29,8 +31,8 @@ from .auth import (
     RepositoryAllowlist,
     RepositoryNotAllowedError,
 )
-from .client import GitHubAppClient
-from .dispatcher import HttpCallbackTaskDispatcher, TaskDispatcher
+from .client import GitHubAPIError, GitHubAppClient
+from .dispatcher import HttpCallbackTaskDispatcher, TaskDispatcher, TaskDispatchError
 from .profiles import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
     PermissionProfileError,
@@ -127,11 +129,132 @@ def build_config_from_env(
     )
 
 
+def _utc_iso(ts: float) -> str:
+    return (
+        datetime.fromtimestamp(ts, tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+class BackgroundPollStatus:
+    """Thread-safe metadata-only health state for the resident polling loop."""
+
+    def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
+        self._clock = clock or time.time
+        self._lock = threading.Lock()
+        self._last_sweep_status: str = "never_run"
+        self._last_attempt_at: str | None = None
+        self._last_success_at: str | None = None
+        self._last_error_at: str | None = None
+        self._last_error_type: str | None = None
+        self._consecutive_failures: int = 0
+
+    @property
+    def is_degraded(self) -> bool:
+        with self._lock:
+            return self._consecutive_failures > 0
+
+    def record_success(self) -> None:
+        now = _utc_iso(self._clock())
+        with self._lock:
+            self._last_sweep_status = "ok"
+            self._last_attempt_at = now
+            self._last_success_at = now
+            self._last_error_type = None
+            self._consecutive_failures = 0
+
+    def record_halted(self) -> None:
+        now = _utc_iso(self._clock())
+        with self._lock:
+            self._last_sweep_status = "halted"
+            self._last_attempt_at = now
+
+    def record_error(self, error_type: str) -> int:
+        now = _utc_iso(self._clock())
+        cleaned = str(error_type or "UnknownError").strip()[:64]
+        with self._lock:
+            self._last_sweep_status = "error"
+            self._last_attempt_at = now
+            self._last_error_at = now
+            self._last_error_type = cleaned
+            self._consecutive_failures += 1
+            return self._consecutive_failures
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "last_sweep_status": self._last_sweep_status,
+                "last_attempt_at": self._last_attempt_at,
+                "last_success_at": self._last_success_at,
+                "last_error_at": self._last_error_at,
+                "last_error_type": self._last_error_type,
+                "consecutive_failures": self._consecutive_failures,
+            }
+
+
+def run_background_poll_cycle(
+    reconciler: Reconciler,
+    poll_status: BackgroundPollStatus,
+    *,
+    err_stream: TextIO | None = None,
+) -> None:
+    """Execute one background polling sweep and record structured failure status."""
+
+    target_err = err_stream if err_stream is not None else sys.stderr
+    try:
+        report = reconciler.poll_once()
+    except Exception as exc:
+        error_type = type(exc).__name__
+        failures = poll_status.record_error(error_type)
+        print(
+            json.dumps(
+                {
+                    "event": "github_app_poll_error",
+                    "error_type": error_type,
+                    "consecutive_failures": failures,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            file=target_err,
+        )
+        return
+
+    if report.halted:
+        poll_status.record_halted()
+        return
+
+    has_repo_or_pr_error = any(
+        repo.status == "error" or any(pr.status == "error" for pr in repo.pr_results)
+        for repo in report.repositories
+    )
+    if has_repo_or_pr_error:
+        failures = poll_status.record_error("PartialSweepError")
+        print(
+            json.dumps(
+                {
+                    "event": "github_app_poll_partial_error",
+                    "error_type": "PartialSweepError",
+                    "consecutive_failures": failures,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            file=target_err,
+        )
+        return
+
+    poll_status.record_success()
+
+
 def create_webhook_http_server(
     reconciler: Reconciler,
     *,
     host: str = "127.0.0.1",
     port: int = 8080,
+    poll_status: BackgroundPollStatus | None = None,
 ) -> ThreadingHTTPServer:
     """Create a stdlib ThreadingHTTPServer handling ``/healthz`` and ``/webhook``."""
 
@@ -152,17 +275,26 @@ def create_webhook_http_server(
             if self.path == "/healthz":
                 halted = reconciler.client.token_provider.is_halted
                 owner_action = reconciler.client.token_provider.owner_action
-                status = 503 if halted else 200
-                self._send_json(
-                    status,
-                    {
-                        "schema": "code_mower.githubAppHealth.v1",
-                        "status": "halted" if halted else "ok",
-                        "profile": reconciler.client.profile.name,
-                        "allowlist_count": len(reconciler.client.allowlist.repositories),
-                        "owner_action": owner_action.to_dict() if owner_action else None,
-                    },
-                )
+                degraded = poll_status is not None and poll_status.is_degraded
+                if halted:
+                    health_status = "halted"
+                    http_status = 503
+                elif degraded:
+                    health_status = "degraded"
+                    http_status = 503
+                else:
+                    health_status = "ok"
+                    http_status = 200
+                body: dict[str, Any] = {
+                    "schema": "code_mower.githubAppHealth.v1",
+                    "status": health_status,
+                    "profile": reconciler.client.profile.name,
+                    "allowlist_count": len(reconciler.client.allowlist.repositories),
+                    "owner_action": owner_action.to_dict() if owner_action else None,
+                }
+                if poll_status is not None:
+                    body["poll_loop"] = poll_status.to_dict()
+                self._send_json(http_status, body)
                 return
             self._send_json(404, {"error": "not_found"})
 
@@ -189,6 +321,9 @@ def create_webhook_http_server(
                 return
             except WebhookPayloadError as exc:
                 self._send_json(400, {"error": str(exc)})
+                return
+            except (TaskDispatchError, GitHubAPIError):
+                self._send_json(503, {"error": "dispatch_failed"})
                 return
 
             status_code = 503 if result.status == "halted" else 200
@@ -417,14 +552,11 @@ def main(
             return 2
 
         stop_event = threading.Event()
+        poll_status = BackgroundPollStatus()
 
         def _poll_loop() -> None:
             while not stop_event.is_set():
-                try:
-                    active_reconciler.poll_once()
-                except Exception:
-                    # Keep resident loop alive; auth revocations are latched on token_provider.
-                    pass
+                run_background_poll_cycle(active_reconciler, poll_status)
                 stop_event.wait(poll_interval)
 
         poller = threading.Thread(target=_poll_loop, name="github-app-poller", daemon=True)
@@ -434,6 +566,7 @@ def main(
             active_reconciler,
             host=args.host,
             port=args.port,
+            poll_status=poll_status,
         )
         try:
             server.serve_forever()

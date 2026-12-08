@@ -584,9 +584,10 @@ class InstallationTokenProvider:
             )
         elif status_code == 404:
             owner_action = (
-                f"GitHub App installation {self._config.installation_id} was not found "
-                "(HTTP 404 — uninstalled or revoked). Re-install the App on the allowlisted "
-                "repositories, update CODE_MOWER_GITHUB_APP_INSTALLATION_ID, and restart."
+                f"GitHub returned HTTP 404 for installation {self._config.installation_id} "
+                f"at {endpoint} (installation uninstalled/revoked or allowlisted repository "
+                "access removed). Re-verify installation repository access and "
+                "CODE_MOWER_GITHUB_APP_INSTALLATION_ID before resuming."
             )
         else:
             owner_action = (

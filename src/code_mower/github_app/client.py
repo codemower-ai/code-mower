@@ -332,6 +332,7 @@ class GitHubAppClient:
         body: Mapping[str, Any] | None = None,
         use_etag: bool = False,
         accept: str = "application/vnd.github+json",
+        halt_on_not_found: bool = False,
     ) -> GitHubAPIResponse:
         """Issue one authenticated GitHub REST request with boundary enforcement."""
 
@@ -417,7 +418,9 @@ class GitHubAppClient:
                 refreshed_on_401 = True
                 continue
 
-            if raw_response.status in {401, 403}:
+            if raw_response.status in {401, 403} or (
+                halt_on_not_found and raw_response.status == 404
+            ):
                 diagnostic = self._token_provider.record_auth_failure(
                     raw_response.status,
                     endpoint=path,
@@ -495,7 +498,12 @@ class GitHubAppClient:
                 f"{prefix}/pulls?state=open&sort=updated&direction=desc"
                 f"&per_page={per_page}&page={page}"
             )
-            resp = self.request("GET", path, use_etag=(use_etag and page == 1))
+            resp = self.request(
+                "GET",
+                path,
+                use_etag=(use_etag and page == 1),
+                halt_on_not_found=True,
+            )
             if page == 1:
                 first_etag = resp.etag
                 if resp.not_modified:

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -41,7 +42,7 @@ from .auth import (
     RepositoryNotAllowedError,
     normalize_repo_slug,
 )
-from .client import GitHubAppClient, StatusPublishResult
+from .client import GitHubAPIError, GitHubAppClient, StatusPublishResult
 from .dispatcher import (
     DispatchReceipt,
     InlineTaskDispatcher,
@@ -58,6 +59,25 @@ from .webhook import (
 
 DEFAULT_DELIVERY_TTL_SECONDS = 86_400
 DEFAULT_MAX_DELIVERIES = 10_000
+MAX_HEAD_RACE_RETRIES = 3
+AUDIT_STATUS_PREFIX = "code-mower/audit/"
+DEFAULT_TRUSTED_AUDIT_AUTHORS: frozenset[str] = frozenset(
+    {
+        "github-actions[bot]",
+        "codex-audit-bot",
+        "codex-audit-bot[bot]",
+        "claude-audit-bot",
+        "claude-audit-bot[bot]",
+    }
+)
+_AUDIT_LANE_ALIASES: Mapping[str, str] = {
+    "claude-audit": "claude",
+    "devin-cli": "devin",
+    "grok-bot": "cursor",
+}
+_AUDIT_PUBLICATION_RE = re.compile(
+    r"<!--\s*CODE_MOWER_AUDIT_PUBLICATION:\s*(\{.*?\})\s*-->"
+)
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
 FAILING_CHECK_CONCLUSIONS = frozenset(
     {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
@@ -98,7 +118,11 @@ class DeliveryDeduplicator:
             self._seen.popitem(last=False)
 
     def check_and_record(self, delivery_id: str) -> bool:
-        """Return True if ``delivery_id`` was already seen within TTL; else record and return False."""
+        """Return True if ``delivery_id`` was already seen within TTL; else record and return False.
+
+        Preserves strict chronological insertion ordering so ``_evict_expired_locked``
+        always evicts expired delivery IDs accurately on TTL boundary.
+        """
 
         cleaned = str(delivery_id or "").strip()
         if not cleaned:
@@ -107,12 +131,20 @@ class DeliveryDeduplicator:
         with self._lock:
             self._evict_expired_locked(now)
             if cleaned in self._seen:
-                self._seen.move_to_end(cleaned)
                 return True
             self._seen[cleaned] = now
             while len(self._seen) > self._max_entries:
                 self._seen.popitem(last=False)
             return False
+
+    def forget(self, delivery_id: str) -> None:
+        """Remove a delivery ID (used when dispatch fails so retries are not dropped)."""
+
+        cleaned = str(delivery_id or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._seen.pop(cleaned, None)
 
     def __len__(self) -> int:
         with self._lock:
@@ -203,6 +235,7 @@ class ReconciliationCheckpoint:
     last_poll_at: dict[str, str] = field(default_factory=dict)
     last_seen_updated_at: dict[str, str] = field(default_factory=dict)
     pr_heads: dict[str, str] = field(default_factory=dict)
+    open_prs_by_repo: dict[str, list[int]] = field(default_factory=dict)
     last_verdicts: dict[str, dict[str, str]] = field(default_factory=dict)
     path: Path | None = None
 
@@ -213,6 +246,9 @@ class ReconciliationCheckpoint:
             "last_poll_at": dict(sorted(self.last_poll_at.items())),
             "last_seen_updated_at": dict(sorted(self.last_seen_updated_at.items())),
             "pr_heads": dict(sorted(self.pr_heads.items())),
+            "open_prs_by_repo": {
+                k: sorted(set(v)) for k, v in sorted(self.open_prs_by_repo.items())
+            },
             "last_verdicts": dict(sorted(self.last_verdicts.items())),
         }
 
@@ -232,6 +268,16 @@ class ReconciliationCheckpoint:
                     field_name,
                     {str(k): str(v) for k, v in mapping.items() if isinstance(k, str)},
                 )
+        raw_open_prs = raw.get("open_prs_by_repo")
+        if isinstance(raw_open_prs, dict):
+            cleaned_open: dict[str, list[int]] = {}
+            for repo_key, pr_list in raw_open_prs.items():
+                if isinstance(repo_key, str) and isinstance(pr_list, list):
+                    nums = sorted(
+                        {num for num in pr_list if type(num) is int and num > 0}
+                    )
+                    cleaned_open[repo_key] = nums
+            checkpoint.open_prs_by_repo = cleaned_open
         raw_verdicts = raw.get("last_verdicts")
         if isinstance(raw_verdicts, dict):
             cleaned_verdicts: dict[str, dict[str, str]] = {}
@@ -316,16 +362,155 @@ class GateVerdict:
 GateEvaluator = Callable[[PullRequestSnapshot], GateVerdict]
 
 
-def default_metadata_gate_evaluator(snapshot: PullRequestSnapshot) -> GateVerdict:
+def _normalize_audit_lane(raw: str) -> str:
+    cleaned = str(raw or "").strip().lower().replace("_", "-")
+    return _AUDIT_LANE_ALIASES.get(cleaned, cleaned)
+
+
+def _merge_lane_state(existing: str | None, incoming: str) -> str:
+    if existing is None:
+        return incoming
+    # Fail closed on conflicting evidence for the same lane and head SHA.
+    if "blocked" in {existing, incoming}:
+        return "blocked"
+    if "pending" in {existing, incoming}:
+        return "pending"
+    return "pass"
+
+
+def extract_exact_head_audit_verdicts(
+    snapshot: PullRequestSnapshot,
+    *,
+    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
+) -> dict[str, str]:
+    """Extract lane audit verdicts strictly bound to ``snapshot.head_sha``.
+
+    Accepted exact-HEAD evidence sources:
+    1. Commit statuses on ``snapshot.head_sha`` with context ``code-mower/audit/<lane>``
+       (newest status per context wins).
+    2. Check runs on ``snapshot.head_sha`` with name ``code-mower/audit/<lane>``
+       (ignoring any check run whose ``head_sha`` disagrees with ``snapshot.head_sha``).
+    3. Structured ``CODE_MOWER_AUDIT_PUBLICATION`` comment markers from
+       ``trusted_audit_authors`` whose ``pr_number``, ``head_sha_start``, and
+       ``head_sha_end`` all match ``snapshot`` exactly.
+
+    PR labels (``<lane>-audit-done``) are never accepted as exact-HEAD proof.
+    """
+
+    target_sha = snapshot.head_sha.lower()
+    verdicts: dict[str, str] = {}
+
+    # 1. Exact-HEAD commit statuses (newest first per GitHub REST API).
+    seen_audit_status_lanes: set[str] = set()
+    for st in snapshot.commit_statuses:
+        ctx = str(st.get("context") or "").strip()
+        if not ctx.startswith(AUDIT_STATUS_PREFIX):
+            continue
+        lane = _normalize_audit_lane(ctx[len(AUDIT_STATUS_PREFIX) :])
+        if not lane or lane in seen_audit_status_lanes:
+            continue
+        seen_audit_status_lanes.add(lane)
+        state = str(st.get("state") or "").lower()
+        if state == "success":
+            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pass")
+        elif state in {"failure", "error"}:
+            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "blocked")
+        elif state == "pending":
+            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pending")
+
+    # 2. Exact-HEAD check runs (latest per lane by completion/start/id/index).
+    latest_check_by_lane: dict[str, tuple[tuple[str, str, int, int], str]] = {}
+    for index, run in enumerate(snapshot.check_runs):
+        name = str(run.get("name") or "").strip()
+        if not name.startswith(AUDIT_STATUS_PREFIX):
+            continue
+        run_sha = str(run.get("head_sha") or "").strip().lower()
+        if run_sha and run_sha != target_sha:
+            continue
+        lane = _normalize_audit_lane(name[len(AUDIT_STATUS_PREFIX) :])
+        if not lane:
+            continue
+        status = str(run.get("status") or "").lower()
+        conclusion = str(run.get("conclusion") or "").lower()
+        if status in NON_TERMINAL_CHECK_STATUSES:
+            mapped = "pending"
+        elif conclusion == "success":
+            mapped = "pass"
+        elif conclusion in FAILING_CHECK_CONCLUSIONS:
+            mapped = "blocked"
+        else:
+            mapped = "pending"
+        run_id = run.get("id") if type(run.get("id")) is int else 0
+        sort_key = (
+            str(run.get("completed_at") or ""),
+            str(run.get("started_at") or ""),
+            run_id,
+            index,
+        )
+        prev = latest_check_by_lane.get(lane)
+        if prev is None or sort_key >= prev[0]:
+            latest_check_by_lane[lane] = (sort_key, mapped)
+    for lane, (_key, mapped) in latest_check_by_lane.items():
+        verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
+
+    # 3. Trusted CODE_MOWER_AUDIT_PUBLICATION comment markers bound to exact HEAD.
+    trusted_lower = {author.lower() for author in trusted_audit_authors}
+    latest_comment_by_lane: dict[str, tuple[tuple[int, int, int], str]] = {}
+    for index, comment in enumerate(snapshot.comments):
+        author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
+        if not author or author not in trusted_lower:
+            continue
+        body = str(comment.get("body") or "")
+        match = _AUDIT_PUBLICATION_RE.search(body)
+        if not match:
+            continue
+        try:
+            marker = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(marker, dict):
+            continue
+        if marker.get("schema") != "code_mower.auditPublication.v1":
+            continue
+        if marker.get("pr_number") != snapshot.pr_number:
+            continue
+        sha_start = str(marker.get("head_sha_start") or "").strip().lower()
+        sha_end = str(marker.get("head_sha_end") or "").strip().lower()
+        if sha_start != target_sha or sha_end != target_sha:
+            continue
+        lane = _normalize_audit_lane(str(marker.get("lane") or ""))
+        verdict_val = str(marker.get("verdict") or "").strip().upper()
+        if not lane or verdict_val not in {"PASS", "BLOCKED"}:
+            continue
+        created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
+        comment_id = comment.get("id") if type(comment.get("id")) is int else 0
+        sort_key = (created_at, comment_id, index)
+        mapped = "pass" if verdict_val == "PASS" else "blocked"
+        prev = latest_comment_by_lane.get(lane)
+        if prev is None or sort_key >= prev[0]:
+            latest_comment_by_lane[lane] = (sort_key, mapped)
+    for lane, (_key, mapped) in latest_comment_by_lane.items():
+        verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
+
+    return verdicts
+
+
+def default_metadata_gate_evaluator(
+    snapshot: PullRequestSnapshot,
+    *,
+    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
+) -> GateVerdict:
     """Deterministic metadata-only merge-bar evaluator enforcing exact-HEAD and green CI.
 
     Checks (fail-closed):
     - Draft PR -> ``pending``.
-    - Non-gate check runs failing -> ``failure``; non-terminal -> ``pending``.
-    - Any ``*-audit-blocked`` label -> ``failure``.
-    - Independent cross-vendor audit done labels (excluding PR builder lane) ->
-      ``success`` only when required independent review is satisfied; otherwise
-      ``pending`` (fail closed).
+    - Non-gate CI check runs AND latest per-context commit statuses failing ->
+      ``failure``; non-terminal/pending -> ``pending``.
+    - Any ``*-audit-blocked`` label or exact-HEAD blocked verdict -> ``failure``.
+    - Independent cross-vendor exact-HEAD audit PASS evidence bound to
+      ``snapshot.head_sha`` (excluding PR builder lane) -> ``success`` only when
+      all required independent lanes have exact-HEAD PASS evidence; PR labels
+      alone never produce ``success``.
     """
 
     if snapshot.draft:
@@ -340,9 +525,14 @@ def default_metadata_gate_evaluator(snapshot: PullRequestSnapshot) -> GateVerdic
 
     failing_checks: list[str] = []
     pending_checks: list[str] = []
+    target_sha = snapshot.head_sha.lower()
+
     for run in snapshot.check_runs:
-        name = str(run.get("name") or "")
-        if name == GATE_STATUS_CONTEXT:
+        name = str(run.get("name") or "").strip()
+        if name == GATE_STATUS_CONTEXT or name.startswith(AUDIT_STATUS_PREFIX):
+            continue
+        run_sha = str(run.get("head_sha") or "").strip().lower()
+        if run_sha and run_sha != target_sha:
             continue
         status = str(run.get("status") or "").lower()
         conclusion = str(run.get("conclusion") or "").lower()
@@ -351,13 +541,30 @@ def default_metadata_gate_evaluator(snapshot: PullRequestSnapshot) -> GateVerdic
         elif conclusion in FAILING_CHECK_CONCLUSIONS:
             failing_checks.append(name or "check")
 
+    # Evaluate latest status per non-gate CI context in snapshot.commit_statuses.
+    seen_ci_contexts: set[str] = set()
+    for st in snapshot.commit_statuses:
+        ctx = str(st.get("context") or "").strip()
+        if (
+            ctx == GATE_STATUS_CONTEXT
+            or ctx.startswith(AUDIT_STATUS_PREFIX)
+            or ctx in seen_ci_contexts
+        ):
+            continue
+        seen_ci_contexts.add(ctx)
+        state = str(st.get("state") or "").lower()
+        if state in {"failure", "error"}:
+            failing_checks.append(ctx or "status")
+        elif state == "pending":
+            pending_checks.append(ctx or "status")
+
     if failing_checks:
         return GateVerdict(
             repo=snapshot.repo,
             pr_number=snapshot.pr_number,
             head_sha=snapshot.head_sha,
             state="failure",
-            description=f"CI checks failed: {', '.join(sorted(failing_checks)[:3])}",
+            description=f"CI checks failed: {', '.join(sorted(set(failing_checks))[:3])}",
             reasons=("ci_failed",),
         )
     if pending_checks:
@@ -366,45 +573,56 @@ def default_metadata_gate_evaluator(snapshot: PullRequestSnapshot) -> GateVerdic
             pr_number=snapshot.pr_number,
             head_sha=snapshot.head_sha,
             state="pending",
-            description=f"Waiting for CI checks: {', '.join(sorted(pending_checks)[:3])}",
+            description=f"Waiting for CI checks: {', '.join(sorted(set(pending_checks))[:3])}",
             reasons=("ci_pending",),
         )
 
     label_set = set(snapshot.labels)
-    blocked = sorted(label for label in label_set if label.endswith("-audit-blocked"))
-    if blocked:
+    exact_head_verdicts = extract_exact_head_audit_verdicts(
+        snapshot,
+        trusted_audit_authors=trusted_audit_authors,
+    )
+
+    blocked_labels = sorted(label for label in label_set if label.endswith("-audit-blocked"))
+    blocked_head_lanes = sorted(
+        lane for lane, state in exact_head_verdicts.items() if state == "blocked"
+    )
+    if blocked_labels or blocked_head_lanes:
+        details = sorted(set(blocked_labels + [f"{lane}:blocked" for lane in blocked_head_lanes]))
         return GateVerdict(
             repo=snapshot.repo,
             pr_number=snapshot.pr_number,
             head_sha=snapshot.head_sha,
             state="failure",
-            description=f"Audit blocked: {', '.join(blocked)}",
+            description=f"Audit blocked: {', '.join(details[:3])}",
             reasons=("audit_blocked",),
         )
 
     # Identify builder lanes for strict author exclusion.
     builder_lanes = {
-        label.split(":", 1)[1].strip().lower()
+        _normalize_audit_lane(label.split(":", 1)[1])
         for label in label_set
         if label.startswith("builder:") and label.split(":", 1)[1].strip()
     }
     needed_lanes = sorted(
-        label[len("needs-") : -len("-audit")]
-        for label in label_set
-        if label.startswith("needs-") and label.endswith("-audit")
+        {
+            _normalize_audit_lane(label[len("needs-") : -len("-audit")])
+            for label in label_set
+            if label.startswith("needs-") and label.endswith("-audit")
+        }
+        - {""}
     )
-    done_lanes = {
-        label[: -len("-audit-done")]
-        for label in label_set
-        if label.endswith("-audit-done")
+    # Require exact-HEAD PASS evidence; PR labels alone never grant merge authority.
+    exact_head_passed = {
+        lane for lane, state in exact_head_verdicts.items() if state == "pass"
     }
-    independent_done = sorted(lane for lane in done_lanes if lane not in builder_lanes)
+    independent_passed = sorted(lane for lane in exact_head_passed if lane not in builder_lanes)
 
     if needed_lanes:
         missing = [
             lane
             for lane in needed_lanes
-            if lane not in builder_lanes and lane not in done_lanes
+            if lane not in builder_lanes and lane not in exact_head_passed
         ]
         if missing:
             return GateVerdict(
@@ -412,17 +630,22 @@ def default_metadata_gate_evaluator(snapshot: PullRequestSnapshot) -> GateVerdic
                 pr_number=snapshot.pr_number,
                 head_sha=snapshot.head_sha,
                 state="pending",
-                description=f"Waiting for independent audit: {', '.join(missing)}",
+                description=(
+                    f"Waiting for exact-HEAD independent audit ({snapshot.head_sha[:7]}): "
+                    f"{', '.join(missing)}"
+                ),
                 reasons=("audit_pending",),
             )
 
-    if not independent_done:
+    if not independent_passed:
         return GateVerdict(
             repo=snapshot.repo,
             pr_number=snapshot.pr_number,
             head_sha=snapshot.head_sha,
             state="pending",
-            description="Waiting for independent exact-HEAD review verdict.",
+            description=(
+                f"Waiting for exact-HEAD independent review verdict for {snapshot.head_sha[:7]}."
+            ),
             reasons=("independent_review_required",),
         )
 
@@ -431,9 +654,17 @@ def default_metadata_gate_evaluator(snapshot: PullRequestSnapshot) -> GateVerdic
         pr_number=snapshot.pr_number,
         head_sha=snapshot.head_sha,
         state="success",
-        description=f"Independent exact-HEAD gate passed ({', '.join(independent_done)}).",
+        description=f"Independent exact-HEAD gate passed ({', '.join(independent_passed)}).",
         reasons=("gate_passed",),
     )
+
+
+@dataclass(frozen=True)
+class _HeadMoved:
+    """Internal sentinel when a PR head advances between initial read and locked evaluation."""
+
+    head_sha: str
+    repo_id: int | None
 
 
 @dataclass(frozen=True)
@@ -445,13 +676,14 @@ class PrReconcileResult:
     head_sha: str
     source: str
     profile: str
-    status: str  # "published" | "skipped_unchanged" | "shadow_observed" | "pr_closed" | "halted"
+    status: str  # "published" | "skipped_unchanged" | "shadow_observed" | "pr_closed" | "halted" | "error" | "head_moving"
     verdict: GateVerdict | None = None
     publish_result: StatusPublishResult | None = None
     stale_expected_head: bool = False
     evaluation_passes: int = 1
     coalesced: bool = False
     owner_action: OwnerActionDiagnostic | None = None
+    error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -467,6 +699,7 @@ class PrReconcileResult:
             "evaluation_passes": self.evaluation_passes,
             "coalesced": self.coalesced,
             "owner_action": self.owner_action.to_dict() if self.owner_action else None,
+            "error": self.error,
         }
 
 
@@ -501,12 +734,13 @@ class RepoPollResult:
     """Per-repository outcome from a single polling reconciliation sweep."""
 
     repo: str
-    status: str  # "reconciled" | "not_modified" | "halted"
+    status: str  # "reconciled" | "not_modified" | "halted" | "error"
     not_modified: bool
     etag: str | None
     open_pr_count: int
     pr_results: tuple[PrReconcileResult, ...] = ()
     owner_action: OwnerActionDiagnostic | None = None
+    error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -517,6 +751,7 @@ class RepoPollResult:
             "open_pr_count": self.open_pr_count,
             "pr_results": [item.to_dict() for item in self.pr_results],
             "owner_action": self.owner_action.to_dict() if self.owner_action else None,
+            "error": self.error,
         }
 
 
@@ -557,7 +792,7 @@ class Reconciler:
         checkpoint: ReconciliationCheckpoint | None = None,
         clock: Callable[[], float] | None = None,
         fetch_files_metadata: bool = False,
-        fetch_comments_metadata: bool = False,
+        fetch_comments_metadata: bool = True,
     ) -> None:
         self._client = client
         self._webhook_secret = webhook_secret
@@ -691,7 +926,12 @@ class Reconciler:
             delivery_id=event.delivery_id,
             now=self._clock(),
         )
-        receipt = self._dispatcher.dispatch(task)
+        try:
+            receipt = self._dispatcher.dispatch(task)
+        except BaseException:
+            # Do not permanently suppress a failed webhook delivery so retries succeed.
+            self._deduplicator.forget(event.delivery_id)
+            raise
         return WebhookHandleResult(
             status="dispatched",
             delivery_id=event.delivery_id,
@@ -855,6 +1095,7 @@ class Reconciler:
             expected_head_sha and live_head and expected_head_sha.lower() != live_head
         )
         if live_state != "open":
+            self._forget_open_pr(slug, pr_number)
             return PrReconcileResult(
                 repo=slug,
                 pr_number=pr_number,
@@ -865,96 +1106,154 @@ class Reconciler:
                 stale_expected_head=stale_expected,
             )
 
-        coord_key: EvaluationKey = (
-            str(resolved_repo_id) if resolved_repo_id is not None else slug,
-            pr_number,
-            live_head,
-        )
+        self._remember_open_pr(slug, pr_number)
+        locked_head = live_head
+        locked_repo_id = resolved_repo_id
 
-        def _evaluate_fresh_once() -> PrReconcileResult:
-            # Always re-fetch live PR metadata so latched re-runs observe fresh labels/checks.
-            fresh_pr = self._client.get_pull_request(slug, pr_number)
-            if fresh_pr is None or str(fresh_pr.get("state") or "").lower() != "open":
-                return PrReconcileResult(
-                    repo=slug,
-                    pr_number=pr_number,
-                    head_sha=live_head,
-                    source=source,
-                    profile=self._client.profile.name,
-                    status="pr_closed",
-                    stale_expected_head=stale_expected,
+        for _attempt in range(MAX_HEAD_RACE_RETRIES):
+            coord_key: EvaluationKey = (
+                str(locked_repo_id) if locked_repo_id is not None else slug,
+                pr_number,
+                locked_head,
+            )
+            current_locked_head = locked_head
+
+            def _evaluate_fresh_once(
+                expected_lock_head: str = current_locked_head,
+                expected_repo_id: int | None = locked_repo_id,
+                is_stale_expected: bool = stale_expected,
+            ) -> PrReconcileResult | _HeadMoved:
+                # Always re-fetch live PR metadata so latched re-runs observe fresh labels/checks.
+                fresh_pr = self._client.get_pull_request(slug, pr_number)
+                if fresh_pr is None or str(fresh_pr.get("state") or "").lower() != "open":
+                    self._forget_open_pr(slug, pr_number)
+                    return PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_number,
+                        head_sha=expected_lock_head,
+                        source=source,
+                        profile=self._client.profile.name,
+                        status="pr_closed",
+                        stale_expected_head=is_stale_expected,
+                    )
+                fresh_head = str((fresh_pr.get("head") or {}).get("sha") or "").lower()
+                fresh_repo = (fresh_pr.get("base") or {}).get("repo") or {}
+                fresh_repo_id = (
+                    fresh_repo.get("id")
+                    if type(fresh_repo.get("id")) is int and fresh_repo.get("id") > 0
+                    else expected_repo_id
                 )
-            snapshot = self._build_snapshot(slug, fresh_pr)
-            verdict = self._evaluator(snapshot)
-            pr_key = f"{slug}#{pr_number}"
-            self._checkpoint.pr_heads[pr_key] = snapshot.head_sha
-            self._checkpoint.last_verdicts[pr_key] = {
-                "head_sha": verdict.head_sha,
-                "state": verdict.state,
-                "description": verdict.description,
-                "updated_at": _utc_iso(self._clock()),
-            }
+                if fresh_head and fresh_head != expected_lock_head:
+                    # Head advanced between initial fetch and lock acquisition; release
+                    # this stale lock and re-coordinate under the actual snapshot HEAD.
+                    return _HeadMoved(head_sha=fresh_head, repo_id=fresh_repo_id)
 
-            if not self._client.profile.mutations_enabled:
+                snapshot = self._build_snapshot(slug, fresh_pr)
+                verdict = self._evaluator(snapshot)
+                pr_key = f"{slug}#{pr_number}"
+                self._checkpoint.pr_heads[pr_key] = snapshot.head_sha
+                self._checkpoint.last_verdicts[pr_key] = {
+                    "head_sha": verdict.head_sha,
+                    "state": verdict.state,
+                    "description": verdict.description,
+                    "updated_at": _utc_iso(self._clock()),
+                }
+
+                if not self._client.profile.mutations_enabled:
+                    return PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_number,
+                        head_sha=snapshot.head_sha,
+                        source=source,
+                        profile=self._client.profile.name,
+                        status="shadow_observed",
+                        verdict=verdict,
+                        stale_expected_head=is_stale_expected,
+                    )
+
+                pub = self._client.publish_commit_status_idempotent(
+                    slug,
+                    snapshot.head_sha,
+                    state=verdict.state,
+                    description=verdict.description,
+                    context=verdict.context,
+                    target_url=verdict.target_url,
+                )
                 return PrReconcileResult(
                     repo=slug,
                     pr_number=pr_number,
                     head_sha=snapshot.head_sha,
                     source=source,
                     profile=self._client.profile.name,
-                    status="shadow_observed",
+                    status=pub.action,
                     verdict=verdict,
-                    stale_expected_head=stale_expected,
+                    publish_result=pub,
+                    stale_expected_head=is_stale_expected,
                 )
 
-            pub = self._client.publish_commit_status_idempotent(
-                slug,
-                snapshot.head_sha,
-                state=verdict.state,
-                description=verdict.description,
-                context=verdict.context,
-                target_url=verdict.target_url,
-            )
-            return PrReconcileResult(
-                repo=slug,
-                pr_number=pr_number,
-                head_sha=snapshot.head_sha,
-                source=source,
-                profile=self._client.profile.name,
-                status=pub.action,
-                verdict=verdict,
-                publish_result=pub,
-                stale_expected_head=stale_expected,
-            )
+            try:
+                raw_result, passes, coalesced = self._coordinator.run(
+                    coord_key, _evaluate_fresh_once
+                )
+            except (
+                InstallationRevokedError,
+                InstallationPermissionError,
+                MutationsHaltedError,
+            ) as exc:
+                return PrReconcileResult(
+                    repo=slug,
+                    pr_number=pr_number,
+                    head_sha=locked_head,
+                    source=source,
+                    profile=self._client.profile.name,
+                    status="halted",
+                    stale_expected_head=stale_expected,
+                    owner_action=exc.diagnostic,
+                )
 
-        try:
-            raw_result, passes, coalesced = self._coordinator.run(coord_key, _evaluate_fresh_once)
-        except (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError) as exc:
+            if isinstance(raw_result, _HeadMoved):
+                locked_head = raw_result.head_sha
+                locked_repo_id = raw_result.repo_id
+                stale_expected = bool(
+                    expected_head_sha and locked_head and expected_head_sha.lower() != locked_head
+                )
+                continue
+
             return PrReconcileResult(
-                repo=slug,
-                pr_number=pr_number,
-                head_sha=live_head,
-                source=source,
-                profile=self._client.profile.name,
-                status="halted",
-                stale_expected_head=stale_expected,
-                owner_action=exc.diagnostic,
+                repo=raw_result.repo,
+                pr_number=raw_result.pr_number,
+                head_sha=raw_result.head_sha,
+                source=raw_result.source,
+                profile=raw_result.profile,
+                status=raw_result.status,
+                verdict=raw_result.verdict,
+                publish_result=raw_result.publish_result,
+                stale_expected_head=raw_result.stale_expected_head,
+                evaluation_passes=passes,
+                coalesced=coalesced,
+                owner_action=raw_result.owner_action,
             )
 
         return PrReconcileResult(
-            repo=raw_result.repo,
-            pr_number=raw_result.pr_number,
-            head_sha=raw_result.head_sha,
-            source=raw_result.source,
-            profile=raw_result.profile,
-            status=raw_result.status,
-            verdict=raw_result.verdict,
-            publish_result=raw_result.publish_result,
-            stale_expected_head=raw_result.stale_expected_head,
-            evaluation_passes=passes,
-            coalesced=coalesced,
-            owner_action=raw_result.owner_action,
+            repo=slug,
+            pr_number=pr_number,
+            head_sha=locked_head,
+            source=source,
+            profile=self._client.profile.name,
+            status="head_moving",
+            stale_expected_head=stale_expected,
         )
+
+    def _remember_open_pr(self, slug: str, pr_number: int) -> None:
+        known = self._checkpoint.open_prs_by_repo.setdefault(slug, [])
+        if pr_number not in known:
+            known.append(pr_number)
+            known.sort()
+
+    def _forget_open_pr(self, slug: str, pr_number: int) -> None:
+        known = self._checkpoint.open_prs_by_repo.get(slug)
+        if known and pr_number in known:
+            known.remove(pr_number)
 
     def poll_once(
         self,
@@ -1016,32 +1315,57 @@ class Reconciler:
                     )
                 )
                 break
-
-            self._checkpoint.last_poll_at[slug] = _utc_iso(self._clock())
-            if not_modified:
+            except GitHubAPIError as exc:
+                # Isolate transient repo-level API failure so other allowlisted repos continue.
                 repo_results.append(
                     RepoPollResult(
                         repo=slug,
-                        status="not_modified",
-                        not_modified=True,
-                        etag=etag,
+                        status="error",
+                        not_modified=False,
+                        etag=None,
                         open_pr_count=0,
+                        error=f"HTTP {exc.status}",
                     )
                 )
                 continue
 
-            pr_results: list[PrReconcileResult] = []
+            self._checkpoint.last_poll_at[slug] = _utc_iso(self._clock())
             latest_updated = self._checkpoint.last_seen_updated_at.get(slug, "")
+
+            if not_modified:
+                # Even on HTTP 304 for the PR listing, CI checks, commit statuses, and
+                # audit comments on known open PRs may have changed without bumping the
+                # PR list ETag — reconcile every cached open PR so missed webhooks converge.
+                target_pr_numbers = list(self._checkpoint.open_prs_by_repo.get(slug, ()))
+            else:
+                target_pr_numbers = []
+                for pr in pulls:
+                    pr_num = pr.get("number")
+                    if type(pr_num) is not int or pr_num <= 0:
+                        continue
+                    target_pr_numbers.append(pr_num)
+                    updated_at = str(pr.get("updated_at") or "")
+                    if updated_at > latest_updated:
+                        latest_updated = updated_at
+                self._checkpoint.open_prs_by_repo[slug] = sorted(set(target_pr_numbers))
+
+            pr_results: list[PrReconcileResult] = []
             halted_diag: OwnerActionDiagnostic | None = None
 
-            for pr in pulls:
-                pr_num = pr.get("number")
-                if type(pr_num) is not int or pr_num <= 0:
-                    continue
-                updated_at = str(pr.get("updated_at") or "")
-                if updated_at > latest_updated:
-                    latest_updated = updated_at
-                pr_res = self.reconcile_pr(slug, pr_num, source="poll")
+            for pr_num in target_pr_numbers:
+                try:
+                    pr_res = self.reconcile_pr(slug, pr_num, source="poll")
+                except GitHubAPIError as exc:
+                    # Isolate single-PR transient API errors so remaining PRs still converge.
+                    pr_res = PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_num,
+                        head_sha=self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", ""),
+                        source="poll",
+                        profile=self._client.profile.name,
+                        status="error",
+                        error=f"HTTP {exc.status}",
+                    )
                 pr_results.append(pr_res)
                 if pr_res.status == "halted":
                     halted_diag = pr_res.owner_action
@@ -1049,13 +1373,22 @@ class Reconciler:
 
             if latest_updated:
                 self._checkpoint.last_seen_updated_at[slug] = latest_updated
+            active_open_count = len(self._checkpoint.open_prs_by_repo.get(slug, ()))
+            if halted_diag is not None:
+                repo_status = "halted"
+            elif not_modified and not any(
+                item.status in {"published", "error"} for item in pr_results
+            ):
+                repo_status = "not_modified"
+            else:
+                repo_status = "reconciled"
             repo_results.append(
                 RepoPollResult(
                     repo=slug,
-                    status="halted" if halted_diag else "reconciled",
-                    not_modified=False,
+                    status=repo_status,
+                    not_modified=not_modified,
                     etag=etag,
-                    open_pr_count=len(pulls),
+                    open_pr_count=active_open_count,
                     pr_results=tuple(pr_results),
                     owner_action=halted_diag,
                 )
