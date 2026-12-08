@@ -29,7 +29,10 @@ from .auth import (
     GitHubAppAuthError,
     GitHubAppConfig,
     GitHubAppRateLimitError,
+    InstallationPermissionError,
+    InstallationRevokedError,
     InstallationTokenProvider,
+    MutationsHaltedError,
     RepositoryAllowlist,
     RepositoryNotAllowedError,
 )
@@ -366,6 +369,22 @@ def create_webhook_http_server(
                     extra_headers["Retry-After"] = str(retry_after_int)
                     payload["retry_after_seconds"] = retry_after_int
                 self._send_json(503, payload, extra_headers=extra_headers)
+                return
+            except (
+                InstallationRevokedError,
+                InstallationPermissionError,
+                MutationsHaltedError,
+            ) as exc:
+                self._send_json(
+                    503,
+                    {
+                        "status": "halted",
+                        "owner_action": exc.diagnostic.to_dict(),
+                    },
+                )
+                return
+            except GitHubAppAuthError:
+                self._send_json(503, {"error": "auth_unavailable", "retryable": True})
                 return
             except (TaskDispatchError, GitHubAPIError) as exc:
                 extra_headers = {}

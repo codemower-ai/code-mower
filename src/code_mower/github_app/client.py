@@ -16,6 +16,7 @@ Key ADR #1146 / #1101 invariants enforced at the HTTP boundary:
 from __future__ import annotations
 
 import email.utils
+import http.client
 import json
 import re
 import threading
@@ -296,10 +297,18 @@ def _default_api_transport(
             raw = exc.read(MAX_API_RESPONSE_BYTES)
             resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
             return RawHttpResponse(status=int(exc.code), headers=resp_headers, body=raw)
+        except (TimeoutError, OSError, http.client.HTTPException) as read_exc:
+            raise GitHubAPIError(
+                method, url, 504, f"transport read error: {type(read_exc).__name__}"
+            ) from read_exc
         finally:
             exc.close()
     except urllib.error.URLError as exc:
         raise GitHubAPIError(method, url, 503, f"transport error: {exc.reason}") from exc
+    except (TimeoutError, OSError, http.client.HTTPException) as exc:
+        raise GitHubAPIError(
+            method, url, 504, f"transport error: {type(exc).__name__}"
+        ) from exc
 
 
 class GitHubAppClient:

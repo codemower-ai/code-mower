@@ -1357,6 +1357,38 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         self.assertEqual(clock2.sleeps, [])
         self.assertEqual(calls2["n"], 1)
 
+    def test_default_api_transport_normalizes_response_read_timeout_to_504(self) -> None:
+        from unittest.mock import patch
+        from code_mower.github_app.client import _default_api_transport
+
+        for read_exc in (TimeoutError("socket read timed out"), http.client.IncompleteRead(b"")):
+            class _StalledResponse:
+                status = 200
+                headers: dict[str, str] = {}
+
+                def __enter__(self) -> _StalledResponse:
+                    return self
+
+                def __exit__(self, *args: Any) -> None:
+                    return None
+
+                def read(self, _n: int = -1, _err: Exception = read_exc) -> bytes:
+                    raise _err
+
+            with patch(
+                "code_mower.github_app.client.urllib.request.urlopen",
+                return_value=_StalledResponse(),
+            ):
+                with self.assertRaises(GitHubAPIError) as ctx:
+                    _default_api_transport(
+                        "GET",
+                        "https://api.github.com/repos/acme/widget/pulls",
+                        {},
+                        None,
+                        5.0,
+                    )
+            self.assertEqual(ctx.exception.status, 504)
+
 
 class WebhookAndDispatcherTests(unittest.TestCase):
     def test_hmac_sha256_verification_and_metadata_only_parsing(self) -> None:
@@ -4009,6 +4041,88 @@ class CliServerAndPackagingTests(unittest.TestCase):
         self.assertEqual(body_halt["status"], "halted")
         self.assertIsNotNone(body_halt["owner_action"])
         self.assertEqual(len(rec_halt.deduplicator), 0)
+
+    def test_webhook_http_server_returns_503_and_forgets_delivery_on_transient_502_token_exchange(
+        self,
+    ) -> None:
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr("acme/widget", 11, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
+        transient_502 = {"active": True}
+
+        def flapping_502_auth_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            if transient_502["active"]:
+                return _json_response(502, {"message": "Bad Gateway"})
+            return server.auth_transport(method, url, headers, body, timeout)
+
+        config = _make_config(profile_name="active", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config,
+            transport=flapping_502_auth_transport,
+            signer=_dummy_signer,
+            clock=server.clock,
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        http_server = github_app_cli.create_webhook_http_server(
+            reconciler, host="127.0.0.1", port=0
+        )
+        port = http_server.server_address[1]
+        thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            payload = json.dumps(
+                {
+                    "action": "synchronize",
+                    "repository": {"id": 101, "full_name": "acme/widget"},
+                    "pull_request": {"number": 11, "head": {"sha": SHA_A}},
+                }
+            ).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "deliv-token-502-1",
+                "X-Hub-Signature-256": compute_webhook_signature(payload, WEBHOOK_HMAC_FIXTURE),
+            }
+
+            def _post_webhook() -> tuple[int, dict[str, Any]]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("POST", "/webhook", body=payload, headers=headers)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            status1, body1 = _post_webhook()
+            self.assertEqual(status1, 503)
+            self.assertEqual(body1["error"], "auth_unavailable")
+            self.assertTrue(body1["retryable"])
+            self.assertFalse(provider.is_halted)
+            self.assertEqual(len(reconciler.deduplicator), 0)
+
+            transient_502["active"] = False
+            status2, body2 = _post_webhook()
+            self.assertEqual(status2, 200)
+            self.assertEqual(body2["status"], "dispatched")
+            self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":

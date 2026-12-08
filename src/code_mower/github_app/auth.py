@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import email.utils
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -473,10 +474,16 @@ def default_http_transport(
             raw = exc.read(MAX_AUTH_RESPONSE_BYTES)
             resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
             return RawHttpResponse(status=int(exc.code), headers=resp_headers, body=raw)
+        except (TimeoutError, OSError, http.client.HTTPException) as read_exc:
+            raise GitHubAppAuthError(
+                f"GitHub auth transport read error: {type(read_exc).__name__}"
+            ) from read_exc
         finally:
             exc.close()
     except urllib.error.URLError as exc:
         raise GitHubAppAuthError(f"GitHub auth transport error: {exc.reason}") from exc
+    except (TimeoutError, OSError, http.client.HTTPException) as exc:
+        raise GitHubAppAuthError(f"GitHub auth transport error: {type(exc).__name__}") from exc
 
 
 @dataclass(frozen=True, repr=False)
