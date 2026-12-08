@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import threading
@@ -27,11 +28,12 @@ from .auth import (
     DEFAULT_API_BASE_URL,
     GitHubAppAuthError,
     GitHubAppConfig,
+    GitHubAppRateLimitError,
     InstallationTokenProvider,
     RepositoryAllowlist,
     RepositoryNotAllowedError,
 )
-from .client import GitHubAPIError, GitHubAppClient
+from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError
 from .dispatcher import HttpCallbackTaskDispatcher, TaskDispatcher, TaskDispatchError
 from .profiles import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
@@ -270,11 +272,20 @@ def create_webhook_http_server(
             # Metadata-only silence in default server handler; never log raw headers/bodies.
             return
 
-        def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
+        def _send_json(
+            self,
+            status: int,
+            payload: Mapping[str, Any],
+            *,
+            extra_headers: Mapping[str, str] | None = None,
+        ) -> None:
             encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(encoded)))
+            if extra_headers:
+                for header_name, header_val in extra_headers.items():
+                    self.send_header(header_name, header_val)
             self.end_headers()
             self.wfile.write(encoded)
 
@@ -329,8 +340,28 @@ def create_webhook_http_server(
             except WebhookPayloadError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            except (TaskDispatchError, GitHubAPIError):
-                self._send_json(503, {"error": "dispatch_failed"})
+            except GitHubAppRateLimitError as exc:
+                extra_headers: dict[str, str] = {}
+                payload: dict[str, Any] = {
+                    "error": "rate_limited",
+                    "retryable": True,
+                    "upstream_status": exc.http_status,
+                }
+                if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
+                    retry_after_int = max(1, int(math.ceil(exc.retry_after_seconds)))
+                    extra_headers["Retry-After"] = str(retry_after_int)
+                    payload["retry_after_seconds"] = retry_after_int
+                self._send_json(503, payload, extra_headers=extra_headers)
+                return
+            except (TaskDispatchError, GitHubAPIError) as exc:
+                extra_headers = {}
+                payload = {"error": "dispatch_failed", "retryable": True}
+                if isinstance(exc, RateLimitExceededError) and exc.retry_after_seconds > 0:
+                    retry_after_int = max(1, int(math.ceil(exc.retry_after_seconds)))
+                    extra_headers["Retry-After"] = str(retry_after_int)
+                    payload["error"] = "rate_limited"
+                    payload["retry_after_seconds"] = retry_after_int
+                self._send_json(503, payload, extra_headers=extra_headers)
                 return
 
             status_code = 503 if result.status == "halted" else 200

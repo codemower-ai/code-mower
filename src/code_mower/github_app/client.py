@@ -553,13 +553,14 @@ class GitHubAppClient:
                 502,
                 f"open PR listing exceeded max_pages={max_pages} pagination limit",
             )
-        if use_etag and single_page and page1_path and first_etag:
-            self.set_cached_etag(page1_path, first_etag)
-            return items, False, first_etag
-        # Multi-page collections cannot be validated by page 1's ETag alone;
-        # evict any stale single-page ETag so page 2+ changes are never skipped.
-        if page1_path:
-            self.clear_cached_etag(page1_path)
+        if use_etag:
+            if single_page and page1_path and first_etag:
+                self.set_cached_etag(page1_path, first_etag)
+                return items, False, first_etag
+            # Multi-page collections cannot be validated by page 1's ETag alone;
+            # evict any stale single-page ETag so page 2+ changes are never skipped.
+            if page1_path:
+                self.clear_cached_etag(page1_path)
         return items, False, None
 
     def get_pull_request(

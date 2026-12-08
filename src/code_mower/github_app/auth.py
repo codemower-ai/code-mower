@@ -11,6 +11,7 @@ immediately and surface one deduplicated owner-action diagnostic.
 from __future__ import annotations
 
 import base64
+import email.utils
 import hashlib
 import json
 import os
@@ -60,9 +61,16 @@ class GitHubAppAuthError(RuntimeError):
 class GitHubAppRateLimitError(GitHubAppAuthError):
     """Raised when GitHub rate-limits installation token exchange (transient, non-halting)."""
 
-    def __init__(self, message: str, *, http_status: int) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.http_status = http_status
+        self.retry_after_seconds = retry_after_seconds
 
 
 class RepositoryNotAllowedError(GitHubAppAuthError):
@@ -529,6 +537,36 @@ def _is_auth_rate_limit_response(
     return "rate limit" in snippet or "secondary rate limit" in snippet
 
 
+def _parse_auth_retry_after_seconds(
+    headers: Mapping[str, str],
+    *,
+    now: float,
+) -> float | None:
+    """Extract Retry-After (or X-RateLimit-Reset delta) seconds from rate-limit headers."""
+
+    lowered = {str(k).lower(): str(v).strip() for k, v in headers.items()}
+    raw_retry = lowered.get("retry-after")
+    if raw_retry:
+        try:
+            return max(0.0, float(raw_retry))
+        except ValueError:
+            try:
+                parsed = email.utils.parsedate_to_datetime(raw_retry)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return max(0.0, parsed.timestamp() - now)
+            except (TypeError, ValueError):
+                pass
+    if lowered.get("x-ratelimit-remaining") == "0":
+        raw_reset = lowered.get("x-ratelimit-reset")
+        if raw_reset:
+            try:
+                return max(0.0, float(raw_reset) - now)
+            except ValueError:
+                pass
+    return None
+
+
 def _build_owner_action_diagnostic(
     *,
     reason: str,
@@ -761,9 +799,14 @@ class InstallationTokenProvider:
             )
 
             if _is_auth_rate_limit_response(response.status, response.headers, response.body):
+                retry_after = _parse_auth_retry_after_seconds(
+                    response.headers,
+                    now=self._clock(),
+                )
                 raise GitHubAppRateLimitError(
                     f"installation token exchange rate-limited with HTTP {response.status}",
                     http_status=response.status,
+                    retry_after_seconds=retry_after,
                 )
 
             if response.status in {401, 403, 404}:

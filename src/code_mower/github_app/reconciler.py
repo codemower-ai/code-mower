@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .. import audit_publication
 from .auth import (
     GitHubAppRateLimitError,
     InstallationPermissionError,
@@ -76,9 +77,16 @@ _AUDIT_LANE_ALIASES: Mapping[str, str] = {
     "devin-cli": "devin",
     "grok-bot": "cursor",
 }
-_AUDIT_PUBLICATION_RE = re.compile(
-    r"<!--\s*CODE_MOWER_AUDIT_PUBLICATION:\s*(\{.*?\})\s*-->"
+_AUDIT_RUN_MARKER_RE = re.compile(
+    r"<!--\s*CODE_MOWER_AUDIT_RUN:\s*run_id=([1-9][0-9]*)\s+"
+    r"comment_id=([1-9][0-9]*)\s+body_sha256=([0-9a-f]{64})\s*-->"
 )
+_PUBLICATION_WORKFLOW_LINE_RE = re.compile(
+    r"Publication workflow:\s*`"
+    + re.escape(audit_publication.WORKFLOW)
+    + r"`\s*at\s*`([0-9a-f]{40})`"
+)
+_MAX_PUBLICATION_WORKFLOW_SHAS_PER_PR = 5
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
 FAILING_CHECK_CONCLUSIONS = frozenset(
     {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
@@ -328,10 +336,13 @@ class PullRequestSnapshot:
     head_ref: str
     base_ref: str
     updated_at: str
+    default_branch: str = ""
     changed_files: tuple[str, ...] = ()
     check_runs: tuple[Mapping[str, Any], ...] = ()
     commit_statuses: tuple[Mapping[str, Any], ...] = ()
     comments: tuple[Mapping[str, Any], ...] = ()
+    publication_check_runs: tuple[Mapping[str, Any], ...] = ()
+    publication_runs: Mapping[int, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -423,6 +434,178 @@ def _merge_lane_state(existing: str | None, incoming: str) -> str:
     return "pass"
 
 
+def _parse_publication_comment_binding(
+    comment: Mapping[str, Any],
+    *,
+    repo_id: int | None,
+    pr_number: int,
+    head_sha: str,
+) -> tuple[dict[str, Any], int, int, str] | None:
+    """Parse and strictly validate canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comment bindings."""
+
+    body = str(comment.get("body") or "")
+    if audit_publication.MARKER not in body:
+        return None
+    comment_id = comment.get("id")
+    if type(comment_id) is not int or comment_id <= 0:
+        return None
+    if type(repo_id) is not int or repo_id <= 0:
+        return None
+    try:
+        value = audit_publication.metadata(body)
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+        return None
+    target_sha = head_sha.lower()
+    if (
+        value["repository_id"] != repo_id
+        or value["pr_number"] != pr_number
+        or str(value["head_sha_start"]).lower() != target_sha
+        or str(value["head_sha_end"]).lower() != target_sha
+    ):
+        return None
+
+    run_matches = list(_AUDIT_RUN_MARKER_RE.finditer(body))
+    if len(run_matches) != 1:
+        return None
+    run_id = int(run_matches[0].group(1))
+    marker_comment_id = int(run_matches[0].group(2))
+    if marker_comment_id != comment_id:
+        return None
+
+    wf_matches = list(_PUBLICATION_WORKFLOW_LINE_RE.finditer(body))
+    if len(wf_matches) != 1:
+        return None
+    workflow_head_sha = wf_matches[0].group(1).lower()
+
+    try:
+        expected_body = audit_publication.render(
+            value,
+            {"id": run_id, "head_sha": workflow_head_sha},
+            comment_id,
+        )
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+        return None
+    if body != expected_body:
+        return None
+    return value, run_id, comment_id, workflow_head_sha
+
+
+def _check_run_matches_run_id(check_run: Mapping[str, Any], run_id: int) -> bool:
+    raw_run_id = check_run.get("run_id")
+    if type(raw_run_id) is int and raw_run_id == run_id:
+        return True
+    pattern = re.compile(rf"/actions/runs/{run_id}(?:/|$)")
+    for field_name in ("details_url", "html_url"):
+        url = str(check_run.get(field_name) or "")
+        if url and pattern.search(url):
+            return True
+    return False
+
+
+def _check_run_attests_publication(
+    check_run: Mapping[str, Any],
+    *,
+    value: Mapping[str, Any],
+    run_id: int,
+    comment_id: int,
+    workflow_head_sha: str,
+    default_branch: str,
+) -> bool:
+    """Return True iff ``check_run`` is a completed-success receipt matching ``run_id``."""
+
+    expected_receipt = audit_publication.receipt_name(value, comment_id)
+    if str(check_run.get("name") or "") != expected_receipt:
+        return False
+    if str(check_run.get("status") or "").lower() != "completed":
+        return False
+    if str(check_run.get("conclusion") or "").lower() != "success":
+        return False
+    if not _check_run_matches_run_id(check_run, run_id):
+        return False
+
+    cr_sha = str(check_run.get("head_sha") or "").strip().lower()
+    if cr_sha and cr_sha != workflow_head_sha.lower():
+        return False
+
+    app_obj = check_run.get("app")
+    if isinstance(app_obj, Mapping) and app_obj.get("slug") is not None:
+        if str(app_obj.get("slug") or "").strip().lower() != "github-actions":
+            return False
+
+    suite = check_run.get("check_suite")
+    suite_map: Mapping[str, Any] = suite if isinstance(suite, Mapping) else {}
+    wf_name = check_run.get("workflow_name")
+    if wf_name is None:
+        wf_name = suite_map.get("workflow_name")
+    if wf_name is not None and str(wf_name) != audit_publication.WORKFLOW_NAME:
+        return False
+
+    wf_path = check_run.get("workflow_path")
+    if wf_path is None:
+        wf_path = suite_map.get("workflow_path")
+    if wf_path is not None and str(wf_path) != audit_publication.WORKFLOW:
+        return False
+
+    suite_branch = suite_map.get("head_branch")
+    if default_branch and suite_branch is not None and str(suite_branch) != default_branch:
+        return False
+
+    return True
+
+
+def _is_publication_comment_attested(
+    snapshot: PullRequestSnapshot,
+    *,
+    body: str,
+    value: Mapping[str, Any],
+    run_id: int,
+    comment_id: int,
+    workflow_head_sha: str,
+) -> bool:
+    """Verify completed-success publication workflow attestation for a publication comment.
+
+    Mirrors ``audit_publication.attested()`` (fail-closed): a raw comment whose
+    publication workflow failed, is still running, or lacks a matching
+    completed-success receipt job is NEVER accepted as authoritative.
+    """
+
+    if run_id in snapshot.publication_runs:
+        run = snapshot.publication_runs[run_id]
+        if not isinstance(run, Mapping) or run.get("id") != run_id:
+            return False
+        run_repo_name = str((run.get("repository") or {}).get("full_name") or snapshot.repo)
+        if run_repo_name.lower() != snapshot.repo.lower():
+            return False
+        repository = {
+            "id": snapshot.repo_id,
+            "full_name": run_repo_name,
+            "default_branch": snapshot.default_branch,
+        }
+        return bool(
+            audit_publication.attested(
+                body=body,
+                comment_id=comment_id,
+                repo=run_repo_name,
+                issue_number=snapshot.pr_number,
+                head_sha=snapshot.head_sha.lower(),
+                run=dict(run),
+                repository=repository,
+            )
+        )
+
+    for check_run in (*snapshot.check_runs, *snapshot.publication_check_runs):
+        if _check_run_attests_publication(
+            check_run,
+            value=value,
+            run_id=run_id,
+            comment_id=comment_id,
+            workflow_head_sha=workflow_head_sha,
+            default_branch=snapshot.default_branch,
+        ):
+            return True
+    return False
+
+
 def extract_exact_head_audit_verdicts(
     snapshot: PullRequestSnapshot,
     *,
@@ -435,11 +618,13 @@ def extract_exact_head_audit_verdicts(
        (newest status per context wins).
     2. Check runs on ``snapshot.head_sha`` with name ``code-mower/audit/<lane>``
        (ignoring any check run whose ``head_sha`` disagrees with ``snapshot.head_sha``).
-    3. Structured ``CODE_MOWER_AUDIT_PUBLICATION`` comment markers from
-       ``trusted_audit_authors`` whose ``pr_number``, ``head_sha_start``, and
-       ``head_sha_end`` all match ``snapshot`` exactly.
+    3. Canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comments from ``github-actions[bot]``
+       (when present in ``trusted_audit_authors``) whose ``repository_id``, ``pr_number``,
+       ``head_sha_start``, ``head_sha_end``, ``CODE_MOWER_AUDIT_RUN`` body digest, AND
+       completed-success publication workflow receipt attestation all verify.
 
-    PR labels (``<lane>-audit-done``) are never accepted as exact-HEAD proof.
+    PR labels (``<lane>-audit-done``) and unattested comments are never accepted as
+    exact-HEAD proof.
     """
 
     target_sha = snapshot.head_sha.lower()
@@ -505,37 +690,37 @@ def extract_exact_head_audit_verdicts(
     for lane, (_key, mapped) in latest_check_by_lane.items():
         verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
 
-    # 3. Trusted CODE_MOWER_AUDIT_PUBLICATION comment markers bound to exact HEAD.
+    # 3. Attested canonical CODE_MOWER_AUDIT_PUBLICATION comments bound to exact HEAD.
     trusted_lower = {author.lower() for author in trusted_audit_authors}
     latest_comment_by_lane: dict[str, tuple[tuple[int, int, int], str]] = {}
     for index, comment in enumerate(snapshot.comments):
         author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
-        if not author or author not in trusted_lower:
+        if author != "github-actions[bot]" or author not in trusted_lower:
             continue
+        parsed = _parse_publication_comment_binding(
+            comment,
+            repo_id=snapshot.repo_id,
+            pr_number=snapshot.pr_number,
+            head_sha=target_sha,
+        )
+        if parsed is None:
+            continue
+        marker, run_id, comment_id, workflow_head_sha = parsed
         body = str(comment.get("body") or "")
-        match = _AUDIT_PUBLICATION_RE.search(body)
-        if not match:
-            continue
-        try:
-            marker = json.loads(match.group(1))
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(marker, dict):
-            continue
-        if marker.get("schema") != "code_mower.auditPublication.v1":
-            continue
-        if marker.get("pr_number") != snapshot.pr_number:
-            continue
-        sha_start = str(marker.get("head_sha_start") or "").strip().lower()
-        sha_end = str(marker.get("head_sha_end") or "").strip().lower()
-        if sha_start != target_sha or sha_end != target_sha:
+        if not _is_publication_comment_attested(
+            snapshot,
+            body=body,
+            value=marker,
+            run_id=run_id,
+            comment_id=comment_id,
+            workflow_head_sha=workflow_head_sha,
+        ):
             continue
         lane = _normalize_audit_lane(str(marker.get("lane") or ""))
         verdict_val = str(marker.get("verdict") or "").strip().upper()
         if not lane or verdict_val not in {"PASS", "BLOCKED"}:
             continue
         created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
-        comment_id = comment.get("id") if type(comment.get("id")) is int else 0
         sort_key = (created_at, comment_id, index)
         mapped = "pass" if verdict_val == "PASS" else "blocked"
         prev = latest_comment_by_lane.get(lane)
@@ -581,7 +766,11 @@ def default_metadata_gate_evaluator(
 
     for run in snapshot.check_runs:
         name = str(run.get("name") or "").strip()
-        if name == GATE_STATUS_CONTEXT or name.startswith(AUDIT_STATUS_PREFIX):
+        if (
+            name == GATE_STATUS_CONTEXT
+            or name.startswith(AUDIT_STATUS_PREFIX)
+            or audit_publication.RECEIPT.fullmatch(name) is not None
+        ):
             continue
         run_sha = str(run.get("head_sha") or "").strip().lower()
         if run_sha and run_sha != target_sha:
@@ -866,45 +1055,96 @@ class Reconciler:
         self._dispatcher: TaskDispatcher = (
             dispatcher if dispatcher is not None else InlineTaskDispatcher(self.execute_task)
         )
-        self._publish_locks_guard = threading.Lock()
-        self._publish_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._head_locks_guard = threading.Lock()
+        self._head_locks: dict[tuple[str, str], threading.Lock] = {}
         if self._checkpoint.etags:
             self._client.load_etags(self._checkpoint.etags)
 
-    def _head_publish_lock(self, slug: str, head_sha: str) -> threading.Lock:
+    def _head_coordination_lock(self, slug: str, head_sha: str) -> threading.Lock:
+        """Return the single per-(repo, head_sha) lock spanning evaluation and publication."""
+
         key = (slug, head_sha.lower())
-        with self._publish_locks_guard:
-            lock = self._publish_locks.get(key)
+        with self._head_locks_guard:
+            lock = self._head_locks.get(key)
             if lock is None:
                 lock = threading.Lock()
-                self._publish_locks[key] = lock
+                self._head_locks[key] = lock
             return lock
 
-    def _collect_peer_shared_head_verdicts(
+    def _collect_live_shared_head_peer_verdicts(
         self,
         slug: str,
-        pr_number: int,
+        primary_pr_number: int,
         head_sha: str,
-    ) -> list[GateVerdict]:
-        peer_nums = [
-            num
-            for num in list(self._checkpoint.open_prs_by_repo.get(slug, ()))
-            if num != pr_number
-            and self._checkpoint.pr_heads.get(f"{slug}#{num}", "").lower() == head_sha.lower()
-        ]
+    ) -> tuple[list[GateVerdict], list[str]]:
+        """Resolve ALL live open peer PRs sharing ``head_sha`` and evaluate each freshly.
+
+        Never relies solely on previously cached checkpoint entries. Returns
+        ``(peer_verdicts, incomplete_reasons)`` where any non-empty
+        ``incomplete_reasons`` signals that live peer discovery or a peer PR
+        evaluation failed and callers MUST withhold ``success`` (fail closed).
+        """
+
+        target_sha = head_sha.lower()
+        try:
+            live_pulls, _, _ = self._client.list_open_pulls(slug, use_etag=False)
+        except (GitHubAPIError, GitHubAppRateLimitError) as exc:
+            status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
+            return [], [f"peer_discovery: HTTP {status_code}"]
+
+        live_open_numbers: list[int] = []
+        peer_nums: list[int] = []
+        for pr in live_pulls:
+            pr_num = pr.get("number")
+            if type(pr_num) is not int or pr_num <= 0:
+                continue
+            live_open_numbers.append(pr_num)
+            pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
+            if pr_head:
+                self._checkpoint.pr_heads[f"{slug}#{pr_num}"] = pr_head
+            if pr_num != primary_pr_number and pr_head == target_sha:
+                peer_nums.append(pr_num)
+        self._checkpoint.open_prs_by_repo[slug] = sorted(
+            set(live_open_numbers) | {primary_pr_number}
+        )
+
         peer_verdicts: list[GateVerdict] = []
-        for peer_num in peer_nums:
-            peer_pr = self._client.get_pull_request(slug, peer_num)
-            if peer_pr is None or str(peer_pr.get("state") or "").lower() != "open":
+        incomplete_peers: list[str] = []
+        for peer_num in sorted(set(peer_nums)):
+            try:
+                peer_pr = self._client.get_pull_request(slug, peer_num)
+            except (GitHubAPIError, GitHubAppRateLimitError) as exc:
+                status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
+                incomplete_peers.append(f"#{peer_num}: HTTP {status_code}")
+                continue
+            if peer_pr is None:
+                incomplete_peers.append(f"#{peer_num}: missing_snapshot")
+                continue
+            if str(peer_pr.get("state") or "").lower() != "open":
                 self._forget_open_pr(slug, peer_num)
                 continue
-            peer_head = str((peer_pr.get("head") or {}).get("sha") or "").lower()
-            self._checkpoint.pr_heads[f"{slug}#{peer_num}"] = peer_head
-            if peer_head != head_sha.lower():
+            live_peer_head = str((peer_pr.get("head") or {}).get("sha") or "").lower()
+            if not live_peer_head:
+                incomplete_peers.append(f"#{peer_num}: missing_head_sha")
                 continue
-            peer_snapshot = self._build_snapshot(slug, peer_pr)
-            peer_verdicts.append(self._evaluator(peer_snapshot))
-        return peer_verdicts
+            self._checkpoint.pr_heads[f"{slug}#{peer_num}"] = live_peer_head
+            if live_peer_head != target_sha:
+                continue
+            try:
+                peer_snapshot = self._build_snapshot(slug, peer_pr)
+                peer_verdict = self._evaluator(peer_snapshot)
+            except (GitHubAPIError, GitHubAppRateLimitError) as exc:
+                status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
+                incomplete_peers.append(f"#{peer_num}: HTTP {status_code}")
+                continue
+            self._checkpoint.last_verdicts[f"{slug}#{peer_num}"] = {
+                "head_sha": peer_verdict.head_sha,
+                "state": peer_verdict.state,
+                "description": peer_verdict.description,
+                "updated_at": _utc_iso(self._clock()),
+            }
+            peer_verdicts.append(peer_verdict)
+        return peer_verdicts, incomplete_peers
 
     @property
     def client(self) -> GitHubAppClient:
@@ -1103,6 +1343,7 @@ class Reconciler:
         repo_obj = base_obj.get("repo") or {}
         raw_repo_id = repo_obj.get("id")
         repo_id = raw_repo_id if type(raw_repo_id) is int and raw_repo_id > 0 else None
+        default_branch = str(repo_obj.get("default_branch") or "")
         head_sha = str(head_obj.get("sha") or "").lower()
         labels = tuple(
             str(item.get("name") or "")
@@ -1125,6 +1366,36 @@ class Reconciler:
         if self._fetch_comments_metadata:
             comments = tuple(self._client.list_issue_comments(slug, pr_number))
 
+        publication_check_runs_list: list[Mapping[str, Any]] = []
+        if comments and repo_id is not None:
+            seen_wf_shas: set[str] = {head_sha}
+            fetched_wf_count = 0
+            for comment in comments:
+                author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
+                if author != "github-actions[bot]":
+                    continue
+                parsed = _parse_publication_comment_binding(
+                    comment,
+                    repo_id=repo_id,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                )
+                if parsed is None:
+                    continue
+                _, _, _, wf_sha = parsed
+                if wf_sha in seen_wf_shas or fetched_wf_count >= _MAX_PUBLICATION_WORKFLOW_SHAS_PER_PR:
+                    continue
+                seen_wf_shas.add(wf_sha)
+                fetched_wf_count += 1
+                try:
+                    publication_check_runs_list.extend(
+                        self._client.list_check_runs(slug, wf_sha)
+                    )
+                except GitHubAPIError as exc:
+                    if exc.status == 404:
+                        continue
+                    raise
+
         return PullRequestSnapshot(
             repo=slug,
             repo_id=repo_id,
@@ -1137,10 +1408,12 @@ class Reconciler:
             head_ref=str(head_obj.get("ref") or ""),
             base_ref=str(base_obj.get("ref") or ""),
             updated_at=str(pr_payload.get("updated_at") or ""),
+            default_branch=default_branch,
             changed_files=changed_files,
             check_runs=check_runs,
             commit_statuses=commit_statuses,
             comments=comments,
+            publication_check_runs=tuple(publication_check_runs_list),
         )
 
     def reconcile_pr(
@@ -1152,9 +1425,8 @@ class Reconciler:
         expected_head_sha: str | None = None,
         source: str = "poll",
         delivery_id: str | None = None,
-        defer_publish: bool = False,
     ) -> PrReconcileResult:
-        """Deterministically evaluate live PR state under per-head fresh-state latch."""
+        """Deterministically evaluate live PR state under per-head coordination lock."""
 
         del delivery_id  # Used for tracing/dedupe only; never gates live evaluation.
         slug = self._client.allowlist.assert_allowed(repo)
@@ -1223,70 +1495,87 @@ class Reconciler:
                 expected_repo_id: int | None = locked_repo_id,
                 is_stale_expected: bool = stale_expected,
             ) -> PrReconcileResult | _HeadMoved:
-                # Always re-fetch live PR metadata so latched re-runs observe fresh labels/checks.
-                fresh_pr = self._client.get_pull_request(slug, pr_number)
-                if fresh_pr is None or str(fresh_pr.get("state") or "").lower() != "open":
-                    self._forget_open_pr(slug, pr_number)
-                    return PrReconcileResult(
-                        repo=slug,
-                        pr_number=pr_number,
-                        head_sha=expected_lock_head,
-                        source=source,
-                        profile=self._client.profile.name,
-                        status="pr_closed",
-                        stale_expected_head=is_stale_expected,
+                # Hold a SINGLE per-(repo, head_sha) coordination lock continuously across
+                # live PR + peer evaluation AND bounded commit-status publication.
+                with self._head_coordination_lock(slug, expected_lock_head):
+                    fresh_pr = self._client.get_pull_request(slug, pr_number)
+                    if fresh_pr is None or str(fresh_pr.get("state") or "").lower() != "open":
+                        self._forget_open_pr(slug, pr_number)
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=expected_lock_head,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="pr_closed",
+                            stale_expected_head=is_stale_expected,
+                        )
+                    fresh_head = str((fresh_pr.get("head") or {}).get("sha") or "").lower()
+                    fresh_repo = (fresh_pr.get("base") or {}).get("repo") or {}
+                    fresh_repo_id = (
+                        fresh_repo.get("id")
+                        if type(fresh_repo.get("id")) is int and fresh_repo.get("id") > 0
+                        else expected_repo_id
                     )
-                fresh_head = str((fresh_pr.get("head") or {}).get("sha") or "").lower()
-                fresh_repo = (fresh_pr.get("base") or {}).get("repo") or {}
-                fresh_repo_id = (
-                    fresh_repo.get("id")
-                    if type(fresh_repo.get("id")) is int and fresh_repo.get("id") > 0
-                    else expected_repo_id
-                )
-                if fresh_head and fresh_head != expected_lock_head:
-                    # Head advanced between initial fetch and lock acquisition; release
-                    # this stale lock and re-coordinate under the actual snapshot HEAD.
-                    return _HeadMoved(head_sha=fresh_head, repo_id=fresh_repo_id)
+                    if fresh_head and fresh_head != expected_lock_head:
+                        # Head advanced between initial fetch and lock acquisition; release
+                        # this stale lock and re-coordinate under the actual snapshot HEAD.
+                        return _HeadMoved(head_sha=fresh_head, repo_id=fresh_repo_id)
 
-                snapshot = self._build_snapshot(slug, fresh_pr)
-                verdict = self._evaluator(snapshot)
-                pr_key = f"{slug}#{pr_number}"
-                self._checkpoint.pr_heads[pr_key] = snapshot.head_sha
-                self._checkpoint.last_verdicts[pr_key] = {
-                    "head_sha": verdict.head_sha,
-                    "state": verdict.state,
-                    "description": verdict.description,
-                    "updated_at": _utc_iso(self._clock()),
-                }
+                    snapshot = self._build_snapshot(slug, fresh_pr)
+                    verdict = self._evaluator(snapshot)
+                    pr_key = f"{slug}#{pr_number}"
+                    self._checkpoint.pr_heads[pr_key] = snapshot.head_sha
+                    self._checkpoint.last_verdicts[pr_key] = {
+                        "head_sha": verdict.head_sha,
+                        "state": verdict.state,
+                        "description": verdict.description,
+                        "updated_at": _utc_iso(self._clock()),
+                    }
 
-                if not self._client.profile.mutations_enabled:
-                    return PrReconcileResult(
-                        repo=slug,
-                        pr_number=pr_number,
-                        head_sha=snapshot.head_sha,
-                        source=source,
-                        profile=self._client.profile.name,
-                        status="shadow_observed",
-                        verdict=verdict,
-                        stale_expected_head=is_stale_expected,
+                    if not self._client.profile.mutations_enabled:
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=snapshot.head_sha,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="shadow_observed",
+                            verdict=verdict,
+                            stale_expected_head=is_stale_expected,
+                        )
+
+                    peer_verdicts, incomplete_peers = (
+                        self._collect_live_shared_head_peer_verdicts(
+                            slug, pr_number, snapshot.head_sha
+                        )
                     )
+                    if incomplete_peers:
+                        # Fail closed: NEVER publish success from a partial subset of peers.
+                        details = ", ".join(incomplete_peers[:3])
+                        withheld = GateVerdict(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=snapshot.head_sha,
+                            state="error",
+                            description=(
+                                f"Withheld gate status for {snapshot.head_sha[:7]}: "
+                                f"incomplete peer evaluation ({details})"
+                            )[:140],
+                            reasons=("shared_head_peer_incomplete",),
+                        )
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=snapshot.head_sha,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="error",
+                            verdict=withheld,
+                            stale_expected_head=is_stale_expected,
+                            error=f"incomplete shared-HEAD peer evaluation: {details}",
+                        )
 
-                if defer_publish:
-                    return PrReconcileResult(
-                        repo=slug,
-                        pr_number=pr_number,
-                        head_sha=snapshot.head_sha,
-                        source=source,
-                        profile=self._client.profile.name,
-                        status="evaluated",
-                        verdict=verdict,
-                        stale_expected_head=is_stale_expected,
-                    )
-
-                with self._head_publish_lock(slug, snapshot.head_sha):
-                    peer_verdicts = self._collect_peer_shared_head_verdicts(
-                        slug, pr_number, snapshot.head_sha
-                    )
                     effective_verdict = aggregate_shared_head_verdict(
                         [verdict, *peer_verdicts]
                     )
@@ -1298,17 +1587,17 @@ class Reconciler:
                         context=effective_verdict.context,
                         target_url=effective_verdict.target_url,
                     )
-                return PrReconcileResult(
-                    repo=slug,
-                    pr_number=pr_number,
-                    head_sha=snapshot.head_sha,
-                    source=source,
-                    profile=self._client.profile.name,
-                    status=pub.action,
-                    verdict=effective_verdict,
-                    publish_result=pub,
-                    stale_expected_head=is_stale_expected,
-                )
+                    return PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_number,
+                        head_sha=snapshot.head_sha,
+                        source=source,
+                        profile=self._client.profile.name,
+                        status=pub.action,
+                        verdict=effective_verdict,
+                        publish_result=pub,
+                        stale_expected_head=is_stale_expected,
+                    )
 
             try:
                 raw_result, passes, coalesced = self._coordinator.run(
@@ -1351,6 +1640,7 @@ class Reconciler:
                 evaluation_passes=passes,
                 coalesced=coalesced,
                 owner_action=raw_result.owner_action,
+                error=raw_result.error,
             )
 
         return PrReconcileResult(
@@ -1469,14 +1759,12 @@ class Reconciler:
                         latest_updated = updated_at
                 self._checkpoint.open_prs_by_repo[slug] = sorted(set(target_pr_numbers))
 
-            evaluated_results: list[PrReconcileResult] = []
+            pr_results: list[PrReconcileResult] = []
             halted_diag: OwnerActionDiagnostic | None = None
 
             for pr_num in target_pr_numbers:
                 try:
-                    pr_res = self.reconcile_pr(
-                        slug, pr_num, source="poll", defer_publish=True
-                    )
+                    pr_res = self.reconcile_pr(slug, pr_num, source="poll")
                 except (GitHubAPIError, GitHubAppRateLimitError) as exc:
                     # Isolate single-PR transient API errors so remaining PRs still converge.
                     status_code = (
@@ -1491,95 +1779,10 @@ class Reconciler:
                         status="error",
                         error=f"HTTP {status_code}",
                     )
-                evaluated_results.append(pr_res)
+                pr_results.append(pr_res)
                 if pr_res.status == "halted":
                     halted_diag = pr_res.owner_action
                     break
-
-            # Publish commit statuses once per unique head_sha using deterministic
-            # conservative aggregation across any open PRs sharing that commit.
-            pr_results: list[PrReconcileResult] = list(evaluated_results)
-            if halted_diag is None and self._client.profile.mutations_enabled:
-                indices_by_head: dict[str, list[int]] = {}
-                for idx, item in enumerate(evaluated_results):
-                    if item.status == "evaluated" and item.verdict is not None and item.head_sha:
-                        indices_by_head.setdefault(item.head_sha.lower(), []).append(idx)
-
-                for head_sha, idx_list in indices_by_head.items():
-                    group_verdicts = [
-                        evaluated_results[i].verdict
-                        for i in idx_list
-                        if evaluated_results[i].verdict is not None
-                    ]
-                    effective_verdict = aggregate_shared_head_verdict(group_verdicts)
-                    try:
-                        with self._head_publish_lock(slug, head_sha):
-                            pub = self._client.publish_commit_status_idempotent(
-                                slug,
-                                head_sha,
-                                state=effective_verdict.state,
-                                description=effective_verdict.description,
-                                context=effective_verdict.context,
-                                target_url=effective_verdict.target_url,
-                            )
-                    except (
-                        InstallationRevokedError,
-                        InstallationPermissionError,
-                        MutationsHaltedError,
-                    ) as exc:
-                        halted_diag = exc.diagnostic
-                        for idx in idx_list:
-                            orig = evaluated_results[idx]
-                            pr_results[idx] = PrReconcileResult(
-                                repo=orig.repo,
-                                pr_number=orig.pr_number,
-                                head_sha=orig.head_sha,
-                                source=orig.source,
-                                profile=orig.profile,
-                                status="halted",
-                                verdict=effective_verdict,
-                                stale_expected_head=orig.stale_expected_head,
-                                evaluation_passes=orig.evaluation_passes,
-                                coalesced=orig.coalesced,
-                                owner_action=exc.diagnostic,
-                            )
-                        break
-                    except (GitHubAPIError, GitHubAppRateLimitError) as exc:
-                        status_code = (
-                            exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
-                        )
-                        for idx in idx_list:
-                            orig = evaluated_results[idx]
-                            pr_results[idx] = PrReconcileResult(
-                                repo=orig.repo,
-                                pr_number=orig.pr_number,
-                                head_sha=orig.head_sha,
-                                source=orig.source,
-                                profile=orig.profile,
-                                status="error",
-                                verdict=effective_verdict,
-                                stale_expected_head=orig.stale_expected_head,
-                                evaluation_passes=orig.evaluation_passes,
-                                coalesced=orig.coalesced,
-                                error=f"HTTP {status_code}",
-                            )
-                        continue
-
-                    for idx in idx_list:
-                        orig = evaluated_results[idx]
-                        pr_results[idx] = PrReconcileResult(
-                            repo=orig.repo,
-                            pr_number=orig.pr_number,
-                            head_sha=orig.head_sha,
-                            source=orig.source,
-                            profile=orig.profile,
-                            status=pub.action,
-                            verdict=effective_verdict,
-                            publish_result=pub,
-                            stale_expected_head=orig.stale_expected_head,
-                            evaluation_passes=orig.evaluation_passes,
-                            coalesced=orig.coalesced,
-                        )
 
             if latest_updated:
                 self._checkpoint.last_seen_updated_at[slug] = latest_updated
@@ -1587,7 +1790,7 @@ class Reconciler:
             if halted_diag is not None:
                 repo_status = "halted"
             elif not_modified and not any(
-                item.status in {"published", "error"} for item in pr_results
+                item.status in {"published", "error", "head_moving"} for item in pr_results
             ):
                 repo_status = "not_modified"
             else:

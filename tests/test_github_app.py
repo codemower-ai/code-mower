@@ -22,7 +22,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from code_mower import cli as code_mower_cli
+from code_mower import audit_publication, cli as code_mower_cli
 from code_mower.github_app import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
     DENIED_OPERATIONS,
@@ -1300,7 +1300,10 @@ class FakeGitHubServer:
             "user": {"login": "contributor"},
             "labels": [{"name": label} for label in labels],
             "head": {"sha": head_sha, "ref": f"feat/pr-{pr_number}"},
-            "base": {"ref": "main", "repo": {"id": repo_id, "full_name": slug}},
+            "base": {
+                "ref": "main",
+                "repo": {"id": repo_id, "full_name": slug, "default_branch": "main"},
+            },
         }
         if etag is not None:
             self.repo_etags[slug] = etag
@@ -1336,27 +1339,50 @@ class FakeGitHubServer:
         author: str = "github-actions[bot]",
         created_at: int = 1_770_000_010,
         comment_id: int = 1,
-    ) -> None:
-        marker = json.dumps(
-            {
-                "schema": "code_mower.auditPublication.v1",
-                "lane": lane,
-                "pr_number": pr_number,
-                "head_sha_start": head_sha,
-                "head_sha_end": head_sha,
-                "verdict": verdict,
-                "created_at": created_at,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        self.comments.setdefault((repo.lower(), pr_number), []).append(
-            {
-                "id": comment_id,
-                "user": {"login": author},
-                "body": f"## Audit\n<!-- CODE_MOWER_AUDIT_PUBLICATION: {marker} -->\n",
+        repo_id: int = 101,
+        run_id: int = 9001,
+        workflow_head_sha: str | None = None,
+        attested: bool = True,
+        receipt_status: str = "completed",
+        receipt_conclusion: str = "success",
+    ) -> dict[str, Any]:
+        slug = repo.lower()
+        wf_sha = (workflow_head_sha or ("d" * 40)).lower()
+        value = {
+            "schema": audit_publication.SCHEMA,
+            "repository_id": repo_id,
+            "pr_number": pr_number,
+            "head_sha_start": head_sha.lower(),
+            "head_sha_end": head_sha.lower(),
+            "lane": lane,
+            "verdict": verdict,
+            "created_at": created_at,
+            "source_run_id": run_id + 100,
+            "source_run_attempt": 1,
+            "source_job_id": run_id + 200,
+        }
+        body = audit_publication.render(value, {"id": run_id, "head_sha": wf_sha}, comment_id)
+        comment = {
+            "id": comment_id,
+            "user": {"login": author},
+            "body": body,
+        }
+        self.comments.setdefault((slug, pr_number), []).append(comment)
+        if attested:
+            receipt_cr = {
+                "id": run_id + 300,
+                "name": audit_publication.receipt_name(value, comment_id),
+                "head_sha": wf_sha,
+                "status": receipt_status,
+                "conclusion": receipt_conclusion,
+                "details_url": f"https://github.com/{slug}/actions/runs/{run_id}/job/{run_id + 300}",
+                "app": {"slug": "github-actions"},
+                "workflow_name": audit_publication.WORKFLOW_NAME,
+                "workflow_path": audit_publication.WORKFLOW,
+                "check_suite": {"head_branch": "main"},
             }
-        )
+            self.check_runs.setdefault((slug, wf_sha), []).append(receipt_cr)
+        return value
 
     def auth_transport(
         self,
@@ -1810,25 +1836,38 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(verdict.state, "pending")
         self.assertEqual(verdict.reasons, ("audit_pending",))
 
-        # 2. Trusted CODE_MOWER_AUDIT_PUBLICATION comment for SHA_A passes SHA_A,
+        # 2. Attested canonical CODE_MOWER_AUDIT_PUBLICATION comment for SHA_A passes SHA_A,
         #    but does NOT carry over when PR advances to SHA_B even if label remains!
-        marker_a = json.dumps(
-            {
-                "schema": "code_mower.auditPublication.v1",
-                "lane": "claude",
-                "pr_number": 10,
-                "head_sha_start": SHA_A,
-                "head_sha_end": SHA_A,
-                "verdict": "PASS",
-                "created_at": 1_770_000_010,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        wf_sha = "d" * 40
+        value_a = {
+            "schema": audit_publication.SCHEMA,
+            "repository_id": 101,
+            "pr_number": 10,
+            "head_sha_start": SHA_A,
+            "head_sha_end": SHA_A,
+            "lane": "claude",
+            "verdict": "PASS",
+            "created_at": 1_770_000_010,
+            "source_run_id": 5001,
+            "source_run_attempt": 1,
+            "source_job_id": 5002,
+        }
         trusted_comment_a = {
             "id": 100,
             "user": {"login": "github-actions[bot]"},
-            "body": f"<!-- CODE_MOWER_AUDIT_PUBLICATION: {marker_a} -->",
+            "body": audit_publication.render(value_a, {"id": 9100, "head_sha": wf_sha}, 100),
+        }
+        receipt_a = {
+            "id": 9101,
+            "name": audit_publication.receipt_name(value_a, 100),
+            "head_sha": wf_sha,
+            "status": "completed",
+            "conclusion": "success",
+            "details_url": "https://github.com/acme/widget/actions/runs/9100/job/9101",
+            "app": {"slug": "github-actions"},
+            "workflow_name": audit_publication.WORKFLOW_NAME,
+            "workflow_path": audit_publication.WORKFLOW,
+            "check_suite": {"head_branch": "main"},
         }
         pass_a = PullRequestSnapshot(
             repo="acme/widget",
@@ -1842,30 +1881,32 @@ class ReconciliationFixturesTests(unittest.TestCase):
             head_ref="feat/x",
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
+            default_branch="main",
             check_runs=({"name": "ci", "status": "completed", "conclusion": "success"},),
             comments=(trusted_comment_a,),
+            publication_check_runs=(receipt_a,),
         )
         self.assertEqual(default_metadata_gate_evaluator(pass_a).state, "success")
 
         # After new commit SHA_B is pushed, stale SHA_A comment + label MUST fail closed to pending.
         # Even a spoofed comment from an untrusted user for SHA_B MUST be rejected!
-        marker_b = json.dumps(
-            {
-                "schema": "code_mower.auditPublication.v1",
-                "lane": "claude",
-                "pr_number": 10,
-                "head_sha_start": SHA_B,
-                "head_sha_end": SHA_B,
-                "verdict": "PASS",
-                "created_at": 1_770_000_020,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        value_b = {**value_a, "head_sha_start": SHA_B, "head_sha_end": SHA_B, "created_at": 1_770_000_020}
         spoofed_comment_b = {
             "id": 101,
             "user": {"login": "untrusted-contributor"},
-            "body": f"<!-- CODE_MOWER_AUDIT_PUBLICATION: {marker_b} -->",
+            "body": audit_publication.render(value_b, {"id": 9200, "head_sha": wf_sha}, 101),
+        }
+        receipt_b = {
+            "id": 9201,
+            "name": audit_publication.receipt_name(value_b, 101),
+            "head_sha": wf_sha,
+            "status": "completed",
+            "conclusion": "success",
+            "details_url": "https://github.com/acme/widget/actions/runs/9200/job/9201",
+            "app": {"slug": "github-actions"},
+            "workflow_name": audit_publication.WORKFLOW_NAME,
+            "workflow_path": audit_publication.WORKFLOW,
+            "check_suite": {"head_branch": "main"},
         }
         pushed_b = PullRequestSnapshot(
             repo="acme/widget",
@@ -1879,8 +1920,10 @@ class ReconciliationFixturesTests(unittest.TestCase):
             head_ref="feat/x",
             base_ref="main",
             updated_at="2026-12-07T00:01:00Z",
+            default_branch="main",
             check_runs=({"name": "ci", "status": "completed", "conclusion": "success"},),
             comments=(trusted_comment_a, spoofed_comment_b),
+            publication_check_runs=(receipt_a, receipt_b),
         )
         self.assertEqual(default_metadata_gate_evaluator(pushed_b).state, "pending")
 
@@ -2343,6 +2386,306 @@ class ReconciliationFixturesTests(unittest.TestCase):
 
         self.assertEqual(published_by_order[0], published_by_order[1])
 
+    def test_unattested_audit_publication_comment_is_not_accepted_as_pass(self) -> None:
+        # 1. Raw CODE_MOWER_AUDIT_PUBLICATION comment with NO matching completed-success
+        #    publication workflow run/receipt MUST NOT be accepted as PASS (stays pending).
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr(
+            "acme/widget",
+            51,
+            head_sha=SHA_A,
+            labels=("builder:codex", "needs-claude-audit"),
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server.add_audit_publication_comment(
+            "acme/widget",
+            51,
+            lane="claude",
+            head_sha=SHA_A,
+            verdict="PASS",
+            comment_id=510,
+            run_id=9510,
+            attested=False,
+        )
+        reconciler = self._make_reconciler(server, profile_name="active")
+        res_unattested = reconciler.reconcile_pr("acme/widget", 51, source="poll")
+        self.assertEqual(res_unattested.verdict.state, "pending")
+        self.assertEqual(res_unattested.verdict.reasons, ("audit_pending",))
+
+        # 2. Failed or in-progress publication workflow receipt check run MUST NOT pass either.
+        wf_sha = "d" * 40
+        value = {
+            "schema": audit_publication.SCHEMA,
+            "repository_id": 101,
+            "pr_number": 52,
+            "head_sha_start": SHA_A,
+            "head_sha_end": SHA_A,
+            "lane": "claude",
+            "verdict": "PASS",
+            "created_at": 1_770_000_050,
+            "source_run_id": 6001,
+            "source_run_attempt": 1,
+            "source_job_id": 6002,
+        }
+        comment = {
+            "id": 520,
+            "user": {"login": "github-actions[bot]"},
+            "body": audit_publication.render(value, {"id": 9520, "head_sha": wf_sha}, 520),
+        }
+        receipt_name = audit_publication.receipt_name(value, 520)
+        for bad_receipt in (
+            # In-progress receipt job (not completed/success)
+            {
+                "name": receipt_name,
+                "head_sha": wf_sha,
+                "status": "in_progress",
+                "conclusion": None,
+                "details_url": "https://github.com/acme/widget/actions/runs/9520/job/1",
+                "app": {"slug": "github-actions"},
+                "workflow_name": audit_publication.WORKFLOW_NAME,
+            },
+            # Failed receipt job
+            {
+                "name": receipt_name,
+                "head_sha": wf_sha,
+                "status": "completed",
+                "conclusion": "failure",
+                "details_url": "https://github.com/acme/widget/actions/runs/9520/job/1",
+                "app": {"slug": "github-actions"},
+                "workflow_name": audit_publication.WORKFLOW_NAME,
+            },
+            # Mismatched run_id
+            {
+                "name": receipt_name,
+                "head_sha": wf_sha,
+                "status": "completed",
+                "conclusion": "success",
+                "details_url": "https://github.com/acme/widget/actions/runs/9999/job/1",
+                "app": {"slug": "github-actions"},
+                "workflow_name": audit_publication.WORKFLOW_NAME,
+            },
+            # Wrong workflow name
+            {
+                "name": receipt_name,
+                "head_sha": wf_sha,
+                "status": "completed",
+                "conclusion": "success",
+                "details_url": "https://github.com/acme/widget/actions/runs/9520/job/1",
+                "app": {"slug": "github-actions"},
+                "workflow_name": "Untrusted Workflow",
+            },
+        ):
+            snap = PullRequestSnapshot(
+                repo="acme/widget",
+                repo_id=101,
+                pr_number=52,
+                head_sha=SHA_A,
+                state="open",
+                draft=False,
+                author="dev",
+                labels=("builder:codex", "needs-claude-audit"),
+                head_ref="feat/x",
+                base_ref="main",
+                updated_at="2026-12-07T00:00:00Z",
+                default_branch="main",
+                check_runs=(
+                    {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                    bad_receipt,
+                ),
+                comments=(comment,),
+            )
+            verdict = default_metadata_gate_evaluator(snap)
+            self.assertEqual(verdict.state, "pending")
+            self.assertEqual(verdict.reasons, ("audit_pending",))
+
+        # 3. Full workflow-run attestation via snapshot.publication_runs: failed run stays
+        #    pending; completed-success run with matching receipt passes.
+        base_run = {
+            "id": 9520,
+            "path": audit_publication.WORKFLOW,
+            "name": audit_publication.WORKFLOW_NAME,
+            "event": "repository_dispatch",
+            "run_attempt": 1,
+            "head_branch": "main",
+            "head_sha": wf_sha,
+            "repository": {"id": 101, "full_name": "acme/widget"},
+            "head_repository": {"id": 101},
+            "publication_jobs": [
+                {
+                    "run_id": 9520,
+                    "name": receipt_name,
+                    "status": "completed",
+                    "conclusion": "success",
+                }
+            ],
+        }
+        failed_run_snap = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=52,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "needs-claude-audit"),
+            head_ref="feat/x",
+            base_ref="main",
+            updated_at="2026-12-07T00:00:00Z",
+            default_branch="main",
+            check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
+            comments=(comment,),
+            publication_runs={9520: {**base_run, "status": "completed", "conclusion": "failure"}},
+        )
+        self.assertEqual(default_metadata_gate_evaluator(failed_run_snap).state, "pending")
+
+        ok_run_snap = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=52,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "needs-claude-audit"),
+            head_ref="feat/x",
+            base_ref="main",
+            updated_at="2026-12-07T00:00:00Z",
+            default_branch="main",
+            check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
+            comments=(comment,),
+            publication_runs={9520: {**base_run, "status": "completed", "conclusion": "success"}},
+        )
+        self.assertEqual(default_metadata_gate_evaluator(ok_run_snap).state, "success")
+
+    def test_concurrent_webhook_and_poll_serialize_on_shared_head_without_stale_publish(self) -> None:
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr(
+            "acme/widget",
+            1,
+            head_sha=SHA_A,
+            labels=("builder:codex", "needs-claude-audit"),
+        )
+        server.set_pr(
+            "acme/widget",
+            2,
+            head_sha=SHA_A,
+            labels=("builder:codex", "needs-claude-audit"),
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+
+        reconciler = self._make_reconciler(server, profile_name="active")
+        poll_entered_eval = threading.Event()
+        release_poll_eval = threading.Event()
+        real_eval = reconciler._evaluator
+        in_critical = {"count": 0, "max_concurrent": 0}
+        guard = threading.Lock()
+        first_hit = {"done": False}
+
+        def gated_eval(snapshot: PullRequestSnapshot) -> Any:
+            with guard:
+                in_critical["count"] += 1
+                in_critical["max_concurrent"] = max(
+                    in_critical["max_concurrent"], in_critical["count"]
+                )
+                should_pause = not first_hit["done"]
+                if should_pause:
+                    first_hit["done"] = True
+            try:
+                if should_pause:
+                    poll_entered_eval.set()
+                    release_poll_eval.wait(timeout=5.0)
+                return real_eval(snapshot)
+            finally:
+                with guard:
+                    in_critical["count"] -= 1
+
+        reconciler._evaluator = gated_eval  # type: ignore[method-assign]
+        outcomes: dict[str, Any] = {}
+
+        def run_poll() -> None:
+            outcomes["poll"] = reconciler.poll_once()
+
+        def run_webhook() -> None:
+            # Webhook arrives for peer PR #2 sharing SHA_A while poll is inside PR #1!
+            outcomes["webhook"] = reconciler.reconcile_pr("acme/widget", 2, source="webhook")
+
+        t_poll = threading.Thread(target=run_poll)
+        t_poll.start()
+        self.assertTrue(poll_entered_eval.wait(timeout=5.0))
+
+        # Audit finishes on SHA_A while poll holds the per-(repo, head_sha) coordination lock;
+        # webhook thread starts and MUST serialize behind poll's evaluation + publish.
+        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        t_webhook = threading.Thread(target=run_webhook)
+        t_webhook.start()
+        threading.Event().wait(0.05)
+
+        release_poll_eval.set()
+        t_poll.join(timeout=5.0)
+        t_webhook.join(timeout=5.0)
+
+        # Mutual exclusion held across BOTH evaluation and publication on SHA_A!
+        self.assertEqual(in_critical["max_concurrent"], 1)
+        # Final status on GitHub MUST be fresh 'success' (never overwritten by stale 'pending').
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
+        self.assertEqual(outcomes["webhook"].verdict.state, "success")
+
+    def test_shared_head_withholds_success_when_any_live_peer_fails_to_evaluate(self) -> None:
+        # 1. Polling path: PR #1 passes, PR #2 shares SHA_A and hits HTTP 500 ->
+        #    success MUST be withheld (zero status POSTs).
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr("acme/widget", 1, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_pr("acme/widget", 2, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server.pr_error_status[("acme/widget", 2)] = 500
+
+        reconciler = self._make_reconciler(server, profile_name="active")
+        sweep = reconciler.poll_once()
+        self.assertFalse(sweep.halted)
+        self.assertEqual(server.posted_statuses, [])
+        by_pr = {item.pr_number: item for item in sweep.repositories[0].pr_results}
+        self.assertEqual(by_pr[1].status, "error")
+        self.assertIn("shared_head_peer_incomplete", by_pr[1].verdict.reasons)
+        self.assertEqual(by_pr[2].status, "error")
+
+        # 2. Webhook path on a BRAND-NEW empty-checkpoint reconciler: live peer discovery
+        #    MUST find PR #2 without relying on cached checkpoint entries and withhold success!
+        fresh_reconciler = self._make_reconciler(server, profile_name="active")
+        self.assertEqual(fresh_reconciler.checkpoint.open_prs_by_repo, {})
+        webhook_err = fresh_reconciler.reconcile_pr("acme/widget", 1, source="webhook")
+        self.assertEqual(webhook_err.status, "error")
+        self.assertEqual(server.posted_statuses, [])
+
+        # 3. Once PR #2 recovers as BLOCKED, a fresh empty-checkpoint webhook for passing PR #1
+        #    MUST discover PR #2 live and publish 'failure' (never 'success')!
+        server.pr_error_status.pop(("acme/widget", 2))
+        server.set_pr(
+            "acme/widget",
+            2,
+            head_sha=SHA_A,
+            labels=("builder:codex", "claude-audit-blocked"),
+        )
+        cold_reconciler = self._make_reconciler(server, profile_name="active")
+        self.assertEqual(cold_reconciler.checkpoint.open_prs_by_repo, {})
+        webhook_blocked = cold_reconciler.reconcile_pr("acme/widget", 1, source="webhook")
+        self.assertEqual(webhook_blocked.status, "published")
+        self.assertEqual(webhook_blocked.verdict.state, "failure")
+        self.assertEqual(len(server.posted_statuses), 1)
+        self.assertEqual(server.posted_statuses[0][2]["state"], "failure")
+
 
 class CliServerAndPackagingTests(unittest.TestCase):
     def test_cli_profile_check_and_reconcile_once_exit_codes(self) -> None:
@@ -2619,6 +2962,95 @@ class CliServerAndPackagingTests(unittest.TestCase):
             self.assertEqual(ok_code, 200)
             self.assertEqual(ok_body["status"], "ok")
             self.assertEqual(ok_body["poll_loop"]["consecutive_failures"], 0)
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            thread.join(timeout=5.0)
+
+    def test_webhook_http_server_handles_token_exchange_rate_limit_503_and_forgets_delivery(
+        self,
+    ) -> None:
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr("acme/widget", 9, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        rate_limited = {"active": True}
+
+        def flapping_auth_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            if rate_limited["active"]:
+                return _json_response(
+                    403,
+                    {"message": "You have exceeded a secondary rate limit."},
+                    headers={"Retry-After": "42"},
+                )
+            return server.auth_transport(method, url, headers, body, timeout)
+
+        config = _make_config(profile_name="active", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config, transport=flapping_auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        http_server = github_app_cli.create_webhook_http_server(
+            reconciler, host="127.0.0.1", port=0
+        )
+        port = http_server.server_address[1]
+        thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            payload = json.dumps(
+                {
+                    "action": "synchronize",
+                    "repository": {"id": 101, "full_name": "acme/widget"},
+                    "pull_request": {"number": 9, "head": {"sha": SHA_A}},
+                }
+            ).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "deliv-token-rl-1",
+                "X-Hub-Signature-256": compute_webhook_signature(payload, WEBHOOK_HMAC_FIXTURE),
+            }
+
+            def _post_webhook() -> tuple[int, dict[str, str], dict[str, Any]]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("POST", "/webhook", body=payload, headers=headers)
+                    resp = conn.getresponse()
+                    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                    return resp.status, resp_headers, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            # 1. Rate-limited token exchange returns structured HTTP 503 with Retry-After,
+            #    does NOT halt provider, and forgets delivery_id so retry succeeds!
+            status1, resp_headers1, body1 = _post_webhook()
+            self.assertEqual(status1, 503)
+            self.assertEqual(resp_headers1.get("retry-after"), "42")
+            self.assertEqual(body1["error"], "rate_limited")
+            self.assertTrue(body1["retryable"])
+            self.assertEqual(body1["retry_after_seconds"], 42)
+            self.assertFalse(provider.is_halted)
+            self.assertEqual(len(reconciler.deduplicator), 0)
+
+            # 2. Once rate limit clears, retrying the exact same X-GitHub-Delivery succeeds!
+            rate_limited["active"] = False
+            status2, _resp_headers2, body2 = _post_webhook()
+            self.assertEqual(status2, 200)
+            self.assertEqual(body2["status"], "dispatched")
+            self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
         finally:
             http_server.shutdown()
             http_server.server_close()
