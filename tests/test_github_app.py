@@ -1508,6 +1508,7 @@ class FakeGitHubServer:
         self.repo_etags: dict[str, str] = {}
         self.posted_statuses: list[tuple[str, str, dict[str, Any]]] = []
         self.revoked = False
+        self._next_pub_id = 1000
 
     def set_pr(
         self,
@@ -1559,6 +1560,41 @@ class FakeGitHubServer:
         if creator is not None:
             entry["creator"] = {"login": creator}
         self.statuses.setdefault((repo.lower(), head_sha.lower()), []).insert(0, entry)
+
+    def add_attested_audit(
+        self,
+        repo: str,
+        head_sha: str,
+        *,
+        lane: str,
+        verdict: str = "PASS",
+        pr_numbers: tuple[int, ...] | None = None,
+    ) -> None:
+        """Attach canonical default-branch-attested CODE_MOWER_AUDIT_PUBLICATION comments."""
+
+        slug = repo.lower()
+        target_sha = head_sha.lower()
+        if pr_numbers is None:
+            targets = [
+                num
+                for (r, num), pr in sorted(self.prs.items())
+                if r == slug and str((pr.get("head") or {}).get("sha") or "").lower() == target_sha
+            ]
+        else:
+            targets = list(pr_numbers)
+        for pr_num in targets:
+            self._next_pub_id += 1
+            cid = self._next_pub_id
+            self.add_audit_publication_comment(
+                slug,
+                pr_num,
+                lane=lane,
+                head_sha=target_sha,
+                verdict=verdict,
+                comment_id=cid,
+                run_id=90_000 + cid,
+                attested=True,
+            )
 
     def add_audit_publication_comment(
         self,
@@ -1754,7 +1790,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             SHA_B,
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
-        server.add_audit_status("acme/widget", SHA_B, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_B, lane="claude")
         reconciler = self._make_reconciler(server, profile_name="active")
 
         # 1. Reordered / delayed webhook carrying STALE SHA_A after PR already moved to SHA_B.
@@ -1906,7 +1942,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             head_sha=SHA_A,
             labels=("builder:codex", "needs-claude-audit", "claude-audit-done"),
         )
-        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
         t2 = threading.Thread(target=worker_2)
         t2.start()
 
@@ -1939,7 +1975,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             SHA_A,
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
-        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
         reconciler = self._make_reconciler(server, profile_name="shadow")
         sweep = reconciler.poll_once()
         self.assertFalse(sweep.halted)
@@ -2184,9 +2220,16 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(default_metadata_gate_evaluator(self_audit_b).state, "pending")
 
     def test_audit_status_and_check_run_forgery_by_untrusted_or_author_is_rejected(self) -> None:
-        # 1. PR author or untrusted contributor with write access forging a commit status
-        #    MUST be rejected (including empty/missing creator metadata!).
-        for forged_status in (
+        # 1. By DEFAULT (empty trusted_audit_app_slugs=() and trusted_audit_creators=()),
+        #    BOTH github-actions[bot] commit statuses AND github-actions check runs MUST BE
+        #    REJECTED (blocking PR-branch workflow forgery!).
+        for forged_default_status in (
+            # PR-branch workflow running as github-actions[bot]
+            {
+                "context": "code-mower/audit/claude",
+                "state": "success",
+                "creator": {"login": "github-actions[bot]"},
+            },
             # PR author forging their own audit status
             {
                 "context": "code-mower/audit/claude",
@@ -2224,7 +2267,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 base_ref="main",
                 updated_at="2026-12-07T00:00:00Z",
                 check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
-                commit_statuses=(forged_status,),
+                commit_statuses=(forged_default_status,),
             )
             verdict = default_metadata_gate_evaluator(snap)
             self.assertEqual(verdict.state, "pending")
@@ -2256,14 +2299,22 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(
             default_metadata_gate_evaluator(
                 self_status_snap,
-                trusted_audit_creators=frozenset({"dev", "github-actions[bot]"}),
+                trusted_audit_creators=("dev", "dedicated-audit-bot[bot]"),
             ).state,
             "pending",
         )
 
-        # 3. Forged audit check runs from untrusted apps or lacking app.slug MUST be rejected;
-        #    trusted app.slug="github-actions" passes cleanly.
+        # 3. By DEFAULT, github-actions check runs, untrusted app check runs, and missing-app
+        #    check runs MUST ALL be rejected! Only explicit opt-in with a dedicated app passes.
         for forged_check in (
+            {
+                "id": 0,
+                "name": "code-mower/audit/claude",
+                "head_sha": SHA_A,
+                "status": "completed",
+                "conclusion": "success",
+                "app": {"slug": "github-actions"},
+            },
             {
                 "id": 1,
                 "name": "code-mower/audit/claude",
@@ -2285,7 +2336,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 "head_sha": SHA_A,
                 "status": "completed",
                 "conclusion": "success",
-                "app": {"slug": "github-actions"},
+                "app": {"slug": "dedicated-audit-app"},
                 "creator": {"login": "dev"},
             },
         ):
@@ -2307,8 +2358,17 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 ),
             )
             self.assertEqual(default_metadata_gate_evaluator(snap).state, "pending")
+            self.assertEqual(
+                default_metadata_gate_evaluator(
+                    snap,
+                    trusted_audit_app_slugs=("dedicated-audit-app",),
+                    trusted_audit_creators=("dedicated-audit-bot[bot]",),
+                ).state,
+                "pending",
+            )
 
-        # 4. Untrusted forged status arriving AFTER a trusted blocked status cannot override it.
+        # 4. With explicit opt-in for a dedicated non-github-actions bot, untrusted forged status
+        #    arriving AFTER a trusted blocked status cannot override it.
         trusted_blocked_with_spoof = PullRequestSnapshot(
             repo="acme/widget",
             repo_id=101,
@@ -2329,22 +2389,27 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "state": "success",
                     "creator": {"login": "dev"},
                 },
-                # Trusted 'failure' by github-actions[bot] MUST remain authoritative!
+                # Trusted 'failure' by dedicated opt-in bot MUST remain authoritative!
                 {
                     "context": "code-mower/audit/claude",
                     "state": "failure",
-                    "creator": {"login": "github-actions[bot]"},
+                    "creator": {"login": "dedicated-audit-bot[bot]"},
                 },
             ),
         )
         self.assertEqual(
-            default_metadata_gate_evaluator(trusted_blocked_with_spoof).state,
+            default_metadata_gate_evaluator(
+                trusted_blocked_with_spoof,
+                trusted_audit_creators=("dedicated-audit-bot[bot]",),
+            ).state,
             "failure",
         )
 
     def test_audit_check_run_ordering_prefers_newer_in_progress_rerun_over_older_completed(
         self,
     ) -> None:
+        # Explicit opt-in for a dedicated non-github-actions audit app:
+        opt_in_apps = ("dedicated-audit-app",)
         # Older completed PASS run has completed_at set; newer in-progress rerun has
         # completed_at=None and later started_at -> MUST yield pending, NOT stale success!
         rerun_in_progress = PullRequestSnapshot(
@@ -2368,7 +2433,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": "success",
                     "started_at": "2026-12-07T00:00:00Z",
                     "completed_at": "2026-12-07T00:02:00Z",
-                    "app": {"slug": "github-actions"},
+                    "app": {"slug": "dedicated-audit-app"},
                 },
                 {
                     "id": 200,
@@ -2378,11 +2443,13 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": None,
                     "started_at": "2026-12-07T00:04:00Z",
                     "completed_at": None,
-                    "app": {"slug": "github-actions"},
+                    "app": {"slug": "dedicated-audit-app"},
                 },
             ),
         )
-        verdict_in_progress = default_metadata_gate_evaluator(rerun_in_progress)
+        verdict_in_progress = default_metadata_gate_evaluator(
+            rerun_in_progress, trusted_audit_app_slugs=opt_in_apps
+        )
         self.assertEqual(verdict_in_progress.state, "pending")
         self.assertEqual(verdict_in_progress.reasons, ("audit_pending",))
 
@@ -2408,7 +2475,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": "success",
                     "started_at": "2026-12-07T00:00:00Z",
                     "completed_at": "2026-12-07T00:02:00Z",
-                    "app": {"slug": "github-actions"},
+                    "app": {"slug": "dedicated-audit-app"},
                 },
                 {
                     "id": 250,
@@ -2418,15 +2485,17 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": None,
                     "started_at": None,
                     "completed_at": None,
-                    "app": {"slug": "github-actions"},
+                    "app": {"slug": "dedicated-audit-app"},
                 },
             ),
         )
-        verdict_queued = default_metadata_gate_evaluator(rerun_queued)
+        verdict_queued = default_metadata_gate_evaluator(
+            rerun_queued, trusted_audit_app_slugs=opt_in_apps
+        )
         self.assertEqual(verdict_queued.state, "pending")
         self.assertEqual(verdict_queued.reasons, ("audit_pending",))
 
-        # Once the newer rerun completes with success, the gate passes cleanly.
+        # Once the newer rerun completes with success, the gate passes cleanly under opt-in.
         rerun_completed = PullRequestSnapshot(
             repo="acme/widget",
             repo_id=101,
@@ -2448,7 +2517,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": "failure",
                     "started_at": "2026-12-07T00:00:00Z",
                     "completed_at": "2026-12-07T00:02:00Z",
-                    "app": {"slug": "github-actions"},
+                    "app": {"slug": "dedicated-audit-app"},
                 },
                 {
                     "id": 200,
@@ -2458,14 +2527,17 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": "success",
                     "started_at": "2026-12-07T00:04:00Z",
                     "completed_at": "2026-12-07T00:06:00Z",
-                    "app": {"slug": "github-actions"},
+                    "app": {"slug": "dedicated-audit-app"},
                 },
             ),
         )
-        verdict_done = default_metadata_gate_evaluator(rerun_completed)
+        verdict_done = default_metadata_gate_evaluator(
+            rerun_completed, trusted_audit_app_slugs=opt_in_apps
+        )
         self.assertEqual(verdict_done.state, "success")
 
     def test_commit_statuses_included_in_ci_verdict_latest_per_context(self) -> None:
+        opt_in_creators = ("dedicated-audit-bot[bot]",)
         # Failing CI commit status blocks gate even with passing check_runs + exact-HEAD audit.
         failing_status = PullRequestSnapshot(
             repo="acme/widget",
@@ -2486,11 +2558,13 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 {
                     "context": "code-mower/audit/claude",
                     "state": "success",
-                    "creator": {"login": "github-actions[bot]"},
+                    "creator": {"login": "dedicated-audit-bot[bot]"},
                 },
             ),
         )
-        verdict_fail = default_metadata_gate_evaluator(failing_status)
+        verdict_fail = default_metadata_gate_evaluator(
+            failing_status, trusted_audit_creators=opt_in_creators
+        )
         self.assertEqual(verdict_fail.state, "failure")
         self.assertEqual(verdict_fail.reasons, ("ci_failed",))
 
@@ -2512,11 +2586,13 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 {
                     "context": "code-mower/audit/claude",
                     "state": "success",
-                    "creator": {"login": "github-actions[bot]"},
+                    "creator": {"login": "dedicated-audit-bot[bot]"},
                 },
             ),
         )
-        verdict_pending = default_metadata_gate_evaluator(pending_status)
+        verdict_pending = default_metadata_gate_evaluator(
+            pending_status, trusted_audit_creators=opt_in_creators
+        )
         self.assertEqual(verdict_pending.state, "pending")
         self.assertEqual(verdict_pending.reasons, ("ci_pending",))
 
@@ -2540,11 +2616,13 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 {
                     "context": "code-mower/audit/claude",
                     "state": "success",
-                    "creator": {"login": "github-actions[bot]"},
+                    "creator": {"login": "dedicated-audit-bot[bot]"},
                 },
             ),
         )
-        verdict_ok = default_metadata_gate_evaluator(recovered_status)
+        verdict_ok = default_metadata_gate_evaluator(
+            recovered_status, trusted_audit_creators=opt_in_creators
+        )
         self.assertEqual(verdict_ok.state, "success")
 
     def test_304_pr_listing_still_reconciles_open_prs_for_missed_ci_and_audit_webhooks(self) -> None:
@@ -2574,7 +2652,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             SHA_A,
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
-        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
 
         # Sweep 2 receives HTTP 304 on /pulls, yet STILL reconciles cached open PR #14!
         sweep2 = reconciler.poll_once()
@@ -2606,7 +2684,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             SHA_B,
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
-        server.add_audit_status("acme/widget", SHA_B, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_B, lane="claude", pr_numbers=(30,))
 
         acquired_keys: list[tuple[str, int, str]] = []
 
@@ -2669,7 +2747,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             SHA_B,
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
-        server.add_audit_status("acme/widget", SHA_B, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_B, lane="claude")
         # PR #40 encounters a transient HTTP 500; PR #41 is healthy.
         server.pr_error_status[("acme/widget", 40)] = 500
 
@@ -2771,7 +2849,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 SHA_A,
                 [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
             )
-            server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+            server.add_attested_audit("acme/widget", SHA_A, lane="claude")
 
             reconciler = self._make_reconciler(server, profile_name="active")
             if reverse_order:
@@ -3038,7 +3116,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
 
         # Audit finishes on SHA_A while poll holds the per-(repo, head_sha) coordination lock;
         # webhook thread starts and MUST serialize behind poll's evaluation + publish.
-        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
         t_webhook = threading.Thread(target=run_webhook)
         t_webhook.start()
         threading.Event().wait(0.05)
@@ -3064,7 +3142,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             SHA_A,
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
-        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
         server.pr_error_status[("acme/widget", 2)] = 500
 
         reconciler = self._make_reconciler(server, profile_name="active")
@@ -3115,8 +3193,8 @@ class ReconciliationFixturesTests(unittest.TestCase):
             SHA_B,
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
-        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
-        server.add_audit_status("acme/widget", SHA_B, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
+        server.add_attested_audit("acme/widget", SHA_B, lane="claude")
         reconciler = self._make_reconciler(server, profile_name="active")
 
         sweep = reconciler.poll_once()
@@ -3233,6 +3311,128 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertFalse(sweep4.repositories[0].not_modified)
         self.assertEqual(reconciler.checkpoint.etags, {})
 
+    def test_checkpoint_evicts_closed_prs_and_enforces_bounded_retention(self) -> None:
+        server = FakeGitHubServer(profile_name="shadow")
+        server.set_pr("acme/widget", 1, head_sha=SHA_A, etag='W/"e1"')
+        server.set_pr("acme/widget", 2, head_sha=SHA_B, etag='W/"e1"')
+        server.set_pr("acme/widget", 3, head_sha=SHA_C, etag='W/"e1"')
+        reconciler = self._make_reconciler(server, profile_name="shadow")
+
+        # Initial sweep populates open_prs_by_repo, pr_heads, and last_verdicts for PRs #1..#3.
+        reconciler.poll_once()
+        self.assertEqual(reconciler.checkpoint.open_prs_by_repo["acme/widget"], [1, 2, 3])
+        self.assertIn("acme/widget#1", reconciler.checkpoint.pr_heads)
+        self.assertIn("acme/widget#1", reconciler.checkpoint.last_verdicts)
+        self.assertIn("acme/widget#2", reconciler.checkpoint.pr_heads)
+        self.assertIn("acme/widget#2", reconciler.checkpoint.last_verdicts)
+
+        # 1. Direct reconcile_pr() observing PR #1 closed MUST evict it from all 3 maps!
+        server.set_pr("acme/widget", 1, head_sha=SHA_A, state="closed", etag='W/"e2"')
+        closed_res = reconciler.reconcile_pr("acme/widget", 1, source="webhook")
+        self.assertEqual(closed_res.status, "pr_closed")
+        self.assertEqual(reconciler.checkpoint.open_prs_by_repo["acme/widget"], [2, 3])
+        self.assertNotIn("acme/widget#1", reconciler.checkpoint.pr_heads)
+        self.assertNotIn("acme/widget#1", reconciler.checkpoint.last_verdicts)
+
+        # 2. Full poll_once() sweep where PR #2 is no longer open MUST prune PR #2 from all maps!
+        server.set_pr("acme/widget", 2, head_sha=SHA_B, state="closed", etag='W/"e3"')
+        reconciler.poll_once()
+        self.assertEqual(reconciler.checkpoint.open_prs_by_repo["acme/widget"], [3])
+        self.assertNotIn("acme/widget#2", reconciler.checkpoint.pr_heads)
+        self.assertNotIn("acme/widget#2", reconciler.checkpoint.last_verdicts)
+        self.assertIn("acme/widget#3", reconciler.checkpoint.pr_heads)
+        self.assertIn("acme/widget#3", reconciler.checkpoint.last_verdicts)
+
+        # 3. Defense-in-depth bounded retention cap evicts oldest PR entries cleanly.
+        bounded_server = FakeGitHubServer(profile_name="shadow")
+        for idx in range(1, 6):
+            bounded_server.set_pr("acme/widget", idx, head_sha=f"{idx:040x}")
+        config = _make_config(profile_name="shadow", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config,
+            transport=bounded_server.auth_transport,
+            signer=_dummy_signer,
+            clock=bounded_server.clock,
+        )
+        client = GitHubAppClient(
+            provider,
+            transport=bounded_server.api_transport,
+            clock=bounded_server.clock,
+            sleep=bounded_server.clock.sleep,
+        )
+        bounded_reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            clock=bounded_server.clock,
+            max_checkpoint_pr_entries=3,
+        )
+        bounded_reconciler.poll_once()
+        self.assertEqual(len(bounded_reconciler.checkpoint.pr_heads), 3)
+        self.assertEqual(len(bounded_reconciler.checkpoint.last_verdicts), 3)
+        # Oldest (#1, #2) evicted; newest (#3, #4, #5) retained.
+        self.assertEqual(
+            set(bounded_reconciler.checkpoint.pr_heads.keys()),
+            {"acme/widget#3", "acme/widget#4", "acme/widget#5"},
+        )
+
+    def test_checkpoint_concurrent_reads_mutations_and_save_are_thread_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_path = Path(tmp) / "checkpoint.json"
+            server = FakeGitHubServer(profile_name="shadow")
+            for pr_num in range(1, 7):
+                server.set_pr("acme/widget", pr_num, head_sha=f"{pr_num:040x}")
+            config = _make_config(profile_name="shadow", repos=("acme/widget",))
+            provider = InstallationTokenProvider(
+                config,
+                transport=server.auth_transport,
+                signer=_dummy_signer,
+                clock=server.clock,
+            )
+            client = GitHubAppClient(
+                provider,
+                transport=server.api_transport,
+                clock=server.clock,
+                sleep=server.clock.sleep,
+            )
+            reconciler = Reconciler(
+                client,
+                webhook_secret=WEBHOOK_HMAC_FIXTURE,
+                checkpoint=ReconciliationCheckpoint(path=ckpt_path),
+                clock=server.clock,
+            )
+            errors: list[BaseException] = []
+
+            def poll_worker() -> None:
+                try:
+                    for _ in range(8):
+                        reconciler.poll_once(force=True)
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            def toggle_worker() -> None:
+                try:
+                    for idx in range(25):
+                        pr_id = (idx % 6) + 1
+                        reconciler._remember_open_pr("acme/widget", pr_id)
+                        reconciler._forget_open_pr("acme/widget", pr_id)
+                        reconciler._remember_open_pr("acme/widget", pr_id)
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=poll_worker),
+                threading.Thread(target=toggle_worker),
+                threading.Thread(target=toggle_worker),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10.0)
+
+            self.assertEqual(errors, [])
+            saved = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["schema"], "code_mower.githubAppCheckpoint.v1")
+
 
 class CliServerAndPackagingTests(unittest.TestCase):
     def test_cli_profile_check_and_reconcile_once_exit_codes(self) -> None:
@@ -3252,7 +3452,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
             SHA_A,
             [{"name": "ci", "status": "completed", "conclusion": "success"}],
         )
-        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
         config = _make_config(profile_name="active", repos=("acme/widget",))
         provider = InstallationTokenProvider(
             config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
@@ -3524,7 +3724,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
             SHA_A,
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
-        server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
         rate_limited = {"active": True}
 
         def flapping_auth_transport(
@@ -3615,7 +3815,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
             SHA_A,
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
-        server_err.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+        server_err.add_attested_audit("acme/widget", SHA_A, lane="claude")
         server_err.pr_error_status[("acme/widget", 2)] = 500
 
         def _post_pr_webhook(

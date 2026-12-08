@@ -63,6 +63,7 @@ from .webhook import (
 
 DEFAULT_DELIVERY_TTL_SECONDS = 86_400
 DEFAULT_MAX_DELIVERIES = 10_000
+DEFAULT_MAX_CHECKPOINT_PR_ENTRIES = 10_000
 MAX_HEAD_RACE_RETRIES = 3
 AUDIT_STATUS_PREFIX = "code-mower/audit/"
 DEFAULT_TRUSTED_AUDIT_AUTHORS: frozenset[str] = frozenset(
@@ -74,8 +75,12 @@ DEFAULT_TRUSTED_AUDIT_AUTHORS: frozenset[str] = frozenset(
         "claude-audit-bot[bot]",
     }
 )
-DEFAULT_TRUSTED_AUDIT_APP_SLUGS: frozenset[str] = frozenset({"github-actions"})
-DEFAULT_TRUSTED_AUDIT_CREATORS: frozenset[str] = frozenset({"github-actions[bot]"})
+# Empty by default so PR-branch workflows (running as github-actions / github-actions[bot])
+# can NEVER forge code-mower/audit/<lane> commit statuses or check-runs. By default ONLY
+# default-branch-attested CODE_MOWER_AUDIT_PUBLICATION comments are accepted; operators who
+# run a dedicated non-github-actions audit app/bot may opt in explicitly.
+DEFAULT_TRUSTED_AUDIT_APP_SLUGS: tuple[str, ...] = ()
+DEFAULT_TRUSTED_AUDIT_CREATORS: tuple[str, ...] = ()
 _AUDIT_LANE_ALIASES: Mapping[str, str] = {
     "claude-audit": "claude",
     "devin-cli": "devin",
@@ -684,23 +689,24 @@ def extract_exact_head_audit_verdicts(
     snapshot: PullRequestSnapshot,
     *,
     trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
-    trusted_audit_app_slugs: frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
-    trusted_audit_creators: frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
 ) -> dict[str, str]:
     """Extract lane audit verdicts strictly bound to ``snapshot.head_sha``.
 
     Accepted exact-HEAD evidence sources:
-    1. Commit statuses on ``snapshot.head_sha`` with context ``code-mower/audit/<lane>``
-       created by an authenticated trusted creator/app (never empty metadata, never
-       the PR author; newest trusted status per context wins).
-    2. Check runs on ``snapshot.head_sha`` with name ``code-mower/audit/<lane>``
-       owned by an authenticated trusted GitHub App slug (ignoring any check run
-       whose ``head_sha`` disagrees with ``snapshot.head_sha`` or lacks trusted
-       app metadata).
-    3. Canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comments from ``github-actions[bot]``
+    1. Canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comments from ``github-actions[bot]``
        (when present in ``trusted_audit_authors``) whose ``repository_id``, ``pr_number``,
        ``head_sha_start``, ``head_sha_end``, ``CODE_MOWER_AUDIT_RUN`` body digest, AND
-       completed-success publication workflow receipt attestation all verify.
+       completed-success default-branch publication workflow receipt attestation all verify.
+    2. Optional opt-in commit statuses on ``snapshot.head_sha`` with context
+       ``code-mower/audit/<lane>`` created by an explicitly configured
+       ``trusted_audit_creators`` / ``trusted_audit_app_slugs`` identity (empty ``()`` by
+       default so PR-branch ``github-actions`` workflows cannot forge statuses; never
+       accepts empty metadata or the PR author).
+    3. Optional opt-in check runs on ``snapshot.head_sha`` with name
+       ``code-mower/audit/<lane>`` owned by an explicitly configured
+       ``trusted_audit_app_slugs`` identity (empty ``()`` by default).
 
     PR labels (``<lane>-audit-done``), unauthenticated statuses/check-runs, and
     unattested comments are never accepted as exact-HEAD proof.
@@ -833,8 +839,8 @@ def default_metadata_gate_evaluator(
     snapshot: PullRequestSnapshot,
     *,
     trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
-    trusted_audit_app_slugs: frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
-    trusted_audit_creators: frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
 ) -> GateVerdict:
     """Deterministic metadata-only merge-bar evaluator enforcing exact-HEAD and green CI.
 
@@ -1141,6 +1147,7 @@ class Reconciler:
         clock: Callable[[], float] | None = None,
         fetch_files_metadata: bool = False,
         fetch_comments_metadata: bool = True,
+        max_checkpoint_pr_entries: int = DEFAULT_MAX_CHECKPOINT_PR_ENTRIES,
     ) -> None:
         self._client = client
         self._webhook_secret = webhook_secret
@@ -1156,6 +1163,8 @@ class Reconciler:
         self._checkpoint = (
             checkpoint if checkpoint is not None else ReconciliationCheckpoint()
         )
+        self._checkpoint_lock = threading.RLock()
+        self._max_checkpoint_pr_entries = max(1, int(max_checkpoint_pr_entries))
         self._clock = clock if clock is not None else time.time
         self._fetch_files_metadata = fetch_files_metadata
         self._fetch_comments_metadata = fetch_comments_metadata
@@ -1164,8 +1173,58 @@ class Reconciler:
         )
         self._head_locks_guard = threading.Lock()
         self._head_locks: dict[tuple[str, str], _RefCountedLock] = {}
-        if self._checkpoint.etags:
-            self._client.load_etags(self._checkpoint.etags)
+        with self._checkpoint_lock:
+            self._prune_checkpoint_bounds_locked()
+            if self._checkpoint.etags:
+                self._client.load_etags(dict(self._checkpoint.etags))
+
+    def _prune_checkpoint_bounds_locked(self) -> None:
+        """Enforce bounded FIFO retention on checkpoint PR head/verdict maps."""
+
+        max_entries = self._max_checkpoint_pr_entries
+        while len(self._checkpoint.pr_heads) > max_entries:
+            oldest_key = next(iter(self._checkpoint.pr_heads))
+            self._checkpoint.pr_heads.pop(oldest_key, None)
+        while len(self._checkpoint.last_verdicts) > max_entries:
+            oldest_key = next(iter(self._checkpoint.last_verdicts))
+            self._checkpoint.last_verdicts.pop(oldest_key, None)
+
+    def _set_pr_head_locked(self, slug: str, pr_number: int, head_sha: str) -> None:
+        if not head_sha:
+            return
+        pr_key = f"{slug}#{pr_number}"
+        self._checkpoint.pr_heads.pop(pr_key, None)
+        self._checkpoint.pr_heads[pr_key] = head_sha
+        self._prune_checkpoint_bounds_locked()
+
+    def _set_pr_verdict_locked(self, slug: str, pr_number: int, verdict: GateVerdict) -> None:
+        pr_key = f"{slug}#{pr_number}"
+        self._checkpoint.last_verdicts.pop(pr_key, None)
+        self._checkpoint.last_verdicts[pr_key] = {
+            "head_sha": verdict.head_sha,
+            "state": verdict.state,
+            "description": verdict.description,
+            "updated_at": _utc_iso(self._clock()),
+        }
+        self._prune_checkpoint_bounds_locked()
+
+    def _replace_repo_open_prs_locked(self, slug: str, open_pr_numbers: Sequence[int]) -> None:
+        open_set = {num for num in open_pr_numbers if type(num) is int and num > 0}
+        self._checkpoint.open_prs_by_repo[slug] = sorted(open_set)
+        prefix = f"{slug}#"
+        active_keys = {f"{prefix}{num}" for num in open_set}
+        for stale_key in [
+            key
+            for key in self._checkpoint.pr_heads
+            if key.startswith(prefix) and key not in active_keys
+        ]:
+            self._checkpoint.pr_heads.pop(stale_key, None)
+        for stale_key in [
+            key
+            for key in self._checkpoint.last_verdicts
+            if key.startswith(prefix) and key not in active_keys
+        ]:
+            self._checkpoint.last_verdicts.pop(stale_key, None)
 
     @contextmanager
     def _head_coordination_lock(self, slug: str, head_sha: str) -> Iterator[None]:
@@ -1210,6 +1269,7 @@ class Reconciler:
             return [], [f"peer_discovery: HTTP {status_code}"]
 
         live_open_numbers: list[int] = []
+        live_heads: list[tuple[int, str]] = []
         peer_nums: list[int] = []
         for pr in live_pulls:
             pr_num = pr.get("number")
@@ -1218,12 +1278,15 @@ class Reconciler:
             live_open_numbers.append(pr_num)
             pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
             if pr_head:
-                self._checkpoint.pr_heads[f"{slug}#{pr_num}"] = pr_head
+                live_heads.append((pr_num, pr_head))
             if pr_num != primary_pr_number and pr_head == target_sha:
                 peer_nums.append(pr_num)
-        self._checkpoint.open_prs_by_repo[slug] = sorted(
-            set(live_open_numbers) | {primary_pr_number}
-        )
+        with self._checkpoint_lock:
+            self._replace_repo_open_prs_locked(
+                slug, [*live_open_numbers, primary_pr_number]
+            )
+            for pr_num, pr_head in live_heads:
+                self._set_pr_head_locked(slug, pr_num, pr_head)
 
         peer_verdicts: list[GateVerdict] = []
         incomplete_peers: list[str] = []
@@ -1244,7 +1307,8 @@ class Reconciler:
             if not live_peer_head:
                 incomplete_peers.append(f"#{peer_num}: missing_head_sha")
                 continue
-            self._checkpoint.pr_heads[f"{slug}#{peer_num}"] = live_peer_head
+            with self._checkpoint_lock:
+                self._set_pr_head_locked(slug, peer_num, live_peer_head)
             if live_peer_head != target_sha:
                 continue
             try:
@@ -1254,12 +1318,8 @@ class Reconciler:
                 status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
                 incomplete_peers.append(f"#{peer_num}: HTTP {status_code}")
                 continue
-            self._checkpoint.last_verdicts[f"{slug}#{peer_num}"] = {
-                "head_sha": peer_verdict.head_sha,
-                "state": peer_verdict.state,
-                "description": peer_verdict.description,
-                "updated_at": _utc_iso(self._clock()),
-            }
+            with self._checkpoint_lock:
+                self._set_pr_verdict_locked(slug, peer_num, peer_verdict)
             peer_verdicts.append(peer_verdict)
         return peer_verdicts, incomplete_peers
 
@@ -1687,14 +1747,9 @@ class Reconciler:
 
                     snapshot = self._build_snapshot(slug, fresh_pr)
                     verdict = self._evaluator(snapshot)
-                    pr_key = f"{slug}#{pr_number}"
-                    self._checkpoint.pr_heads[pr_key] = snapshot.head_sha
-                    self._checkpoint.last_verdicts[pr_key] = {
-                        "head_sha": verdict.head_sha,
-                        "state": verdict.state,
-                        "description": verdict.description,
-                        "updated_at": _utc_iso(self._clock()),
-                    }
+                    with self._checkpoint_lock:
+                        self._set_pr_head_locked(slug, pr_number, snapshot.head_sha)
+                        self._set_pr_verdict_locked(slug, pr_number, verdict)
 
                     if not self._client.profile.mutations_enabled:
                         return PrReconcileResult(
@@ -1817,15 +1872,21 @@ class Reconciler:
         )
 
     def _remember_open_pr(self, slug: str, pr_number: int) -> None:
-        known = self._checkpoint.open_prs_by_repo.setdefault(slug, [])
-        if pr_number not in known:
-            known.append(pr_number)
-            known.sort()
+        with self._checkpoint_lock:
+            updated = sorted(
+                set(self._checkpoint.open_prs_by_repo.get(slug, ())) | {pr_number}
+            )
+            self._checkpoint.open_prs_by_repo[slug] = updated
 
     def _forget_open_pr(self, slug: str, pr_number: int) -> None:
-        known = self._checkpoint.open_prs_by_repo.get(slug)
-        if known and pr_number in known:
-            known.remove(pr_number)
+        pr_key = f"{slug}#{pr_number}"
+        with self._checkpoint_lock:
+            updated = sorted(
+                set(self._checkpoint.open_prs_by_repo.get(slug, ())) - {pr_number}
+            )
+            self._checkpoint.open_prs_by_repo[slug] = updated
+            self._checkpoint.pr_heads.pop(pr_key, None)
+            self._checkpoint.last_verdicts.pop(pr_key, None)
 
     def poll_once(
         self,
@@ -1903,25 +1964,26 @@ class Reconciler:
                 )
                 continue
 
-            self._checkpoint.last_poll_at[slug] = _utc_iso(self._clock())
-            latest_updated = self._checkpoint.last_seen_updated_at.get(slug, "")
+            with self._checkpoint_lock:
+                self._checkpoint.last_poll_at[slug] = _utc_iso(self._clock())
+                latest_updated = self._checkpoint.last_seen_updated_at.get(slug, "")
 
-            if not_modified:
-                # Even on HTTP 304 for the PR listing, CI checks, commit statuses, and
-                # audit comments on known open PRs may have changed without bumping the
-                # PR list ETag — reconcile every cached open PR so missed webhooks converge.
-                target_pr_numbers = list(self._checkpoint.open_prs_by_repo.get(slug, ()))
-            else:
-                target_pr_numbers = []
-                for pr in pulls:
-                    pr_num = pr.get("number")
-                    if type(pr_num) is not int or pr_num <= 0:
-                        continue
-                    target_pr_numbers.append(pr_num)
-                    updated_at = str(pr.get("updated_at") or "")
-                    if updated_at > latest_updated:
-                        latest_updated = updated_at
-                self._checkpoint.open_prs_by_repo[slug] = sorted(set(target_pr_numbers))
+                if not_modified:
+                    # Even on HTTP 304 for the PR listing, CI checks, commit statuses, and
+                    # audit comments on known open PRs may have changed without bumping the
+                    # PR list ETag — reconcile every cached open PR so missed webhooks converge.
+                    target_pr_numbers = list(self._checkpoint.open_prs_by_repo.get(slug, ()))
+                else:
+                    target_pr_numbers = []
+                    for pr in pulls:
+                        pr_num = pr.get("number")
+                        if type(pr_num) is not int or pr_num <= 0:
+                            continue
+                        target_pr_numbers.append(pr_num)
+                        updated_at = str(pr.get("updated_at") or "")
+                        if updated_at > latest_updated:
+                            latest_updated = updated_at
+                    self._replace_repo_open_prs_locked(slug, target_pr_numbers)
 
             pr_results: list[PrReconcileResult] = []
             halted_diag: OwnerActionDiagnostic | None = None
@@ -1934,10 +1996,12 @@ class Reconciler:
                     status_code = (
                         exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
                     )
+                    with self._checkpoint_lock:
+                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", "")
                     pr_res = PrReconcileResult(
                         repo=slug,
                         pr_number=pr_num,
-                        head_sha=self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", ""),
+                        head_sha=cached_head,
                         source="poll",
                         profile=self._client.profile.name,
                         status="error",
@@ -1948,9 +2012,10 @@ class Reconciler:
                     halted_diag = pr_res.owner_action
                     break
 
-            if latest_updated:
-                self._checkpoint.last_seen_updated_at[slug] = latest_updated
-            active_open_count = len(self._checkpoint.open_prs_by_repo.get(slug, ()))
+            with self._checkpoint_lock:
+                if latest_updated:
+                    self._checkpoint.last_seen_updated_at[slug] = latest_updated
+                active_open_count = len(self._checkpoint.open_prs_by_repo.get(slug, ()))
             if halted_diag is not None:
                 repo_status = "halted"
             elif not_modified and not any(
@@ -1973,8 +2038,9 @@ class Reconciler:
             if halted_diag is not None:
                 break
 
-        self._checkpoint.etags = self._client.export_etags()
-        self._checkpoint.save()
+        with self._checkpoint_lock:
+            self._checkpoint.etags = self._client.export_etags()
+            self._checkpoint.save()
 
         halted = self._client.token_provider.is_halted
         return PollSweepReport(
