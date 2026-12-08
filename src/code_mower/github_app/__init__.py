@@ -59,9 +59,11 @@ from .profiles import (
 )
 from .reconciler import (
     AUDIT_STATUS_PREFIX,
+    DEFAULT_PROTECTED_PATH_PREFIXES,
     DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
     DEFAULT_TRUSTED_AUDIT_AUTHORS,
     DEFAULT_TRUSTED_AUDIT_CREATORS,
+    ChangedFileMetadata,
     DeliveryDeduplicator,
     EvaluationCoordinator,
     GateVerdict,
@@ -88,9 +90,11 @@ from .webhook import (
 
 __all__ = [
     "AUDIT_STATUS_PREFIX",
+    "ChangedFileMetadata",
     "DB_FREE_POST_BOUNDED_STATUS_ADDENDUM",
     "DEFAULT_API_BASE_URL",
     "DEFAULT_JWT_TTL_SECONDS",
+    "DEFAULT_PROTECTED_PATH_PREFIXES",
     "DEFAULT_REFRESH_SKEW_SECONDS",
     "DEFAULT_TRUSTED_AUDIT_APP_SLUGS",
     "DEFAULT_TRUSTED_AUDIT_AUTHORS",

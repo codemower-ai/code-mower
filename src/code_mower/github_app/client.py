@@ -27,7 +27,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from .auth import (
     GITHUB_API_VERSION,
@@ -38,8 +38,9 @@ from .auth import (
     InstallationTokenProvider,
     RawHttpResponse,
     RepositoryAllowlist,
+    RepositoryNotAllowedError,
 )
-from .profiles import GATE_STATUS_CONTEXT, PermissionProfile
+from .profiles import GATE_STATUS_CONTEXT, PermissionProfile, PermissionProfileError
 
 MAX_API_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_ETAG_ENTRIES = 4096
@@ -60,6 +61,8 @@ VALID_COMMIT_STATUS_STATES: frozenset[str] = frozenset(
 )
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _LINK_NEXT_RE = re.compile(r';\s*rel="next"', re.IGNORECASE)
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+_FORBIDDEN_CONTENT_RESOURCES = frozenset({"contents", "tarball", "zipball"})
 _MAX_DESCRIPTION_CHARS = 140
 
 
@@ -420,6 +423,80 @@ class GitHubAppClient:
             retry_after_seconds=remaining,
         )
 
+    def _validate_request_policy(
+        self,
+        upper_method: str,
+        path: str,
+        body: Mapping[str, Any] | None,
+    ) -> None:
+        """Enforce allowlist, metadata-only scope, and permitted mutation endpoints centrally."""
+
+        if not path.startswith("/"):
+            raise ValueError(f"GitHub API path must start with '/': {path!r}")
+        base_path, _, _query = path.partition("?")
+        if any(ch.isspace() or ord(ch) < 32 for ch in base_path):
+            raise ValueError(f"GitHub API path contains invalid whitespace/control chars: {path!r}")
+        if _ENCODED_TRAVERSAL_RE.search(base_path) or "\\" in base_path:
+            raise PermissionProfileError(
+                f"GitHub API path contains forbidden traversal encoding: {path!r}"
+            )
+
+        segments = base_path.split("/")
+        # Leading "/" produces segments[0] == ""; every remaining segment must be non-empty
+        # and free of dot-segments so paths cannot escape /repos/{owner}/{repo}.
+        tail_segments = segments[1:]
+        if not tail_segments or any(seg in {"", ".", ".."} for seg in tail_segments):
+            raise PermissionProfileError(
+                f"GitHub API path must be canonical without empty or dot segments: {path!r}"
+            )
+        if len(tail_segments) < 3 or tail_segments[0] != "repos":
+            raise RepositoryNotAllowedError(
+                f"GitHub API path {path!r} escapes allowlisted /repos/{{owner}}/{{repo}} scope"
+            )
+        owner = unquote(tail_segments[1])
+        repo_name = unquote(tail_segments[2])
+        if "/" in owner or "/" in repo_name or "\\" in owner or "\\" in repo_name:
+            raise RepositoryNotAllowedError(
+                f"GitHub API path {path!r} contains invalid repository segment"
+            )
+        self._allowlist.assert_allowed(f"{owner}/{repo_name}")
+
+        repo_subpath = tail_segments[3:]
+        if repo_subpath and (
+            repo_subpath[0] in _FORBIDDEN_CONTENT_RESOURCES
+            or (
+                len(repo_subpath) >= 2
+                and repo_subpath[0] == "git"
+                and repo_subpath[1] in {"blobs", "trees"}
+            )
+        ):
+            raise PermissionProfileError(
+                f"GitHub API content/blob endpoint {path!r} is forbidden by metadata-only policy"
+            )
+
+        if upper_method in {"GET", "HEAD"}:
+            return
+        if upper_method == "POST":
+            is_commit_status = (
+                len(repo_subpath) == 2
+                and repo_subpath[0] == "statuses"
+                and bool(_SHA40_RE.match(repo_subpath[1]))
+            )
+            if not is_commit_status:
+                raise PermissionProfileError(
+                    f"POST {path!r} is forbidden; only /repos/{{owner}}/{{repo}}/statuses/{{sha}} "
+                    "is permitted under ADR #1146"
+                )
+            self._profile.assert_mutation_allowed("post_bounded_status")
+            if not isinstance(body, Mapping) or str(body.get("context") or "").strip() != GATE_STATUS_CONTEXT:
+                raise PermissionProfileError(
+                    f"POST {path!r} must publish strictly context={GATE_STATUS_CONTEXT!r}"
+                )
+            return
+        raise PermissionProfileError(
+            f"HTTP method {upper_method!r} on {path!r} is forbidden by GitHub App policy"
+        )
+
     def request(
         self,
         method: str,
@@ -439,8 +516,7 @@ class GitHubAppClient:
             raise GitHubAppAuthError(
                 f"disallowed Accept media type {accept!r}; metadata-only JSON required"
             )
-        if not path.startswith("/"):
-            raise ValueError(f"GitHub API path must start with '/': {path!r}")
+        self._validate_request_policy(upper_method, path, body)
 
         self._token_provider.assert_not_halted()
         self._check_shared_rate_limit(upper_method, path)
@@ -901,8 +977,11 @@ class GitHubAppClient:
             raise ValueError(f"invalid commit status state: {state!r}")
         bounded_description = str(description or "").strip()[:_MAX_DESCRIPTION_CHARS]
         cleaned_context = str(context or "").strip()
-        if not cleaned_context:
-            raise ValueError("commit status context must be non-empty")
+        if cleaned_context != GATE_STATUS_CONTEXT:
+            raise PermissionProfileError(
+                f"commit status context {context!r} is forbidden; "
+                f"ADR #1146 authorizes only {GATE_STATUS_CONTEXT!r}"
+            )
 
         existing = self.list_commit_statuses(slug, head_sha)
         latest_matching = next(

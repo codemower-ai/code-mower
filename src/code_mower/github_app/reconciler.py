@@ -81,6 +81,12 @@ DEFAULT_TRUSTED_AUDIT_AUTHORS: frozenset[str] = frozenset(
 # run a dedicated non-github-actions audit app/bot may opt in explicitly.
 DEFAULT_TRUSTED_AUDIT_APP_SLUGS: tuple[str, ...] = ()
 DEFAULT_TRUSTED_AUDIT_CREATORS: tuple[str, ...] = ()
+DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
+    ".github/workflows/",
+    ".github/CODEOWNERS",
+    "CODEOWNERS",
+    ".code-mower/",
+)
 _AUDIT_LANE_ALIASES: Mapping[str, str] = {
     "claude-audit": "claude",
     "devin-cli": "devin",
@@ -332,6 +338,105 @@ class ReconciliationCheckpoint:
 
 
 @dataclass(frozen=True)
+class ChangedFileMetadata:
+    """Strictly metadata-only PR changed-file entry (zero patch or file contents)."""
+
+    filename: str
+    status: str = "modified"
+    additions: int = 0
+    deletions: int = 0
+
+
+def _normalize_changed_file_entry(
+    entry: ChangedFileMetadata | Mapping[str, Any] | tuple[Any, ...] | str,
+) -> ChangedFileMetadata | None:
+    if isinstance(entry, ChangedFileMetadata):
+        cleaned = entry.filename.strip()
+        return entry if cleaned else None
+    if isinstance(entry, str):
+        cleaned = entry.strip()
+        return ChangedFileMetadata(filename=cleaned) if cleaned else None
+    if isinstance(entry, Mapping):
+        filename = str(entry.get("filename") or "").strip()
+        if not filename:
+            return None
+        additions = entry.get("additions")
+        deletions = entry.get("deletions")
+        return ChangedFileMetadata(
+            filename=filename,
+            status=str(entry.get("status") or "modified").strip().lower(),
+            additions=additions if type(additions) is int and additions >= 0 else 0,
+            deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
+        )
+    if isinstance(entry, tuple) and len(entry) >= 1:
+        filename = str(entry[0] or "").strip()
+        if not filename:
+            return None
+        status = str(entry[1] or "modified").strip().lower() if len(entry) > 1 else "modified"
+        raw_add = entry[2] if len(entry) > 2 else 0
+        raw_del = entry[3] if len(entry) > 3 else 0
+        return ChangedFileMetadata(
+            filename=filename,
+            status=status,
+            additions=raw_add if type(raw_add) is int and raw_add >= 0 else 0,
+            deletions=raw_del if type(raw_del) is int and raw_del >= 0 else 0,
+        )
+    return None
+
+
+def _matches_protected_path(filename: str, prefixes: Sequence[str]) -> bool:
+    normalized = filename.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/").lower()
+    if not normalized:
+        return False
+    for raw_prefix in prefixes:
+        prefix = str(raw_prefix or "").replace("\\", "/")
+        while prefix.startswith("./"):
+            prefix = prefix[2:]
+        prefix = prefix.lstrip("/").lower()
+        if not prefix:
+            continue
+        if prefix.endswith("/"):
+            if normalized.startswith(prefix):
+                return True
+        elif normalized == prefix or normalized.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _is_test_file_path(filename: str) -> bool:
+    normalized = filename.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/").lower()
+    if not normalized:
+        return False
+    if (
+        normalized.startswith("tests/")
+        or "/tests/" in normalized
+        or normalized.startswith("test/")
+        or "/test/" in normalized
+    ):
+        return True
+    base = normalized.rsplit("/", 1)[-1]
+    return (
+        base.startswith("test_")
+        or "_test." in base
+        or ".test." in base
+        or ".spec." in base
+        or "_spec." in base
+    )
+
+
+def _triggers_test_integrity_guard(entry: ChangedFileMetadata) -> bool:
+    if not _is_test_file_path(entry.filename):
+        return False
+    return entry.status == "removed" or (entry.deletions > 0 and entry.additions == 0)
+
+
+@dataclass(frozen=True)
 class PullRequestSnapshot:
     """Metadata-only live pull request snapshot (zero diff/patch content)."""
 
@@ -347,12 +452,13 @@ class PullRequestSnapshot:
     base_ref: str
     updated_at: str
     default_branch: str = ""
-    changed_files: tuple[str, ...] = ()
+    changed_files: tuple[ChangedFileMetadata | Mapping[str, Any] | tuple[Any, ...] | str, ...] | None = None
     check_runs: tuple[Mapping[str, Any], ...] = ()
     commit_statuses: tuple[Mapping[str, Any], ...] = ()
     comments: tuple[Mapping[str, Any], ...] = ()
     publication_check_runs: tuple[Mapping[str, Any], ...] = ()
     publication_runs: Mapping[int, Mapping[str, Any]] = field(default_factory=dict)
+    owner_approved: bool = False
 
 
 @dataclass(frozen=True)
@@ -842,6 +948,9 @@ def default_metadata_gate_evaluator(
     trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
     trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
     trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+    require_changed_files: bool = True,
+    protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES,
+    owner_approval_labels: frozenset[str] = frozenset(),
 ) -> GateVerdict:
     """Deterministic metadata-only merge-bar evaluator enforcing exact-HEAD and green CI.
 
@@ -1016,6 +1125,72 @@ def default_metadata_gate_evaluator(
             reasons=("independent_review_required",),
         )
 
+    # ADR #1146 / #1096 metadata-only policy guardrails before publishing success:
+    # (a) changed-file metadata must be available when required,
+    # (b) protected-path edits require explicit owner approval,
+    # (c) test deletions/emptying trigger the test-integrity guard without owner approval.
+    if require_changed_files and snapshot.changed_files is None:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=(
+                f"Policy evidence unavailable: changed-file metadata missing for "
+                f"{snapshot.head_sha[:7]}."
+            ),
+            reasons=("policy_evidence_unavailable",),
+        )
+
+    if snapshot.changed_files is not None:
+        normalized_files = [
+            entry
+            for raw in snapshot.changed_files
+            if (entry := _normalize_changed_file_entry(raw)) is not None
+        ]
+        has_owner_approval = snapshot.owner_approved or bool(
+            owner_approval_labels and (label_set & owner_approval_labels)
+        )
+        if not has_owner_approval:
+            protected_hits = sorted(
+                {
+                    entry.filename
+                    for entry in normalized_files
+                    if _matches_protected_path(entry.filename, protected_path_prefixes)
+                }
+            )
+            if protected_hits:
+                return GateVerdict(
+                    repo=snapshot.repo,
+                    pr_number=snapshot.pr_number,
+                    head_sha=snapshot.head_sha,
+                    state="pending",
+                    description=(
+                        f"Owner action required: protected path modified "
+                        f"({', '.join(protected_hits[:2])})."
+                    )[:140],
+                    reasons=("protected_path_owner_approval_required",),
+                )
+            test_integrity_hits = sorted(
+                {
+                    entry.filename
+                    for entry in normalized_files
+                    if _triggers_test_integrity_guard(entry)
+                }
+            )
+            if test_integrity_hits:
+                return GateVerdict(
+                    repo=snapshot.repo,
+                    pr_number=snapshot.pr_number,
+                    head_sha=snapshot.head_sha,
+                    state="failure",
+                    description=(
+                        f"Owner action required: test integrity guard triggered "
+                        f"({', '.join(test_integrity_hits[:2])})."
+                    )[:140],
+                    reasons=("test_integrity_guard_triggered",),
+                )
+
     return GateVerdict(
         repo=snapshot.repo,
         pr_number=snapshot.pr_number,
@@ -1164,7 +1339,7 @@ class Reconciler:
         coordinator: EvaluationCoordinator | None = None,
         checkpoint: ReconciliationCheckpoint | None = None,
         clock: Callable[[], float] | None = None,
-        fetch_files_metadata: bool = False,
+        fetch_files_metadata: bool = True,
         fetch_comments_metadata: bool = True,
         max_checkpoint_pr_entries: int = DEFAULT_MAX_CHECKPOINT_PR_ENTRIES,
     ) -> None:
@@ -1585,14 +1760,24 @@ class Reconciler:
         check_runs = tuple(self._client.list_check_runs(slug, head_sha))
         commit_statuses = tuple(self._client.list_commit_statuses(slug, head_sha))
 
-        changed_files: tuple[str, ...] = ()
+        changed_files: tuple[ChangedFileMetadata, ...] | None = None
         if self._fetch_files_metadata:
             raw_files = self._client.list_pull_files_metadata(slug, pr_number)
-            changed_files = tuple(
-                str(item.get("filename") or "")
-                for item in raw_files
-                if isinstance(item, Mapping) and item.get("filename")
-            )
+            parsed_files: list[ChangedFileMetadata] = []
+            for item in raw_files:
+                if not isinstance(item, Mapping) or not item.get("filename"):
+                    continue
+                additions = item.get("additions")
+                deletions = item.get("deletions")
+                parsed_files.append(
+                    ChangedFileMetadata(
+                        filename=str(item["filename"]),
+                        status=str(item.get("status") or "modified").strip().lower(),
+                        additions=additions if type(additions) is int and additions >= 0 else 0,
+                        deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
+                    )
+                )
+            changed_files = tuple(parsed_files)
 
         comments: tuple[Mapping[str, Any], ...] = ()
         if self._fetch_comments_metadata:

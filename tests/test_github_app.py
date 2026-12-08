@@ -30,6 +30,7 @@ from code_mower.github_app import (
     GATE_STATUS_CONTEXT,
     PROFILE_ACTIVE,
     PROFILE_SHADOW,
+    ChangedFileMetadata,
     DeliveryDeduplicator,
     EvaluationCoordinator,
     GitHubAppAuthError,
@@ -43,6 +44,7 @@ from code_mower.github_app import (
     InstallationRevokedError,
     InstallationTokenProvider,
     MutationsHaltedError,
+    PermissionProfileError,
     PullRequestSnapshot,
     RawHttpResponse,
     Reconciler,
@@ -1166,6 +1168,84 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         self.assertEqual(second.action, "skipped_unchanged")
         self.assertEqual(len(posted), 1)
 
+        # ADR #1146 restricts publish_commit_status_idempotent strictly to code-mower/gate!
+        for bad_context in ("code-mower/audit/claude", "ci/unit", ""):
+            with self.assertRaises((PermissionProfileError, ValueError)):
+                active_client.publish_commit_status_idempotent(
+                    "acme/widget",
+                    SHA_A,
+                    state="success",
+                    description="forged",
+                    context=bad_context,
+                )
+        self.assertEqual(len(posted), 1)
+
+    def test_client_request_enforces_allowlist_and_permitted_mutation_endpoints(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del headers, body, timeout
+            calls.append((method, url))
+            return _json_response(200, {})
+
+        shadow_client, _ = self._build_client(transport, profile_name="shadow")
+        active_client, _ = self._build_client(transport, profile_name="active")
+
+        # 1. Non-allowlisted repos and paths escaping /repos/{owner}/{repo} are rejected centrally.
+        for escaped_path in (
+            "/repos/evil/other/pulls",
+            "/user",
+            "/orgs/acme/repos",
+        ):
+            with self.assertRaises(RepositoryNotAllowedError):
+                active_client.request("GET", escaped_path)
+
+        # 2. Traversal / dot-segments / content-blob endpoints are blocked at the HTTP boundary.
+        for forbidden_get in (
+            "/repos/acme/widget/../other/pulls",
+            "/repos/acme/widget/%2e%2e/other/pulls",
+            "/repos/acme/widget/contents/README.md",
+            "/repos/acme/widget/git/blobs/" + SHA_A,
+            "/repos/acme/widget/tarball/main",
+        ):
+            with self.assertRaises(PermissionProfileError):
+                active_client.request("GET", forbidden_get)
+
+        # 3. Non-GET/HEAD methods (PUT/PATCH/DELETE) and non-status POSTs are blocked centrally.
+        for method, path, payload in (
+            ("PUT", "/repos/acme/widget/pulls/1/merge", {"merge_method": "squash"}),
+            ("PATCH", "/repos/acme/widget/pulls/1", {"state": "closed"}),
+            ("DELETE", "/repos/acme/widget/git/refs/heads/feat", None),
+            ("POST", "/repos/acme/widget/issues/1/comments", {"body": "nope"}),
+            ("POST", f"/repos/acme/widget/statuses/{SHA_A}", {"context": "code-mower/audit/claude", "state": "success"}),
+        ):
+            with self.assertRaises(PermissionProfileError):
+                active_client.request(method, path, body=payload)
+
+        # 4. Shadow profile blocks even POST /repos/{owner}/{repo}/statuses/{sha}.
+        with self.assertRaises(PermissionProfileError):
+            shadow_client.request(
+                "POST",
+                f"/repos/acme/widget/statuses/{SHA_A}",
+                body={"context": GATE_STATUS_CONTEXT, "state": "success"},
+            )
+        self.assertEqual(calls, [])
+
+        # 5. Active profile permits POST /repos/{owner}/{repo}/statuses/{sha} with code-mower/gate.
+        resp = active_client.request(
+            "POST",
+            f"/repos/acme/widget/statuses/{SHA_A}",
+            body={"context": GATE_STATUS_CONTEXT, "state": "success", "description": "ok"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(len(calls), 1)
+
     def test_rate_limit_exceeding_max_backoff_fails_fast_without_premature_retry(self) -> None:
         clock = FakeClock(1_770_000_000.0)
         calls = {"n": 0}
@@ -2285,6 +2365,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
             default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             check_runs=({"name": "ci", "status": "completed", "conclusion": "success"},),
             comments=(trusted_comment_a,),
             publication_check_runs=(receipt_a,),
@@ -2645,6 +2726,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             head_ref="feat/rerun",
             base_ref="main",
             updated_at="2026-12-07T00:06:00Z",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             check_runs=(
                 {"name": "ci/unit", "status": "completed", "conclusion": "success"},
                 {
@@ -2777,6 +2859,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 base_ref="main",
                 updated_at="2026-12-07T00:00:00Z",
                 default_branch="main",
+                changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
                 check_runs=(
                     {
                         "name": "ci/unit",
@@ -2788,6 +2871,132 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 publication_check_runs=(receipt,),
             )
             self.assertEqual(default_metadata_gate_evaluator(ok_ci).state, "success")
+
+    def test_changed_files_missing_protected_path_and_test_integrity_guardrails(self) -> None:
+        wf_sha = "d" * 40
+        value = {
+            "schema": audit_publication.SCHEMA,
+            "repository_id": 101,
+            "pr_number": 91,
+            "head_sha_start": SHA_A,
+            "head_sha_end": SHA_A,
+            "lane": "claude",
+            "verdict": "PASS",
+            "created_at": 1_770_000_010,
+            "source_run_id": 7101,
+            "source_run_attempt": 1,
+            "source_job_id": 7102,
+        }
+        comment = {
+            "id": 910,
+            "user": {"login": "github-actions[bot]"},
+            "body": audit_publication.render(value, {"id": 9910, "head_sha": wf_sha}, 910),
+        }
+        receipt = {
+            "id": 9911,
+            "name": audit_publication.receipt_name(value, 910),
+            "head_sha": wf_sha,
+            "status": "completed",
+            "conclusion": "success",
+            "details_url": "https://github.com/acme/widget/actions/runs/9910/job/9911",
+            "app": {"slug": "github-actions"},
+            "workflow_name": audit_publication.WORKFLOW_NAME,
+            "workflow_path": audit_publication.WORKFLOW,
+            "check_suite": {"head_branch": "main"},
+        }
+
+        def _snap(
+            changed_files: Any,
+            *,
+            owner_approved: bool = False,
+        ) -> PullRequestSnapshot:
+            return PullRequestSnapshot(
+                repo="acme/widget",
+                repo_id=101,
+                pr_number=91,
+                head_sha=SHA_A,
+                state="open",
+                draft=False,
+                author="dev",
+                labels=("builder:codex", "needs-claude-audit"),
+                head_ref="feat/policy",
+                base_ref="main",
+                updated_at="2026-12-07T00:00:00Z",
+                default_branch="main",
+                changed_files=changed_files,
+                check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
+                comments=(comment,),
+                publication_check_runs=(receipt,),
+                owner_approved=owner_approved,
+            )
+
+        # (a) Missing changed-file metadata -> fail closed pending (never success).
+        missing_verdict = default_metadata_gate_evaluator(_snap(None))
+        self.assertEqual(missing_verdict.state, "pending")
+        self.assertEqual(missing_verdict.reasons, ("policy_evidence_unavailable",))
+
+        # (b) Protected path modified without owner approval -> fail closed pending.
+        for protected_path in (
+            ".github/workflows/ci.yml",
+            ".github/CODEOWNERS",
+            "CODEOWNERS",
+            ".code-mower/config.yml",
+        ):
+            prot_verdict = default_metadata_gate_evaluator(
+                _snap((ChangedFileMetadata(protected_path, "modified", 3, 1),))
+            )
+            self.assertEqual(prot_verdict.state, "pending")
+            self.assertEqual(prot_verdict.reasons, ("protected_path_owner_approval_required",))
+            # With explicit owner approval -> passes cleanly.
+            self.assertEqual(
+                default_metadata_gate_evaluator(
+                    _snap(
+                        (ChangedFileMetadata(protected_path, "modified", 3, 1),),
+                        owner_approved=True,
+                    )
+                ).state,
+                "success",
+            )
+
+        # (c) Test-integrity guard: deleted or emptied test files fail closed without owner approval.
+        for bad_test_file in (
+            ChangedFileMetadata("tests/test_auth.py", "removed", 0, 45),
+            ChangedFileMetadata("tests/test_auth.py", "modified", 0, 20),
+            ChangedFileMetadata("src/auth_test.ts", "removed", 0, 12),
+        ):
+            ti_verdict = default_metadata_gate_evaluator(_snap((bad_test_file,)))
+            self.assertEqual(ti_verdict.state, "failure")
+            self.assertEqual(ti_verdict.reasons, ("test_integrity_guard_triggered",))
+
+        # Normal test modification (additions > 0) passes cleanly!
+        ok_test_edit = default_metadata_gate_evaluator(
+            _snap((ChangedFileMetadata("tests/test_auth.py", "modified", 10, 4),))
+        )
+        self.assertEqual(ok_test_edit.state, "success")
+
+        # (d) End-to-end through Reconciler (default fetch_files_metadata=True):
+        #     protected workflow file in /pulls/{n}/files with patch stripped still withholds success.
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr("acme/widget", 92, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
+        server.files[("acme/widget", 92)] = [
+            {
+                "filename": ".github/workflows/release.yml",
+                "status": "modified",
+                "additions": 2,
+                "deletions": 1,
+                "patch": "@@ -1 +1 @@ SECRET PATCH MUST BE STRIPPED",
+            }
+        ]
+        reconciler = self._make_reconciler(server, profile_name="active")
+        res = reconciler.reconcile_pr("acme/widget", 92, source="poll")
+        self.assertEqual(res.verdict.state, "pending")
+        self.assertEqual(res.verdict.reasons, ("protected_path_owner_approval_required",))
 
     def test_commit_statuses_included_in_ci_verdict_latest_per_context(self) -> None:
         opt_in_creators = ("dedicated-audit-bot[bot]",)
@@ -2862,6 +3071,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             head_ref="feat/b",
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             commit_statuses=(
                 {"context": "code-mower/gate", "state": "failure"},
                 {"context": "ci/buildkite", "state": "success"},
@@ -3301,6 +3511,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
             default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
             comments=(comment,),
             publication_runs={9520: {**base_run, "status": "completed", "conclusion": "success"}},
