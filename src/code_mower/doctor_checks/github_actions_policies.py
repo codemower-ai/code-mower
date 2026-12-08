@@ -60,8 +60,13 @@ class InstalledPrtWorkflow:
 
     @property
     def required_events(self) -> tuple[str, ...]:
-        known = KNOWN_PRT_WORKFLOW_REQUIRED_EVENTS.get(self.path, ())
-        return tuple(dict.fromkeys((PULL_REQUEST_TARGET_EVENT, *self.triggers, *known)))
+        if self.triggers:
+            return tuple(dict.fromkeys((PULL_REQUEST_TARGET_EVENT, *self.triggers)))
+        known = KNOWN_PRT_WORKFLOW_REQUIRED_EVENTS.get(
+            self.path,
+            (PULL_REQUEST_TARGET_EVENT,),
+        )
+        return tuple(dict.fromkeys((PULL_REQUEST_TARGET_EVENT, *known)))
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -211,31 +216,48 @@ def extract_workflow_triggers(content: str) -> tuple[str, ...]:
     return _extract_triggers_stdlib(content)
 
 
+def scan_pull_request_target_workflows(
+    repo_root: Path,
+) -> tuple[tuple[InstalledPrtWorkflow, ...], list[dict[str, str]]]:
+    """Scan ``.github/workflows`` for ``pull_request_target`` workflows and read errors."""
+
+    workflows_dir = repo_root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return (), []
+    discovered: list[InstalledPrtWorkflow] = []
+    unreadable: list[dict[str, str]] = []
+    try:
+        entries = list(workflows_dir.iterdir())
+    except OSError as exc:
+        return (), [{"workflow": ".github/workflows", "error_type": exc.__class__.__name__}]
+    candidates = sorted(
+        path
+        for path in entries
+        if path.is_file() and path.suffix.lower() in {".yml", ".yaml"}
+    )
+    for workflow_file in candidates:
+        rel_path = f".github/workflows/{workflow_file.name}"
+        try:
+            content = workflow_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            unreadable.append(
+                {"workflow": rel_path, "error_type": exc.__class__.__name__}
+            )
+            continue
+        triggers = extract_workflow_triggers(content)
+        if PULL_REQUEST_TARGET_EVENT not in triggers:
+            continue
+        discovered.append(InstalledPrtWorkflow(path=rel_path, triggers=triggers))
+    return tuple(discovered), unreadable
+
+
 def discover_pull_request_target_workflows(
     repo_root: Path,
 ) -> tuple[InstalledPrtWorkflow, ...]:
     """Scan ``.github/workflows`` for workflows triggered by ``pull_request_target``."""
 
-    workflows_dir = repo_root / ".github" / "workflows"
-    if not workflows_dir.is_dir():
-        return ()
-    discovered: list[InstalledPrtWorkflow] = []
-    candidates = sorted(
-        path
-        for path in workflows_dir.iterdir()
-        if path.is_file() and path.suffix.lower() in {".yml", ".yaml"}
-    )
-    for workflow_file in candidates:
-        try:
-            content = workflow_file.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        triggers = extract_workflow_triggers(content)
-        if PULL_REQUEST_TARGET_EVENT not in triggers:
-            continue
-        rel_path = f".github/workflows/{workflow_file.name}"
-        discovered.append(InstalledPrtWorkflow(path=rel_path, triggers=triggers))
-    return tuple(discovered)
+    discovered, _unreadable = scan_pull_request_target_workflows(repo_root)
+    return discovered
 
 
 def _normalize_workflow_path(path: str) -> str:
@@ -400,11 +422,19 @@ def recommended_pull_request_target_policy(
     """Build the minimal scoped GitHub Actions policy payload for installed workflows."""
 
     workflow_paths = [workflow.path for workflow in workflows]
-    events: list[str] = list(DEFAULT_REQUIRED_POLICY_EVENTS)
+    discovered_events: list[str] = []
     for workflow in workflows:
         for event in workflow.required_events:
-            if event not in events:
-                events.append(event)
+            if event not in discovered_events:
+                discovered_events.append(event)
+    events: list[str] = [
+        event for event in DEFAULT_REQUIRED_POLICY_EVENTS if event in discovered_events
+    ]
+    for event in discovered_events:
+        if event not in events:
+            events.append(event)
+    if not events:
+        events.append(PULL_REQUEST_TARGET_EVENT)
     return {
         "name": "Allow Code Mower pull_request_target workflows",
         "target": "actions",
@@ -426,12 +456,46 @@ def recommended_pull_request_target_policy(
     }
 
 
+def _describe_conflicting_policy(conflict: Mapping[str, Any]) -> str:
+    policy_id = conflict.get("id")
+    name = str(conflict.get("name") or "").strip()
+    label = f"policy #{policy_id}" if policy_id not in (None, "") else "unnamed policy"
+    if name:
+        label = f"{label} ({name!r})"
+    excluded = conflict.get("excluded_events") or []
+    if excluded:
+        label = f"{label} excluding {', '.join(str(item) for item in excluded)}"
+    return label
+
+
 def _policy_remediation(
     *,
     slug: str,
     recommended_policy: Mapping[str, Any],
     api_unavailable: bool = False,
+    conflicting_policies: Sequence[Mapping[str, Any]] = (),
+    missing_workflows: Sequence[str] = (),
 ) -> str:
+    if conflicting_policies:
+        conflict_summary = "; ".join(
+            _describe_conflicting_policy(conflict) for conflict in conflicting_policies
+        )
+        required_events = recommended_policy["rules"][0]["parameters"]["allowed_events"]
+        missing_note = (
+            f" Also ensure uncovered workflow(s) ({', '.join(missing_workflows)}) are covered "
+            "by an active policy."
+            if missing_workflows
+            else ""
+        )
+        return (
+            f"Existing active Actions policy/policies restrict required workflow events "
+            f"({conflict_summary}). Because active GitHub Actions policies intersect, "
+            "creating another policy will not override an existing restriction. Update or "
+            "review the conflicting policy at "
+            f"https://github.com/{slug}/settings/actions/rules (or organization Actions "
+            "policies if inherited) so `restrict_action_events.allowed_events` includes "
+            f"{', '.join(required_events)}.{missing_note} (see docs/github-setup.md)."
+        )
     policy_json = json.dumps(recommended_policy, separators=(",", ":"))
     prefix = (
         f"Could not read GitHub Actions policies for {slug}; verify with a "
@@ -452,11 +516,18 @@ def _policy_remediation(
 def _evaluate_active_policies(
     workflows: Sequence[InstalledPrtWorkflow],
     active_policies: Sequence[Mapping[str, Any]],
-) -> tuple[list[str], list[str], dict[str, list[str]], list[int | str]]:
+) -> tuple[
+    list[str],
+    list[str],
+    dict[str, list[str]],
+    list[int | str],
+    list[dict[str, Any]],
+]:
     covered_workflows: list[str] = []
     missing_workflows: list[str] = []
     missing_events_by_workflow: dict[str, list[str]] = {}
     matching_policy_ids: list[int | str] = []
+    conflicts_by_key: dict[tuple[Any, str], dict[str, Any]] = {}
 
     for workflow in workflows:
         effective_allowed: set[str] | None = None
@@ -473,13 +544,43 @@ def _evaluate_active_policies(
             policy_id = policy.get("id")
             if isinstance(policy_id, (int, str)) and policy_id != "":
                 matched_ids.append(policy_id)
+            policy_effective: set[str] | None = None
             for allowed in allowed_sets:
+                policy_effective = (
+                    set(allowed)
+                    if policy_effective is None
+                    else (policy_effective & allowed)
+                )
                 effective_allowed = (
                     set(allowed)
                     if effective_allowed is None
                     else (effective_allowed & allowed)
                 )
-        if effective_allowed is None or PULL_REQUEST_TARGET_EVENT not in effective_allowed:
+            assert policy_effective is not None
+            excluded = [
+                event
+                for event in workflow.required_events
+                if event not in policy_effective
+            ]
+            if excluded:
+                policy_name = str(policy.get("name") or "")
+                key = (policy_id, policy_name)
+                entry = conflicts_by_key.setdefault(
+                    key,
+                    {
+                        "id": policy_id,
+                        "name": policy_name,
+                        "source_type": str(policy.get("source_type") or ""),
+                        "workflows": [],
+                        "excluded_events": [],
+                    },
+                )
+                if workflow.path not in entry["workflows"]:
+                    entry["workflows"].append(workflow.path)
+                for event in excluded:
+                    if event not in entry["excluded_events"]:
+                        entry["excluded_events"].append(event)
+        if effective_allowed is None:
             missing_workflows.append(workflow.path)
             continue
         missing_events = [
@@ -497,6 +598,7 @@ def _evaluate_active_policies(
         missing_workflows,
         missing_events_by_workflow,
         matching_policy_ids,
+        list(conflicts_by_key.values()),
     )
 
 
@@ -557,8 +659,29 @@ def check_pull_request_target_policy(
             },
         )
 
-    workflows = discover_pull_request_target_workflows(repo_root)
+    workflows, unreadable_workflows = scan_pull_request_target_workflows(repo_root)
     if not workflows:
+        if unreadable_workflows:
+            return DoctorCheck(
+                name="github.actions.pull_request_target_policy",
+                status=STATUS_WARN,
+                message=(
+                    f"could not read {len(unreadable_workflows)} workflow file(s) "
+                    f"for {slug} to check pull_request_target policy requirements"
+                ),
+                detail={
+                    "repo": slug,
+                    "private": False,
+                    "owner_action": True,
+                    "owner_action_kind": "github_actions_pull_request_target_workflow_discovery",
+                    "installed_workflows": [],
+                    "unreadable_workflows": unreadable_workflows,
+                },
+                remediation=(
+                    "Fix unreadable or non-UTF-8 workflow files under "
+                    ".github/workflows/, then rerun `code-mower doctor --github`."
+                ),
+            )
         return DoctorCheck(
             name="github.actions.pull_request_target_policy",
             status=STATUS_SKIP,
@@ -580,6 +703,8 @@ def check_pull_request_target_policy(
         "installed_workflows": installed_paths,
         "required_events": required_events,
     }
+    if unreadable_workflows:
+        base_detail["unreadable_workflows"] = unreadable_workflows
 
     policy_summaries, list_detail = _fetch_repo_actions_policies(
         gh_path=gh_path,
@@ -663,6 +788,7 @@ def check_pull_request_target_policy(
         missing_workflows,
         missing_events_by_workflow,
         matching_policy_ids,
+        conflicting_policies,
     ) = _evaluate_active_policies(workflows, active_policies)
 
     if incomplete_policy_checks:
@@ -683,6 +809,7 @@ def check_pull_request_target_policy(
                 "covered_workflows": covered_workflows,
                 "missing_workflows": missing_workflows,
                 "missing_events_by_workflow": missing_events_by_workflow,
+                "conflicting_policies": conflicting_policies,
                 "incomplete_policy_checks": incomplete_policy_checks,
                 "recommended_policy": recommended_policy,
             },
@@ -690,10 +817,39 @@ def check_pull_request_target_policy(
                 slug=slug,
                 recommended_policy=recommended_policy,
                 api_unavailable=True,
+                conflicting_policies=conflicting_policies,
+                missing_workflows=missing_workflows,
             ),
         )
 
     if not missing_workflows and not missing_events_by_workflow:
+        if unreadable_workflows:
+            return DoctorCheck(
+                name="github.actions.pull_request_target_policy",
+                status=STATUS_WARN,
+                message=(
+                    f"{slug} active GitHub Actions policy covers readable "
+                    f"pull_request_target workflow(s), but {len(unreadable_workflows)} "
+                    "workflow file(s) could not be read"
+                ),
+                detail={
+                    **base_detail,
+                    "owner_action": True,
+                    "owner_action_kind": "github_actions_pull_request_target_workflow_discovery",
+                    "policy_count": len(policy_summaries),
+                    "active_policy_count": len(active_policies),
+                    "inactive_policy_count": len(inactive_policies),
+                    "matching_policy_ids": matching_policy_ids,
+                    "covered_workflows": covered_workflows,
+                    "missing_workflows": [],
+                    "missing_events_by_workflow": {},
+                    "conflicting_policies": [],
+                },
+                remediation=(
+                    "Fix unreadable or non-UTF-8 workflow files under "
+                    ".github/workflows/, then rerun `code-mower doctor --github`."
+                ),
+            )
         return DoctorCheck(
             name="github.actions.pull_request_target_policy",
             status=STATUS_PASS,
@@ -710,6 +866,7 @@ def check_pull_request_target_policy(
                 "covered_workflows": covered_workflows,
                 "missing_workflows": [],
                 "missing_events_by_workflow": {},
+                "conflicting_policies": [],
             },
         )
 
@@ -738,6 +895,12 @@ def check_pull_request_target_policy(
                 for path, events in missing_events_by_workflow.items()
             ]
             problems.append("missing allowed_events: " + "; ".join(event_gaps))
+        if conflicting_policies:
+            conflict_labels = ", ".join(
+                _describe_conflicting_policy(conflict)
+                for conflict in conflicting_policies
+            )
+            problems.append(f"conflicting active policy: {conflict_labels}")
 
     return DoctorCheck(
         name="github.actions.pull_request_target_policy",
@@ -759,11 +922,14 @@ def check_pull_request_target_policy(
             "covered_workflows": covered_workflows,
             "missing_workflows": missing_workflows,
             "missing_events_by_workflow": missing_events_by_workflow,
+            "conflicting_policies": conflicting_policies,
             "recommended_policy": recommended_policy,
         },
         remediation=_policy_remediation(
             slug=slug,
             recommended_policy=recommended_policy,
+            conflicting_policies=conflicting_policies,
+            missing_workflows=missing_workflows,
         ),
     )
 
@@ -777,4 +943,5 @@ __all__ = (
     "discover_pull_request_target_workflows",
     "extract_workflow_triggers",
     "recommended_pull_request_target_policy",
+    "scan_pull_request_target_workflows",
 )

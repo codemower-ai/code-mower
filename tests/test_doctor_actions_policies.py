@@ -430,6 +430,181 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
             ["workflow_dispatch"],
         )
         self.assertIn("missing allowed_events", check.message)
+        self.assertEqual(len(check.detail["conflicting_policies"]), 1)
+        self.assertEqual(check.detail["conflicting_policies"][0]["id"], 26284)
+        self.assertIn("policy #26284", str(check.remediation))
+        self.assertIn("intersect", str(check.remediation))
+        self.assertNotIn("gh api -X POST", str(check.remediation))
+
+    def test_conflicting_intersecting_policy_remediation_identifies_conflict(self) -> None:
+        permissive = _full_active_policy(policy_id=100)
+        restrictive = {
+            "id": 777,
+            "name": "Restrict org events",
+            "target": "actions",
+            "source_type": "Organization",
+            "source": "owner",
+            "enforcement": "active",
+            "conditions": {
+                "workflow_path": {
+                    "include": ["~ALL"],
+                    "exclude": [],
+                }
+            },
+            "rules": [
+                {
+                    "type": "restrict_action_events",
+                    "parameters": {
+                        "allowed_events": ["pull_request_target", "workflow_dispatch"],
+                    },
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=(
+                    {"total_count": 2, "policies": [permissive, restrictive]},
+                    {"returncode": 0},
+                ),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "fail")
+        self.assertEqual(
+            [item["id"] for item in check.detail["conflicting_policies"]],
+            [777],
+        )
+        self.assertIn("policy #777 ('Restrict org events')", str(check.remediation))
+        self.assertNotIn("gh api -X POST", str(check.remediation))
+
+    def test_customized_workflow_uses_parsed_triggers_not_hardcoded_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            workflows = repo_root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "code-mower-gate.yml").write_text(
+                "name: Custom Gate\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "    types: [opened, synchronize]\n"
+                "  issue_comment:\n"
+                "    types: [created]\n"
+                "jobs:\n"
+                "  gate:\n"
+                "    runs-on: ubuntu-latest\n",
+                encoding="utf-8",
+            )
+            policy = _full_active_policy(
+                include=[".github/workflows/code-mower-gate.yml"],
+                allowed_events=["pull_request_target", "issue_comment"],
+            )
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=({"total_count": 1, "policies": [policy]}, {"returncode": 0}),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "pass")
+        self.assertEqual(
+            check.detail["required_events"],
+            ["pull_request_target", "issue_comment"],
+        )
+
+    def test_recommended_policy_omits_absent_workflow_triggers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            workflows = repo_root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "local-audit-request.yml").write_text(
+                "name: Local Audit Request\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "    types: [opened, synchronize]\n"
+                "jobs:\n"
+                "  request:\n"
+                "    runs-on: ubuntu-latest\n",
+                encoding="utf-8",
+            )
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=({"total_count": 0, "policies": []}, {"returncode": 0}),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "fail")
+        self.assertEqual(
+            check.detail["recommended_policy"]["rules"][0]["parameters"]["allowed_events"],
+            ["pull_request_target"],
+        )
+        self.assertNotIn("issue_comment", str(check.remediation))
+        self.assertNotIn("workflow_run", str(check.remediation))
+        self.assertNotIn("workflow_dispatch", str(check.remediation))
+
+    def test_unreadable_non_utf8_workflow_warns_without_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            workflows = repo_root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "broken.yml").write_bytes(b"\xff\xfe\x00invalid-utf8")
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+            ) as api_mock:
+                only_broken = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+            _write_standard_prt_workflows(repo_root)
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=(
+                    {"total_count": 1, "policies": [_full_active_policy()]},
+                    {"returncode": 0},
+                ),
+            ):
+                with_covered_workflows = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        api_mock.assert_not_called()
+        self.assertEqual(only_broken.status, "warn")
+        self.assertEqual(
+            only_broken.detail["unreadable_workflows"],
+            [{"workflow": ".github/workflows/broken.yml", "error_type": "UnicodeDecodeError"}],
+        )
+        self.assertEqual(with_covered_workflows.status, "warn")
+        self.assertEqual(
+            with_covered_workflows.detail["unreadable_workflows"],
+            [{"workflow": ".github/workflows/broken.yml", "error_type": "UnicodeDecodeError"}],
+        )
 
     def test_inactive_policy_fails_with_enforcement_reason(self) -> None:
         disabled_policy = _full_active_policy(enforcement="disabled")
