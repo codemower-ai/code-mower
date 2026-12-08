@@ -1,0 +1,257 @@
+"""Pluggable task-dispatch interface for GitHub App reconciliation.
+
+Core stays 100% vendor-neutral (zero GCP/AWS SDK lock-in):
+- ``InlineTaskDispatcher`` executes reconciliation tasks synchronously
+  in-process (default for OSS, self-hosted, and ``--once`` invocations).
+- ``HttpCallbackTaskDispatcher`` dispatches a Cloud Tasks / HTTP queue
+  compatible JSON payload to an arbitrary HTTPS worker callback endpoint.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import urllib.error
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Protocol
+from urllib.parse import urlsplit
+
+from .auth import GitHubAppAuthError, HttpTransport, default_http_transport, normalize_repo_slug
+
+RECONCILE_TASK_SCHEMA = "code_mower.githubAppReconcileTask.v1"
+_ALLOWED_TASK_FIELDS = frozenset(
+    {
+        "schema",
+        "task_id",
+        "repo",
+        "repo_id",
+        "pr_number",
+        "head_sha",
+        "source",
+        "delivery_id",
+        "enqueued_at",
+    }
+)
+
+
+class TaskDispatchError(RuntimeError):
+    """Raised when task validation or remote HTTP callback dispatch fails."""
+
+
+def _utc_iso(ts: float) -> str:
+    return (
+        datetime.fromtimestamp(ts, tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+@dataclass(frozen=True)
+class ReconciliationTask:
+    """Closed, metadata-only task payload compatible with Cloud Tasks / HTTP queues."""
+
+    task_id: str
+    repo: str
+    pr_number: int | None
+    head_sha: str | None
+    source: str
+    enqueued_at: str
+    repo_id: int | None = None
+    delivery_id: str | None = None
+    schema: str = RECONCILE_TASK_SCHEMA
+
+    def __post_init__(self) -> None:
+        if self.schema != RECONCILE_TASK_SCHEMA:
+            raise TaskDispatchError(f"unsupported task schema: {self.schema!r}")
+        if not str(self.task_id or "").strip():
+            raise TaskDispatchError("task_id must be non-empty")
+        object.__setattr__(self, "repo", normalize_repo_slug(self.repo))
+        if self.pr_number is not None and (type(self.pr_number) is not int or self.pr_number <= 0):
+            raise TaskDispatchError("pr_number must be a positive integer or None")
+        if self.repo_id is not None and (type(self.repo_id) is not int or self.repo_id <= 0):
+            raise TaskDispatchError("repo_id must be a positive integer or None")
+        if self.source not in {"webhook", "poll"}:
+            raise TaskDispatchError(f"invalid task source: {self.source!r}")
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        repo: str,
+        pr_number: int | None,
+        head_sha: str | None,
+        source: str,
+        repo_id: int | None = None,
+        delivery_id: str | None = None,
+        now: float | None = None,
+    ) -> ReconciliationTask:
+        ts = time.time() if now is None else float(now)
+        slug = normalize_repo_slug(repo)
+        material = f"{slug}:{pr_number or ''}:{head_sha or ''}:{source}:{delivery_id or ts}"
+        task_id = "reconcile-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:20]
+        return cls(
+            task_id=task_id,
+            repo=slug,
+            repo_id=repo_id,
+            pr_number=pr_number,
+            head_sha=head_sha.lower() if isinstance(head_sha, str) and head_sha else None,
+            source=source,
+            delivery_id=delivery_id,
+            enqueued_at=_utc_iso(ts),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "task_id": self.task_id,
+            "repo": self.repo,
+            "repo_id": self.repo_id,
+            "pr_number": self.pr_number,
+            "head_sha": self.head_sha,
+            "source": self.source,
+            "delivery_id": self.delivery_id,
+            "enqueued_at": self.enqueued_at,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> ReconciliationTask:
+        if not isinstance(payload, Mapping):
+            raise TaskDispatchError("task payload must be a mapping")
+        unexpected = set(payload.keys()) - _ALLOWED_TASK_FIELDS
+        if unexpected:
+            raise TaskDispatchError(
+                f"task payload contains unexpected fields: {sorted(unexpected)}"
+            )
+        return cls(
+            schema=str(payload.get("schema") or ""),
+            task_id=str(payload.get("task_id") or ""),
+            repo=str(payload.get("repo") or ""),
+            repo_id=payload.get("repo_id"),
+            pr_number=payload.get("pr_number"),
+            head_sha=payload.get("head_sha"),
+            source=str(payload.get("source") or ""),
+            delivery_id=payload.get("delivery_id"),
+            enqueued_at=str(payload.get("enqueued_at") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class DispatchReceipt:
+    """Result of dispatching a reconciliation task."""
+
+    accepted: bool
+    mode: str
+    task_id: str
+    http_status: int | None = None
+    result: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "accepted": self.accepted,
+            "mode": self.mode,
+            "task_id": self.task_id,
+            "http_status": self.http_status,
+        }
+
+
+class TaskDispatcher(Protocol):
+    """Pluggable task-dispatch boundary for webhook and poll reconciliation."""
+
+    def dispatch(self, task: ReconciliationTask) -> DispatchReceipt: ...
+
+
+class InlineTaskDispatcher:
+    """Default OSS/self-hosted dispatcher executing tasks synchronously in-process."""
+
+    def __init__(self, handler: Callable[[ReconciliationTask], Any]) -> None:
+        self._handler = handler
+
+    def dispatch(self, task: ReconciliationTask) -> DispatchReceipt:
+        result = self._handler(task)
+        return DispatchReceipt(
+            accepted=True,
+            mode="inline",
+            task_id=task.task_id,
+            http_status=None,
+            result=result,
+        )
+
+
+class HttpCallbackTaskDispatcher:
+    """Vendor-neutral HTTP callback dispatcher compatible with Cloud Tasks / queue workers.
+
+    Sends the closed ``code_mower.githubAppReconcileTask.v1`` JSON payload via
+    HTTP POST with ``X-Code-Mower-Task-Id`` and optional caller-supplied auth
+    headers (for example OIDC or bearer tokens) without requiring any cloud SDK.
+    """
+
+    def __init__(
+        self,
+        callback_url: str,
+        *,
+        headers_provider: Callable[[ReconciliationTask], Mapping[str, str]] | None = None,
+        transport: HttpTransport | None = None,
+        timeout_seconds: float = 15.0,
+        allow_insecure_localhost: bool = False,
+    ) -> None:
+        cleaned = str(callback_url or "").strip()
+        parsed = urlsplit(cleaned)
+        is_localhost = parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        if parsed.scheme == "https" and parsed.netloc:
+            pass
+        elif allow_insecure_localhost and parsed.scheme == "http" and is_localhost:
+            pass
+        else:
+            raise TaskDispatchError(
+                "callback_url must use https (or localhost with allow_insecure_localhost=True)"
+            )
+        self._callback_url = cleaned
+        self._headers_provider = headers_provider
+        self._transport = transport or default_http_transport
+        self._timeout_seconds = float(timeout_seconds)
+
+    @property
+    def callback_url(self) -> str:
+        return self._callback_url
+
+    def dispatch(self, task: ReconciliationTask) -> DispatchReceipt:
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "User-Agent": "code-mower-github-app/1.7",
+            "X-Code-Mower-Task-Id": task.task_id,
+            "X-Code-Mower-Task-Schema": task.schema,
+        }
+        if self._headers_provider is not None:
+            for key, value in self._headers_provider(task).items():
+                headers[str(key)] = str(value)
+
+        encoded = json.dumps(task.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        try:
+            response = self._transport(
+                "POST",
+                self._callback_url,
+                headers,
+                encoded,
+                self._timeout_seconds,
+            )
+        except TaskDispatchError:
+            raise
+        except (GitHubAppAuthError, urllib.error.URLError, OSError) as exc:
+            raise TaskDispatchError(
+                f"HTTP callback task dispatch transport error: {type(exc).__name__}"
+            ) from exc
+        if not 200 <= response.status < 300:
+            raise TaskDispatchError(
+                f"HTTP callback task dispatch failed with HTTP {response.status}"
+            )
+        return DispatchReceipt(
+            accepted=True,
+            mode="http_callback",
+            task_id=task.task_id,
+            http_status=response.status,
+            result=None,
+        )

@@ -1,0 +1,1360 @@
+"""Metadata-only GitHub REST client for the DB-free GitHub App service.
+
+Key ADR #1146 / #1101 invariants enforced at the HTTP boundary:
+- Never requests diff, patch, or raw media types.
+- Strips ``patch`` and ``diff_hunk`` fields immediately on JSON decode before
+  any caller receives the payload.
+- Enforces the explicit repository allowlist before every repo-scoped call.
+- Supports ``If-None-Match`` / ``304 Not Modified`` conditional GETs and
+  rate-limit header backoff (``X-RateLimit-Remaining`` / ``Retry-After``).
+- Distinguishes rate-limit 403/429 responses from revocation/auth 401/403
+  failures and immediately halts mutations via ``InstallationTokenProvider``.
+- Publishes ``code-mower/gate`` commit status idempotently (skipping redundant
+  writes when ``head_sha`` already carries the matching status).
+"""
+
+from __future__ import annotations
+
+import email.utils
+import http.client
+import json
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import OrderedDict, deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote, unquote
+
+from .auth import (
+    GITHUB_API_VERSION,
+    GitHubAppAuthError,
+    GitHubAppRateLimitError,
+    HttpTransport,
+    InstallationRevokedError,
+    InstallationTokenProvider,
+    RawHttpResponse,
+    RepositoryAllowlist,
+    RepositoryNotAllowedError,
+    _open_no_redirect,
+)
+from .profiles import GATE_STATUS_CONTEXT, PermissionProfile, PermissionProfileError
+
+MAX_API_RESPONSE_BYTES = 8 * 1024 * 1024
+DEFAULT_MAX_ETAG_ENTRIES = 4096
+DEFAULT_MAX_BACKOFF_EVENTS = 256
+DEFAULT_MAX_RATE_LIMIT_RETRIES = 3
+DEFAULT_MAX_BACKOFF_SECONDS = 60.0
+MIN_SECONDARY_RATE_LIMIT_SECONDS = 60.0
+
+# Fields stripped immediately at the HTTP client boundary per ADR #1146 Section 2.2.1.
+STRIPPED_RESPONSE_FIELDS: frozenset[str] = frozenset({"patch", "diff_hunk"})
+DISALLOWED_ACCEPT_TOKENS: tuple[str, ...] = (
+    "vnd.github.diff",
+    "vnd.github.patch",
+    "vnd.github.raw",
+)
+VALID_COMMIT_STATUS_STATES: frozenset[str] = frozenset(
+    {"error", "failure", "pending", "success"}
+)
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_LINK_NEXT_RE = re.compile(r';\s*rel="next"', re.IGNORECASE)
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+_FORBIDDEN_CONTENT_RESOURCES = frozenset({"contents", "tarball", "zipball"})
+_MAX_DESCRIPTION_CHARS = 140
+
+
+class GitHubAPIError(RuntimeError):
+    """Raised on non-auth, non-recoverable GitHub REST API failures."""
+
+    def __init__(self, method: str, path: str, status: int, message: str = "") -> None:
+        self.method = method
+        self.path = path
+        self.status = status
+        detail = f": {message}" if message else ""
+        super().__init__(f"GitHub API {method} {path} failed with HTTP {status}{detail}")
+
+
+class RateLimitExceededError(GitHubAPIError):
+    """Raised when GitHub rate limits persist after bounded retries."""
+
+    def __init__(
+        self,
+        method: str,
+        path: str,
+        status: int,
+        retry_after_seconds: float,
+    ) -> None:
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__(
+            method,
+            path,
+            status,
+            f"rate limit exhausted (retry_after={retry_after_seconds:.1f}s)",
+        )
+
+
+def strip_disallowed_fields(payload: Any) -> Any:
+    """Recursively remove diff/patch fields immediately at the HTTP client boundary."""
+
+    if isinstance(payload, dict):
+        return {
+            key: strip_disallowed_fields(value)
+            for key, value in payload.items()
+            if key not in STRIPPED_RESPONSE_FIELDS
+        }
+    if isinstance(payload, list):
+        return [strip_disallowed_fields(item) for item in payload]
+    return payload
+
+
+@dataclass(frozen=True)
+class RateLimitInfo:
+    """Parsed GitHub rate-limit response headers."""
+
+    limit: int | None = None
+    remaining: int | None = None
+    reset_at: int | None = None
+    retry_after_seconds: float | None = None
+
+
+def parse_rate_limit_headers(
+    headers: Mapping[str, str],
+    *,
+    now: float,
+) -> RateLimitInfo:
+    """Extract normalized rate-limit metadata from lowercase HTTP headers."""
+
+    lowered = {str(k).lower(): str(v).strip() for k, v in headers.items()}
+
+    def _int_or_none(key: str) -> int | None:
+        raw = lowered.get(key)
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+
+    retry_after: float | None = None
+    raw_retry = lowered.get("retry-after")
+    if raw_retry:
+        try:
+            retry_after = max(0.0, float(raw_retry))
+        except ValueError:
+            try:
+                dt = email.utils.parsedate_to_datetime(raw_retry)
+                retry_after = max(0.0, dt.timestamp() - now)
+            except (TypeError, ValueError):
+                retry_after = None
+
+    return RateLimitInfo(
+        limit=_int_or_none("x-ratelimit-limit"),
+        remaining=_int_or_none("x-ratelimit-remaining"),
+        reset_at=_int_or_none("x-ratelimit-reset"),
+        retry_after_seconds=retry_after,
+    )
+
+
+def is_rate_limit_response(
+    status: int,
+    rate_limit: RateLimitInfo,
+    body: bytes,
+) -> bool:
+    """Return True when a 403/429 response represents rate limiting rather than revocation."""
+
+    if status == 429:
+        return True
+    if status != 403:
+        return False
+    if rate_limit.retry_after_seconds is not None:
+        return True
+    if rate_limit.remaining == 0:
+        return True
+    lowered_body = body[:1024].decode("utf-8", errors="ignore").lower()
+    return "rate limit" in lowered_body or "secondary rate limit" in lowered_body
+
+
+def is_secondary_rate_limit_response(
+    status: int,
+    rate_limit: RateLimitInfo,
+    body: bytes,
+) -> bool:
+    """Return True when a 403/429 without Retry-After indicates a secondary/abuse rate limit."""
+
+    if status not in {403, 429}:
+        return False
+    if rate_limit.retry_after_seconds is not None:
+        return False
+    if rate_limit.remaining == 0:
+        return False
+    if status == 429:
+        return True
+    lowered_body = body[:1024].decode("utf-8", errors="ignore").lower()
+    return (
+        "secondary rate limit" in lowered_body
+        or "abuse" in lowered_body
+        or "rate limit" in lowered_body
+    )
+
+
+def required_rate_limit_wait_seconds(
+    rate_limit: RateLimitInfo,
+    *,
+    now: float,
+    secondary: bool = False,
+    attempt: int = 0,
+) -> float | None:
+    """Return the server-mandated wait from Retry-After, X-RateLimit-Reset, or secondary cooldown."""
+
+    if rate_limit.retry_after_seconds is not None:
+        return max(0.0, float(rate_limit.retry_after_seconds))
+    if rate_limit.remaining == 0 and rate_limit.reset_at is not None:
+        return max(1.0, float(rate_limit.reset_at) - now)
+    if secondary:
+        return MIN_SECONDARY_RATE_LIMIT_SECONDS * float(2 ** max(0, attempt))
+    return None
+
+
+def compute_backoff_seconds(
+    rate_limit: RateLimitInfo,
+    *,
+    now: float,
+    attempt: int,
+    max_backoff_seconds: float = DEFAULT_MAX_BACKOFF_SECONDS,
+    secondary: bool = False,
+) -> float:
+    """Compute bounded retry backoff from Retry-After, X-RateLimit-Reset, or exponential fallback."""
+
+    required = required_rate_limit_wait_seconds(
+        rate_limit,
+        now=now,
+        secondary=secondary,
+        attempt=attempt,
+    )
+    delay = required if required is not None else float(2**attempt)
+    return max(0.0, min(delay, max_backoff_seconds))
+
+
+@dataclass(frozen=True)
+class GitHubAPIResponse:
+    """Structured metadata-only GitHub REST API response."""
+
+    status: int
+    payload: Any
+    not_modified: bool
+    etag: str | None
+    rate_limit: RateLimitInfo
+    has_next_page: bool = False
+    has_link_header: bool = False
+
+
+@dataclass(frozen=True)
+class StatusPublishResult:
+    """Outcome of idempotent commit-status publication."""
+
+    repo: str
+    head_sha: str
+    context: str
+    state: str
+    description: str
+    action: str  # "published" | "skipped_unchanged"
+    target_url: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo": self.repo,
+            "head_sha": self.head_sha,
+            "context": self.context,
+            "state": self.state,
+            "description": self.description,
+            "action": self.action,
+            "target_url": self.target_url,
+        }
+
+
+def _default_api_transport(
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    body: bytes | None,
+    timeout: float,
+) -> RawHttpResponse:
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers=dict(headers),
+        method=method,
+    )
+    try:
+        with _open_no_redirect(request, timeout=timeout) as response:
+            raw = response.read(MAX_API_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_API_RESPONSE_BYTES:
+                raise GitHubAPIError(method, url, 502, "response exceeded byte limit")
+            resp_headers = {k.lower(): v for k, v in response.headers.items()}
+            return RawHttpResponse(status=int(response.status), headers=resp_headers, body=raw)
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read(MAX_API_RESPONSE_BYTES)
+            resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            return RawHttpResponse(status=int(exc.code), headers=resp_headers, body=raw)
+        except (TimeoutError, OSError, http.client.HTTPException) as read_exc:
+            raise GitHubAPIError(
+                method, url, 504, f"transport read error: {type(read_exc).__name__}"
+            ) from read_exc
+        finally:
+            exc.close()
+    except urllib.error.URLError as exc:
+        raise GitHubAPIError(method, url, 503, f"transport error: {exc.reason}") from exc
+    except (TimeoutError, OSError, http.client.HTTPException) as exc:
+        raise GitHubAPIError(
+            method, url, 504, f"transport error: {type(exc).__name__}"
+        ) from exc
+
+
+class GitHubAppClient:
+    """Bounded, metadata-only GitHub REST client backed by an InstallationTokenProvider."""
+
+    def __init__(
+        self,
+        token_provider: InstallationTokenProvider,
+        *,
+        allowlist: RepositoryAllowlist | None = None,
+        profile: PermissionProfile | None = None,
+        transport: HttpTransport | None = None,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
+        max_etag_entries: int = DEFAULT_MAX_ETAG_ENTRIES,
+        max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
+        max_backoff_seconds: float = DEFAULT_MAX_BACKOFF_SECONDS,
+        timeout_seconds: float = 30.0,
+        actions_read_enabled: bool | None = None,
+        status_creator_login: str | None = None,
+    ) -> None:
+        self._token_provider = token_provider
+        self._allowlist = allowlist or token_provider.config.repository_allowlist
+        self._profile = profile or token_provider.config.profile
+        self._actions_read_enabled = (
+            token_provider.config.allow_actions_read
+            if actions_read_enabled is None
+            else bool(actions_read_enabled)
+        )
+        self._status_creator_lock = threading.Lock()
+        self._status_creator_login: str | None = self._resolve_initial_status_creator(
+            status_creator_login, token_provider.config.app_slug
+        )
+        self._api_base_url = token_provider.config.api_base_url
+        self._transport = transport or _default_api_transport
+        self._clock = clock or time.time
+        self._monotonic = clock if clock is not None else time.monotonic
+        self._sleep = sleep or time.sleep
+        self._max_etag_entries = max(1, int(max_etag_entries))
+        self._max_rate_limit_retries = max(0, int(max_rate_limit_retries))
+        self._max_backoff_seconds = max(0.0, float(max_backoff_seconds))
+        self._timeout_seconds = float(timeout_seconds)
+        self._etag_lock = threading.Lock()
+        self._etags: OrderedDict[str, str] = OrderedDict()
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limit_until: float | None = None
+        self._last_rate_limit: RateLimitInfo | None = None
+        self._backoff_events: deque[dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BACKOFF_EVENTS)
+
+    @staticmethod
+    def _resolve_initial_status_creator(
+        explicit_login: str | None,
+        app_slug: str | None,
+    ) -> str | None:
+        cleaned_login = str(explicit_login or "").strip().lower()
+        if cleaned_login:
+            return cleaned_login
+        cleaned_slug = str(app_slug or "").strip().lower()
+        if not cleaned_slug:
+            return None
+        return cleaned_slug if cleaned_slug.endswith("[bot]") else f"{cleaned_slug}[bot]"
+
+    @property
+    def status_creator_login(self) -> str | None:
+        with self._status_creator_lock:
+            return self._status_creator_login
+
+    @property
+    def allowlist(self) -> RepositoryAllowlist:
+        return self._allowlist
+
+    @property
+    def profile(self) -> PermissionProfile:
+        return self._profile
+
+    @property
+    def token_provider(self) -> InstallationTokenProvider:
+        return self._token_provider
+
+    @property
+    def actions_read_enabled(self) -> bool:
+        return self._actions_read_enabled
+
+    @property
+    def backoff_events(self) -> tuple[dict[str, Any], ...]:
+        return tuple(self._backoff_events)
+
+    @property
+    def last_rate_limit(self) -> RateLimitInfo | None:
+        with self._rate_limit_lock:
+            return self._last_rate_limit
+
+    def get_cached_etag(self, path: str) -> str | None:
+        with self._etag_lock:
+            return self._etags.get(path)
+
+    def set_cached_etag(self, path: str, etag: str) -> None:
+        cleaned = str(etag or "").strip()
+        if not cleaned:
+            return
+        with self._etag_lock:
+            self._etags[path] = cleaned
+            self._etags.move_to_end(path)
+            while len(self._etags) > self._max_etag_entries:
+                self._etags.popitem(last=False)
+
+    def clear_cached_etag(self, path: str) -> None:
+        with self._etag_lock:
+            self._etags.pop(path, None)
+
+    def export_etags(self) -> dict[str, str]:
+        with self._etag_lock:
+            return dict(self._etags)
+
+    def load_etags(self, mapping: Mapping[str, str]) -> None:
+        for path, etag in mapping.items():
+            if isinstance(path, str) and isinstance(etag, str):
+                self.set_cached_etag(path, etag)
+
+    def _record_rate_limit_deadline(self, wait_seconds: float) -> float:
+        """Record a thread-safe shared rate-limit deadline across all client requests."""
+
+        if wait_seconds <= 0:
+            return 0.0
+        now_mono = self._monotonic()
+        candidate = now_mono + wait_seconds
+        with self._rate_limit_lock:
+            if self._rate_limit_until is None or candidate > self._rate_limit_until:
+                self._rate_limit_until = candidate
+            return max(0.0, self._rate_limit_until - now_mono)
+
+    def _check_shared_rate_limit(self, method: str, path: str) -> None:
+        """Fail fast without sending transport requests while a shared deadline is active."""
+
+        now_mono = self._monotonic()
+        with self._rate_limit_lock:
+            until = self._rate_limit_until
+            if until is None:
+                return
+            remaining = until - now_mono
+            if remaining <= 0:
+                self._rate_limit_until = None
+                return
+        raise GitHubAppRateLimitError(
+            f"GitHub API {method} {path} deferred by active shared rate-limit deadline "
+            f"({remaining:.1f}s remaining)",
+            http_status=429,
+            retry_after_seconds=remaining,
+        )
+
+    def _validate_request_policy(
+        self,
+        upper_method: str,
+        path: str,
+        body: Mapping[str, Any] | None,
+    ) -> None:
+        """Enforce allowlist, metadata-only scope, and permitted mutation endpoints centrally."""
+
+        if not path.startswith("/"):
+            raise ValueError(f"GitHub API path must start with '/': {path!r}")
+        base_path, _, _query = path.partition("?")
+        if any(ch.isspace() or ord(ch) < 32 for ch in base_path):
+            raise ValueError(f"GitHub API path contains invalid whitespace/control chars: {path!r}")
+        if _ENCODED_TRAVERSAL_RE.search(base_path) or "\\" in base_path:
+            raise PermissionProfileError(
+                f"GitHub API path contains forbidden traversal encoding: {path!r}"
+            )
+
+        segments = base_path.split("/")
+        # Leading "/" produces segments[0] == ""; every remaining segment must be non-empty
+        # and free of dot-segments so paths cannot escape /repos/{owner}/{repo}.
+        tail_segments = segments[1:]
+        if not tail_segments or any(seg in {"", ".", ".."} for seg in tail_segments):
+            raise PermissionProfileError(
+                f"GitHub API path must be canonical without empty or dot segments: {path!r}"
+            )
+        if len(tail_segments) < 3 or tail_segments[0] != "repos":
+            raise RepositoryNotAllowedError(
+                f"GitHub API path {path!r} escapes allowlisted /repos/{{owner}}/{{repo}} scope"
+            )
+        owner = unquote(tail_segments[1])
+        repo_name = unquote(tail_segments[2])
+        if "/" in owner or "/" in repo_name or "\\" in owner or "\\" in repo_name:
+            raise RepositoryNotAllowedError(
+                f"GitHub API path {path!r} contains invalid repository segment"
+            )
+        self._allowlist.assert_allowed(f"{owner}/{repo_name}")
+
+        repo_subpath = tail_segments[3:]
+        if repo_subpath and (
+            repo_subpath[0] in _FORBIDDEN_CONTENT_RESOURCES
+            or (
+                len(repo_subpath) >= 2
+                and repo_subpath[0] == "git"
+                and repo_subpath[1] in {"blobs", "trees"}
+            )
+        ):
+            raise PermissionProfileError(
+                f"GitHub API content/blob endpoint {path!r} is forbidden by metadata-only policy"
+            )
+
+        if upper_method in {"GET", "HEAD"}:
+            if repo_subpath and repo_subpath[0] == "commits":
+                is_allowed_commit_metadata = (
+                    len(repo_subpath) == 3
+                    and bool(_SHA40_RE.match(repo_subpath[1]))
+                    and repo_subpath[2] in {"check-runs", "statuses", "pulls"}
+                )
+                if not is_allowed_commit_metadata:
+                    raise PermissionProfileError(
+                        f"GitHub commit endpoint {path!r} is forbidden by metadata-only policy; "
+                        "only /commits/{sha}/(check-runs|statuses|pulls) are permitted"
+                    )
+            if repo_subpath and repo_subpath[0] == "actions":
+                is_allowed_actions_run = (
+                    self._actions_read_enabled
+                    and upper_method == "GET"
+                    and (
+                        (
+                            len(repo_subpath) == 3
+                            and repo_subpath[1] == "runs"
+                            and repo_subpath[2].isdigit()
+                            and int(repo_subpath[2]) > 0
+                        )
+                        or (
+                            len(repo_subpath) == 4
+                            and repo_subpath[1] == "runs"
+                            and repo_subpath[2].isdigit()
+                            and int(repo_subpath[2]) > 0
+                            and repo_subpath[3] == "jobs"
+                        )
+                    )
+                )
+                if not is_allowed_actions_run:
+                    raise PermissionProfileError(
+                        f"GitHub Actions endpoint {path!r} requires explicit actions_read_enabled=True "
+                        "and is restricted to GET /actions/runs/{{run_id}}[/jobs]"
+                    )
+            return
+        if upper_method == "POST":
+            is_commit_status = (
+                len(repo_subpath) == 2
+                and repo_subpath[0] == "statuses"
+                and bool(_SHA40_RE.match(repo_subpath[1]))
+            )
+            if not is_commit_status:
+                raise PermissionProfileError(
+                    f"POST {path!r} is forbidden; only /repos/{{owner}}/{{repo}}/statuses/{{sha}} "
+                    "is permitted under ADR #1146"
+                )
+            self._profile.assert_mutation_allowed("post_bounded_status")
+            if not isinstance(body, Mapping) or str(body.get("context") or "").strip() != GATE_STATUS_CONTEXT:
+                raise PermissionProfileError(
+                    f"POST {path!r} must publish strictly context={GATE_STATUS_CONTEXT!r}"
+                )
+            return
+        raise PermissionProfileError(
+            f"HTTP method {upper_method!r} on {path!r} is forbidden by GitHub App policy"
+        )
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Mapping[str, Any] | None = None,
+        use_etag: bool = False,
+        store_etag: bool = True,
+        accept: str = "application/vnd.github+json",
+        halt_on_not_found: bool = False,
+    ) -> GitHubAPIResponse:
+        """Issue one authenticated GitHub REST request with boundary enforcement."""
+
+        upper_method = method.upper()
+        lowered_accept = str(accept or "").strip().lower()
+        if any(token in lowered_accept for token in DISALLOWED_ACCEPT_TOKENS):
+            raise GitHubAppAuthError(
+                f"disallowed Accept media type {accept!r}; metadata-only JSON required"
+            )
+        self._validate_request_policy(upper_method, path, body)
+
+        self._token_provider.assert_not_halted()
+        self._check_shared_rate_limit(upper_method, path)
+
+        encoded_body = (
+            json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            if body is not None
+            else None
+        )
+        url = f"{self._api_base_url}{path}"
+        retried_on_401 = False
+        force_refresh_next = False
+        rate_limit_attempt = 0
+
+        while True:
+            try:
+                token = self._token_provider.get_token(force_refresh=force_refresh_next)
+            except GitHubAppRateLimitError as exc:
+                if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
+                    self._record_rate_limit_deadline(exc.retry_after_seconds)
+                raise
+            force_refresh_next = False
+            headers: dict[str, str] = {
+                "Accept": accept,
+                "Authorization": f"Bearer {token.token}",
+                "User-Agent": "code-mower-github-app/1.7",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            }
+            if encoded_body is not None:
+                headers["Content-Type"] = "application/json"
+            if upper_method == "GET" and use_etag:
+                cached_etag = self.get_cached_etag(path)
+                if cached_etag:
+                    headers["If-None-Match"] = cached_etag
+
+            raw_response = self._transport(
+                upper_method,
+                url,
+                headers,
+                encoded_body,
+                self._timeout_seconds,
+            )
+            now_ts = self._clock()
+            rate_limit = parse_rate_limit_headers(raw_response.headers, now=now_ts)
+            if (
+                rate_limit.limit is not None
+                or rate_limit.remaining is not None
+                or rate_limit.reset_at is not None
+            ):
+                with self._rate_limit_lock:
+                    self._last_rate_limit = rate_limit
+            response_etag = raw_response.headers.get("etag")
+
+            if raw_response.status == 304:
+                return GitHubAPIResponse(
+                    status=304,
+                    payload=None,
+                    not_modified=True,
+                    etag=response_etag or self.get_cached_etag(path),
+                    rate_limit=rate_limit,
+                )
+
+            if 300 <= raw_response.status < 400:
+                raise GitHubAPIError(
+                    upper_method,
+                    path,
+                    raw_response.status,
+                    "HTTP redirect rejected by fail-closed repository allowlist and endpoint policy",
+                )
+
+            if is_rate_limit_response(raw_response.status, rate_limit, raw_response.body):
+                secondary_rl = is_secondary_rate_limit_response(
+                    raw_response.status, rate_limit, raw_response.body
+                )
+                required_wait = required_rate_limit_wait_seconds(
+                    rate_limit,
+                    now=now_ts,
+                    secondary=secondary_rl,
+                    attempt=rate_limit_attempt,
+                )
+                if required_wait is not None and required_wait > self._max_backoff_seconds:
+                    effective_wait = self._record_rate_limit_deadline(required_wait)
+                    # Honor server-provided rate-limit reset deadlines instead of sleeping a
+                    # shorter capped duration and retrying prematurely.
+                    raise GitHubAppRateLimitError(
+                        f"GitHub API {upper_method} {path} rate-limited with HTTP "
+                        f"{raw_response.status} (required wait {effective_wait:.1f}s exceeds "
+                        f"max_backoff_seconds={self._max_backoff_seconds:.1f}s)",
+                        http_status=raw_response.status,
+                        retry_after_seconds=effective_wait,
+                    )
+                delay = compute_backoff_seconds(
+                    rate_limit,
+                    now=now_ts,
+                    attempt=rate_limit_attempt,
+                    max_backoff_seconds=self._max_backoff_seconds,
+                    secondary=secondary_rl,
+                )
+                if delay > 0:
+                    self._record_rate_limit_deadline(delay)
+                if rate_limit_attempt >= self._max_rate_limit_retries:
+                    raise RateLimitExceededError(upper_method, path, raw_response.status, delay)
+                self._backoff_events.append(
+                    {
+                        "method": upper_method,
+                        "path": path,
+                        "status": raw_response.status,
+                        "attempt": rate_limit_attempt + 1,
+                        "delay_seconds": delay,
+                    }
+                )
+                local_wait_until = self._monotonic() + delay
+                self._sleep(delay)
+                # If another thread recorded a longer deadline while we slept, honor it.
+                with self._rate_limit_lock:
+                    extended = (
+                        self._rate_limit_until is not None
+                        and self._rate_limit_until > local_wait_until + 0.05
+                    )
+                if extended:
+                    self._check_shared_rate_limit(upper_method, path)
+                rate_limit_attempt += 1
+                continue
+
+            if raw_response.status == 401 and not retried_on_401:
+                # Try one forced token refresh in case the installation token expired early.
+                retried_on_401 = True
+                force_refresh_next = True
+                continue
+
+            if raw_response.status in {401, 403} or (
+                halt_on_not_found and raw_response.status == 404
+            ):
+                diagnostic = self._token_provider.record_auth_failure(
+                    raw_response.status,
+                    endpoint=path,
+                )
+                raise InstallationRevokedError(
+                    f"GitHub API {upper_method} {path} rejected with HTTP {raw_response.status}",
+                    diagnostic=diagnostic,
+                )
+
+            if not 200 <= raw_response.status < 300:
+                raise GitHubAPIError(upper_method, path, raw_response.status)
+
+            if upper_method == "GET" and use_etag and store_etag and response_etag:
+                self.set_cached_etag(path, response_etag)
+
+            if not raw_response.body:
+                decoded: Any = None
+            else:
+                try:
+                    decoded = json.loads(raw_response.body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise GitHubAPIError(
+                        upper_method, path, raw_response.status, "invalid JSON payload"
+                    ) from exc
+                decoded = strip_disallowed_fields(decoded)
+
+            # Proactive pacing when primary rate limit is exhausted on a 2xx response.
+            if rate_limit.remaining == 0 and rate_limit.reset_at is not None:
+                required_wait = required_rate_limit_wait_seconds(rate_limit, now=now_ts)
+                if required_wait is not None and required_wait > 0:
+                    self._record_rate_limit_deadline(required_wait)
+                    if required_wait <= self._max_backoff_seconds:
+                        self._backoff_events.append(
+                            {
+                                "method": upper_method,
+                                "path": path,
+                                "status": raw_response.status,
+                                "attempt": 0,
+                                "delay_seconds": required_wait,
+                            }
+                        )
+                        self._sleep(required_wait)
+
+            link_header = str(raw_response.headers.get("link") or "").strip()
+            has_next_page = bool(_LINK_NEXT_RE.search(link_header))
+            return GitHubAPIResponse(
+                status=raw_response.status,
+                payload=decoded,
+                not_modified=False,
+                etag=response_etag,
+                rate_limit=rate_limit,
+                has_next_page=has_next_page,
+                has_link_header=bool(link_header),
+            )
+
+    def _repo_prefix(self, repo: str) -> str:
+        slug = self._allowlist.assert_allowed(repo)
+        owner, name = slug.split("/", 1)
+        return f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+
+    def open_pulls_etag_path(self, repo: str, *, per_page: int = 50) -> str:
+        """Canonical page-1 path key used for caching ``list_open_pulls`` ETags."""
+
+        prefix = self._repo_prefix(repo)
+        return (
+            f"{prefix}/pulls?state=open&sort=updated&direction=desc"
+            f"&per_page={per_page}&page=1"
+        )
+
+    def list_open_pulls(
+        self,
+        repo: str,
+        *,
+        per_page: int = 50,
+        max_pages: int = 10,
+        use_etag: bool = True,
+        update_etag: bool | None = None,
+    ) -> tuple[list[dict[str, Any]], bool, str | None]:
+        """List open pull requests for an allowlisted repository with ETag support."""
+
+        should_update_etag = use_etag if update_etag is None else update_etag
+
+        prefix = self._repo_prefix(repo)
+        items: list[dict[str, Any]] = []
+        first_etag: str | None = None
+        page1_path = ""
+        reached_terminal_page = False
+        single_page = False
+        for page in range(1, max_pages + 1):
+            path = (
+                f"{prefix}/pulls?state=open&sort=updated&direction=desc"
+                f"&per_page={per_page}&page={page}"
+            )
+            resp = self.request(
+                "GET",
+                path,
+                use_etag=(use_etag and page == 1),
+                store_etag=False,
+                halt_on_not_found=True,
+            )
+            if page == 1:
+                page1_path = path
+                first_etag = resp.etag
+                if resp.not_modified:
+                    return [], True, first_etag
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "open PR response was not a JSON array")
+            page_items = resp.payload
+            items.extend(item for item in page_items if isinstance(item, dict))
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header:
+                # Server explicitly provided Link header without rel="next" -> exact terminal page.
+                has_more = False
+            elif page < max_pages:
+                has_more = len(page_items) >= per_page
+            else:
+                # At max_pages with no rel="next" Link header -> exact-multiple terminal page.
+                has_more = False
+            if not has_more:
+                reached_terminal_page = True
+                single_page = page == 1 and (len(page_items) < per_page or resp.has_link_header)
+                break
+        if not reached_terminal_page:
+            if page1_path:
+                self.clear_cached_etag(page1_path)
+            raise GitHubAPIError(
+                "GET",
+                page1_path or f"{prefix}/pulls",
+                502,
+                f"open PR listing exceeded max_pages={max_pages} pagination limit",
+            )
+        if should_update_etag:
+            if single_page and page1_path and first_etag:
+                self.set_cached_etag(page1_path, first_etag)
+                return items, False, first_etag
+            # Multi-page collections cannot be validated by page 1's ETag alone;
+            # evict any stale single-page ETag so page 2+ changes are never skipped.
+            if page1_path:
+                self.clear_cached_etag(page1_path)
+        return items, False, None
+
+    def get_pull_request(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        use_etag: bool = False,
+    ) -> dict[str, Any] | None:
+        prefix = self._repo_prefix(repo)
+        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag)
+        if resp.not_modified:
+            return None
+        if not isinstance(resp.payload, dict):
+            raise GitHubAPIError("GET", f"{prefix}/pulls/{int(pr_number)}", resp.status)
+        return resp.payload
+
+    def list_pull_files_metadata(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        per_page: int = 100,
+        max_pages: int = 30,
+    ) -> list[dict[str, Any]]:
+        """List PR file metadata with ``patch`` stripped at the HTTP boundary."""
+
+        prefix = self._repo_prefix(repo)
+        files: list[dict[str, Any]] = []
+        reached_terminal_page = False
+        for page in range(1, max_pages + 1):
+            path = f"{prefix}/pulls/{int(pr_number)}/files?per_page={per_page}&page={page}"
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "PR files response was not a JSON array")
+            page_items = resp.payload
+            files.extend(item for item in page_items if isinstance(item, dict))
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
+            if not has_more:
+                reached_terminal_page = True
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/pulls/{int(pr_number)}/files",
+                502,
+                f"PR files listing exceeded max_pages={max_pages} pagination limit",
+            )
+        return files
+
+    def list_check_runs(
+        self,
+        repo: str,
+        head_sha: str,
+        *,
+        per_page: int = 100,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        prefix = self._repo_prefix(repo)
+        if not _SHA40_RE.match(str(head_sha or "")):
+            raise ValueError(f"head_sha must be a 40-char hex SHA: {head_sha!r}")
+        runs: list[dict[str, Any]] = []
+        expected_total: int | None = None
+        reached_terminal_page = False
+        for page in range(1, max_pages + 1):
+            path = (
+                f"{prefix}/commits/{head_sha}/check-runs"
+                f"?per_page={per_page}&page={page}"
+            )
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, dict) or not isinstance(
+                resp.payload.get("check_runs"), list
+            ):
+                raise GitHubAPIError("GET", path, 502, "check-runs response missing check_runs list")
+            total_count = resp.payload.get("total_count")
+            if type(total_count) is int and total_count >= 0:
+                expected_total = (
+                    total_count if expected_total is None else max(expected_total, total_count)
+                )
+            raw_runs = resp.payload["check_runs"]
+            runs.extend(item for item in raw_runs if isinstance(item, dict))
+            if resp.has_next_page or (expected_total is not None and len(runs) < expected_total):
+                has_more = True
+            elif resp.has_link_header or expected_total is not None or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(raw_runs) >= per_page
+            if not has_more:
+                reached_terminal_page = True
+                break
+            if not raw_runs:
+                # Empty page while total_count/Link claims more items -> incomplete listing.
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/commits/{head_sha}/check-runs",
+                502,
+                f"check runs listing exceeded max_pages={max_pages} or returned incomplete total_count",
+            )
+        return runs
+
+    def list_commit_statuses(
+        self,
+        repo: str,
+        head_sha: str,
+        *,
+        per_page: int = 100,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        prefix = self._repo_prefix(repo)
+        if not _SHA40_RE.match(str(head_sha or "")):
+            raise ValueError(f"head_sha must be a 40-char hex SHA: {head_sha!r}")
+        statuses: list[dict[str, Any]] = []
+        reached_terminal_page = False
+        for page in range(1, max_pages + 1):
+            path = (
+                f"{prefix}/commits/{head_sha}/statuses"
+                f"?per_page={per_page}&page={page}"
+            )
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "commit statuses response was not a JSON array")
+            page_items = resp.payload
+            statuses.extend(item for item in page_items if isinstance(item, dict))
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
+            if not has_more:
+                reached_terminal_page = True
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/commits/{head_sha}/statuses",
+                502,
+                f"commit statuses listing exceeded max_pages={max_pages} pagination limit",
+            )
+        return statuses
+
+    def list_pulls_for_commit(
+        self,
+        repo: str,
+        head_sha: str,
+        *,
+        per_page: int = 100,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List pull requests associated with ``head_sha`` (requires only ``pull_requests: read``)."""
+
+        prefix = self._repo_prefix(repo)
+        if not _SHA40_RE.match(str(head_sha or "")):
+            raise ValueError(f"head_sha must be a 40-char hex SHA: {head_sha!r}")
+        pulls: list[dict[str, Any]] = []
+        reached_terminal_page = False
+        for page in range(1, max_pages + 1):
+            path = (
+                f"{prefix}/commits/{head_sha}/pulls"
+                f"?per_page={per_page}&page={page}"
+            )
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError(
+                    "GET", path, 502, "commit pulls response was not a JSON array"
+                )
+            page_items = resp.payload
+            pulls.extend(item for item in page_items if isinstance(item, dict))
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
+            if not has_more:
+                reached_terminal_page = True
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/commits/{head_sha}/pulls",
+                502,
+                f"commit pulls listing exceeded max_pages={max_pages} pagination limit",
+            )
+        return pulls
+
+    def find_latest_commit_status_for_context(
+        self,
+        repo: str,
+        head_sha: str,
+        context: str,
+        *,
+        per_page: int = 100,
+        max_pages: int = 10,
+    ) -> dict[str, Any] | None:
+        """Return the newest commit status for ``context`` using bounded pagination.
+
+        GitHub returns ``GET /commits/{sha}/statuses`` in reverse chronological
+        order (newest first). This lookup is intended strictly for idempotent
+        status publication (never for exhaustive gate evaluation):
+        - Stops immediately as soon as the first matching ``context`` is seen.
+        - If ``context`` is not found within ``max_pages`` (e.g., commits with
+          >1,000 statuses), returns ``None`` instead of raising a truncation
+          error so fail-closed status publication can still proceed safely.
+        """
+
+        prefix = self._repo_prefix(repo)
+        if not _SHA40_RE.match(str(head_sha or "")):
+            raise ValueError(f"head_sha must be a 40-char hex SHA: {head_sha!r}")
+        cleaned_context = str(context or "").strip()
+        if not cleaned_context:
+            raise ValueError("context must be non-empty")
+        for page in range(1, max_pages + 1):
+            path = (
+                f"{prefix}/commits/{head_sha}/statuses"
+                f"?per_page={per_page}&page={page}"
+            )
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError(
+                    "GET", path, 502, "commit statuses response was not a JSON array"
+                )
+            page_items = resp.payload
+            for item in page_items:
+                if isinstance(item, dict) and str(item.get("context") or "") == cleaned_context:
+                    return item
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
+            if not has_more or not page_items:
+                return None
+        return None
+
+    def list_issue_comments(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        per_page: int = 100,
+        max_pages: int = 20,
+    ) -> list[dict[str, Any]]:
+        prefix = self._repo_prefix(repo)
+        comments: list[dict[str, Any]] = []
+        reached_terminal_page = False
+        for page in range(1, max_pages + 1):
+            path = f"{prefix}/issues/{int(pr_number)}/comments?per_page={per_page}&page={page}"
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "issue comments response was not a JSON array")
+            page_items = resp.payload
+            comments.extend(item for item in page_items if isinstance(item, dict))
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
+            if not has_more:
+                reached_terminal_page = True
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/issues/{int(pr_number)}/comments",
+                502,
+                f"issue comments listing exceeded max_pages={max_pages} pagination limit",
+            )
+        return comments
+
+    def list_pull_reviews(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        per_page: int = 100,
+        max_pages: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List pull request reviews with fail-closed pagination truncation detection."""
+
+        if type(pr_number) is not int or pr_number <= 0:
+            raise ValueError(f"pr_number must be a positive integer: {pr_number!r}")
+        prefix = self._repo_prefix(repo)
+        reviews: list[dict[str, Any]] = []
+        reached_terminal_page = False
+        for page in range(1, max_pages + 1):
+            path = f"{prefix}/pulls/{pr_number}/reviews?per_page={per_page}&page={page}"
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "pull reviews response was not a JSON array")
+            page_items = resp.payload
+            reviews.extend(item for item in page_items if isinstance(item, dict))
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
+            if not has_more:
+                reached_terminal_page = True
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/pulls/{pr_number}/reviews",
+                502,
+                f"pull reviews listing exceeded max_pages={max_pages} pagination limit",
+            )
+        return reviews
+
+    def get_workflow_run(
+        self,
+        repo: str,
+        run_id: int,
+    ) -> dict[str, Any]:
+        """Fetch real GitHub Actions workflow run provenance (requires actions_read_enabled=True)."""
+
+        if not self._actions_read_enabled:
+            raise PermissionProfileError(
+                "get_workflow_run requires actions_read_enabled=True (optional actions: read)"
+            )
+        if type(run_id) is not int or run_id <= 0:
+            raise ValueError(f"run_id must be a positive integer: {run_id!r}")
+        prefix = self._repo_prefix(repo)
+        path = f"{prefix}/actions/runs/{run_id}"
+        resp = self.request("GET", path)
+        if not isinstance(resp.payload, dict):
+            raise GitHubAPIError("GET", path, 502, "workflow run response was not a JSON object")
+        return resp.payload
+
+    def list_workflow_run_jobs(
+        self,
+        repo: str,
+        run_id: int,
+        *,
+        per_page: int = 100,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List jobs for a GitHub Actions workflow run (requires actions_read_enabled=True)."""
+
+        if not self._actions_read_enabled:
+            raise PermissionProfileError(
+                "list_workflow_run_jobs requires actions_read_enabled=True (optional actions: read)"
+            )
+        if type(run_id) is not int or run_id <= 0:
+            raise ValueError(f"run_id must be a positive integer: {run_id!r}")
+        prefix = self._repo_prefix(repo)
+        jobs: list[dict[str, Any]] = []
+        expected_total: int | None = None
+        reached_terminal_page = False
+        for page in range(1, max_pages + 1):
+            path = f"{prefix}/actions/runs/{run_id}/jobs?per_page={per_page}&page={page}"
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, dict) or not isinstance(resp.payload.get("jobs"), list):
+                raise GitHubAPIError("GET", path, 502, "workflow run jobs response missing jobs list")
+            total_count = resp.payload.get("total_count")
+            if type(total_count) is int and total_count >= 0:
+                expected_total = (
+                    total_count if expected_total is None else max(expected_total, total_count)
+                )
+            raw_jobs = resp.payload["jobs"]
+            jobs.extend(item for item in raw_jobs if isinstance(item, dict))
+            if resp.has_next_page or (expected_total is not None and len(jobs) < expected_total):
+                has_more = True
+            elif expected_total is not None and len(jobs) >= expected_total:
+                has_more = False
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(raw_jobs) >= per_page
+            if not has_more:
+                reached_terminal_page = True
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/actions/runs/{run_id}/jobs",
+                502,
+                f"workflow run jobs listing exceeded max_pages={max_pages} pagination limit",
+            )
+        return jobs
+
+    def get_publication_workflow_run(
+        self,
+        repo: str,
+        run_id: int,
+    ) -> dict[str, Any]:
+        """Fetch workflow run and jobs in the schema required by ``audit_publication.attested()``."""
+
+        run = dict(self.get_workflow_run(repo, run_id))
+        run["publication_jobs"] = self.list_workflow_run_jobs(repo, run_id)
+        return run
+
+    def publish_commit_status_idempotent(
+        self,
+        repo: str,
+        head_sha: str,
+        *,
+        state: str,
+        description: str,
+        context: str = GATE_STATUS_CONTEXT,
+        target_url: str | None = None,
+    ) -> StatusPublishResult:
+        """Idempotently publish a bounded commit status under ADR #1146 addendum.
+
+        Skips the POST write when the latest commit status for ``context`` on
+        ``head_sha`` already carries the exact same ``(state, description, target_url)``.
+        """
+
+        self._profile.assert_mutation_allowed("post_bounded_status")
+        self._token_provider.assert_not_halted()
+        slug = self._allowlist.assert_allowed(repo)
+
+        if not _SHA40_RE.match(str(head_sha or "")):
+            raise ValueError(f"head_sha must be a 40-char hex SHA: {head_sha!r}")
+        normalized_state = str(state or "").strip().lower()
+        if normalized_state not in VALID_COMMIT_STATUS_STATES:
+            raise ValueError(f"invalid commit status state: {state!r}")
+        bounded_description = str(description or "").strip()[:_MAX_DESCRIPTION_CHARS]
+        cleaned_context = str(context or "").strip()
+        if cleaned_context != GATE_STATUS_CONTEXT:
+            raise PermissionProfileError(
+                f"commit status context {context!r} is forbidden; "
+                f"ADR #1146 authorizes only {GATE_STATUS_CONTEXT!r}"
+            )
+
+        latest_matching = self.find_latest_commit_status_for_context(
+            slug, head_sha, cleaned_context
+        )
+        expected_creator = self.status_creator_login
+        if latest_matching is not None and expected_creator:
+            creator_obj = latest_matching.get("creator")
+            existing_creator = (
+                str(creator_obj.get("login") or "").strip().lower()
+                if isinstance(creator_obj, Mapping)
+                else ""
+            )
+            same_creator = bool(existing_creator and existing_creator == expected_creator)
+            same_state = str(latest_matching.get("state") or "").lower() == normalized_state
+            same_desc = str(latest_matching.get("description") or "") == bounded_description
+            existing_url = latest_matching.get("target_url") or None
+            if (
+                same_creator
+                and same_state
+                and same_desc
+                and existing_url == (target_url or None)
+            ):
+                return StatusPublishResult(
+                    repo=slug,
+                    head_sha=head_sha,
+                    context=cleaned_context,
+                    state=normalized_state,
+                    description=bounded_description,
+                    action="skipped_unchanged",
+                    target_url=target_url,
+                )
+
+        prefix = self._repo_prefix(slug)
+        payload: dict[str, Any] = {
+            "state": normalized_state,
+            "context": cleaned_context,
+            "description": bounded_description,
+        }
+        if target_url:
+            payload["target_url"] = target_url
+        resp = self.request("POST", f"{prefix}/statuses/{head_sha}", body=payload)
+        if isinstance(resp.payload, Mapping):
+            resp_creator = resp.payload.get("creator")
+            if isinstance(resp_creator, Mapping):
+                learned_login = str(resp_creator.get("login") or "").strip().lower()
+                if learned_login:
+                    with self._status_creator_lock:
+                        if self._status_creator_login is None:
+                            self._status_creator_login = learned_login
+        return StatusPublishResult(
+            repo=slug,
+            head_sha=head_sha,
+            context=cleaned_context,
+            state=normalized_state,
+            description=bounded_description,
+            action="published",
+            target_url=target_url,
+        )

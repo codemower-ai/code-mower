@@ -1,0 +1,3261 @@
+"""Polling-first deterministic reconciliation with webhook acceleration.
+
+Design guarantees (ADR #1146 & Operator contract v1 #1101):
+1. **Polling-first source of truth:** Periodic polling sweeps list open PRs for
+   allowlisted repositories using conditional GETs (ETag / 304) and evaluate
+   live GitHub metadata, so duplicate, reordered, delayed, or missing webhooks
+   always converge cleanly.
+2. **Strict separation of webhook deduplication and evaluation serialization:**
+   - ``DeliveryDeduplicator`` suppresses exact webhook redeliveries keyed on
+     ``X-GitHub-Delivery``.
+   - ``EvaluationCoordinator`` serializes concurrent evaluations keyed on
+     ``(repo_id_or_slug, pr_number, head_sha)`` with a **fresh-state latch**
+     so reviewer completions or policy changes arriving for the same
+     ``head_sha`` are NEVER suppressed.
+3. **DB-free by default:** All state lives in memory unless an operator opts in
+   to a lightweight metadata-only JSON checkpoint file.
+4. **Fail-closed authority:** Strictly enforces the repository allowlist,
+   profile posture (``shadow`` vs ``active``), exact-``HEAD`` binding, and
+   immediate halt on installation revocation/401/403.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import tempfile
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+from .. import audit_publication
+from ..participants import ALIASES as PARTICIPANT_ALIASES
+from ..provider_registry import REFERENCE_PROVIDERS
+from .auth import (
+    GitHubAppAuthError,
+    GitHubAppRateLimitError,
+    InstallationPermissionError,
+    InstallationRevokedError,
+    MutationsHaltedError,
+    OwnerActionDiagnostic,
+    RepositoryNotAllowedError,
+    normalize_repo_slug,
+)
+from .client import GitHubAPIError, GitHubAppClient, StatusPublishResult
+from .dispatcher import (
+    DispatchReceipt,
+    InlineTaskDispatcher,
+    ReconciliationTask,
+    TaskDispatcher,
+    TaskDispatchError,
+)
+from .profiles import GATE_STATUS_CONTEXT
+from .webhook import (
+    INSTALLATION_LIFECYCLE_EVENTS,
+    SUPPORTED_RECONCILE_EVENTS,
+    WebhookEvent,
+    parse_webhook_event,
+)
+
+DEFAULT_DELIVERY_TTL_SECONDS = 86_400
+DEFAULT_MAX_DELIVERIES = 10_000
+DEFAULT_MAX_CHECKPOINT_PR_ENTRIES = 10_000
+MAX_HEAD_RACE_RETRIES = 3
+ESTIMATED_REQUESTS_PER_PR = 8
+DEFAULT_INSTALLATION_HOURLY_LIMIT = 5000
+POLL_QUOTA_BUDGET_RATIO = 0.70
+POLL_WEBHOOK_RESERVE_RATIO = 0.15
+DEFAULT_SETTLED_PR_REFRESH_TTL_SECONDS = 300.0
+MAX_ADAPTIVE_POLL_INTERVAL_SECONDS = 1800
+AUDIT_STATUS_PREFIX = "code-mower/audit/"
+DEFAULT_TRUSTED_AUDIT_AUTHORS: frozenset[str] = frozenset(
+    {
+        "github-actions[bot]",
+        "codex-audit-bot",
+        "codex-audit-bot[bot]",
+        "claude-audit-bot",
+        "claude-audit-bot[bot]",
+    }
+)
+# Empty by default so PR-branch workflows (running as github-actions / github-actions[bot])
+# can NEVER forge code-mower/audit/<lane> commit statuses or check-runs. By default ONLY
+# attested CODE_MOWER_AUDIT_PUBLICATION comments (when actions: read is opted in) or
+# dedicated non-github-actions reviewer Apps configured explicitly are accepted.
+DEFAULT_TRUSTED_AUDIT_APP_SLUGS: tuple[str, ...] = ()
+DEFAULT_TRUSTED_AUDIT_CREATORS: tuple[str, ...] = ()
+FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS: frozenset[str] = frozenset(
+    {"github-actions", "github-actions[bot]"}
+)
+FORBIDDEN_TRUSTED_AUDIT_CREATORS: frozenset[str] = frozenset(
+    {"github-actions", "github-actions[bot]"}
+)
+DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
+    ".github/workflows/",
+    ".github/CODEOWNERS",
+    "CODEOWNERS",
+    ".code-mower/",
+)
+RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
+    {
+        "human",
+        "claude",
+        "codex",
+        "devin",
+        "cursor",
+        "antigravity",
+        "gemini",
+        "grok",
+        "hermes",
+        "muse",
+        "aider",
+    }
+)
+
+
+def _build_canonical_lane_aliases() -> dict[str, str]:
+    """Derive canonical provider/lane aliases from repository provider_registry + participants."""
+
+    explicit: dict[str, str] = {
+        "claude-audit": "claude",
+        "claude-review": "claude",
+        "claude-code": "claude",
+        "claude-cli": "claude",
+        "codex-audit": "codex",
+        "codex-review": "codex",
+        "codex-cli": "codex",
+        "devin-cli": "devin",
+        "devin-cloud": "devin",
+        "devin-api-v3": "devin",
+        "devin-audit": "devin",
+        "gemini-cli": "gemini",
+        "gemini-audit": "gemini",
+        "antigravity-cli": "antigravity",
+        "antigravity-audit": "antigravity",
+        "hermes-cli": "hermes",
+        "hermes-audit": "hermes",
+        "muse-cli": "muse",
+        "muse-audit": "muse",
+        "grok-build": "grok",
+        "grok-cli": "grok",
+        "grok-audit": "grok",
+        "grok-bot": "cursor",
+        "cursor-bugbot": "cursor",
+        "cursor-cloud-agent": "cursor",
+        "coderabbit-cli": "coderabbit",
+        "acp-bridge": "acp",
+    }
+    aliases: dict[str, str] = {}
+    for lane_id, spec in REFERENCE_PROVIDERS.items():
+        norm_lane = lane_id.strip().lower().replace("_", "-")
+        norm_provider = spec.provider.strip().lower().replace("_", "-")
+        canonical = explicit.get(norm_lane) or explicit.get(norm_provider) or norm_provider
+        if norm_lane != canonical:
+            aliases[norm_lane] = canonical
+        if norm_provider != canonical:
+            aliases[norm_provider] = canonical
+        for label in (spec.labels.needs, spec.labels.done, spec.labels.blocked):
+            stem = label.strip().lower()
+            if stem.startswith("needs-"):
+                stem = stem[len("needs-") :]
+            for suffix in (
+                "-audit-done",
+                "-audit-blocked",
+                "-review-done",
+                "-review-blocked",
+                "-audit",
+                "-review",
+            ):
+                if stem.endswith(suffix):
+                    stem = stem[: -len(suffix)]
+                    break
+            if stem and stem != canonical:
+                aliases.setdefault(stem, canonical)
+    for alias_key, target in PARTICIPANT_ALIASES.items():
+        norm_key = alias_key.strip().lower().replace("_", "-")
+        norm_target = target.strip().lower().replace("_", "-")
+        canonical = explicit.get(norm_target, norm_target)
+        if norm_key != canonical:
+            aliases[norm_key] = canonical
+    aliases.update(explicit)
+    return aliases
+
+
+_AUDIT_LANE_ALIASES: Mapping[str, str] = _build_canonical_lane_aliases()
+_CANONICAL_LANE_SUFFIXES: tuple[str, ...] = ("-cli", "-audit", "-review", "-build", "-code")
+_AUDIT_RUN_MARKER_RE = re.compile(
+    r"<!--\s*CODE_MOWER_AUDIT_RUN:\s*run_id=([1-9][0-9]*)\s+"
+    r"comment_id=([1-9][0-9]*)\s+body_sha256=([0-9a-f]{64})\s*-->"
+)
+_PUBLICATION_WORKFLOW_LINE_RE = re.compile(
+    r"Publication workflow:\s*`"
+    + re.escape(audit_publication.WORKFLOW)
+    + r"`\s*at\s*`([0-9a-f]{40})`"
+)
+_MAX_PUBLICATION_RUNS_PER_PR = 5
+GITHUB_PULL_FILES_API_CAP = 3000
+NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
+PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+FAILING_CHECK_CONCLUSIONS = frozenset(
+    {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
+)
+
+
+def _utc_iso(ts: float) -> str:
+    return (
+        datetime.fromtimestamp(ts, tz=timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+_FATAL_AUTH_ERRORS = (
+    InstallationRevokedError,
+    InstallationPermissionError,
+    MutationsHaltedError,
+    RepositoryNotAllowedError,
+)
+
+
+def _transient_error_label(exc: GitHubAPIError | GitHubAppAuthError) -> str:
+    if isinstance(exc, GitHubAPIError):
+        return f"HTTP {exc.status}"
+    if isinstance(exc, GitHubAppRateLimitError):
+        return f"HTTP {exc.http_status}"
+    return "auth_unavailable"
+
+
+class DeliveryDeduplicator:
+    """Bounded TTL cache suppressing exact webhook redeliveries by X-GitHub-Delivery."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = DEFAULT_MAX_DELIVERIES,
+        ttl_seconds: int = DEFAULT_DELIVERY_TTL_SECONDS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl_seconds = max(1, int(ttl_seconds))
+        self._clock = clock or time.time
+        self._lock = threading.Lock()
+        self._seen: OrderedDict[str, float] = OrderedDict()
+
+    def _evict_expired_locked(self, now: float) -> None:
+        cutoff = now - self._ttl_seconds
+        while self._seen:
+            oldest_key, oldest_ts = next(iter(self._seen.items()))
+            if oldest_ts > cutoff:
+                break
+            self._seen.popitem(last=False)
+
+    def check_and_record(self, delivery_id: str) -> bool:
+        """Return True if ``delivery_id`` was already seen within TTL; else record and return False.
+
+        Preserves strict chronological insertion ordering so ``_evict_expired_locked``
+        always evicts expired delivery IDs accurately on TTL boundary.
+        """
+
+        cleaned = str(delivery_id or "").strip()
+        if not cleaned:
+            return False
+        now = self._clock()
+        with self._lock:
+            self._evict_expired_locked(now)
+            if cleaned in self._seen:
+                return True
+            self._seen[cleaned] = now
+            while len(self._seen) > self._max_entries:
+                self._seen.popitem(last=False)
+            return False
+
+    def forget(self, delivery_id: str) -> None:
+        """Remove a delivery ID (used when dispatch fails so retries are not dropped)."""
+
+        cleaned = str(delivery_id or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._seen.pop(cleaned, None)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._seen)
+
+
+EvaluationKey = tuple[str, int, str]
+
+
+@dataclass
+class _LatchSlot:
+    dirty: bool = False
+    done: threading.Event = field(default_factory=threading.Event)
+    last_result: Any = None
+    last_error: BaseException | None = None
+
+
+class EvaluationCoordinator:
+    """Serialize evaluations per ``(repo_id, pr_number, head_sha)`` with a fresh-state latch.
+
+    When a second trigger arrives while an evaluation for the same key is
+    in-flight (for example a reviewer completion or policy label update on the
+    same ``head_sha``), the latch sets ``dirty = True`` so the runner performs
+    one fresh re-evaluation immediately after the current pass finishes rather
+    than dropping or suppressing the update.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[EvaluationKey, _LatchSlot] = {}
+
+    def run(
+        self,
+        key: EvaluationKey,
+        fn: Callable[[], Any],
+    ) -> tuple[Any, int, bool]:
+        """Run ``fn`` serialized for ``key``.
+
+        Returns ``(result, passes_executed, coalesced_into_inflight)``.
+        """
+
+        with self._lock:
+            existing = self._active.get(key)
+            if existing is not None:
+                existing.dirty = True
+                wait_slot = existing
+            else:
+                wait_slot = None
+                slot = _LatchSlot()
+                self._active[key] = slot
+
+        if wait_slot is not None:
+            wait_slot.done.wait()
+            if wait_slot.last_error is not None:
+                raise wait_slot.last_error
+            return wait_slot.last_result, 0, True
+
+        passes = 0
+        try:
+            while True:
+                passes += 1
+                result = fn()
+                with self._lock:
+                    slot.last_result = result
+                    if slot.dirty:
+                        slot.dirty = False
+                        continue
+                    self._active.pop(key, None)
+                    slot.done.set()
+                    return result, passes, False
+        except BaseException as exc:
+            with self._lock:
+                slot.last_error = exc
+                self._active.pop(key, None)
+                slot.done.set()
+            raise
+
+
+@dataclass
+class ReconciliationCheckpoint:
+    """Stateless in-memory reconciliation cursor with optional JSON file persistence.
+
+    Stores metadata-only cursors (ETags, timestamps, latest observed PR head
+    SHAs, and last verdict states). Never persists diffs, comments, or tokens.
+    """
+
+    etags: dict[str, str] = field(default_factory=dict)
+    last_poll_at: dict[str, str] = field(default_factory=dict)
+    last_seen_updated_at: dict[str, str] = field(default_factory=dict)
+    pr_heads: dict[str, str] = field(default_factory=dict)
+    open_prs_by_repo: dict[str, list[int]] = field(default_factory=dict)
+    last_verdicts: dict[str, dict[str, str]] = field(default_factory=dict)
+    path: Path | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": "code_mower.githubAppCheckpoint.v1",
+            "etags": dict(sorted(self.etags.items())),
+            "last_poll_at": dict(sorted(self.last_poll_at.items())),
+            "last_seen_updated_at": dict(sorted(self.last_seen_updated_at.items())),
+            "pr_heads": dict(sorted(self.pr_heads.items())),
+            "open_prs_by_repo": {
+                k: sorted(set(v)) for k, v in sorted(self.open_prs_by_repo.items())
+            },
+            "last_verdicts": dict(sorted(self.last_verdicts.items())),
+        }
+
+    @classmethod
+    def load(cls, path: Path) -> ReconciliationCheckpoint:
+        resolved = Path(path).expanduser()
+        checkpoint = cls(path=resolved)
+        if not resolved.is_file():
+            return checkpoint
+        raw = json.loads(resolved.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return checkpoint
+        for field_name in ("etags", "last_poll_at", "last_seen_updated_at", "pr_heads"):
+            mapping = raw.get(field_name)
+            if isinstance(mapping, dict):
+                setattr(
+                    checkpoint,
+                    field_name,
+                    {str(k): str(v) for k, v in mapping.items() if isinstance(k, str)},
+                )
+        raw_open_prs = raw.get("open_prs_by_repo")
+        if isinstance(raw_open_prs, dict):
+            cleaned_open: dict[str, list[int]] = {}
+            for repo_key, pr_list in raw_open_prs.items():
+                if isinstance(repo_key, str) and isinstance(pr_list, list):
+                    nums = sorted(
+                        {num for num in pr_list if type(num) is int and num > 0}
+                    )
+                    cleaned_open[repo_key] = nums
+            checkpoint.open_prs_by_repo = cleaned_open
+        raw_verdicts = raw.get("last_verdicts")
+        if isinstance(raw_verdicts, dict):
+            cleaned_verdicts: dict[str, dict[str, str]] = {}
+            for key, value in raw_verdicts.items():
+                if isinstance(key, str) and isinstance(value, dict):
+                    cleaned_verdicts[key] = {
+                        str(k): str(v)
+                        for k, v in value.items()
+                        if k in {"head_sha", "state", "description", "updated_at"}
+                    }
+            checkpoint.last_verdicts = cleaned_verdicts
+        return checkpoint
+
+    def save(self) -> None:
+        if self.path is None:
+            return
+        target = self.path.expanduser().resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=".cm-ckpt-", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+
+@dataclass(frozen=True)
+class ChangedFileMetadata:
+    """Strictly metadata-only PR changed-file entry (zero patch or file contents)."""
+
+    filename: str
+    status: str = "modified"
+    additions: int = 0
+    deletions: int = 0
+    previous_filename: str | None = None
+
+
+def _normalize_changed_file_entry(
+    entry: ChangedFileMetadata | Mapping[str, Any] | tuple[Any, ...] | str,
+) -> ChangedFileMetadata | None:
+    if isinstance(entry, ChangedFileMetadata):
+        cleaned = entry.filename.strip()
+        return entry if cleaned else None
+    if isinstance(entry, str):
+        cleaned = entry.strip()
+        return ChangedFileMetadata(filename=cleaned) if cleaned else None
+    if isinstance(entry, Mapping):
+        filename = str(entry.get("filename") or "").strip()
+        if not filename:
+            return None
+        additions = entry.get("additions")
+        deletions = entry.get("deletions")
+        raw_prev = entry.get("previous_filename")
+        previous_filename = (
+            raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
+        )
+        return ChangedFileMetadata(
+            filename=filename,
+            status=str(entry.get("status") or "modified").strip().lower(),
+            additions=additions if type(additions) is int and additions >= 0 else 0,
+            deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
+            previous_filename=previous_filename,
+        )
+    if isinstance(entry, tuple) and len(entry) >= 1:
+        filename = str(entry[0] or "").strip()
+        if not filename:
+            return None
+        status = str(entry[1] or "modified").strip().lower() if len(entry) > 1 else "modified"
+        raw_add = entry[2] if len(entry) > 2 else 0
+        raw_del = entry[3] if len(entry) > 3 else 0
+        raw_prev = entry[4] if len(entry) > 4 else None
+        previous_filename = (
+            raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
+        )
+        return ChangedFileMetadata(
+            filename=filename,
+            status=status,
+            additions=raw_add if type(raw_add) is int and raw_add >= 0 else 0,
+            deletions=raw_del if type(raw_del) is int and raw_del >= 0 else 0,
+            previous_filename=previous_filename,
+        )
+    return None
+
+
+def _matches_protected_path(filename: str, prefixes: Sequence[str]) -> bool:
+    normalized = filename.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/").lower()
+    if not normalized:
+        return False
+    for raw_prefix in prefixes:
+        prefix = str(raw_prefix or "").replace("\\", "/")
+        while prefix.startswith("./"):
+            prefix = prefix[2:]
+        prefix = prefix.lstrip("/").lower()
+        if not prefix:
+            continue
+        if prefix.endswith("/"):
+            if normalized.startswith(prefix):
+                return True
+        elif normalized == prefix or normalized.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _is_test_file_path(filename: str) -> bool:
+    normalized = filename.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/").lower()
+    if not normalized:
+        return False
+    if (
+        normalized.startswith("tests/")
+        or "/tests/" in normalized
+        or normalized.startswith("test/")
+        or "/test/" in normalized
+    ):
+        return True
+    base = normalized.rsplit("/", 1)[-1]
+    return (
+        base.startswith("test_")
+        or "_test." in base
+        or ".test." in base
+        or ".spec." in base
+        or "_spec." in base
+    )
+
+
+def _triggers_test_integrity_guard(entry: ChangedFileMetadata) -> bool:
+    current_is_test = _is_test_file_path(entry.filename)
+    prev_is_test = bool(
+        entry.previous_filename and _is_test_file_path(entry.previous_filename)
+    )
+    if prev_is_test and not current_is_test:
+        # Renaming a test file out of test paths disables test coverage without owner approval.
+        return True
+    if not current_is_test and not prev_is_test:
+        return False
+    return entry.status == "removed" or (entry.deletions > 0 and entry.additions == 0)
+
+
+@dataclass(frozen=True)
+class PullRequestSnapshot:
+    """Metadata-only live pull request snapshot (zero diff/patch content)."""
+
+    repo: str
+    repo_id: int | None
+    pr_number: int
+    head_sha: str
+    state: str
+    draft: bool
+    author: str
+    labels: tuple[str, ...]
+    head_ref: str
+    base_ref: str
+    updated_at: str
+    default_branch: str = ""
+    changed_files: tuple[ChangedFileMetadata | Mapping[str, Any] | tuple[Any, ...] | str, ...] | None = None
+    changed_files_incomplete: bool = False
+    check_runs: tuple[Mapping[str, Any], ...] = ()
+    commit_statuses: tuple[Mapping[str, Any], ...] = ()
+    comments: tuple[Mapping[str, Any], ...] = ()
+    publication_runs: Mapping[int, Mapping[str, Any]] = field(default_factory=dict)
+    actions_read_enabled: bool = False
+    owner_approved: bool = False
+    repo_private: bool | None = None
+
+
+@dataclass(frozen=True)
+class GateVerdict:
+    """Computed deterministic merge-bar verdict bound to an exact ``head_sha``."""
+
+    repo: str
+    pr_number: int
+    head_sha: str
+    state: str  # "success" | "pending" | "failure" | "error"
+    description: str
+    context: str = GATE_STATUS_CONTEXT
+    target_url: str | None = None
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo": self.repo,
+            "pr_number": self.pr_number,
+            "head_sha": self.head_sha,
+            "context": self.context,
+            "state": self.state,
+            "description": self.description,
+            "target_url": self.target_url,
+            "reasons": list(self.reasons),
+        }
+
+
+GateEvaluator = Callable[[PullRequestSnapshot], GateVerdict]
+
+_VERDICT_SEVERITY: Mapping[str, int] = {
+    "error": 3,
+    "failure": 2,
+    "pending": 1,
+    "success": 0,
+}
+
+
+def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdict:
+    """Deterministically combine verdicts for open PRs sharing one ``head_sha``.
+
+    GitHub commit statuses are keyed by ``(repo, head_sha, context)`` rather
+    than PR number. Sorting by ``pr_number`` and selecting the strictest state
+    (``error`` > ``failure`` > ``pending`` > ``success``) ensures the published
+    status is completely order-independent and never oscillates when multiple
+    open PRs point at the same commit.
+    """
+
+    if not verdicts:
+        raise ValueError("aggregate_shared_head_verdict requires at least one verdict")
+    by_pr: dict[int, GateVerdict] = {}
+    for verdict in verdicts:
+        by_pr[verdict.pr_number] = verdict
+    ordered = [by_pr[pr_num] for pr_num in sorted(by_pr)]
+    if len(ordered) == 1:
+        return ordered[0]
+
+    strictest_rank = max(_VERDICT_SEVERITY.get(v.state, 3) for v in ordered)
+    strictest = [v for v in ordered if _VERDICT_SEVERITY.get(v.state, 3) == strictest_rank]
+    primary = strictest[0]
+    pr_list = ", ".join(f"#{v.pr_number}" for v in ordered)
+    description = f"Shared HEAD ({pr_list}): #{primary.pr_number} {primary.description}"[:140]
+    reasons = tuple(sorted({r for v in ordered for r in v.reasons} | {"shared_head_aggregated"}))
+    return GateVerdict(
+        repo=primary.repo,
+        pr_number=ordered[0].pr_number,
+        head_sha=primary.head_sha,
+        state=primary.state,
+        description=description,
+        context=primary.context,
+        target_url=primary.target_url,
+        reasons=reasons,
+    )
+
+
+def _normalize_audit_lane(raw: str) -> str:
+    cleaned = str(raw or "").strip().lower().replace("_", "-")
+    if not cleaned:
+        return ""
+    if cleaned in _AUDIT_LANE_ALIASES:
+        return _AUDIT_LANE_ALIASES[cleaned]
+    for suffix in _CANONICAL_LANE_SUFFIXES:
+        if cleaned.endswith(suffix):
+            stem = cleaned[: -len(suffix)]
+            resolved = _AUDIT_LANE_ALIASES.get(stem, stem)
+            if resolved in RECOGNIZED_BUILDER_LANES or stem in _AUDIT_LANE_ALIASES:
+                return resolved
+    return cleaned
+
+
+def _merge_lane_state(existing: str | None, incoming: str) -> str:
+    if existing is None:
+        return incoming
+    # Fail closed on conflicting evidence for the same lane and head SHA.
+    if "blocked" in {existing, incoming}:
+        return "blocked"
+    if "pending" in {existing, incoming}:
+        return "pending"
+    return "pass"
+
+
+def _parse_publication_comment_binding(
+    comment: Mapping[str, Any],
+    *,
+    repo_id: int | None,
+    pr_number: int,
+    head_sha: str,
+) -> tuple[dict[str, Any], int, int, str] | None:
+    """Parse and strictly validate canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comment bindings."""
+
+    body = str(comment.get("body") or "")
+    if audit_publication.MARKER not in body:
+        return None
+    comment_id = comment.get("id")
+    if type(comment_id) is not int or comment_id <= 0:
+        return None
+    if type(repo_id) is not int or repo_id <= 0:
+        return None
+    try:
+        value = audit_publication.metadata(body)
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+        return None
+    target_sha = head_sha.lower()
+    if (
+        value["repository_id"] != repo_id
+        or value["pr_number"] != pr_number
+        or str(value["head_sha_start"]).lower() != target_sha
+        or str(value["head_sha_end"]).lower() != target_sha
+    ):
+        return None
+
+    run_matches = list(_AUDIT_RUN_MARKER_RE.finditer(body))
+    if len(run_matches) != 1:
+        return None
+    run_id = int(run_matches[0].group(1))
+    marker_comment_id = int(run_matches[0].group(2))
+    if marker_comment_id != comment_id:
+        return None
+
+    wf_matches = list(_PUBLICATION_WORKFLOW_LINE_RE.finditer(body))
+    if len(wf_matches) != 1:
+        return None
+    workflow_head_sha = wf_matches[0].group(1).lower()
+
+    try:
+        expected_body = audit_publication.render(
+            value,
+            {"id": run_id, "head_sha": workflow_head_sha},
+            comment_id,
+        )
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+        return None
+    if body != expected_body:
+        return None
+    return value, run_id, comment_id, workflow_head_sha
+
+
+def _is_publication_comment_attested(
+    snapshot: PullRequestSnapshot,
+    *,
+    body: str,
+    run_id: int,
+    comment_id: int,
+) -> bool:
+    """Verify completed-success publication workflow attestation via real Actions run data.
+
+    Mirrors ``audit_publication.attested()`` (fail-closed): requires real workflow
+    run + jobs provenance fetched from ``GET /actions/runs/{run_id}`` and
+    ``/actions/runs/{run_id}/jobs`` (enabled via optional ``actions: read``).
+    A raw comment whose publication workflow failed, is still running, lacks a
+    matching completed-success receipt job, or was collected with
+    ``actions_read_enabled=False`` is NEVER accepted as authoritative.
+    """
+
+    run = snapshot.publication_runs.get(run_id)
+    if not isinstance(run, Mapping) or run.get("id") != run_id:
+        return False
+    run_repo = run.get("repository") if isinstance(run.get("repository"), Mapping) else {}
+    run_repo_name = str(run_repo.get("full_name") or snapshot.repo)
+    if run_repo_name.lower() != snapshot.repo.lower():
+        return False
+    repository: dict[str, Any] = {
+        "id": snapshot.repo_id,
+        "full_name": run_repo_name,
+        "default_branch": snapshot.default_branch,
+    }
+    raw_run_private = run_repo.get("private")
+    run_private = raw_run_private if type(raw_run_private) is bool else None
+    if snapshot.repo_private is True or run_private is True:
+        repository["private"] = True
+    elif (snapshot.repo_private is False and run_private in {None, False}) or (
+        snapshot.repo_private is None and run_private is False
+    ):
+        repository["private"] = False
+    return bool(
+        audit_publication.attested(
+            body=body,
+            comment_id=comment_id,
+            repo=run_repo_name,
+            issue_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha.lower(),
+            run=dict(run),
+            repository=repository,
+        )
+    )
+
+
+def _has_unattested_publication_comment_without_actions_read(
+    snapshot: PullRequestSnapshot,
+    *,
+    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
+) -> bool:
+    """Return True if a canonical publication comment exists for HEAD while actions:read is off."""
+
+    if snapshot.actions_read_enabled or snapshot.publication_runs:
+        return False
+    trusted_lower = {author.lower() for author in trusted_audit_authors}
+    if "github-actions[bot]" not in trusted_lower:
+        return False
+    target_sha = snapshot.head_sha.lower()
+    for comment in snapshot.comments:
+        author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
+        if author != "github-actions[bot]":
+            continue
+        if (
+            _parse_publication_comment_binding(
+                comment,
+                repo_id=snapshot.repo_id,
+                pr_number=snapshot.pr_number,
+                head_sha=target_sha,
+            )
+            is not None
+        ):
+            return True
+    return False
+
+
+def _is_trusted_audit_status(
+    status_obj: Mapping[str, Any],
+    *,
+    pr_author: str,
+    trusted_creators_lower: frozenset[str],
+    trusted_app_slugs_lower: frozenset[str],
+) -> bool:
+    """Authenticate a ``code-mower/audit/<lane>`` commit status against trusted creators/apps.
+
+    Fail closed: rejects statuses with missing creator/app metadata, untrusted
+    creators or apps, and any status created by the PR author themselves.
+    """
+
+    creator_obj = status_obj.get("creator")
+    creator_login = (
+        str(creator_obj.get("login") or "").strip().lower()
+        if isinstance(creator_obj, Mapping)
+        else ""
+    )
+    app_obj = status_obj.get("app")
+    app_slug = (
+        str(app_obj.get("slug") or "").strip().lower()
+        if isinstance(app_obj, Mapping)
+        else ""
+    )
+    if not creator_login and not app_slug:
+        return False
+    if pr_author and creator_login and creator_login == pr_author:
+        return False
+    if creator_login and creator_login not in trusted_creators_lower:
+        return False
+    if app_slug and app_slug not in trusted_app_slugs_lower:
+        return False
+    return True
+
+
+def _is_trusted_audit_check_run(
+    check_run: Mapping[str, Any],
+    *,
+    pr_author: str,
+    trusted_creators_lower: frozenset[str],
+    trusted_app_slugs_lower: frozenset[str],
+) -> bool:
+    """Authenticate a ``code-mower/audit/<lane>`` check run against trusted app slugs/creators.
+
+    Fail closed: requires a non-empty trusted ``app.slug`` and rejects any
+    self-authored or untrusted creator metadata.
+    """
+
+    app_obj = check_run.get("app")
+    app_slug = (
+        str(app_obj.get("slug") or "").strip().lower()
+        if isinstance(app_obj, Mapping)
+        else ""
+    )
+    if not app_slug or app_slug not in trusted_app_slugs_lower:
+        return False
+    creator_obj = check_run.get("creator")
+    creator_login = (
+        str(creator_obj.get("login") or "").strip().lower()
+        if isinstance(creator_obj, Mapping)
+        else ""
+    )
+    if pr_author and creator_login and creator_login == pr_author:
+        return False
+    if creator_login and creator_login not in trusted_creators_lower:
+        return False
+    return True
+
+
+def validate_trusted_audit_identities(
+    *,
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Normalize and validate trusted reviewer app slugs and creators.
+
+    Explicitly rejects ``github-actions`` and ``github-actions[bot]`` so
+    PR-branch workflows can never be configured to forge audit verdicts.
+    """
+
+    trusted_app_slugs_lower = frozenset(
+        str(slug).strip().lower() for slug in trusted_audit_app_slugs if str(slug).strip()
+    )
+    trusted_creators_lower = frozenset(
+        str(creator).strip().lower()
+        for creator in trusted_audit_creators
+        if str(creator).strip()
+    )
+    forbidden_slugs = sorted(trusted_app_slugs_lower & FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS)
+    if forbidden_slugs:
+        raise ValueError(
+            "trusted_audit_app_slugs cannot include forbidden workflow app slug(s): "
+            f"{', '.join(forbidden_slugs)}"
+        )
+    forbidden_creators = sorted(trusted_creators_lower & FORBIDDEN_TRUSTED_AUDIT_CREATORS)
+    if forbidden_creators:
+        raise ValueError(
+            "trusted_audit_creators cannot include forbidden workflow creator(s): "
+            f"{', '.join(forbidden_creators)}"
+        )
+    return trusted_app_slugs_lower, trusted_creators_lower
+
+
+_DECISIVE_REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
+
+
+def has_exact_head_owner_approval(
+    reviews: Sequence[Mapping[str, Any]],
+    *,
+    head_sha: str,
+    owner_logins: Sequence[str] | frozenset[str],
+) -> bool:
+    """Return True iff a configured owner's latest decisive review approves exact ``head_sha``.
+
+    Fail-closed rules:
+    - Empty ``owner_logins`` or empty ``head_sha`` always returns ``False``.
+    - Reviews from non-owners are ignored.
+    - Non-decisive reviews (``COMMENTED``, ``PENDING``) neither grant nor revoke
+      an owner's decisive review state.
+    - For each configured owner, only their chronologically latest decisive
+      review (``APPROVED``, ``CHANGES_REQUESTED``, or ``DISMISSED``) applies: a
+      subsequent ``CHANGES_REQUESTED`` or ``DISMISSED`` revokes earlier approval,
+      and any configured owner whose latest decisive review is
+      ``CHANGES_REQUESTED`` blocks approval.
+    - Approval counts ONLY when ``commit_id`` matches ``head_sha`` exactly.
+    """
+
+    target_sha = str(head_sha or "").strip().lower()
+    owners_lower = frozenset(
+        str(login).strip().lower() for login in owner_logins if str(login).strip()
+    )
+    if not target_sha or not owners_lower:
+        return False
+
+    latest_by_owner: dict[str, tuple[tuple[str, int, int], str, str]] = {}
+    for index, review in enumerate(reviews):
+        if not isinstance(review, Mapping):
+            continue
+        user_obj = review.get("user")
+        login = (
+            str(user_obj.get("login") or "").strip().lower()
+            if isinstance(user_obj, Mapping)
+            else ""
+        )
+        if not login or login not in owners_lower:
+            continue
+        state = str(review.get("state") or "").strip().upper()
+        if state not in _DECISIVE_REVIEW_STATES:
+            continue
+        commit_id = str(review.get("commit_id") or "").strip().lower()
+        submitted_at = str(review.get("submitted_at") or "").strip()
+        raw_id = review.get("id")
+        review_id = raw_id if type(raw_id) is int and raw_id > 0 else 0
+        cand_key = (submitted_at, review_id, index)
+        prev = latest_by_owner.get(login)
+        if prev is None:
+            is_newer = True
+        else:
+            prev_submitted, prev_id, prev_idx = prev[0]
+            if submitted_at and prev_submitted:
+                is_newer = cand_key >= prev[0]
+            elif review_id > 0 and prev_id > 0:
+                is_newer = (review_id, index) >= (prev_id, prev_idx)
+            else:
+                is_newer = index >= prev_idx
+        if is_newer:
+            latest_by_owner[login] = (cand_key, state, commit_id)
+
+    if any(state == "CHANGES_REQUESTED" for _key, state, _sha in latest_by_owner.values()):
+        return False
+    return any(
+        state == "APPROVED" and commit_id == target_sha
+        for _key, state, commit_id in latest_by_owner.values()
+    )
+
+
+def extract_exact_head_audit_verdicts(
+    snapshot: PullRequestSnapshot,
+    *,
+    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+) -> dict[str, str]:
+    """Extract lane audit verdicts strictly bound to ``snapshot.head_sha``.
+
+    Accepted exact-HEAD evidence sources:
+    1. Canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comments from ``github-actions[bot]``
+       (when present in ``trusted_audit_authors``) whose ``repository_id``, ``pr_number``,
+       ``head_sha_start``, ``head_sha_end``, ``CODE_MOWER_AUDIT_RUN`` body digest, AND
+       completed-success default-branch publication workflow receipt attestation all verify.
+    2. Optional opt-in commit statuses on ``snapshot.head_sha`` with context
+       ``code-mower/audit/<lane>`` created by an explicitly configured
+       ``trusted_audit_creators`` / ``trusted_audit_app_slugs`` identity (empty ``()`` by
+       default so PR-branch ``github-actions`` workflows cannot forge statuses; never
+       accepts empty metadata or the PR author).
+    3. Optional opt-in check runs on ``snapshot.head_sha`` with name
+       ``code-mower/audit/<lane>`` owned by an explicitly configured
+       ``trusted_audit_app_slugs`` identity (empty ``()`` by default).
+
+    PR labels (``<lane>-audit-done``), unauthenticated statuses/check-runs, and
+    unattested comments are never accepted as exact-HEAD proof.
+    """
+
+    target_sha = snapshot.head_sha.lower()
+    pr_author_lower = str(snapshot.author or "").strip().lower()
+    trusted_app_slugs_lower, trusted_creators_lower = validate_trusted_audit_identities(
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
+    )
+    verdicts: dict[str, str] = {}
+
+    # 1. Authenticated exact-HEAD commit statuses (newest trusted status first).
+    seen_audit_status_lanes: set[str] = set()
+    for st in snapshot.commit_statuses:
+        ctx = str(st.get("context") or "").strip()
+        if not ctx.startswith(AUDIT_STATUS_PREFIX):
+            continue
+        lane = _normalize_audit_lane(ctx[len(AUDIT_STATUS_PREFIX) :])
+        if not lane or lane in seen_audit_status_lanes:
+            continue
+        if not _is_trusted_audit_status(
+            st,
+            pr_author=pr_author_lower,
+            trusted_creators_lower=trusted_creators_lower,
+            trusted_app_slugs_lower=trusted_app_slugs_lower,
+        ):
+            continue
+        seen_audit_status_lanes.add(lane)
+        state = str(st.get("state") or "").lower()
+        if state == "success":
+            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pass")
+        elif state in {"failure", "error"}:
+            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "blocked")
+        elif state == "pending":
+            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pending")
+
+    # 2. Authenticated exact-HEAD check runs (latest per lane by execution recency:
+    #    started_at/id, NOT completed_at first so an in-progress/queued rerun overrides
+    #    a stale completed run).
+    latest_check_by_lane: dict[str, tuple[tuple[str, int, int], str]] = {}
+    for index, run in enumerate(snapshot.check_runs):
+        name = str(run.get("name") or "").strip()
+        if not name.startswith(AUDIT_STATUS_PREFIX):
+            continue
+        run_sha = str(run.get("head_sha") or "").strip().lower()
+        if run_sha and run_sha != target_sha:
+            continue
+        if not _is_trusted_audit_check_run(
+            run,
+            pr_author=pr_author_lower,
+            trusted_creators_lower=trusted_creators_lower,
+            trusted_app_slugs_lower=trusted_app_slugs_lower,
+        ):
+            continue
+        lane = _normalize_audit_lane(name[len(AUDIT_STATUS_PREFIX) :])
+        if not lane:
+            continue
+        status = str(run.get("status") or "").lower()
+        conclusion = str(run.get("conclusion") or "").lower()
+        if status in NON_TERMINAL_CHECK_STATUSES:
+            mapped = "pending"
+        elif conclusion == "success":
+            mapped = "pass"
+        elif conclusion in FAILING_CHECK_CONCLUSIONS:
+            mapped = "blocked"
+        else:
+            mapped = "pending"
+        started_at = str(run.get("started_at") or "").strip()
+        run_id = run.get("id") if type(run.get("id")) is int else 0
+        cand_key = (started_at, run_id, index)
+        prev = latest_check_by_lane.get(lane)
+        if prev is None:
+            is_newer = True
+        else:
+            prev_started, prev_id, prev_idx = prev[0]
+            if started_at and prev_started:
+                is_newer = cand_key >= prev[0]
+            elif run_id > 0 and prev_id > 0:
+                is_newer = (run_id, index) >= (prev_id, prev_idx)
+            else:
+                is_newer = cand_key >= prev[0]
+        if is_newer:
+            latest_check_by_lane[lane] = (cand_key, mapped)
+    for lane, (_key, mapped) in latest_check_by_lane.items():
+        verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
+
+    # 3. Attested canonical CODE_MOWER_AUDIT_PUBLICATION comments bound to exact HEAD.
+    trusted_lower = {author.lower() for author in trusted_audit_authors}
+    latest_comment_by_lane: dict[str, tuple[tuple[int, int, int], str]] = {}
+    for index, comment in enumerate(snapshot.comments):
+        author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
+        if author != "github-actions[bot]" or author not in trusted_lower:
+            continue
+        parsed = _parse_publication_comment_binding(
+            comment,
+            repo_id=snapshot.repo_id,
+            pr_number=snapshot.pr_number,
+            head_sha=target_sha,
+        )
+        if parsed is None:
+            continue
+        marker, run_id, comment_id, _workflow_head_sha = parsed
+        body = str(comment.get("body") or "")
+        if not _is_publication_comment_attested(
+            snapshot,
+            body=body,
+            run_id=run_id,
+            comment_id=comment_id,
+        ):
+            continue
+        lane = _normalize_audit_lane(str(marker.get("lane") or ""))
+        verdict_val = str(marker.get("verdict") or "").strip().upper()
+        if not lane or verdict_val not in {"PASS", "BLOCKED"}:
+            continue
+        created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
+        sort_key = (created_at, comment_id, index)
+        mapped = "pass" if verdict_val == "PASS" else "blocked"
+        prev = latest_comment_by_lane.get(lane)
+        if prev is None or sort_key >= prev[0]:
+            latest_comment_by_lane[lane] = (sort_key, mapped)
+    for lane, (_key, mapped) in latest_comment_by_lane.items():
+        verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
+
+    return verdicts
+
+
+def default_metadata_gate_evaluator(
+    snapshot: PullRequestSnapshot,
+    *,
+    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+    require_changed_files: bool = True,
+    protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES,
+    owner_approval_labels: frozenset[str] = frozenset(),
+) -> GateVerdict:
+    """Deterministic metadata-only merge-bar evaluator enforcing exact-HEAD and green CI.
+
+    Checks (fail-closed):
+    - Draft PR -> ``pending``.
+    - Non-gate CI check runs AND latest per-context commit statuses failing ->
+      ``failure``; non-terminal/pending -> ``pending``.
+    - Any ``*-audit-blocked`` label or exact-HEAD blocked verdict -> ``failure``.
+    - Independent cross-vendor exact-HEAD audit PASS evidence bound to
+      ``snapshot.head_sha`` (excluding PR builder lane) -> ``success`` only when
+      all required independent lanes have exact-HEAD PASS evidence; PR labels
+      alone never produce ``success``.
+    """
+
+    if snapshot.draft:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description="PR is in draft; waiting until ready for review.",
+            reasons=("pr_draft",),
+        )
+
+    failing_checks: list[str] = []
+    pending_checks: list[str] = []
+    passing_checks: list[str] = []
+    target_sha = snapshot.head_sha.lower()
+
+    for run in snapshot.check_runs:
+        name = str(run.get("name") or "").strip()
+        if (
+            name == GATE_STATUS_CONTEXT
+            or name.startswith(AUDIT_STATUS_PREFIX)
+            or audit_publication.RECEIPT.fullmatch(name) is not None
+        ):
+            continue
+        run_sha = str(run.get("head_sha") or "").strip().lower()
+        if run_sha and run_sha != target_sha:
+            continue
+        status = str(run.get("status") or "").lower()
+        conclusion = str(run.get("conclusion") or "").lower()
+        if status in NON_TERMINAL_CHECK_STATUSES or status != "completed":
+            pending_checks.append(name or "check")
+        elif conclusion in FAILING_CHECK_CONCLUSIONS:
+            failing_checks.append(name or "check")
+        elif conclusion in PASSING_CHECK_CONCLUSIONS:
+            passing_checks.append(name or "check")
+        else:
+            # Fail closed on unrecognized/missing conclusions rather than treating as green.
+            pending_checks.append(name or "check")
+
+    # Evaluate latest status per non-gate CI context in snapshot.commit_statuses.
+    seen_ci_contexts: set[str] = set()
+    for st in snapshot.commit_statuses:
+        ctx = str(st.get("context") or "").strip()
+        if (
+            ctx == GATE_STATUS_CONTEXT
+            or ctx.startswith(AUDIT_STATUS_PREFIX)
+            or ctx in seen_ci_contexts
+        ):
+            continue
+        seen_ci_contexts.add(ctx)
+        state = str(st.get("state") or "").lower()
+        if state in {"failure", "error"}:
+            failing_checks.append(ctx or "status")
+        elif state == "success":
+            passing_checks.append(ctx or "status")
+        else:
+            pending_checks.append(ctx or "status")
+
+    if failing_checks:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="failure",
+            description=f"CI checks failed: {', '.join(sorted(set(failing_checks))[:3])}",
+            reasons=("ci_failed",),
+        )
+    if pending_checks:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=f"Waiting for CI checks: {', '.join(sorted(set(pending_checks))[:3])}",
+            reasons=("ci_pending",),
+        )
+
+    label_set = set(snapshot.labels)
+    exact_head_verdicts = extract_exact_head_audit_verdicts(
+        snapshot,
+        trusted_audit_authors=trusted_audit_authors,
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
+    )
+
+    blocked_labels = sorted(
+        label for label in label_set if label.endswith(("-audit-blocked", "-review-blocked"))
+    )
+    blocked_head_lanes = sorted(
+        lane for lane, state in exact_head_verdicts.items() if state == "blocked"
+    )
+    if blocked_labels or blocked_head_lanes:
+        details = sorted(set(blocked_labels + [f"{lane}:blocked" for lane in blocked_head_lanes]))
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="failure",
+            description=f"Audit blocked: {', '.join(details[:3])}",
+            reasons=("audit_blocked",),
+        )
+
+    if not passing_checks:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=f"Waiting for affirmative CI evidence on {snapshot.head_sha[:7]}.",
+            reasons=("ci_missing",),
+        )
+
+    # Identify recognized builder lanes for strict author exclusion and provenance enforcement.
+    raw_builder_labels = [
+        label for label in label_set if label.lower().startswith("builder:")
+    ]
+    parsed_builder_lanes: set[str] = set()
+    unknown_builder_labels: list[str] = []
+    for label in raw_builder_labels:
+        suffix = label.split(":", 1)[1].strip()
+        normalized = _normalize_audit_lane(suffix)
+        if normalized in RECOGNIZED_BUILDER_LANES:
+            parsed_builder_lanes.add(normalized)
+        else:
+            unknown_builder_labels.append(label)
+
+    if not parsed_builder_lanes or unknown_builder_labels:
+        detail = (
+            f"unrecognized builder label(s): {', '.join(sorted(unknown_builder_labels)[:3])}"
+            if unknown_builder_labels
+            else "missing recognized builder:<lane> label"
+        )
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=(
+                f"Waiting for builder provenance on {snapshot.head_sha[:7]}: {detail}"
+            )[:140],
+            reasons=("builder_provenance_missing",),
+        )
+    # builder:human establishes non-agent human provenance without excluding AI audit lanes.
+    builder_lanes = parsed_builder_lanes - {"human"}
+    needed_lanes_set: set[str] = set()
+    for label in label_set:
+        if not label.startswith("needs-"):
+            continue
+        for suffix in ("-audit", "-review"):
+            if label.endswith(suffix):
+                lane_norm = _normalize_audit_lane(label[len("needs-") : -len(suffix)])
+                if lane_norm:
+                    needed_lanes_set.add(lane_norm)
+                break
+    needed_lanes = sorted(needed_lanes_set)
+    # Require exact-HEAD PASS evidence; PR labels alone never grant merge authority.
+    exact_head_passed = {
+        lane for lane, state in exact_head_verdicts.items() if state == "pass"
+    }
+    independent_passed = sorted(lane for lane in exact_head_passed if lane not in builder_lanes)
+
+    unattested_without_actions_read = _has_unattested_publication_comment_without_actions_read(
+        snapshot,
+        trusted_audit_authors=trusted_audit_authors,
+    )
+
+    if needed_lanes:
+        missing = [
+            lane
+            for lane in needed_lanes
+            if lane not in builder_lanes and lane not in exact_head_passed
+        ]
+        if missing:
+            if unattested_without_actions_read:
+                return GateVerdict(
+                    repo=snapshot.repo,
+                    pr_number=snapshot.pr_number,
+                    head_sha=snapshot.head_sha,
+                    state="pending",
+                    description=(
+                        f"Publication comment on {snapshot.head_sha[:7]} is unattested "
+                        f"(actions:read disabled); enable --actions-read or use a reviewer App."
+                    )[:140],
+                    reasons=(
+                        "unattested_publication_comment_actions_read_disabled",
+                        "audit_pending",
+                    ),
+                )
+            return GateVerdict(
+                repo=snapshot.repo,
+                pr_number=snapshot.pr_number,
+                head_sha=snapshot.head_sha,
+                state="pending",
+                description=(
+                    f"Waiting for exact-HEAD independent audit ({snapshot.head_sha[:7]}): "
+                    f"{', '.join(missing)}"
+                ),
+                reasons=("audit_pending",),
+            )
+
+    if not independent_passed:
+        if unattested_without_actions_read:
+            return GateVerdict(
+                repo=snapshot.repo,
+                pr_number=snapshot.pr_number,
+                head_sha=snapshot.head_sha,
+                state="pending",
+                description=(
+                    f"Publication comment on {snapshot.head_sha[:7]} is unattested "
+                    f"(actions:read disabled); enable --actions-read or use a reviewer App."
+                )[:140],
+                reasons=(
+                    "unattested_publication_comment_actions_read_disabled",
+                    "independent_review_required",
+                ),
+            )
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=(
+                f"Waiting for exact-HEAD independent review verdict for {snapshot.head_sha[:7]}."
+            ),
+            reasons=("independent_review_required",),
+        )
+
+    # ADR #1146 / #1096 metadata-only policy guardrails before publishing success:
+    # (a) changed-file metadata must be available and complete when required,
+    # (b) protected-path edits require explicit owner approval,
+    # (c) test deletions/emptying trigger the test-integrity guard without owner approval.
+    if require_changed_files and (snapshot.changed_files_incomplete or snapshot.changed_files is None):
+        if snapshot.changed_files_incomplete:
+            return GateVerdict(
+                repo=snapshot.repo,
+                pr_number=snapshot.pr_number,
+                head_sha=snapshot.head_sha,
+                state="pending",
+                description=(
+                    f"Policy evidence incomplete: changed-file metadata truncated or count "
+                    f"mismatched for {snapshot.head_sha[:7]}."
+                )[:140],
+                reasons=("changed_file_metadata_incomplete",),
+            )
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=(
+                f"Policy evidence unavailable: changed-file metadata missing for "
+                f"{snapshot.head_sha[:7]}."
+            ),
+            reasons=("policy_evidence_unavailable",),
+        )
+
+    if snapshot.changed_files is not None:
+        normalized_files = [
+            entry
+            for raw in snapshot.changed_files
+            if (entry := _normalize_changed_file_entry(raw)) is not None
+        ]
+        has_owner_approval = snapshot.owner_approved or bool(
+            owner_approval_labels and (label_set & owner_approval_labels)
+        )
+        if not has_owner_approval:
+            protected_hits = sorted(
+                {
+                    path
+                    for entry in normalized_files
+                    for path in (
+                        (entry.filename, entry.previous_filename)
+                        if entry.previous_filename
+                        else (entry.filename,)
+                    )
+                    if _matches_protected_path(path, protected_path_prefixes)
+                }
+            )
+            if protected_hits:
+                return GateVerdict(
+                    repo=snapshot.repo,
+                    pr_number=snapshot.pr_number,
+                    head_sha=snapshot.head_sha,
+                    state="pending",
+                    description=(
+                        f"Owner action required: protected path modified "
+                        f"({', '.join(protected_hits[:2])})."
+                    )[:140],
+                    reasons=("protected_path_owner_approval_required",),
+                )
+            test_integrity_hits = sorted(
+                {
+                    (
+                        entry.previous_filename
+                        if entry.previous_filename
+                        and _is_test_file_path(entry.previous_filename)
+                        and not _is_test_file_path(entry.filename)
+                        else entry.filename
+                    )
+                    for entry in normalized_files
+                    if _triggers_test_integrity_guard(entry)
+                }
+            )
+            if test_integrity_hits:
+                return GateVerdict(
+                    repo=snapshot.repo,
+                    pr_number=snapshot.pr_number,
+                    head_sha=snapshot.head_sha,
+                    state="failure",
+                    description=(
+                        f"Owner action required: test integrity guard triggered "
+                        f"({', '.join(test_integrity_hits[:2])})."
+                    )[:140],
+                    reasons=("test_integrity_guard_triggered",),
+                )
+
+    return GateVerdict(
+        repo=snapshot.repo,
+        pr_number=snapshot.pr_number,
+        head_sha=snapshot.head_sha,
+        state="success",
+        description=f"Independent exact-HEAD gate passed ({', '.join(independent_passed)}).",
+        reasons=("gate_passed",),
+    )
+
+
+@dataclass(frozen=True)
+class _HeadMoved:
+    """Internal sentinel when PR head or gate-relevant PR metadata drifts mid-evaluation."""
+
+    head_sha: str
+    repo_id: int | None
+    reason: str = "head_moving"
+
+
+def _pr_metadata_fingerprint(pr_payload: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Canonical tuple of gate-relevant PR metadata for snapshot drift detection."""
+
+    head_obj = pr_payload.get("head") or {}
+    base_obj = pr_payload.get("base") or {}
+    repo_obj = base_obj.get("repo") or {}
+    labels = tuple(
+        sorted(
+            str(item.get("name") or "")
+            for item in (pr_payload.get("labels") or [])
+            if isinstance(item, Mapping) and item.get("name")
+        )
+    )
+    raw_changed_files = pr_payload.get("changed_files")
+    changed_files = (
+        raw_changed_files
+        if type(raw_changed_files) is int and raw_changed_files >= 0
+        else None
+    )
+    return (
+        str(pr_payload.get("state") or "").lower(),
+        str(head_obj.get("sha") or "").lower(),
+        labels,
+        bool(pr_payload.get("draft", False)),
+        str(base_obj.get("ref") or ""),
+        str(base_obj.get("sha") or "").lower(),
+        changed_files,
+        str(head_obj.get("ref") or ""),
+        str((pr_payload.get("user") or {}).get("login") or ""),
+        str(repo_obj.get("default_branch") or ""),
+        repo_obj.get("private") if type(repo_obj.get("private")) is bool else None,
+    )
+
+
+@dataclass(frozen=True)
+class PrReconcileResult:
+    """Structured outcome of reconciling a single PR."""
+
+    repo: str
+    pr_number: int
+    head_sha: str
+    source: str
+    profile: str
+    status: str  # "published" | "skipped_unchanged" | "skipped_fresh" | "deferred_rate_limit" | "shadow_observed" | "pr_closed" | "halted" | "error" | "head_moving" | "dispatched"
+    verdict: GateVerdict | None = None
+    publish_result: StatusPublishResult | None = None
+    stale_expected_head: bool = False
+    evaluation_passes: int = 1
+    coalesced: bool = False
+    owner_action: OwnerActionDiagnostic | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo": self.repo,
+            "pr_number": self.pr_number,
+            "head_sha": self.head_sha,
+            "source": self.source,
+            "profile": self.profile,
+            "status": self.status,
+            "verdict": self.verdict.to_dict() if self.verdict else None,
+            "publish_result": self.publish_result.to_dict() if self.publish_result else None,
+            "stale_expected_head": self.stale_expected_head,
+            "evaluation_passes": self.evaluation_passes,
+            "coalesced": self.coalesced,
+            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
+class WebhookHandleResult:
+    """Outcome of handling one inbound GitHub webhook HTTP request."""
+
+    status: str
+    delivery_id: str
+    event_type: str
+    repo: str | None = None
+    pr_number: int | None = None
+    dispatch_receipt: DispatchReceipt | None = None
+    owner_action: OwnerActionDiagnostic | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "delivery_id": self.delivery_id,
+            "event_type": self.event_type,
+            "repo": self.repo,
+            "pr_number": self.pr_number,
+            "dispatch_receipt": (
+                self.dispatch_receipt.to_dict() if self.dispatch_receipt else None
+            ),
+            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
+        }
+
+
+@dataclass(frozen=True)
+class RepoPollResult:
+    """Per-repository outcome from a single polling reconciliation sweep."""
+
+    repo: str
+    status: str  # "reconciled" | "not_modified" | "halted" | "error"
+    not_modified: bool
+    etag: str | None
+    open_pr_count: int
+    pr_results: tuple[PrReconcileResult, ...] = ()
+    owner_action: OwnerActionDiagnostic | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo": self.repo,
+            "status": self.status,
+            "not_modified": self.not_modified,
+            "etag": self.etag,
+            "open_pr_count": self.open_pr_count,
+            "pr_results": [item.to_dict() for item in self.pr_results],
+            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
+class PollSweepReport:
+    """Aggregate report from ``Reconciler.poll_once()`` (``--once``)."""
+
+    schema: str
+    profile: str
+    observed_at: str
+    halted: bool
+    repositories: tuple[RepoPollResult, ...]
+    owner_action: OwnerActionDiagnostic | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "profile": self.profile,
+            "observed_at": self.observed_at,
+            "halted": self.halted,
+            "repositories": [repo.to_dict() for repo in self.repositories],
+            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
+        }
+
+
+@dataclass
+class _RefCountedLock:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    waiters: int = 0
+
+
+class Reconciler:
+    """DB-free polling-first GitHub App reconciler with optional webhook acceleration."""
+
+    def __init__(
+        self,
+        client: GitHubAppClient,
+        *,
+        webhook_secret: str | None = None,
+        evaluator: GateEvaluator | None = None,
+        dispatcher: TaskDispatcher | None = None,
+        deduplicator: DeliveryDeduplicator | None = None,
+        coordinator: EvaluationCoordinator | None = None,
+        checkpoint: ReconciliationCheckpoint | None = None,
+        clock: Callable[[], float] | None = None,
+        fetch_files_metadata: bool = True,
+        fetch_comments_metadata: bool = True,
+        max_checkpoint_pr_entries: int = DEFAULT_MAX_CHECKPOINT_PR_ENTRIES,
+        settled_pr_refresh_ttl_seconds: float = DEFAULT_SETTLED_PR_REFRESH_TTL_SECONDS,
+        trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+        trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+        owner_logins: Sequence[str] | frozenset[str] = (),
+    ) -> None:
+        validated_slugs, validated_creators = validate_trusted_audit_identities(
+            trusted_audit_app_slugs=trusted_audit_app_slugs,
+            trusted_audit_creators=trusted_audit_creators,
+        )
+        self._trusted_audit_app_slugs = tuple(sorted(validated_slugs))
+        self._trusted_audit_creators = tuple(sorted(validated_creators))
+        self._owner_logins = tuple(
+            sorted({str(login).strip().lower() for login in owner_logins if str(login).strip()})
+        )
+        self._client = client
+        self._webhook_secret = webhook_secret
+        if evaluator is not None:
+            self._evaluator: GateEvaluator = evaluator
+        else:
+            self._evaluator = partial(
+                default_metadata_gate_evaluator,
+                trusted_audit_app_slugs=self._trusted_audit_app_slugs,
+                trusted_audit_creators=self._trusted_audit_creators,
+            )
+        self._deduplicator = (
+            deduplicator if deduplicator is not None else DeliveryDeduplicator(clock=clock)
+        )
+        self._coordinator = (
+            coordinator if coordinator is not None else EvaluationCoordinator()
+        )
+        self._checkpoint = (
+            checkpoint if checkpoint is not None else ReconciliationCheckpoint()
+        )
+        self._checkpoint_lock = threading.RLock()
+        self._max_checkpoint_pr_entries = max(1, int(max_checkpoint_pr_entries))
+        self._settled_pr_refresh_ttl_seconds = max(0.0, float(settled_pr_refresh_ttl_seconds))
+        self._pr_poll_freshness: OrderedDict[str, tuple[str, str, str, float]] = OrderedDict()
+        self._repo_poll_cursor = 0
+        self._clock = clock if clock is not None else time.time
+        self._fetch_files_metadata = fetch_files_metadata
+        self._fetch_comments_metadata = fetch_comments_metadata
+        self._dispatcher: TaskDispatcher = (
+            dispatcher if dispatcher is not None else InlineTaskDispatcher(self.execute_task)
+        )
+        self._head_locks_guard = threading.Lock()
+        self._head_locks: dict[tuple[str, str], _RefCountedLock] = {}
+        self._repo_inventory_locks_guard = threading.Lock()
+        self._repo_inventory_locks: dict[str, threading.Lock] = {}
+        self._open_pulls_cache: dict[str, tuple[str, tuple[Mapping[str, Any], ...]]] = {}
+        with self._checkpoint_lock:
+            self._prune_checkpoint_bounds_locked()
+            if self._checkpoint.etags:
+                self._client.load_etags(dict(self._checkpoint.etags))
+
+    def _prune_checkpoint_bounds_locked(self) -> None:
+        """Enforce bounded FIFO retention on checkpoint PR head/verdict maps."""
+
+        max_entries = self._max_checkpoint_pr_entries
+        while len(self._checkpoint.pr_heads) > max_entries:
+            oldest_key = next(iter(self._checkpoint.pr_heads))
+            self._checkpoint.pr_heads.pop(oldest_key, None)
+        while len(self._checkpoint.last_verdicts) > max_entries:
+            oldest_key = next(iter(self._checkpoint.last_verdicts))
+            self._checkpoint.last_verdicts.pop(oldest_key, None)
+        while len(self._pr_poll_freshness) > max_entries:
+            self._pr_poll_freshness.popitem(last=False)
+
+    def _record_pr_freshness_locked(
+        self,
+        slug: str,
+        pr_number: int,
+        head_sha: str,
+        updated_at: str,
+        state: str,
+    ) -> None:
+        if not head_sha:
+            return
+        pr_key = f"{slug}#{pr_number}"
+        self._pr_poll_freshness.pop(pr_key, None)
+        self._pr_poll_freshness[pr_key] = (
+            head_sha.lower(),
+            str(updated_at or ""),
+            str(state or "").lower(),
+            self._clock(),
+        )
+        self._prune_checkpoint_bounds_locked()
+
+    def _set_pr_head_locked(self, slug: str, pr_number: int, head_sha: str) -> None:
+        if not head_sha:
+            return
+        pr_key = f"{slug}#{pr_number}"
+        self._checkpoint.pr_heads.pop(pr_key, None)
+        self._checkpoint.pr_heads[pr_key] = head_sha
+        self._prune_checkpoint_bounds_locked()
+
+    def _set_pr_verdict_locked(self, slug: str, pr_number: int, verdict: GateVerdict) -> None:
+        pr_key = f"{slug}#{pr_number}"
+        self._checkpoint.last_verdicts.pop(pr_key, None)
+        self._checkpoint.last_verdicts[pr_key] = {
+            "head_sha": verdict.head_sha,
+            "state": verdict.state,
+            "description": verdict.description,
+            "updated_at": _utc_iso(self._clock()),
+        }
+        self._prune_checkpoint_bounds_locked()
+
+    def _replace_repo_open_prs_locked(self, slug: str, open_pr_numbers: Sequence[int]) -> None:
+        open_set = {num for num in open_pr_numbers if type(num) is int and num > 0}
+        self._checkpoint.open_prs_by_repo[slug] = sorted(open_set)
+        prefix = f"{slug}#"
+        active_keys = {f"{prefix}{num}" for num in open_set}
+        for stale_key in [
+            key
+            for key in self._checkpoint.pr_heads
+            if key.startswith(prefix) and key not in active_keys
+        ]:
+            self._checkpoint.pr_heads.pop(stale_key, None)
+        for stale_key in [
+            key
+            for key in self._pr_poll_freshness
+            if key.startswith(prefix) and key not in active_keys
+        ]:
+            self._pr_poll_freshness.pop(stale_key, None)
+        for stale_key in [
+            key
+            for key in self._checkpoint.last_verdicts
+            if key.startswith(prefix) and key not in active_keys
+        ]:
+            self._checkpoint.last_verdicts.pop(stale_key, None)
+
+    @contextmanager
+    def _head_coordination_lock(self, slug: str, head_sha: str) -> Iterator[None]:
+        """Acquire a ref-counted per-(repo, head_sha) lock spanning evaluation and publication."""
+
+        key = (slug, head_sha.lower())
+        with self._head_locks_guard:
+            entry = self._head_locks.get(key)
+            if entry is None:
+                entry = _RefCountedLock()
+                self._head_locks[key] = entry
+            entry.waiters += 1
+        entry.lock.acquire()
+        try:
+            yield
+        finally:
+            entry.lock.release()
+            with self._head_locks_guard:
+                entry.waiters -= 1
+                if entry.waiters == 0 and self._head_locks.get(key) is entry:
+                    del self._head_locks[key]
+
+    def _get_repo_inventory_lock(self, slug: str) -> threading.Lock:
+        with self._repo_inventory_locks_guard:
+            lock = self._repo_inventory_locks.get(slug)
+            if lock is None:
+                lock = threading.Lock()
+                self._repo_inventory_locks[slug] = lock
+            return lock
+
+    def _fetch_authoritative_open_pulls(
+        self,
+        slug: str,
+        *,
+        force: bool = False,
+        include_pr_number: int | None = None,
+    ) -> tuple[tuple[Mapping[str, Any], ...], bool, str | None]:
+        """Fetch or conditionally revalidate the single authoritative open-PR inventory.
+
+        Pairs each cached open-PR inventory strictly with its own ETag under a per-repo
+        lock, only reusing a cached inventory when its paired ETag is validated by
+        ``304 Not Modified``. On every ``200 OK`` refresh (from ``poll_once``,
+        commit-level webhooks, or shared-HEAD peer discovery), atomically updates both
+        the paired ``(etag, open_pulls)`` cache and ``checkpoint.open_prs_by_repo`` /
+        ``pr_heads`` / ``last_seen_updated_at``.
+        """
+
+        pulls_etag_path = self._client.open_pulls_etag_path(slug)
+        with self._get_repo_inventory_lock(slug):
+            cached_entry = self._open_pulls_cache.get(slug)
+            client_etag = self._client.get_cached_etag(pulls_etag_path)
+            has_paired_cache = (
+                cached_entry is not None
+                and bool(cached_entry[0])
+                and client_etag == cached_entry[0]
+            )
+            use_conditional = (not force) and has_paired_cache
+            pulls, not_modified, etag = self._client.list_open_pulls(
+                slug,
+                use_etag=use_conditional,
+                update_etag=True,
+            )
+            if not_modified and has_paired_cache and cached_entry is not None:
+                return cached_entry[1], True, etag or cached_entry[0]
+
+            if not_modified:
+                # Never pair a 304 response with a missing or mismatched inventory.
+                pulls, not_modified, etag = self._client.list_open_pulls(
+                    slug,
+                    use_etag=False,
+                    update_etag=True,
+                )
+
+            fresh_tuple = tuple(pulls)
+            cleaned_etag = str(etag or "").strip()
+            if cleaned_etag:
+                self._open_pulls_cache[slug] = (cleaned_etag, fresh_tuple)
+            else:
+                self._open_pulls_cache.pop(slug, None)
+
+            open_pr_numbers: list[int] = []
+            pr_heads: list[tuple[int, str]] = []
+            latest_updated = ""
+            for pr in fresh_tuple:
+                pr_num = pr.get("number")
+                if type(pr_num) is not int or pr_num <= 0:
+                    continue
+                open_pr_numbers.append(pr_num)
+                pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
+                if pr_head:
+                    pr_heads.append((pr_num, pr_head))
+                updated_at = str(pr.get("updated_at") or "")
+                if updated_at > latest_updated:
+                    latest_updated = updated_at
+            if include_pr_number is not None and include_pr_number > 0:
+                open_pr_numbers.append(include_pr_number)
+
+            with self._checkpoint_lock:
+                self._replace_repo_open_prs_locked(slug, open_pr_numbers)
+                for pr_num, pr_head in pr_heads:
+                    self._set_pr_head_locked(slug, pr_num, pr_head)
+                if latest_updated > self._checkpoint.last_seen_updated_at.get(slug, ""):
+                    self._checkpoint.last_seen_updated_at[slug] = latest_updated
+
+            return fresh_tuple, False, etag
+
+    def _collect_live_shared_head_peer_verdicts(
+        self,
+        slug: str,
+        primary_pr_number: int,
+        head_sha: str,
+    ) -> tuple[list[GateVerdict], list[str]]:
+        """Resolve ALL live open peer PRs sharing ``head_sha`` and evaluate each freshly.
+
+        Uses ``GET /repos/{owner}/{repo}/commits/{head_sha}/pulls`` (O(1) live-fresh
+        lookup requiring only ``pull_requests: read``) for normal unmerged feature
+        commits. If GitHub returns any merged/closed PR or omits ``primary_pr_number``
+        (which GitHub's ``/commits/{sha}/pulls`` endpoint does for commits already on
+        the default branch), falls back to the authoritative open-PR inventory via
+        ``_fetch_authoritative_open_pulls()`` so open PRs targeting release or
+        maintenance branches are never omitted. Every discovered peer PR is fetched
+        and revalidated live via ``get_pull_request``. Returns
+        ``(peer_verdicts, incomplete_reasons)`` where any non-empty
+        ``incomplete_reasons`` signals callers MUST withhold ``success`` (fail closed).
+        """
+
+        target_sha = head_sha.lower()
+        try:
+            associated_pulls = self._client.list_pulls_for_commit(slug, target_sha)
+        except _FATAL_AUTH_ERRORS:
+            raise
+        except (GitHubAPIError, GitHubAppAuthError) as exc:
+            return [], [f"peer_discovery: {_transient_error_label(exc)}"]
+
+        peer_nums_set: set[int] = set()
+        has_non_open_or_merged = False
+        primary_seen_open = False
+        for pr in associated_pulls:
+            pr_num = pr.get("number")
+            if type(pr_num) is not int or pr_num <= 0:
+                continue
+            pr_state = str(pr.get("state") or "").lower()
+            if pr_state != "open" or bool(pr.get("merged_at")):
+                has_non_open_or_merged = True
+                continue
+            pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
+            if pr_head == target_sha:
+                if pr_num == primary_pr_number:
+                    primary_seen_open = True
+                else:
+                    peer_nums_set.add(pr_num)
+
+        with self._get_repo_inventory_lock(slug):
+            cached_entry = self._open_pulls_cache.get(slug)
+            if cached_entry is not None:
+                for pr in cached_entry[1]:
+                    pr_num = pr.get("number")
+                    if type(pr_num) is not int or pr_num <= 0 or pr_num == primary_pr_number:
+                        continue
+                    if str(pr.get("state") or "").lower() != "open":
+                        continue
+                    pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
+                    if pr_head == target_sha:
+                        peer_nums_set.add(pr_num)
+
+        if has_non_open_or_merged or not primary_seen_open:
+            try:
+                live_pulls, _, _ = self._fetch_authoritative_open_pulls(
+                    slug,
+                    include_pr_number=primary_pr_number,
+                )
+            except _FATAL_AUTH_ERRORS:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError) as exc:
+                return [], [f"peer_discovery: {_transient_error_label(exc)}"]
+            for pr in live_pulls:
+                pr_num = pr.get("number")
+                if type(pr_num) is not int or pr_num <= 0 or pr_num == primary_pr_number:
+                    continue
+                if str(pr.get("state") or "").lower() != "open":
+                    continue
+                pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
+                if pr_head == target_sha:
+                    peer_nums_set.add(pr_num)
+
+        peer_verdicts: list[GateVerdict] = []
+        incomplete_peers: list[str] = []
+        for peer_num in sorted(peer_nums_set):
+            try:
+                peer_pr = self._client.get_pull_request(slug, peer_num)
+            except _FATAL_AUTH_ERRORS:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError) as exc:
+                incomplete_peers.append(f"#{peer_num}: {_transient_error_label(exc)}")
+                continue
+            if peer_pr is None:
+                incomplete_peers.append(f"#{peer_num}: missing_snapshot")
+                continue
+            if str(peer_pr.get("state") or "").lower() != "open":
+                self._forget_open_pr(slug, peer_num)
+                continue
+            self._remember_open_pr(slug, peer_num)
+            live_peer_head = str((peer_pr.get("head") or {}).get("sha") or "").lower()
+            if not live_peer_head:
+                incomplete_peers.append(f"#{peer_num}: missing_head_sha")
+                continue
+            with self._checkpoint_lock:
+                self._set_pr_head_locked(slug, peer_num, live_peer_head)
+            if live_peer_head != target_sha:
+                continue
+            peer_verdict: GateVerdict | None = None
+            peer_drifted = False
+            for _peer_attempt in range(MAX_HEAD_RACE_RETRIES):
+                peer_drifted = False
+                try:
+                    peer_snapshot = self._build_snapshot(slug, peer_pr)
+                    confirmed_peer = self._client.get_pull_request(slug, peer_num)
+                except _FATAL_AUTH_ERRORS:
+                    raise
+                except (GitHubAPIError, GitHubAppAuthError) as exc:
+                    incomplete_peers.append(f"#{peer_num}: {_transient_error_label(exc)}")
+                    peer_verdict = None
+                    break
+                if confirmed_peer is None:
+                    incomplete_peers.append(f"#{peer_num}: missing_snapshot")
+                    peer_verdict = None
+                    break
+                if str(confirmed_peer.get("state") or "").lower() != "open":
+                    self._forget_open_pr(slug, peer_num)
+                    peer_verdict = None
+                    break
+                confirmed_peer_head = str(
+                    (confirmed_peer.get("head") or {}).get("sha") or ""
+                ).lower()
+                if not confirmed_peer_head:
+                    incomplete_peers.append(f"#{peer_num}: missing_head_sha")
+                    peer_verdict = None
+                    break
+                if confirmed_peer_head != target_sha:
+                    with self._checkpoint_lock:
+                        self._set_pr_head_locked(slug, peer_num, confirmed_peer_head)
+                    peer_verdict = None
+                    break
+                if _pr_metadata_fingerprint(confirmed_peer) != _pr_metadata_fingerprint(peer_pr):
+                    peer_pr = confirmed_peer
+                    peer_drifted = True
+                    continue
+                peer_verdict = self._evaluator(peer_snapshot)
+                break
+            if peer_drifted:
+                incomplete_peers.append(f"#{peer_num}: metadata_drifted")
+                continue
+            if peer_verdict is None:
+                continue
+            with self._checkpoint_lock:
+                self._set_pr_verdict_locked(slug, peer_num, peer_verdict)
+            peer_verdicts.append(peer_verdict)
+        return peer_verdicts, incomplete_peers
+
+    @property
+    def client(self) -> GitHubAppClient:
+        return self._client
+
+    @property
+    def checkpoint(self) -> ReconciliationCheckpoint:
+        return self._checkpoint
+
+    @property
+    def deduplicator(self) -> DeliveryDeduplicator:
+        return self._deduplicator
+
+    @property
+    def coordinator(self) -> EvaluationCoordinator:
+        return self._coordinator
+
+    @property
+    def trusted_audit_app_slugs(self) -> tuple[str, ...]:
+        return self._trusted_audit_app_slugs
+
+    @property
+    def trusted_audit_creators(self) -> tuple[str, ...]:
+        return self._trusted_audit_creators
+
+    @property
+    def owner_logins(self) -> tuple[str, ...]:
+        return self._owner_logins
+
+    def handle_webhook(
+        self,
+        headers: Mapping[str, str],
+        raw_body: bytes,
+    ) -> WebhookHandleResult:
+        """Verify, deduplicate, allowlist-check, and dispatch one webhook event."""
+
+        if not self._webhook_secret:
+            raise ValueError("webhook_secret is required to handle inbound webhooks")
+
+        event: WebhookEvent = parse_webhook_event(
+            headers,
+            raw_body,
+            secret=self._webhook_secret,
+            now=self._clock(),
+        )
+
+        # 1. Delivery-level deduplication keyed strictly on X-GitHub-Delivery.
+        if self._deduplicator.check_and_record(event.delivery_id):
+            return WebhookHandleResult(
+                status="duplicate_delivery",
+                delivery_id=event.delivery_id,
+                event_type=event.event_type,
+                repo=event.repo_full_name,
+                pr_number=event.pr_number,
+            )
+
+        if event.event_type == "ping":
+            return WebhookHandleResult(
+                status="ping_ok",
+                delivery_id=event.delivery_id,
+                event_type=event.event_type,
+            )
+
+        # 2. Installation revocation / suspension / repo-removal signal.
+        if event.event_type in INSTALLATION_LIFECYCLE_EVENTS:
+            if (
+                event.installation_id is None
+                or event.installation_id == self._client.token_provider.config.installation_id
+            ):
+                diagnostic = self._client.token_provider.record_installation_event(
+                    event.action,
+                    removed_repositories=event.removed_repositories,
+                )
+                if diagnostic is not None:
+                    return WebhookHandleResult(
+                        status="halted",
+                        delivery_id=event.delivery_id,
+                        event_type=event.event_type,
+                        owner_action=diagnostic,
+                    )
+            return WebhookHandleResult(
+                status="ignored_event",
+                delivery_id=event.delivery_id,
+                event_type=event.event_type,
+            )
+
+        if event.event_type not in SUPPORTED_RECONCILE_EVENTS:
+            return WebhookHandleResult(
+                status="ignored_event",
+                delivery_id=event.delivery_id,
+                event_type=event.event_type,
+                repo=event.repo_full_name,
+            )
+
+        # 3. Strict repository allowlist enforcement (fail closed).
+        if not event.repo_full_name or not self._client.allowlist.contains(event.repo_full_name):
+            return WebhookHandleResult(
+                status="repository_not_allowed",
+                delivery_id=event.delivery_id,
+                event_type=event.event_type,
+                repo=event.repo_full_name,
+                pr_number=event.pr_number,
+            )
+
+        # 4. If already halted on revocation/auth failure, stop without dispatching.
+        if self._client.token_provider.is_halted:
+            return WebhookHandleResult(
+                status="halted",
+                delivery_id=event.delivery_id,
+                event_type=event.event_type,
+                repo=event.repo_full_name,
+                pr_number=event.pr_number,
+                owner_action=self._client.token_provider.owner_action,
+            )
+
+        if event.pr_number is None and event.head_sha is None:
+            return WebhookHandleResult(
+                status="ignored_non_pr_event",
+                delivery_id=event.delivery_id,
+                event_type=event.event_type,
+                repo=event.repo_full_name,
+            )
+
+        task = ReconciliationTask.create(
+            repo=event.repo_full_name,
+            repo_id=event.repo_id,
+            pr_number=event.pr_number,
+            head_sha=event.head_sha,
+            source="webhook",
+            delivery_id=event.delivery_id,
+            now=self._clock(),
+        )
+        try:
+            receipt = self._dispatcher.dispatch(task)
+            if not receipt.accepted:
+                raise TaskDispatchError(
+                    f"webhook task dispatch rejected (mode={receipt.mode}, task_id={receipt.task_id})"
+                )
+        except BaseException:
+            # Do not permanently suppress a failed or rejected webhook delivery so retries succeed.
+            self._deduplicator.forget(event.delivery_id)
+            raise
+
+        # Surface incomplete or halted inline reconciliations instead of swallowing them
+        # as HTTP 200 "dispatched" with the delivery permanently deduplicated.
+        if receipt.mode == "inline" and isinstance(receipt.result, list):
+            inline_results = [
+                item for item in receipt.result if isinstance(item, PrReconcileResult)
+            ]
+            halted_item = next(
+                (item for item in inline_results if item.status == "halted"),
+                None,
+            )
+            if halted_item is not None:
+                self._deduplicator.forget(event.delivery_id)
+                return WebhookHandleResult(
+                    status="halted",
+                    delivery_id=event.delivery_id,
+                    event_type=event.event_type,
+                    repo=event.repo_full_name,
+                    pr_number=event.pr_number,
+                    dispatch_receipt=receipt,
+                    owner_action=(
+                        halted_item.owner_action or self._client.token_provider.owner_action
+                    ),
+                )
+            incomplete_item = next(
+                (item for item in inline_results if item.status in {"error", "head_moving"}),
+                None,
+            )
+            if incomplete_item is not None:
+                self._deduplicator.forget(event.delivery_id)
+                detail = f" ({incomplete_item.error})" if incomplete_item.error else ""
+                raise TaskDispatchError(
+                    f"inline webhook reconciliation incomplete: "
+                    f"status={incomplete_item.status}{detail}"
+                )
+
+        return WebhookHandleResult(
+            status="dispatched",
+            delivery_id=event.delivery_id,
+            event_type=event.event_type,
+            repo=event.repo_full_name,
+            pr_number=event.pr_number,
+            dispatch_receipt=receipt,
+            owner_action=self._client.token_provider.owner_action,
+        )
+
+    def execute_task(self, task: ReconciliationTask) -> list[PrReconcileResult]:
+        """Execute a reconciliation task (invoked inline or by a worker callback)."""
+
+        slug = self._client.allowlist.assert_allowed(task.repo)
+        if task.pr_number is not None:
+            result = self.reconcile_pr(
+                slug,
+                task.pr_number,
+                repo_id=task.repo_id,
+                expected_head_sha=task.head_sha,
+                source=task.source,
+                delivery_id=task.delivery_id,
+            )
+            return [result]
+
+        # Commit-level webhook without PR number (e.g., status/workflow_run): find matching open PRs.
+        try:
+            pulls, _, _ = self._fetch_authoritative_open_pulls(slug)
+        except (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError) as exc:
+            return [
+                PrReconcileResult(
+                    repo=slug,
+                    pr_number=0,
+                    head_sha=task.head_sha or "",
+                    source=task.source,
+                    profile=self._client.profile.name,
+                    status="halted",
+                    owner_action=exc.diagnostic,
+                )
+            ]
+
+        results: list[PrReconcileResult] = []
+        for pr in pulls:
+            pr_num = pr.get("number")
+            pr_sha = str((pr.get("head") or {}).get("sha") or "").lower()
+            if type(pr_num) is not int or pr_num <= 0:
+                continue
+            if task.head_sha and pr_sha != task.head_sha.lower():
+                continue
+            results.append(
+                self.reconcile_pr(
+                    slug,
+                    pr_num,
+                    repo_id=task.repo_id,
+                    expected_head_sha=task.head_sha,
+                    source=task.source,
+                    delivery_id=task.delivery_id,
+                )
+            )
+        return results
+
+    def _build_snapshot(
+        self,
+        slug: str,
+        pr_payload: Mapping[str, Any],
+    ) -> PullRequestSnapshot:
+        pr_number = int(pr_payload["number"])
+        head_obj = pr_payload.get("head") or {}
+        base_obj = pr_payload.get("base") or {}
+        repo_obj = base_obj.get("repo") or {}
+        raw_repo_id = repo_obj.get("id")
+        repo_id = raw_repo_id if type(raw_repo_id) is int and raw_repo_id > 0 else None
+        default_branch = str(repo_obj.get("default_branch") or "")
+        raw_repo_private = repo_obj.get("private")
+        repo_private = raw_repo_private if type(raw_repo_private) is bool else None
+        head_sha = str(head_obj.get("sha") or "").lower()
+        labels = tuple(
+            str(item.get("name") or "")
+            for item in (pr_payload.get("labels") or [])
+            if isinstance(item, Mapping) and item.get("name")
+        )
+        check_runs = tuple(self._client.list_check_runs(slug, head_sha))
+        commit_statuses = tuple(self._client.list_commit_statuses(slug, head_sha))
+
+        changed_files: tuple[ChangedFileMetadata, ...] | None = None
+        changed_files_incomplete = False
+        if self._fetch_files_metadata:
+            raw_declared_count = pr_payload.get("changed_files")
+            declared_changed_files = (
+                raw_declared_count
+                if type(raw_declared_count) is int and raw_declared_count >= 0
+                else None
+            )
+            raw_files = self._client.list_pull_files_metadata(slug, pr_number)
+            parsed_files: list[ChangedFileMetadata] = []
+            for item in raw_files:
+                if not isinstance(item, Mapping) or not item.get("filename"):
+                    continue
+                additions = item.get("additions")
+                deletions = item.get("deletions")
+                raw_prev = item.get("previous_filename")
+                previous_filename = (
+                    raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
+                )
+                parsed_files.append(
+                    ChangedFileMetadata(
+                        filename=str(item["filename"]),
+                        status=str(item.get("status") or "modified").strip().lower(),
+                        additions=additions if type(additions) is int and additions >= 0 else 0,
+                        deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
+                        previous_filename=previous_filename,
+                    )
+                )
+            # Fail closed when PR changed_files count is missing/invalid, exceeds GitHub's
+            # 3,000-file API cap, or does not match the fetched changed-file inventory exactly.
+            if (
+                declared_changed_files is None
+                or declared_changed_files > GITHUB_PULL_FILES_API_CAP
+                or len(parsed_files) != declared_changed_files
+            ):
+                changed_files = None
+                changed_files_incomplete = True
+            else:
+                changed_files = tuple(parsed_files)
+
+        comments: tuple[Mapping[str, Any], ...] = ()
+        if self._fetch_comments_metadata:
+            comments = tuple(self._client.list_issue_comments(slug, pr_number))
+
+        publication_runs: dict[int, Mapping[str, Any]] = {}
+        if self._client.actions_read_enabled and comments and repo_id is not None:
+            # GitHub returns issue comments oldest-first; collect parsed publication
+            # candidates and prioritize the most recent distinct workflow run_ids first
+            # before applying the bounded per-PR fetch cap.
+            pub_candidates: list[tuple[tuple[int, int, int], int]] = []
+            for idx in range(len(comments) - 1, -1, -1):
+                comment = comments[idx]
+                author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
+                if author != "github-actions[bot]":
+                    continue
+                parsed = _parse_publication_comment_binding(
+                    comment,
+                    repo_id=repo_id,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                )
+                if parsed is None:
+                    continue
+                marker, run_id, comment_id, _wf_sha = parsed
+                created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
+                pub_candidates.append(((created_at, comment_id, idx), run_id))
+
+            pub_candidates.sort(key=lambda item: item[0], reverse=True)
+            seen_run_ids: set[int] = set()
+            for _sort_key, run_id in pub_candidates:
+                if run_id in seen_run_ids or len(seen_run_ids) >= _MAX_PUBLICATION_RUNS_PER_PR:
+                    continue
+                seen_run_ids.add(run_id)
+                try:
+                    publication_runs[run_id] = self._client.get_publication_workflow_run(
+                        slug, run_id
+                    )
+                except GitHubAPIError as exc:
+                    if exc.status == 404:
+                        continue
+                    raise
+
+        owner_approved = False
+        if self._owner_logins:
+            reviews = self._client.list_pull_reviews(slug, pr_number)
+            owner_approved = has_exact_head_owner_approval(
+                reviews,
+                head_sha=head_sha,
+                owner_logins=self._owner_logins,
+            )
+
+        return PullRequestSnapshot(
+            repo=slug,
+            repo_id=repo_id,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            state=str(pr_payload.get("state") or "open").lower(),
+            draft=bool(pr_payload.get("draft", False)),
+            author=str((pr_payload.get("user") or {}).get("login") or ""),
+            labels=labels,
+            head_ref=str(head_obj.get("ref") or ""),
+            base_ref=str(base_obj.get("ref") or ""),
+            updated_at=str(pr_payload.get("updated_at") or ""),
+            default_branch=default_branch,
+            changed_files=changed_files,
+            changed_files_incomplete=changed_files_incomplete,
+            check_runs=check_runs,
+            commit_statuses=commit_statuses,
+            comments=comments,
+            publication_runs=publication_runs,
+            actions_read_enabled=self._client.actions_read_enabled,
+            owner_approved=owner_approved,
+            repo_private=repo_private,
+        )
+
+    def reconcile_pr(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        repo_id: int | None = None,
+        expected_head_sha: str | None = None,
+        source: str = "poll",
+        delivery_id: str | None = None,
+    ) -> PrReconcileResult:
+        """Deterministically evaluate live PR state under per-head coordination lock."""
+
+        del delivery_id  # Used for tracing/dedupe only; never gates live evaluation.
+        slug = self._client.allowlist.assert_allowed(repo)
+
+        try:
+            self._client.token_provider.assert_not_halted()
+            initial_pr = self._client.get_pull_request(slug, pr_number)
+        except (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError) as exc:
+            return PrReconcileResult(
+                repo=slug,
+                pr_number=pr_number,
+                head_sha=expected_head_sha or "",
+                source=source,
+                profile=self._client.profile.name,
+                status="halted",
+                owner_action=exc.diagnostic,
+            )
+
+        if initial_pr is None:
+            return PrReconcileResult(
+                repo=slug,
+                pr_number=pr_number,
+                head_sha=expected_head_sha or "",
+                source=source,
+                profile=self._client.profile.name,
+                status="pr_closed",
+            )
+
+        live_state = str(initial_pr.get("state") or "").lower()
+        live_head = str((initial_pr.get("head") or {}).get("sha") or "").lower()
+        base_repo = (initial_pr.get("base") or {}).get("repo") or {}
+        resolved_repo_id = (
+            base_repo.get("id")
+            if type(base_repo.get("id")) is int and base_repo.get("id") > 0
+            else repo_id
+        )
+        stale_expected = bool(
+            expected_head_sha and live_head and expected_head_sha.lower() != live_head
+        )
+        if live_state != "open":
+            self._forget_open_pr(slug, pr_number)
+            return PrReconcileResult(
+                repo=slug,
+                pr_number=pr_number,
+                head_sha=live_head,
+                source=source,
+                profile=self._client.profile.name,
+                status="pr_closed",
+                stale_expected_head=stale_expected,
+            )
+
+        self._remember_open_pr(slug, pr_number)
+        locked_head = live_head
+        locked_repo_id = resolved_repo_id
+        last_drift_reason = "head_moving"
+
+        for _attempt in range(MAX_HEAD_RACE_RETRIES):
+            coord_key: EvaluationKey = (
+                str(locked_repo_id) if locked_repo_id is not None else slug,
+                pr_number,
+                locked_head,
+            )
+            current_locked_head = locked_head
+
+            def _evaluate_fresh_once(
+                expected_lock_head: str = current_locked_head,
+                expected_repo_id: int | None = locked_repo_id,
+                is_stale_expected: bool = stale_expected,
+            ) -> PrReconcileResult | _HeadMoved:
+                # Hold a SINGLE per-(repo, head_sha) coordination lock continuously across
+                # live PR + peer evaluation AND bounded commit-status publication.
+                with self._head_coordination_lock(slug, expected_lock_head):
+                    fresh_pr = self._client.get_pull_request(slug, pr_number)
+                    if fresh_pr is None or str(fresh_pr.get("state") or "").lower() != "open":
+                        self._forget_open_pr(slug, pr_number)
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=expected_lock_head,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="pr_closed",
+                            stale_expected_head=is_stale_expected,
+                        )
+                    fresh_head = str((fresh_pr.get("head") or {}).get("sha") or "").lower()
+                    fresh_repo = (fresh_pr.get("base") or {}).get("repo") or {}
+                    fresh_repo_id = (
+                        fresh_repo.get("id")
+                        if type(fresh_repo.get("id")) is int and fresh_repo.get("id") > 0
+                        else expected_repo_id
+                    )
+                    if fresh_head and fresh_head != expected_lock_head:
+                        # Head advanced between initial fetch and lock acquisition; release
+                        # this stale lock and re-coordinate under the actual snapshot HEAD.
+                        return _HeadMoved(head_sha=fresh_head, repo_id=fresh_repo_id)
+
+                    try:
+                        snapshot = self._build_snapshot(slug, fresh_pr)
+                        # Revalidate PR state and head.sha AFTER collecting checks, statuses,
+                        # comments, and changed-file metadata so a push racing with
+                        # /pulls/{n}/files cannot publish a verdict from mixed-HEAD metadata.
+                        confirmed_pr = self._client.get_pull_request(slug, pr_number)
+                    except _FATAL_AUTH_ERRORS:
+                        raise
+                    except (GitHubAPIError, GitHubAppAuthError) as exc:
+                        # Fail closed: invalidate any stale code-mower/gate 'success' standing
+                        # on expected_lock_head before returning status="error".
+                        err_label = _transient_error_label(exc)
+                        withheld = GateVerdict(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=expected_lock_head,
+                            state="pending",
+                            description=(
+                                f"Withheld gate status for {expected_lock_head[:7]}: "
+                                f"primary evaluation incomplete ({err_label})"
+                            )[:140],
+                            reasons=("primary_evaluation_incomplete",),
+                        )
+                        pub_err: StatusPublishResult | None = None
+                        if (
+                            self._client.profile.mutations_enabled
+                            and not self._client.token_provider.is_halted
+                            and expected_lock_head
+                        ):
+                            try:
+                                pub_err = self._client.publish_commit_status_idempotent(
+                                    slug,
+                                    expected_lock_head,
+                                    state=withheld.state,
+                                    description=withheld.description,
+                                    context=withheld.context,
+                                    target_url=withheld.target_url,
+                                )
+                            except _FATAL_AUTH_ERRORS:
+                                raise
+                            except (GitHubAPIError, GitHubAppAuthError):
+                                pub_err = None
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=expected_lock_head,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="error",
+                            verdict=withheld,
+                            publish_result=pub_err,
+                            stale_expected_head=is_stale_expected,
+                            error=err_label,
+                        )
+                    if (
+                        confirmed_pr is None
+                        or str(confirmed_pr.get("state") or "").lower() != "open"
+                    ):
+                        self._forget_open_pr(slug, pr_number)
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=expected_lock_head,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="pr_closed",
+                            stale_expected_head=is_stale_expected,
+                        )
+                    confirmed_head = str(
+                        (confirmed_pr.get("head") or {}).get("sha") or ""
+                    ).lower()
+                    confirmed_repo = (confirmed_pr.get("base") or {}).get("repo") or {}
+                    confirmed_repo_id = (
+                        confirmed_repo.get("id")
+                        if type(confirmed_repo.get("id")) is int and confirmed_repo.get("id") > 0
+                        else fresh_repo_id
+                    )
+                    if confirmed_head and confirmed_head != snapshot.head_sha:
+                        return _HeadMoved(
+                            head_sha=confirmed_head,
+                            repo_id=confirmed_repo_id,
+                            reason="head_moving",
+                        )
+                    if _pr_metadata_fingerprint(confirmed_pr) != _pr_metadata_fingerprint(fresh_pr):
+                        return _HeadMoved(
+                            head_sha=confirmed_head or snapshot.head_sha,
+                            repo_id=confirmed_repo_id,
+                            reason="pr_metadata_drifted",
+                        )
+
+                    verdict = self._evaluator(snapshot)
+                    with self._checkpoint_lock:
+                        self._set_pr_head_locked(slug, pr_number, snapshot.head_sha)
+                        self._set_pr_verdict_locked(slug, pr_number, verdict)
+
+                    peer_verdicts, incomplete_peers = (
+                        self._collect_live_shared_head_peer_verdicts(
+                            slug,
+                            pr_number,
+                            snapshot.head_sha,
+                        )
+                    )
+                    if incomplete_peers:
+                        # Fail closed in BOTH shadow and active profiles: NEVER report or
+                        # publish success from a partial subset of peers; in active mode,
+                        # publish a bounded fail-closed 'error' status to invalidate any
+                        # prior 'success' status standing on this shared head_sha.
+                        details = ", ".join(incomplete_peers[:3])
+                        withheld = GateVerdict(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=snapshot.head_sha,
+                            state="error",
+                            description=(
+                                f"Withheld gate status for {snapshot.head_sha[:7]}: "
+                                f"incomplete peer evaluation ({details})"
+                            )[:140],
+                            reasons=("shared_head_peer_incomplete",),
+                        )
+                        pub_err: StatusPublishResult | None = None
+                        if (
+                            self._client.profile.mutations_enabled
+                            and not self._client.token_provider.is_halted
+                        ):
+                            try:
+                                pub_err = self._client.publish_commit_status_idempotent(
+                                    slug,
+                                    snapshot.head_sha,
+                                    state=withheld.state,
+                                    description=withheld.description,
+                                    context=withheld.context,
+                                    target_url=withheld.target_url,
+                                )
+                            except _FATAL_AUTH_ERRORS:
+                                raise
+                            except (GitHubAPIError, GitHubAppAuthError):
+                                # If GitHub itself is unreachable, still return status="error".
+                                pub_err = None
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=snapshot.head_sha,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="error",
+                            verdict=withheld,
+                            publish_result=pub_err,
+                            stale_expected_head=is_stale_expected,
+                            error=f"incomplete shared-HEAD peer evaluation: {details}",
+                        )
+
+                    effective_verdict = aggregate_shared_head_verdict(
+                        [verdict, *peer_verdicts]
+                    )
+                    if not self._client.profile.mutations_enabled:
+                        with self._checkpoint_lock:
+                            self._record_pr_freshness_locked(
+                                slug,
+                                pr_number,
+                                snapshot.head_sha,
+                                snapshot.updated_at,
+                                effective_verdict.state,
+                            )
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=snapshot.head_sha,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="shadow_observed",
+                            verdict=effective_verdict,
+                            stale_expected_head=is_stale_expected,
+                        )
+
+                    pub = self._client.publish_commit_status_idempotent(
+                        slug,
+                        snapshot.head_sha,
+                        state=effective_verdict.state,
+                        description=effective_verdict.description,
+                        context=effective_verdict.context,
+                        target_url=effective_verdict.target_url,
+                    )
+                    with self._checkpoint_lock:
+                        self._record_pr_freshness_locked(
+                            slug,
+                            pr_number,
+                            snapshot.head_sha,
+                            snapshot.updated_at,
+                            effective_verdict.state,
+                        )
+                    return PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_number,
+                        head_sha=snapshot.head_sha,
+                        source=source,
+                        profile=self._client.profile.name,
+                        status=pub.action,
+                        verdict=effective_verdict,
+                        publish_result=pub,
+                        stale_expected_head=is_stale_expected,
+                    )
+
+            try:
+                raw_result, passes, coalesced = self._coordinator.run(
+                    coord_key, _evaluate_fresh_once
+                )
+            except (
+                InstallationRevokedError,
+                InstallationPermissionError,
+                MutationsHaltedError,
+            ) as exc:
+                return PrReconcileResult(
+                    repo=slug,
+                    pr_number=pr_number,
+                    head_sha=locked_head,
+                    source=source,
+                    profile=self._client.profile.name,
+                    status="halted",
+                    stale_expected_head=stale_expected,
+                    owner_action=exc.diagnostic,
+                )
+
+            if isinstance(raw_result, _HeadMoved):
+                locked_head = raw_result.head_sha
+                locked_repo_id = raw_result.repo_id
+                last_drift_reason = raw_result.reason
+                stale_expected = bool(
+                    expected_head_sha and locked_head and expected_head_sha.lower() != locked_head
+                )
+                continue
+
+            caller_stale_expected = bool(
+                expected_head_sha
+                and raw_result.head_sha
+                and expected_head_sha.lower() != raw_result.head_sha.lower()
+            )
+            return PrReconcileResult(
+                repo=raw_result.repo,
+                pr_number=raw_result.pr_number,
+                head_sha=raw_result.head_sha,
+                source=source,
+                profile=raw_result.profile,
+                status=raw_result.status,
+                verdict=raw_result.verdict,
+                publish_result=raw_result.publish_result,
+                stale_expected_head=caller_stale_expected,
+                evaluation_passes=passes,
+                coalesced=coalesced,
+                owner_action=raw_result.owner_action,
+                error=raw_result.error,
+            )
+
+        drift_desc = (
+            f"Withheld gate status for {locked_head[:7]}: PR metadata drifted during evaluation"
+            if last_drift_reason == "pr_metadata_drifted"
+            else f"Withheld gate status for {locked_head[:7]}: PR head moved during evaluation"
+        )[:140]
+        withheld_drift = GateVerdict(
+            repo=slug,
+            pr_number=pr_number,
+            head_sha=locked_head,
+            state="pending",
+            description=drift_desc,
+            reasons=(last_drift_reason,),
+        )
+        pub_drift: StatusPublishResult | None = None
+        if (
+            self._client.profile.mutations_enabled
+            and not self._client.token_provider.is_halted
+            and locked_head
+        ):
+            try:
+                with self._head_coordination_lock(slug, locked_head):
+                    pub_drift = self._client.publish_commit_status_idempotent(
+                        slug,
+                        locked_head,
+                        state=withheld_drift.state,
+                        description=withheld_drift.description,
+                        context=withheld_drift.context,
+                        target_url=withheld_drift.target_url,
+                    )
+            except _FATAL_AUTH_ERRORS as exc:
+                return PrReconcileResult(
+                    repo=slug,
+                    pr_number=pr_number,
+                    head_sha=locked_head,
+                    source=source,
+                    profile=self._client.profile.name,
+                    status="halted",
+                    stale_expected_head=stale_expected,
+                    owner_action=exc.diagnostic,
+                )
+            except (GitHubAPIError, GitHubAppAuthError):
+                pub_drift = None
+
+        return PrReconcileResult(
+            repo=slug,
+            pr_number=pr_number,
+            head_sha=locked_head,
+            source=source,
+            profile=self._client.profile.name,
+            status="head_moving",
+            verdict=withheld_drift,
+            publish_result=pub_drift,
+            stale_expected_head=stale_expected,
+            error=last_drift_reason,
+        )
+
+    def _remember_open_pr(self, slug: str, pr_number: int) -> None:
+        with self._checkpoint_lock:
+            updated = sorted(
+                set(self._checkpoint.open_prs_by_repo.get(slug, ())) | {pr_number}
+            )
+            self._checkpoint.open_prs_by_repo[slug] = updated
+
+    def _forget_open_pr(self, slug: str, pr_number: int) -> None:
+        pr_key = f"{slug}#{pr_number}"
+        with self._checkpoint_lock:
+            updated = sorted(
+                set(self._checkpoint.open_prs_by_repo.get(slug, ())) - {pr_number}
+            )
+            self._checkpoint.open_prs_by_repo[slug] = updated
+            self._checkpoint.pr_heads.pop(pr_key, None)
+            self._checkpoint.last_verdicts.pop(pr_key, None)
+            self._pr_poll_freshness.pop(pr_key, None)
+
+    def recommended_poll_interval_seconds(self, base_interval_seconds: int = 120) -> int:
+        """Compute an adaptive poll interval bounded to stay inside installation rate limits."""
+
+        base = max(10, int(base_interval_seconds))
+        with self._checkpoint_lock:
+            open_pr_count = sum(
+                len(prs) for prs in self._checkpoint.open_prs_by_repo.values()
+            )
+        repo_count = max(1, len(self._client.allowlist.repositories))
+        sweep_cost = max(1, repo_count + open_pr_count * ESTIMATED_REQUESTS_PER_PR)
+
+        rate_limit = self._client.last_rate_limit
+        hourly_limit = (
+            rate_limit.limit
+            if rate_limit is not None and rate_limit.limit is not None and rate_limit.limit > 0
+            else DEFAULT_INSTALLATION_HOURLY_LIMIT
+        )
+        hourly_budget = max(1.0, hourly_limit * POLL_QUOTA_BUDGET_RATIO)
+        steady_interval = int(math.ceil((3600.0 * sweep_cost) / hourly_budget))
+
+        headroom_interval = base
+        if rate_limit is not None and rate_limit.remaining is not None:
+            now_ts = self._clock()
+            seconds_to_reset = (
+                max(60.0, rate_limit.reset_at - now_ts)
+                if rate_limit.reset_at is not None
+                else 3600.0
+            )
+            reserve = min(500, max(1, int(hourly_limit * POLL_WEBHOOK_RESERVE_RATIO)))
+            usable_remaining = rate_limit.remaining - reserve
+            if usable_remaining <= 0:
+                headroom_interval = int(math.ceil(seconds_to_reset))
+            else:
+                headroom_interval = int(
+                    math.ceil((seconds_to_reset * sweep_cost) / usable_remaining)
+                )
+
+        adaptive = max(steady_interval, headroom_interval)
+        return max(base, min(MAX_ADAPTIVE_POLL_INTERVAL_SECONDS, adaptive))
+
+    def _compute_sweep_pr_budget(self) -> int | None:
+        """Return max PRs allowed to reconcile in this sweep based on live rate-limit headroom."""
+
+        rate_limit = self._client.last_rate_limit
+        if rate_limit is None or rate_limit.remaining is None:
+            return None
+        hourly_limit = (
+            rate_limit.limit
+            if rate_limit.limit is not None and rate_limit.limit > 0
+            else DEFAULT_INSTALLATION_HOURLY_LIMIT
+        )
+        reserve = min(500, max(1, int(hourly_limit * POLL_WEBHOOK_RESERVE_RATIO)))
+        usable = max(0, rate_limit.remaining - reserve)
+        return usable // ESTIMATED_REQUESTS_PER_PR
+
+    def poll_once(
+        self,
+        repos: Sequence[str] | None = None,
+        *,
+        force: bool = False,
+    ) -> PollSweepReport:
+        """Run one deterministic polling reconciliation sweep over allowlisted repositories."""
+
+        if repos is None:
+            target_repos = self._client.allowlist.repositories
+        else:
+            validated: list[str] = []
+            for raw_repo in repos:
+                slug = normalize_repo_slug(raw_repo)
+                if not self._client.allowlist.contains(slug):
+                    raise RepositoryNotAllowedError(
+                        f"requested poll repository {slug!r} is outside the allowlist"
+                    )
+                if slug not in validated:
+                    validated.append(slug)
+            target_repos = tuple(validated)
+
+        if not force and len(target_repos) > 1:
+            with self._checkpoint_lock:
+                offset = self._repo_poll_cursor % len(target_repos)
+                self._repo_poll_cursor = (offset + 1) % len(target_repos)
+            target_repos = target_repos[offset:] + target_repos[:offset]
+
+        repo_results: list[RepoPollResult] = []
+        observed_at = _utc_iso(self._clock())
+        sweep_pr_budget: int | None = None
+        reconciled_in_sweep = 0
+
+        for slug in target_repos:
+            if self._client.token_provider.is_halted:
+                repo_results.append(
+                    RepoPollResult(
+                        repo=slug,
+                        status="halted",
+                        not_modified=False,
+                        etag=None,
+                        open_pr_count=0,
+                        owner_action=self._client.token_provider.owner_action,
+                    )
+                )
+                break
+
+            try:
+                pulls, not_modified, etag = self._fetch_authoritative_open_pulls(
+                    slug,
+                    force=force,
+                )
+            except (
+                InstallationRevokedError,
+                InstallationPermissionError,
+                MutationsHaltedError,
+            ) as exc:
+                repo_results.append(
+                    RepoPollResult(
+                        repo=slug,
+                        status="halted",
+                        not_modified=False,
+                        etag=None,
+                        open_pr_count=0,
+                        owner_action=exc.diagnostic,
+                    )
+                )
+                break
+            except RepositoryNotAllowedError:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError) as exc:
+                # Isolate transient repo-level API, rate-limit, or 5xx/network token-exchange
+                # failures so remaining repositories still converge.
+                repo_results.append(
+                    RepoPollResult(
+                        repo=slug,
+                        status="error",
+                        not_modified=False,
+                        etag=None,
+                        open_pr_count=0,
+                        error=_transient_error_label(exc),
+                    )
+                )
+                continue
+
+            with self._checkpoint_lock:
+                self._checkpoint.last_poll_at[slug] = _utc_iso(self._clock())
+            target_prs: list[tuple[int, str, str, int | None]] = []
+            for pr in pulls:
+                pr_num = pr.get("number")
+                if type(pr_num) is not int or pr_num <= 0:
+                    continue
+                pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
+                pr_updated_at = str(pr.get("updated_at") or "")
+                base_repo = (pr.get("base") or {}).get("repo") or {}
+                raw_repo_id = base_repo.get("id")
+                pr_repo_id = raw_repo_id if type(raw_repo_id) is int and raw_repo_id > 0 else None
+                target_prs.append((pr_num, pr_head, pr_updated_at, pr_repo_id))
+
+            now_sweep_ts = self._clock()
+            if not force and len(target_prs) > 1:
+                with self._checkpoint_lock:
+                    freshness_snapshot = {
+                        pr_num: self._pr_poll_freshness.get(f"{slug}#{pr_num}")
+                        for pr_num, _h, _u, _r in target_prs
+                    }
+
+                def _poll_priority(
+                    entry: tuple[int, str, str, int | None],
+                    freshness_map: Mapping[int, tuple[str, str, str, float] | None] = freshness_snapshot,
+                ) -> tuple[int, float, int]:
+                    p_num, _p_head, _p_upd, _p_rid = entry
+                    fresh = freshness_map.get(p_num)
+                    if fresh is None:
+                        return (0, 0.0, p_num)
+                    _prev_head, _prev_upd, _prev_state, last_ts = fresh
+                    # Every previously attempted due PR (changed, pending, error, or overdue
+                    # success) competes strictly oldest-first so frequently updated PRs can
+                    # never starve overdue reconciliations under tight budgets.
+                    return (1, last_ts, p_num)
+
+                target_prs.sort(key=_poll_priority)
+
+            if not force and sweep_pr_budget is None:
+                sweep_pr_budget = self._compute_sweep_pr_budget()
+            pr_results: list[PrReconcileResult] = []
+            halted_diag: OwnerActionDiagnostic | None = None
+
+            for pr_num, pr_head, pr_updated_at, pr_repo_id in target_prs:
+                if not force:
+                    with self._checkpoint_lock:
+                        fresh = self._pr_poll_freshness.get(f"{slug}#{pr_num}")
+                    if fresh is not None and self._settled_pr_refresh_ttl_seconds > 0:
+                        prev_head, prev_upd, prev_state, last_ts = fresh
+                        unchanged = bool(
+                            pr_head and prev_head == pr_head and prev_upd == pr_updated_at
+                        )
+                        age = now_sweep_ts - last_ts
+                        if (
+                            unchanged
+                            and prev_state == "success"
+                            and 0.0 <= age < self._settled_pr_refresh_ttl_seconds
+                        ):
+                            pr_results.append(
+                                PrReconcileResult(
+                                    repo=slug,
+                                    pr_number=pr_num,
+                                    head_sha=pr_head,
+                                    source="poll",
+                                    profile=self._client.profile.name,
+                                    status="skipped_fresh",
+                                )
+                            )
+                            continue
+
+                    live_budget = self._compute_sweep_pr_budget()
+                    budget_exhausted = (
+                        sweep_pr_budget is not None and reconciled_in_sweep >= sweep_pr_budget
+                    ) or (live_budget is not None and live_budget <= 0)
+                    if budget_exhausted:
+                        pr_results.append(
+                            PrReconcileResult(
+                                repo=slug,
+                                pr_number=pr_num,
+                                head_sha=pr_head,
+                                source="poll",
+                                profile=self._client.profile.name,
+                                status="deferred_rate_limit",
+                            )
+                        )
+                        continue
+
+                reconciled_in_sweep += 1
+                task = ReconciliationTask.create(
+                    repo=slug,
+                    repo_id=pr_repo_id,
+                    pr_number=pr_num,
+                    head_sha=pr_head or None,
+                    source="poll",
+                    now=self._clock(),
+                )
+                try:
+                    receipt = self._dispatcher.dispatch(task)
+                    if receipt.mode == "inline" and isinstance(receipt.result, list):
+                        inline_items = [
+                            item
+                            for item in receipt.result
+                            if isinstance(item, PrReconcileResult)
+                        ]
+                        if inline_items:
+                            pr_res = inline_items[0]
+                        else:
+                            pr_res = PrReconcileResult(
+                                repo=slug,
+                                pr_number=pr_num,
+                                head_sha=pr_head,
+                                source="poll",
+                                profile=self._client.profile.name,
+                                status="error",
+                                error="empty_inline_result",
+                            )
+                    elif receipt.mode == "inline" and isinstance(receipt.result, PrReconcileResult):
+                        pr_res = receipt.result
+                    elif not receipt.accepted:
+                        pr_res = PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_num,
+                            head_sha=pr_head,
+                            source="poll",
+                            profile=self._client.profile.name,
+                            status="error",
+                            error="dispatch_rejected",
+                        )
+                    else:
+                        with self._checkpoint_lock:
+                            self._record_pr_freshness_locked(
+                                slug, pr_num, pr_head, pr_updated_at, "dispatched"
+                            )
+                        pr_res = PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_num,
+                            head_sha=pr_head,
+                            source="poll",
+                            profile=self._client.profile.name,
+                            status="dispatched",
+                        )
+                except (
+                    InstallationRevokedError,
+                    InstallationPermissionError,
+                    MutationsHaltedError,
+                ) as exc:
+                    with self._checkpoint_lock:
+                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", pr_head)
+                    pr_res = PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_num,
+                        head_sha=cached_head,
+                        source="poll",
+                        profile=self._client.profile.name,
+                        status="halted",
+                        owner_action=exc.diagnostic,
+                    )
+                except RepositoryNotAllowedError:
+                    raise
+                except TaskDispatchError:
+                    with self._checkpoint_lock:
+                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", pr_head)
+                    pr_res = PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_num,
+                        head_sha=cached_head,
+                        source="poll",
+                        profile=self._client.profile.name,
+                        status="error",
+                        error="dispatch_failed",
+                    )
+                except (GitHubAPIError, GitHubAppAuthError) as exc:
+                    # Isolate single-PR transient API, rate-limit, or 5xx/network token-exchange
+                    # errors so remaining PRs and repositories still converge.
+                    with self._checkpoint_lock:
+                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", pr_head)
+                    pr_res = PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_num,
+                        head_sha=cached_head,
+                        source="poll",
+                        profile=self._client.profile.name,
+                        status="error",
+                        error=_transient_error_label(exc),
+                    )
+                pr_results.append(pr_res)
+                if pr_res.status in {"error", "head_moving"}:
+                    with self._checkpoint_lock:
+                        self._record_pr_freshness_locked(
+                            slug,
+                            pr_num,
+                            pr_res.head_sha or pr_head,
+                            pr_updated_at,
+                            "error",
+                        )
+                if pr_res.status == "halted":
+                    halted_diag = pr_res.owner_action
+                    break
+
+            with self._checkpoint_lock:
+                active_open_count = len(self._checkpoint.open_prs_by_repo.get(slug, ()))
+            if halted_diag is not None:
+                repo_status = "halted"
+            elif not_modified and not any(
+                item.status in {"published", "dispatched", "error", "head_moving"}
+                for item in pr_results
+            ):
+                repo_status = "not_modified"
+            else:
+                repo_status = "reconciled"
+            repo_results.append(
+                RepoPollResult(
+                    repo=slug,
+                    status=repo_status,
+                    not_modified=not_modified,
+                    etag=etag,
+                    open_pr_count=active_open_count,
+                    pr_results=tuple(pr_results),
+                    owner_action=halted_diag,
+                )
+            )
+            if halted_diag is not None:
+                break
+
+        with self._checkpoint_lock:
+            self._checkpoint.etags = self._client.export_etags()
+            self._checkpoint.save()
+
+        halted = self._client.token_provider.is_halted
+        return PollSweepReport(
+            schema="code_mower.githubAppPollSweep.v1",
+            profile=self._client.profile.name,
+            observed_at=observed_at,
+            halted=halted,
+            repositories=tuple(repo_results),
+            owner_action=self._client.token_provider.owner_action,
+        )

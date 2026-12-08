@@ -43,6 +43,7 @@ def _pyproject_text(package_name: str, *, version: str) -> str:
             "[project.optional-dependencies]",
             'acp = ["agent-client-protocol>=1.0.0,<2"]',
             'coworker = ["mcp>=2.2.0,<2.4", "httpx2>=2.12,<3", "PyJWT[crypto]>=2.10,<3", "keyring>=25,<26"]',
+            'github-app = ["cryptography>=43.0"]',
             "",
             "[project.scripts]",
             f'{package_name} = "code_mower.cli:main"',

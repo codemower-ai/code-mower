@@ -6,6 +6,7 @@ recursive-include src/code_mower/templates/product-support *
 include src/code_mower/*.json
 include release.yml
 recursive-include docs *.md
+include docker/gate.Dockerfile
 include requirements/*.txt
 include LICENSE
 include NOTICE
