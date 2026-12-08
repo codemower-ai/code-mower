@@ -48,6 +48,7 @@ KNOWN_PRT_WORKFLOW_REQUIRED_EVENTS: dict[str, tuple[str, ...]] = {
 _POLICY_SELF_LINK_RE = re.compile(
     r"^https://api\.github\.com/((?:repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|orgs/[A-Za-z0-9._-]+)/actions/policies/\d+)$"
 )
+_POLICY_PAGE_SIZE = 100
 _MAX_POLICY_PAGES = 5
 
 
@@ -609,15 +610,21 @@ def _policy_detail_endpoint(slug: str, summary: Mapping[str, Any]) -> str | None
 
 def _extract_policy_list(payload: Any) -> tuple[list[Mapping[str, Any]] | None, int | None]:
     if isinstance(payload, list):
-        items = [item for item in payload if isinstance(item, Mapping)]
-        return items, len(items)
+        if any(not isinstance(item, Mapping) for item in payload):
+            return None, None
+        return list(payload), None
     if isinstance(payload, Mapping):
         raw_policies = payload.get("policies")
         if isinstance(raw_policies, list):
-            items = [item for item in raw_policies if isinstance(item, Mapping)]
+            if any(not isinstance(item, Mapping) for item in raw_policies):
+                return None, None
             total_count = payload.get("total_count")
-            total = int(total_count) if isinstance(total_count, int) else len(items)
-            return items, total
+            total = (
+                int(total_count)
+                if isinstance(total_count, int) and not isinstance(total_count, bool)
+                else None
+            )
+            return list(raw_policies), total
     return None, None
 
 
@@ -638,10 +645,12 @@ def _fetch_repo_actions_policies(
     gh_path: str,
     slug: str,
     http_timeout: int,
+    per_page: int | None = None,
 ) -> tuple[list[Mapping[str, Any]] | None, dict[str, Any]]:
+    page_size = _POLICY_PAGE_SIZE if per_page is None else per_page
     payload, detail = _github_api_payload(
         gh_path,
-        f"repos/{slug}/actions/policies",
+        f"repos/{slug}/actions/policies?per_page={page_size}",
         http_timeout=http_timeout,
     )
     if payload is None:
@@ -671,27 +680,25 @@ def _fetch_repo_actions_policies(
         return added
 
     _record_page(policies)
-    page_size = len(policies)
     expected_total = total_count
+    last_page_count = len(policies)
     page = 2
     truncation_reason = ""
-    if missing_identity and (
-        expected_total is not None and len(unique_policies) < expected_total
-    ):
+    if missing_identity:
         truncation_reason = "missing_policy_identity"
     elif (
         expected_total is not None
         and len(unique_policies) < expected_total
-        and page_size == 0
+        and last_page_count == 0
     ):
         truncation_reason = "empty_first_page"
-    while (
-        not truncation_reason
-        and expected_total is not None
-        and page_size > 0
-        and len(unique_policies) < expected_total
-        and page <= _MAX_POLICY_PAGES
-    ):
+
+    def _more_pages_expected() -> bool:
+        if expected_total is not None:
+            return len(unique_policies) < expected_total
+        return last_page_count >= page_size
+
+    while not truncation_reason and _more_pages_expected() and page <= _MAX_POLICY_PAGES:
         page_payload, page_detail = _github_api_payload(
             gh_path,
             f"repos/{slug}/actions/policies?per_page={page_size}&page={page}",
@@ -703,10 +710,16 @@ def _fetch_repo_actions_policies(
         if page_items is None:
             page_detail["parse_error"] = "missing_policies_list"
             return None, page_detail
-        if page_total is not None and page_total > expected_total:
-            expected_total = page_total
+        if page_total is not None:
+            expected_total = (
+                page_total
+                if expected_total is None
+                else max(expected_total, page_total)
+            )
         if not page_items:
-            truncation_reason = "empty_page_before_total_count"
+            if expected_total is not None:
+                truncation_reason = "empty_page_before_total_count"
+            last_page_count = 0
             break
         added = _record_page(page_items)
         if missing_identity:
@@ -715,13 +728,13 @@ def _fetch_repo_actions_policies(
         if added == 0:
             truncation_reason = "duplicate_policy_page"
             break
+        last_page_count = len(page_items)
         page += 1
-    if truncation_reason or (
-        expected_total is not None and len(unique_policies) < expected_total
-    ):
+    if truncation_reason or _more_pages_expected():
         detail["truncated"] = True
         detail["loaded_policy_count"] = len(unique_policies)
-        detail["total_count"] = expected_total
+        if expected_total is not None:
+            detail["total_count"] = expected_total
         detail["truncation_reason"] = truncation_reason or "page_limit_reached"
         return None, detail
     return unique_policies, detail
@@ -1026,9 +1039,11 @@ def check_pull_request_target_policy(
         http_status = list_detail.get("http_status")
         if list_detail.get("truncated"):
             loaded = list_detail.get("loaded_policy_count", 0)
-            total = list_detail.get("total_count", "?")
+            total = list_detail.get("total_count")
             reason_text = (
                 f"incomplete policy listing: loaded {loaded} of {total} policies"
+                if total is not None
+                else f"incomplete policy listing: loaded {loaded} policies before reaching page limit"
             )
         elif http_status == 403:
             reason_text = "HTTP 403; repository Administration read permission may be required"

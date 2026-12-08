@@ -1164,6 +1164,97 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
         self.assertEqual(check.detail["policy_count"], 2)
         self.assertEqual(check.detail["matching_policy_ids"], [2])
 
+    def test_array_form_multi_page_policy_listing_paginates_and_fails_closed_at_cap(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            page1 = [
+                _full_active_policy(policy_id=1, enforcement="disabled"),
+                _full_active_policy(policy_id=2, enforcement="disabled"),
+            ]
+            page2 = [_full_active_policy(policy_id=3, enforcement="active")]
+            with (
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._POLICY_PAGE_SIZE",
+                    2,
+                ),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    side_effect=[(page1, {"returncode": 0}), (page2, {"returncode": 0})],
+                ) as api_mock,
+            ):
+                complete = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+            with (
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._POLICY_PAGE_SIZE",
+                    2,
+                ),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    side_effect=[
+                        (
+                            [
+                                _full_active_policy(policy_id=idx * 2, enforcement="disabled"),
+                                _full_active_policy(policy_id=idx * 2 + 1, enforcement="active"),
+                            ],
+                            {"returncode": 0},
+                        )
+                        for idx in range(1, 7)
+                    ],
+                ),
+            ):
+                truncated = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+            with (
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._POLICY_PAGE_SIZE",
+                    2,
+                ),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    side_effect=[(page1, {"returncode": 0}), (page1, {"returncode": 0})],
+                ),
+            ):
+                duplicate_array = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(complete.status, "pass")
+        self.assertEqual(complete.detail["policy_count"], 3)
+        self.assertEqual(complete.detail["matching_policy_ids"], [3])
+        self.assertEqual(api_mock.call_count, 2)
+        self.assertEqual(truncated.status, "warn")
+        self.assertTrue(truncated.detail["policies_check"]["truncated"])
+        self.assertEqual(
+            truncated.detail["policies_check"]["truncation_reason"],
+            "page_limit_reached",
+        )
+        self.assertEqual(truncated.detail["policies_check"]["loaded_policy_count"], 10)
+        self.assertEqual(duplicate_array.status, "warn")
+        self.assertEqual(
+            duplicate_array.detail["policies_check"]["truncation_reason"],
+            "duplicate_policy_page",
+        )
+
     def test_github_api_payload_records_sanitized_http_status_only(self) -> None:
         completed = subprocess.CompletedProcess(
             args=["gh", "api", "repos/owner/repo/actions/policies"],
