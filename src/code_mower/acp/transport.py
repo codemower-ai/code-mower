@@ -270,7 +270,12 @@ class JsonRpcStdioTransport:
             ) from exc
         if len(raw) - 1 > self._limits.max_frame_bytes:
             raise AcpTransportError(
-                f"Outgoing ACP JSON-RPC frame exceeded max_frame_bytes ({self._limits.max_frame_bytes})"
+                f"Outgoing ACP JSON-RPC frame exceeded max_frame_bytes ({self._limits.max_frame_bytes})",
+                code="acp_frame_too_large",
+                detail={
+                    "max_frame_bytes": self._limits.max_frame_bytes,
+                    "frame_bytes": len(raw) - 1,
+                },
             )
         if self._proc is None or self._proc.stdin is None:
             raise AcpTransportError("ACP stdin pipe is unavailable")
@@ -476,25 +481,32 @@ class JsonRpcStdioTransport:
                 return
             if has_error:
                 err_obj = message["error"]
-                if not isinstance(err_obj, dict):
+                if not isinstance(err_obj, Mapping):
                     future.set_exception(
                         AcpProtocolError("JSON-RPC error response field must be an object")
                     )
                     return
-                rpc_code = err_obj.get("code", -32000)
-                rpc_message = str(err_obj.get("message") or "unknown JSON-RPC error")
+                rpc_code = err_obj.get("code")
+                rpc_message = err_obj.get("message")
+                if type(rpc_code) is not int or not isinstance(rpc_message, str):
+                    future.set_exception(
+                        AcpProtocolError(
+                            "JSON-RPC error response must contain integer 'code' and string 'message'"
+                        )
+                    )
+                    return
                 rpc_data = err_obj.get("data")
                 if _is_auth_required_rpc_error(rpc_code, rpc_message, rpc_data):
                     future.set_exception(
                         AcpAuthRequiredError(
                             f"ACP agent requires authentication: {rpc_message}",
-                            rpc_code=rpc_code if isinstance(rpc_code, int) else None,
+                            rpc_code=rpc_code,
                         )
                     )
                 else:
                     future.set_exception(
                         JsonRpcResponseError(
-                            rpc_code=rpc_code if isinstance(rpc_code, int) else -32000,
+                            rpc_code=rpc_code,
                             rpc_message=rpc_message,
                             rpc_data=rpc_data,
                         )
@@ -551,29 +563,34 @@ class JsonRpcStdioTransport:
                         timeout_s=min(2.0, self._limits.cancel_timeout_s),
                         stage="callback_response",
                     )
-                except AcpProtocolError as exc:
-                    safe_detail = str(exc).encode("utf-8", errors="replace").decode("utf-8")
-                    fallback: dict[str, Any] = {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32603,
-                            "message": (
+                except AcpError as exc:
+                    if isinstance(exc, AcpProtocolError) or exc.code == "acp_frame_too_large":
+                        if exc.code == "acp_frame_too_large":
+                            fallback_msg = "Client callback response exceeds max_frame_bytes"
+                        else:
+                            safe_detail = (
+                                str(exc).encode("utf-8", errors="replace").decode("utf-8")[:160]
+                            )
+                            fallback_msg = (
                                 f"Client callback response serialization error for {method}: "
                                 f"{safe_detail}"
-                            ),
-                        },
-                    }
-                    try:
-                        await self._write_frame(
-                            fallback,
-                            timeout_s=min(2.0, self._limits.cancel_timeout_s),
-                            stage="callback_response",
-                        )
-                    except AcpError:
-                        pass
-                except AcpError:
-                    pass
+                            )
+                        fallback: dict[str, Any] = {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32603,
+                                "message": fallback_msg,
+                            },
+                        }
+                        try:
+                            await self._write_frame(
+                                fallback,
+                                timeout_s=min(2.0, self._limits.cancel_timeout_s),
+                                stage="callback_response",
+                            )
+                        except AcpError:
+                            pass
 
     async def _drain_stderr_loop(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None

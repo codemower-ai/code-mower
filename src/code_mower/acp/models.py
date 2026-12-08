@@ -86,12 +86,17 @@ def _validate_capability_names(names: tuple[str, ...], field_name: str) -> None:
 
 
 def _validate_mcp_servers(
-    servers: tuple[dict[str, Any], ...],
+    servers: Any,
     field_name: str,
-) -> None:
+) -> tuple[dict[str, Any], ...]:
+    if isinstance(servers, (str, bytes)) or not isinstance(servers, (tuple, list)):
+        raise AcpConfigError(f"{field_name} must be a sequence of JSON objects")
+    validated: list[dict[str, Any]] = []
     for entry in servers:
         if not isinstance(entry, Mapping):
             raise AcpConfigError(f"{field_name} entries must be JSON objects")
+        validated.append(dict(entry))
+    return tuple(validated)
 
 
 def capability_is_supported(
@@ -255,8 +260,7 @@ class AcpAgentDescriptor:
             )
         object.__setattr__(self, "protocol_versions", versions)
 
-        mcp_tuple = tuple(dict(item) for item in self.mcp_servers)
-        _validate_mcp_servers(mcp_tuple, "mcp_servers")
+        mcp_tuple = _validate_mcp_servers(self.mcp_servers, "mcp_servers")
         object.__setattr__(self, "mcp_servers", mcp_tuple)
 
         if not isinstance(self.client_capabilities, Mapping):
@@ -304,8 +308,7 @@ class AcpRunBinding:
             iso = Path(self.isolated_home).expanduser().resolve()
             object.__setattr__(self, "isolated_home", iso)
 
-        mcp_tuple = tuple(dict(item) for item in self.allowed_mcp_servers)
-        _validate_mcp_servers(mcp_tuple, "allowed_mcp_servers")
+        mcp_tuple = _validate_mcp_servers(self.allowed_mcp_servers, "allowed_mcp_servers")
         object.__setattr__(self, "allowed_mcp_servers", mcp_tuple)
 
         extra_refs = tuple(self.extra_env_refs)

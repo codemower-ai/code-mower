@@ -122,6 +122,28 @@ class AcpDescriptorAndBindingValidationTests(unittest.TestCase):
                 expected_head_sha="short-sha",
             )
 
+    def test_mcp_servers_reject_non_mapping_entries_before_dict_conversion(self) -> None:
+        for bad_entry in (
+            ([("name", "pair-list")],),
+            ("not-a-mapping",),
+            (123,),
+        ):
+            with self.subTest(bad_entry=bad_entry):
+                with self.assertRaisesRegex(AcpConfigError, "must be JSON objects"):
+                    AcpAgentDescriptor(
+                        argv=("devin", "acp"),
+                        agent_id="devin",
+                        mcp_servers=bad_entry,  # type: ignore[arg-type]
+                    )
+                with self.assertRaisesRegex(AcpConfigError, "must be JSON objects"):
+                    AcpRunBinding(
+                        checkout_path=self.checkout,
+                        role="reviewer",
+                        job_id="job-1",
+                        expected_head_sha=HEAD_SHA,
+                        allowed_mcp_servers=bad_entry,  # type: ignore[arg-type]
+                    )
+
     def test_negotiated_capabilities_cannot_grant_authority(self) -> None:
         for flag in (
             "grants_review_authority",
@@ -1504,7 +1526,13 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_jsonrpc_response_with_both_result_and_error_or_null_error_fails_closed(
         self,
     ) -> None:
-        for mode in ("both_result_and_error", "null_error_only"):
+        for mode in (
+            "both_result_and_error",
+            "null_error_only",
+            "error_missing_code",
+            "error_bool_code",
+            "error_non_str_message",
+        ):
             with self.subTest(mode=mode):
                 client = AcpClient(_make_descriptor(mode), self._binding("reviewer"))
                 with self.assertRaises(AcpProtocolError):
@@ -1592,6 +1620,27 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AcpTransportError) as ctx:
             await transport_bad._read_next_frame()
         self.assertEqual(ctx.exception.code, "acp_frame_too_large")
+
+    async def test_oversized_callback_response_returns_jsonrpc_error_instead_of_hanging(
+        self,
+    ) -> None:
+        transcript = self.root / "oversized_cb_resp.json"
+        limits = AcpClientLimits(max_frame_bytes=1024, run_timeout_s=5.0)
+        client = AcpClient(
+            _make_descriptor("unsolicited_fs_and_terminal", transcript=transcript),
+            self._binding("builder"),
+            limits=limits,
+            client_handlers={
+                "fs/write_text_file": lambda _params: {"blob": "X" * 4096},
+            },
+        )
+        result = await client.run_once("build")
+        self.assertEqual(result.stop_reason, "end_turn")
+        recorded = json.loads(transcript.read_text(encoding="utf-8"))
+        fs_resp = recorded["client_method_responses"][0]
+        self.assertIn("error", fs_resp)
+        self.assertEqual(fs_resp["error"]["code"], -32603)
+        self.assertIn("exceeds max_frame_bytes", fs_resp["error"]["message"])
 
     def test_stderr_excerpt_enforces_max_stderr_bytes_after_utf8_replacement_decoding(
         self,

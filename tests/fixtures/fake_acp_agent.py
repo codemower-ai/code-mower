@@ -163,6 +163,15 @@ class FakeAcpAgent:
         if self.mode == "null_error_only":
             self.send({"jsonrpc": "2.0", "id": req_id, "error": None})
             return
+        if self.mode == "error_missing_code":
+            self.send({"jsonrpc": "2.0", "id": req_id, "error": {"message": "missing code"}})
+            return
+        if self.mode == "error_bool_code":
+            self.send({"jsonrpc": "2.0", "id": req_id, "error": {"code": True, "message": "bool"}})
+            return
+        if self.mode == "error_non_str_message":
+            self.send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": 123}})
+            return
         if self.mode == "oversized_frame":
             self.send_raw('{"jsonrpc":"2.0","id":1,"result":{"pad":"' + ("x" * 8192) + '"}}\n')
             return
