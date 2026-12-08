@@ -154,9 +154,19 @@ class BackgroundPollStatus:
         self._consecutive_failures: int = 0
 
     @property
+    def is_initializing(self) -> bool:
+        with self._lock:
+            return self._last_sweep_status == "never_run"
+
+    @property
     def is_degraded(self) -> bool:
         with self._lock:
             return self._consecutive_failures > 0
+
+    @property
+    def is_healthy(self) -> bool:
+        with self._lock:
+            return self._last_sweep_status == "ok" and self._consecutive_failures == 0
 
     def record_success(self) -> None:
         now = _utc_iso(self._clock())
@@ -293,11 +303,15 @@ def create_webhook_http_server(
             if self.path == "/healthz":
                 halted = reconciler.client.token_provider.is_halted
                 owner_action = reconciler.client.token_provider.owner_action
-                degraded = poll_status is not None and poll_status.is_degraded
                 if halted:
                     health_status = "halted"
                     http_status = 503
-                elif degraded:
+                elif poll_status is not None and poll_status.is_initializing:
+                    health_status = "initializing"
+                    http_status = 503
+                elif poll_status is not None and (
+                    poll_status.is_degraded or not poll_status.is_healthy
+                ):
                     health_status = "degraded"
                     http_status = 503
                 else:

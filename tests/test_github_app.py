@@ -1279,6 +1279,84 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         self.assertEqual(client.token_provider.token_refresh_count, 2)
         self.assertEqual(clock.sleeps, [2.0])
 
+    def test_secondary_rate_limit_enforces_minimum_60s_exponential_cooldown(self) -> None:
+        clock = FakeClock(1_770_000_000.0)
+        calls = {"n": 0}
+
+        def secondary_rl_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            calls["n"] += 1
+            return _json_response(
+                403,
+                {"message": "You have exceeded a secondary rate limit. Please wait a few minutes."},
+                headers={"X-RateLimit-Remaining": "4999"},
+            )
+
+        # With default max_backoff_seconds=60.0: attempt 0 sleeps full 60s (NOT 1s), then
+        # attempt 1 requires 120s (> 60s) -> records 120s shared deadline and fails fast!
+        client, _ = self._build_client(secondary_rl_transport, clock=clock)
+        with self.assertRaises(GitHubAppRateLimitError) as ctx:
+            client.list_open_pulls("acme/widget")
+        self.assertEqual(ctx.exception.http_status, 403)
+        self.assertEqual(ctx.exception.retry_after_seconds, 120.0)
+        self.assertEqual(clock.sleeps, [60.0])
+        self.assertEqual(calls["n"], 2)
+
+        # Immediate follow-up request fails fast under shared 120s deadline with zero calls!
+        with self.assertRaises(GitHubAppRateLimitError) as follow_ctx:
+            client.get_pull_request("acme/widget", 1)
+        self.assertEqual(follow_ctx.exception.retry_after_seconds, 120.0)
+        self.assertEqual(calls["n"], 2)
+
+        # With tighter max_backoff_seconds=30.0: attempt 0 (60s > 30s) fails fast immediately!
+        clock2 = FakeClock(1_770_000_000.0)
+        calls2 = {"n": 0}
+
+        def secondary_rl_transport2(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            calls2["n"] += 1
+            return _json_response(
+                429,
+                {"message": "Abuse detection mechanism triggered."},
+                headers={"X-RateLimit-Remaining": "4500"},
+            )
+
+        config = _make_config(profile_name="active", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config,
+            transport=lambda *a: _token_response(
+                expires_at=datetime.fromtimestamp(clock2() + 3600, tz=timezone.utc),
+                permissions=dict(PROFILE_ACTIVE.required_permissions),
+            ),
+            signer=_dummy_signer,
+            clock=clock2,
+        )
+        tight_client = GitHubAppClient(
+            provider,
+            transport=secondary_rl_transport2,
+            clock=clock2,
+            sleep=clock2.sleep,
+            max_backoff_seconds=30.0,
+        )
+        with self.assertRaises(GitHubAppRateLimitError) as tight_ctx:
+            tight_client.list_open_pulls("acme/widget")
+        self.assertEqual(tight_ctx.exception.http_status, 429)
+        self.assertEqual(tight_ctx.exception.retry_after_seconds, 60.0)
+        self.assertEqual(clock2.sleeps, [])
+        self.assertEqual(calls2["n"], 1)
+
 
 class WebhookAndDispatcherTests(unittest.TestCase):
     def test_hmac_sha256_verification_and_metadata_only_parsing(self) -> None:
@@ -3132,8 +3210,9 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(outcomes["webhook"].verdict.state, "success")
 
     def test_shared_head_withholds_success_when_any_live_peer_fails_to_evaluate(self) -> None:
-        # 1. Polling path: PR #1 passes, PR #2 shares SHA_A and hits HTTP 500 ->
-        #    success MUST be withheld (zero status POSTs).
+        # 1. Polling path: an existing 'success' status already stands on SHA_A; PR #2 shares
+        #    SHA_A and hits HTTP 500 -> reconciler MUST invalidate the stale 'success' by
+        #    publishing fail-closed 'error' (and NEVER publish 'success')!
         server = FakeGitHubServer(profile_name="active")
         server.set_pr("acme/widget", 1, head_sha=SHA_A, labels=("builder:codex",))
         server.set_pr("acme/widget", 2, head_sha=SHA_A, labels=("builder:codex",))
@@ -3143,24 +3222,36 @@ class ReconciliationFixturesTests(unittest.TestCase):
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
         server.add_attested_audit("acme/widget", SHA_A, lane="claude")
+        # Pre-seed an existing stale 'success' status on SHA_A to prove invalidation!
+        server.statuses[("acme/widget", SHA_A)] = [
+            {
+                "context": GATE_STATUS_CONTEXT,
+                "state": "success",
+                "description": "Prior single-PR success",
+            }
+        ]
         server.pr_error_status[("acme/widget", 2)] = 500
 
         reconciler = self._make_reconciler(server, profile_name="active")
         sweep = reconciler.poll_once()
         self.assertFalse(sweep.halted)
-        self.assertEqual(server.posted_statuses, [])
+        self.assertEqual(len(server.posted_statuses), 1)
+        self.assertEqual(server.posted_statuses[0][2]["state"], "error")
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "error")
         by_pr = {item.pr_number: item for item in sweep.repositories[0].pr_results}
         self.assertEqual(by_pr[1].status, "error")
         self.assertIn("shared_head_peer_incomplete", by_pr[1].verdict.reasons)
         self.assertEqual(by_pr[2].status, "error")
 
         # 2. Webhook path on a BRAND-NEW empty-checkpoint reconciler: live peer discovery
-        #    MUST find PR #2 without relying on cached checkpoint entries and withhold success!
+        #    MUST find PR #2 without relying on cached checkpoint entries and keep 'error'!
         fresh_reconciler = self._make_reconciler(server, profile_name="active")
         self.assertEqual(fresh_reconciler.checkpoint.open_prs_by_repo, {})
         webhook_err = fresh_reconciler.reconcile_pr("acme/widget", 1, source="webhook")
         self.assertEqual(webhook_err.status, "error")
-        self.assertEqual(server.posted_statuses, [])
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "error")
+        # Idempotent publish skipped duplicate 'error' post; ZERO 'success' ever posted!
+        self.assertTrue(all(p[2]["state"] != "success" for p in server.posted_statuses))
 
         # 3. Once PR #2 recovers as BLOCKED, a fresh empty-checkpoint webhook for passing PR #1
         #    MUST discover PR #2 live and publish 'failure' (never 'success')!
@@ -3176,8 +3267,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
         webhook_blocked = cold_reconciler.reconcile_pr("acme/widget", 1, source="webhook")
         self.assertEqual(webhook_blocked.status, "published")
         self.assertEqual(webhook_blocked.verdict.state, "failure")
-        self.assertEqual(len(server.posted_statuses), 1)
-        self.assertEqual(server.posted_statuses[0][2]["state"], "failure")
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "failure")
 
     def test_head_coordination_lock_reclaims_finished_entries(self) -> None:
         server = FakeGitHubServer(profile_name="active")
@@ -3684,6 +3774,14 @@ class CliServerAndPackagingTests(unittest.TestCase):
                 finally:
                     conn.close()
 
+            # Before first background poll succeeds, /healthz MUST return 503 initializing!
+            self.assertFalse(poll_status.is_healthy)
+            self.assertTrue(poll_status.is_initializing)
+            init_code, init_body = _get_healthz()
+            self.assertEqual(init_code, 503)
+            self.assertEqual(init_body["status"], "initializing")
+            self.assertEqual(init_body["poll_loop"]["last_sweep_status"], "never_run")
+
             # Simulate an unexpected failure in background poll_once().
             real_poll = reconciler.poll_once
 
@@ -3695,6 +3793,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
             github_app_cli.run_background_poll_cycle(reconciler, poll_status, err_stream=err_buf)
             self.assertIn("github_app_poll_error", err_buf.getvalue())
             self.assertIn("RuntimeError", err_buf.getvalue())
+            self.assertFalse(poll_status.is_healthy)
 
             degraded_code, degraded_body = _get_healthz()
             self.assertEqual(degraded_code, 503)
@@ -3705,6 +3804,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
             # Subsequent healthy poll restores /healthz to 200 OK.
             reconciler.poll_once = real_poll  # type: ignore[method-assign]
             github_app_cli.run_background_poll_cycle(reconciler, poll_status, err_stream=err_buf)
+            self.assertTrue(poll_status.is_healthy)
             ok_code, ok_body = _get_healthz()
             self.assertEqual(ok_code, 200)
             self.assertEqual(ok_body["status"], "ok")

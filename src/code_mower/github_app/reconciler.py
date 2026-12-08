@@ -1769,7 +1769,9 @@ class Reconciler:
                         )
                     )
                     if incomplete_peers:
-                        # Fail closed: NEVER publish success from a partial subset of peers.
+                        # Fail closed: NEVER publish success from a partial subset of peers, AND
+                        # publish a bounded fail-closed 'error' status so any prior 'success'
+                        # status standing on this shared head_sha is invalidated immediately.
                         details = ", ".join(incomplete_peers[:3])
                         withheld = GateVerdict(
                             repo=slug,
@@ -1782,6 +1784,20 @@ class Reconciler:
                             )[:140],
                             reasons=("shared_head_peer_incomplete",),
                         )
+                        pub_err: StatusPublishResult | None = None
+                        if not self._client.token_provider.is_halted:
+                            try:
+                                pub_err = self._client.publish_commit_status_idempotent(
+                                    slug,
+                                    snapshot.head_sha,
+                                    state=withheld.state,
+                                    description=withheld.description,
+                                    context=withheld.context,
+                                    target_url=withheld.target_url,
+                                )
+                            except (GitHubAPIError, GitHubAppRateLimitError):
+                                # If GitHub itself is unreachable, still return status="error".
+                                pub_err = None
                         return PrReconcileResult(
                             repo=slug,
                             pr_number=pr_number,
@@ -1790,6 +1806,7 @@ class Reconciler:
                             profile=self._client.profile.name,
                             status="error",
                             verdict=withheld,
+                            publish_result=pub_err,
                             stale_expected_head=is_stale_expected,
                             error=f"incomplete shared-HEAD peer evaluation: {details}",
                         )

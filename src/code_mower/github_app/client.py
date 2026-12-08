@@ -45,6 +45,7 @@ DEFAULT_MAX_ETAG_ENTRIES = 4096
 DEFAULT_MAX_BACKOFF_EVENTS = 256
 DEFAULT_MAX_RATE_LIMIT_RETRIES = 3
 DEFAULT_MAX_BACKOFF_SECONDS = 60.0
+MIN_SECONDARY_RATE_LIMIT_SECONDS = 60.0
 
 # Fields stripped immediately at the HTTP client boundary per ADR #1146 Section 2.2.1.
 STRIPPED_RESPONSE_FIELDS: frozenset[str] = frozenset({"patch", "diff_hunk"})
@@ -172,17 +173,44 @@ def is_rate_limit_response(
     return "rate limit" in lowered_body or "secondary rate limit" in lowered_body
 
 
+def is_secondary_rate_limit_response(
+    status: int,
+    rate_limit: RateLimitInfo,
+    body: bytes,
+) -> bool:
+    """Return True when a 403/429 without Retry-After indicates a secondary/abuse rate limit."""
+
+    if status not in {403, 429}:
+        return False
+    if rate_limit.retry_after_seconds is not None:
+        return False
+    if rate_limit.remaining == 0:
+        return False
+    if status == 429:
+        return True
+    lowered_body = body[:1024].decode("utf-8", errors="ignore").lower()
+    return (
+        "secondary rate limit" in lowered_body
+        or "abuse" in lowered_body
+        or "rate limit" in lowered_body
+    )
+
+
 def required_rate_limit_wait_seconds(
     rate_limit: RateLimitInfo,
     *,
     now: float,
+    secondary: bool = False,
+    attempt: int = 0,
 ) -> float | None:
-    """Return the server-mandated wait from Retry-After or X-RateLimit-Reset, if present."""
+    """Return the server-mandated wait from Retry-After, X-RateLimit-Reset, or secondary cooldown."""
 
     if rate_limit.retry_after_seconds is not None:
         return max(0.0, float(rate_limit.retry_after_seconds))
     if rate_limit.remaining == 0 and rate_limit.reset_at is not None:
         return max(1.0, float(rate_limit.reset_at) - now)
+    if secondary:
+        return MIN_SECONDARY_RATE_LIMIT_SECONDS * float(2 ** max(0, attempt))
     return None
 
 
@@ -192,10 +220,16 @@ def compute_backoff_seconds(
     now: float,
     attempt: int,
     max_backoff_seconds: float = DEFAULT_MAX_BACKOFF_SECONDS,
+    secondary: bool = False,
 ) -> float:
     """Compute bounded retry backoff from Retry-After, X-RateLimit-Reset, or exponential fallback."""
 
-    required = required_rate_limit_wait_seconds(rate_limit, now=now)
+    required = required_rate_limit_wait_seconds(
+        rate_limit,
+        now=now,
+        secondary=secondary,
+        attempt=attempt,
+    )
     delay = required if required is not None else float(2**attempt)
     return max(0.0, min(delay, max_backoff_seconds))
 
@@ -454,7 +488,15 @@ class GitHubAppClient:
                 )
 
             if is_rate_limit_response(raw_response.status, rate_limit, raw_response.body):
-                required_wait = required_rate_limit_wait_seconds(rate_limit, now=now_ts)
+                secondary_rl = is_secondary_rate_limit_response(
+                    raw_response.status, rate_limit, raw_response.body
+                )
+                required_wait = required_rate_limit_wait_seconds(
+                    rate_limit,
+                    now=now_ts,
+                    secondary=secondary_rl,
+                    attempt=rate_limit_attempt,
+                )
                 if required_wait is not None and required_wait > self._max_backoff_seconds:
                     effective_wait = self._record_rate_limit_deadline(required_wait)
                     # Honor server-provided rate-limit reset deadlines instead of sleeping a
@@ -471,6 +513,7 @@ class GitHubAppClient:
                     now=now_ts,
                     attempt=rate_limit_attempt,
                     max_backoff_seconds=self._max_backoff_seconds,
+                    secondary=secondary_rl,
                 )
                 if delay > 0:
                     self._record_rate_limit_deadline(delay)
