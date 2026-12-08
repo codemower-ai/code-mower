@@ -15,7 +15,7 @@ from .builder_lineage import (
     Authorities, Chain, ContractError, Episode, FIRST_EPISODE_KINDS, History, Identity,
     LINEAGE_MARKER, Target, lineage_control_comments, parse_markers, render, resolve,
 )
-from .context_store import ContextStore, strict_json
+from .context_store import ContextStore
 
 
 class ProducerRefusal(ContractError):
@@ -80,11 +80,26 @@ def selected_history(payload, *, selected):
     return History(selected)
 
 
-def decode_transport(raw):
-    """Strict JSON without normalizing null, duplicate keys or malformed ingress."""
+def decode_transport(raw, *, maximum_bytes=None):
+    """Strict JSON without normalizing null, duplicate keys or malformed ingress.
+
+    Decodes GitHub transport payloads under a bounded transport ceiling
+    (defaulting to ``GITHUB_COMMENT_RESPONSE_BYTES``, 8 MiB) rather than the
+    256 KiB local private-context state-file cap.
+    """
     if not isinstance(raw, str):
         raise ProducerRefusal("Transport must return JSON text.")
-    return strict_json('{"value":' + raw + '}')["value"]
+    from .audit_labeler_lib import (
+        CommentHistoryError,
+        GITHUB_COMMENT_RESPONSE_BYTES,
+        GitHubResponseTooLarge,
+        decode_github_response,
+    )
+    limit = GITHUB_COMMENT_RESPONSE_BYTES if maximum_bytes is None else maximum_bytes
+    try:
+        return decode_github_response(raw, maximum_bytes=limit)
+    except (CommentHistoryError, GitHubResponseTooLarge, UnicodeEncodeError) as exc:
+        raise ProducerRefusal(f"Transport JSON payload invalid or oversized: {exc}") from None
 
 
 def fetch_history(fetch_page, *, page_size=100, max_pages=8):
@@ -370,11 +385,8 @@ class GitHub:
         Exactly one pull request is requested. The response is ordered
         newest-created-first and creation order is that same monotone sequence,
         so the first entry already carries the maximum and no later entry could
-        exceed it. Asking for a full page instead would decide every creation
-        round on response size: ``_json`` passes the whole payload through
-        ``decode_transport``, which refuses beyond a fixed byte budget, and a
-        hundred complete pull request objects exceed that budget in any
-        long-lived repository -- refusing the round before the writer starts.
+        exceed it. Asking for a single entry also keeps the response minimal
+        and well inside the bounded GitHub transport byte budget.
         """
         raw = self._json(f"repos/{repo}/pulls?state=all&sort=created&direction=desc&per_page=1")
         if not isinstance(raw, list) or len(raw) > 1 or any(
