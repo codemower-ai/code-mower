@@ -41,6 +41,7 @@ class FakeAcpAgent:
         self.response_events: dict[int, tuple[threading.Event, dict[str, Any]]] = {}
         self.next_req_id = 100
         self.session_counter = 0
+        self.prompt_counter = 0
         self.transcript: dict[str, Any] = {
             "methods": [],
             "env_keys": sorted(os.environ.keys()),
@@ -378,6 +379,32 @@ class FakeAcpAgent:
             if self.cancel_event.wait(timeout=10.0):
                 self.send_result(req_id, {"stopReason": "cancelled"})
                 return
+            self.send_result(req_id, {"stopReason": "end_turn"})
+            return
+
+        if self.mode == "cancel_with_burst_then_clean":
+            self.prompt_counter += 1
+            if self.prompt_counter == 1:
+                for idx in range(8):
+                    self.send_update(
+                        session_id,
+                        {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"stale-{idx}|"},
+                        },
+                    )
+                if self.cancel_event.wait(timeout=10.0):
+                    self.send_result(req_id, {"stopReason": "cancelled"})
+                    return
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                return
+            self.send_update(
+                session_id,
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "fresh-turn"},
+                },
+            )
             self.send_result(req_id, {"stopReason": "end_turn"})
             return
 

@@ -665,6 +665,191 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_start_on_closed_client_raises_instead_of_returning_cached_negotiation(
+        self,
+    ) -> None:
+        client = AcpClient(_make_descriptor("valid"), self._binding("reviewer"))
+        negotiated = await client.start()
+        self.assertEqual(negotiated.protocol_version, ACP_PROTOCOL_VERSION)
+        await client.close()
+        with self.assertRaisesRegex(AcpTransportError, "already closed"):
+            await client.start()
+
+    async def test_cancel_and_quiesce_checks_done_task_outcome_before_declaring_quiescence(
+        self,
+    ) -> None:
+        client = AcpClient(
+            _make_descriptor("valid"),
+            self._binding("reviewer"),
+            limits=AcpClientLimits(cancel_timeout_s=1.0, kill_grace_s=0.2),
+        )
+        await client.start()
+        session_id = await client.new_session()
+        try:
+            # 1) Already-failed rpc_task must NOT declare quiescence and must force-kill.
+            async def _boom() -> dict[str, str]:
+                raise AcpTransportError("boom")
+
+            failed_task = asyncio.create_task(_boom())
+            await asyncio.gather(failed_task, return_exceptions=True)
+            assert client._transport is not None
+            with mock.patch.object(
+                client._transport, "force_kill_process_group", new_callable=mock.AsyncMock
+            ) as kill_mock:
+                quiesced, forced_kill = await client._cancel_and_quiesce(session_id, failed_task)
+                self.assertFalse(quiesced)
+                self.assertTrue(forced_kill)
+                kill_mock.assert_awaited_once()
+
+            # 2) Already-cancelled rpc_task must NOT declare quiescence and must force-kill.
+            cancelled_task = asyncio.create_task(asyncio.sleep(10.0))
+            cancelled_task.cancel()
+            await asyncio.gather(cancelled_task, return_exceptions=True)
+            with mock.patch.object(
+                client._transport, "force_kill_process_group", new_callable=mock.AsyncMock
+            ) as kill_mock:
+                quiesced, forced_kill = await client._cancel_and_quiesce(
+                    session_id, cancelled_task
+                )
+                self.assertFalse(quiesced)
+                self.assertTrue(forced_kill)
+                kill_mock.assert_awaited_once()
+
+            # 3) Already-succeeded rpc_task declares quiescence cleanly without force-kill.
+            async def _ok() -> dict[str, str]:
+                return {"stopReason": "cancelled"}
+
+            ok_task = asyncio.create_task(_ok())
+            await ok_task
+            with mock.patch.object(
+                client._transport, "force_kill_process_group", new_callable=mock.AsyncMock
+            ) as kill_mock:
+                quiesced, forced_kill = await client._cancel_and_quiesce(session_id, ok_task)
+                self.assertTrue(quiesced)
+                self.assertFalse(forced_kill)
+                kill_mock.assert_not_awaited()
+        finally:
+            await client.close()
+
+    async def test_retained_updates_are_bounded_while_streaming_continues(self) -> None:
+        with self.assertRaisesRegex(AcpConfigError, "max_retained_updates"):
+            AcpClientLimits(max_retained_updates=0)
+
+        limits = AcpClientLimits(
+            max_update_queue=64,
+            max_retained_updates=5,
+            run_timeout_s=10.0,
+        )
+        streamed_count = 0
+
+        def _on_update(_ev) -> None:
+            nonlocal streamed_count
+            streamed_count += 1
+
+        client = AcpClient(
+            _make_descriptor("flood_updates", update_count=20),
+            self._binding("reviewer"),
+            limits=limits,
+        )
+        result = await client.run_once("stream lots", on_update=_on_update)
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(streamed_count, 20)
+        self.assertEqual(len(result.updates), 5)
+        self.assertTrue(result.updates_truncated)
+        self.assertEqual(result.dropped_retained_updates, 15)
+
+    async def test_abandoned_updates_from_cancelled_turn_do_not_contaminate_next_prompt(
+        self,
+    ) -> None:
+        client = AcpClient(
+            _make_descriptor("cancel_with_burst_then_clean"),
+            self._binding("reviewer"),
+            limits=AcpClientLimits(cancel_timeout_s=2.0),
+        )
+        await client.start()
+        session_id = await client.new_session()
+        try:
+            cancel_event = asyncio.Event()
+            first_update_seen = asyncio.Event()
+
+            async def _slow_first_turn(_ev) -> None:
+                first_update_seen.set()
+                await asyncio.sleep(5.0)
+
+            async def _cancel_after_first() -> None:
+                await asyncio.wait_for(first_update_seen.wait(), timeout=2.0)
+                cancel_event.set()
+
+            canceller = asyncio.create_task(_cancel_after_first())
+            try:
+                with self.assertRaises(AcpCancelledError) as ctx:
+                    await client.prompt(
+                        session_id,
+                        "first cancelled turn",
+                        on_update=_slow_first_turn,
+                        cancel_event=cancel_event,
+                    )
+                self.assertTrue(ctx.exception.quiesced)
+            finally:
+                await canceller
+
+            # Subsequent prompt on the same session must see ONLY its own fresh output.
+            result = await client.prompt(session_id, "second clean turn")
+            self.assertEqual(result.stop_reason, "end_turn")
+            self.assertEqual(result.output_text, "fresh-turn")
+            self.assertEqual(len(result.updates), 1)
+        finally:
+            await client.close()
+
+    async def test_prompt_in_flight_guard_remains_held_until_cleanup_completes(self) -> None:
+        client = AcpClient(
+            _make_descriptor("cancel_quiesce"),
+            self._binding("reviewer"),
+            limits=AcpClientLimits(cancel_timeout_s=2.0),
+        )
+        await client.start()
+        session_id = await client.new_session()
+        try:
+            cancel_event = asyncio.Event()
+            seen_in_flight_during_cleanup: list[bool] = []
+            rejected_during_cleanup: list[bool] = []
+            update_started = asyncio.Event()
+
+            async def _consumer_with_cleanup(_ev) -> None:
+                update_started.set()
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.02)
+                    seen_in_flight_during_cleanup.append(client._prompt_in_flight)
+                    try:
+                        await client.prompt(session_id, "overlapping during cleanup")
+                    except AcpProtocolError:
+                        rejected_during_cleanup.append(True)
+                    raise
+
+            async def _trigger_cancel() -> None:
+                await asyncio.wait_for(update_started.wait(), timeout=2.0)
+                cancel_event.set()
+
+            canceller = asyncio.create_task(_trigger_cancel())
+            try:
+                with self.assertRaises(AcpCancelledError):
+                    await client.prompt(
+                        session_id,
+                        "first turn",
+                        on_update=_consumer_with_cleanup,
+                        cancel_event=cancel_event,
+                    )
+            finally:
+                await canceller
+
+            self.assertEqual(seen_in_flight_during_cleanup, [True])
+            self.assertEqual(rejected_during_cleanup, [True])
+            self.assertFalse(client._prompt_in_flight)
+        finally:
+            await client.close()
+
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
         for mode in ("malformed_json", "invalid_envelope"):
             with self.subTest(mode=mode):

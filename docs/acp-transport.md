@@ -57,13 +57,17 @@ newline-delimited JSON-RPC 2.0 over `stdio`:
   rejected unless explicitly authorized by the execution layer.
 - **Strict bounds and cleanup (`session/cancel`, `session/close`):** Enforces
   incremental `max_frame_bytes`, bounded `max_update_queue`, bounded
-  `max_stderr_bytes`, and startup/run/cancel/kill timeouts across both stdin
-  writes/drains and update-consumer draining. Cancellation sends
-  `session/cancel`, waits up to `cancel_timeout_s` for quiescence, and
-  escalates to full POSIX process-group termination (`SIGTERM` -> grace ->
-  `SIGKILL`) so no child or grandchild processes leak. Any interrupted builder
-  prompt or uncertain mutation (including mid-prompt disconnects, protocol
-  errors, timeouts, or non-quiesced cancellations) sets
+  `max_retained_updates` (retaining up to `max_retained_updates` updates in
+  `AcpPromptResult.updates` and setting `updates_truncated` /
+  `dropped_retained_updates` while continuing to stream to `on_update`),
+  bounded `max_stderr_bytes`, and startup/run/cancel/kill timeouts across both
+  stdin writes/drains and update-consumer draining. Abandoned queued updates
+  from cancelled or failed turns are cleared before releasing the prompt guard.
+  Cancellation sends `session/cancel`, waits up to `cancel_timeout_s` for
+  quiescence, and escalates to full POSIX process-group termination (`SIGTERM`
+  -> grace -> `SIGKILL`) so no child or grandchild processes leak. Any
+  interrupted builder prompt or uncertain mutation (including mid-prompt
+  disconnects, protocol errors, timeouts, or non-quiesced cancellations) sets
   `uncertain_mutation=True` and `reconciliation_required=True` so Code Mower
   reconciles state instead of blindly replaying.
 - **Runtime error vs. review verdict separation:** Every `AcpPromptResult` and

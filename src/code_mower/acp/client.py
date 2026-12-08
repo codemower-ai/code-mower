@@ -168,10 +168,10 @@ class AcpClient:
         """Spawn the configured ACP process and complete `initialize` negotiation."""
 
         async with self._start_lock:
-            if self._negotiated is not None:
-                return self._negotiated
             if self._closed:
                 raise AcpTransportError("ACP client is already closed")
+            if self._negotiated is not None:
+                return self._negotiated
 
             self._prepared_env = prepare_acp_environment(self.descriptor, self.binding)
             self._transport = JsonRpcStdioTransport(
@@ -379,65 +379,76 @@ class AcpClient:
             effective_timeout = float(timeout_s)
 
         self._prompt_in_flight = True
-        self._pause_trigger.clear()
-        self._pause_error = None
-        self._permission_events = []
-        self._observed_tool_activity = False
-        self._observed_approved_permission = False
-        self._queue_error = None
-        dropped_before = self._dropped_updates
-
-        collected: list[AcpUpdateEvent] = []
         consumer_stop = asyncio.Event()
-        consumer_error: list[BaseException] = []
-
-        async def _consume_updates() -> None:
-            try:
-                while True:
-                    if consumer_stop.is_set() and self._update_queue.empty():
-                        break
-                    try:
-                        event = await asyncio.wait_for(self._update_queue.get(), timeout=0.05)
-                    except TimeoutError:
-                        continue
-                    try:
-                        if event.session_id == session_id:
-                            collected.append(event)
-                            if on_update is not None:
-                                await _maybe_await(on_update(event))
-                    finally:
-                        self._update_queue.task_done()
-            except asyncio.CancelledError:
-                raise
-            except BaseException as exc:  # pragma: no cover - defensive
-                consumer_error.append(exc)
-
-        started_at = time.monotonic()
-        deadline = started_at + effective_timeout
-        consumer_task = asyncio.create_task(_consume_updates(), name="acp-update-consumer")
-        rpc_task = asyncio.create_task(
-            self._transport.send_request(
-                "session/prompt",
-                {"sessionId": session_id, "prompt": blocks},
-                # Allow prompt()'s asyncio.wait to own the primary run deadline so
-                # _cancel_and_quiesce can observe a cooperative cancelled response.
-                timeout_s=effective_timeout + self.limits.cancel_timeout_s + 5.0,
-                stage="prompt",
-            ),
-            name="acp-prompt-rpc",
-        )
-        pause_task = asyncio.create_task(self._pause_trigger.wait(), name="acp-pause-wait")
-        cancel_task = (
-            asyncio.create_task(cancel_event.wait(), name="acp-cancel-wait")
-            if cancel_event is not None
-            else None
-        )
-
-        wait_set: set[asyncio.Task[Any]] = {rpc_task, pause_task}
-        if cancel_task is not None:
-            wait_set.add(cancel_task)
+        consumer_task: asyncio.Task[None] | None = None
+        rpc_task: asyncio.Task[Any] | None = None
+        pause_task: asyncio.Task[bool] | None = None
+        cancel_task: asyncio.Task[bool] | None = None
 
         try:
+            self._clear_update_queue()
+            self._pause_trigger.clear()
+            self._pause_error = None
+            self._permission_events = []
+            self._observed_tool_activity = False
+            self._observed_approved_permission = False
+            self._queue_error = None
+            dropped_before = self._dropped_updates
+
+            collected: list[AcpUpdateEvent] = []
+            dropped_retained_updates = 0
+            consumer_error: list[BaseException] = []
+
+            async def _consume_updates() -> None:
+                nonlocal dropped_retained_updates
+                try:
+                    while True:
+                        if consumer_stop.is_set() and self._update_queue.empty():
+                            break
+                        try:
+                            event = await asyncio.wait_for(self._update_queue.get(), timeout=0.05)
+                        except TimeoutError:
+                            continue
+                        try:
+                            if event.session_id == session_id:
+                                if len(collected) < self.limits.max_retained_updates:
+                                    collected.append(event)
+                                else:
+                                    dropped_retained_updates += 1
+                                if on_update is not None:
+                                    await _maybe_await(on_update(event))
+                        finally:
+                            self._update_queue.task_done()
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:  # pragma: no cover - defensive
+                    consumer_error.append(exc)
+
+            started_at = time.monotonic()
+            deadline = started_at + effective_timeout
+            consumer_task = asyncio.create_task(_consume_updates(), name="acp-update-consumer")
+            rpc_task = asyncio.create_task(
+                self._transport.send_request(
+                    "session/prompt",
+                    {"sessionId": session_id, "prompt": blocks},
+                    # Allow prompt()'s asyncio.wait to own the primary run deadline so
+                    # _cancel_and_quiesce can observe a cooperative cancelled response.
+                    timeout_s=effective_timeout + self.limits.cancel_timeout_s + 5.0,
+                    stage="prompt",
+                ),
+                name="acp-prompt-rpc",
+            )
+            pause_task = asyncio.create_task(self._pause_trigger.wait(), name="acp-pause-wait")
+            cancel_task = (
+                asyncio.create_task(cancel_event.wait(), name="acp-cancel-wait")
+                if cancel_event is not None
+                else None
+            )
+
+            wait_set: set[asyncio.Task[Any]] = {rpc_task, pause_task}
+            if cancel_task is not None:
+                wait_set.add(cancel_task)
+
             done, _pending = await asyncio.wait(
                 wait_set,
                 timeout=effective_timeout,
@@ -602,6 +613,8 @@ class AcpClient:
                 stderr_excerpt=self._transport.stderr_excerpt,
                 stderr_truncated=self._transport.stderr_truncated,
                 elapsed_s=elapsed_s,
+                updates_truncated=dropped_retained_updates > 0,
+                dropped_retained_updates=dropped_retained_updates,
                 verdict=None,
             )
         except asyncio.CancelledError:
@@ -616,19 +629,27 @@ class AcpClient:
                 reconciliation_required=uncertain,
             ) from None
         finally:
-            self._prompt_in_flight = False
             consumer_stop.set()
-            for task in (pause_task, cancel_task):
+            for task in (pause_task, cancel_task, rpc_task, consumer_task):
                 if task is not None and not task.done():
                     task.cancel()
-            if not rpc_task.done():
-                rpc_task.cancel()
-            if not consumer_task.done():
-                consumer_task.cancel()
-            await asyncio.gather(
-                *(t for t in (pause_task, cancel_task, rpc_task, consumer_task) if t is not None),
-                return_exceptions=True,
-            )
+            active_tasks = [
+                t for t in (pause_task, cancel_task, rpc_task, consumer_task) if t is not None
+            ]
+            if active_tasks:
+                await asyncio.gather(*active_tasks, return_exceptions=True)
+            self._clear_update_queue()
+            self._prompt_in_flight = False
+
+    def _clear_update_queue(self) -> None:
+        """Drain abandoned queued updates so they cannot leak into later prompts."""
+
+        while True:
+            try:
+                self._update_queue.get_nowait()
+                self._update_queue.task_done()
+            except asyncio.QueueEmpty:
+                break
 
     def _mark_reconciliation_if_uncertain(self, exc: AcpError) -> None:
         """Mark failed in-flight mutation-capable prompts for reconciliation."""
@@ -669,7 +690,7 @@ class AcpClient:
         quiesced = False
         if rpc_task is not None and cancel_sent:
             if rpc_task.done():
-                quiesced = True
+                quiesced = not rpc_task.cancelled() and rpc_task.exception() is None
             else:
                 try:
                     await asyncio.wait_for(asyncio.shield(rpc_task), timeout=self.limits.cancel_timeout_s)
