@@ -214,6 +214,11 @@
     },
     {
       "kind": "doc",
+      "source": "docs/phase-0b-interop-matrix.md",
+      "target": "docs/phase-0b-interop-matrix.md"
+    },
+    {
+      "kind": "doc",
       "source": "docs/planning-work-orders.md",
       "target": "docs/planning-work-orders.md"
     },

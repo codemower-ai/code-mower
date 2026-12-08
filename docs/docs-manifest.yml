@@ -160,6 +160,8 @@ documents:
   status: supporting
 - path: docs/participant-qualification.md
   status: supporting
+- path: docs/phase-0b-interop-matrix.md
+  status: supporting
 - path: docs/planning-work-orders.md
   status: supporting
 - path: docs/post-v08-effectiveness-assessment.md
