@@ -5687,8 +5687,11 @@ class CliServerAndPackagingTests(unittest.TestCase):
         self.assertEqual(rec_flag.client.token_provider.config.app_slug, "my-custom-app")
         self.assertEqual(rec_flag.client.status_creator_login, "my-custom-app[bot]")
 
-        # 2. Invalid app_slug (whitespace or illegal chars) exits cleanly with code 2.
+        # 2. Active profile REQUIRES --app-slug / CODE_MOWER_GITHUB_APP_SLUG (exit code 2 when
+        #    omitted), while shadow profile leaves it optional; invalid slugs also exit code 2.
         for bad_argv, bad_env in (
+            (["reconcile", "--once", "--profile", "active"], base_env),
+            (["serve", "--profile", "active"], base_env),
             (["reconcile", "--once", "--app-slug", "bad slug"], base_env),
             (["reconcile", "--once", "--app-slug", "evil/app"], base_env),
             (["serve"], {**base_env, github_app_cli.ENV_APP_SLUG: "bad slug"}),
@@ -5698,6 +5701,13 @@ class CliServerAndPackagingTests(unittest.TestCase):
                 rc = github_app_cli.main(bad_argv, env=bad_env)
             self.assertEqual(rc, 2)
             self.assertIn("error:", err_buf.getvalue().lower())
+
+        # Shadow profile works without app_slug; active profile succeeds with app_slug.
+        self.assertIsNone(github_app_cli.build_config_from_env(env=base_env).app_slug)
+        active_cfg = github_app_cli.build_config_from_env(
+            env=base_env, profile_name="active", app_slug="code-mower-gate"
+        )
+        self.assertEqual(active_cfg.app_slug, "code-mower-gate")
 
         # 3. Cross-restart scheduled reconcile --once with app_slug configured publishes ONCE on
         #    run 1 and skips unchanged (zero duplicate POSTs) on fresh-process run 2!

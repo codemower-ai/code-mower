@@ -65,7 +65,7 @@ Subscribe the GitHub App webhook to these events (subscribe to `workflow_run` on
 | Variable | Required | Description |
 | --- | --- | --- |
 | `CODE_MOWER_GITHUB_APP_ID` | Yes | Numeric GitHub App ID |
-| `CODE_MOWER_GITHUB_APP_SLUG` | Recommended for `active` | GitHub App URL slug (or pass `--app-slug`, e.g. `code-mower-gate`); derives `<app-slug>[bot]` for cross-restart commit-status idempotence so scheduled `reconcile --once` runs skip unchanged `code-mower/gate` statuses |
+| `CODE_MOWER_GITHUB_APP_SLUG` | For `active` | Required for `active` deployments (optional/unused in `shadow`); GitHub App URL slug (or pass `--app-slug`, e.g. `code-mower-gate`) used to derive `<app-slug>[bot]` for cross-restart commit-status idempotence so scheduled `reconcile --once` runs skip unchanged `code-mower/gate` statuses |
 | `CODE_MOWER_GITHUB_APP_INSTALLATION_ID` | Yes | Numeric Installation ID |
 | `CODE_MOWER_GITHUB_APP_PRIVATE_KEY` or `CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE` | Yes | RSA PEM private key content (secret env) or mounted file path |
 | `CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST` | Yes | Comma-separated `owner/repo` list (empty fails closed) |
@@ -111,6 +111,7 @@ docker run --rm --read-only \
 # Resident webhook + polling server (portable across Cloud Run, Fly.io, ECS, K8s, Docker):
 docker run --rm --read-only -p 8080:8080 \
   -e CODE_MOWER_GITHUB_APP_ID="$APP_ID" \
+  -e CODE_MOWER_GITHUB_APP_SLUG="$APP_SLUG" \
   -e CODE_MOWER_GITHUB_APP_INSTALLATION_ID="$INSTALL_ID" \
   -e CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST="owner/repo" \
   -e CODE_MOWER_GITHUB_APP_PROFILE="active" \

@@ -191,7 +191,7 @@ def build_config_from_env(
     )
     resolved_app_slug = app_slug if app_slug is not None else source.get(ENV_APP_SLUG)
 
-    return GitHubAppConfig(
+    config = GitHubAppConfig(
         app_id=resolved_app_id,
         installation_id=resolved_install_id,
         private_key_pem=private_key_pem,
@@ -202,6 +202,12 @@ def build_config_from_env(
         allow_actions_read=resolved_actions_read,
         app_slug=resolved_app_slug,
     )
+    if config.profile.mutations_enabled and not config.app_slug:
+        raise GitHubAppAuthError(
+            f"missing GitHub App slug for active profile; set {ENV_APP_SLUG} or pass "
+            "--app-slug for cross-restart commit-status idempotence"
+        )
+    return config
 
 
 def _utc_iso(ts: float) -> str:
