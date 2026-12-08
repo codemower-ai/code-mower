@@ -2469,7 +2469,22 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         structured_findings = (
             None
             if private_context_active
-            else (parsed.structured_findings or None)
+            else (
+                tuple(
+                    {
+                        **item,
+                        "finding_id": item.get("finding_id")
+                        or code_mower_decisions.stable_finding_id(
+                            "codex",
+                            _one_line(str(item.get("title") or ""), MAX_FINDING_TITLE_CHARS),
+                            _one_line(str(item.get("file") or ""), MAX_FINDING_FILE_CHARS),
+                        ),
+                    }
+                    for item in parsed.structured_findings
+                    if isinstance(item, dict)
+                )
+                or None
+            )
         )
         artifact_path = write_audit_verdict_artifact(
             lane_id="codex-audit",

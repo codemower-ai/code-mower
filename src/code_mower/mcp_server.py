@@ -218,7 +218,7 @@ def _read_contained_json_file(path: Path, *, resolved_root: Path) -> dict[str, A
             "PATH_CONTAINMENT",
             "verdict artifact escapes configured root",
         )
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:

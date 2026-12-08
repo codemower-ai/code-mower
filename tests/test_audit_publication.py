@@ -2080,6 +2080,25 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             )
             self.assertFalse(pub.read_publication_include_structured_findings(cfg_cap_false))
 
+            # Duplicate include_structured_findings keys or duplicate publication blocks fail closed.
+            cfg_dup_key = Path(tmp) / "dup_key.yml"
+            cfg_dup_key.write_text(
+                "version: 1\npublication:\n  include_structured_findings: true\n  include_structured_findings: false\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(pub.Refused):
+                pub.read_publication_include_structured_findings(cfg_dup_key)
+
+            cfg_dup_block = Path(tmp) / "dup_block.yml"
+            cfg_dup_block.write_text(
+                "version: 1\npublication:\n  include_structured_findings: true\n"
+                "audit:\n  max_diff_bytes: 180000\n"
+                "publication:\n  include_structured_findings: false\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(pub.Refused):
+                pub.read_publication_include_structured_findings(cfg_dup_block)
+
             cfg_nested = Path(tmp) / "nested.yml"
             cfg_nested.write_text(
                 "version: 1\npublication:\n  other:\n    include_structured_findings: true\n",
@@ -2423,9 +2442,15 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
         pub.validate_findings(
             [{"finding_id": "F1", "severity": "P2", "file": "b/handler.py", "line": 5, "title": cleaned}]
         )
-        # Stable hashed finding IDs remain accepted, while secret-shaped IDs are replaced.
+        # Stable hashed finding IDs (20-char digest from decisions.stable_finding_id) remain
+        # accepted end-to-end, while secret-shaped IDs are replaced.
+        from code_mower.decisions import stable_finding_id
+        from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact
+
+        expected_claude_id = stable_finding_id("claude", "Second valid title", "b/handler.py")
+        self.assertRegex(expected_claude_id, r"^claude:[0-9a-f]{20}$")
         pub.validate_findings(
-            [{"finding_id": "claude:0123456789ab", "severity": "P1", "file": "a/billing.py", "line": 10, "title": "ok"}]
+            [{"finding_id": expected_claude_id, "severity": "P1", "file": "b/handler.py", "line": 10, "title": "ok"}]
         )
         sanitized, _ = pub.extract_sanitized_findings(
             {
@@ -2438,7 +2463,7 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
                         "title": "Valid title",
                     },
                     {
-                        "finding_id": "claude:deadbeef1234",
+                        "finding_id": expected_claude_id,
                         "severity": "P2",
                         "file": "b/handler.py",
                         "line": 20,
@@ -2448,7 +2473,35 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             }
         )
         self.assertEqual(sanitized[0]["finding_id"], "F1")
-        self.assertEqual(sanitized[1]["finding_id"], "claude:deadbeef1234")
+        self.assertEqual(sanitized[1]["finding_id"], expected_claude_id)
+
+        # write_audit_verdict_artifact computes stable <lane>:<hex> IDs matching decisions.py.
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"CODE_MOWER_VERDICT_ARTIFACT_DIR": tmp}):
+                saved = write_audit_verdict_artifact(
+                    lane_id="codex-audit",
+                    repo=REPO,
+                    pr_number=42,
+                    head_sha_start=HEAD,
+                    head_sha_end=HEAD,
+                    verdict="BLOCKED",
+                    trailer=pub.trailer(artifact("codex", verdict="BLOCKED")),
+                    comment_body="## Codex audit (merge-authority lane)\n\n",
+                    findings=[
+                        {
+                            "severity": "P1",
+                            "file": "b/handler.py",
+                            "line": 20,
+                            "title": "Second valid title",
+                        }
+                    ],
+                )
+            assert saved is not None
+            stored = json.loads(saved.read_text(encoding="utf-8"))
+            expected_codex_id = stable_finding_id("codex", "Second valid title", "b/handler.py")
+            self.assertEqual(stored["findings"][0]["finding_id"], expected_codex_id)
+            extracted, _ = pub.extract_sanitized_findings(stored)
+            self.assertEqual(extracted[0]["finding_id"], expected_codex_id)
 
     def test_claude_blocked_artifact_recovers_findings_even_when_findings_field_empty_or_strings(self):
         from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact

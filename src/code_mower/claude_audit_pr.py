@@ -1815,7 +1815,19 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             None
             if private_context_active
             else (
-                tuple(item for item in parsed.findings if isinstance(item, dict))
+                tuple(
+                    {
+                        **item,
+                        "finding_id": item.get("finding_id")
+                        or code_mower_decisions.stable_finding_id(
+                            "claude",
+                            _one_line(str(item.get("title") or ""), MAX_FINDING_TITLE_CHARS),
+                            _one_line(str(item.get("file") or ""), MAX_FINDING_FILE_CHARS),
+                        ),
+                    }
+                    for item in parsed.findings
+                    if isinstance(item, dict)
+                )
                 or None
             )
         )

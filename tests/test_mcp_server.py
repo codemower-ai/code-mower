@@ -385,6 +385,16 @@ class AuditVerdictGetLookupTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "PATH_CONTAINMENT")
             self.assertNotIn(str(outside), ctx.exception.public_message)
 
+            # 5. Non-regular FIFO (named pipe) inside head directory fails immediately without blocking.
+            if hasattr(os, "mkfifo"):
+                root4 = base / "verdicts4"
+                fifo_dir = root4 / "owner__private-repo" / "pr-42" / HEAD[:16]
+                fifo_dir.mkdir(parents=True)
+                os.mkfifo(fifo_dir / "20261001T100000Z-claude-audit-pass.json")
+                with self.assertRaises(mcp_server.VerdictLookupError) as ctx:
+                    mcp_server.audit_verdict_get(REPO, 42, HEAD, "claude", cache_root=root4)
+                self.assertEqual(ctx.exception.code, "PATH_CONTAINMENT")
+
 
 class McpProtocolAndCliTests(unittest.TestCase):
     def test_tools_list_exposes_only_read_only_audit_verdict_get_and_blocks_mutations(self) -> None:

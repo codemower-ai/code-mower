@@ -34,7 +34,7 @@ MAX_METADATA_COMMENT_BYTES = 4096
 MAX_CONFIG_BYTES = 128 * 1024
 MAX_EVENT_BYTES = 128 * 1024
 MAX_FINDINGS = 10
-MAX_FINDING_ID_CHARS = 32
+MAX_FINDING_ID_CHARS = 48
 MAX_FINDING_FILE_CHARS = 160
 MAX_FINDING_TITLE_CHARS = 140
 MAX_FINDING_LINE = 1_000_000
@@ -66,7 +66,7 @@ MARKER = "<!-- CODE_MOWER_AUDIT_PUBLICATION: "
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RECEIPT = re.compile(r"Local audit pr=([1-9][0-9]*) comment=([1-9][0-9]*) digest=([0-9a-f]{64})")
-FINDING_ID_RE = re.compile(r"^(?:F[1-9][0-9]{0,3}|[a-z][a-z0-9-]{0,15}:[0-9a-f]{6,16})$")
+FINDING_ID_RE = re.compile(r"^(?:F[1-9][0-9]{0,3}|[a-z][a-z0-9-]{0,19}:[0-9a-f]{6,24})$")
 SAFE_RELATIVE_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 FINDING_LINE_RE = re.compile(
     r"^\s*-\s*\[(?P<severity>P[0-3])\]\s*(?P<title>.*?)\s*(?:--|—)\s*`?"
@@ -471,6 +471,9 @@ def read_publication_include_structured_findings(config_path):
         raise Refused("invalid publication config") from None
     in_publication = False
     publication_indent = None
+    publication_blocks = 0
+    seen_flag = False
+    flag_value = False
     for raw_line in text.splitlines():
         line = _strip_yaml_comment(raw_line).rstrip()
         if not line.strip():
@@ -479,7 +482,16 @@ def read_publication_include_structured_findings(config_path):
         stripped = line.strip()
         if indent == 0:
             if stripped == "publication:":
+                publication_blocks += 1
+                require(publication_blocks == 1, "invalid publication config")
                 in_publication = True
+                publication_indent = None
+            elif stripped.startswith("publication:"):
+                publication_blocks += 1
+                require(publication_blocks == 1, "invalid publication config")
+                rest = stripped.split(":", 1)[1].strip()
+                require(rest in {"{}", "null", "~"}, "invalid publication config")
+                in_publication = False
                 publication_indent = None
             else:
                 in_publication = False
@@ -492,13 +504,16 @@ def read_publication_include_structured_findings(config_path):
                 continue
             key, val = stripped.split(":", 1)
             if key.strip() == "include_structured_findings":
+                require(not seen_flag, "invalid publication config")
                 val_text = val.strip()
                 if val_text in {"true", "True"}:
-                    return True
-                if val_text in {"false", "False"}:
-                    return False
-                raise Refused("invalid publication config")
-    return False
+                    flag_value = True
+                elif val_text in {"false", "False"}:
+                    flag_value = False
+                else:
+                    raise Refused("invalid publication config")
+                seen_flag = True
+    return flag_value
 
 
 def resolve_include_structured_findings(env, *, include_structured_findings=None):
