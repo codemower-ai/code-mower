@@ -80,6 +80,7 @@ from . import migration as code_mower_migration
 from . import muse_cli_audit_pr
 from . import next_steps as code_mower_next_steps
 from . import package as code_mower_package
+from . import preflight as code_mower_preflight
 from . import productivity_report as code_mower_productivity_report
 from . import prompts as code_mower_prompts
 from . import release_qualify as code_mower_release_qualify
@@ -485,6 +486,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "next-steps": "Print the recommended next actions after setup.",
     "package": "Build or inspect package extraction artifacts.",
     "plan": "Create local issue-derived planning artifacts.",
+    "preflight": "Run local cross-vendor pre-flight audit (non-merge-authority).",
     "project-context": "Create editable local project-context doctrine docs.",
     "prompts": "Inspect prompt/lens customization artifacts.",
     "productivity": "Report local throughput, reviewer quality, spend, and merge outcomes.",
@@ -641,6 +643,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "next-steps": code_mower_next_steps.main,
     "package": _package_main,
     "plan": code_mower_work_orders.plan_main,
+    "preflight": code_mower_preflight.main,
     "project-context": code_mower_work_orders.project_context_main,
     "prompts": code_mower_prompts.main,
     "productivity": code_mower_productivity_report.main,

@@ -235,6 +235,18 @@ code-mower mcp audit-verdict-get --repo OWNER/REPO --pr 123 --head-sha <40-char-
   full review prose (`comment_body`), raw transcripts, local filesystem paths, environment variables,
   and tokens are omitted. Context-bound artifacts are refused so they remain on the authorized context path.
 
+### Local pre-flight adversarial audit (`code-mower preflight`)
+
+Before pushing a branch to GitHub, coding agents and operators can run a local cross-vendor pre-flight audit against `git diff origin/main...HEAD`:
+
+```bash
+code-mower preflight --base origin/main --builder antigravity --lane auto --json
+```
+
+- **Pre-flight only / non-merge-authority:** Every text and JSON run displays `PRE-FLIGHT ONLY — NOT MERGE AUTHORITY (does not satisfy code-mower/gate)` and sets `"merge_authority": false`. Local pre-flight never posts to GitHub and never satisfies `code-mower/gate`.
+- **Strict author-exclusion:** Active builder vendor is resolved from `--builder`, `CODE_MOWER_BUILDER`, or tip-commit `CODE_MOWER_BUILDER:<vendor>` trailers (normalized through canonical provider aliases). Requesting a reviewer lane from the same vendor family (e.g., `codex`/`openai` running `--lane codex`, or `claude`/`anthropic` running `--lane claude`) or leaving the builder unknown fails closed with exit code `2`.
+- **Sanitized output & exit codes:** `--json` emits bounded, sanitized findings (`finding_id`, `severity`, `file`, `line`, `title`) validated with the `#1165` redaction rules (omitting raw diffs, prose, host paths, and secrets) plus advisory PR-size stats (`files`, `insertions`, `deletions`, `diff_bytes`). Exits `0` on pass, `1` when any finding meets `--fail-on` (`p2` default, or `p1`/`p0`), and `2` on configuration, author-exclusion, git, or runner invocation errors.
+
 The publisher runs immutable default-branch code on GitHub's hosted runner and
 never checks out a PR. It creates a neutral reservation, rechecks the head,
 posts the existing lane trailer and `CODE_MOWER_AUDIT_RUN`, then checks the head
