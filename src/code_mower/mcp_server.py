@@ -337,14 +337,22 @@ def audit_verdict_get(
     if not head_dir.is_dir():
         raise VerdictLookupError("PATH_CONTAINMENT", "invalid head cache directory")
 
+    lane_tokens = tuple(f"-{_safe_artifact_slug(lane_id)}-" for lane_id in accepted_lane_ids)
     try:
-        entries = sorted(
+        all_json_entries = sorted(
             (entry for entry in head_dir.iterdir() if entry.name.endswith(".json")),
             key=lambda p: p.name,
             reverse=True,
-        )[:MAX_SCAN_FILES]
+        )
     except OSError:
         raise VerdictLookupError("INVALID_ARTIFACT", "unable to list verdict cache directory") from None
+
+    lane_entries = [
+        entry
+        for entry in all_json_entries
+        if any(token in entry.name for token in lane_tokens)
+    ]
+    entries = (lane_entries if lane_entries else all_json_entries)[:MAX_SCAN_FILES]
 
     best_key: tuple[float, str] | None = None
     best_payload: dict[str, Any] | None = None

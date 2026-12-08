@@ -66,7 +66,7 @@ MARKER = "<!-- CODE_MOWER_AUDIT_PUBLICATION: "
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RECEIPT = re.compile(r"Local audit pr=([1-9][0-9]*) comment=([1-9][0-9]*) digest=([0-9a-f]{64})")
-FINDING_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+FINDING_ID_RE = re.compile(r"^(?:F[1-9][0-9]{0,3}|[a-z][a-z0-9-]{0,15}:[0-9a-f]{6,16})$")
 SAFE_RELATIVE_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 FINDING_LINE_RE = re.compile(
     r"^\s*-\s*\[(?P<severity>P[0-3])\]\s*(?P<title>.*?)\s*(?:--|—)\s*`?"
@@ -357,6 +357,7 @@ def extract_sanitized_findings(artifact):
         raw_id = item.get("finding_id")
         if (
             isinstance(raw_id, str)
+            and not contains_unsafe_finding_text(raw_id)
             and FINDING_ID_RE.fullmatch(raw_id)
             and raw_id not in seen_ids
         ):
@@ -402,7 +403,11 @@ def validate_findings(findings):
         title = item["title"]
         require(
             isinstance(finding_id, str)
-            and FINDING_ID_RE.fullmatch(finding_id)
+            and not contains_unsafe_finding_text(finding_id),
+            "unsafe finding payload",
+        )
+        require(
+            FINDING_ID_RE.fullmatch(finding_id) is not None
             and finding_id not in seen_ids,
             "invalid publication findings",
         )
@@ -488,9 +493,9 @@ def read_publication_include_structured_findings(config_path):
             key, val = stripped.split(":", 1)
             if key.strip() == "include_structured_findings":
                 val_text = val.strip()
-                if val_text == "true":
+                if val_text in {"true", "True"}:
                     return True
-                if val_text == "false":
+                if val_text in {"false", "False"}:
                     return False
                 raise Refused("invalid publication config")
     return False

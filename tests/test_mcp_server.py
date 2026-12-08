@@ -243,6 +243,51 @@ class AuditVerdictGetLookupTests(unittest.TestCase):
             self.assertEqual(res["findings"][0]["file"], "src/auth.py")
             self.assertEqual(res["findings"][0]["line"], 19)
 
+    def test_filters_candidates_by_lane_before_scan_cap_and_sanitizes_finding_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "verdicts"
+            root.mkdir()
+            secret_id = "AKIA1234567890ABCDEF"
+            claude_path = _write_fixture_artifact(
+                root,
+                lane_id="claude-audit",
+                verdict="BLOCKED",
+                findings=[
+                    {
+                        "finding_id": secret_id,
+                        "severity": "P1",
+                        "file": "src/target.py",
+                        "line": 11,
+                        "title": "Older claude finding must not be starved",
+                    }
+                ],
+            )
+            head_dir = claude_path.parent
+            # Rename claude artifact to an older timestamp and flood with > MAX_SCAN_FILES newer codex artifacts.
+            older_claude = head_dir / "20260101T000000Z-claude-audit-blocked.json"
+            claude_data = json.loads(claude_path.read_text(encoding="utf-8"))
+            claude_data["created_at"] = "2026-01-01T00:00:00Z"
+            older_claude.write_text(json.dumps(claude_data), encoding="utf-8")
+            claude_path.unlink()
+
+            codex_template = dict(
+                claude_data,
+                lane_id="codex-audit",
+                verdict="PASS",
+                trailer="<!-- CODEX_AUDIT_STATE: codex-audit-done -->",
+                findings=[],
+            )
+            for idx in range(mcp_server.MAX_SCAN_FILES + 15):
+                name = f"20261201T{idx:06d}Z-codex-audit-pass.json"
+                (head_dir / name).write_text(json.dumps(codex_template), encoding="utf-8")
+
+            res = mcp_server.audit_verdict_get(REPO, 42, HEAD, "claude", cache_root=root)
+            self.assertTrue(res["found"])
+            self.assertEqual(res["lane"], "claude")
+            self.assertEqual(res["verdict"], "BLOCKED")
+            self.assertEqual(res["findings"][0]["finding_id"], "F1")
+            self.assertNotIn(secret_id, json.dumps(res))
+
     def test_invalid_inputs_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "verdicts"

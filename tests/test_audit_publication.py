@@ -2066,6 +2066,20 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             )
             self.assertTrue(pub.read_publication_include_structured_findings(cfg_true))
 
+            cfg_cap_true = Path(tmp) / "cap_true.yml"
+            cfg_cap_true.write_text(
+                "version: 1\npublication:\n  include_structured_findings: True\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(pub.read_publication_include_structured_findings(cfg_cap_true))
+
+            cfg_cap_false = Path(tmp) / "cap_false.yml"
+            cfg_cap_false.write_text(
+                "version: 1\npublication:\n  include_structured_findings: False\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(pub.read_publication_include_structured_findings(cfg_cap_false))
+
             cfg_nested = Path(tmp) / "nested.yml"
             cfg_nested.write_text(
                 "version: 1\npublication:\n  other:\n    include_structured_findings: true\n",
@@ -2360,6 +2374,11 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ping @octocat about issue"}],
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ping @org/security-team"}],
             [{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "<https://evil.example>"}],
+            # Secret-shaped or arbitrary finding_id values must be rejected.
+            [{"finding_id": "AKIA1234567890ABCDEF", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "sk-proj-1234567890abcdef12", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ok"}],
+            [{"finding_id": "secret_value_leak", "severity": "P1", "file": "src/a.py", "line": 1, "title": "ok"}],
             # Structural / count violations
             [
                 {"finding_id": f"F{i}", "severity": "P2", "file": "src/a.py", "line": i, "title": "ok"}
@@ -2404,6 +2423,32 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
         pub.validate_findings(
             [{"finding_id": "F1", "severity": "P2", "file": "b/handler.py", "line": 5, "title": cleaned}]
         )
+        # Stable hashed finding IDs remain accepted, while secret-shaped IDs are replaced.
+        pub.validate_findings(
+            [{"finding_id": "claude:0123456789ab", "severity": "P1", "file": "a/billing.py", "line": 10, "title": "ok"}]
+        )
+        sanitized, _ = pub.extract_sanitized_findings(
+            {
+                "findings": [
+                    {
+                        "finding_id": "AKIA1234567890ABCDEF",
+                        "severity": "P1",
+                        "file": "a/billing.py",
+                        "line": 10,
+                        "title": "Valid title",
+                    },
+                    {
+                        "finding_id": "claude:deadbeef1234",
+                        "severity": "P2",
+                        "file": "b/handler.py",
+                        "line": 20,
+                        "title": "Second valid title",
+                    },
+                ]
+            }
+        )
+        self.assertEqual(sanitized[0]["finding_id"], "F1")
+        self.assertEqual(sanitized[1]["finding_id"], "claude:deadbeef1234")
 
     def test_claude_blocked_artifact_recovers_findings_even_when_findings_field_empty_or_strings(self):
         from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact
