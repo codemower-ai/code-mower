@@ -52,7 +52,10 @@ def _resolve_repo_checkout(
             candidate = Path(configured_path).expanduser()
             if candidate.is_dir():
                 candidate_slug = detect_repo_slug(candidate)
-                if not candidate_slug or candidate_slug.casefold() == slug.casefold():
+                if candidate_slug:
+                    if candidate_slug.casefold() == slug.casefold():
+                        return candidate
+                elif repo_source != "explicit":
                     return candidate
 
     if repo_root is None:

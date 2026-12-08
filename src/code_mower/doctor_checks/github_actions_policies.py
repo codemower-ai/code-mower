@@ -781,6 +781,15 @@ def check_pull_request_target_policy(
                 }
             )
             continue
+        if not _policy_has_inline_definition(full_policy):
+            incomplete_policy_checks.append(
+                {
+                    "id": summary.get("id"),
+                    "endpoint": endpoint,
+                    "reason": "incomplete_policy_definition",
+                }
+            )
+            continue
         active_policies.append(full_policy)
 
     (

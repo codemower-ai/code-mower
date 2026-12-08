@@ -841,6 +841,56 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
         self.assertIn("could not inspect 1 active GitHub Actions policy", check.message)
         self.assertEqual(len(check.detail["incomplete_policy_checks"]), 1)
 
+    def test_incomplete_200_policy_detail_warns_instead_of_passing(self) -> None:
+        summary_list = {
+            "total_count": 2,
+            "policies": [
+                _full_active_policy(policy_id=26284),
+                {
+                    "id": 99998,
+                    "name": "Org policy with incomplete detail response",
+                    "target": "actions",
+                    "enforcement": "active",
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            _write_standard_prt_workflows(repo_root)
+            with (
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                    return_value=(summary_list, {"returncode": 0}),
+                ),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_json",
+                    return_value=(
+                        {"id": 99998, "name": "Org policy", "enforcement": "active"},
+                        {"returncode": 0},
+                    ),
+                ),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        self.assertEqual(check.status, "warn")
+        self.assertIn("could not inspect 1 active GitHub Actions policy", check.message)
+        self.assertEqual(
+            check.detail["incomplete_policy_checks"],
+            [
+                {
+                    "id": 99998,
+                    "endpoint": "repos/owner/repo/actions/policies/99998",
+                    "reason": "incomplete_policy_definition",
+                }
+            ],
+        )
+
     def test_truncated_policy_listing_warns_instead_of_pass_or_fail(self) -> None:
         page_item = _full_active_policy(policy_id=26284)
         with tempfile.TemporaryDirectory() as tmp:
@@ -1066,6 +1116,68 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
                     repo_root=repo_root,
                     repo_source="explicit",
                     checkout_repo_slug="owner/current",
+                )
+
+        policy_checks = [
+            check
+            for check in checks
+            if check.name == "github.actions.pull_request_target_policy"
+        ]
+        self.assertEqual(len(policy_checks), 1)
+        self.assertEqual(policy_checks[0].status, "skip")
+        self.assertEqual(policy_checks[0].detail["reason"], "no_local_checkout")
+        api_mock.assert_not_called()
+
+    def test_explicit_repo_target_rejects_unverified_inherited_local_path_env(self) -> None:
+        dummy_pass = DoctorCheck(name="github.dummy", status=STATUS_PASS, message="ok")
+        metadata = GitHubRepoMetadata(
+            slug="other/repo",
+            is_private=False,
+            default_branch="main",
+            payload={"private": False, "default_branch": "main", "permissions": {"admin": True}},
+        )
+        metadata_check = DoctorCheck(
+            name="github.repo.metadata",
+            status=STATUS_PASS,
+            message="other/repo is reachable (public repository)",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            inherited_dir = Path(tmp)
+            _write_standard_prt_workflows(inherited_dir)
+            with (
+                mock.patch.dict(os.environ, {"INHERITED_REPO_PATH": str(inherited_dir)}),
+                mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+                mock.patch("code_mower.doctor_checks.github.detect_repo_slug", return_value=""),
+                mock.patch(
+                    "code_mower.doctor_checks.github.check_repo_metadata",
+                    return_value=(metadata_check, metadata),
+                ),
+                mock.patch("code_mower.doctor_checks.github.check_repo_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_actions_permissions", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_recent_actions_billing_blocks", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github._check_actions_cost_sample", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_branch_protection", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_recent_pr_diff_median", return_value=dummy_pass),
+                mock.patch("code_mower.doctor_checks.github.check_human_automation_token", return_value=dummy_pass),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                ) as api_mock,
+            ):
+                checks = check_github_setup(
+                    config={
+                        "repositories": [
+                            {
+                                "slug": "other/repo",
+                                "default_branch": "main",
+                                "local_path_env": "INHERITED_REPO_PATH",
+                            }
+                        ]
+                    },
+                    lanes=[],
+                    http_timeout=5,
+                    repo_root=inherited_dir,
+                    repo_source="explicit",
+                    checkout_repo_slug="",
                 )
 
         policy_checks = [
