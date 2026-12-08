@@ -1751,9 +1751,13 @@ class Reconciler:
         """Resolve ALL live open peer PRs sharing ``head_sha`` and evaluate each freshly.
 
         Uses ``GET /repos/{owner}/{repo}/commits/{head_sha}/pulls`` (O(1) live-fresh
-        lookup requiring only ``pull_requests: read``) so peer discovery never
-        re-scans the full repository PR inventory, then fetches and revalidates
-        every matching open peer PR live via ``get_pull_request``. Returns
+        lookup requiring only ``pull_requests: read``) for normal unmerged feature
+        commits. If GitHub returns any merged/closed PR or omits ``primary_pr_number``
+        (which GitHub's ``/commits/{sha}/pulls`` endpoint does for commits already on
+        the default branch), falls back to the authoritative open-PR inventory via
+        ``_fetch_authoritative_open_pulls()`` so open PRs targeting release or
+        maintenance branches are never omitted. Every discovered peer PR is fetched
+        and revalidated live via ``get_pull_request``. Returns
         ``(peer_verdicts, incomplete_reasons)`` where any non-empty
         ``incomplete_reasons`` signals callers MUST withhold ``success`` (fail closed).
         """
@@ -1766,20 +1770,60 @@ class Reconciler:
         except (GitHubAPIError, GitHubAppAuthError) as exc:
             return [], [f"peer_discovery: {_transient_error_label(exc)}"]
 
-        peer_nums: list[int] = []
+        peer_nums_set: set[int] = set()
+        has_non_open_or_merged = False
+        primary_seen_open = False
         for pr in associated_pulls:
             pr_num = pr.get("number")
             if type(pr_num) is not int or pr_num <= 0:
                 continue
-            if str(pr.get("state") or "").lower() != "open":
+            pr_state = str(pr.get("state") or "").lower()
+            if pr_state != "open" or bool(pr.get("merged_at")):
+                has_non_open_or_merged = True
                 continue
             pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
-            if pr_num != primary_pr_number and pr_head == target_sha:
-                peer_nums.append(pr_num)
+            if pr_head == target_sha:
+                if pr_num == primary_pr_number:
+                    primary_seen_open = True
+                else:
+                    peer_nums_set.add(pr_num)
+
+        with self._get_repo_inventory_lock(slug):
+            cached_entry = self._open_pulls_cache.get(slug)
+            if cached_entry is not None:
+                for pr in cached_entry[1]:
+                    pr_num = pr.get("number")
+                    if type(pr_num) is not int or pr_num <= 0 or pr_num == primary_pr_number:
+                        continue
+                    if str(pr.get("state") or "").lower() != "open":
+                        continue
+                    pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
+                    if pr_head == target_sha:
+                        peer_nums_set.add(pr_num)
+
+        if has_non_open_or_merged or not primary_seen_open:
+            try:
+                live_pulls, _, _ = self._fetch_authoritative_open_pulls(
+                    slug,
+                    include_pr_number=primary_pr_number,
+                )
+            except _FATAL_AUTH_ERRORS:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError) as exc:
+                return [], [f"peer_discovery: {_transient_error_label(exc)}"]
+            for pr in live_pulls:
+                pr_num = pr.get("number")
+                if type(pr_num) is not int or pr_num <= 0 or pr_num == primary_pr_number:
+                    continue
+                if str(pr.get("state") or "").lower() != "open":
+                    continue
+                pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
+                if pr_head == target_sha:
+                    peer_nums_set.add(pr_num)
 
         peer_verdicts: list[GateVerdict] = []
         incomplete_peers: list[str] = []
-        for peer_num in sorted(set(peer_nums)):
+        for peer_num in sorted(peer_nums_set):
             try:
                 peer_pr = self._client.get_pull_request(slug, peer_num)
             except _FATAL_AUTH_ERRORS:

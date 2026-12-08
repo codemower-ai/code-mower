@@ -4987,6 +4987,122 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(by_pr[10].verdict.state, "failure")
         self.assertEqual(server.statuses[("acme/widget", pr10_sha)][0]["state"], "failure")
 
+    def test_default_branch_commit_falls_back_to_authoritative_open_pulls_for_release_branch_peers(
+        self,
+    ) -> None:
+        # Scenario 1: Commit SHA_A is already merged to main via PR #10, so GitHub's
+        # GET /commits/{SHA_A}/pulls returns ONLY the merged PR #10 while open PRs #20
+        # (targeting release/1.7, passable) and #21 (targeting release/1.6, blocked) share SHA_A.
+        # Reconciler MUST detect the merged/missing primary PR, fall back to authoritative
+        # open-PR inventory, discover peer PR #21, and publish 'failure' (never stale 'success')!
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr(
+            "acme/widget",
+            20,
+            head_sha=SHA_A,
+            labels=("builder:codex",),
+            base_ref="release/1.7",
+        )
+        server.set_pr(
+            "acme/widget",
+            21,
+            head_sha=SHA_A,
+            labels=("builder:codex", "claude-audit-blocked"),
+            base_ref="release/1.6",
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 3020,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        merged_pr_only = [
+            {
+                "number": 10,
+                "state": "closed",
+                "merged_at": "2026-12-07T00:00:00Z",
+                "head": {"sha": SHA_A, "ref": "feat/original"},
+                "base": {"ref": "main"},
+            }
+        ]
+        fallback_calls = {"n": 0}
+        orig_list_open = reconciler.client.list_open_pulls
+
+        def count_fallback(repo: str, **kw: Any) -> Any:
+            fallback_calls["n"] += 1
+            return orig_list_open(repo, **kw)
+
+        reconciler.client.list_open_pulls = count_fallback  # type: ignore[method-assign]
+        reconciler.client.list_pulls_for_commit = lambda repo, sha, **kw: list(merged_pr_only)  # type: ignore[method-assign]
+
+        res_20 = reconciler.reconcile_pr("acme/widget", 20, source="poll")
+        self.assertEqual(fallback_calls["n"], 1)
+        self.assertEqual(res_20.status, "published")
+        self.assertEqual(res_20.verdict.state, "failure")
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "failure")
+
+        # Scenario 2: Commit SHA_B was pushed directly to main (GET /commits/{SHA_B}/pulls
+        # returns [] omitting open release-branch PRs #30 and draft peer #31).
+        # Reconciler detects primary PR #30 is missing, falls back to authoritative open-PR
+        # inventory, discovers draft peer #31, and publishes 'pending'!
+        server2 = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server2.set_pr(
+            "acme/widget",
+            30,
+            head_sha=SHA_B,
+            labels=("builder:codex",),
+            base_ref="release/1.7",
+        )
+        server2.set_pr(
+            "acme/widget",
+            31,
+            head_sha=SHA_B,
+            labels=("builder:codex",),
+            draft=True,
+            base_ref="release/1.6",
+        )
+        server2.set_checks(
+            "acme/widget",
+            SHA_B,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 3030,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_B,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        rec2 = self._make_reconciler(
+            server2,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        rec2.client.list_pulls_for_commit = lambda repo, sha, **kw: []  # type: ignore[method-assign]
+        res_30 = rec2.reconcile_pr("acme/widget", 30, source="poll")
+        self.assertEqual(res_30.status, "published")
+        self.assertEqual(res_30.verdict.state, "pending")
+        self.assertEqual(server2.statuses[("acme/widget", SHA_B)][0]["state"], "pending")
+
     def test_primary_evaluation_api_error_invalidates_stale_gate_success_to_pending(self) -> None:
         # 1. Active profile: PR #95 already has a passing 'code-mower/gate: success' standing on
         #    SHA_A. When a subsequent primary evaluation hits a non-auth HTTP 500 while fetching
