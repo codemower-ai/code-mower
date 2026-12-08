@@ -60,16 +60,22 @@ newline-delimited JSON-RPC 2.0 over `stdio`:
   `max_retained_updates` (retaining up to `max_retained_updates` updates in
   `AcpPromptResult.updates` and setting `updates_truncated` /
   `dropped_retained_updates` while continuing to stream to `on_update`),
-  bounded `max_stderr_bytes`, and startup/run/cancel/kill timeouts across both
-  stdin writes/drains and update-consumer draining. Abandoned queued updates
-  from cancelled or failed turns are cleared before releasing the prompt guard.
-  Cancellation sends `session/cancel`, waits up to `cancel_timeout_s` for
-  quiescence, and escalates to full POSIX process-group termination (`SIGTERM`
-  -> grace -> `SIGKILL`) so no child or grandchild processes leak. Any
-  interrupted builder prompt or uncertain mutation (including mid-prompt
-  disconnects, protocol errors, timeouts, or non-quiesced cancellations) sets
-  `uncertain_mutation=True` and `reconciliation_required=True` so Code Mower
-  reconciles state instead of blindly replaying.
+  bounded `max_retained_permission_events` (retaining up to
+  `max_retained_permission_events` entries in
+  `AcpPromptResult.permission_events` and setting
+  `permission_events_truncated` / `dropped_permission_events`), bounded
+  `max_stderr_bytes`, and startup/run/cancel/kill timeouts across stdin
+  writes/drains and update-consumer draining (honoring `cancel_event` during
+  update draining as well). Outstanding agent callbacks and abandoned queued
+  updates from cancelled or failed turns are settled/cleared before releasing
+  the prompt guard. Cancellation sends `session/cancel`, waits up to
+  `cancel_timeout_s` for quiescence, and escalates to full POSIX process-group
+  termination (`SIGTERM` -> grace -> `SIGKILL`) so no child or grandchild
+  processes leak. Any interrupted builder prompt or uncertain mutation
+  (including mid-prompt disconnects, protocol errors, timeouts, or
+  non-quiesced cancellations) sets `uncertain_mutation=True` and
+  `reconciliation_required=True` so Code Mower reconciles state instead of
+  blindly replaying.
 - **Runtime error vs. review verdict separation:** Every `AcpPromptResult` and
   every `AcpError.to_runtime_record()` sets `verdict=None`. Downstream runners
   (`#1116`–`#1118`) validate structured output and provenance separately before

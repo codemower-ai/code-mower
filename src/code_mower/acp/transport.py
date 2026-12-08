@@ -588,6 +588,16 @@ class JsonRpcStdioTransport:
             return
         await asyncio.wait(tasks, timeout=timeout_s)
 
+    async def cancel_inflight_callbacks(self) -> None:
+        """Cancel and await all outstanding agent-to-client callback tasks."""
+
+        tasks = list(self._callback_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def force_kill_process_group(self) -> None:
         """Terminate the entire child process group (SIGTERM -> grace -> SIGKILL)."""
 

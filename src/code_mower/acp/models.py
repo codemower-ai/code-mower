@@ -25,6 +25,7 @@ DEFAULT_KILL_GRACE_S = 2.0
 DEFAULT_MAX_CONCURRENT_CALLBACKS = 16
 DEFAULT_MAX_PENDING_CALLBACKS = 32
 DEFAULT_MAX_RETAINED_UPDATES = 1000
+DEFAULT_MAX_RETAINED_PERMISSION_EVENTS = 1000
 
 VALID_ROLES = frozenset({"builder", "reviewer"})
 VALID_QUEUE_OVERFLOW_POLICIES = frozenset({"fail", "drop_oldest"})
@@ -139,6 +140,7 @@ class AcpClientLimits:
     max_concurrent_callbacks: int = DEFAULT_MAX_CONCURRENT_CALLBACKS
     max_pending_callbacks: int = DEFAULT_MAX_PENDING_CALLBACKS
     max_retained_updates: int = DEFAULT_MAX_RETAINED_UPDATES
+    max_retained_permission_events: int = DEFAULT_MAX_RETAINED_PERMISSION_EVENTS
     queue_overflow_policy: str = "fail"
 
     def __post_init__(self) -> None:
@@ -149,6 +151,7 @@ class AcpClientLimits:
             "max_concurrent_callbacks",
             "max_pending_callbacks",
             "max_retained_updates",
+            "max_retained_permission_events",
         ):
             value = getattr(self, attr)
             if type(value) is not int or value <= 0:
@@ -435,4 +438,6 @@ class AcpPromptResult:
     elapsed_s: float
     updates_truncated: bool = False
     dropped_retained_updates: int = 0
+    permission_events_truncated: bool = False
+    dropped_permission_events: int = 0
     verdict: None = None

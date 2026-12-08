@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 import inspect
 import math
 import time
@@ -96,6 +97,21 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
+@dataclass
+class _PromptTurnState:
+    """Isolated per-turn mutable state so stale callbacks cannot leak across turns."""
+
+    session_id: str
+    pause_trigger: asyncio.Event = field(default_factory=asyncio.Event)
+    pause_error: AcpPermissionPausedError | None = None
+    permission_events: list[dict[str, Any]] = field(default_factory=list)
+    dropped_permission_events: int = 0
+    observed_tool_activity: bool = False
+    observed_approved_permission: bool = False
+    queue_error: AcpError | None = None
+    active: bool = True
+
+
 class AcpClient:
     """Reusable ACP v1 stdio client for Code Mower builders and reviewers.
 
@@ -138,13 +154,7 @@ class AcpClient:
         )
         self._update_seq = 0
         self._dropped_updates = 0
-        self._queue_error: AcpError | None = None
-
-        self._pause_trigger = asyncio.Event()
-        self._pause_error: AcpPermissionPausedError | None = None
-        self._permission_events: list[dict[str, Any]] = []
-        self._observed_tool_activity = False
-        self._observed_approved_permission = False
+        self._active_turn: _PromptTurnState | None = None
         self._start_lock = asyncio.Lock()
         self._prompt_in_flight = False
         self._closed = False
@@ -379,6 +389,8 @@ class AcpClient:
             effective_timeout = float(timeout_s)
 
         self._prompt_in_flight = True
+        turn = _PromptTurnState(session_id=session_id)
+        self._active_turn = turn
         consumer_stop = asyncio.Event()
         consumer_task: asyncio.Task[None] | None = None
         rpc_task: asyncio.Task[Any] | None = None
@@ -387,12 +399,6 @@ class AcpClient:
 
         try:
             self._clear_update_queue()
-            self._pause_trigger.clear()
-            self._pause_error = None
-            self._permission_events = []
-            self._observed_tool_activity = False
-            self._observed_approved_permission = False
-            self._queue_error = None
             dropped_before = self._dropped_updates
 
             collected: list[AcpUpdateEvent] = []
@@ -438,7 +444,7 @@ class AcpClient:
                 ),
                 name="acp-prompt-rpc",
             )
-            pause_task = asyncio.create_task(self._pause_trigger.wait(), name="acp-pause-wait")
+            pause_task = asyncio.create_task(turn.pause_trigger.wait(), name="acp-pause-wait")
             cancel_task = (
                 asyncio.create_task(cancel_event.wait(), name="acp-cancel-wait")
                 if cancel_event is not None
@@ -455,10 +461,10 @@ class AcpClient:
                 return_when=asyncio.FIRST_COMPLETED,
             )
 
-            if pause_task in done and self._pause_error is not None:
+            if pause_task in done and turn.pause_error is not None:
                 quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
-                uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
-                paused = self._pause_error
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
+                paused = turn.pause_error
                 raise AcpPermissionPausedError(
                     str(paused),
                     session_id=paused.session_id,
@@ -473,7 +479,7 @@ class AcpClient:
 
             if cancel_task is not None and cancel_task in done:
                 quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
-                uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
                 raise AcpCancelledError(
                     "ACP prompt cancelled"
                     + (
@@ -490,7 +496,7 @@ class AcpClient:
 
             if rpc_task not in done:
                 quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
-                uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
                 raise AcpTimeoutError(
                     f"ACP session/prompt timed out after {effective_timeout}s",
                     stage="prompt",
@@ -508,11 +514,11 @@ class AcpClient:
                     auth_methods=self._negotiated.auth_methods,
                     rpc_code=exc.rpc_code,
                 )
-                self._mark_reconciliation_if_uncertain(auth_err)
+                self._mark_reconciliation_if_uncertain(turn, auth_err)
                 raise auth_err from exc
             except AcpTimeoutError as exc:
                 quiesced, forced_kill = await self._cancel_and_quiesce(session_id, None)
-                uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
                 raise AcpTimeoutError(
                     str(exc),
                     stage="prompt",
@@ -522,12 +528,12 @@ class AcpClient:
                     reconciliation_required=uncertain,
                 ) from exc
             except AcpError as exc:
-                self._mark_reconciliation_if_uncertain(exc)
+                self._mark_reconciliation_if_uncertain(turn, exc)
                 raise
 
-            if self._pause_error is not None:
-                paused = self._pause_error
-                uncertain = self._compute_uncertain_mutation(quiesced=True)
+            if turn.pause_error is not None:
+                paused = turn.pause_error
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=True)
                 raise AcpPermissionPausedError(
                     str(paused),
                     session_id=paused.session_id,
@@ -542,12 +548,29 @@ class AcpClient:
 
             consumer_stop.set()
             remaining_drain = max(0.0, deadline - time.monotonic())
-            try:
-                await asyncio.wait_for(consumer_task, timeout=remaining_drain)
-            except TimeoutError as exc:
+            drain_wait: set[asyncio.Task[Any]] = {consumer_task}
+            if cancel_task is not None:
+                drain_wait.add(cancel_task)
+            drain_done, _drain_pending = await asyncio.wait(
+                drain_wait,
+                timeout=remaining_drain,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task is not None and cancel_task in drain_done:
+                consumer_task.cancel()
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=True)
+                raise AcpCancelledError(
+                    "ACP prompt cancelled while draining streamed updates",
+                    session_id=session_id,
+                    quiesced=True,
+                    forced_kill=False,
+                    uncertain_mutation=uncertain,
+                    reconciliation_required=uncertain,
+                )
+            if consumer_task not in drain_done:
                 consumer_task.cancel()
                 quiesced, forced_kill = await self._cancel_and_quiesce(session_id, None)
-                uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+                uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
                 raise AcpTimeoutError(
                     f"ACP update consumer exceeded run deadline ({effective_timeout}s)",
                     stage="prompt",
@@ -559,26 +582,26 @@ class AcpClient:
                     },
                     uncertain_mutation=uncertain,
                     reconciliation_required=uncertain,
-                ) from exc
+                )
 
-            if self._queue_error is not None:
-                self._mark_reconciliation_if_uncertain(self._queue_error)
-                raise self._queue_error
+            if turn.queue_error is not None:
+                self._mark_reconciliation_if_uncertain(turn, turn.queue_error)
+                raise turn.queue_error
             if consumer_error:
                 err = AcpTransportError(
                     f"ACP update consumer callback failed: {consumer_error[0]}"
                 )
-                self._mark_reconciliation_if_uncertain(err)
+                self._mark_reconciliation_if_uncertain(turn, err)
                 raise err from consumer_error[0]
 
             if not isinstance(response, Mapping):
                 err = AcpProtocolError("ACP session/prompt response must be a JSON object")
-                self._mark_reconciliation_if_uncertain(err)
+                self._mark_reconciliation_if_uncertain(turn, err)
                 raise err
             stop_reason = response.get("stopReason")
             if not isinstance(stop_reason, str) or not stop_reason.strip():
                 err = AcpProtocolError("ACP session/prompt response missing stopReason")
-                self._mark_reconciliation_if_uncertain(err)
+                self._mark_reconciliation_if_uncertain(turn, err)
                 raise err
             stop_reason = stop_reason.strip()
 
@@ -595,7 +618,7 @@ class AcpClient:
                 output_text=output_text,
                 updates=tuple(collected),
                 dropped_updates=self._dropped_updates - dropped_before,
-                permission_events=tuple(self._permission_events),
+                permission_events=tuple(turn.permission_events),
                 negotiated=self._negotiated,
                 binding_summary=self.binding.summary(),
                 provenance={
@@ -615,11 +638,13 @@ class AcpClient:
                 elapsed_s=elapsed_s,
                 updates_truncated=dropped_retained_updates > 0,
                 dropped_retained_updates=dropped_retained_updates,
+                permission_events_truncated=turn.dropped_permission_events > 0,
+                dropped_permission_events=turn.dropped_permission_events,
                 verdict=None,
             )
         except asyncio.CancelledError:
             quiesced, forced_kill = await self._cancel_and_quiesce(session_id, rpc_task)
-            uncertain = self._compute_uncertain_mutation(quiesced=quiesced)
+            uncertain = self._compute_uncertain_mutation(turn, quiesced=quiesced)
             raise AcpCancelledError(
                 "ACP prompt task cancelled externally",
                 session_id=session_id,
@@ -629,6 +654,7 @@ class AcpClient:
                 reconciliation_required=uncertain,
             ) from None
         finally:
+            turn.active = False
             consumer_stop.set()
             for task in (pause_task, cancel_task, rpc_task, consumer_task):
                 if task is not None and not task.done():
@@ -638,7 +664,11 @@ class AcpClient:
             ]
             if active_tasks:
                 await asyncio.gather(*active_tasks, return_exceptions=True)
+            if self._transport is not None:
+                await self._transport.cancel_inflight_callbacks()
             self._clear_update_queue()
+            if self._active_turn is turn:
+                self._active_turn = None
             self._prompt_in_flight = False
 
     def _clear_update_queue(self) -> None:
@@ -651,23 +681,32 @@ class AcpClient:
             except asyncio.QueueEmpty:
                 break
 
-    def _mark_reconciliation_if_uncertain(self, exc: AcpError) -> None:
+    def _mark_reconciliation_if_uncertain(
+        self,
+        turn: _PromptTurnState,
+        exc: AcpError,
+    ) -> None:
         """Mark failed in-flight mutation-capable prompts for reconciliation."""
 
         if (
             self.binding.role == "builder"
-            or self._observed_approved_permission
-            or self._observed_tool_activity
+            or turn.observed_approved_permission
+            or turn.observed_tool_activity
         ):
             exc.uncertain_mutation = True
             exc.reconciliation_required = True
 
-    def _compute_uncertain_mutation(self, *, quiesced: bool) -> bool:
+    def _compute_uncertain_mutation(
+        self,
+        turn: _PromptTurnState,
+        *,
+        quiesced: bool,
+    ) -> bool:
         return bool(
             self.binding.role == "builder"
             or not quiesced
-            or self._observed_approved_permission
-            or self._observed_tool_activity
+            or turn.observed_approved_permission
+            or turn.observed_tool_activity
         )
 
     async def _cancel_and_quiesce(
@@ -712,8 +751,9 @@ class AcpClient:
         raw_update = params.get("update")
         update_payload = dict(raw_update) if isinstance(raw_update, Mapping) else {}
         kind = str(update_payload.get("sessionUpdate") or "unknown")
-        if kind in {"tool_call", "tool_call_update"}:
-            self._observed_tool_activity = True
+        turn = self._active_turn
+        if kind in {"tool_call", "tool_call_update"} and turn is not None and turn.active:
+            turn.observed_tool_activity = True
         self._update_seq += 1
         event = AcpUpdateEvent(
             sequence=self._update_seq,
@@ -741,7 +781,8 @@ class AcpClient:
                     code="acp_update_queue_overflow",
                     detail={"max_update_queue": self.limits.max_update_queue},
                 )
-                self._queue_error = err
+                if turn is not None and turn.active:
+                    turn.queue_error = err
                 raise err from None
 
     async def _handle_agent_request(
@@ -768,6 +809,7 @@ class AcpClient:
         return dict(result)
 
     async def _handle_permission_request(self, params: dict[str, Any]) -> dict[str, Any]:
+        turn = self._active_turn
         session_id = str(params.get("sessionId") or "")
         raw_tool_call = params.get("toolCall")
         tool_call = dict(raw_tool_call) if isinstance(raw_tool_call, Mapping) else {}
@@ -795,6 +837,9 @@ class AcpClient:
                 f"permission policy callback raised error: {exc}"
             )
 
+        if turn is None or not turn.active:
+            return {"outcome": {"outcome": "cancelled"}}
+
         event_record = {
             "session_id": session_id,
             "tool_call_id": str(tool_call.get("toolCallId") or ""),
@@ -805,22 +850,25 @@ class AcpClient:
             "reason": decision.reason,
             "requires_owner_action": decision.requires_owner_action,
         }
-        self._permission_events.append(event_record)
+        if len(turn.permission_events) < self.limits.max_retained_permission_events:
+            turn.permission_events.append(event_record)
+        else:
+            turn.dropped_permission_events += 1
 
         if decision.action == "approve":
             matched = find_option_by_id(options, decision.option_id)
             if matched is None:
                 # Fail closed: never authorize an optionId not offered by the agent.
-                self._pause_error = AcpPermissionPausedError(
+                turn.pause_error = AcpPermissionPausedError(
                     f"Permission policy approved unknown optionId {decision.option_id!r}; failing closed",
                     session_id=session_id,
                     tool_call=tool_call,
                     options=options,
                     reason="invalid_option_id",
                 )
-                self._pause_trigger.set()
+                turn.pause_trigger.set()
                 return {"outcome": {"outcome": "cancelled"}}
-            self._observed_approved_permission = True
+            turn.observed_approved_permission = True
             return {
                 "outcome": {
                     "outcome": "selected",
@@ -845,14 +893,14 @@ class AcpClient:
 
         # pause_for_owner: respond cancelled on the wire so the agent cannot proceed,
         # and signal prompt() to cancel/quiesce and surface AcpPermissionPausedError.
-        self._pause_error = AcpPermissionPausedError(
+        turn.pause_error = AcpPermissionPausedError(
             decision.reason or "ACP permission request paused for owner action",
             session_id=session_id,
             tool_call=tool_call,
             options=options,
             reason=decision.reason,
         )
-        self._pause_trigger.set()
+        turn.pause_trigger.set()
         return {"outcome": {"outcome": "cancelled"}}
 
     async def run_once(

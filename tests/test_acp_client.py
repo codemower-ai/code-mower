@@ -850,6 +850,122 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_outstanding_callbacks_are_settled_before_releasing_prompt_guard(self) -> None:
+        callback_started = asyncio.Event()
+        in_flight_during_cb_cancel: list[bool] = []
+        callback_cancelled = False
+
+        async def _hanging_policy(_req: AcpPermissionRequest) -> AcpPermissionDecision:
+            nonlocal callback_cancelled
+            callback_started.set()
+            try:
+                await asyncio.sleep(10.0)
+                return AcpPermissionDecision.deny()
+            except asyncio.CancelledError:
+                callback_cancelled = True
+                await asyncio.sleep(0.02)
+                in_flight_during_cb_cancel.append(client._prompt_in_flight)
+                raise
+
+        client = AcpClient(
+            _make_descriptor("interleaved_permission"),
+            self._binding("reviewer"),
+            limits=AcpClientLimits(cancel_timeout_s=0.15, kill_grace_s=0.2),
+            permission_policy=_hanging_policy,
+        )
+        await client.start()
+        session_id = await client.new_session()
+        cancel_event = asyncio.Event()
+        try:
+            async def _cancel_once_callback_starts() -> None:
+                await asyncio.wait_for(callback_started.wait(), timeout=2.0)
+                cancel_event.set()
+
+            canceller = asyncio.create_task(_cancel_once_callback_starts())
+            try:
+                with self.assertRaises(AcpCancelledError):
+                    await client.prompt(session_id, "review", cancel_event=cancel_event)
+            finally:
+                await canceller
+
+            self.assertTrue(callback_cancelled)
+            self.assertEqual(in_flight_during_cb_cancel, [True])
+            assert client._transport is not None
+            self.assertEqual(len(client._transport._callback_tasks), 0)
+            self.assertFalse(client._prompt_in_flight)
+            self.assertIsNone(client._active_turn)
+        finally:
+            await client.close()
+
+    async def test_cancellation_is_honored_while_draining_streamed_updates(self) -> None:
+        for role, expected_uncertain in (("reviewer", False), ("builder", True)):
+            with self.subTest(role=role):
+                limits = AcpClientLimits(run_timeout_s=10.0, cancel_timeout_s=1.0)
+                client = AcpClient(
+                    _make_descriptor("flood_updates", update_count=10),
+                    self._binding(role),
+                    limits=limits,
+                )
+                cancel_event = asyncio.Event()
+                first_update_entered = asyncio.Event()
+
+                async def _slow_drain(
+                    _ev,
+                    entered: asyncio.Event = first_update_entered,
+                ) -> None:
+                    entered.set()
+                    await asyncio.sleep(2.0)
+
+                async def _cancel_during_drain(
+                    entered: asyncio.Event = first_update_entered,
+                    evt: asyncio.Event = cancel_event,
+                ) -> None:
+                    await asyncio.wait_for(entered.wait(), timeout=2.0)
+                    # Allow the fast RPC response to arrive so prompt() enters the drain phase.
+                    await asyncio.sleep(0.1)
+                    evt.set()
+
+                canceller = asyncio.create_task(_cancel_during_drain())
+                started = time.monotonic()
+                try:
+                    with self.assertRaises(AcpCancelledError) as ctx:
+                        await client.run_once(
+                            "drain cancel",
+                            on_update=_slow_drain,
+                            cancel_event=cancel_event,
+                        )
+                finally:
+                    await canceller
+
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 2.0)
+                self.assertTrue(ctx.exception.quiesced)
+                self.assertFalse(ctx.exception.forced_kill)
+                self.assertEqual(ctx.exception.uncertain_mutation, expected_uncertain)
+                self.assertEqual(ctx.exception.reconciliation_required, expected_uncertain)
+
+    async def test_retained_permission_event_history_is_bounded(self) -> None:
+        with self.assertRaisesRegex(AcpConfigError, "max_retained_permission_events"):
+            AcpClientLimits(max_retained_permission_events=0)
+
+        limits = AcpClientLimits(
+            max_concurrent_callbacks=6,
+            max_pending_callbacks=10,
+            max_retained_permission_events=2,
+            run_timeout_s=10.0,
+        )
+        client = AcpClient(
+            _make_descriptor("burst_callbacks"),
+            self._binding("reviewer"),
+            limits=limits,
+            permission_policy=reviewer_deny_all_policy,
+        )
+        result = await client.run_once("burst permissions")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(len(result.permission_events), 2)
+        self.assertTrue(result.permission_events_truncated)
+        self.assertEqual(result.dropped_permission_events, 4)
+
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
         for mode in ("malformed_json", "invalid_envelope"):
             with self.subTest(mode=mode):
