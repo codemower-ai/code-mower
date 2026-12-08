@@ -140,6 +140,13 @@ class FakeAcpAgent:
                 "mcpCapabilities": {"http": False, "sse": False},
                 "sessionCapabilities": {"close": {}},
             }
+        if self.mode == "malformed_boolean_caps":
+            return {
+                "loadSession": {},
+                "promptCapabilities": {"embeddedContext": {}, "image": {}},
+                "mcpCapabilities": {"http": {}, "sse": 1},
+                "sessionCapabilities": {"close": {}, "fork": {}},
+            }
         return {
             "loadSession": False,
             "promptCapabilities": {"embeddedContext": True, "image": True},

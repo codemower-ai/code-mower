@@ -40,6 +40,7 @@ from code_mower.acp import (  # noqa: E402
     NegotiatedCapabilities,
     acp_sdk_info,
     build_role_permission_policy,
+    capability_is_supported,
     reviewer_deny_all_policy,
     run_acp_prompt,
     validate_with_sdk_schema,
@@ -318,6 +319,67 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("mcp.http", str(ctx.exception))
         self.assertIn("prompt.image", str(ctx.exception))
         self.assertIsNone(ctx.exception.to_runtime_record()["verdict"])
+
+    async def test_boolean_capabilities_reject_mapping_and_non_bool_values(self) -> None:
+        malformed_caps = {
+            "loadSession": {},
+            "promptCapabilities": {"image": {}, "audio": 1, "embeddedContext": "true"},
+            "mcpCapabilities": {"http": {}, "sse": {}},
+            "fs": {"readTextFile": {}, "writeTextFile": {}},
+            "terminal": {},
+            "sessionCapabilities": {
+                "close": {},
+                "fork": {},
+                "list": True,
+                "resume": {"enabled": False},
+            },
+        }
+        for bool_cap in (
+            "loadSession",
+            "load_session",
+            "prompt.image",
+            "promptCapabilities.image",
+            "prompt.audio",
+            "prompt.embedded_context",
+            "promptCapabilities.embeddedContext",
+            "mcp.http",
+            "mcp.sse",
+            "fs.readTextFile",
+            "fs.read_text_file",
+            "fs.writeTextFile",
+            "terminal",
+        ):
+            with self.subTest(bool_cap=bool_cap):
+                self.assertFalse(capability_is_supported(malformed_caps, bool_cap))
+
+        # Declared object-valued session capabilities accept mappings and reject booleans/disabled objects.
+        self.assertTrue(capability_is_supported(malformed_caps, "session.close"))
+        self.assertTrue(capability_is_supported(malformed_caps, "session.fork"))
+        self.assertFalse(capability_is_supported(malformed_caps, "session.list"))
+        self.assertFalse(capability_is_supported(malformed_caps, "session.resume"))
+
+        # End-to-end negotiation must fail closed when agent sends mappings for boolean capabilities.
+        descriptor_fail = _make_descriptor(
+            "malformed_boolean_caps",
+            required_capabilities=("loadSession", "prompt.image"),
+            optional_capabilities=("session.fork",),
+        )
+        client_fail = AcpClient(descriptor_fail, self._binding("reviewer"))
+        with self.assertRaises(AcpUnsupportedCapabilityError) as ctx:
+            await client_fail.run_once("hi")
+        self.assertEqual(ctx.exception.missing_capabilities, ("loadSession", "prompt.image"))
+
+        # Object-valued session capabilities still succeed end-to-end.
+        descriptor_ok = _make_descriptor(
+            "malformed_boolean_caps",
+            required_capabilities=("session.close", "session.fork"),
+            optional_capabilities=("loadSession", "prompt.image"),
+        )
+        client_ok = AcpClient(descriptor_ok, self._binding("reviewer"))
+        result = await client_ok.run_once("hi")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(result.negotiated.absent_optional, ("loadSession", "prompt.image"))
+        self.assertTrue(result.negotiated.supports_session_close)
 
     async def test_interleaved_updates_and_permission_approve_non_blocking(self) -> None:
         transcript = self.root / "perm_approve.json"

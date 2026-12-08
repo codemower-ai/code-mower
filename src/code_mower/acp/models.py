@@ -47,11 +47,41 @@ CAPABILITY_PATH_ALIASES: dict[str, tuple[str, ...]] = {
     "prompt.embeddedContext": ("promptCapabilities", "embeddedContext"),
     "mcp.http": ("mcpCapabilities", "http"),
     "mcp.sse": ("mcpCapabilities", "sse"),
+    "fs.read_text_file": ("fs", "readTextFile"),
+    "fs.readTextFile": ("fs", "readTextFile"),
+    "fs.write_text_file": ("fs", "writeTextFile"),
+    "fs.writeTextFile": ("fs", "writeTextFile"),
+    "terminal": ("terminal",),
     "session.close": ("sessionCapabilities", "close"),
     "session.list": ("sessionCapabilities", "list"),
     "session.fork": ("sessionCapabilities", "fork"),
     "session.resume": ("sessionCapabilities", "resume"),
 }
+
+# ACP v1 capabilities whose declared schema type is strictly boolean.
+BOOLEAN_CAPABILITY_PATHS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("loadSession",),
+        ("promptCapabilities", "image"),
+        ("promptCapabilities", "audio"),
+        ("promptCapabilities", "embeddedContext"),
+        ("mcpCapabilities", "http"),
+        ("mcpCapabilities", "sse"),
+        ("fs", "readTextFile"),
+        ("fs", "writeTextFile"),
+        ("terminal",),
+    }
+)
+
+# ACP v1 capabilities whose declared schema type is strictly a JSON object.
+OBJECT_CAPABILITY_PATHS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("sessionCapabilities", "close"),
+        ("sessionCapabilities", "list"),
+        ("sessionCapabilities", "fork"),
+        ("sessionCapabilities", "resume"),
+    }
+)
 
 
 def default_client_capabilities() -> dict[str, Any]:
@@ -125,6 +155,15 @@ def capability_is_supported(
                 current = current[camel]
             else:
                 return False
+    normalized_path = tuple(_snake_to_camel(segment) for segment in path)
+    if normalized_path in BOOLEAN_CAPABILITY_PATHS:
+        return current is True
+    if normalized_path in OBJECT_CAPABILITY_PATHS:
+        if not isinstance(current, Mapping):
+            return False
+        if current.get("supported") is False or current.get("enabled") is False:
+            return False
+        return True
     if isinstance(current, bool):
         return current
     if isinstance(current, Mapping):
