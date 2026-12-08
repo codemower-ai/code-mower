@@ -172,6 +172,19 @@ class FakeAcpAgent:
         if self.mode == "error_non_str_message":
             self.send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": 123}})
             return
+        if self.mode == "nonstandard_json_nan":
+            self.send_raw(f'{{"jsonrpc":"2.0","id":{json.dumps(req_id)},"result":{{"score":NaN}}}}\n')
+            return
+        if self.mode == "nonstandard_json_infinity":
+            self.send_raw(
+                f'{{"jsonrpc":"2.0","id":{json.dumps(req_id)},"result":{{"score":Infinity}}}}\n'
+            )
+            return
+        if self.mode == "nonstandard_json_neg_infinity":
+            self.send_raw(
+                f'{{"jsonrpc":"2.0","id":{json.dumps(req_id)},"result":{{"score":-Infinity}}}}\n'
+            )
+            return
         if self.mode == "oversized_frame":
             self.send_raw('{"jsonrpc":"2.0","id":1,"result":{"pad":"' + ("x" * 8192) + '"}}\n')
             return

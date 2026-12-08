@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import functools
 import inspect
 import math
 import time
@@ -94,10 +95,27 @@ def _extract_chunk_text(update_payload: Mapping[str, Any]) -> str:
     return ""
 
 
-async def _maybe_await(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
+def _is_async_callable(fn: Callable[..., Any]) -> bool:
+    target: Any = fn
+    while isinstance(target, functools.partial):
+        target = target.func
+    if inspect.iscoroutinefunction(target):
+        return True
+    if not isinstance(target, type) and callable(target):
+        return inspect.iscoroutinefunction(type(target).__call__)
+    return False
+
+
+async def _invoke_callback(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run async callbacks on the event loop and isolate sync callbacks off-loop."""
+
+    if _is_async_callable(fn):
+        result = await fn(*args)
+    else:
+        result = await asyncio.to_thread(fn, *args)
+    if inspect.isawaitable(result):
+        return await result
+    return result
 
 
 @dataclass
@@ -485,7 +503,7 @@ class AcpClient:
                                 else:
                                     dropped_retained_updates += 1
                                 if on_update is not None:
-                                    await _maybe_await(on_update(event))
+                                    await _invoke_callback(on_update, event)
                         finally:
                             self._update_queue.task_done()
                 except asyncio.CancelledError:
@@ -1022,7 +1040,7 @@ class AcpClient:
                     f"Client method {method!r} is not authorized by Code Mower execution layer"
                 ),
             )
-        result = await _maybe_await(handler(params))
+        result = await _invoke_callback(handler, params)
         if not isinstance(result, Mapping):
             raise JsonRpcResponseError(
                 rpc_code=-32603,
@@ -1051,7 +1069,7 @@ class AcpClient:
             checkout_path=str(self.binding.checkout_path),
         )
         try:
-            decision = await _maybe_await(self._permission_policy(request))
+            decision = await _invoke_callback(self._permission_policy, request)
             if not isinstance(decision, AcpPermissionDecision):
                 decision = AcpPermissionDecision.pause_for_owner(
                     "permission policy returned invalid decision object"

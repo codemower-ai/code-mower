@@ -36,6 +36,10 @@ NotificationHandler = Callable[[str, dict[str, Any]], None]
 RequestHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
+def _reject_nonstandard_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
 def _is_auth_required_rpc_error(code: Any, message: str, data: Any) -> bool:
     if code == ACP_AUTH_REQUIRED_CODE:
         return True
@@ -377,10 +381,14 @@ class JsonRpcStdioTransport:
                         f"Incoming ACP frame is not valid UTF-8: {exc}"
                     ) from exc
                 try:
-                    message = json.loads(text)
-                except json.JSONDecodeError as exc:
+                    message = json.loads(
+                        text,
+                        parse_constant=_reject_nonstandard_json_constant,
+                    )
+                except (json.JSONDecodeError, ValueError) as exc:
+                    msg = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
                     raise AcpProtocolError(
-                        f"Malformed JSON from ACP agent: {exc.msg}"
+                        f"Malformed JSON from ACP agent: {msg}"
                     ) from exc
                 if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
                     raise AcpProtocolError(

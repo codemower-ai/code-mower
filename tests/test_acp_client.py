@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -295,7 +296,7 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         timeline: list[str] = []
         during_seen = asyncio.Event()
 
-        def _on_update(ev) -> None:
+        async def _on_update(ev) -> None:
             text = (ev.payload.get("content") or {}).get("text", "")
             timeline.append(f"update:{text}")
             if "during-perm" in text:
@@ -1663,12 +1664,83 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(transport.stderr_truncated)
 
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:
-        for mode in ("malformed_json", "invalid_envelope"):
+        for mode in (
+            "malformed_json",
+            "invalid_envelope",
+            "nonstandard_json_nan",
+            "nonstandard_json_infinity",
+            "nonstandard_json_neg_infinity",
+        ):
             with self.subTest(mode=mode):
                 client = AcpClient(_make_descriptor(mode), self._binding("reviewer"))
                 with self.assertRaises(AcpProtocolError) as ctx:
                     await client.run_once("hi")
                 self.assertIsNone(ctx.exception.to_runtime_record()["verdict"])
+
+    async def test_blocking_sync_on_update_does_not_block_run_deadline_or_cancellation(
+        self,
+    ) -> None:
+        release_timeout_cb = threading.Event()
+        entered_timeout_cb = threading.Event()
+
+        def _blocking_sync_timeout(_ev) -> None:
+            entered_timeout_cb.set()
+            release_timeout_cb.wait(timeout=5.0)
+
+        limits = AcpClientLimits(run_timeout_s=0.25, cancel_timeout_s=0.3, kill_grace_s=0.2)
+        client_timeout = AcpClient(
+            _make_descriptor("valid"),
+            self._binding("builder"),
+            limits=limits,
+        )
+        started = time.monotonic()
+        try:
+            with self.assertRaises(AcpTimeoutError) as timeout_ctx:
+                await client_timeout.run_once("slow sync", on_update=_blocking_sync_timeout)
+            elapsed = time.monotonic() - started
+            self.assertTrue(entered_timeout_cb.is_set())
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(timeout_ctx.exception.stage, "prompt")
+            self.assertEqual(timeout_ctx.exception.detail.get("phase"), "update_consumer")
+            self.assertTrue(timeout_ctx.exception.reconciliation_required)
+        finally:
+            release_timeout_cb.set()
+
+        release_cancel_cb = threading.Event()
+        entered_cancel_cb = threading.Event()
+
+        def _blocking_sync_cancel(_ev) -> None:
+            entered_cancel_cb.set()
+            release_cancel_cb.wait(timeout=5.0)
+
+        cancel_event = asyncio.Event()
+        client_cancel = AcpClient(
+            _make_descriptor("valid"),
+            self._binding("reviewer"),
+            limits=AcpClientLimits(run_timeout_s=5.0, cancel_timeout_s=0.3, kill_grace_s=0.2),
+        )
+
+        async def _trigger_cancel() -> None:
+            deadline = time.monotonic() + 3.0
+            while not entered_cancel_cb.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            cancel_event.set()
+
+        canceller = asyncio.create_task(_trigger_cancel())
+        started_cancel = time.monotonic()
+        try:
+            with self.assertRaises(AcpCancelledError):
+                await client_cancel.run_once(
+                    "cancel slow sync",
+                    on_update=_blocking_sync_cancel,
+                    cancel_event=cancel_event,
+                )
+            elapsed_cancel = time.monotonic() - started_cancel
+            self.assertTrue(entered_cancel_cb.is_set())
+            self.assertLess(elapsed_cancel, 2.0)
+        finally:
+            release_cancel_cb.set()
+            await canceller
 
     async def test_oversized_frame_is_rejected_with_or_without_newline(self) -> None:
         limits = AcpClientLimits(max_frame_bytes=512, startup_timeout_s=5.0, kill_grace_s=0.3)
