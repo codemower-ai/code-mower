@@ -5151,6 +5151,9 @@ class CliServerAndPackagingTests(unittest.TestCase):
             rel = path.relative_to(ROOT).as_posix()
             self.assertIn(rel, targets)
         self.assertIn("docs/github-app-setup.md", targets)
+        self.assertIn("docker/gate.Dockerfile", targets)
+        manifest_in = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+        self.assertIn("include docker/gate.Dockerfile", manifest_in)
 
         dockerfile = (ROOT / "docker/gate.Dockerfile").read_text(encoding="utf-8")
         self.assertIn("USER 10001:10001", dockerfile)

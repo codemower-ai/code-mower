@@ -48,6 +48,11 @@
       "target": "code-mower-package-manifest.json"
     },
     {
+      "kind": "package",
+      "source": "docker/gate.Dockerfile",
+      "target": "docker/gate.Dockerfile"
+    },
+    {
       "kind": "doc",
       "source": "docs/acp-bridge-spike.md",
       "target": "docs/acp-bridge-spike.md"

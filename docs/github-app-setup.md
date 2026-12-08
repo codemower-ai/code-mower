@@ -92,7 +92,7 @@ Expected behavior:
 
 ## Portable Container Deployment
 
-Build and run the non-root, zero-disk-persistence container using [docker/gate.Dockerfile](../docker/gate.Dockerfile). Because the container runs as non-root UID/GID `10001:10001`, ensure any bind-mounted mode-`0400` private key file is readable by that user (`chown 10001:10001 /path/to/app-key.pem && chmod 0400 /path/to/app-key.pem`), mounted via a runtime secret manager or Docker secret (`uid=10001,mode=0400`), or injected from a secret store via `CODE_MOWER_GITHUB_APP_PRIVATE_KEY`:
+Build and run the non-root, zero-disk-persistence container using [docker/gate.Dockerfile](../docker/gate.Dockerfile) from the repository root (or an extracted source distribution / materialized package directory containing `docker/gate.Dockerfile` and `pyproject.toml`). Because the container runs as non-root UID/GID `10001:10001`, ensure any bind-mounted mode-`0400` private key file is readable by that user (`chown 10001:10001 /path/to/app-key.pem && chmod 0400 /path/to/app-key.pem`), mounted via a runtime secret manager or Docker secret (`uid=10001,mode=0400`), or injected from a secret store via `CODE_MOWER_GITHUB_APP_PRIVATE_KEY`:
 
 ```sh
 docker build -f docker/gate.Dockerfile -t code-mower-github-app:local .

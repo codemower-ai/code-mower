@@ -737,6 +737,7 @@ PACKAGE_FILES = (
     ("docs/release-qualification.md", "docs/release-qualification.md", "doc"),
     ("docs/github-setup.md", "docs/github-setup.md", "doc"),
     ("docs/github-app-setup.md", "docs/github-app-setup.md", "doc"),
+    ("docker/gate.Dockerfile", "docker/gate.Dockerfile", "package"),
     ("docs/local-audit-runner.md", "docs/local-audit-runner.md", "doc"),
     ("docs/troubleshooting.md", "docs/troubleshooting.md", "doc"),
     (
