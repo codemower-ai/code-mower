@@ -759,6 +759,7 @@ def _validate_devin_cli_verdict(
         return _unknown_verdict("findings must be an array")
 
     p_counts: Dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0}
+    all_findings: List[Dict[str, Any]] = []
     rendered: List[Dict[str, Any]] = []
 
     for idx, raw in enumerate(raw_findings):
@@ -796,16 +797,16 @@ def _validate_devin_cli_verdict(
             line = 0
 
         p_counts[int(severity[1])] += 1
+        normalized_finding = {
+            "severity": severity,
+            "title": one_line(str(raw.get("title")), MAX_FINDING_TITLE_CHARS),
+            "file": one_line(file_path, MAX_FINDING_FILE_CHARS),
+            "line": line,
+            "detail": clip_text(str(raw.get("detail")), MAX_FINDING_DETAIL_CHARS),
+        }
+        all_findings.append(normalized_finding)
         if len(rendered) < MAX_RENDERED_FINDINGS:
-            rendered.append(
-                {
-                    "severity": severity,
-                    "title": one_line(str(raw.get("title")), MAX_FINDING_TITLE_CHARS),
-                    "file": one_line(file_path, MAX_FINDING_FILE_CHARS),
-                    "line": line,
-                    "detail": clip_text(str(raw.get("detail")), MAX_FINDING_DETAIL_CHARS),
-                }
-            )
+            rendered.append(normalized_finding)
 
     blocker_count = p_counts[0] + p_counts[1] + p_counts[2]
     if blocker_count > 0:
@@ -829,7 +830,7 @@ def _validate_devin_cli_verdict(
         verdict=verdict,
         prose=prose,
         summary=summary,
-        findings=tuple(rendered),
+        findings=tuple(all_findings),
         p0_count=p_counts[0],
         p1_count=p_counts[1],
         p2_count=p_counts[2],
