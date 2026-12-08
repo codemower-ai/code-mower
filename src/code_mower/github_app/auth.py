@@ -47,6 +47,7 @@ MAX_AUTH_RESPONSE_BYTES = 1_048_576
 
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _APP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_APP_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?(?:\[bot\])?$")
 # Built dynamically so static secret-pattern scanners do not false-positive on the parser.
 _PEM_HEADER_RE = re.compile(
     r"-----" + r"BEGIN (?:RSA )?PRIVATE KEY" + r"-----",
@@ -519,7 +520,18 @@ class GitHubAppConfig:
         if type(self.refresh_skew_seconds) is not int or not 0 <= self.refresh_skew_seconds <= 1800:
             raise GitHubAppAuthError("refresh_skew_seconds must be between 0 and 1800")
         object.__setattr__(self, "api_base_url", _validate_api_base_url(self.api_base_url))
-        cleaned_slug = str(self.app_slug or "").strip().lower() or None
+        cleaned_slug: str | None = None
+        if self.app_slug is not None:
+            raw_slug = str(self.app_slug)
+            if raw_slug.strip():
+                if any(ch.isspace() for ch in raw_slug):
+                    raise GitHubAppAuthError(
+                        f"invalid GitHub App slug (must not contain whitespace): {self.app_slug!r}"
+                    )
+                lowered_slug = raw_slug.lower()
+                if not _APP_SLUG_RE.match(lowered_slug):
+                    raise GitHubAppAuthError(f"invalid GitHub App slug: {self.app_slug!r}")
+                cleaned_slug = lowered_slug
         object.__setattr__(self, "app_slug", cleaned_slug)
 
     def __repr__(self) -> str:

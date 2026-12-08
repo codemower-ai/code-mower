@@ -52,6 +52,7 @@ from .reconciler import (
 from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerificationError
 
 ENV_APP_ID = "CODE_MOWER_GITHUB_APP_ID"
+ENV_APP_SLUG = "CODE_MOWER_GITHUB_APP_SLUG"
 ENV_INSTALLATION_ID = "CODE_MOWER_GITHUB_APP_INSTALLATION_ID"
 ENV_PRIVATE_KEY = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY"
 ENV_PRIVATE_KEY_FILE = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE"
@@ -141,6 +142,7 @@ def build_config_from_env(
     *,
     env: Mapping[str, str] | None = None,
     app_id: str | None = None,
+    app_slug: str | None = None,
     installation_id: int | None = None,
     private_key_file: str | None = None,
     profile_name: str | None = None,
@@ -187,6 +189,7 @@ def build_config_from_env(
         if allow_actions_read is not None
         else source.get(ENV_ACTIONS_READ, "").strip().lower() in {"1", "true", "yes", "on"}
     )
+    resolved_app_slug = app_slug if app_slug is not None else source.get(ENV_APP_SLUG)
 
     return GitHubAppConfig(
         app_id=resolved_app_id,
@@ -197,6 +200,7 @@ def build_config_from_env(
         api_base_url=resolved_api_base,
         allow_checks_write=allow_checks_write,
         allow_actions_read=resolved_actions_read,
+        app_slug=resolved_app_slug,
     )
 
 
@@ -472,6 +476,15 @@ def create_webhook_http_server(
 def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--app-id", default=None, help=f"GitHub App ID (env: {ENV_APP_ID})")
     parser.add_argument(
+        "--app-slug",
+        default=None,
+        help=(
+            "GitHub App URL slug (e.g. code-mower-gate) used to derive <app-slug>[bot] "
+            "for cross-restart commit-status idempotence in active mode "
+            f"(env: {ENV_APP_SLUG})"
+        ),
+    )
+    parser.add_argument(
         "--installation-id",
         type=int,
         default=None,
@@ -624,6 +637,7 @@ def _build_reconciler_from_args(
     config = build_config_from_env(
         env=source,
         app_id=args.app_id,
+        app_slug=args.app_slug,
         installation_id=args.installation_id,
         private_key_file=args.private_key_file,
         profile_name=args.profile,

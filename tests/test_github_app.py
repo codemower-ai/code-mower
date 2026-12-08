@@ -5655,6 +5655,117 @@ class CliServerAndPackagingTests(unittest.TestCase):
         cfg_flag = github_app_cli.build_config_from_env(env=base_env, allow_actions_read=True)
         self.assertTrue(cfg_flag.allow_actions_read)
 
+    def test_cli_app_slug_wiring_validation_and_cross_restart_reconcile_once_idempotence(
+        self,
+    ) -> None:
+        from contextlib import redirect_stderr
+
+        base_env = {
+            github_app_cli.ENV_APP_ID: "123456",
+            github_app_cli.ENV_INSTALLATION_ID: "789012",
+            github_app_cli.ENV_PRIVATE_KEY: "dummy-pem",
+            github_app_cli.ENV_REPO_ALLOWLIST: "acme/widget",
+            github_app_cli.ENV_WEBHOOK_SIGNING_KEY: WEBHOOK_HMAC_FIXTURE,
+        }
+
+        # 1. Env var and CLI flag both wire app_slug into GitHubAppConfig and client status creator.
+        parser = github_app_cli.build_parser()
+        args_env = parser.parse_args(["reconcile", "--once"])
+        rec_env = github_app_cli._build_reconciler_from_args(
+            args_env,
+            env={**base_env, github_app_cli.ENV_APP_SLUG: "Code-Mower-Gate"},
+        )
+        self.assertEqual(rec_env.client.token_provider.config.app_slug, "code-mower-gate")
+        self.assertEqual(rec_env.client.status_creator_login, "code-mower-gate[bot]")
+
+        args_flag = parser.parse_args(["serve", "--app-slug", "my-custom-app"])
+        rec_flag = github_app_cli._build_reconciler_from_args(
+            args_flag,
+            env={**base_env, github_app_cli.ENV_APP_SLUG: "ignored-env-slug"},
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+        )
+        self.assertEqual(rec_flag.client.token_provider.config.app_slug, "my-custom-app")
+        self.assertEqual(rec_flag.client.status_creator_login, "my-custom-app[bot]")
+
+        # 2. Invalid app_slug (whitespace or illegal chars) exits cleanly with code 2.
+        for bad_argv, bad_env in (
+            (["reconcile", "--once", "--app-slug", "bad slug"], base_env),
+            (["reconcile", "--once", "--app-slug", "evil/app"], base_env),
+            (["serve"], {**base_env, github_app_cli.ENV_APP_SLUG: "bad slug"}),
+        ):
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = github_app_cli.main(bad_argv, env=bad_env)
+            self.assertEqual(rc, 2)
+            self.assertIn("error:", err_buf.getvalue().lower())
+
+        # 3. Cross-restart scheduled reconcile --once with app_slug configured publishes ONCE on
+        #    run 1 and skips unchanged (zero duplicate POSTs) on fresh-process run 2!
+        server = FakeGitHubServer(
+            profile_name="active",
+            allow_actions_read=False,
+            app_bot_login="code-mower-gate[bot]",
+        )
+        server.set_pr("acme/widget", 19, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 190,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+
+        def _fresh_cron_reconciler() -> Reconciler:
+            cfg = _make_config(
+                profile_name="active",
+                repos=("acme/widget",),
+                app_slug="code-mower-gate",
+            )
+            prov = InstallationTokenProvider(
+                cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+            )
+            cli = GitHubAppClient(
+                prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+            )
+            return Reconciler(
+                cli,
+                webhook_secret=WEBHOOK_HMAC_FIXTURE,
+                clock=server.clock,
+                trusted_audit_app_slugs=("dedicated-reviewer-app",),
+            )
+
+        out1 = io.StringIO()
+        with redirect_stdout(out1):
+            rc1 = github_app_cli.main(
+                ["reconcile", "--once", "--json"], reconciler=_fresh_cron_reconciler()
+            )
+        self.assertEqual(rc1, 0)
+        self.assertEqual(
+            json.loads(out1.getvalue())["repositories"][0]["pr_results"][0]["status"],
+            "published",
+        )
+        self.assertEqual(len(server.posted_statuses), 1)
+
+        out2 = io.StringIO()
+        with redirect_stdout(out2):
+            rc2 = github_app_cli.main(
+                ["reconcile", "--once", "--json"], reconciler=_fresh_cron_reconciler()
+            )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(
+            json.loads(out2.getvalue())["repositories"][0]["pr_results"][0]["status"],
+            "skipped_unchanged",
+        )
+        self.assertEqual(len(server.posted_statuses), 1)
+
     def test_cli_parses_and_wires_trusted_reviewer_identities_and_owner_logins(self) -> None:
         from contextlib import redirect_stderr
 
