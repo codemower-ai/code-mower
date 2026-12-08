@@ -100,7 +100,7 @@ def _extract_triggers_with_pyyaml(content: str) -> tuple[str, ...] | None | obje
         return _PYYAML_UNAVAILABLE
     try:
         parsed = yaml.safe_load(content)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError):
         return None
     if not isinstance(parsed, Mapping):
         return ()
@@ -407,7 +407,11 @@ def scan_pull_request_target_workflows(
     """Scan ``.github/workflows`` for ``pull_request_target`` workflows and read errors."""
 
     workflows_dir = repo_root / ".github" / "workflows"
-    if not workflows_dir.is_dir():
+    try:
+        is_workflows_dir = workflows_dir.is_dir()
+    except OSError as exc:
+        return (), [{"workflow": ".github/workflows", "error_type": exc.__class__.__name__}]
+    if not is_workflows_dir:
         return (), []
     discovered: list[InstalledPrtWorkflow] = []
     unreadable: list[dict[str, str]] = []
@@ -415,11 +419,20 @@ def scan_pull_request_target_workflows(
         entries = list(workflows_dir.iterdir())
     except OSError as exc:
         return (), [{"workflow": ".github/workflows", "error_type": exc.__class__.__name__}]
-    candidates = sorted(
-        path
-        for path in entries
-        if path.is_file() and path.suffix.lower() in {".yml", ".yaml"}
-    )
+    candidates: list[Path] = []
+    for path in sorted(entries, key=lambda item: item.name):
+        if path.suffix.lower() not in {".yml", ".yaml"}:
+            continue
+        rel_path = f".github/workflows/{path.name}"
+        try:
+            is_file = path.is_file()
+        except OSError as exc:
+            unreadable.append(
+                {"workflow": rel_path, "error_type": exc.__class__.__name__}
+            )
+            continue
+        if is_file:
+            candidates.append(path)
     for workflow_file in candidates:
         rel_path = f".github/workflows/{workflow_file.name}"
         try:

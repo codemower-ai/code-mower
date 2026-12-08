@@ -238,6 +238,89 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
             [{"workflow": ".github/workflows/malformed.yml", "error_type": "WorkflowParseError"}],
         )
 
+    def test_invalid_unquoted_yaml_date_warns_without_crashing(self) -> None:
+        invalid_date_workflow = (
+            "name: Invalid Date\n"
+            "on: pull_request_target\n"
+            "env:\n"
+            "  EXPIRES: 2026-02-30\n"
+            "jobs:\n"
+            "  a:\n"
+            "    runs-on: ubuntu-latest\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            workflows = repo_root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "invalid-date.yml").write_text(
+                invalid_date_workflow,
+                encoding="utf-8",
+            )
+            with mock.patch(
+                "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                return_value=({"total_count": 0, "policies": []}, {"returncode": 0}),
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            # Stdlib fallback does not construct calendar dates, so it still
+            # discovers the pull_request_target workflow and checks policies.
+            self.assertEqual(check.status, "fail")
+        else:
+            self.assertEqual(check.status, "warn")
+            self.assertEqual(
+                check.detail["unreadable_workflows"],
+                [
+                    {
+                        "workflow": ".github/workflows/invalid-date.yml",
+                        "error_type": "WorkflowParseError",
+                    }
+                ],
+            )
+
+    def test_permission_error_from_path_is_file_warns_without_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            workflows = repo_root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            blocked = workflows / "blocked.yml"
+            blocked.write_text("on: pull_request_target\njobs: {}\n", encoding="utf-8")
+            original_is_file = Path.is_file
+
+            def flaky_is_file(self_path: Path) -> bool:
+                if self_path.name == "blocked.yml":
+                    raise PermissionError("permission denied")
+                return original_is_file(self_path)
+
+            with (
+                mock.patch.object(Path, "is_file", flaky_is_file),
+                mock.patch(
+                    "code_mower.doctor_checks.github_actions_policies._github_api_payload",
+                ) as api_mock,
+            ):
+                check = check_pull_request_target_policy(
+                    gh_path="/usr/bin/gh",
+                    slug="owner/repo",
+                    is_private=False,
+                    repo_root=repo_root,
+                    http_timeout=5,
+                )
+
+        api_mock.assert_not_called()
+        self.assertEqual(check.status, "warn")
+        self.assertEqual(
+            check.detail["unreadable_workflows"],
+            [{"workflow": ".github/workflows/blocked.yml", "error_type": "PermissionError"}],
+        )
+
     def test_discover_workflows_in_source_repo_ignores_non_prt_workflow(self) -> None:
         discovered = discover_pull_request_target_workflows(ROOT)
         paths = [wf.path for wf in discovered]
