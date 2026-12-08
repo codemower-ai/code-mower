@@ -803,14 +803,24 @@ class Reconciler:
     ) -> None:
         self._client = client
         self._webhook_secret = webhook_secret
-        self._evaluator = evaluator or default_metadata_gate_evaluator
-        self._deduplicator = deduplicator or DeliveryDeduplicator(clock=clock)
-        self._coordinator = coordinator or EvaluationCoordinator()
-        self._checkpoint = checkpoint or ReconciliationCheckpoint()
-        self._clock = clock or time.time
+        self._evaluator = (
+            evaluator if evaluator is not None else default_metadata_gate_evaluator
+        )
+        self._deduplicator = (
+            deduplicator if deduplicator is not None else DeliveryDeduplicator(clock=clock)
+        )
+        self._coordinator = (
+            coordinator if coordinator is not None else EvaluationCoordinator()
+        )
+        self._checkpoint = (
+            checkpoint if checkpoint is not None else ReconciliationCheckpoint()
+        )
+        self._clock = clock if clock is not None else time.time
         self._fetch_files_metadata = fetch_files_metadata
         self._fetch_comments_metadata = fetch_comments_metadata
-        self._dispatcher: TaskDispatcher = dispatcher or InlineTaskDispatcher(self.execute_task)
+        self._dispatcher: TaskDispatcher = (
+            dispatcher if dispatcher is not None else InlineTaskDispatcher(self.execute_task)
+        )
         if self._checkpoint.etags:
             self._client.load_etags(self._checkpoint.etags)
 

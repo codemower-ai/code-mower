@@ -246,49 +246,77 @@ def _sign_rs256_cryptography(signing_input: bytes, pem_bytes: bytes) -> bytes:
 
 
 def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes) -> bytes:
-    """Zero-disk RS256 signing via POSIX /dev/fd anonymous pipe to openssl."""
+    """Zero-disk RS256 signing via POSIX /dev/fd anonymous pipe to openssl.
+
+    Starts ``openssl`` before feeding ``pem_bytes`` through a daemon writer
+    thread so pipe-buffer limits can never deadlock even on small OS pipes.
+    """
 
     if os.name != "posix":
         raise GitHubAppAuthError(
             "openssl pipe signing requires POSIX; install code-mower[github-app] for cryptography"
         )
     read_fd, write_fd = os.pipe()
+    writer_thread: threading.Thread | None = None
+    proc: subprocess.Popen[bytes] | None = None
     try:
-        # pem_bytes is capped at MAX_PRIVATE_KEY_BYTES (32 KiB) so writing does not deadlock
-        # on POSIX pipe buffers (typically 64 KiB on Linux/macOS); write completely before exec.
-        written = 0
-        view = memoryview(pem_bytes)
-        while written < len(pem_bytes):
-            chunk = os.write(write_fd, view[written:])
-            if chunk <= 0:  # pragma: no cover - defensive OS guard
-                raise GitHubAppAuthError("failed to feed key to openssl pipe")
-            written += chunk
-        os.close(write_fd)
+        proc = subprocess.Popen(
+            ["openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{read_fd}"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=(read_fd,),
+        )
+        # Close parent's copy of the read end now that child inherited it.
+        os.close(read_fd)
+        read_fd = -1
+
+        fd_to_write = write_fd
         write_fd = -1
 
-        completed = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{read_fd}"],
-            input=signing_input,
-            pass_fds=(read_fd,),
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
+        def _feed_key() -> None:
+            try:
+                written = 0
+                view = memoryview(pem_bytes)
+                while written < len(pem_bytes):
+                    chunk = os.write(fd_to_write, view[written:])
+                    if chunk <= 0:
+                        break
+                    written += chunk
+            except OSError:
+                # Child may exit early on invalid PEM; return code check below handles failure.
+                pass
+            finally:
+                try:
+                    os.close(fd_to_write)
+                except OSError:
+                    pass
+
+        writer_thread = threading.Thread(target=_feed_key, name="openssl-key-feeder", daemon=True)
+        writer_thread.start()
+
+        stdout, _stderr = proc.communicate(input=signing_input, timeout=15)
     except FileNotFoundError as exc:
         raise GitHubAppAuthError(
             "neither 'cryptography' nor 'openssl' is available for RS256 JWT signing; "
             "install code-mower[github-app]"
         ) from exc
     except subprocess.TimeoutExpired as exc:
+        if proc is not None:
+            proc.kill()
+            proc.communicate()
         raise GitHubAppAuthError("openssl RS256 signing timed out") from exc
     finally:
         if write_fd >= 0:
             os.close(write_fd)
-        os.close(read_fd)
+        if read_fd >= 0:
+            os.close(read_fd)
+        if writer_thread is not None:
+            writer_thread.join(timeout=5)
 
-    if completed.returncode != 0 or not completed.stdout:
+    if proc is None or proc.returncode != 0 or not stdout:
         raise GitHubAppAuthError("openssl RS256 signing failed for GitHub App private key")
-    return completed.stdout
+    return stdout
 
 
 def sign_rs256(

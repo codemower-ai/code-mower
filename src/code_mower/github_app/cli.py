@@ -194,9 +194,13 @@ class BackgroundPollStatus:
             }
 
 
-def _report_has_errors(report: PollSweepReport) -> bool:
+_INCOMPLETE_PR_STATUSES = frozenset({"error", "head_moving"})
+
+
+def _report_is_incomplete(report: PollSweepReport) -> bool:
     return any(
-        repo.status == "error" or any(pr.status == "error" for pr in repo.pr_results)
+        repo.status == "error"
+        or any(pr.status in _INCOMPLETE_PR_STATUSES for pr in repo.pr_results)
         for repo in report.repositories
     )
 
@@ -233,7 +237,7 @@ def run_background_poll_cycle(
         poll_status.record_halted()
         return
 
-    if _report_has_errors(report):
+    if _report_is_incomplete(report):
         failures = poll_status.record_error("PartialSweepError")
         print(
             json.dumps(
@@ -528,7 +532,7 @@ def main(
                 print(f"owner_action: {report.owner_action.owner_action}", file=sys.stderr)
         if report.halted:
             return 2
-        if _report_has_errors(report):
+        if _report_is_incomplete(report):
             return 1
         return 0
 

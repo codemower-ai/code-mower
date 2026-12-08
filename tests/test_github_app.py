@@ -340,6 +340,52 @@ class AuthAndTokenLifecycleTests(unittest.TestCase):
         with self.assertRaises(GitHubAppAuthError):
             mint_app_jwt("", "", now=1_770_000_000, signer=_dummy_signer)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX /dev/fd pipe test")
+    def test_openssl_pipe_signing_launches_subprocess_before_writing_large_pem(self) -> None:
+        from unittest import mock
+        from code_mower.github_app import auth as gh_auth
+
+        # Construct a 28 KiB PEM-like payload (safely within 32 KiB cap) to confirm
+        # Popen is started BEFORE writing and the writer thread drains concurrently.
+        pem_head = "-----" + "BEGIN PRIVATE KEY" + "-----\n"
+        pem_foot = "\n-----" + "END PRIVATE KEY" + "-----\n"
+        large_pem = pem_head + ("A" * 28_000) + pem_foot
+        expected_bytes = (large_pem.strip() + "\n").encode("utf-8")
+        observed: dict[str, Any] = {}
+
+        class FakePopen:
+            def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+                observed["cmd"] = cmd
+                pass_fds = kwargs.get("pass_fds", ())
+                self.read_fd = os.dup(pass_fds[0])
+                self.returncode = 0
+
+            def communicate(
+                self,
+                input: bytes | None = None,  # noqa: A002
+                timeout: float | None = None,
+            ) -> tuple[bytes, bytes]:
+                del timeout
+                observed["input"] = input
+                chunks: list[bytes] = []
+                try:
+                    while True:
+                        chunk = os.read(self.read_fd, 4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                finally:
+                    os.close(self.read_fd)
+                observed["pem_read"] = b"".join(chunks)
+                return b"mock-rs256-sig", b""
+
+        with mock.patch.object(gh_auth.subprocess, "Popen", FakePopen):
+            sig = gh_auth.sign_rs256(b"hdr.payload", large_pem, backend="openssl")
+
+        self.assertEqual(sig, b"mock-rs256-sig")
+        self.assertEqual(observed["input"], b"hdr.payload")
+        self.assertEqual(observed["pem_read"], expected_bytes)
+
     def test_token_caching_and_proactive_refresh_before_expiry_without_pat(self) -> None:
         clock = FakeClock(1_770_000_000.0)
         requests: list[tuple[str, str, dict[str, str], dict[str, Any]]] = []
@@ -732,6 +778,91 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         payload = json.loads(out.getvalue())
         self.assertEqual(payload["repositories"][0]["status"], "error")
+
+    def test_list_check_runs_statuses_and_comments_fail_closed_on_truncation(self) -> None:
+        # 1. check-runs: full page at max_pages raises GitHubAPIError.
+        def truncated_checks_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, headers, body, timeout
+            if "check-runs" in url:
+                return _json_response(
+                    200,
+                    {
+                        "total_count": 3,
+                        "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}],
+                    },
+                )
+            raise AssertionError(f"unexpected url: {url}")
+
+        client_cr, _ = self._build_client(truncated_checks_transport, profile_name="shadow")
+        with self.assertRaises(GitHubAPIError):
+            client_cr.list_check_runs("acme/widget", SHA_A, per_page=1, max_pages=2)
+
+        # 2. check-runs: short page that still disagrees with total_count raises GitHubAPIError.
+        def short_total_mismatch_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, headers, body, timeout
+            if "&page=1" in url:
+                return _json_response(
+                    200,
+                    {
+                        "total_count": 5,
+                        "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}],
+                    },
+                )
+            return _json_response(200, {"total_count": 5, "check_runs": []})
+
+        client_cr2, _ = self._build_client(short_total_mismatch_transport, profile_name="shadow")
+        with self.assertRaises(GitHubAPIError):
+            client_cr2.list_check_runs("acme/widget", SHA_A, per_page=10, max_pages=2)
+
+        # 3. commit statuses: full page at max_pages raises GitHubAPIError.
+        def truncated_statuses_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            return _json_response(200, [{"context": "ci", "state": "success"}])
+
+        client_st, _ = self._build_client(truncated_statuses_transport, profile_name="shadow")
+        with self.assertRaises(GitHubAPIError):
+            client_st.list_commit_statuses("acme/widget", SHA_A, per_page=1, max_pages=2)
+
+        # 4. issue comments: supports >500 comments across >5 pages AND fails closed if truncated.
+        def many_comments_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, headers, body, timeout
+            page = int(url.rsplit("page=", 1)[1])
+            if page <= 6:
+                return _json_response(
+                    200,
+                    [{"id": (page - 1) * 100 + idx, "body": "ok"} for idx in range(1, 101)],
+                )
+            return _json_response(200, [{"id": 601, "body": "last"}])
+
+        client_cm, _ = self._build_client(many_comments_transport, profile_name="shadow")
+        comments = client_cm.list_issue_comments("acme/widget", 9)
+        self.assertEqual(len(comments), 601)
+        with self.assertRaises(GitHubAPIError):
+            client_cm.list_issue_comments("acme/widget", 9, max_pages=5)
 
     def test_rate_limit_backoff_distinguishes_rate_limit_403_from_revocation_403(self) -> None:
         clock = FakeClock(1_770_000_000.0)
@@ -1985,6 +2116,34 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(retry_res.status, "dispatched")
         self.assertEqual(attempts["n"], 2)
 
+    def test_reconciler_preserves_explicitly_supplied_empty_delivery_deduplicator(self) -> None:
+        server = FakeGitHubServer(profile_name="shadow")
+        custom_dedupe = DeliveryDeduplicator(max_entries=5, ttl_seconds=15, clock=server.clock)
+        self.assertEqual(len(custom_dedupe), 0)  # Falsy when empty!
+
+        config = _make_config(profile_name="shadow", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            deduplicator=custom_dedupe,
+            clock=server.clock,
+        )
+        self.assertIs(reconciler.deduplicator, custom_dedupe)
+
+        # Verify the custom 15s TTL is actually honored (not default 86400s).
+        payload = json.dumps({"zen": "custom ttl"}).encode("utf-8")
+        headers = self._signed_headers(payload, delivery_id="d-custom-ttl", event_type="ping")
+        self.assertEqual(reconciler.handle_webhook(headers, payload).status, "ping_ok")
+        self.assertEqual(reconciler.handle_webhook(headers, payload).status, "duplicate_delivery")
+        server.clock.advance(16)
+        self.assertEqual(reconciler.handle_webhook(headers, payload).status, "ping_ok")
+
 
 class CliServerAndPackagingTests(unittest.TestCase):
     def test_cli_profile_check_and_reconcile_once_exit_codes(self) -> None:
@@ -2058,6 +2217,47 @@ class CliServerAndPackagingTests(unittest.TestCase):
         self.assertEqual(rc_repo_err, 1)
         repo_err_payload = json.loads(out_repo_err.getvalue())
         self.assertEqual(repo_err_payload["repositories"][0]["status"], "error")
+
+        # PR hitting status="head_moving" (exhausted HEAD-race retries) ALSO exits 1 and marks degraded.
+        server_race = FakeGitHubServer(profile_name="active")
+        server_race.set_pr("acme/widget", 88, head_sha=SHA_A)
+        race_provider = InstallationTokenProvider(
+            config, transport=server_race.auth_transport, signer=_dummy_signer, clock=server_race.clock
+        )
+        race_client = GitHubAppClient(
+            race_provider,
+            transport=server_race.api_transport,
+            clock=server_race.clock,
+            sleep=server_race.clock.sleep,
+        )
+        shas = [SHA_A, SHA_B, SHA_C, "d" * 40, "e" * 40]
+        race_idx = {"i": 0}
+        orig_get_pr = race_client.get_pull_request
+
+        def perpetually_moving_pr(repo: str, pr_number: int, *, use_etag: bool = False) -> Any:
+            sha = shas[min(race_idx["i"], len(shas) - 1)]
+            race_idx["i"] += 1
+            server_race.set_pr(repo, pr_number, head_sha=sha)
+            return orig_get_pr(repo, pr_number, use_etag=use_etag)
+
+        race_client.get_pull_request = perpetually_moving_pr  # type: ignore[method-assign]
+        race_reconciler = Reconciler(
+            race_client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server_race.clock
+        )
+        out_race = io.StringIO()
+        with redirect_stdout(out_race):
+            rc_race = github_app_cli.main(
+                ["reconcile", "--once", "--json"], reconciler=race_reconciler
+            )
+        self.assertEqual(rc_race, 1)
+        race_payload = json.loads(out_race.getvalue())
+        self.assertEqual(race_payload["repositories"][0]["pr_results"][0]["status"], "head_moving")
+
+        race_idx["i"] = 0
+        poll_status = github_app_cli.BackgroundPollStatus(clock=server_race.clock)
+        err_stream = io.StringIO()
+        github_app_cli.run_background_poll_cycle(race_reconciler, poll_status, err_stream=err_stream)
+        self.assertTrue(poll_status.is_degraded)
 
         # When revoked, reconcile --once returns exit code 2 with owner_action.
         server.revoked = True

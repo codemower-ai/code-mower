@@ -569,19 +569,31 @@ class GitHubAppClient:
         pr_number: int,
         *,
         per_page: int = 100,
-        max_pages: int = 5,
+        max_pages: int = 30,
     ) -> list[dict[str, Any]]:
         """List PR file metadata with ``patch`` stripped at the HTTP boundary."""
 
         prefix = self._repo_prefix(repo)
         files: list[dict[str, Any]] = []
+        reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = f"{prefix}/pulls/{int(pr_number)}/files?per_page={per_page}&page={page}"
             resp = self.request("GET", path)
-            page_items = resp.payload if isinstance(resp.payload, list) else []
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "PR files response was not a JSON array")
+            page_items = resp.payload
             files.extend(item for item in page_items if isinstance(item, dict))
-            if len(page_items) < per_page:
+            has_more = resp.has_next_page or len(page_items) >= per_page
+            if not has_more:
+                reached_terminal_page = True
                 break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/pulls/{int(pr_number)}/files",
+                502,
+                f"PR files listing exceeded max_pages={max_pages} pagination limit",
+            )
         return files
 
     def list_check_runs(
@@ -590,28 +602,49 @@ class GitHubAppClient:
         head_sha: str,
         *,
         per_page: int = 100,
-        max_pages: int = 3,
+        max_pages: int = 10,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         if not _SHA40_RE.match(str(head_sha or "")):
             raise ValueError(f"head_sha must be a 40-char hex SHA: {head_sha!r}")
         runs: list[dict[str, Any]] = []
+        expected_total: int | None = None
+        reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = (
                 f"{prefix}/commits/{head_sha}/check-runs"
                 f"?per_page={per_page}&page={page}"
             )
             resp = self.request("GET", path)
-            raw_runs = (
-                resp.payload.get("check_runs", [])
-                if isinstance(resp.payload, dict)
-                else []
-            )
-            if not isinstance(raw_runs, list):
-                break
+            if not isinstance(resp.payload, dict) or not isinstance(
+                resp.payload.get("check_runs"), list
+            ):
+                raise GitHubAPIError("GET", path, 502, "check-runs response missing check_runs list")
+            total_count = resp.payload.get("total_count")
+            if type(total_count) is int and total_count >= 0:
+                expected_total = (
+                    total_count if expected_total is None else max(expected_total, total_count)
+                )
+            raw_runs = resp.payload["check_runs"]
             runs.extend(item for item in raw_runs if isinstance(item, dict))
-            if len(raw_runs) < per_page:
+            has_more = (
+                resp.has_next_page
+                or len(raw_runs) >= per_page
+                or (expected_total is not None and len(runs) < expected_total)
+            )
+            if not has_more:
+                reached_terminal_page = True
                 break
+            if not raw_runs:
+                # Empty page while total_count/Link claims more items -> incomplete listing.
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/commits/{head_sha}/check-runs",
+                502,
+                f"check runs listing exceeded max_pages={max_pages} or returned incomplete total_count",
+            )
         return runs
 
     def list_commit_statuses(
@@ -620,22 +653,34 @@ class GitHubAppClient:
         head_sha: str,
         *,
         per_page: int = 100,
-        max_pages: int = 3,
+        max_pages: int = 10,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         if not _SHA40_RE.match(str(head_sha or "")):
             raise ValueError(f"head_sha must be a 40-char hex SHA: {head_sha!r}")
         statuses: list[dict[str, Any]] = []
+        reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = (
                 f"{prefix}/commits/{head_sha}/statuses"
                 f"?per_page={per_page}&page={page}"
             )
             resp = self.request("GET", path)
-            page_items = resp.payload if isinstance(resp.payload, list) else []
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "commit statuses response was not a JSON array")
+            page_items = resp.payload
             statuses.extend(item for item in page_items if isinstance(item, dict))
-            if len(page_items) < per_page:
+            has_more = resp.has_next_page or len(page_items) >= per_page
+            if not has_more:
+                reached_terminal_page = True
                 break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/commits/{head_sha}/statuses",
+                502,
+                f"commit statuses listing exceeded max_pages={max_pages} pagination limit",
+            )
         return statuses
 
     def list_issue_comments(
@@ -644,17 +689,29 @@ class GitHubAppClient:
         pr_number: int,
         *,
         per_page: int = 100,
-        max_pages: int = 5,
+        max_pages: int = 20,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         comments: list[dict[str, Any]] = []
+        reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = f"{prefix}/issues/{int(pr_number)}/comments?per_page={per_page}&page={page}"
             resp = self.request("GET", path)
-            page_items = resp.payload if isinstance(resp.payload, list) else []
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "issue comments response was not a JSON array")
+            page_items = resp.payload
             comments.extend(item for item in page_items if isinstance(item, dict))
-            if len(page_items) < per_page:
+            has_more = resp.has_next_page or len(page_items) >= per_page
+            if not has_more:
+                reached_terminal_page = True
                 break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/issues/{int(pr_number)}/comments",
+                502,
+                f"issue comments listing exceeded max_pages={max_pages} pagination limit",
+            )
         return comments
 
     def publish_commit_status_idempotent(
