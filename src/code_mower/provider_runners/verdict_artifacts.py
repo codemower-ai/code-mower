@@ -19,6 +19,11 @@ from .github_pr import edit_pr_comment, post_pr_comment
 VERDICT_ARTIFACT_SCHEMA = "code_mower.auditVerdictArtifact.v1"
 VERDICT_ARTIFACT_DIR_ENV = "CODE_MOWER_VERDICT_ARTIFACT_DIR"
 VERDICT_QUARANTINE_DIR_ENV = "CODE_MOWER_VERDICT_QUARANTINE_DIR"
+MAX_LOCAL_ARTIFACT_BYTES = 1024 * 1024
+ARTIFACT_STAGE_HEADROOM_BYTES = 4096
+MAX_ARTIFACT_FINDINGS = 50
+MAX_ARTIFACT_FINDING_FILE_CHARS = 500
+MAX_ARTIFACT_FINDING_TITLE_CHARS = 300
 AUDIT_PASS_VERDICT_VALUES = frozenset(
     {"completed", "done", "pass", "passed", "success", "succeeded"}
 )
@@ -300,9 +305,13 @@ def write_audit_verdict_artifact(
         lane_for_id = lane_id[:-len("-audit")] if lane_id.endswith("-audit") else lane_id
         normalized_findings: list[dict[str, Any]] = []
         raw_count = 0
+        truncated = False
         for idx, item in enumerate(findings, start=1):
             raw_count += 1
             if not isinstance(item, Mapping):
+                continue
+            if len(normalized_findings) >= MAX_ARTIFACT_FINDINGS:
+                truncated = True
                 continue
             title_text = str(item.get("title") or "")
             file_text = str(item.get("file") or "")
@@ -314,24 +323,42 @@ def write_audit_verdict_artifact(
                     stable_finding_id(lane_for_id, title_text, file_text)
                     or f"F{idx}"
                 )
+            bounded_file = " ".join(file_text.split())[:MAX_ARTIFACT_FINDING_FILE_CHARS]
+            bounded_title = " ".join(title_text.split())[:MAX_ARTIFACT_FINDING_TITLE_CHARS]
             entry: dict[str, Any] = {
                 "finding_id": finding_id,
                 "severity": str(item.get("severity") or ""),
-                "file": file_text,
+                "file": bounded_file,
                 "line": int(item.get("line")) if isinstance(item.get("line"), int) and not isinstance(item.get("line"), bool) else 0,
-                "title": title_text,
+                "title": bounded_title,
             }
-            if isinstance(item.get("detail"), str) and item.get("detail"):
-                entry["detail"] = item["detail"]
             normalized_findings.append(entry)
         if normalized_findings or raw_count == 0:
             payload["findings"] = normalized_findings
+            if truncated:
+                payload["findings_truncated"] = True
+
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    size_budget = MAX_LOCAL_ARTIFACT_BYTES - ARTIFACT_STAGE_HEADROOM_BYTES
+    if "findings" in payload and len(serialized.encode("utf-8")) > size_budget:
+        kept = list(payload["findings"])
+        while kept and len(serialized.encode("utf-8")) > size_budget:
+            kept.pop()
+            if kept:
+                payload["findings"] = kept
+                payload["findings_truncated"] = True
+            else:
+                payload.pop("findings", None)
+                payload["findings_truncated"] = True
+            serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        if len(serialized.encode("utf-8")) > size_budget:
+            payload.pop("findings", None)
+            payload.pop("findings_truncated", None)
+            serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        path.write_text(serialized, encoding="utf-8")
         return path
     except OSError as exc:
         print(

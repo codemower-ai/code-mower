@@ -2598,6 +2598,85 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
         self.assertEqual(marker_extracted[0]["file"], pub.REDACTED_PATH)
         pub.validate_findings(marker_extracted)
 
+    def test_large_codex_verdict_artifact_stays_within_1mib_reader_limit(self):
+        from code_mower import mcp_server
+        from code_mower.provider_runners.verdict_artifacts import (
+            MAX_ARTIFACT_FINDINGS,
+            MAX_LOCAL_ARTIFACT_BYTES,
+            write_audit_verdict_artifact,
+        )
+
+        # 1. Large ~850 KiB comment_body + 60 findings with huge detail blobs must omit detail,
+        #    cap findings count, stay <= 1 MiB, and load cleanly via read_local() and MCP.
+        large_body = (
+            "## Codex audit (merge-authority lane)\n\n"
+            f"Head SHA: `{HEAD}`\n"
+            "Summary:\n" + ("S" * (850 * 1024)) + "\n\n"
+            "Findings:\n\n"
+            "- [P1] Blocking defect -- `src/core.py:12`\n\n"
+            f"{pub.trailer(artifact('codex', verdict='BLOCKED'))}\n"
+        )
+        huge_findings = [
+            {
+                "severity": "P1",
+                "file": f"src/file_{idx}.py",
+                "line": idx,
+                "title": f"Finding {idx} " + ("T" * 500),
+                "detail": "D" * (20 * 1024),
+            }
+            for idx in range(1, 61)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"CODE_MOWER_VERDICT_ARTIFACT_DIR": tmp}):
+                path = write_audit_verdict_artifact(
+                    lane_id="codex-audit",
+                    repo=REPO,
+                    pr_number=42,
+                    head_sha_start=HEAD,
+                    head_sha_end=HEAD,
+                    verdict="BLOCKED",
+                    trailer=pub.trailer(artifact("codex", verdict="BLOCKED")),
+                    comment_body=large_body,
+                    findings=huge_findings,
+                )
+            assert path is not None
+            raw_bytes = path.read_bytes()
+            self.assertLessEqual(len(raw_bytes), MAX_LOCAL_ARTIFACT_BYTES)
+            loaded = pub.read_local(path)
+            self.assertLessEqual(len(loaded["findings"]), MAX_ARTIFACT_FINDINGS)
+            self.assertTrue(loaded.get("findings_truncated"))
+            self.assertTrue(all("detail" not in item for item in loaded["findings"]))
+            mcp_result = mcp_server.audit_verdict_get(REPO, 42, HEAD, "codex", cache_root=tmp)
+            self.assertTrue(mcp_result["found"])
+            self.assertEqual(mcp_result["verdict"], "BLOCKED")
+            self.assertEqual(len(mcp_result["findings"]), pub.MAX_FINDINGS)
+
+        # 2. Near-ceiling comment_body (~1,018 KiB) trims/omits findings so total JSON stays <= 1 MiB.
+        near_ceiling_body = (
+            "## Codex audit (merge-authority lane)\n\n"
+            f"Head SHA: `{HEAD}`\n"
+            "Summary:\n" + ("B" * (1018 * 1024)) + "\n\n"
+            "- [P1] Near ceiling blocker -- `src/core.py:7`\n\n"
+            f"{pub.trailer(artifact('codex', verdict='BLOCKED'))}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"CODE_MOWER_VERDICT_ARTIFACT_DIR": tmp}):
+                path2 = write_audit_verdict_artifact(
+                    lane_id="codex-audit",
+                    repo=REPO,
+                    pr_number=42,
+                    head_sha_start=HEAD,
+                    head_sha_end=HEAD,
+                    verdict="BLOCKED",
+                    trailer=pub.trailer(artifact("codex", verdict="BLOCKED")),
+                    comment_body=near_ceiling_body,
+                    findings=huge_findings,
+                )
+            assert path2 is not None
+            self.assertLessEqual(len(path2.read_bytes()), MAX_LOCAL_ARTIFACT_BYTES)
+            loaded2 = pub.read_local(path2)
+            self.assertEqual(loaded2["verdict"], "BLOCKED")
+
     def test_claude_blocked_artifact_recovers_findings_even_when_findings_field_empty_or_strings(self):
         from code_mower.provider_runners.verdict_artifacts import write_audit_verdict_artifact
 
