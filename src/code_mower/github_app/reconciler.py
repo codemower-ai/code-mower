@@ -1461,7 +1461,7 @@ class PrReconcileResult:
     head_sha: str
     source: str
     profile: str
-    status: str  # "published" | "skipped_unchanged" | "shadow_observed" | "pr_closed" | "halted" | "error" | "head_moving"
+    status: str  # "published" | "skipped_unchanged" | "shadow_observed" | "pr_closed" | "halted" | "error" | "head_moving" | "dispatched"
     verdict: GateVerdict | None = None
     publish_result: StatusPublishResult | None = None
     stale_expected_head: bool = False
@@ -2801,29 +2801,77 @@ class Reconciler:
 
             with self._checkpoint_lock:
                 self._checkpoint.last_poll_at[slug] = _utc_iso(self._clock())
-                target_pr_numbers = [
-                    num
-                    for pr in pulls
-                    if type(num := pr.get("number")) is int and num > 0
-                ]
+            target_prs: list[tuple[int, str, int | None]] = []
+            for pr in pulls:
+                pr_num = pr.get("number")
+                if type(pr_num) is not int or pr_num <= 0:
+                    continue
+                pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
+                base_repo = (pr.get("base") or {}).get("repo") or {}
+                raw_repo_id = base_repo.get("id")
+                pr_repo_id = raw_repo_id if type(raw_repo_id) is int and raw_repo_id > 0 else None
+                target_prs.append((pr_num, pr_head, pr_repo_id))
 
             pr_results: list[PrReconcileResult] = []
             halted_diag: OwnerActionDiagnostic | None = None
 
-            for pr_num in target_pr_numbers:
+            for pr_num, pr_head, pr_repo_id in target_prs:
+                task = ReconciliationTask.create(
+                    repo=slug,
+                    repo_id=pr_repo_id,
+                    pr_number=pr_num,
+                    head_sha=pr_head or None,
+                    source="poll",
+                    now=self._clock(),
+                )
                 try:
-                    pr_res = self.reconcile_pr(
-                        slug,
-                        pr_num,
-                        source="poll",
-                    )
+                    receipt = self._dispatcher.dispatch(task)
+                    if receipt.mode == "inline" and isinstance(receipt.result, list):
+                        inline_items = [
+                            item
+                            for item in receipt.result
+                            if isinstance(item, PrReconcileResult)
+                        ]
+                        if inline_items:
+                            pr_res = inline_items[0]
+                        else:
+                            pr_res = PrReconcileResult(
+                                repo=slug,
+                                pr_number=pr_num,
+                                head_sha=pr_head,
+                                source="poll",
+                                profile=self._client.profile.name,
+                                status="error",
+                                error="empty_inline_result",
+                            )
+                    elif receipt.mode == "inline" and isinstance(receipt.result, PrReconcileResult):
+                        pr_res = receipt.result
+                    elif not receipt.accepted:
+                        pr_res = PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_num,
+                            head_sha=pr_head,
+                            source="poll",
+                            profile=self._client.profile.name,
+                            status="error",
+                            error="dispatch_rejected",
+                        )
+                    else:
+                        pr_res = PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_num,
+                            head_sha=pr_head,
+                            source="poll",
+                            profile=self._client.profile.name,
+                            status="dispatched",
+                        )
                 except (
                     InstallationRevokedError,
                     InstallationPermissionError,
                     MutationsHaltedError,
                 ) as exc:
                     with self._checkpoint_lock:
-                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", "")
+                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", pr_head)
                     pr_res = PrReconcileResult(
                         repo=slug,
                         pr_number=pr_num,
@@ -2835,11 +2883,23 @@ class Reconciler:
                     )
                 except RepositoryNotAllowedError:
                     raise
+                except TaskDispatchError:
+                    with self._checkpoint_lock:
+                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", pr_head)
+                    pr_res = PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_num,
+                        head_sha=cached_head,
+                        source="poll",
+                        profile=self._client.profile.name,
+                        status="error",
+                        error="dispatch_failed",
+                    )
                 except (GitHubAPIError, GitHubAppAuthError) as exc:
                     # Isolate single-PR transient API, rate-limit, or 5xx/network token-exchange
                     # errors so remaining PRs and repositories still converge.
                     with self._checkpoint_lock:
-                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", "")
+                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", pr_head)
                     pr_res = PrReconcileResult(
                         repo=slug,
                         pr_number=pr_num,
@@ -2859,7 +2919,8 @@ class Reconciler:
             if halted_diag is not None:
                 repo_status = "halted"
             elif not_modified and not any(
-                item.status in {"published", "error", "head_moving"} for item in pr_results
+                item.status in {"published", "dispatched", "error", "head_moving"}
+                for item in pr_results
             ):
                 repo_status = "not_modified"
             else:

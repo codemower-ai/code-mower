@@ -373,8 +373,8 @@ class PermissionProfileTests(unittest.TestCase):
 
 class AuthAndTokenLifecycleTests(unittest.TestCase):
     @unittest.skipUnless(
-        HAS_CRYPTOGRAPHY or HAS_OPENSSL,
-        "requires cryptography or openssl for RS256 signing test",
+        HAS_CRYPTOGRAPHY or (HAS_OPENSSL and os.name == "posix"),
+        "requires cryptography or POSIX openssl for RS256 signing test",
     )
     def test_mint_app_jwt_real_rs256_signature_verifies(self) -> None:
         priv_pem, pub_pem = _generate_ephemeral_rsa_pair()
@@ -5571,6 +5571,87 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self_verdict = _eval_with_labels(("builder:codex",), checks=codex_only_checks)
         self.assertEqual(self_verdict.state, "pending")
         self.assertEqual(self_verdict.reasons, ("independent_review_required",))
+
+    def test_poll_once_routes_through_configured_http_callback_dispatcher(self) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr("acme/widget", 11, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_pr("acme/widget", 12, head_sha=SHA_B, labels=("builder:codex",))
+
+        dispatched_payloads: list[dict[str, Any]] = []
+        fail_pr11 = {"enabled": False}
+
+        def callback_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del headers, timeout
+            self.assertEqual(method, "POST")
+            self.assertEqual(url, "https://worker.example.com/reconcile")
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            dispatched_payloads.append(payload)
+            if fail_pr11["enabled"] and payload.get("pr_number") == 11:
+                return _json_response(503, {"error": "queue overloaded"})
+            return _json_response(202, {"queued": True})
+
+        config = _make_config(
+            profile_name="active", repos=("acme/widget",), app_slug="code-mower-app"
+        )
+        provider = InstallationTokenProvider(
+            config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        dispatcher = HttpCallbackTaskDispatcher(
+            "https://worker.example.com/reconcile",
+            transport=callback_transport,
+        )
+        reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            dispatcher=dispatcher,
+            clock=server.clock,
+        )
+
+        # 1. Poll routes both open PRs through HttpCallbackTaskDispatcher (not local reconcile_pr)
+        #    and exits 0 from `reconcile --once`!
+        out_ok = io.StringIO()
+        with redirect_stdout(out_ok):
+            rc_ok = github_app_cli.main(["reconcile", "--once", "--json"], reconciler=reconciler)
+        self.assertEqual(rc_ok, 0)
+        sweep_ok = json.loads(out_ok.getvalue())
+        self.assertFalse(sweep_ok["halted"])
+        self.assertEqual(
+            [(p["pr_number"], p["status"]) for p in sweep_ok["repositories"][0]["pr_results"]],
+            [(11, "dispatched"), (12, "dispatched")],
+        )
+        self.assertEqual(
+            [(p["repo"], p["pr_number"], p["head_sha"], p["source"]) for p in dispatched_payloads],
+            [
+                ("acme/widget", 11, SHA_A, "poll"),
+                ("acme/widget", 12, SHA_B, "poll"),
+            ],
+        )
+        # Zero local status mutations because work was delegated to the HTTP callback worker.
+        self.assertEqual(server.posted_statuses, [])
+
+        # 2. Callback failure on PR #11 isolates PR #11 as status="error" ("dispatch_failed"),
+        #    still dispatches PR #12, and causes `reconcile --once` to exit 1!
+        fail_pr11["enabled"] = True
+        out_err = io.StringIO()
+        with redirect_stdout(out_err):
+            rc_err = github_app_cli.main(
+                ["reconcile", "--once", "--force", "--json"], reconciler=reconciler
+            )
+        self.assertEqual(rc_err, 1)
+        sweep_err = json.loads(out_err.getvalue())
+        self.assertEqual(
+            [(p["pr_number"], p["status"], p["error"]) for p in sweep_err["repositories"][0]["pr_results"]],
+            [(11, "error", "dispatch_failed"), (12, "dispatched", None)],
+        )
 
     def test_poll_once_isolates_transient_token_exchange_502_while_revocation_still_halts(
         self,
