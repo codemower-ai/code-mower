@@ -126,13 +126,16 @@ All five vendor GitHub Apps were evaluated against **a private throwaway interop
 
 ### 3. All-Commit-Author Exclusion & Bot-PR Guardrails (`#1088`)
 
-To mechanically exclude any vendor that opens a PR or pushes fix commits to a branch from subsequently auditing that same branch, `#1088` MUST inspect all five authorship signals across the PR and its commit graph:
+To mechanically exclude any vendor that opens a PR or pushes fix commits to a branch from subsequently auditing that same branch — including agent-authored PRs pushed under a human Git identity without commit trailers — `#1088` MUST inspect all six **builder authorship signals** across the PR and its commit graph (preserving the established builder identity signals in [Code Mower Provider Matrix](provider-matrix.md)):
 
-1. **PR author:** `pull_request.user.login` (including bot logins such as `chatgpt-codex-connector[bot]`, `claude[bot]`, `devin-ai-integration[bot]`, `cursor[bot]`).
-2. **All commit authors & committers:** Every commit's GitHub `author.login`, `committer.login`, and git author/committer identities across the PR branch.
-3. **GitHub App identity:** `app.slug` on PRs, commits, reviews, and comments (for example `chatgpt-codex-connector`, `cursor`, `devin-ai-integration`, `claude`).
-4. **Co-author trailers:** `Co-authored-by:` trailers in every commit message on the branch.
-5. **Code Mower builder trailers:** `CODE_MOWER_BUILDER:` trailers in commit messages and PR metadata.
+1. **PR creator identity:** `pull_request.user.login` (including bot logins such as `chatgpt-codex-connector[bot]`, `claude[bot]`, `devin-ai-integration[bot]`, `cursor[bot]`) and the PR-creating GitHub App identity when bot-opened.
+2. **All commit authors & committers:** Every commit's GitHub `author.login`, `committer.login`, commit-creating GitHub App identity when present, and git author/committer identities across the PR branch.
+3. **Builder labels (`builder:*`):** Repository PR labels established in [Code Mower Provider Matrix](provider-matrix.md) (such as `builder:codex`, `builder:claude`, `builder:cursor`, legacy `builder:grok-bot`, `builder:devin`, `builder:antigravity`).
+4. **Builder-specific branch prefixes:** PR head branch prefixes (`head.ref`) established in [Code Mower Provider Matrix](provider-matrix.md) (such as `codex/...`, `claude/...`, `devin/...`, `antigravity/...`).
+5. **Co-author trailers:** `Co-authored-by:` trailers in every commit message on the branch.
+6. **Code Mower builder trailers:** `CODE_MOWER_BUILDER:` trailers in commit messages and PR metadata.
+
+- **Reviewer identity vs. builder authorship separation:** GitHub App identities (`app.slug` and `[bot]` logins) on **PR reviews, review comments, and issue comments** MUST be used exclusively to attribute **reviewer evidence** to a reviewer lane — **never** as builder exclusion signals. Treating review or comment App identities as builder authorship would falsely exclude an independent reviewer merely because it published review findings on the PR (as demonstrated by `chatgpt-codex-connector[bot]` in the Phase 0B `@codex review` probe).
 
 In parallel, `#1088`'s webhook + periodic polling reconciliation design eliminates reliance on `GITHUB_TOKEN`-triggered Actions chains and tolerates vendor-specific bot-PR rules (such as Claude PR Steward skipping bot-opened PRs or Codex Cloud fix-loops requiring per-repo environment setup).
 
