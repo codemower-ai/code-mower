@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 import inspect
+import math
 import time
 from typing import Any
 
@@ -144,6 +145,7 @@ class AcpClient:
         self._permission_events: list[dict[str, Any]] = []
         self._observed_tool_activity = False
         self._observed_approved_permission = False
+        self._start_lock = asyncio.Lock()
         self._prompt_in_flight = False
         self._closed = False
 
@@ -165,41 +167,42 @@ class AcpClient:
     async def start(self) -> NegotiatedCapabilities:
         """Spawn the configured ACP process and complete `initialize` negotiation."""
 
-        if self._negotiated is not None:
-            return self._negotiated
-        if self._closed:
-            raise AcpTransportError("ACP client is already closed")
+        async with self._start_lock:
+            if self._negotiated is not None:
+                return self._negotiated
+            if self._closed:
+                raise AcpTransportError("ACP client is already closed")
 
-        self._prepared_env = prepare_acp_environment(self.descriptor, self.binding)
-        self._transport = JsonRpcStdioTransport(
-            argv=self.descriptor.argv,
-            cwd=self.binding.checkout_path,
-            env=self._prepared_env.env,
-            limits=self.limits,
-            on_notification=self._handle_notification,
-            on_request=self._handle_agent_request,
-        )
-        try:
-            await self._transport.start()
-            response = await self._transport.send_request(
-                "initialize",
-                {
-                    "protocolVersion": max(self.descriptor.protocol_versions),
-                    "clientCapabilities": dict(self.descriptor.client_capabilities),
-                    "clientInfo": {
-                        "name": self.descriptor.adapter_name,
-                        "version": self.descriptor.adapter_version,
-                    },
-                },
-                timeout_s=self.limits.startup_timeout_s,
-                stage="initialize",
+            self._prepared_env = prepare_acp_environment(self.descriptor, self.binding)
+            self._transport = JsonRpcStdioTransport(
+                argv=self.descriptor.argv,
+                cwd=self.binding.checkout_path,
+                env=self._prepared_env.env,
+                limits=self.limits,
+                on_notification=self._handle_notification,
+                on_request=self._handle_agent_request,
             )
-            negotiated = self._validate_initialize_response(response)
-            self._negotiated = negotiated
-            return negotiated
-        except BaseException:
-            await self.close()
-            raise
+            try:
+                await self._transport.start()
+                response = await self._transport.send_request(
+                    "initialize",
+                    {
+                        "protocolVersion": max(self.descriptor.protocol_versions),
+                        "clientCapabilities": dict(self.descriptor.client_capabilities),
+                        "clientInfo": {
+                            "name": self.descriptor.adapter_name,
+                            "version": self.descriptor.adapter_version,
+                        },
+                    },
+                    timeout_s=self.limits.startup_timeout_s,
+                    stage="initialize",
+                )
+                negotiated = self._validate_initialize_response(response)
+                self._negotiated = negotiated
+                return negotiated
+            except BaseException:
+                await self.close()
+                raise
 
     def _validate_initialize_response(self, response: Any) -> NegotiatedCapabilities:
         if not isinstance(response, Mapping):
@@ -363,9 +366,17 @@ class AcpClient:
             )
 
         blocks = _normalize_prompt_blocks(prompt)
-        effective_timeout = self.limits.run_timeout_s if timeout_s is None else float(timeout_s)
-        if effective_timeout <= 0:
-            raise AcpConfigError("timeout_s must be positive")
+        if timeout_s is None:
+            effective_timeout = self.limits.run_timeout_s
+        else:
+            if (
+                isinstance(timeout_s, bool)
+                or not isinstance(timeout_s, (int, float))
+                or not math.isfinite(timeout_s)
+                or timeout_s <= 0
+            ):
+                raise AcpConfigError("timeout_s must be a finite positive number")
+            effective_timeout = float(timeout_s)
 
         self._prompt_in_flight = True
         self._pause_trigger.clear()
@@ -481,11 +492,13 @@ class AcpClient:
             try:
                 response = rpc_task.result()
             except AcpAuthRequiredError as exc:
-                raise AcpAuthRequiredError(
+                auth_err = AcpAuthRequiredError(
                     str(exc),
                     auth_methods=self._negotiated.auth_methods,
                     rpc_code=exc.rpc_code,
-                ) from exc
+                )
+                self._mark_reconciliation_if_uncertain(auth_err)
+                raise auth_err from exc
             except AcpTimeoutError as exc:
                 quiesced, forced_kill = await self._cancel_and_quiesce(session_id, None)
                 uncertain = self._compute_uncertain_mutation(quiesced=quiesced)

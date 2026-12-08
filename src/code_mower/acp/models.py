@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import re
 from typing import Any, Mapping
@@ -156,8 +157,13 @@ class AcpClientLimits:
             "kill_grace_s",
         ):
             value = getattr(self, attr)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-                raise AcpConfigError(f"{attr} must be a positive number")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise AcpConfigError(f"{attr} must be a finite positive number")
         if self.queue_overflow_policy not in VALID_QUEUE_OVERFLOW_POLICIES:
             raise AcpConfigError(
                 "queue_overflow_policy must be one of "

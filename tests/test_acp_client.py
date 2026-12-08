@@ -166,6 +166,18 @@ class AcpDescriptorAndBindingValidationTests(unittest.TestCase):
             [ACP_SDK_REQUIREMENT],
         )
 
+    def test_limits_reject_non_finite_and_invalid_timeouts(self) -> None:
+        for field_name in (
+            "startup_timeout_s",
+            "run_timeout_s",
+            "cancel_timeout_s",
+            "kill_grace_s",
+        ):
+            for bad_value in (float("inf"), float("-inf"), float("nan"), True, 0, -1.0):
+                with self.subTest(field=field_name, value=bad_value):
+                    with self.assertRaisesRegex(AcpConfigError, "finite positive"):
+                        AcpClientLimits(**{field_name: bad_value})  # type: ignore[arg-type]
+
 
 class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -485,7 +497,18 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(proto_ctx.exception.uncertain_mutation)
         self.assertTrue(proto_ctx.exception.reconciliation_required)
 
-        # 3) Reviewer auth rejection with zero tool activity stays clean (no uncertain mutation).
+        # 3) Builder mid-prompt auth error preserves AcpAuthRequiredError and flags reconciliation.
+        client_builder_auth = AcpClient(
+            _make_descriptor("auth_required_prompt"),
+            self._binding("builder"),
+        )
+        with self.assertRaises(AcpAuthRequiredError) as builder_auth_ctx:
+            await client_builder_auth.run_once("edit repo")
+        self.assertTrue(builder_auth_ctx.exception.uncertain_mutation)
+        self.assertTrue(builder_auth_ctx.exception.reconciliation_required)
+        self.assertEqual(len(builder_auth_ctx.exception.auth_methods), 1)
+
+        # 4) Reviewer auth rejection with zero tool activity stays clean (no uncertain mutation).
         client_auth = AcpClient(
             _make_descriptor("auth_required_prompt"),
             self._binding("reviewer"),
@@ -563,6 +586,83 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
             if not first_task.done():
                 cancel_event.set()
                 await asyncio.gather(first_task, return_exceptions=True)
+            await client.close()
+
+    async def test_concurrent_start_is_serialized_and_spawns_single_subprocess(self) -> None:
+        import code_mower.acp.client as client_mod
+
+        client = AcpClient(
+            _make_descriptor("valid"),
+            self._binding("reviewer"),
+        )
+        spawn_calls = 0
+        env_calls = 0
+        orig_exec = asyncio.create_subprocess_exec
+        orig_prepare = client_mod.prepare_acp_environment
+
+        async def _counting_exec(*args, **kwargs):
+            nonlocal spawn_calls
+            spawn_calls += 1
+            return await orig_exec(*args, **kwargs)
+
+        def _counting_prepare(*args, **kwargs):
+            nonlocal env_calls
+            env_calls += 1
+            return orig_prepare(*args, **kwargs)
+
+        try:
+            with (
+                mock.patch("asyncio.create_subprocess_exec", side_effect=_counting_exec),
+                mock.patch.object(
+                    client_mod, "prepare_acp_environment", side_effect=_counting_prepare
+                ),
+            ):
+                neg_a, neg_b = await asyncio.gather(client.start(), client.start())
+            self.assertEqual(spawn_calls, 1)
+            self.assertEqual(env_calls, 1)
+            self.assertEqual(neg_a, neg_b)
+        finally:
+            await client.close()
+
+    async def test_unexpected_idle_stdout_eof_fails_subsequent_request_immediately(self) -> None:
+        limits = AcpClientLimits(startup_timeout_s=5.0, kill_grace_s=0.2)
+        client = AcpClient(
+            _make_descriptor("close_stdout_after_initialize"),
+            self._binding("reviewer"),
+            limits=limits,
+        )
+        try:
+            await client.start()
+            # Give the reader loop a moment to observe stdout EOF while idle (no pending requests).
+            assert client._transport is not None
+            deadline = time.monotonic() + 2.0
+            while client._transport.fatal_error is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            self.assertIsNotNone(client._transport.fatal_error)
+
+            started = time.monotonic()
+            with self.assertRaises(AcpTransportError) as ctx:
+                await client.new_session()
+            elapsed = time.monotonic() - started
+            self.assertEqual(ctx.exception.code, "acp_unexpected_disconnect")
+            self.assertLess(elapsed, 1.0)
+        finally:
+            await client.close()
+
+    async def test_prompt_rejects_non_finite_timeout_override(self) -> None:
+        client = AcpClient(_make_descriptor("valid"), self._binding("reviewer"))
+        try:
+            await client.start()
+            session_id = await client.new_session()
+            for bad_timeout in (float("inf"), float("-inf"), float("nan"), True, 0, -0.5):
+                with self.subTest(timeout_s=bad_timeout):
+                    with self.assertRaisesRegex(AcpConfigError, "finite positive"):
+                        await client.prompt(
+                            session_id,
+                            "review",
+                            timeout_s=bad_timeout,  # type: ignore[arg-type]
+                        )
+        finally:
             await client.close()
 
     async def test_malformed_json_and_invalid_envelope_fail_closed(self) -> None:

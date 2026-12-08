@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -170,6 +171,13 @@ class JsonRpcStdioTransport:
         timeout_s: float,
         stage: str,
     ) -> Any:
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            raise AcpProtocolError("timeout_s must be a finite positive number")
         if self._fatal_error is not None:
             raise self._fatal_error
         if self._closed or self._proc is None or self._proc.stdin is None:
@@ -360,10 +368,10 @@ class JsonRpcStdioTransport:
             self._fail_pending(err)
             await self.force_kill_process_group()
         else:
-            if not self._closing and self._pending:
+            if not self._closing:
                 code = self._proc.returncode if self._proc is not None else None
                 err = AcpTransportError(
-                    "ACP agent process disconnected unexpectedly while requests were in flight",
+                    "ACP agent process closed stdout unexpectedly",
                     code="acp_unexpected_disconnect",
                     detail={
                         "returncode": code,

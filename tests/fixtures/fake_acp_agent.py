@@ -187,6 +187,11 @@ class FakeAcpAgent:
                 ],
             },
         )
+        if self.mode == "close_stdout_after_initialize":
+            with self.write_lock:
+                sys.stdout.flush()
+                os.close(1)
+            time.sleep(30.0)
 
     def handle_session_new(self, req_id: Any, params: dict[str, Any]) -> None:
         self.transcript["session_new_params"].append(params)
