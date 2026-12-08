@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .auth import (
+    GitHubAppRateLimitError,
     InstallationPermissionError,
     InstallationRevokedError,
     MutationsHaltedError,
@@ -360,6 +361,50 @@ class GateVerdict:
 
 
 GateEvaluator = Callable[[PullRequestSnapshot], GateVerdict]
+
+_VERDICT_SEVERITY: Mapping[str, int] = {
+    "error": 3,
+    "failure": 2,
+    "pending": 1,
+    "success": 0,
+}
+
+
+def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdict:
+    """Deterministically combine verdicts for open PRs sharing one ``head_sha``.
+
+    GitHub commit statuses are keyed by ``(repo, head_sha, context)`` rather
+    than PR number. Sorting by ``pr_number`` and selecting the strictest state
+    (``error`` > ``failure`` > ``pending`` > ``success``) ensures the published
+    status is completely order-independent and never oscillates when multiple
+    open PRs point at the same commit.
+    """
+
+    if not verdicts:
+        raise ValueError("aggregate_shared_head_verdict requires at least one verdict")
+    by_pr: dict[int, GateVerdict] = {}
+    for verdict in verdicts:
+        by_pr[verdict.pr_number] = verdict
+    ordered = [by_pr[pr_num] for pr_num in sorted(by_pr)]
+    if len(ordered) == 1:
+        return ordered[0]
+
+    strictest_rank = max(_VERDICT_SEVERITY.get(v.state, 3) for v in ordered)
+    strictest = [v for v in ordered if _VERDICT_SEVERITY.get(v.state, 3) == strictest_rank]
+    primary = strictest[0]
+    pr_list = ", ".join(f"#{v.pr_number}" for v in ordered)
+    description = f"Shared HEAD ({pr_list}): #{primary.pr_number} {primary.description}"[:140]
+    reasons = tuple(sorted({r for v in ordered for r in v.reasons} | {"shared_head_aggregated"}))
+    return GateVerdict(
+        repo=primary.repo,
+        pr_number=ordered[0].pr_number,
+        head_sha=primary.head_sha,
+        state=primary.state,
+        description=description,
+        context=primary.context,
+        target_url=primary.target_url,
+        reasons=reasons,
+    )
 
 
 def _normalize_audit_lane(raw: str) -> str:
@@ -821,8 +866,45 @@ class Reconciler:
         self._dispatcher: TaskDispatcher = (
             dispatcher if dispatcher is not None else InlineTaskDispatcher(self.execute_task)
         )
+        self._publish_locks_guard = threading.Lock()
+        self._publish_locks: dict[tuple[str, str], threading.Lock] = {}
         if self._checkpoint.etags:
             self._client.load_etags(self._checkpoint.etags)
+
+    def _head_publish_lock(self, slug: str, head_sha: str) -> threading.Lock:
+        key = (slug, head_sha.lower())
+        with self._publish_locks_guard:
+            lock = self._publish_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._publish_locks[key] = lock
+            return lock
+
+    def _collect_peer_shared_head_verdicts(
+        self,
+        slug: str,
+        pr_number: int,
+        head_sha: str,
+    ) -> list[GateVerdict]:
+        peer_nums = [
+            num
+            for num in list(self._checkpoint.open_prs_by_repo.get(slug, ()))
+            if num != pr_number
+            and self._checkpoint.pr_heads.get(f"{slug}#{num}", "").lower() == head_sha.lower()
+        ]
+        peer_verdicts: list[GateVerdict] = []
+        for peer_num in peer_nums:
+            peer_pr = self._client.get_pull_request(slug, peer_num)
+            if peer_pr is None or str(peer_pr.get("state") or "").lower() != "open":
+                self._forget_open_pr(slug, peer_num)
+                continue
+            peer_head = str((peer_pr.get("head") or {}).get("sha") or "").lower()
+            self._checkpoint.pr_heads[f"{slug}#{peer_num}"] = peer_head
+            if peer_head != head_sha.lower():
+                continue
+            peer_snapshot = self._build_snapshot(slug, peer_pr)
+            peer_verdicts.append(self._evaluator(peer_snapshot))
+        return peer_verdicts
 
     @property
     def client(self) -> GitHubAppClient:
@@ -1070,6 +1152,7 @@ class Reconciler:
         expected_head_sha: str | None = None,
         source: str = "poll",
         delivery_id: str | None = None,
+        defer_publish: bool = False,
     ) -> PrReconcileResult:
         """Deterministically evaluate live PR state under per-head fresh-state latch."""
 
@@ -1188,14 +1271,33 @@ class Reconciler:
                         stale_expected_head=is_stale_expected,
                     )
 
-                pub = self._client.publish_commit_status_idempotent(
-                    slug,
-                    snapshot.head_sha,
-                    state=verdict.state,
-                    description=verdict.description,
-                    context=verdict.context,
-                    target_url=verdict.target_url,
-                )
+                if defer_publish:
+                    return PrReconcileResult(
+                        repo=slug,
+                        pr_number=pr_number,
+                        head_sha=snapshot.head_sha,
+                        source=source,
+                        profile=self._client.profile.name,
+                        status="evaluated",
+                        verdict=verdict,
+                        stale_expected_head=is_stale_expected,
+                    )
+
+                with self._head_publish_lock(slug, snapshot.head_sha):
+                    peer_verdicts = self._collect_peer_shared_head_verdicts(
+                        slug, pr_number, snapshot.head_sha
+                    )
+                    effective_verdict = aggregate_shared_head_verdict(
+                        [verdict, *peer_verdicts]
+                    )
+                    pub = self._client.publish_commit_status_idempotent(
+                        slug,
+                        snapshot.head_sha,
+                        state=effective_verdict.state,
+                        description=effective_verdict.description,
+                        context=effective_verdict.context,
+                        target_url=effective_verdict.target_url,
+                    )
                 return PrReconcileResult(
                     repo=slug,
                     pr_number=pr_number,
@@ -1203,7 +1305,7 @@ class Reconciler:
                     source=source,
                     profile=self._client.profile.name,
                     status=pub.action,
-                    verdict=verdict,
+                    verdict=effective_verdict,
                     publish_result=pub,
                     stale_expected_head=is_stale_expected,
                 )
@@ -1332,8 +1434,9 @@ class Reconciler:
                     )
                 )
                 break
-            except GitHubAPIError as exc:
-                # Isolate transient repo-level API failure so other allowlisted repos continue.
+            except (GitHubAPIError, GitHubAppRateLimitError) as exc:
+                # Isolate transient repo-level API/rate-limit failure so other repos continue.
+                status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
                 repo_results.append(
                     RepoPollResult(
                         repo=slug,
@@ -1341,7 +1444,7 @@ class Reconciler:
                         not_modified=False,
                         etag=None,
                         open_pr_count=0,
-                        error=f"HTTP {exc.status}",
+                        error=f"HTTP {status_code}",
                     )
                 )
                 continue
@@ -1366,14 +1469,19 @@ class Reconciler:
                         latest_updated = updated_at
                 self._checkpoint.open_prs_by_repo[slug] = sorted(set(target_pr_numbers))
 
-            pr_results: list[PrReconcileResult] = []
+            evaluated_results: list[PrReconcileResult] = []
             halted_diag: OwnerActionDiagnostic | None = None
 
             for pr_num in target_pr_numbers:
                 try:
-                    pr_res = self.reconcile_pr(slug, pr_num, source="poll")
-                except GitHubAPIError as exc:
+                    pr_res = self.reconcile_pr(
+                        slug, pr_num, source="poll", defer_publish=True
+                    )
+                except (GitHubAPIError, GitHubAppRateLimitError) as exc:
                     # Isolate single-PR transient API errors so remaining PRs still converge.
+                    status_code = (
+                        exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
+                    )
                     pr_res = PrReconcileResult(
                         repo=slug,
                         pr_number=pr_num,
@@ -1381,12 +1489,97 @@ class Reconciler:
                         source="poll",
                         profile=self._client.profile.name,
                         status="error",
-                        error=f"HTTP {exc.status}",
+                        error=f"HTTP {status_code}",
                     )
-                pr_results.append(pr_res)
+                evaluated_results.append(pr_res)
                 if pr_res.status == "halted":
                     halted_diag = pr_res.owner_action
                     break
+
+            # Publish commit statuses once per unique head_sha using deterministic
+            # conservative aggregation across any open PRs sharing that commit.
+            pr_results: list[PrReconcileResult] = list(evaluated_results)
+            if halted_diag is None and self._client.profile.mutations_enabled:
+                indices_by_head: dict[str, list[int]] = {}
+                for idx, item in enumerate(evaluated_results):
+                    if item.status == "evaluated" and item.verdict is not None and item.head_sha:
+                        indices_by_head.setdefault(item.head_sha.lower(), []).append(idx)
+
+                for head_sha, idx_list in indices_by_head.items():
+                    group_verdicts = [
+                        evaluated_results[i].verdict
+                        for i in idx_list
+                        if evaluated_results[i].verdict is not None
+                    ]
+                    effective_verdict = aggregate_shared_head_verdict(group_verdicts)
+                    try:
+                        with self._head_publish_lock(slug, head_sha):
+                            pub = self._client.publish_commit_status_idempotent(
+                                slug,
+                                head_sha,
+                                state=effective_verdict.state,
+                                description=effective_verdict.description,
+                                context=effective_verdict.context,
+                                target_url=effective_verdict.target_url,
+                            )
+                    except (
+                        InstallationRevokedError,
+                        InstallationPermissionError,
+                        MutationsHaltedError,
+                    ) as exc:
+                        halted_diag = exc.diagnostic
+                        for idx in idx_list:
+                            orig = evaluated_results[idx]
+                            pr_results[idx] = PrReconcileResult(
+                                repo=orig.repo,
+                                pr_number=orig.pr_number,
+                                head_sha=orig.head_sha,
+                                source=orig.source,
+                                profile=orig.profile,
+                                status="halted",
+                                verdict=effective_verdict,
+                                stale_expected_head=orig.stale_expected_head,
+                                evaluation_passes=orig.evaluation_passes,
+                                coalesced=orig.coalesced,
+                                owner_action=exc.diagnostic,
+                            )
+                        break
+                    except (GitHubAPIError, GitHubAppRateLimitError) as exc:
+                        status_code = (
+                            exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
+                        )
+                        for idx in idx_list:
+                            orig = evaluated_results[idx]
+                            pr_results[idx] = PrReconcileResult(
+                                repo=orig.repo,
+                                pr_number=orig.pr_number,
+                                head_sha=orig.head_sha,
+                                source=orig.source,
+                                profile=orig.profile,
+                                status="error",
+                                verdict=effective_verdict,
+                                stale_expected_head=orig.stale_expected_head,
+                                evaluation_passes=orig.evaluation_passes,
+                                coalesced=orig.coalesced,
+                                error=f"HTTP {status_code}",
+                            )
+                        continue
+
+                    for idx in idx_list:
+                        orig = evaluated_results[idx]
+                        pr_results[idx] = PrReconcileResult(
+                            repo=orig.repo,
+                            pr_number=orig.pr_number,
+                            head_sha=orig.head_sha,
+                            source=orig.source,
+                            profile=orig.profile,
+                            status=pub.action,
+                            verdict=effective_verdict,
+                            publish_result=pub,
+                            stale_expected_head=orig.stale_expected_head,
+                            evaluation_passes=orig.evaluation_passes,
+                            coalesced=orig.coalesced,
+                        )
 
             if latest_updated:
                 self._checkpoint.last_seen_updated_at[slug] = latest_updated

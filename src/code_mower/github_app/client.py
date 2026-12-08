@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -41,6 +41,7 @@ from .profiles import GATE_STATUS_CONTEXT, PermissionProfile
 
 MAX_API_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_ETAG_ENTRIES = 4096
+DEFAULT_MAX_BACKOFF_EVENTS = 256
 DEFAULT_MAX_RATE_LIMIT_RETRIES = 3
 DEFAULT_MAX_BACKOFF_SECONDS = 60.0
 
@@ -198,6 +199,7 @@ class GitHubAPIResponse:
     etag: str | None
     rate_limit: RateLimitInfo
     has_next_page: bool = False
+    has_link_header: bool = False
 
 
 @dataclass(frozen=True)
@@ -285,7 +287,7 @@ class GitHubAppClient:
         self._timeout_seconds = float(timeout_seconds)
         self._etag_lock = threading.Lock()
         self._etags: OrderedDict[str, str] = OrderedDict()
-        self._backoff_events: list[dict[str, Any]] = []
+        self._backoff_events: deque[dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BACKOFF_EVENTS)
 
     @property
     def allowlist(self) -> RepositoryAllowlist:
@@ -474,7 +476,7 @@ class GitHubAppClient:
                     )
                     self._sleep(delay)
 
-            link_header = str(raw_response.headers.get("link") or "")
+            link_header = str(raw_response.headers.get("link") or "").strip()
             has_next_page = bool(_LINK_NEXT_RE.search(link_header))
             return GitHubAPIResponse(
                 status=raw_response.status,
@@ -483,6 +485,7 @@ class GitHubAppClient:
                 etag=response_etag,
                 rate_limit=rate_limit,
                 has_next_page=has_next_page,
+                has_link_header=bool(link_header),
             )
 
     def _repo_prefix(self, repo: str) -> str:
@@ -523,12 +526,23 @@ class GitHubAppClient:
                 first_etag = resp.etag
                 if resp.not_modified:
                     return [], True, first_etag
-            page_items = resp.payload if isinstance(resp.payload, list) else []
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "open PR response was not a JSON array")
+            page_items = resp.payload
             items.extend(item for item in page_items if isinstance(item, dict))
-            has_more = resp.has_next_page or len(page_items) >= per_page
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header:
+                # Server explicitly provided Link header without rel="next" -> exact terminal page.
+                has_more = False
+            elif page < max_pages:
+                has_more = len(page_items) >= per_page
+            else:
+                # At max_pages with no rel="next" Link header -> exact-multiple terminal page.
+                has_more = False
             if not has_more:
                 reached_terminal_page = True
-                single_page = page == 1
+                single_page = page == 1 and (len(page_items) < per_page or resp.has_link_header)
                 break
         if not reached_terminal_page:
             if page1_path:
@@ -583,7 +597,12 @@ class GitHubAppClient:
                 raise GitHubAPIError("GET", path, 502, "PR files response was not a JSON array")
             page_items = resp.payload
             files.extend(item for item in page_items if isinstance(item, dict))
-            has_more = resp.has_next_page or len(page_items) >= per_page
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
             if not has_more:
                 reached_terminal_page = True
                 break
@@ -627,11 +646,12 @@ class GitHubAppClient:
                 )
             raw_runs = resp.payload["check_runs"]
             runs.extend(item for item in raw_runs if isinstance(item, dict))
-            has_more = (
-                resp.has_next_page
-                or len(raw_runs) >= per_page
-                or (expected_total is not None and len(runs) < expected_total)
-            )
+            if resp.has_next_page or (expected_total is not None and len(runs) < expected_total):
+                has_more = True
+            elif resp.has_link_header or expected_total is not None or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(raw_runs) >= per_page
             if not has_more:
                 reached_terminal_page = True
                 break
@@ -670,7 +690,12 @@ class GitHubAppClient:
                 raise GitHubAPIError("GET", path, 502, "commit statuses response was not a JSON array")
             page_items = resp.payload
             statuses.extend(item for item in page_items if isinstance(item, dict))
-            has_more = resp.has_next_page or len(page_items) >= per_page
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
             if not has_more:
                 reached_terminal_page = True
                 break
@@ -701,7 +726,12 @@ class GitHubAppClient:
                 raise GitHubAPIError("GET", path, 502, "issue comments response was not a JSON array")
             page_items = resp.payload
             comments.extend(item for item in page_items if isinstance(item, dict))
-            has_more = resp.has_next_page or len(page_items) >= per_page
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
             if not has_more:
                 reached_terminal_page = True
                 break

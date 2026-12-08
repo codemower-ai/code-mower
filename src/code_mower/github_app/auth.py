@@ -57,6 +57,14 @@ class GitHubAppAuthError(RuntimeError):
     """Base error for GitHub App credential and authorization failures."""
 
 
+class GitHubAppRateLimitError(GitHubAppAuthError):
+    """Raised when GitHub rate-limits installation token exchange (transient, non-halting)."""
+
+    def __init__(self, message: str, *, http_status: int) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+
+
 class RepositoryNotAllowedError(GitHubAppAuthError):
     """Raised when an operation targets a repository outside the owner allowlist."""
 
@@ -501,6 +509,26 @@ class GitHubAppConfig:
         )
 
 
+def _is_auth_rate_limit_response(
+    status: int,
+    headers: Mapping[str, str],
+    body: bytes,
+) -> bool:
+    """Return True when a token-exchange 403/429 response is transient rate limiting."""
+
+    if status == 429:
+        return True
+    if status != 403:
+        return False
+    lowered = {str(k).lower(): str(v).strip() for k, v in headers.items()}
+    if lowered.get("retry-after"):
+        return True
+    if lowered.get("x-ratelimit-remaining") == "0":
+        return True
+    snippet = body[:1024].decode("utf-8", errors="ignore").lower()
+    return "rate limit" in snippet or "secondary rate limit" in snippet
+
+
 def _build_owner_action_diagnostic(
     *,
     reason: str,
@@ -731,6 +759,12 @@ class InstallationTokenProvider:
                 json.dumps(request_payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
                 self._timeout_seconds,
             )
+
+            if _is_auth_rate_limit_response(response.status, response.headers, response.body):
+                raise GitHubAppRateLimitError(
+                    f"installation token exchange rate-limited with HTTP {response.status}",
+                    http_status=response.status,
+                )
 
             if response.status in {401, 403, 404}:
                 diagnostic = self._halt_locked(

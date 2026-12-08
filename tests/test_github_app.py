@@ -36,6 +36,7 @@ from code_mower.github_app import (
     GitHubAPIError,
     GitHubAppClient,
     GitHubAppConfig,
+    GitHubAppRateLimitError,
     HttpCallbackTaskDispatcher,
     InlineTaskDispatcher,
     InstallationPermissionError,
@@ -479,6 +480,71 @@ class AuthAndTokenLifecycleTests(unittest.TestCase):
         self.assertFalse(provider.is_halted)
         self.assertIsNone(provider.owner_action)
 
+    def test_token_exchange_rate_limit_403_does_not_halt_provider(self) -> None:
+        clock = FakeClock()
+        phase = {"step": 0}
+
+        def transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            phase["step"] += 1
+            if phase["step"] == 1:
+                return _json_response(
+                    403,
+                    {"message": "You have exceeded a secondary rate limit."},
+                    headers={"retry-after": "5"},
+                )
+            if phase["step"] == 2:
+                return _json_response(
+                    403,
+                    {"message": "API rate limit exceeded"},
+                    headers={"x-ratelimit-remaining": "0"},
+                )
+            if phase["step"] == 3:
+                return _token_response(
+                    token="ghs_recovered_after_rate_limit",
+                    expires_at=datetime.fromtimestamp(clock() + 3600, tz=timezone.utc),
+                    permissions=dict(PROFILE_ACTIVE.required_permissions),
+                )
+            return _json_response(
+                403,
+                {"message": "This installation has been suspended"},
+                headers={"x-ratelimit-remaining": "4999"},
+            )
+
+        provider = InstallationTokenProvider(
+            _make_config(profile_name="active"),
+            transport=transport,
+            signer=_dummy_signer,
+            clock=clock,
+        )
+
+        # Both rate-limit 403s raise transient GitHubAppRateLimitError without halting.
+        with self.assertRaises(GitHubAppRateLimitError):
+            provider.get_token()
+        self.assertFalse(provider.is_halted)
+        self.assertIsNone(provider.owner_action)
+
+        with self.assertRaises(GitHubAppRateLimitError):
+            provider.get_token()
+        self.assertFalse(provider.is_halted)
+
+        # Next attempt succeeds cleanly!
+        token = provider.get_token()
+        self.assertEqual(token.token, "ghs_recovered_after_rate_limit")
+        self.assertFalse(provider.is_halted)
+
+        # Non-rate-limit 403 on forced refresh STILL halts immediately as revocation.
+        with self.assertRaises(InstallationRevokedError):
+            provider.get_token(force_refresh=True)
+        self.assertTrue(provider.is_halted)
+        self.assertIsNotNone(provider.owner_action)
+
     def test_over_privileged_installation_token_fails_closed_and_halts(self) -> None:
         clock = FakeClock()
 
@@ -826,7 +892,7 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         with self.assertRaises(GitHubAPIError):
             client_cr2.list_check_runs("acme/widget", SHA_A, per_page=10, max_pages=2)
 
-        # 3. commit statuses: full page at max_pages raises GitHubAPIError.
+        # 3. commit statuses: full page at max_pages WITH rel="next" raises GitHubAPIError.
         def truncated_statuses_transport(
             method: str,
             url: str,
@@ -834,8 +900,15 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
             body: bytes | None,
             timeout: float,
         ) -> RawHttpResponse:
-            del method, url, headers, body, timeout
-            return _json_response(200, [{"context": "ci", "state": "success"}])
+            del method, headers, body, timeout
+            page = int(url.rsplit("page=", 1)[1])
+            return _json_response(
+                200,
+                [{"context": f"ci-{page}", "state": "success"}],
+                headers={
+                    "link": f'<https://api.github.com/repos/acme/widget/commits/{SHA_A}/statuses?page={page + 1}>; rel="next"'
+                },
+            )
 
         client_st, _ = self._build_client(truncated_statuses_transport, profile_name="shadow")
         with self.assertRaises(GitHubAPIError):
@@ -855,6 +928,9 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
                 return _json_response(
                     200,
                     [{"id": (page - 1) * 100 + idx, "body": "ok"} for idx in range(1, 101)],
+                    headers={
+                        "link": f'<https://api.github.com/repos/acme/widget/issues/9/comments?page={page + 1}>; rel="next"'
+                    },
                 )
             return _json_response(200, [{"id": 601, "body": "last"}])
 
@@ -863,6 +939,80 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         self.assertEqual(len(comments), 601)
         with self.assertRaises(GitHubAPIError):
             client_cm.list_issue_comments("acme/widget", 9, max_pages=5)
+
+    def test_exact_multiple_terminal_page_succeeds_without_next_link_and_fails_with_next_link(
+        self,
+    ) -> None:
+        include_next_on_page2 = {"value": False}
+
+        def boundary_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, headers, body, timeout
+            page = int(url.rsplit("page=", 1)[1])
+            next_headers = (
+                {"link": '<https://api.github.com/next>; rel="next"'}
+                if page == 1 or include_next_on_page2["value"]
+                else {}
+            )
+            if "/pulls?" in url:
+                items = (
+                    [{"number": 1, "head": {"sha": SHA_A}}, {"number": 2, "head": {"sha": SHA_B}}]
+                    if page == 1
+                    else [{"number": 3, "head": {"sha": SHA_C}}, {"number": 4, "head": {"sha": SHA_A}}]
+                )
+                return _json_response(200, items, headers=next_headers)
+            if "/check-runs?" in url:
+                total = 6 if include_next_on_page2["value"] else 4
+                runs = [
+                    {"id": (page - 1) * 2 + 1, "name": "ci-a", "status": "completed", "conclusion": "success"},
+                    {"id": (page - 1) * 2 + 2, "name": "ci-b", "status": "completed", "conclusion": "success"},
+                ]
+                return _json_response(
+                    200, {"total_count": total, "check_runs": runs}, headers=next_headers
+                )
+            if "/statuses?" in url:
+                statuses = [
+                    {"context": f"ci-{(page - 1) * 2 + 1}", "state": "success"},
+                    {"context": f"ci-{(page - 1) * 2 + 2}", "state": "success"},
+                ]
+                return _json_response(200, statuses, headers=next_headers)
+            if "/comments?" in url:
+                comments = [{"id": (page - 1) * 2 + 1}, {"id": (page - 1) * 2 + 2}]
+                return _json_response(200, comments, headers=next_headers)
+            raise AssertionError(f"unexpected url: {url}")
+
+        client, _ = self._build_client(boundary_transport, profile_name="shadow")
+
+        # Exact boundary: max_pages=2, per_page=2, 4 items, NO rel="next" on page 2 -> SUCCEEDS!
+        pulls, _, _ = client.list_open_pulls("acme/widget", per_page=2, max_pages=2)
+        self.assertEqual(len(pulls), 4)
+        self.assertEqual(len(client.list_check_runs("acme/widget", SHA_A, per_page=2, max_pages=2)), 4)
+        self.assertEqual(len(client.list_commit_statuses("acme/widget", SHA_A, per_page=2, max_pages=2)), 4)
+        self.assertEqual(len(client.list_issue_comments("acme/widget", 1, per_page=2, max_pages=2)), 4)
+
+        # With rel="next" on page 2 -> RAISES GitHubAPIError across all methods!
+        include_next_on_page2["value"] = True
+        with self.assertRaises(GitHubAPIError):
+            client.list_open_pulls("acme/widget", per_page=2, max_pages=2)
+        with self.assertRaises(GitHubAPIError):
+            client.list_check_runs("acme/widget", SHA_A, per_page=2, max_pages=2)
+        with self.assertRaises(GitHubAPIError):
+            client.list_commit_statuses("acme/widget", SHA_A, per_page=2, max_pages=2)
+        with self.assertRaises(GitHubAPIError):
+            client.list_issue_comments("acme/widget", 1, per_page=2, max_pages=2)
+
+    def test_backoff_events_history_is_bounded_deque(self) -> None:
+        client, _ = self._build_client(lambda *args: _json_response(200, []), profile_name="shadow")
+        for idx in range(300):
+            client._backoff_events.append({"attempt": idx})
+        self.assertEqual(len(client.backoff_events), 256)
+        self.assertEqual(client.backoff_events[0]["attempt"], 44)
+        self.assertEqual(client.backoff_events[-1]["attempt"], 299)
 
     def test_rate_limit_backoff_distinguishes_rate_limit_403_from_revocation_403(self) -> None:
         clock = FakeClock(1_770_000_000.0)
@@ -2143,6 +2293,55 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(reconciler.handle_webhook(headers, payload).status, "duplicate_delivery")
         server.clock.advance(16)
         self.assertEqual(reconciler.handle_webhook(headers, payload).status, "ping_ok")
+
+    def test_shared_head_open_prs_publish_order_independent_conservative_status(self) -> None:
+        # Two open PRs share SHA_A: PR #1 passes independent exact-HEAD audit,
+        # PR #2 is blocked. Regardless of evaluation order (1, 2) or (2, 1),
+        # only ONE conservative status is published with identical state & description.
+        published_by_order: list[dict[str, Any]] = []
+        for reverse_order in (False, True):
+            server = FakeGitHubServer(profile_name="active")
+            server.set_pr("acme/widget", 1, head_sha=SHA_A, labels=("builder:codex",))
+            server.set_pr(
+                "acme/widget",
+                2,
+                head_sha=SHA_A,
+                labels=("builder:codex", "claude-audit-blocked"),
+            )
+            server.set_checks(
+                "acme/widget",
+                SHA_A,
+                [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+            )
+            server.add_audit_status("acme/widget", SHA_A, lane="claude", state="success")
+
+            reconciler = self._make_reconciler(server, profile_name="active")
+            if reverse_order:
+                orig_list = reconciler.client.list_open_pulls
+                reconciler.client.list_open_pulls = (  # type: ignore[method-assign]
+                    lambda repo, _orig=orig_list, **kw: (
+                        list(reversed(_orig(repo, **kw)[0])),
+                        False,
+                        'W/"rev"',
+                    )
+                )
+
+            sweep = reconciler.poll_once()
+            self.assertFalse(sweep.halted)
+            # Published ONCE for shared SHA_A (zero oscillation between PR #1 and PR #2!).
+            self.assertEqual(len(server.posted_statuses), 1)
+            posted_payload = server.posted_statuses[0][2]
+            self.assertEqual(posted_payload["state"], "failure")
+            self.assertIn("#1, #2", posted_payload["description"])
+            published_by_order.append(posted_payload)
+
+            # A direct webhook for passing PR #1 must STILL respect blocked peer PR #2!
+            pr1_res = reconciler.reconcile_pr("acme/widget", 1, source="webhook")
+            self.assertEqual(pr1_res.status, "skipped_unchanged")
+            self.assertEqual(pr1_res.verdict.state, "failure")
+            self.assertEqual(len(server.posted_statuses), 1)
+
+        self.assertEqual(published_by_order[0], published_by_order[1])
 
 
 class CliServerAndPackagingTests(unittest.TestCase):
