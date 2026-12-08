@@ -32,6 +32,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -753,6 +754,113 @@ def _is_trusted_audit_check_run(
     return True
 
 
+def validate_trusted_audit_identities(
+    *,
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Normalize and validate trusted reviewer app slugs and creators.
+
+    Explicitly rejects ``github-actions`` and ``github-actions[bot]`` so
+    PR-branch workflows can never be configured to forge audit verdicts.
+    """
+
+    trusted_app_slugs_lower = frozenset(
+        str(slug).strip().lower() for slug in trusted_audit_app_slugs if str(slug).strip()
+    )
+    trusted_creators_lower = frozenset(
+        str(creator).strip().lower()
+        for creator in trusted_audit_creators
+        if str(creator).strip()
+    )
+    forbidden_slugs = sorted(trusted_app_slugs_lower & FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS)
+    if forbidden_slugs:
+        raise ValueError(
+            "trusted_audit_app_slugs cannot include forbidden workflow app slug(s): "
+            f"{', '.join(forbidden_slugs)}"
+        )
+    forbidden_creators = sorted(trusted_creators_lower & FORBIDDEN_TRUSTED_AUDIT_CREATORS)
+    if forbidden_creators:
+        raise ValueError(
+            "trusted_audit_creators cannot include forbidden workflow creator(s): "
+            f"{', '.join(forbidden_creators)}"
+        )
+    return trusted_app_slugs_lower, trusted_creators_lower
+
+
+_DECISIVE_REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
+
+
+def has_exact_head_owner_approval(
+    reviews: Sequence[Mapping[str, Any]],
+    *,
+    head_sha: str,
+    owner_logins: Sequence[str] | frozenset[str],
+) -> bool:
+    """Return True iff a configured owner's latest decisive review approves exact ``head_sha``.
+
+    Fail-closed rules:
+    - Empty ``owner_logins`` or empty ``head_sha`` always returns ``False``.
+    - Reviews from non-owners are ignored.
+    - Non-decisive reviews (``COMMENTED``, ``PENDING``) neither grant nor revoke
+      an owner's decisive review state.
+    - For each configured owner, only their chronologically latest decisive
+      review (``APPROVED``, ``CHANGES_REQUESTED``, or ``DISMISSED``) applies: a
+      subsequent ``CHANGES_REQUESTED`` or ``DISMISSED`` revokes earlier approval,
+      and any configured owner whose latest decisive review is
+      ``CHANGES_REQUESTED`` blocks approval.
+    - Approval counts ONLY when ``commit_id`` matches ``head_sha`` exactly.
+    """
+
+    target_sha = str(head_sha or "").strip().lower()
+    owners_lower = frozenset(
+        str(login).strip().lower() for login in owner_logins if str(login).strip()
+    )
+    if not target_sha or not owners_lower:
+        return False
+
+    latest_by_owner: dict[str, tuple[tuple[str, int, int], str, str]] = {}
+    for index, review in enumerate(reviews):
+        if not isinstance(review, Mapping):
+            continue
+        user_obj = review.get("user")
+        login = (
+            str(user_obj.get("login") or "").strip().lower()
+            if isinstance(user_obj, Mapping)
+            else ""
+        )
+        if not login or login not in owners_lower:
+            continue
+        state = str(review.get("state") or "").strip().upper()
+        if state not in _DECISIVE_REVIEW_STATES:
+            continue
+        commit_id = str(review.get("commit_id") or "").strip().lower()
+        submitted_at = str(review.get("submitted_at") or "").strip()
+        raw_id = review.get("id")
+        review_id = raw_id if type(raw_id) is int and raw_id > 0 else 0
+        cand_key = (submitted_at, review_id, index)
+        prev = latest_by_owner.get(login)
+        if prev is None:
+            is_newer = True
+        else:
+            prev_submitted, prev_id, prev_idx = prev[0]
+            if submitted_at and prev_submitted:
+                is_newer = cand_key >= prev[0]
+            elif review_id > 0 and prev_id > 0:
+                is_newer = (review_id, index) >= (prev_id, prev_idx)
+            else:
+                is_newer = index >= prev_idx
+        if is_newer:
+            latest_by_owner[login] = (cand_key, state, commit_id)
+
+    if any(state == "CHANGES_REQUESTED" for _key, state, _sha in latest_by_owner.values()):
+        return False
+    return any(
+        state == "APPROVED" and commit_id == target_sha
+        for _key, state, commit_id in latest_by_owner.values()
+    )
+
+
 def extract_exact_head_audit_verdicts(
     snapshot: PullRequestSnapshot,
     *,
@@ -782,20 +890,10 @@ def extract_exact_head_audit_verdicts(
 
     target_sha = snapshot.head_sha.lower()
     pr_author_lower = str(snapshot.author or "").strip().lower()
-    trusted_creators_lower = frozenset(c.strip().lower() for c in trusted_audit_creators if c)
-    trusted_app_slugs_lower = frozenset(s.strip().lower() for s in trusted_audit_app_slugs if s)
-    forbidden_slugs = sorted(trusted_app_slugs_lower & FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS)
-    if forbidden_slugs:
-        raise ValueError(
-            "trusted_audit_app_slugs cannot include forbidden workflow app slug(s): "
-            f"{', '.join(forbidden_slugs)}"
-        )
-    forbidden_creators = sorted(trusted_creators_lower & FORBIDDEN_TRUSTED_AUDIT_CREATORS)
-    if forbidden_creators:
-        raise ValueError(
-            "trusted_audit_creators cannot include forbidden workflow creator(s): "
-            f"{', '.join(forbidden_creators)}"
-        )
+    trusted_app_slugs_lower, trusted_creators_lower = validate_trusted_audit_identities(
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
+    )
     verdicts: dict[str, str] = {}
 
     # 1. Authenticated exact-HEAD commit statuses (newest trusted status first).
@@ -1348,12 +1446,29 @@ class Reconciler:
         fetch_files_metadata: bool = True,
         fetch_comments_metadata: bool = True,
         max_checkpoint_pr_entries: int = DEFAULT_MAX_CHECKPOINT_PR_ENTRIES,
+        trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+        trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+        owner_logins: Sequence[str] | frozenset[str] = (),
     ) -> None:
+        validated_slugs, validated_creators = validate_trusted_audit_identities(
+            trusted_audit_app_slugs=trusted_audit_app_slugs,
+            trusted_audit_creators=trusted_audit_creators,
+        )
+        self._trusted_audit_app_slugs = tuple(sorted(validated_slugs))
+        self._trusted_audit_creators = tuple(sorted(validated_creators))
+        self._owner_logins = tuple(
+            sorted({str(login).strip().lower() for login in owner_logins if str(login).strip()})
+        )
         self._client = client
         self._webhook_secret = webhook_secret
-        self._evaluator = (
-            evaluator if evaluator is not None else default_metadata_gate_evaluator
-        )
+        if evaluator is not None:
+            self._evaluator: GateEvaluator = evaluator
+        else:
+            self._evaluator = partial(
+                default_metadata_gate_evaluator,
+                trusted_audit_app_slugs=self._trusted_audit_app_slugs,
+                trusted_audit_creators=self._trusted_audit_creators,
+            )
         self._deduplicator = (
             deduplicator if deduplicator is not None else DeliveryDeduplicator(clock=clock)
         )
@@ -1555,6 +1670,18 @@ class Reconciler:
     @property
     def coordinator(self) -> EvaluationCoordinator:
         return self._coordinator
+
+    @property
+    def trusted_audit_app_slugs(self) -> tuple[str, ...]:
+        return self._trusted_audit_app_slugs
+
+    @property
+    def trusted_audit_creators(self) -> tuple[str, ...]:
+        return self._trusted_audit_creators
+
+    @property
+    def owner_logins(self) -> tuple[str, ...]:
+        return self._owner_logins
 
     def handle_webhook(
         self,
@@ -1844,6 +1971,15 @@ class Reconciler:
                         continue
                     raise
 
+        owner_approved = False
+        if self._owner_logins:
+            reviews = self._client.list_pull_reviews(slug, pr_number)
+            owner_approved = has_exact_head_owner_approval(
+                reviews,
+                head_sha=head_sha,
+                owner_logins=self._owner_logins,
+            )
+
         return PullRequestSnapshot(
             repo=slug,
             repo_id=repo_id,
@@ -1863,6 +1999,7 @@ class Reconciler:
             comments=comments,
             publication_runs=publication_runs,
             actions_read_enabled=self._client.actions_read_enabled,
+            owner_approved=owner_approved,
         )
 
     def reconcile_pr(

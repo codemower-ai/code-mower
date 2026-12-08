@@ -79,6 +79,8 @@ from .reconciler import (
     aggregate_shared_head_verdict,
     default_metadata_gate_evaluator,
     extract_exact_head_audit_verdicts,
+    has_exact_head_owner_approval,
+    validate_trusted_audit_identities,
 )
 from .webhook import (
     MAX_WEBHOOK_BYTES,
@@ -157,6 +159,7 @@ __all__ = [
     "default_metadata_gate_evaluator",
     "extract_exact_head_audit_verdicts",
     "get_profile",
+    "has_exact_head_owner_approval",
     "is_rate_limit_response",
     "mint_app_jwt",
     "normalize_repo_slug",
@@ -165,5 +168,6 @@ __all__ = [
     "sign_rs256",
     "strip_disallowed_fields",
     "validate_granted_permissions",
+    "validate_trusted_audit_identities",
     "verify_webhook_signature",
 ]

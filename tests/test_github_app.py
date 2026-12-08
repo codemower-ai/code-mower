@@ -60,6 +60,7 @@ from code_mower.github_app import (
     default_metadata_gate_evaluator,
     extract_exact_head_audit_verdicts,
     get_profile,
+    has_exact_head_owner_approval,
     mint_app_jwt,
     parse_webhook_event,
     strip_disallowed_fields,
@@ -1528,6 +1529,65 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         self.assertEqual(clock2.sleeps, [])
         self.assertEqual(calls2["n"], 1)
 
+    def test_list_pull_reviews_pagination_and_fail_closed_truncation(self) -> None:
+        # 1. Multi-page reviews with Link rel="next" collects every page cleanly.
+        def paged_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, headers, body, timeout
+            if url.endswith("&page=1"):
+                return _json_response(
+                    200,
+                    [{"id": 1, "state": "COMMENTED", "user": {"login": "alice"}}],
+                    headers={
+                        "Link": '<https://api.github.com/repos/acme/widget/pulls/5/reviews?per_page=1&page=2>; rel="next"'
+                    },
+                )
+            return _json_response(
+                200,
+                [
+                    {
+                        "id": 2,
+                        "state": "APPROVED",
+                        "commit_id": SHA_A,
+                        "user": {"login": "repo-owner"},
+                    }
+                ],
+                headers={
+                    "Link": '<https://api.github.com/repos/acme/widget/pulls/5/reviews?per_page=1&page=1>; rel="prev"'
+                },
+            )
+
+        client, _ = self._build_client(paged_transport)
+        reviews = client.list_pull_reviews("acme/widget", 5, per_page=1, max_pages=5)
+        self.assertEqual([r["id"] for r in reviews], [1, 2])
+
+        # 2. Exceeding max_pages with Link rel="next" fails closed with HTTP 502 GitHubAPIError!
+        def truncated_transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            return _json_response(
+                200,
+                [{"id": 1, "state": "APPROVED", "commit_id": SHA_A, "user": {"login": "owner"}}],
+                headers={
+                    "Link": '<https://api.github.com/repos/acme/widget/pulls/5/reviews?per_page=1&page=2>; rel="next"'
+                },
+            )
+
+        trunc_client, _ = self._build_client(truncated_transport)
+        with self.assertRaises(GitHubAPIError) as ctx:
+            trunc_client.list_pull_reviews("acme/widget", 5, per_page=1, max_pages=1)
+        self.assertEqual(ctx.exception.status, 502)
+
     def test_default_api_transport_normalizes_response_read_timeout_to_504(self) -> None:
         from unittest.mock import patch
         from code_mower.github_app.client import _default_api_transport
@@ -1790,6 +1850,7 @@ class FakeGitHubServer:
         self.statuses: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.files: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.reviews: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.workflow_runs: dict[tuple[str, int], dict[str, Any]] = {}
         self.workflow_run_jobs: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.pr_error_status: dict[tuple[str, int], int] = {}
@@ -2021,6 +2082,10 @@ class FakeGitHubServer:
             pr_num = int(tail[1])
             return _json_response(200, self.files.get((slug, pr_num), []))
 
+        if method == "GET" and len(tail) == 3 and tail[0] == "pulls" and tail[2] == "reviews":
+            pr_num = int(tail[1])
+            return _json_response(200, list(self.reviews.get((slug, pr_num), [])))
+
         if method == "GET" and len(tail) == 3 and tail[0] == "commits" and tail[2] == "check-runs":
             sha = tail[1].lower()
             return _json_response(200, {"check_runs": self.check_runs.get((slug, sha), [])})
@@ -2071,6 +2136,9 @@ class ReconciliationFixturesTests(unittest.TestCase):
         repos: tuple[str, ...] = ("acme/widget",),
         checkpoint: ReconciliationCheckpoint | None = None,
         allow_actions_read: bool | None = None,
+        trusted_audit_app_slugs: tuple[str, ...] = (),
+        trusted_audit_creators: tuple[str, ...] = (),
+        owner_logins: tuple[str, ...] = (),
     ) -> Reconciler:
         resolved_actions_read = (
             server.allow_actions_read if allow_actions_read is None else allow_actions_read
@@ -2097,6 +2165,9 @@ class ReconciliationFixturesTests(unittest.TestCase):
             webhook_secret=WEBHOOK_HMAC_FIXTURE,
             checkpoint=checkpoint,
             clock=server.clock,
+            trusted_audit_app_slugs=trusted_audit_app_slugs,
+            trusted_audit_creators=trusted_audit_creators,
+            owner_logins=owner_logins,
         )
 
     def _signed_headers(
@@ -3989,6 +4060,199 @@ class ReconciliationFixturesTests(unittest.TestCase):
         )
         self.assertEqual(verdict.state, "success")
 
+    def test_exact_head_owner_review_approval_semantics_and_protected_path_unblock(self) -> None:
+        # 1. Direct unit checks for has_exact_head_owner_approval():
+        self.assertFalse(
+            has_exact_head_owner_approval(
+                [{"id": 1, "user": {"login": "alice"}, "state": "APPROVED", "commit_id": SHA_A}],
+                head_sha=SHA_A,
+                owner_logins=(),
+            )
+        )
+        # Non-owner approval ignored.
+        self.assertFalse(
+            has_exact_head_owner_approval(
+                [{"id": 1, "user": {"login": "bob"}, "state": "APPROVED", "commit_id": SHA_A}],
+                head_sha=SHA_A,
+                owner_logins=("alice",),
+            )
+        )
+        # Stale-SHA approval ignored.
+        self.assertFalse(
+            has_exact_head_owner_approval(
+                [{"id": 1, "user": {"login": "alice"}, "state": "APPROVED", "commit_id": SHA_B}],
+                head_sha=SHA_A,
+                owner_logins=("alice",),
+            )
+        )
+        # Exact-HEAD approval succeeds (case-insensitive login), and later COMMENTED keeps it.
+        self.assertTrue(
+            has_exact_head_owner_approval(
+                [
+                    {
+                        "id": 1,
+                        "user": {"login": "Alice"},
+                        "state": "APPROVED",
+                        "commit_id": SHA_A,
+                        "submitted_at": "2026-12-07T01:00:00Z",
+                    },
+                    {
+                        "id": 2,
+                        "user": {"login": "Alice"},
+                        "state": "COMMENTED",
+                        "commit_id": SHA_A,
+                        "submitted_at": "2026-12-07T01:05:00Z",
+                    },
+                ],
+                head_sha=SHA_A,
+                owner_logins=("alice",),
+            )
+        )
+        # Subsequent CHANGES_REQUESTED revokes prior approval!
+        self.assertFalse(
+            has_exact_head_owner_approval(
+                [
+                    {
+                        "id": 1,
+                        "user": {"login": "alice"},
+                        "state": "APPROVED",
+                        "commit_id": SHA_A,
+                        "submitted_at": "2026-12-07T01:00:00Z",
+                    },
+                    {
+                        "id": 2,
+                        "user": {"login": "alice"},
+                        "state": "CHANGES_REQUESTED",
+                        "commit_id": SHA_A,
+                        "submitted_at": "2026-12-07T01:10:00Z",
+                    },
+                ],
+                head_sha=SHA_A,
+                owner_logins=("alice",),
+            )
+        )
+        # Subsequent DISMISSED revokes prior approval!
+        self.assertFalse(
+            has_exact_head_owner_approval(
+                [
+                    {
+                        "id": 1,
+                        "user": {"login": "alice"},
+                        "state": "APPROVED",
+                        "commit_id": SHA_A,
+                        "submitted_at": "2026-12-07T01:00:00Z",
+                    },
+                    {
+                        "id": 2,
+                        "user": {"login": "alice"},
+                        "state": "DISMISSED",
+                        "commit_id": SHA_A,
+                        "submitted_at": "2026-12-07T01:10:00Z",
+                    },
+                ],
+                head_sha=SHA_A,
+                owner_logins=("alice",),
+            )
+        )
+
+        # 2. End-to-end through Reconciler with dedicated reviewer App (strict minimal 4-permission
+        #    profile, actions_read_enabled=False) on a protected-path PR:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr(
+            "acme/widget",
+            72,
+            head_sha=SHA_A,
+            labels=("builder:codex", "needs-claude-audit"),
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 720,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        server.files[("acme/widget", 72)] = [
+            {
+                "filename": ".github/workflows/ci.yml",
+                "status": "modified",
+                "additions": 4,
+                "deletions": 1,
+            }
+        ]
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+            owner_logins=("repo-owner",),
+        )
+
+        # Without owner approval -> protected path stays pending.
+        res_unapproved = reconciler.reconcile_pr("acme/widget", 72, source="poll")
+        self.assertEqual(res_unapproved.verdict.state, "pending")
+        self.assertEqual(
+            res_unapproved.verdict.reasons, ("protected_path_owner_approval_required",)
+        )
+
+        # Non-owner approval + stale-SHA owner approval -> still pending!
+        server.reviews[("acme/widget", 72)] = [
+            {
+                "id": 10,
+                "user": {"login": "random-reviewer"},
+                "state": "APPROVED",
+                "commit_id": SHA_A,
+                "submitted_at": "2026-12-07T01:00:00Z",
+            },
+            {
+                "id": 11,
+                "user": {"login": "repo-owner"},
+                "state": "APPROVED",
+                "commit_id": SHA_B,
+                "submitted_at": "2026-12-07T01:05:00Z",
+            },
+        ]
+        res_stale = reconciler.reconcile_pr("acme/widget", 72, source="poll")
+        self.assertEqual(res_stale.verdict.state, "pending")
+        self.assertEqual(res_stale.verdict.reasons, ("protected_path_owner_approval_required",))
+
+        # Exact-HEAD owner APPROVED review unblocks protected-path edit -> success!
+        server.reviews[("acme/widget", 72)].append(
+            {
+                "id": 12,
+                "user": {"login": "repo-owner"},
+                "state": "APPROVED",
+                "commit_id": SHA_A,
+                "submitted_at": "2026-12-07T01:10:00Z",
+            }
+        )
+        res_approved = reconciler.reconcile_pr("acme/widget", 72, source="poll")
+        self.assertEqual(res_approved.status, "published")
+        self.assertEqual(res_approved.verdict.state, "success")
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
+
+        # Subsequent owner CHANGES_REQUESTED revokes approval -> pending again!
+        server.reviews[("acme/widget", 72)].append(
+            {
+                "id": 13,
+                "user": {"login": "repo-owner"},
+                "state": "CHANGES_REQUESTED",
+                "commit_id": SHA_A,
+                "submitted_at": "2026-12-07T01:20:00Z",
+            }
+        )
+        res_revoked = reconciler.reconcile_pr("acme/widget", 72, source="poll")
+        self.assertEqual(res_revoked.status, "published")
+        self.assertEqual(res_revoked.verdict.state, "pending")
+        self.assertEqual(res_revoked.verdict.reasons, ("protected_path_owner_approval_required",))
+
     def test_poll_once_force_refreshes_and_clears_stale_etag_consistently(self) -> None:
         server = FakeGitHubServer(profile_name="shadow")
         server.set_pr("acme/widget", 1, head_sha=SHA_A, etag='W/"v1"')
@@ -4737,6 +5001,102 @@ class CliServerAndPackagingTests(unittest.TestCase):
 
         cfg_flag = github_app_cli.build_config_from_env(env=base_env, allow_actions_read=True)
         self.assertTrue(cfg_flag.allow_actions_read)
+
+    def test_cli_parses_and_wires_trusted_reviewer_identities_and_owner_logins(self) -> None:
+        from contextlib import redirect_stderr
+
+        base_env = {
+            github_app_cli.ENV_APP_ID: "123456",
+            github_app_cli.ENV_INSTALLATION_ID: "789012",
+            github_app_cli.ENV_PRIVATE_KEY: "dummy-pem",
+            github_app_cli.ENV_REPO_ALLOWLIST: "acme/widget",
+            github_app_cli.ENV_WEBHOOK_SIGNING_KEY: WEBHOOK_HMAC_FIXTURE,
+        }
+
+        # 1. Env var parsing normalizes and wires directly into Reconciler!
+        env_with_identities = {
+            **base_env,
+            github_app_cli.ENV_TRUSTED_AUDIT_APP_SLUGS: " Reviewer-App-A , reviewer-app-b ",
+            github_app_cli.ENV_TRUSTED_AUDIT_CREATORS: "Reviewer-Bot[bot],other-bot[bot]",
+            github_app_cli.ENV_OWNER_LOGINS: "OwnerOne, OwnerTwo",
+        }
+        parser = github_app_cli.build_parser()
+        args_env = parser.parse_args(["reconcile", "--once"])
+        rec_env = github_app_cli._build_reconciler_from_args(args_env, env=env_with_identities)
+        self.assertEqual(rec_env.trusted_audit_app_slugs, ("reviewer-app-a", "reviewer-app-b"))
+        self.assertEqual(rec_env.trusted_audit_creators, ("other-bot[bot]", "reviewer-bot[bot]"))
+        self.assertEqual(rec_env.owner_logins, ("ownerone", "ownertwo"))
+
+        # 2. Repeated + comma-separated CLI flags override env vars and wire into evaluator!
+        args_cli = parser.parse_args(
+            [
+                "reconcile",
+                "--once",
+                "--trusted-audit-app-slug",
+                "cli-app-1",
+                "--trusted-audit-app-slug",
+                "cli-app-2,cli-app-1",
+                "--trusted-audit-creator",
+                "cli-bot[bot]",
+                "--owner-login",
+                "CliOwner",
+            ]
+        )
+        rec_cli = github_app_cli._build_reconciler_from_args(args_cli, env=env_with_identities)
+        self.assertEqual(rec_cli.trusted_audit_app_slugs, ("cli-app-1", "cli-app-2"))
+        self.assertEqual(rec_cli.trusted_audit_creators, ("cli-bot[bot]",))
+        self.assertEqual(rec_cli.owner_logins, ("cliowner",))
+
+        # Bound evaluator actually accepts cli-app-1 check runs!
+        snap = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=73,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "needs-claude-audit"),
+            head_ref="feat/cli-wire",
+            base_ref="main",
+            updated_at="2026-12-07T00:00:00Z",
+            default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 2, 1),),
+            check_runs=(
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 730,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "cli-app-1"},
+                },
+            ),
+        )
+        self.assertEqual(rec_cli._evaluator(snap).state, "success")
+
+        # 3. Forbidden github-actions / github-actions[bot] rejected at CLI startup (exit code 2)!
+        for bad_argv, bad_env in (
+            (["reconcile", "--once", "--trusted-audit-app-slug", "github-actions"], base_env),
+            (
+                ["reconcile", "--once", "--trusted-audit-creator", "github-actions[bot]"],
+                base_env,
+            ),
+            (
+                ["reconcile", "--once"],
+                {**base_env, github_app_cli.ENV_TRUSTED_AUDIT_APP_SLUGS: "github-actions"},
+            ),
+            (
+                ["serve", "--trusted-audit-creator", "GitHub-Actions[bot]"],
+                base_env,
+            ),
+        ):
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = github_app_cli.main(bad_argv, env=bad_env)
+            self.assertEqual(rc, 2)
+            self.assertIn("forbidden", err_buf.getvalue().lower())
 
 
 if __name__ == "__main__":

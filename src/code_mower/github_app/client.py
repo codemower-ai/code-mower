@@ -985,6 +985,46 @@ class GitHubAppClient:
             )
         return comments
 
+    def list_pull_reviews(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        per_page: int = 100,
+        max_pages: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List pull request reviews with fail-closed pagination truncation detection."""
+
+        if type(pr_number) is not int or pr_number <= 0:
+            raise ValueError(f"pr_number must be a positive integer: {pr_number!r}")
+        prefix = self._repo_prefix(repo)
+        reviews: list[dict[str, Any]] = []
+        reached_terminal_page = False
+        for page in range(1, max_pages + 1):
+            path = f"{prefix}/pulls/{pr_number}/reviews?per_page={per_page}&page={page}"
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "pull reviews response was not a JSON array")
+            page_items = resp.payload
+            reviews.extend(item for item in page_items if isinstance(item, dict))
+            if resp.has_next_page:
+                has_more = True
+            elif resp.has_link_header or page == max_pages:
+                has_more = False
+            else:
+                has_more = len(page_items) >= per_page
+            if not has_more:
+                reached_terminal_page = True
+                break
+        if not reached_terminal_page:
+            raise GitHubAPIError(
+                "GET",
+                f"{prefix}/pulls/{pr_number}/reviews",
+                502,
+                f"pull reviews listing exceeded max_pages={max_pages} pagination limit",
+            )
+        return reviews
+
     def get_workflow_run(
         self,
         repo: str,

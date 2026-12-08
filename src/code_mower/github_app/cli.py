@@ -43,7 +43,12 @@ from .profiles import (
     PermissionProfileError,
     get_profile,
 )
-from .reconciler import PollSweepReport, ReconciliationCheckpoint, Reconciler
+from .reconciler import (
+    PollSweepReport,
+    Reconciler,
+    ReconciliationCheckpoint,
+    validate_trusted_audit_identities,
+)
 from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerificationError
 
 ENV_APP_ID = "CODE_MOWER_GITHUB_APP_ID"
@@ -57,6 +62,58 @@ ENV_API_BASE_URL = "CODE_MOWER_GITHUB_APP_API_BASE_URL"
 ENV_POLL_INTERVAL = "CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS"
 ENV_CALLBACK_URL = "CODE_MOWER_GITHUB_APP_CALLBACK_URL"
 ENV_ACTIONS_READ = "CODE_MOWER_GITHUB_APP_ACTIONS_READ"
+ENV_TRUSTED_AUDIT_APP_SLUGS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS"
+ENV_TRUSTED_AUDIT_CREATORS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_CREATORS"
+ENV_OWNER_LOGINS = "CODE_MOWER_GITHUB_APP_OWNER_LOGINS"
+
+
+def _parse_csv_or_repeated(
+    cli_values: Sequence[str] | None,
+    env_value: str,
+) -> tuple[str, ...]:
+    raw_items: list[str] = []
+    if cli_values is not None:
+        for entry in cli_values:
+            raw_items.extend(str(entry).split(","))
+    elif env_value:
+        raw_items.extend(str(env_value).split(","))
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        normalized = item.strip().lower()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            cleaned.append(normalized)
+    return tuple(cleaned)
+
+
+def resolve_reconciler_identities(
+    *,
+    env: Mapping[str, str] | None = None,
+    trusted_audit_app_slugs: Sequence[str] | None = None,
+    trusted_audit_creators: Sequence[str] | None = None,
+    owner_logins: Sequence[str] | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Resolve and validate trusted reviewer identities and owner logins from CLI/env."""
+
+    source = env if env is not None else os.environ
+    slugs = _parse_csv_or_repeated(
+        trusted_audit_app_slugs,
+        source.get(ENV_TRUSTED_AUDIT_APP_SLUGS, ""),
+    )
+    creators = _parse_csv_or_repeated(
+        trusted_audit_creators,
+        source.get(ENV_TRUSTED_AUDIT_CREATORS, ""),
+    )
+    owners = _parse_csv_or_repeated(
+        owner_logins,
+        source.get(ENV_OWNER_LOGINS, ""),
+    )
+    validate_trusted_audit_identities(
+        trusted_audit_app_slugs=slugs,
+        trusted_audit_creators=creators,
+    )
+    return slugs, creators, owners
 
 
 def _load_private_key_pem(
@@ -460,6 +517,36 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
             f"workflow comments via /actions/runs/{{run_id}} (env: {ENV_ACTIONS_READ})"
         ),
     )
+    parser.add_argument(
+        "--trusted-audit-app-slug",
+        action="append",
+        default=None,
+        help=(
+            "Dedicated external reviewer GitHub App slug(s) trusted for code-mower/audit/<lane> "
+            "check runs/statuses (repeatable or comma-separated; github-actions forbidden; "
+            f"env: {ENV_TRUSTED_AUDIT_APP_SLUGS})"
+        ),
+    )
+    parser.add_argument(
+        "--trusted-audit-creator",
+        action="append",
+        default=None,
+        help=(
+            "Dedicated external reviewer bot login(s) trusted for code-mower/audit/<lane> "
+            "commit statuses (repeatable or comma-separated; github-actions[bot] forbidden; "
+            f"env: {ENV_TRUSTED_AUDIT_CREATORS})"
+        ),
+    )
+    parser.add_argument(
+        "--owner-login",
+        action="append",
+        default=None,
+        help=(
+            "Repository owner GitHub login(s) whose exact-HEAD APPROVED PR review unblocks "
+            "protected-path and test-integrity guardrails (repeatable or comma-separated; "
+            f"env: {ENV_OWNER_LOGINS})"
+        ),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -543,6 +630,12 @@ def _build_reconciler_from_args(
         api_base_url=args.api_base_url,
         allow_actions_read=True if args.actions_read else None,
     )
+    trusted_app_slugs, trusted_creators, owner_logins = resolve_reconciler_identities(
+        env=source,
+        trusted_audit_app_slugs=args.trusted_audit_app_slug,
+        trusted_audit_creators=args.trusted_audit_creator,
+        owner_logins=args.owner_login,
+    )
     token_provider = InstallationTokenProvider(config)
     client = GitHubAppClient(token_provider)
     checkpoint = (
@@ -559,6 +652,9 @@ def _build_reconciler_from_args(
         webhook_secret=webhook_secret,
         dispatcher=dispatcher,
         checkpoint=checkpoint,
+        trusted_audit_app_slugs=trusted_app_slugs,
+        trusted_audit_creators=trusted_creators,
+        owner_logins=owner_logins,
     )
 
 
@@ -599,7 +695,12 @@ def main(
         try:
             active_reconciler = reconciler or _build_reconciler_from_args(args, env=source)
             report = active_reconciler.poll_once(repos=args.repo, force=args.force)
-        except (GitHubAppAuthError, PermissionProfileError, RepositoryNotAllowedError) as exc:
+        except (
+            GitHubAppAuthError,
+            PermissionProfileError,
+            RepositoryNotAllowedError,
+            ValueError,
+        ) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
@@ -641,7 +742,12 @@ def main(
                 env=source,
                 webhook_secret=secret,
             )
-        except (GitHubAppAuthError, PermissionProfileError, RepositoryNotAllowedError) as exc:
+        except (
+            GitHubAppAuthError,
+            PermissionProfileError,
+            RepositoryNotAllowedError,
+            ValueError,
+        ) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
