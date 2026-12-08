@@ -5276,7 +5276,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
 
         dockerfile = (ROOT / "docker/gate.Dockerfile").read_text(encoding="utf-8")
         self.assertIn("USER 10001:10001", dockerfile)
-        self.assertIn('ENTRYPOINT ["code-mower", "github-app"]', dockerfile)
+        self.assertIn('ENTRYPOINT ["python", "-m", "code_mower.github_app"]', dockerfile)
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", dockerfile)
         self.assertIn(".[github-app]", dockerfile)
 
