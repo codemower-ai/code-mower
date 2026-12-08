@@ -7,6 +7,9 @@ documents:
   subject: index
 - path: docs/acp-bridge-spike.md
   status: supporting
+- path: docs/acp-transport.md
+  status: canonical
+  subject: acp-transport
 - path: docs/adr-1096-operator-rescope.md
   status: supporting
 - path: docs/architecture.md
