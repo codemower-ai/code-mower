@@ -4405,6 +4405,96 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertIsNone(ev_multi.pr_number)
         self.assertIsNone(ev_multi.head_sha)
 
+    def test_shadow_profile_aggregates_shared_head_verdicts_without_mutations(self) -> None:
+        # Two open PRs share SHA_A: PR #1 passes, PR #2 is blocked.
+        # Shadow profile MUST produce the exact same conservative aggregated verdict ('failure')
+        # as active mode while issuing ZERO commit-status POST writes!
+        server = FakeGitHubServer(profile_name="shadow", allow_actions_read=False)
+        server.set_pr("acme/widget", 1, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_pr(
+            "acme/widget",
+            2,
+            head_sha=SHA_A,
+            labels=("builder:codex", "claude-audit-blocked"),
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 901,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="shadow",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        sweep = reconciler.poll_once()
+        self.assertFalse(sweep.halted)
+        self.assertEqual(server.posted_statuses, [])
+        by_pr = {item.pr_number: item for item in sweep.repositories[0].pr_results}
+        self.assertEqual(by_pr[1].status, "shadow_observed")
+        self.assertEqual(by_pr[1].verdict.state, "failure")
+        self.assertIn("shared_head_aggregated", by_pr[1].verdict.reasons)
+        self.assertEqual(by_pr[2].status, "shadow_observed")
+        self.assertEqual(by_pr[2].verdict.state, "failure")
+
+    def test_poll_once_reuses_sweep_open_pulls_without_repeating_repo_listing_per_pr(self) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        for num, sha in ((1, SHA_A), (2, SHA_B), (3, SHA_C), (4, SHA_A)):
+            server.set_pr("acme/widget", num, head_sha=sha, labels=("builder:codex",))
+            server.set_checks(
+                "acme/widget",
+                sha,
+                [
+                    {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                    {
+                        "id": 910 + num,
+                        "name": "code-mower/audit/claude",
+                        "head_sha": sha,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"slug": "dedicated-reviewer-app"},
+                    },
+                ],
+            )
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        list_calls = {"n": 0}
+        orig_list = reconciler.client.list_open_pulls
+
+        def counting_list(repo: str, **kw: Any) -> Any:
+            list_calls["n"] += 1
+            return orig_list(repo, **kw)
+
+        reconciler.client.list_open_pulls = counting_list  # type: ignore[method-assign]
+
+        # Sweep 1 (HTTP 200 with 4 open PRs, including shared-HEAD #1 & #4):
+        # MUST invoke list_open_pulls exactly ONCE (not 1 + 4 = 5 times)!
+        sweep1 = reconciler.poll_once()
+        self.assertFalse(sweep1.halted)
+        self.assertEqual(len(sweep1.repositories[0].pr_results), 4)
+        self.assertEqual(list_calls["n"], 1)
+
+        # Sweep 2 (HTTP 304 Not Modified with cached PR heads):
+        # MUST invoke list_open_pulls exactly ONCE more (total 2)!
+        sweep2 = reconciler.poll_once()
+        self.assertTrue(sweep2.repositories[0].not_modified)
+        self.assertEqual(list_calls["n"], 2)
+
     def test_poll_once_force_refreshes_and_clears_stale_etag_consistently(self) -> None:
         server = FakeGitHubServer(profile_name="shadow")
         server.set_pr("acme/widget", 1, head_sha=SHA_A, etag='W/"v1"')
@@ -5249,6 +5339,43 @@ class CliServerAndPackagingTests(unittest.TestCase):
                 rc = github_app_cli.main(bad_argv, env=bad_env)
             self.assertEqual(rc, 2)
             self.assertIn("forbidden", err_buf.getvalue().lower())
+
+    def test_cli_handles_invalid_poll_interval_and_callback_url_with_exit_code_2(self) -> None:
+        from contextlib import redirect_stderr
+
+        base_env = {
+            github_app_cli.ENV_APP_ID: "123456",
+            github_app_cli.ENV_INSTALLATION_ID: "789012",
+            github_app_cli.ENV_PRIVATE_KEY: "dummy-pem",
+            github_app_cli.ENV_REPO_ALLOWLIST: "acme/widget",
+            github_app_cli.ENV_WEBHOOK_SIGNING_KEY: WEBHOOK_HMAC_FIXTURE,
+        }
+
+        # 1. Empty / non-numeric CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS -> exit code 2!
+        for bad_interval in ("", "   ", "not-a-number", "12.5"):
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = github_app_cli.main(
+                    ["serve"],
+                    env={**base_env, github_app_cli.ENV_POLL_INTERVAL: bad_interval},
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("error:", err_buf.getvalue().lower())
+
+        # 2. Malformed / non-HTTPS callback URL in both reconcile and serve -> exit code 2!
+        for bad_argv, bad_env in (
+            (["reconcile", "--once", "--callback-url", "http://insecure.example.com/hook"], base_env),
+            (
+                ["reconcile", "--once"],
+                {**base_env, github_app_cli.ENV_CALLBACK_URL: "ftp://invalid.example.com/hook"},
+            ),
+            (["serve", "--callback-url", "http://insecure.example.com/hook"], base_env),
+        ):
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = github_app_cli.main(bad_argv, env=bad_env)
+            self.assertEqual(rc, 2)
+            self.assertIn("error:", err_buf.getvalue().lower())
 
 
 if __name__ == "__main__":

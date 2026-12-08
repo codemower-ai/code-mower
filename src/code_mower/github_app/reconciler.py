@@ -1581,21 +1581,29 @@ class Reconciler:
         slug: str,
         primary_pr_number: int,
         head_sha: str,
+        *,
+        sweep_open_pulls: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[list[GateVerdict], list[str]]:
         """Resolve ALL live open peer PRs sharing ``head_sha`` and evaluate each freshly.
 
-        Never relies solely on previously cached checkpoint entries. Returns
-        ``(peer_verdicts, incomplete_reasons)`` where any non-empty
-        ``incomplete_reasons`` signals that live peer discovery or a peer PR
-        evaluation failed and callers MUST withhold ``success`` (fail closed).
+        When ``sweep_open_pulls`` is supplied by an enclosing repository polling
+        sweep (or commit-level webhook fanout), reuses that sweep's open-PR
+        inventory instead of repeating a repository-wide ``list_open_pulls`` call
+        for every PR, while still fetching and revalidating every matching peer
+        PR live via ``get_pull_request``. Returns ``(peer_verdicts, incomplete_reasons)``
+        where any non-empty ``incomplete_reasons`` signals that peer discovery or
+        peer evaluation failed and callers MUST withhold ``success`` (fail closed).
         """
 
         target_sha = head_sha.lower()
-        try:
-            live_pulls, _, _ = self._client.list_open_pulls(slug, use_etag=False)
-        except (GitHubAPIError, GitHubAppRateLimitError) as exc:
-            status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
-            return [], [f"peer_discovery: HTTP {status_code}"]
+        if sweep_open_pulls is not None:
+            live_pulls: Sequence[Mapping[str, Any]] = sweep_open_pulls
+        else:
+            try:
+                live_pulls, _, _ = self._client.list_open_pulls(slug, use_etag=False)
+            except (GitHubAPIError, GitHubAppRateLimitError) as exc:
+                status_code = exc.status if isinstance(exc, GitHubAPIError) else exc.http_status
+                return [], [f"peer_discovery: HTTP {status_code}"]
 
         live_open_numbers: list[int] = []
         live_heads: list[tuple[int, str]] = []
@@ -1610,12 +1618,13 @@ class Reconciler:
                 live_heads.append((pr_num, pr_head))
             if pr_num != primary_pr_number and pr_head == target_sha:
                 peer_nums.append(pr_num)
-        with self._checkpoint_lock:
-            self._replace_repo_open_prs_locked(
-                slug, [*live_open_numbers, primary_pr_number]
-            )
-            for pr_num, pr_head in live_heads:
-                self._set_pr_head_locked(slug, pr_num, pr_head)
+        if sweep_open_pulls is None:
+            with self._checkpoint_lock:
+                self._replace_repo_open_prs_locked(
+                    slug, [*live_open_numbers, primary_pr_number]
+                )
+                for pr_num, pr_head in live_heads:
+                    self._set_pr_head_locked(slug, pr_num, pr_head)
 
         peer_verdicts: list[GateVerdict] = []
         incomplete_peers: list[str] = []
@@ -1899,6 +1908,7 @@ class Reconciler:
                     expected_head_sha=task.head_sha,
                     source=task.source,
                     delivery_id=task.delivery_id,
+                    sweep_open_pulls=pulls,
                 )
             )
         return results
@@ -2043,6 +2053,7 @@ class Reconciler:
         expected_head_sha: str | None = None,
         source: str = "poll",
         delivery_id: str | None = None,
+        sweep_open_pulls: Sequence[Mapping[str, Any]] | None = None,
     ) -> PrReconcileResult:
         """Deterministically evaluate live PR state under per-head coordination lock."""
 
@@ -2099,6 +2110,7 @@ class Reconciler:
         self._remember_open_pr(slug, pr_number)
         locked_head = live_head
         locked_repo_id = resolved_repo_id
+        active_sweep_pulls = sweep_open_pulls
 
         for _attempt in range(MAX_HEAD_RACE_RETRIES):
             coord_key: EvaluationKey = (
@@ -2107,11 +2119,13 @@ class Reconciler:
                 locked_head,
             )
             current_locked_head = locked_head
+            current_sweep_pulls = active_sweep_pulls
 
             def _evaluate_fresh_once(
                 expected_lock_head: str = current_locked_head,
                 expected_repo_id: int | None = locked_repo_id,
                 is_stale_expected: bool = stale_expected,
+                peer_inventory: Sequence[Mapping[str, Any]] | None = current_sweep_pulls,
             ) -> PrReconcileResult | _HeadMoved:
                 # Hold a SINGLE per-(repo, head_sha) coordination lock continuously across
                 # live PR + peer evaluation AND bounded commit-status publication.
@@ -2179,27 +2193,19 @@ class Reconciler:
                         self._set_pr_head_locked(slug, pr_number, snapshot.head_sha)
                         self._set_pr_verdict_locked(slug, pr_number, verdict)
 
-                    if not self._client.profile.mutations_enabled:
-                        return PrReconcileResult(
-                            repo=slug,
-                            pr_number=pr_number,
-                            head_sha=snapshot.head_sha,
-                            source=source,
-                            profile=self._client.profile.name,
-                            status="shadow_observed",
-                            verdict=verdict,
-                            stale_expected_head=is_stale_expected,
-                        )
-
                     peer_verdicts, incomplete_peers = (
                         self._collect_live_shared_head_peer_verdicts(
-                            slug, pr_number, snapshot.head_sha
+                            slug,
+                            pr_number,
+                            snapshot.head_sha,
+                            sweep_open_pulls=peer_inventory,
                         )
                     )
                     if incomplete_peers:
-                        # Fail closed: NEVER publish success from a partial subset of peers, AND
-                        # publish a bounded fail-closed 'error' status so any prior 'success'
-                        # status standing on this shared head_sha is invalidated immediately.
+                        # Fail closed in BOTH shadow and active profiles: NEVER report or
+                        # publish success from a partial subset of peers; in active mode,
+                        # publish a bounded fail-closed 'error' status to invalidate any
+                        # prior 'success' status standing on this shared head_sha.
                         details = ", ".join(incomplete_peers[:3])
                         withheld = GateVerdict(
                             repo=slug,
@@ -2213,7 +2219,10 @@ class Reconciler:
                             reasons=("shared_head_peer_incomplete",),
                         )
                         pub_err: StatusPublishResult | None = None
-                        if not self._client.token_provider.is_halted:
+                        if (
+                            self._client.profile.mutations_enabled
+                            and not self._client.token_provider.is_halted
+                        ):
                             try:
                                 pub_err = self._client.publish_commit_status_idempotent(
                                     slug,
@@ -2242,6 +2251,18 @@ class Reconciler:
                     effective_verdict = aggregate_shared_head_verdict(
                         [verdict, *peer_verdicts]
                     )
+                    if not self._client.profile.mutations_enabled:
+                        return PrReconcileResult(
+                            repo=slug,
+                            pr_number=pr_number,
+                            head_sha=snapshot.head_sha,
+                            source=source,
+                            profile=self._client.profile.name,
+                            status="shadow_observed",
+                            verdict=effective_verdict,
+                            stale_expected_head=is_stale_expected,
+                        )
+
                     pub = self._client.publish_commit_status_idempotent(
                         slug,
                         snapshot.head_sha,
@@ -2285,6 +2306,7 @@ class Reconciler:
             if isinstance(raw_result, _HeadMoved):
                 locked_head = raw_result.head_sha
                 locked_repo_id = raw_result.repo_id
+                active_sweep_pulls = None
                 stale_expected = bool(
                     expected_head_sha and locked_head and expected_head_sha.lower() != locked_head
                 )
@@ -2409,6 +2431,7 @@ class Reconciler:
                 )
                 continue
 
+            sweep_open_pulls: tuple[Mapping[str, Any], ...] | None = None
             with self._checkpoint_lock:
                 self._checkpoint.last_poll_at[slug] = _utc_iso(self._clock())
                 latest_updated = self._checkpoint.last_seen_updated_at.get(slug, "")
@@ -2418,6 +2441,15 @@ class Reconciler:
                     # audit comments on known open PRs may have changed without bumping the
                     # PR list ETag — reconcile every cached open PR so missed webhooks converge.
                     target_pr_numbers = list(self._checkpoint.open_prs_by_repo.get(slug, ()))
+                    cached_heads = {
+                        num: self._checkpoint.pr_heads.get(f"{slug}#{num}", "")
+                        for num in target_pr_numbers
+                    }
+                    if all(cached_heads.values()):
+                        sweep_open_pulls = tuple(
+                            {"number": num, "head": {"sha": sha}}
+                            for num, sha in cached_heads.items()
+                        )
                 else:
                     target_pr_numbers = []
                     for pr in pulls:
@@ -2429,13 +2461,19 @@ class Reconciler:
                         if updated_at > latest_updated:
                             latest_updated = updated_at
                     self._replace_repo_open_prs_locked(slug, target_pr_numbers)
+                    sweep_open_pulls = tuple(pulls)
 
             pr_results: list[PrReconcileResult] = []
             halted_diag: OwnerActionDiagnostic | None = None
 
             for pr_num in target_pr_numbers:
                 try:
-                    pr_res = self.reconcile_pr(slug, pr_num, source="poll")
+                    pr_res = self.reconcile_pr(
+                        slug,
+                        pr_num,
+                        source="poll",
+                        sweep_open_pulls=sweep_open_pulls,
+                    )
                 except (GitHubAPIError, GitHubAppRateLimitError) as exc:
                     # Isolate single-PR transient API errors so remaining PRs still converge.
                     status_code = (

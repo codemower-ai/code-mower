@@ -699,6 +699,7 @@ def main(
             GitHubAppAuthError,
             PermissionProfileError,
             RepositoryNotAllowedError,
+            TaskDispatchError,
             ValueError,
         ) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -728,11 +729,19 @@ def main(
                 file=sys.stderr,
             )
             return 2
-        poll_interval = (
-            args.poll_interval_seconds
+        raw_poll_interval = (
+            str(args.poll_interval_seconds)
             if args.poll_interval_seconds is not None
-            else int(source.get(ENV_POLL_INTERVAL, "120"))
+            else source.get(ENV_POLL_INTERVAL, "120")
         )
+        try:
+            poll_interval = int(raw_poll_interval.strip())
+        except ValueError:
+            print(
+                f"error: invalid {ENV_POLL_INTERVAL}; expected an integer >= 10",
+                file=sys.stderr,
+            )
+            return 2
         if poll_interval < 10:
             print("error: --poll-interval-seconds must be >= 10", file=sys.stderr)
             return 2
@@ -746,6 +755,7 @@ def main(
             GitHubAppAuthError,
             PermissionProfileError,
             RepositoryNotAllowedError,
+            TaskDispatchError,
             ValueError,
         ) as exc:
             print(f"error: {exc}", file=sys.stderr)
