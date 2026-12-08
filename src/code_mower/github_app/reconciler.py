@@ -1367,10 +1367,43 @@ def default_metadata_gate_evaluator(
 
 @dataclass(frozen=True)
 class _HeadMoved:
-    """Internal sentinel when a PR head advances between initial read and locked evaluation."""
+    """Internal sentinel when PR head or gate-relevant PR metadata drifts mid-evaluation."""
 
     head_sha: str
     repo_id: int | None
+    reason: str = "head_moving"
+
+
+def _pr_metadata_fingerprint(pr_payload: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Canonical tuple of gate-relevant PR metadata for snapshot drift detection."""
+
+    head_obj = pr_payload.get("head") or {}
+    base_obj = pr_payload.get("base") or {}
+    repo_obj = base_obj.get("repo") or {}
+    labels = tuple(
+        sorted(
+            str(item.get("name") or "")
+            for item in (pr_payload.get("labels") or [])
+            if isinstance(item, Mapping) and item.get("name")
+        )
+    )
+    raw_changed_files = pr_payload.get("changed_files")
+    changed_files = (
+        raw_changed_files
+        if type(raw_changed_files) is int and raw_changed_files >= 0
+        else None
+    )
+    return (
+        str(pr_payload.get("state") or "").lower(),
+        str(head_obj.get("sha") or "").lower(),
+        labels,
+        bool(pr_payload.get("draft", False)),
+        str(base_obj.get("ref") or ""),
+        changed_files,
+        str(head_obj.get("ref") or ""),
+        str((pr_payload.get("user") or {}).get("login") or ""),
+        str(repo_obj.get("default_branch") or ""),
+    )
 
 
 @dataclass(frozen=True)
@@ -1770,30 +1803,49 @@ class Reconciler:
                 self._set_pr_head_locked(slug, peer_num, live_peer_head)
             if live_peer_head != target_sha:
                 continue
-            try:
-                peer_snapshot = self._build_snapshot(slug, peer_pr)
-                confirmed_peer = self._client.get_pull_request(slug, peer_num)
+            peer_verdict: GateVerdict | None = None
+            peer_drifted = False
+            for _peer_attempt in range(MAX_HEAD_RACE_RETRIES):
+                peer_drifted = False
+                try:
+                    peer_snapshot = self._build_snapshot(slug, peer_pr)
+                    confirmed_peer = self._client.get_pull_request(slug, peer_num)
+                except _FATAL_AUTH_ERRORS:
+                    raise
+                except (GitHubAPIError, GitHubAppAuthError) as exc:
+                    incomplete_peers.append(f"#{peer_num}: {_transient_error_label(exc)}")
+                    peer_verdict = None
+                    break
                 if confirmed_peer is None:
                     incomplete_peers.append(f"#{peer_num}: missing_snapshot")
-                    continue
+                    peer_verdict = None
+                    break
                 if str(confirmed_peer.get("state") or "").lower() != "open":
                     self._forget_open_pr(slug, peer_num)
-                    continue
+                    peer_verdict = None
+                    break
                 confirmed_peer_head = str(
                     (confirmed_peer.get("head") or {}).get("sha") or ""
                 ).lower()
                 if not confirmed_peer_head:
                     incomplete_peers.append(f"#{peer_num}: missing_head_sha")
-                    continue
+                    peer_verdict = None
+                    break
                 if confirmed_peer_head != target_sha:
                     with self._checkpoint_lock:
                         self._set_pr_head_locked(slug, peer_num, confirmed_peer_head)
+                    peer_verdict = None
+                    break
+                if _pr_metadata_fingerprint(confirmed_peer) != _pr_metadata_fingerprint(peer_pr):
+                    peer_pr = confirmed_peer
+                    peer_drifted = True
                     continue
                 peer_verdict = self._evaluator(peer_snapshot)
-            except _FATAL_AUTH_ERRORS:
-                raise
-            except (GitHubAPIError, GitHubAppAuthError) as exc:
-                incomplete_peers.append(f"#{peer_num}: {_transient_error_label(exc)}")
+                break
+            if peer_drifted:
+                incomplete_peers.append(f"#{peer_num}: metadata_drifted")
+                continue
+            if peer_verdict is None:
                 continue
             with self._checkpoint_lock:
                 self._set_pr_verdict_locked(slug, peer_num, peer_verdict)
@@ -2235,6 +2287,7 @@ class Reconciler:
         self._remember_open_pr(slug, pr_number)
         locked_head = live_head
         locked_repo_id = resolved_repo_id
+        last_drift_reason = "head_moving"
 
         for _attempt in range(MAX_HEAD_RACE_RETRIES):
             coord_key: EvaluationKey = (
@@ -2357,6 +2410,13 @@ class Reconciler:
                         return _HeadMoved(
                             head_sha=confirmed_head,
                             repo_id=confirmed_repo_id,
+                            reason="head_moving",
+                        )
+                    if _pr_metadata_fingerprint(confirmed_pr) != _pr_metadata_fingerprint(fresh_pr):
+                        return _HeadMoved(
+                            head_sha=confirmed_head or snapshot.head_sha,
+                            repo_id=confirmed_repo_id,
+                            reason="pr_metadata_drifted",
                         )
 
                     verdict = self._evaluator(snapshot)
@@ -2478,6 +2538,7 @@ class Reconciler:
             if isinstance(raw_result, _HeadMoved):
                 locked_head = raw_result.head_sha
                 locked_repo_id = raw_result.repo_id
+                last_drift_reason = raw_result.reason
                 stale_expected = bool(
                     expected_head_sha and locked_head and expected_head_sha.lower() != locked_head
                 )
@@ -2499,6 +2560,49 @@ class Reconciler:
                 error=raw_result.error,
             )
 
+        drift_desc = (
+            f"Withheld gate status for {locked_head[:7]}: PR metadata drifted during evaluation"
+            if last_drift_reason == "pr_metadata_drifted"
+            else f"Withheld gate status for {locked_head[:7]}: PR head moved during evaluation"
+        )[:140]
+        withheld_drift = GateVerdict(
+            repo=slug,
+            pr_number=pr_number,
+            head_sha=locked_head,
+            state="pending",
+            description=drift_desc,
+            reasons=(last_drift_reason,),
+        )
+        pub_drift: StatusPublishResult | None = None
+        if (
+            self._client.profile.mutations_enabled
+            and not self._client.token_provider.is_halted
+            and locked_head
+        ):
+            try:
+                with self._head_coordination_lock(slug, locked_head):
+                    pub_drift = self._client.publish_commit_status_idempotent(
+                        slug,
+                        locked_head,
+                        state=withheld_drift.state,
+                        description=withheld_drift.description,
+                        context=withheld_drift.context,
+                        target_url=withheld_drift.target_url,
+                    )
+            except _FATAL_AUTH_ERRORS as exc:
+                return PrReconcileResult(
+                    repo=slug,
+                    pr_number=pr_number,
+                    head_sha=locked_head,
+                    source=source,
+                    profile=self._client.profile.name,
+                    status="halted",
+                    stale_expected_head=stale_expected,
+                    owner_action=exc.diagnostic,
+                )
+            except (GitHubAPIError, GitHubAppAuthError):
+                pub_drift = None
+
         return PrReconcileResult(
             repo=slug,
             pr_number=pr_number,
@@ -2506,7 +2610,10 @@ class Reconciler:
             source=source,
             profile=self._client.profile.name,
             status="head_moving",
+            verdict=withheld_drift,
+            publish_result=pub_drift,
             stale_expected_head=stale_expected,
+            error=last_drift_reason,
         )
 
     def _remember_open_pr(self, slug: str, pr_number: int) -> None:

@@ -461,19 +461,52 @@ def run_background_poll_cycle(
     poll_status.record_success()
 
 
+DEFAULT_WEBHOOK_REQUEST_TIMEOUT_SECONDS = 15.0
+
+
 def create_webhook_http_server(
     reconciler: Reconciler,
     *,
     host: str = "127.0.0.1",
     port: int = 8080,
     poll_status: BackgroundPollStatus | None = None,
+    request_timeout_seconds: float = DEFAULT_WEBHOOK_REQUEST_TIMEOUT_SECONDS,
 ) -> ThreadingHTTPServer:
     """Create a stdlib ThreadingHTTPServer handling ``/healthz`` and ``/webhook``."""
 
+    if not math.isfinite(request_timeout_seconds) or request_timeout_seconds <= 0:
+        raise ValueError(
+            f"request_timeout_seconds must be a finite positive number: {request_timeout_seconds!r}"
+        )
+
     class _WebhookHandler(BaseHTTPRequestHandler):
+        timeout = float(request_timeout_seconds)
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Metadata-only silence in default server handler; never log raw headers/bodies.
             return
+
+        def _read_bounded_body(self, content_length: int) -> bytes:
+            """Read exact ``content_length`` bytes within ``request_timeout_seconds``."""
+
+            if content_length == 0:
+                return b""
+            deadline = time.monotonic() + self.timeout
+            chunks: list[bytes] = []
+            remaining = content_length
+            read_chunk = getattr(self.rfile, "read1", self.rfile.read)
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("webhook request body read deadline exceeded")
+                self.connection.settimeout(left)
+                chunk = read_chunk(min(remaining, 65536))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            self.connection.settimeout(self.timeout)
+            return b"".join(chunks)
 
         def _send_json(
             self,
@@ -537,7 +570,26 @@ def create_webhook_http_server(
                 self._send_json(413, {"error": "payload_too_large"})
                 return
 
-            raw_body = self.rfile.read(content_length)
+            try:
+                raw_body = self._read_bounded_body(content_length)
+            except TimeoutError:
+                self.close_connection = True
+                try:
+                    self.connection.settimeout(min(self.timeout, 5.0))
+                    self._send_json(408, {"error": "request_timeout"})
+                except OSError:
+                    pass
+                return
+            except OSError:
+                self.close_connection = True
+                return
+            if len(raw_body) < content_length:
+                self.close_connection = True
+                try:
+                    self._send_json(400, {"error": "incomplete_body"})
+                except OSError:
+                    pass
+                return
             header_map = {k: v for k, v in self.headers.items()}
             try:
                 result = reconciler.handle_webhook(header_map, raw_body)

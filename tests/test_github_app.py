@@ -1929,6 +1929,7 @@ class FakeGitHubServer:
         labels: tuple[str, ...] = (),
         state: str = "open",
         draft: bool = False,
+        base_ref: str = "main",
         repo_id: int = 101,
         updated_at: str = "2026-12-07T00:00:00Z",
         etag: str | None = None,
@@ -1943,7 +1944,7 @@ class FakeGitHubServer:
             "labels": [{"name": label} for label in labels],
             "head": {"sha": head_sha, "ref": f"feat/pr-{pr_number}"},
             "base": {
-                "ref": "main",
+                "ref": base_ref,
                 "repo": {"id": repo_id, "full_name": slug, "default_branch": "main"},
             },
         }
@@ -5012,6 +5013,181 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertIsNotNone(buried_repeat.publish_result)
         self.assertEqual(buried_repeat.publish_result.action, "skipped_unchanged")
 
+    def test_pr_metadata_drift_revalidates_and_fails_closed_for_primary_and_peer_prs(
+        self,
+    ) -> None:
+        # 1. Primary PR single metadata drift (label added mid-collection without changing head_sha):
+        #    MUST detect drift on confirmation, re-evaluate fresh metadata, and publish failure!
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr("acme/widget", 101, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 1010,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        rec = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        orig_files = rec.client.list_pull_files_metadata
+        drifted_once = {"done": False}
+
+        def mutate_label_mid_collection(repo: str, pr_number: int, **kw: Any) -> list[dict[str, Any]]:
+            files = orig_files(repo, pr_number, **kw)
+            if pr_number == 101 and not drifted_once["done"]:
+                drifted_once["done"] = True
+                server.set_pr(
+                    "acme/widget",
+                    101,
+                    head_sha=SHA_A,
+                    labels=("builder:codex", "claude-audit-blocked"),
+                )
+            return files
+
+        rec.client.list_pull_files_metadata = mutate_label_mid_collection  # type: ignore[method-assign]
+        res_101 = rec.reconcile_pr("acme/widget", 101, source="poll")
+        self.assertEqual(res_101.status, "published")
+        self.assertEqual(res_101.verdict.state, "failure")
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "failure")
+
+        # 2. Primary PR perpetual metadata drift (base_ref/draft keeps changing on same head_sha):
+        #    MUST exhaust retries and publish fail-closed 'pending' to invalidate stale 'success'!
+        server2 = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server2.set_pr("acme/widget", 102, head_sha=SHA_B, labels=("builder:codex",))
+        server2.set_checks(
+            "acme/widget",
+            SHA_B,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 1020,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_B,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        rec2 = self._make_reconciler(
+            server2,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        ok_102 = rec2.reconcile_pr("acme/widget", 102, source="poll")
+        self.assertEqual(ok_102.status, "published")
+        self.assertEqual(server2.statuses[("acme/widget", SHA_B)][0]["state"], "success")
+
+        orig_files2 = rec2.client.list_pull_files_metadata
+        drift_seq = {"n": 0}
+
+        def perpetually_drift_metadata(repo: str, pr_number: int, **kw: Any) -> list[dict[str, Any]]:
+            files = orig_files2(repo, pr_number, **kw)
+            drift_seq["n"] += 1
+            server2.set_pr(
+                "acme/widget",
+                102,
+                head_sha=SHA_B,
+                labels=("builder:codex",),
+                draft=(drift_seq["n"] % 2 == 1),
+                base_ref=f"release-{drift_seq['n']}",
+            )
+            return files
+
+        rec2.client.list_pull_files_metadata = perpetually_drift_metadata  # type: ignore[method-assign]
+        drift_res = rec2.reconcile_pr("acme/widget", 102, source="poll")
+        self.assertEqual(drift_res.status, "head_moving")
+        self.assertEqual(drift_res.error, "pr_metadata_drifted")
+        self.assertIsNotNone(drift_res.verdict)
+        self.assertEqual(drift_res.verdict.state, "pending")
+        self.assertEqual(drift_res.verdict.reasons, ("pr_metadata_drifted",))
+        self.assertIsNotNone(drift_res.publish_result)
+        self.assertEqual(drift_res.publish_result.action, "published")
+        self.assertEqual(server2.statuses[("acme/widget", SHA_B)][0]["state"], "pending")
+
+        # 3. Shared-HEAD peer PR single metadata drift (peer flips draft=True mid-collection):
+        #    MUST detect drift on peer confirmation, re-evaluate peer, and aggregate 'pending'!
+        server3 = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server3.set_pr("acme/widget", 201, head_sha=SHA_C, labels=("builder:codex",))
+        server3.set_pr("acme/widget", 202, head_sha=SHA_C, labels=("builder:codex",))
+        server3.set_checks(
+            "acme/widget",
+            SHA_C,
+            [
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                {
+                    "id": 2010,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_C,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "dedicated-reviewer-app"},
+                },
+            ],
+        )
+        rec3 = self._make_reconciler(
+            server3,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("dedicated-reviewer-app",),
+        )
+        orig_files3 = rec3.client.list_pull_files_metadata
+        peer_drifted_once = {"done": False}
+
+        def mutate_peer_once(repo: str, pr_number: int, **kw: Any) -> list[dict[str, Any]]:
+            files = orig_files3(repo, pr_number, **kw)
+            if pr_number == 202 and not peer_drifted_once["done"]:
+                peer_drifted_once["done"] = True
+                server3.set_pr(
+                    "acme/widget",
+                    202,
+                    head_sha=SHA_C,
+                    labels=("builder:codex",),
+                    draft=True,
+                )
+            return files
+
+        rec3.client.list_pull_files_metadata = mutate_peer_once  # type: ignore[method-assign]
+        res_201 = rec3.reconcile_pr("acme/widget", 201, source="poll")
+        self.assertEqual(res_201.status, "published")
+        self.assertEqual(res_201.verdict.state, "pending")
+        self.assertEqual(server3.statuses[("acme/widget", SHA_C)][0]["state"], "pending")
+
+        # 4. Shared-HEAD peer PR perpetual metadata drift -> incomplete peer -> fail-closed 'error'!
+        peer_drift_seq = {"n": 0}
+
+        def mutate_peer_forever(repo: str, pr_number: int, **kw: Any) -> list[dict[str, Any]]:
+            files = orig_files3(repo, pr_number, **kw)
+            if pr_number == 202:
+                peer_drift_seq["n"] += 1
+                server3.set_pr(
+                    "acme/widget",
+                    202,
+                    head_sha=SHA_C,
+                    labels=("builder:codex", f"drift-{peer_drift_seq['n']}"),
+                )
+            return files
+
+        rec3.client.list_pull_files_metadata = mutate_peer_forever  # type: ignore[method-assign]
+        res_201_err = rec3.reconcile_pr("acme/widget", 201, source="poll")
+        self.assertEqual(res_201_err.status, "error")
+        self.assertIn("metadata_drifted", res_201_err.error or "")
+        self.assertEqual(res_201_err.verdict.state, "error")
+        self.assertEqual(server3.statuses[("acme/widget", SHA_C)][0]["state"], "error")
+
     def test_poll_once_isolates_transient_token_exchange_502_while_revocation_still_halts(
         self,
     ) -> None:
@@ -5529,6 +5705,92 @@ class CliServerAndPackagingTests(unittest.TestCase):
             self.assertEqual(halted_status, 503)
             self.assertEqual(halted_health["status"], "halted")
             self.assertIsNotNone(halted_health["owner_action"])
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            thread.join(timeout=5.0)
+
+    def test_webhook_http_server_bounds_stalled_and_truncated_client_reads(self) -> None:
+        import socket
+
+        server = FakeGitHubServer(profile_name="shadow")
+        server.set_pr("acme/widget", 4, head_sha=SHA_A)
+        config = _make_config(profile_name="shadow", repos=("acme/widget",))
+        provider = InstallationTokenProvider(
+            config, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock
+        )
+        client = GitHubAppClient(
+            provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
+        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+
+        with self.assertRaises(ValueError):
+            github_app_cli.create_webhook_http_server(
+                reconciler, host="127.0.0.1", port=0, request_timeout_seconds=0
+            )
+        with self.assertRaises(ValueError):
+            github_app_cli.create_webhook_http_server(
+                reconciler, host="127.0.0.1", port=0, request_timeout_seconds=float("nan")
+            )
+
+        http_server = github_app_cli.create_webhook_http_server(
+            reconciler, host="127.0.0.1", port=0, request_timeout_seconds=0.35
+        )
+        port = http_server.server_address[1]
+        thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1. Stalled POST /webhook client -> server times out with 408 Request Timeout.
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                sock.settimeout(5.0)
+                sock.sendall(
+                    b"POST /webhook HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Length: 100\r\n"
+                    b"\r\n"
+                    b'{"partial":'
+                )
+                chunks: list[bytes] = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+            self.assertIn("408", raw_resp.splitlines()[0])
+            self.assertIn("request_timeout", raw_resp)
+
+            # 2. Premature EOF (short read) -> server returns 400 Bad Request cleanly.
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                sock.settimeout(5.0)
+                sock.sendall(
+                    b"POST /webhook HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Length: 100\r\n"
+                    b"\r\n"
+                    b'{"short":1}'
+                )
+                sock.shutdown(socket.SHUT_WR)
+                chunks = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                eof_resp = b"".join(chunks).decode("utf-8", errors="replace")
+            self.assertIn("400", eof_resp.splitlines()[0])
+            self.assertIn("incomplete_body", eof_resp)
+
+            # 3. Server remains responsive immediately afterwards.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/healthz")
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(body["status"], "ok")
+            finally:
+                conn.close()
         finally:
             http_server.shutdown()
             http_server.server_close()
