@@ -74,6 +74,8 @@ DEFAULT_TRUSTED_AUDIT_AUTHORS: frozenset[str] = frozenset(
         "claude-audit-bot[bot]",
     }
 )
+DEFAULT_TRUSTED_AUDIT_APP_SLUGS: frozenset[str] = frozenset({"github-actions"})
+DEFAULT_TRUSTED_AUDIT_CREATORS: frozenset[str] = frozenset({"github-actions[bot]"})
 _AUDIT_LANE_ALIASES: Mapping[str, str] = {
     "claude-audit": "claude",
     "devin-cli": "devin",
@@ -608,31 +610,109 @@ def _is_publication_comment_attested(
     return False
 
 
+def _is_trusted_audit_status(
+    status_obj: Mapping[str, Any],
+    *,
+    pr_author: str,
+    trusted_creators_lower: frozenset[str],
+    trusted_app_slugs_lower: frozenset[str],
+) -> bool:
+    """Authenticate a ``code-mower/audit/<lane>`` commit status against trusted creators/apps.
+
+    Fail closed: rejects statuses with missing creator/app metadata, untrusted
+    creators or apps, and any status created by the PR author themselves.
+    """
+
+    creator_obj = status_obj.get("creator")
+    creator_login = (
+        str(creator_obj.get("login") or "").strip().lower()
+        if isinstance(creator_obj, Mapping)
+        else ""
+    )
+    app_obj = status_obj.get("app")
+    app_slug = (
+        str(app_obj.get("slug") or "").strip().lower()
+        if isinstance(app_obj, Mapping)
+        else ""
+    )
+    if not creator_login and not app_slug:
+        return False
+    if pr_author and creator_login and creator_login == pr_author:
+        return False
+    if creator_login and creator_login not in trusted_creators_lower:
+        return False
+    if app_slug and app_slug not in trusted_app_slugs_lower:
+        return False
+    return True
+
+
+def _is_trusted_audit_check_run(
+    check_run: Mapping[str, Any],
+    *,
+    pr_author: str,
+    trusted_creators_lower: frozenset[str],
+    trusted_app_slugs_lower: frozenset[str],
+) -> bool:
+    """Authenticate a ``code-mower/audit/<lane>`` check run against trusted app slugs/creators.
+
+    Fail closed: requires a non-empty trusted ``app.slug`` and rejects any
+    self-authored or untrusted creator metadata.
+    """
+
+    app_obj = check_run.get("app")
+    app_slug = (
+        str(app_obj.get("slug") or "").strip().lower()
+        if isinstance(app_obj, Mapping)
+        else ""
+    )
+    if not app_slug or app_slug not in trusted_app_slugs_lower:
+        return False
+    creator_obj = check_run.get("creator")
+    creator_login = (
+        str(creator_obj.get("login") or "").strip().lower()
+        if isinstance(creator_obj, Mapping)
+        else ""
+    )
+    if pr_author and creator_login and creator_login == pr_author:
+        return False
+    if creator_login and creator_login not in trusted_creators_lower:
+        return False
+    return True
+
+
 def extract_exact_head_audit_verdicts(
     snapshot: PullRequestSnapshot,
     *,
     trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
+    trusted_audit_app_slugs: frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
 ) -> dict[str, str]:
     """Extract lane audit verdicts strictly bound to ``snapshot.head_sha``.
 
     Accepted exact-HEAD evidence sources:
     1. Commit statuses on ``snapshot.head_sha`` with context ``code-mower/audit/<lane>``
-       (newest status per context wins).
+       created by an authenticated trusted creator/app (never empty metadata, never
+       the PR author; newest trusted status per context wins).
     2. Check runs on ``snapshot.head_sha`` with name ``code-mower/audit/<lane>``
-       (ignoring any check run whose ``head_sha`` disagrees with ``snapshot.head_sha``).
+       owned by an authenticated trusted GitHub App slug (ignoring any check run
+       whose ``head_sha`` disagrees with ``snapshot.head_sha`` or lacks trusted
+       app metadata).
     3. Canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comments from ``github-actions[bot]``
        (when present in ``trusted_audit_authors``) whose ``repository_id``, ``pr_number``,
        ``head_sha_start``, ``head_sha_end``, ``CODE_MOWER_AUDIT_RUN`` body digest, AND
        completed-success publication workflow receipt attestation all verify.
 
-    PR labels (``<lane>-audit-done``) and unattested comments are never accepted as
-    exact-HEAD proof.
+    PR labels (``<lane>-audit-done``), unauthenticated statuses/check-runs, and
+    unattested comments are never accepted as exact-HEAD proof.
     """
 
     target_sha = snapshot.head_sha.lower()
+    pr_author_lower = str(snapshot.author or "").strip().lower()
+    trusted_creators_lower = frozenset(c.strip().lower() for c in trusted_audit_creators if c)
+    trusted_app_slugs_lower = frozenset(s.strip().lower() for s in trusted_audit_app_slugs if s)
     verdicts: dict[str, str] = {}
 
-    # 1. Exact-HEAD commit statuses (newest first per GitHub REST API).
+    # 1. Authenticated exact-HEAD commit statuses (newest trusted status first).
     seen_audit_status_lanes: set[str] = set()
     for st in snapshot.commit_statuses:
         ctx = str(st.get("context") or "").strip()
@@ -640,6 +720,13 @@ def extract_exact_head_audit_verdicts(
             continue
         lane = _normalize_audit_lane(ctx[len(AUDIT_STATUS_PREFIX) :])
         if not lane or lane in seen_audit_status_lanes:
+            continue
+        if not _is_trusted_audit_status(
+            st,
+            pr_author=pr_author_lower,
+            trusted_creators_lower=trusted_creators_lower,
+            trusted_app_slugs_lower=trusted_app_slugs_lower,
+        ):
             continue
         seen_audit_status_lanes.add(lane)
         state = str(st.get("state") or "").lower()
@@ -650,8 +737,9 @@ def extract_exact_head_audit_verdicts(
         elif state == "pending":
             verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pending")
 
-    # 2. Exact-HEAD check runs (latest per lane by execution recency: started_at/id,
-    #    NOT completed_at first so an in-progress/queued rerun overrides a stale completed run).
+    # 2. Authenticated exact-HEAD check runs (latest per lane by execution recency:
+    #    started_at/id, NOT completed_at first so an in-progress/queued rerun overrides
+    #    a stale completed run).
     latest_check_by_lane: dict[str, tuple[tuple[str, int, int], str]] = {}
     for index, run in enumerate(snapshot.check_runs):
         name = str(run.get("name") or "").strip()
@@ -659,6 +747,13 @@ def extract_exact_head_audit_verdicts(
             continue
         run_sha = str(run.get("head_sha") or "").strip().lower()
         if run_sha and run_sha != target_sha:
+            continue
+        if not _is_trusted_audit_check_run(
+            run,
+            pr_author=pr_author_lower,
+            trusted_creators_lower=trusted_creators_lower,
+            trusted_app_slugs_lower=trusted_app_slugs_lower,
+        ):
             continue
         lane = _normalize_audit_lane(name[len(AUDIT_STATUS_PREFIX) :])
         if not lane:
@@ -738,6 +833,8 @@ def default_metadata_gate_evaluator(
     snapshot: PullRequestSnapshot,
     *,
     trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
+    trusted_audit_app_slugs: frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
 ) -> GateVerdict:
     """Deterministic metadata-only merge-bar evaluator enforcing exact-HEAD and green CI.
 
@@ -824,6 +921,8 @@ def default_metadata_gate_evaluator(
     exact_head_verdicts = extract_exact_head_audit_verdicts(
         snapshot,
         trusted_audit_authors=trusted_audit_authors,
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
     )
 
     blocked_labels = sorted(label for label in label_set if label.endswith("-audit-blocked"))
@@ -1422,9 +1521,12 @@ class Reconciler:
 
         publication_check_runs_list: list[Mapping[str, Any]] = []
         if comments and repo_id is not None:
-            seen_wf_shas: set[str] = {head_sha}
-            fetched_wf_count = 0
-            for comment in comments:
+            # GitHub returns issue comments oldest-first; collect parsed publication
+            # candidates and prioritize the most recent distinct workflow SHAs first
+            # before applying the bounded per-PR fetch cap.
+            pub_candidates: list[tuple[tuple[int, int, int], str]] = []
+            for idx in range(len(comments) - 1, -1, -1):
+                comment = comments[idx]
                 author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
                 if author != "github-actions[bot]":
                     continue
@@ -1436,7 +1538,14 @@ class Reconciler:
                 )
                 if parsed is None:
                     continue
-                _, _, _, wf_sha = parsed
+                marker, _run_id, comment_id, wf_sha = parsed
+                created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
+                pub_candidates.append(((created_at, comment_id, idx), wf_sha))
+
+            pub_candidates.sort(key=lambda item: item[0], reverse=True)
+            seen_wf_shas: set[str] = {head_sha}
+            fetched_wf_count = 0
+            for _sort_key, wf_sha in pub_candidates:
                 if wf_sha in seen_wf_shas or fetched_wf_count >= _MAX_PUBLICATION_WORKFLOW_SHAS_PER_PR:
                     continue
                 seen_wf_shas.add(wf_sha)

@@ -59,7 +59,9 @@ from .profiles import (
 )
 from .reconciler import (
     AUDIT_STATUS_PREFIX,
+    DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
     DEFAULT_TRUSTED_AUDIT_AUTHORS,
+    DEFAULT_TRUSTED_AUDIT_CREATORS,
     DeliveryDeduplicator,
     EvaluationCoordinator,
     GateVerdict,
@@ -90,7 +92,9 @@ __all__ = [
     "DEFAULT_API_BASE_URL",
     "DEFAULT_JWT_TTL_SECONDS",
     "DEFAULT_REFRESH_SKEW_SECONDS",
+    "DEFAULT_TRUSTED_AUDIT_APP_SLUGS",
     "DEFAULT_TRUSTED_AUDIT_AUTHORS",
+    "DEFAULT_TRUSTED_AUDIT_CREATORS",
     "DENIED_OPERATIONS",
     "DispatchReceipt",
     "DeliveryDeduplicator",

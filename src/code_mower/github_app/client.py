@@ -291,6 +291,7 @@ class GitHubAppClient:
         self._api_base_url = token_provider.config.api_base_url
         self._transport = transport or _default_api_transport
         self._clock = clock or time.time
+        self._monotonic = clock if clock is not None else time.monotonic
         self._sleep = sleep or time.sleep
         self._max_etag_entries = max(1, int(max_etag_entries))
         self._max_rate_limit_retries = max(0, int(max_rate_limit_retries))
@@ -298,6 +299,8 @@ class GitHubAppClient:
         self._timeout_seconds = float(timeout_seconds)
         self._etag_lock = threading.Lock()
         self._etags: OrderedDict[str, str] = OrderedDict()
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limit_until: float | None = None
         self._backoff_events: deque[dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BACKOFF_EVENTS)
 
     @property
@@ -343,6 +346,37 @@ class GitHubAppClient:
             if isinstance(path, str) and isinstance(etag, str):
                 self.set_cached_etag(path, etag)
 
+    def _record_rate_limit_deadline(self, wait_seconds: float) -> float:
+        """Record a thread-safe shared rate-limit deadline across all client requests."""
+
+        if wait_seconds <= 0:
+            return 0.0
+        now_mono = self._monotonic()
+        candidate = now_mono + wait_seconds
+        with self._rate_limit_lock:
+            if self._rate_limit_until is None or candidate > self._rate_limit_until:
+                self._rate_limit_until = candidate
+            return max(0.0, self._rate_limit_until - now_mono)
+
+    def _check_shared_rate_limit(self, method: str, path: str) -> None:
+        """Fail fast without sending transport requests while a shared deadline is active."""
+
+        now_mono = self._monotonic()
+        with self._rate_limit_lock:
+            until = self._rate_limit_until
+            if until is None:
+                return
+            remaining = until - now_mono
+            if remaining <= 0:
+                self._rate_limit_until = None
+                return
+        raise GitHubAppRateLimitError(
+            f"GitHub API {method} {path} deferred by active shared rate-limit deadline "
+            f"({remaining:.1f}s remaining)",
+            http_status=429,
+            retry_after_seconds=remaining,
+        )
+
     def request(
         self,
         method: str,
@@ -366,6 +400,7 @@ class GitHubAppClient:
             raise ValueError(f"GitHub API path must start with '/': {path!r}")
 
         self._token_provider.assert_not_halted()
+        self._check_shared_rate_limit(upper_method, path)
 
         encoded_body = (
             json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -377,7 +412,12 @@ class GitHubAppClient:
         rate_limit_attempt = 0
 
         while True:
-            token = self._token_provider.get_token(force_refresh=refreshed_on_401)
+            try:
+                token = self._token_provider.get_token(force_refresh=refreshed_on_401)
+            except GitHubAppRateLimitError as exc:
+                if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
+                    self._record_rate_limit_deadline(exc.retry_after_seconds)
+                raise
             headers: dict[str, str] = {
                 "Accept": accept,
                 "Authorization": f"Bearer {token.token}",
@@ -414,14 +454,15 @@ class GitHubAppClient:
             if is_rate_limit_response(raw_response.status, rate_limit, raw_response.body):
                 required_wait = required_rate_limit_wait_seconds(rate_limit, now=now_ts)
                 if required_wait is not None and required_wait > self._max_backoff_seconds:
+                    effective_wait = self._record_rate_limit_deadline(required_wait)
                     # Honor server-provided rate-limit reset deadlines instead of sleeping a
                     # shorter capped duration and retrying prematurely.
                     raise GitHubAppRateLimitError(
                         f"GitHub API {upper_method} {path} rate-limited with HTTP "
-                        f"{raw_response.status} (required wait {required_wait:.1f}s exceeds "
+                        f"{raw_response.status} (required wait {effective_wait:.1f}s exceeds "
                         f"max_backoff_seconds={self._max_backoff_seconds:.1f}s)",
                         http_status=raw_response.status,
-                        retry_after_seconds=required_wait,
+                        retry_after_seconds=effective_wait,
                     )
                 delay = compute_backoff_seconds(
                     rate_limit,
@@ -429,6 +470,8 @@ class GitHubAppClient:
                     attempt=rate_limit_attempt,
                     max_backoff_seconds=self._max_backoff_seconds,
                 )
+                if delay > 0:
+                    self._record_rate_limit_deadline(delay)
                 if rate_limit_attempt >= self._max_rate_limit_retries:
                     raise RateLimitExceededError(upper_method, path, raw_response.status, delay)
                 self._backoff_events.append(
@@ -440,7 +483,16 @@ class GitHubAppClient:
                         "delay_seconds": delay,
                     }
                 )
+                local_wait_until = self._monotonic() + delay
                 self._sleep(delay)
+                # If another thread recorded a longer deadline while we slept, honor it.
+                with self._rate_limit_lock:
+                    extended = (
+                        self._rate_limit_until is not None
+                        and self._rate_limit_until > local_wait_until + 0.05
+                    )
+                if extended:
+                    self._check_shared_rate_limit(upper_method, path)
                 rate_limit_attempt += 1
                 continue
 
@@ -480,23 +532,20 @@ class GitHubAppClient:
 
             # Proactive pacing when primary rate limit is exhausted on a 2xx response.
             if rate_limit.remaining == 0 and rate_limit.reset_at is not None:
-                delay = compute_backoff_seconds(
-                    rate_limit,
-                    now=now_ts,
-                    attempt=0,
-                    max_backoff_seconds=self._max_backoff_seconds,
-                )
-                if delay > 0:
-                    self._backoff_events.append(
-                        {
-                            "method": upper_method,
-                            "path": path,
-                            "status": raw_response.status,
-                            "attempt": 0,
-                            "delay_seconds": delay,
-                        }
-                    )
-                    self._sleep(delay)
+                required_wait = required_rate_limit_wait_seconds(rate_limit, now=now_ts)
+                if required_wait is not None and required_wait > 0:
+                    self._record_rate_limit_deadline(required_wait)
+                    if required_wait <= self._max_backoff_seconds:
+                        self._backoff_events.append(
+                            {
+                                "method": upper_method,
+                                "path": path,
+                                "status": raw_response.status,
+                                "attempt": 0,
+                                "delay_seconds": required_wait,
+                            }
+                        )
+                        self._sleep(required_wait)
 
             link_header = str(raw_response.headers.get("link") or "").strip()
             has_next_page = bool(_LINK_NEXT_RE.search(link_header))

@@ -1200,6 +1200,54 @@ class ClientBoundaryETagAndRateLimitTests(unittest.TestCase):
         self.assertEqual(clock.sleeps, [])
         self.assertFalse(client2.token_provider.is_halted)
 
+    def test_shared_rate_limit_deadline_blocks_subsequent_requests_until_expiry(self) -> None:
+        clock = FakeClock(1_770_000_000.0)
+        calls = {"n": 0}
+
+        def transport(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> RawHttpResponse:
+            del method, url, headers, body, timeout
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _json_response(
+                    429,
+                    {"message": "You have exceeded a secondary rate limit."},
+                    headers={"Retry-After": "300"},
+                )
+            return _json_response(200, [])
+
+        client, _ = self._build_client(transport, clock=clock)
+
+        # First call receives Retry-After: 300 (> max_backoff_seconds=60) and records shared deadline.
+        with self.assertRaises(GitHubAppRateLimitError) as first_ctx:
+            client.list_open_pulls("acme/widget")
+        self.assertEqual(first_ctx.exception.retry_after_seconds, 300.0)
+        self.assertEqual(calls["n"], 1)
+
+        # Immediate second request fails fast with ZERO transport calls!
+        with self.assertRaises(GitHubAppRateLimitError) as second_ctx:
+            client.get_pull_request("acme/widget", 1)
+        self.assertEqual(second_ctx.exception.retry_after_seconds, 300.0)
+        self.assertEqual(calls["n"], 1)
+
+        # Still deferred 1s before expiry (still zero extra transport calls).
+        clock.advance(299)
+        with self.assertRaises(GitHubAppRateLimitError) as third_ctx:
+            client.list_open_pulls("acme/widget")
+        self.assertAlmostEqual(third_ctx.exception.retry_after_seconds or 0.0, 1.0, places=3)
+        self.assertEqual(calls["n"], 1)
+
+        # Once the deadline expires, requests resume normally.
+        clock.advance(1)
+        pulls, _, _ = client.list_open_pulls("acme/widget")
+        self.assertEqual(pulls, [])
+        self.assertEqual(calls["n"], 2)
+
 
 class WebhookAndDispatcherTests(unittest.TestCase):
     def test_hmac_sha256_verification_and_metadata_only_parsing(self) -> None:
@@ -1470,15 +1518,16 @@ class FakeGitHubServer:
         *,
         lane: str,
         state: str = "success",
+        creator: str | None = "github-actions[bot]",
     ) -> None:
-        self.statuses.setdefault((repo.lower(), head_sha.lower()), []).insert(
-            0,
-            {
-                "context": f"code-mower/audit/{lane}",
-                "state": state,
-                "description": f"{lane} exact-HEAD audit {state}",
-            },
-        )
+        entry: dict[str, Any] = {
+            "context": f"code-mower/audit/{lane}",
+            "state": state,
+            "description": f"{lane} exact-HEAD audit {state}",
+        }
+        if creator is not None:
+            entry["creator"] = {"login": creator}
+        self.statuses.setdefault((repo.lower(), head_sha.lower()), []).insert(0, entry)
 
     def add_audit_publication_comment(
         self,
@@ -2093,9 +2142,174 @@ class ReconciliationFixturesTests(unittest.TestCase):
             base_ref="main",
             updated_at="2026-12-07T00:01:00Z",
             check_runs=({"name": "ci", "status": "completed", "conclusion": "success"},),
-            commit_statuses=({"context": "code-mower/audit/codex", "state": "success"},),
+            commit_statuses=(
+                {
+                    "context": "code-mower/audit/codex",
+                    "state": "success",
+                    "creator": {"login": "github-actions[bot]"},
+                },
+            ),
         )
         self.assertEqual(default_metadata_gate_evaluator(self_audit_b).state, "pending")
+
+    def test_audit_status_and_check_run_forgery_by_untrusted_or_author_is_rejected(self) -> None:
+        # 1. PR author or untrusted contributor with write access forging a commit status
+        #    MUST be rejected (including empty/missing creator metadata!).
+        for forged_status in (
+            # PR author forging their own audit status
+            {
+                "context": "code-mower/audit/claude",
+                "state": "success",
+                "creator": {"login": "dev"},
+            },
+            # Arbitrary write-access contributor forging an audit status
+            {
+                "context": "code-mower/audit/claude",
+                "state": "success",
+                "creator": {"login": "malicious-collaborator"},
+            },
+            # Missing creator and app metadata (unauthenticated)
+            {
+                "context": "code-mower/audit/claude",
+                "state": "success",
+            },
+            # Untrusted app slug
+            {
+                "context": "code-mower/audit/claude",
+                "state": "success",
+                "app": {"slug": "rogue-status-app"},
+            },
+        ):
+            snap = PullRequestSnapshot(
+                repo="acme/widget",
+                repo_id=101,
+                pr_number=77,
+                head_sha=SHA_A,
+                state="open",
+                draft=False,
+                author="dev",
+                labels=("builder:codex", "needs-claude-audit"),
+                head_ref="feat/forge",
+                base_ref="main",
+                updated_at="2026-12-07T00:00:00Z",
+                check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
+                commit_statuses=(forged_status,),
+            )
+            verdict = default_metadata_gate_evaluator(snap)
+            self.assertEqual(verdict.state, "pending")
+            self.assertEqual(verdict.reasons, ("audit_pending",))
+
+        # 2. Even if a caller misconfigures trusted_audit_creators to include the PR author,
+        #    self-authored commit statuses are ALWAYS rejected!
+        self_status_snap = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=77,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "needs-claude-audit"),
+            head_ref="feat/forge",
+            base_ref="main",
+            updated_at="2026-12-07T00:00:00Z",
+            check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
+            commit_statuses=(
+                {
+                    "context": "code-mower/audit/claude",
+                    "state": "success",
+                    "creator": {"login": "dev"},
+                },
+            ),
+        )
+        self.assertEqual(
+            default_metadata_gate_evaluator(
+                self_status_snap,
+                trusted_audit_creators=frozenset({"dev", "github-actions[bot]"}),
+            ).state,
+            "pending",
+        )
+
+        # 3. Forged audit check runs from untrusted apps or lacking app.slug MUST be rejected;
+        #    trusted app.slug="github-actions" passes cleanly.
+        for forged_check in (
+            {
+                "id": 1,
+                "name": "code-mower/audit/claude",
+                "head_sha": SHA_A,
+                "status": "completed",
+                "conclusion": "success",
+            },
+            {
+                "id": 2,
+                "name": "code-mower/audit/claude",
+                "head_sha": SHA_A,
+                "status": "completed",
+                "conclusion": "success",
+                "app": {"slug": "rogue-ci-app"},
+            },
+            {
+                "id": 3,
+                "name": "code-mower/audit/claude",
+                "head_sha": SHA_A,
+                "status": "completed",
+                "conclusion": "success",
+                "app": {"slug": "github-actions"},
+                "creator": {"login": "dev"},
+            },
+        ):
+            snap = PullRequestSnapshot(
+                repo="acme/widget",
+                repo_id=101,
+                pr_number=78,
+                head_sha=SHA_A,
+                state="open",
+                draft=False,
+                author="dev",
+                labels=("builder:codex", "needs-claude-audit"),
+                head_ref="feat/forge-check",
+                base_ref="main",
+                updated_at="2026-12-07T00:00:00Z",
+                check_runs=(
+                    {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                    forged_check,
+                ),
+            )
+            self.assertEqual(default_metadata_gate_evaluator(snap).state, "pending")
+
+        # 4. Untrusted forged status arriving AFTER a trusted blocked status cannot override it.
+        trusted_blocked_with_spoof = PullRequestSnapshot(
+            repo="acme/widget",
+            repo_id=101,
+            pr_number=79,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:codex", "needs-claude-audit"),
+            head_ref="feat/spoof-override",
+            base_ref="main",
+            updated_at="2026-12-07T00:00:00Z",
+            check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
+            commit_statuses=(
+                # Newer spoofed 'success' by PR author MUST be ignored!
+                {
+                    "context": "code-mower/audit/claude",
+                    "state": "success",
+                    "creator": {"login": "dev"},
+                },
+                # Trusted 'failure' by github-actions[bot] MUST remain authoritative!
+                {
+                    "context": "code-mower/audit/claude",
+                    "state": "failure",
+                    "creator": {"login": "github-actions[bot]"},
+                },
+            ),
+        )
+        self.assertEqual(
+            default_metadata_gate_evaluator(trusted_blocked_with_spoof).state,
+            "failure",
+        )
 
     def test_audit_check_run_ordering_prefers_newer_in_progress_rerun_over_older_completed(
         self,
@@ -2123,6 +2337,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": "success",
                     "started_at": "2026-12-07T00:00:00Z",
                     "completed_at": "2026-12-07T00:02:00Z",
+                    "app": {"slug": "github-actions"},
                 },
                 {
                     "id": 200,
@@ -2132,6 +2347,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": None,
                     "started_at": "2026-12-07T00:04:00Z",
                     "completed_at": None,
+                    "app": {"slug": "github-actions"},
                 },
             ),
         )
@@ -2161,6 +2377,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": "success",
                     "started_at": "2026-12-07T00:00:00Z",
                     "completed_at": "2026-12-07T00:02:00Z",
+                    "app": {"slug": "github-actions"},
                 },
                 {
                     "id": 250,
@@ -2170,6 +2387,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": None,
                     "started_at": None,
                     "completed_at": None,
+                    "app": {"slug": "github-actions"},
                 },
             ),
         )
@@ -2199,6 +2417,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": "failure",
                     "started_at": "2026-12-07T00:00:00Z",
                     "completed_at": "2026-12-07T00:02:00Z",
+                    "app": {"slug": "github-actions"},
                 },
                 {
                     "id": 200,
@@ -2208,6 +2427,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
                     "conclusion": "success",
                     "started_at": "2026-12-07T00:04:00Z",
                     "completed_at": "2026-12-07T00:06:00Z",
+                    "app": {"slug": "github-actions"},
                 },
             ),
         )
@@ -2232,7 +2452,11 @@ class ReconciliationFixturesTests(unittest.TestCase):
             commit_statuses=(
                 {"context": "code-mower/gate", "state": "failure"},
                 {"context": "ci/buildkite", "state": "failure"},
-                {"context": "code-mower/audit/claude", "state": "success"},
+                {
+                    "context": "code-mower/audit/claude",
+                    "state": "success",
+                    "creator": {"login": "github-actions[bot]"},
+                },
             ),
         )
         verdict_fail = default_metadata_gate_evaluator(failing_status)
@@ -2254,7 +2478,11 @@ class ReconciliationFixturesTests(unittest.TestCase):
             updated_at="2026-12-07T00:00:00Z",
             commit_statuses=(
                 {"context": "ci/circle", "state": "pending"},
-                {"context": "code-mower/audit/claude", "state": "success"},
+                {
+                    "context": "code-mower/audit/claude",
+                    "state": "success",
+                    "creator": {"login": "github-actions[bot]"},
+                },
             ),
         )
         verdict_pending = default_metadata_gate_evaluator(pending_status)
@@ -2278,7 +2506,11 @@ class ReconciliationFixturesTests(unittest.TestCase):
                 {"context": "code-mower/gate", "state": "failure"},
                 {"context": "ci/buildkite", "state": "success"},
                 {"context": "ci/buildkite", "state": "failure"},
-                {"context": "code-mower/audit/claude", "state": "success"},
+                {
+                    "context": "code-mower/audit/claude",
+                    "state": "success",
+                    "creator": {"login": "github-actions[bot]"},
+                },
             ),
         )
         verdict_ok = default_metadata_gate_evaluator(recovered_status)
@@ -2894,6 +3126,54 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(len(caught), 1)
         self.assertEqual(reconciler._head_locks, {})
 
+    def test_publication_receipt_fetch_prioritizes_five_most_recent_workflow_shas(self) -> None:
+        server = FakeGitHubServer(profile_name="active")
+        server.set_pr(
+            "acme/widget",
+            61,
+            head_sha=SHA_A,
+            labels=("builder:codex", "needs-claude-audit"),
+        )
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        # 5 older BLOCKED publication comments on 5 distinct default-branch workflow SHAs,
+        # followed by a 6th (newest) PASS publication comment on a 6th distinct workflow SHA!
+        for idx in range(1, 6):
+            server.add_audit_publication_comment(
+                "acme/widget",
+                61,
+                lane="claude",
+                head_sha=SHA_A,
+                verdict="BLOCKED",
+                created_at=1_770_000_000 + idx * 10,
+                comment_id=600 + idx,
+                run_id=9600 + idx,
+                workflow_head_sha=f"{idx:040x}",
+                attested=True,
+            )
+        newest_wf_sha = f"{6:040x}"
+        server.add_audit_publication_comment(
+            "acme/widget",
+            61,
+            lane="claude",
+            head_sha=SHA_A,
+            verdict="PASS",
+            created_at=1_770_000_100,
+            comment_id=606,
+            run_id=9606,
+            workflow_head_sha=newest_wf_sha,
+            attested=True,
+        )
+
+        reconciler = self._make_reconciler(server, profile_name="active")
+        res = reconciler.reconcile_pr("acme/widget", 61, source="poll")
+        self.assertEqual(res.status, "published")
+        self.assertEqual(res.verdict.state, "success")
+        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
+
 
 class CliServerAndPackagingTests(unittest.TestCase):
     def test_cli_profile_check_and_reconcile_once_exit_codes(self) -> None:
@@ -3253,8 +3533,10 @@ class CliServerAndPackagingTests(unittest.TestCase):
             self.assertFalse(provider.is_halted)
             self.assertEqual(len(reconciler.deduplicator), 0)
 
-            # 2. Once rate limit clears, retrying the exact same X-GitHub-Delivery succeeds!
+            # 2. Once rate limit clears and Retry-After deadline expires, retrying the exact
+            #    same X-GitHub-Delivery succeeds!
             rate_limited["active"] = False
+            server.clock.advance(43)
             status2, _resp_headers2, body2 = _post_webhook()
             self.assertEqual(status2, 200)
             self.assertEqual(body2["status"], "dispatched")
