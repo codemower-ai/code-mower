@@ -263,11 +263,11 @@ class JsonRpcStdioTransport:
                 ensure_ascii=False,
                 allow_nan=False,
             )
-        except (TypeError, ValueError) as exc:
+            raw = (encoded_json + "\n").encode("utf-8")
+        except (TypeError, ValueError, UnicodeEncodeError) as exc:
             raise AcpProtocolError(
                 f"Failed to serialize ACP JSON-RPC frame: {exc}"
             ) from exc
-        raw = (encoded_json + "\n").encode("utf-8")
         if len(raw) - 1 > self._limits.max_frame_bytes:
             raise AcpTransportError(
                 f"Outgoing ACP JSON-RPC frame exceeded max_frame_bytes ({self._limits.max_frame_bytes})"
@@ -335,7 +335,8 @@ class JsonRpcStdioTransport:
                     continue
                 return line
 
-            if len(self._read_buf) > max_bytes:
+            buffered_limit = max_bytes + 1 if self._read_buf.endswith(b"\r") else max_bytes
+            if len(self._read_buf) > buffered_limit:
                 raise AcpTransportError(
                     f"Incoming ACP JSON-RPC frame exceeded max_frame_bytes ({max_bytes})",
                     code="acp_frame_too_large",
@@ -551,13 +552,15 @@ class JsonRpcStdioTransport:
                         stage="callback_response",
                     )
                 except AcpProtocolError as exc:
+                    safe_detail = str(exc).encode("utf-8", errors="replace").decode("utf-8")
                     fallback: dict[str, Any] = {
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "error": {
                             "code": -32603,
                             "message": (
-                                f"Client callback response serialization error for {method}: {exc}"
+                                f"Client callback response serialization error for {method}: "
+                                f"{safe_detail}"
                             ),
                         },
                     }

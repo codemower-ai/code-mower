@@ -1521,6 +1521,7 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
             for bad_block in (
                 [{"type": "text", "text": object()}],
                 [{"type": "text", "text": float("nan")}],
+                [{"type": "text", "text": "unpaired surrogate \ud800"}],
             ):
                 with self.subTest(bad_block=bad_block):
                     with self.assertRaisesRegex(AcpProtocolError, "Failed to serialize"):
@@ -1528,22 +1529,69 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client_req.close()
 
-        # 2) Unserializable client-handler callback result sends JSON-RPC -32603 instead of hanging.
-        transcript = self.root / "bad_cb_serialize.json"
-        client_cb = AcpClient(
-            _make_descriptor("unsolicited_fs_and_terminal", transcript=transcript),
-            self._binding("builder"),
-            client_handlers={
-                "fs/write_text_file": lambda _params: {"bad": object(), "nan": float("nan")}
-            },
+        # 2) Unserializable client-handler callback result (including unpaired surrogate)
+        # sends JSON-RPC -32603 instead of hanging.
+        for label, bad_result in (
+            ("object_and_nan", {"bad": object(), "nan": float("nan")}),
+            ("unpaired_surrogate", {"text": "bad \ud800 surrogate"}),
+        ):
+            with self.subTest(callback_case=label):
+                transcript = self.root / f"bad_cb_{label}.json"
+                client_cb = AcpClient(
+                    _make_descriptor("unsolicited_fs_and_terminal", transcript=transcript),
+                    self._binding("builder"),
+                    client_handlers={
+                        "fs/write_text_file": lambda _params, res=bad_result: res,
+                    },
+                )
+                result = await client_cb.run_once("build")
+                self.assertEqual(result.stop_reason, "end_turn")
+                recorded = json.loads(transcript.read_text(encoding="utf-8"))
+                fs_resp = recorded["client_method_responses"][0]
+                self.assertIn("error", fs_resp)
+                self.assertEqual(fs_resp["error"]["code"], -32603)
+                self.assertIn("serialization error", fs_resp["error"]["message"])
+
+    async def test_exact_max_frame_bytes_with_split_crlf_delimiters_succeeds(self) -> None:
+        from types import SimpleNamespace
+        from code_mower.acp import transport as transport_mod
+
+        payload = b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+        max_bytes = len(payload)
+
+        class _SplitReader:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = list(chunks)
+
+            async def read(self, _n: int) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+        # Split right between '\r' (at max_bytes + 1) and '\n' across read chunks.
+        transport = transport_mod.JsonRpcStdioTransport(
+            argv=("fake",),
+            cwd=self.checkout,
+            env={},
+            limits=AcpClientLimits(max_frame_bytes=max_bytes),
+            on_notification=lambda _m, _p: None,
+            on_request=mock.AsyncMock(return_value={}),
         )
-        result = await client_cb.run_once("build")
-        self.assertEqual(result.stop_reason, "end_turn")
-        recorded = json.loads(transcript.read_text(encoding="utf-8"))
-        fs_resp = recorded["client_method_responses"][0]
-        self.assertIn("error", fs_resp)
-        self.assertEqual(fs_resp["error"]["code"], -32603)
-        self.assertIn("serialization error", fs_resp["error"]["message"])
+        transport._proc = SimpleNamespace(stdout=_SplitReader([payload + b"\r", b"\n"]))  # type: ignore[assignment]
+        frame = await transport._read_next_frame()
+        self.assertEqual(frame, payload)
+
+        # Still reject max_bytes + 1 when the extra byte is NOT a trailing '\r'.
+        transport_bad = transport_mod.JsonRpcStdioTransport(
+            argv=("fake",),
+            cwd=self.checkout,
+            env={},
+            limits=AcpClientLimits(max_frame_bytes=max_bytes),
+            on_notification=lambda _m, _p: None,
+            on_request=mock.AsyncMock(return_value={}),
+        )
+        transport_bad._proc = SimpleNamespace(stdout=_SplitReader([payload + b"x", b"\n"]))  # type: ignore[assignment]
+        with self.assertRaises(AcpTransportError) as ctx:
+            await transport_bad._read_next_frame()
+        self.assertEqual(ctx.exception.code, "acp_frame_too_large")
 
     def test_stderr_excerpt_enforces_max_stderr_bytes_after_utf8_replacement_decoding(
         self,
