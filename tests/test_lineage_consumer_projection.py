@@ -41,11 +41,14 @@ class ProjectionConsumers(unittest.TestCase):
             path = self.root/(name+'.json')
             path.write_text(json.dumps(payload))
             files.append(str(path))
+        commits_path = self.root/'commits.json'
+        commits_path.write_text('[]')
         lanes = [{'id': lane, 'author_lane': lane, 'done': lane+'-audit-done',
             'blocked': lane+'-audit-blocked', 'bot_authors': lane+'-audit-bot'} for lane in ('codex', 'claude')]
         env = os.environ | {'CODE_MOWER_AUTHOR_EXCLUSION_JSON': json.dumps(lineage_identity(config or policy()).to_mapping()),
             'CODE_MOWER_GATE_LANES_JSON': json.dumps(lanes), 'CODE_MOWER_DECISION_AUTHORITIES': ','.join(AUTHORS),
             'HEAD_SHA': pr['head']['sha'], 'PR_NUMBER': '42', 'GITHUB_REPOSITORY': REPO,
+            'COMMITS_FILE': str(commits_path),
             'CODE_MOWER_OWNER_LOGIN': '', 'CODE_MOWER_OWNER_LOGIN_OVERRIDE': '',
             'CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE': ''}
         result = subprocess.run([sys.executable, '-I', '-S', '-c', program, *files],

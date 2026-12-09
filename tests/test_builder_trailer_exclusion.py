@@ -42,7 +42,8 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
         for token, expected in (
             ("claude-code", {"claude"}), ("claude_code", {"claude"}), ("anthropic", {"claude"}),
             ("openai", {"codex"}), ("cursor", {"cursor"}), ("gemini", {"gemini"}),
-            ("devin", {"devin"}), ("antigravity", {"antigravity"}), ("grok-bot", {"grok-bot"}),
+            ("devin", {"devin"}), ("antigravity", {"antigravity"}),
+            ("grok", {"cursor"}), ("grok-bot", {"cursor"}), ("xai", {"cursor"}),
             ("human", set()),
         ):
             msg = f"Subject\n\nCODE_MOWER_BUILDER:{token}"
@@ -58,6 +59,29 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
         dec = resolve_identity_only(Identity({"enabled": False}), "human", [], "iter/x",
                                     commit_messages=["S\n\nCODE_MOWER_BUILDER:claude"])
         self.assertEqual((dec.status, dec.contributors), ("ready", ()))
+
+        grok_cfg = policy()
+        grok_cfg["builder_identity"]["labels"]["builder:grok-bot"] = "cursor"
+        grok_cfg["builder_identity"]["trailers"] = {
+            "CODE_MOWER_BUILDER:grok-bot": "cursor",
+            "CODE_MOWER_BUILDER:custom-agent": "claude",
+        }
+        grok_id = lineage_identity(grok_cfg)
+        self.assertNotIn("trailers", grok_id.to_mapping())
+        for labels, msg, expected_lane in (
+            (["builder:grok-bot"], "Fix\n\nCODE_MOWER_BUILDER:grok", "cursor"),
+            ([], "Fix\n\nCODE_MOWER_BUILDER:grok", "cursor"),
+            ([], "Fix\n\nCODE_MOWER_BUILDER:custom-agent", "claude"),
+        ):
+            resolved = resolve(Chain.from_arrivals(Target(REPO, 42, "iter/grok", HEAD), []),
+                               grok_id, "human", labels, commit_messages=[msg])
+            self.assertEqual((resolved.status, resolved.contributors), ("ready", (expected_lane,)))
+            self.assertFalse(admit(resolved, expected_lane))
+            self.assertTrue(admit(resolved, "codex"))
+        bad_cfg = policy()
+        bad_cfg["builder_identity"]["trailers"] = {"CODE_MOWER_BUILDER:codex": "claude"}
+        with self.assertRaises(ContractError):
+            lineage_identity(bad_cfg)
 
     def test_conflicting_malformed_and_unbounded_trailers_fail_closed(self) -> None:
         chain = Chain.from_arrivals(Target(REPO, 42, "iter/multi", HEAD), [])

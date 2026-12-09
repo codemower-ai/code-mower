@@ -70,6 +70,7 @@ class ContextAuditTests(unittest.TestCase):
             stack.enter_context(mock.patch.dict(os.environ, {'PYTEST_CURRENT_TEST': '', 'GITHUB_RUN_ID': '',
                 'CODE_MOWER_VERDICT_ARTIFACT_DIR': str(f.store.root / 'verdicts')}))
             stack.enter_context(mock.patch.object(context_audit, 'ContextStore', return_value=f.store))
+            stack.enter_context(mock.patch('code_mower.provider_runners.lineage._git_commit_messages', return_value=()))
             if unattached_required:
                 stack.enter_context(mock.patch.object(context_audit, 'required_for_repo', return_value=True))
             stack.enter_context(mock.patch.object(context_packets, '_backend', return_value=f.backend))
@@ -232,6 +233,7 @@ class ContextAuditTests(unittest.TestCase):
                         'CODE_MOWER_VERDICT_ARTIFACT_DIR': str(f.store.root / f'verdicts-{host}'),
                     }))
                     stack.enter_context(mock.patch.object(context_audit, 'ContextStore', return_value=f.store))
+                    stack.enter_context(mock.patch('code_mower.provider_runners.lineage._git_commit_messages', return_value=()))
                     stack.enter_context(mock.patch.object(context_packets, '_backend', return_value=f.backend))
                     stack.enter_context(mock.patch.object(cap, 'fetch_pull_request', return_value=pr))
                     stack.enter_context(mock.patch.object(cap, 'fetch_issue_comments', side_effect=lambda *a, **k: self.comments))

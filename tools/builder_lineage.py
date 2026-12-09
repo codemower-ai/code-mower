@@ -36,11 +36,11 @@ _BUILDER_TRAILER_ALIASES: dict[str, str | None] = {
     alias: lane for lane, aliases in (
         ("codex", ("codex", "codex-cli", "codex-audit", "openai", "openai-codex", "gpt", "chatgpt")),
         ("claude", ("claude", "claude-code", "claude-cli", "claude-audit", "claude-review", "anthropic")),
-        ("cursor", ("cursor", "cursor-agent", "cursor-cloud-agent", "cursor-bugbot", "cursor-grok-bot")),
+        ("cursor", ("cursor", "cursor-agent", "cursor-cloud-agent", "cursor-bugbot", "cursor-grok-bot",
+                    "grok", "grok-build", "grok-bot", "xai")),
         ("antigravity", ("antigravity", "agy", "antigravity-cli", "antigravity-audit", "google")),
         ("gemini", ("gemini", "gemini-cli", "gemini-audit", "google-gemini")),
         ("devin", ("devin", "devin-cli", "devin-cloud", "devin-api-v3", "devin-audit", "cognition")),
-        ("grok-bot", ("grok", "grok-build", "grok-bot", "xai")),
         ("muse", ("muse", "muse-cli", "muse-audit")),
         ("hermes", ("hermes", "hermes-cli", "hermes-audit")),
         ("gitar", ("gitar",)),
@@ -533,14 +533,19 @@ def extract_commit_builder_trailers(commit_message: str) -> tuple[str, ...]:
     return tuple(values)
 
 
-def normalize_builder_trailer_token(raw: object) -> str | None:
+def normalize_builder_trailer_token(raw: object, *, label_map: Mapping[str, str] | None = None) -> str | None:
     """Normalize one `CODE_MOWER_BUILDER` token to a canonical lane (or None for human)."""
     if not isinstance(raw, str) or not raw.strip():
         raise ContractError("empty CODE_MOWER_BUILDER commit trailer")
     token = re.sub(r"[\s_]+", "-", raw.strip().lower())
+    if label_map is not None and f"builder:{token}" in label_map:
+        return label_map[f"builder:{token}"]
     if token not in _BUILDER_TRAILER_ALIASES:
         raise ContractError("invalid CODE_MOWER_BUILDER commit trailer")
-    return _BUILDER_TRAILER_ALIASES[token]
+    lane = _BUILDER_TRAILER_ALIASES[token]
+    if lane is None or label_map is None:
+        return lane
+    return label_map.get(f"builder:{lane}", lane)
 
 
 def _commit_messages(value: object) -> tuple[str, ...]:
@@ -558,7 +563,7 @@ def _commit_messages(value: object) -> tuple[str, ...]:
     return tuple(messages)
 
 
-def commit_builder_lanes(commit_messages: Iterable[str]) -> frozenset[str]:
+def commit_builder_lanes(commit_messages: Iterable[str], *, label_map: Mapping[str, str] | None = None) -> frozenset[str]:
     """Return canonical AI builder lanes declared by `CODE_MOWER_BUILDER:` commit trailers."""
     lanes: set[str] = set()
     for message in _commit_messages(commit_messages):
@@ -566,7 +571,10 @@ def commit_builder_lanes(commit_messages: Iterable[str]) -> frozenset[str]:
             parts = [part.strip() for part in raw_value.split(",")]
             if not parts or any(not part for part in parts):
                 raise ContractError("empty CODE_MOWER_BUILDER commit trailer")
-            lanes.update(lane for part in parts if (lane := normalize_builder_trailer_token(part)) is not None)
+            lanes.update(
+                lane for part in parts
+                if (lane := normalize_builder_trailer_token(part, label_map=label_map)) is not None
+            )
     return frozenset(lanes)
 
 
@@ -587,7 +595,7 @@ def _signals(identity: Identity, author: object, labels: object, branch: object,
     lanes = {label_map[label] for label in label_keys if label in label_map}
     if account in author_map:
         lanes.add(author_map[account])
-    lanes.update(commit_builder_lanes(messages))
+    lanes.update(commit_builder_lanes(messages, label_map=label_map))
     prefixes = [(prefix, lane) for prefix, lane in identity.branch_prefixes
                 if branch.lower().startswith(prefix)] if identity.require_verified_lineage else []
     branch_lane = max(prefixes, key=lambda item: len(item[0]))[1] if prefixes else None

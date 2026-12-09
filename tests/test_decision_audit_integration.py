@@ -16,10 +16,9 @@ class DecisionAuditIntegrationTests(unittest.TestCase):
             tmp_path = Path(tmp)
             repo = tmp_path / "repo"
             repo.mkdir()
-            pinned_repo(repo)
+            head_sha = pinned_repo(repo)
             worktree = tmp_path / "worktree"
             worktree.mkdir()
-            head_sha = "a" * 40
             pr_payload = {"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}
             pr_payload = complete_pr(pr_payload)
             marker_body = decisions.render_decision_comment(

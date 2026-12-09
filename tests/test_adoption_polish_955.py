@@ -492,7 +492,7 @@ class FetchedBaseAuthorityTests(unittest.TestCase):
 
         worktree = self.tmp / "worktree"
         worktree.mkdir(exist_ok=True)
-        head = "d" * 40
+        head = self._git("rev-parse", "HEAD")
         pr_payload = {"head": {"sha": head, "ref": "human/fix"}, "title": "Fix"}
         pr_payload = complete_pr(pr_payload)
         parsed = cap.CodexVerdict(verdict="PASS", prose="Summary:\n\nNone.")
@@ -589,7 +589,7 @@ class FetchedBaseAuthorityTests(unittest.TestCase):
     def _run_claude(self, config):
         from code_mower import claude_audit_pr as cap
 
-        head = "d" * 40
+        head = self._git("rev-parse", "HEAD")
         pr_payload = {"head": {"sha": head, "ref": "human/fix"}, "title": "Fix"}
         pr_payload = complete_pr(pr_payload)
         parsed = cap.ClaudeVerdict(verdict="PASS", prose="Summary:\n\nNone.")
@@ -711,7 +711,7 @@ class FetchedBaseAuthorityTests(unittest.TestCase):
         observed: dict[str, str] = {}
         worktree = self.tmp / "worktree"
         worktree.mkdir(exist_ok=True)
-        head = "d" * 40
+        head = self._git("rev-parse", "HEAD")
         pr_payload = {"head": {"sha": head, "ref": "human/fix"}, "title": "Fix"}
         pr_payload = complete_pr(pr_payload)
         parsed = cap.CodexVerdict(verdict="PASS", prose="Summary:\n\nNone.")
@@ -784,7 +784,7 @@ class FetchedBaseAuthorityTests(unittest.TestCase):
 
         self._stale_demotion()
         observed: dict[str, str] = {}
-        head = "d" * 40
+        head = self._git("rev-parse", "HEAD")
         pr_payload = {"head": {"sha": head, "ref": "human/fix"}, "title": "Fix"}
         pr_payload = complete_pr(pr_payload)
         parsed = cap.ClaudeVerdict(verdict="PASS", prose="Summary:\n\nNone.")
