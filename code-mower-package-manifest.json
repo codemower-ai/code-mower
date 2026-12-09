@@ -1989,6 +1989,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/shadow_operator.py",
+      "target": "src/code_mower/shadow_operator.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/slack_contract.py",
       "target": "src/code_mower/slack_contract.py"
     },

@@ -1,0 +1,315 @@
+"""Observe-only single-tenant Shadow Operator cycle and Board lifecycle projection."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import re
+from typing import Any
+
+from code_mower import __version__
+from code_mower.operator_store import (
+    LeaseContentionError, LeaseRecord, OperatorStore, StaleFencingTokenError,
+    StoreSchemaError, StoreValidationError, _SECRET_RE, _req_num, _req_str,
+)
+from code_mower.operator_store_ops import (
+    _PERSONAL_PATH_RE, _build_projection_in_tx, _decode_redacted_json,
+    _finite_float, _read_tx, _redact_str, redact_metadata,
+)
+
+LIFECYCLE_VIEW_SCHEMA = "code_mower.operatorLifecycleView.v1"
+SHADOW_OBSERVATION_SCHEMA = "code_mower.shadowObservation.v1"
+GATE_STATES = ("ready", "waiting", "needs_fix", "needs_you", "stale", "eval_failed")
+ACTION_NEEDED_VALUES = ("none", "wait_for_reviews", "fix_findings", "owner_decision", "reconcile_failed_eval")
+_GATE_STATE_SET, _ACTION_NEEDED_SET = frozenset(GATE_STATES), frozenset(ACTION_NEEDED_VALUES)
+_GATE_PRIORITY = {"needs_you": 0, "eval_failed": 1, "needs_fix": 2, "stale": 3, "waiting": 4, "ready": 5}
+_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
+_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_LEASE_STATUS_MAP = {"active": "active", "in_renewal_gap": "renewal_gap", "expired": "expired", "clock_skew": "expired", "released": "unleased"}
+
+
+def _req_repo(value: Any) -> str:
+    repo = _req_str("repo", value)
+    if not _REPO_RE.fullmatch(repo) or _SECRET_RE.search(repo):
+        raise StoreValidationError("repo must match 'owner/name' without secret material")
+    owner, name = repo.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise StoreValidationError("repo segments must not be '.' or '..'")
+    return repo
+
+def _req_pr_number(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise StoreValidationError("pr_number must be a positive integer")
+    return value
+
+def _req_sha(value: Any) -> str:
+    if not isinstance(value, str) or not _SHA_RE.fullmatch(value):
+        raise StoreValidationError("head_sha must be a 40- or 64-character lowercase hex digest")
+    return value
+
+def _req_enum(name: str, value: Any, allowed: frozenset[str]) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise StoreValidationError(f"{name} must be one of {sorted(allowed)}")
+    return value
+
+def _req_lanes(name: str, value: Any) -> tuple[str, ...]:
+    if not isinstance(value, tuple):
+        raise StoreValidationError(f"{name} must be a tuple of lane names")
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in value:
+        lane = _req_str(name, item)
+        if len(lane) > 128 or _SECRET_RE.search(lane) or _PERSONAL_PATH_RE.search(lane) or lane in seen:
+            raise StoreValidationError(f"{name} contains invalid, sensitive, or duplicate lane name")
+        seen.add(lane)
+        out.append(lane)
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class ObservedPrSnapshot:
+    """Validated metadata-only PR gate snapshot for observe-only ingestion."""
+
+    repo: str
+    pr_number: int
+    head_sha: str
+    gate_state: str
+    observed_at: float
+    pending_lanes: tuple[str, ...] = ()
+    blocked_lanes: tuple[str, ...] = ()
+    action_needed: str = "none"
+
+    def __post_init__(self) -> None:
+        repo, pr_number = _req_repo(self.repo), _req_pr_number(self.pr_number)
+        if len(f"pr:{repo}#{pr_number}") > 256:
+            raise StoreValidationError("derived work_key exceeds 256 characters")
+        for field, val in (
+            ("repo", repo), ("pr_number", pr_number), ("head_sha", _req_sha(self.head_sha)),
+            ("gate_state", _req_enum("gate_state", self.gate_state, _GATE_STATE_SET)),
+            ("observed_at", _req_num("observed_at", self.observed_at, positive=False)),
+            ("pending_lanes", _req_lanes("pending_lanes", self.pending_lanes)),
+            ("blocked_lanes", _req_lanes("blocked_lanes", self.blocked_lanes)),
+            ("action_needed", _req_enum("action_needed", self.action_needed, _ACTION_NEEDED_SET)),
+        ):
+            object.__setattr__(self, field, val)
+
+    @property
+    def work_key(self) -> str: return f"pr:{self.repo}#{self.pr_number}"
+
+    def to_metadata(self) -> dict[str, Any]:
+        return redact_metadata({
+            "schema": SHADOW_OBSERVATION_SCHEMA, "observe_only": True, "repo": self.repo,
+            "pr_number": self.pr_number, "head_sha": self.head_sha, "gate_state": self.gate_state,
+            "observed_at": self.observed_at, "pending_lanes": list(self.pending_lanes),
+            "blocked_lanes": list(self.blocked_lanes), "action_needed": self.action_needed,
+        })
+
+
+@dataclass(frozen=True)
+class ShadowTickResult:
+    """Deterministic outcome of one observe-only Shadow Operator cycle."""
+
+    lease_key: str
+    owner_id: str
+    status: str
+    lease_acquired: bool
+    fencing_token: int | None
+    observed_at: float
+    items_recorded: int
+    items_unchanged: int
+    intents_recorded: int
+    observe_only: bool = True
+    side_effects_executed: int = 0
+
+
+def _observation_idempotency_key(lease_key: str, work_key: str, payload: Mapping[str, Any]) -> str:
+    canonical = json.dumps({"lease_key": lease_key, "payload": payload, "work_key": work_key}, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    return f"shadow-observe:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:40]}"
+
+
+class ShadowOperator:
+    """Single-tenant observe-only shadow operator backed by fenced OperatorStore leases."""
+
+    def __init__(
+        self, store: OperatorStore, *, lease_key: str, owner_id: str,
+        ttl_seconds: float = 60.0, renewal_seconds: float | None = None, stale_after_seconds: float = 300.0,
+    ) -> None:
+        if not isinstance(store, OperatorStore):
+            raise StoreValidationError("store must be an OperatorStore")
+        self._store = store
+        self._lease_key, self._owner_id = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id)
+        self._ttl_seconds = _req_num("ttl_seconds", ttl_seconds, positive=True)
+        self._stale_after_seconds = _req_num("stale_after_seconds", stale_after_seconds, positive=True)
+        self._renewal_seconds: float | None = None
+        if renewal_seconds is not None:
+            ren = _req_num("renewal_seconds", renewal_seconds, positive=True)
+            if ren >= self._ttl_seconds:
+                raise StoreValidationError("renewal_seconds must be strictly less than ttl_seconds")
+            self._renewal_seconds = ren
+        self._lease: LeaseRecord | None = None
+
+    @property
+    def lease_key(self) -> str: return self._lease_key
+    @property
+    def owner_id(self) -> str: return self._owner_id
+    @property
+    def stale_after_seconds(self) -> float: return self._stale_after_seconds
+    @property
+    def current_lease(self) -> LeaseRecord | None: return self._lease
+
+    def release_lease(self) -> bool:
+        if self._lease is None:
+            return False
+        released = self._store.release_lease(self._lease_key, self._owner_id, self._lease.fencing_token)
+        self._lease = None
+        return released
+
+    def _acquire_or_renew_lease(self) -> LeaseRecord | None:
+        if self._lease is not None:
+            try:
+                self._lease = self._store.renew_lease(self._lease_key, self._owner_id, self._lease.fencing_token, ttl_seconds=self._ttl_seconds, renewal_seconds=self._renewal_seconds)
+                return self._lease
+            except StaleFencingTokenError:
+                self._lease = None
+        try:
+            self._lease = self._store.acquire_lease(self._lease_key, self._owner_id, ttl_seconds=self._ttl_seconds, renewal_seconds=self._renewal_seconds)
+            return self._lease
+        except LeaseContentionError:
+            self._lease = None
+            return None
+
+    def _record_and_settle_observe_intent(self, lease: LeaseRecord, work_key: str, payload: Mapping[str, Any], gate_state: str) -> bool:
+        ikey = _observation_idempotency_key(lease.lease_key, work_key, payload)
+        intent, created = self._store.record_action_intent_fenced(
+            lease.lease_key, lease.owner_id, lease.fencing_token,
+            idempotency_key=ikey, work_key=work_key, action_type="shadow_observe", request_payload=payload,
+        )
+        if intent.status in ("pending", "reconciling"):
+            self._store.settle_action_intent_fenced(
+                lease.lease_key, lease.owner_id, lease.fencing_token, idempotency_key=ikey, status="succeeded",
+                outcome_metadata={"observe_only": True, "side_effects_executed": 0, "gate_state": gate_state},
+            )
+        return created
+
+    def tick_observe(self, observations: Sequence[ObservedPrSnapshot]) -> ShadowTickResult:
+        """Persist validated PR snapshots under singleton lease with zero external side effects."""
+        if isinstance(observations, (str, bytes)) or not isinstance(observations, Sequence):
+            raise StoreValidationError("observations must be a sequence of ObservedPrSnapshot")
+        validated, seen_prs = [], set()
+        for item in observations:
+            if not isinstance(item, ObservedPrSnapshot):
+                raise StoreValidationError("each observation must be an ObservedPrSnapshot")
+            pr_id = (item.repo, item.pr_number)
+            if pr_id in seen_prs:
+                raise StoreValidationError(f"duplicate observation for {item.repo}#{item.pr_number}")
+            seen_prs.add(pr_id)
+            validated.append(item)
+        lease = self._acquire_or_renew_lease()
+        if lease is None:
+            return ShadowTickResult(
+                lease_key=self._lease_key, owner_id=self._owner_id, status="standby_lease_held_by_other",
+                lease_acquired=False, fencing_token=None, observed_at=_req_num("now", self._store._clock()),
+                items_recorded=0, items_unchanged=0, intents_recorded=0,
+            )
+        recorded = unchanged = intents_created = 0
+        try:
+            for snap in validated:
+                work_key, payload = snap.work_key, snap.to_metadata()
+                existing = self._store.get_work_item(work_key)
+                same_lease = existing is not None and existing.lease_key == lease.lease_key
+                if same_lease and existing.state == snap.gate_state and existing.payload_metadata == payload:
+                    intents_created += int(self._record_and_settle_observe_intent(lease, work_key, payload, snap.gate_state))
+                    unchanged += 1
+                    continue
+                if same_lease:
+                    prev_obs = existing.payload_metadata.get("observed_at")
+                    if isinstance(prev_obs, (int, float)) and not isinstance(prev_obs, bool) and prev_obs > snap.observed_at:
+                        with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
+                            pass
+                        unchanged += 1
+                        continue
+                self._store.upsert_work_item_fenced(lease.lease_key, lease.owner_id, lease.fencing_token, work_key=work_key, state=snap.gate_state, payload_metadata=payload)
+                intents_created += int(self._record_and_settle_observe_intent(lease, work_key, payload, snap.gate_state))
+                recorded += 1
+        except StaleFencingTokenError:
+            self._lease = None
+            raise
+        return ShadowTickResult(
+            lease_key=self._lease_key, owner_id=self._owner_id, status="observed", lease_acquired=True,
+            fencing_token=lease.fencing_token, observed_at=lease.acquired_at,
+            items_recorded=recorded, items_unchanged=unchanged, intents_recorded=intents_created,
+        )
+
+
+def build_operator_lifecycle_view(
+    store: OperatorStore, *, lease_key: str, stale_after_seconds: float = 300.0,
+    installed_version: str | None = None, serving_version: str | None = None,
+) -> dict[str, Any]:
+    """Build deterministic private metadata-only Board/Operator lifecycle projection."""
+    if not isinstance(store, OperatorStore):
+        raise StoreValidationError("store must be an OperatorStore")
+    lkey = _req_str("lease_key", lease_key)
+    stale_after = _req_num("stale_after_seconds", stale_after_seconds, positive=True)
+    installed = __version__ if installed_version is None else _req_str("installed_version", installed_version)
+    serving = __version__ if serving_version is None else _req_str("serving_version", serving_version)
+    with _read_tx(store) as conn:
+        now = _req_num("now", store._clock())
+        projection = _build_projection_in_tx(conn, now, lkey)
+        rows = conn.execute("SELECT work_key, state, payload_metadata_json, fencing_token, updated_at FROM work_items WHERE lease_key=? ORDER BY work_key ASC", (lkey,)).fetchall()
+    leases = projection["leases"]
+    if not leases or leases[0]["owner_id"] is None:
+        lease_state = "unleased"
+        lease_info: dict[str, Any] = {"lease_key": _redact_str(lkey), "owner_id": None, "fencing_token": None, "lease_state": lease_state, "acquired_at": None, "renew_by": None, "expires_at": None, "clock_skew": False}
+    else:
+        entry, raw_status = leases[0], str(leases[0]["status"])
+        lease_state = _LEASE_STATUS_MAP.get(raw_status)
+        if lease_state is None:
+            raise StoreSchemaError(f"unexpected lease status in projection: {raw_status!r}")
+        lease_info = {"lease_key": entry["lease_key"], "owner_id": entry["owner_id"], "fencing_token": entry["fencing_token"], "lease_state": lease_state, "acquired_at": entry["acquired_at"], "renew_by": entry["renew_by"], "expires_at": entry["expires_at"], "clock_skew": raw_status == "clock_skew"}
+    counts, active_items, last_observed_at = {state: 0 for state in GATE_STATES}, [], None
+    for row in rows:
+        meta = _decode_redacted_json(row["payload_metadata_json"], "payload_metadata_json") or {}
+        state = str(row["state"])
+        if state not in _GATE_STATE_SET:
+            if meta.get("schema") == SHADOW_OBSERVATION_SCHEMA:
+                raise StoreSchemaError(f"unexpected shadow gate_state in store: {state!r}")
+            continue
+        updated_at = _finite_float("updated_at", row["updated_at"])
+        item_obs_at = _finite_float("observed_at", meta["observed_at"]) if "observed_at" in meta else updated_at
+        if item_obs_at < 0.0:
+            raise StoreSchemaError("negative observed_at timestamp in operator store")
+        last_observed_at = item_obs_at if (last_observed_at is None or item_obs_at > last_observed_at) else last_observed_at
+        counts[state] += 1
+        pending, blocked, pr_num = meta.get("pending_lanes"), meta.get("blocked_lanes"), meta.get("pr_number")
+        active_items.append({
+            "work_key": _redact_str(str(row["work_key"])), "repo": _redact_str(str(meta.get("repo", ""))),
+            "pr_number": pr_num if isinstance(pr_num, int) and not isinstance(pr_num, bool) else None,
+            "head_sha": _redact_str(str(meta.get("head_sha", ""))), "gate_state": state,
+            "action_needed": _redact_str(str(meta.get("action_needed", "none"))),
+            "pending_lanes": [_redact_str(str(x)) for x in pending] if isinstance(pending, list) else [],
+            "blocked_lanes": [_redact_str(str(x)) for x in blocked] if isinstance(blocked, list) else [],
+            "observed_at": item_obs_at, "fencing_token": int(row["fencing_token"]), "updated_at": updated_at,
+        })
+    active_items.sort(key=lambda item: (_GATE_PRIORITY[item["gate_state"]], item["work_key"]))
+    if last_observed_at is None:
+        age_seconds, freshness_state, freshness_skew = None, "no_observations", False
+    else:
+        age_seconds = now - last_observed_at
+        if not math.isfinite(age_seconds):
+            raise StoreSchemaError("computed freshness age_seconds is non-finite")
+        freshness_skew = age_seconds < 0.0
+        freshness_state = "stale" if (freshness_skew or age_seconds > stale_after) else "fresh"
+    uncertain_intents = int(projection["action_intents"]["uncertain"])
+    return {
+        "schema": LIFECYCLE_VIEW_SCHEMA, "schema_version": projection["schema_version"], "observed_at": now,
+        "lease_key": _redact_str(lkey), "observe_only": True,
+        "installed_version": _redact_str(installed), "serving_version": _redact_str(serving), "version_drift": installed != serving,
+        "privacy_boundary": {"loopback_default": True, "metadata_only": True, "source_uploaded": False},
+        "lease": lease_info,
+        "freshness": {"last_observed_at": last_observed_at, "age_seconds": age_seconds, "stale_after_seconds": stale_after, "freshness_state": freshness_state, "clock_skew": freshness_skew},
+        "queue": {"counts": counts, "total_active": len(active_items), "active_items": active_items, "uncertain_intent_count": uncertain_intents, "recovery_needed": uncertain_intents > 0 or lease_state in ("renewal_gap", "expired")},
+        "store_totals": dict(projection["totals"]),
+    }
