@@ -34,12 +34,15 @@ _ALL_INTENT_STATUSES = ("pending", "reconciling", "succeeded", "failed")
 _ALL_LEASE_STATUSES = ("active", "in_renewal_gap", "expired", "released", "clock_skew")
 _FORBIDDEN_KEYS = FORBIDDEN_METADATA_KEYS | frozenset({"apikey", "auth", "bearer", "env", "environment", "file_content", "jwt", "passwd", "source", "source_code", "stderr", "stdout", "token"})
 _SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(?:^|[_.-])(?:secret|secrets|password|passwd|credential|credentials|api[_-]?key|private[_-]?key|"
-    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer|authorization|cookie|prompt|prompts|"
-    r"transcript|transcripts|raw[_-]?(?:provider[_-]?)?output|issue[_-]?body|source[_-]?code)(?:$|[_.-])"
+    r"(?i)(?:^|[_\-\s.])(?:"
+    r"secret|secrets|password|passwd|credential|credentials|api[_-]?key|apikey|private[_-]?key|"
+    r"token|tokens|bearer|auth|authorization|cookie|cookies|jwt|env|environment|"
+    r"prompt|prompts|transcript|transcripts|diff|diffs|patch|patches|body|raw[_-]?body|"
+    r"stdout|stderr|output|outputs|source|source[_-]?code|file[_-]?content|issue[_-]?body"
+    r")(?:$|[_\-\s.])"
 )
 _PERSONAL_PATH_RE = re.compile(
-    r"(?i)(?:^|[\s'\"=(,])(?:"
+    r"(?i)(?<![A-Za-z0-9._-])(?:"
     r"file://(?:[^/\s'\"\\]*)?/(?:(?:Users|home)/[^\s'\"/]+(?:/[^\s'\"]*)?|[A-Za-z](?::|%3a)[/\\]Users[/\\][^\s'\"/\\]+(?:[/\\][^\s'\"]*)?)"
     r"|/(?:Users|home)/[^\s'\"/]+(?:/[^\s'\"]*)?"
     r"|[A-Za-z]:[/\\]Users[/\\][^\s'\"/\\]+(?:[/\\][^\s'\"]*)?"

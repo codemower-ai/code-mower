@@ -132,9 +132,11 @@ class OperatorStoreOpsTests(unittest.TestCase):
             file_uri_mac, file_uri_host, file_uri_win = f"file://{mac_home}/repo", f"file://localhost{mac_home}/k", "file:///C:/" + "Users/bob/a.py"
             dirty = {
                 "pr": 7, "diff": "@@ secret @@", "source_code": "x=1", "my_api_key": "k", secret_key: "v",
+                "raw_stdout": "leak-out", "provider_stderr": "leak-err", "prompt_text": "leak-p", "diff_body": "leak-d",
                 file_uri_mac: "strip-key", "file:///home/example/k": "strip-linux-key",
                 "note": f"Bearer {secret_tok}", "home": f"{mac_home}/repo/a.py", "linux": "/home/example/a.py",
                 "win": r"C:\Users\bob\k.txt", "uri_mac": file_uri_host, "uri_home": "file:///home/example/p", "uri_win": file_uri_win,
+                "diag_colon": f"error:{mac_home}/app.py", "diag_bracket": "[/home/example/work]",
             }
             conn = store._conn_or_raise()
             conn.execute("UPDATE work_items SET payload_metadata_json=? WHERE work_key='w1'", (json.dumps(dirty),))
@@ -151,11 +153,11 @@ class OperatorStoreOpsTests(unittest.TestCase):
             self.assertEqual({str(c.args[0]) for c in m_open.call_args_list} & live_paths, set())
             self.assertEqual(events, ["fsync_file", "replace", ("fsync_dir", self.root / "exports" / "nested"), ("fsync_dir", self.root / "exports"), ("fsync_dir", self.root)])
             raw_text = out.read_text(encoding="utf-8")
-            for leaked in (secret_tok, secret_key, "@@ secret @@", "source_code", "my_api_key", "raw_output", mac_home, "/home/example", r"C:\Users\bob", "strip-key", "strip-linux-key", file_uri_win):
+            for leaked in (secret_tok, secret_key, "@@ secret @@", "source_code", "my_api_key", "raw_output", "raw_stdout", "provider_stderr", "leak-out", "leak-err", "leak-p", "leak-d", mac_home, "/home/example", r"C:\Users\bob", "strip-key", "strip-linux-key", file_uri_win):
                 self.assertNotIn(leaked, raw_text)
             parsed = json.loads(raw_text)
             self.assertEqual((parsed["schema"], parsed["projection"]["schema"]), (EXPORT_SCHEMA, PROJECTION_SCHEMA))
-            self.assertEqual(parsed["work_items"][0]["payload_metadata"], {"home": "[REDACTED]", "linux": "[REDACTED]", "note": "[REDACTED]", "pr": 7, "uri_home": "[REDACTED]", "uri_mac": "[REDACTED]", "uri_win": "[REDACTED]", "win": "[REDACTED]"})
+            self.assertEqual(parsed["work_items"][0]["payload_metadata"], {"diag_bracket": "[REDACTED]", "diag_colon": "[REDACTED]", "home": "[REDACTED]", "linux": "[REDACTED]", "note": "[REDACTED]", "pr": 7, "uri_home": "[REDACTED]", "uri_mac": "[REDACTED]", "uri_win": "[REDACTED]", "win": "[REDACTED]"})
             self.assertEqual(parsed["action_intents"][0]["outcome_metadata"], {"remote_id": "r1"})
             self.assertEqual(redact_metadata({"prompt": "x", "nested": [{"token": "y", "ok": 1}]}), {"nested": [{"ok": 1}]})
             for bad_dest in (self.db_path, *(Path(f"{self.db_path}{s}") for s in ("-wal", "-shm", "-journal"))):
