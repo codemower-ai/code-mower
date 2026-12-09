@@ -24,7 +24,14 @@ def _normalize_severity(severity: Any) -> str:
 
 @dataclass(frozen=True)
 class PolicyProfile:
-    """Fail-closed blocker severity and peer-review policy profile."""
+    """Fail-closed blocker severity profile and declared merge-bar targets.
+
+    Local preflight enforces severity gating (`default_fail_on`). Declared
+    merge-bar targets (`require_independent_peers`, `require_audit_evidence`)
+    are advisory profile metadata not yet automatically enforced by the
+    generated CI merge gate; configure required merge-authority lanes
+    explicitly in `code-mower.yml`.
+    """
 
     name: str
     blocking_severities: tuple[str, ...]

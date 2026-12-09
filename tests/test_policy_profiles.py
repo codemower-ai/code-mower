@@ -155,7 +155,8 @@ class PolicyProfilesTests(unittest.TestCase):
                 default_payload["policy_compliance"],
                 {
                     "profile": "team", "severity_gating_applied": True, "peers_evaluated_locally": 1,
-                    "peers_required_for_merge": 2, "audit_evidence_required_for_merge": False,
+                    "declared_independent_peers_target": 2, "declared_audit_evidence_target": False,
+                    "profile_requirements_enforced_by_ci_gate": False,
                     "unevaluated_locally": ["independent_peers"],
                 },
             )
@@ -168,6 +169,7 @@ class PolicyProfilesTests(unittest.TestCase):
             solo_payload = json.loads(out_solo_p2)
             self.assertEqual((solo_payload["policy_profile"], solo_payload["fail_on"], solo_payload["verdict"]), ("solo", "P1", "pass"))
             self.assertEqual(solo_payload["policy_compliance"]["unevaluated_locally"], [])
+            self.assertIs(solo_payload["policy_compliance"]["profile_requirements_enforced_by_ci_gate"], False)
             rc_solo_p1, _, _ = _run_preflight_main(
                 ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--policy-profile", "SOLO", "--json"], runner=p1_runner
             )
@@ -182,7 +184,7 @@ class PolicyProfilesTests(unittest.TestCase):
             ov = json.loads(out_override)
             self.assertEqual((ov["policy_profile"], ov["fail_on"], ov["verdict"]), ("team", "P0", "pass"))
 
-            # Regulated reports both unevaluated_locally gaps in JSON and explicit CI gate notice in text.
+            # Regulated reports both unevaluated_locally gaps in JSON and explicit non-enforced notice in text.
             rc_reg, out_reg, _ = _run_preflight_main(
                 ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--policy-profile", "regulated", "--json"],
                 runner=lambda _req: {"verdict": "pass", "findings": []},
@@ -192,7 +194,8 @@ class PolicyProfilesTests(unittest.TestCase):
                 json.loads(out_reg)["policy_compliance"],
                 {
                     "profile": "regulated", "severity_gating_applied": True, "peers_evaluated_locally": 1,
-                    "peers_required_for_merge": 2, "audit_evidence_required_for_merge": True,
+                    "declared_independent_peers_target": 2, "declared_audit_evidence_target": True,
+                    "profile_requirements_enforced_by_ci_gate": False,
                     "unevaluated_locally": ["independent_peers", "audit_evidence"],
                 },
             )
@@ -203,8 +206,8 @@ class PolicyProfilesTests(unittest.TestCase):
             self.assertEqual(rc_txt, 0)
             self.assertIn("Policy profile: regulated", text_out)
             self.assertIn("Note (regulated):", text_out)
-            self.assertIn("independent peer count (2 required)", text_out)
-            self.assertIn("attested audit evidence", text_out)
+            self.assertIn("independent_peers=2, audit_evidence=True", text_out)
+            self.assertIn("not yet automatically enforced by the CI merge gate", text_out)
             self.assertIn("Fail-on threshold: P2", text_out)
 
             # Invalid --policy-profile fails closed on CLI (INVALID_ARGS) and Python API (INVALID_POLICY_PROFILE).

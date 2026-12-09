@@ -816,8 +816,9 @@ def _build_policy_compliance(
         "profile": profile.name,
         "severity_gating_applied": True,
         "peers_evaluated_locally": peers_evaluated_locally,
-        "peers_required_for_merge": profile.require_independent_peers,
-        "audit_evidence_required_for_merge": profile.require_audit_evidence,
+        "declared_independent_peers_target": profile.require_independent_peers,
+        "declared_audit_evidence_target": profile.require_audit_evidence,
+        "profile_requirements_enforced_by_ci_gate": False,
         "unevaluated_locally": unevaluated,
     }
 
@@ -946,22 +947,18 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
     raw_compliance = report.get("policy_compliance")
     if isinstance(raw_compliance, Mapping):
         unevaluated = raw_compliance.get("unevaluated_locally")
-        if isinstance(unevaluated, (list, tuple)) and unevaluated:
+        peers_target = raw_compliance.get("declared_independent_peers_target", 0)
+        evidence_target = bool(raw_compliance.get("declared_audit_evidence_target", False))
+        has_unevaluated = isinstance(unevaluated, (list, tuple)) and bool(unevaluated)
+        if has_unevaluated or (type(peers_target) is int and peers_target > 1) or evidence_target:
             peers_local = raw_compliance.get("peers_evaluated_locally", 0)
-            peers_req = raw_compliance.get("peers_required_for_merge", 0)
-            gaps: list[str] = []
-            if "independent_peers" in unevaluated:
-                gaps.append(f"independent peer count ({peers_req} required)")
-            if "audit_evidence" in unevaluated:
-                gaps.append("attested audit evidence")
-            if gaps:
-                profile_label = raw_compliance.get("profile") or report.get("policy_profile", "team")
-                lane_word = "lane" if peers_local == 1 else "lanes"
-                verb_pair = ("remains", "is") if len(gaps) == 1 else ("remain", "are")
-                lines.append(
-                    f"Note ({profile_label}): local preflight checked severity gating on {peers_local} {lane_word}; "
-                    f"{' and '.join(gaps)} {verb_pair[0]} unevaluated locally and {verb_pair[1]} enforced by the CI merge gate."
-                )
+            profile_label = raw_compliance.get("profile") or report.get("policy_profile", "team")
+            lane_word = "lane" if peers_local == 1 else "lanes"
+            lines.append(
+                f"Note ({profile_label}): local preflight applies {report['fail_on']} severity gating on {peers_local} {lane_word}; "
+                f"profile targets (independent_peers={peers_target}, audit_evidence={evidence_target}) are not yet automatically "
+                "enforced by the CI merge gate — configure required merge-authority lanes explicitly in code-mower.yml."
+            )
     lines.extend([f"Fail-on threshold: {report['fail_on']}", ""])
     for lane_item in report["lanes"]:
         lines.append(
