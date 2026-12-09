@@ -1325,6 +1325,119 @@ class CodexAuditPrTests(unittest.TestCase):
                 self.assertFalse(scratch.parent.exists())
             self.assertNotEqual(seen[0][2], seen[1][2])
 
+    def test_delta_context_cli_flags_default_unchanged_trust_boundary_and_fallback(self) -> None:
+        from code_mower import delta_audit
+
+        self.assertFalse(cap.AuditConfig(github_token="", repo_paths={}).include_delta_context)
+        with mock.patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("CODE_MOWER_DELTA_AUDIT_CONTEXT", None)
+            self.assertFalse(cap._parse_args(["--repo", "o/r", "--pr", "1"]).delta_context)
+            self.assertTrue(cap._parse_args(["--repo", "o/r", "--pr", "1", "--delta-context"]).delta_context)
+        for truthy in ("1", "true", "yes", "on"):
+            with mock.patch.dict("os.environ", {"CODE_MOWER_DELTA_AUDIT_CONTEXT": truthy}, clear=False):
+                self.assertTrue(cap._parse_args(["--repo", "o/r", "--pr", "1"]).delta_context)
+        with mock.patch.dict("os.environ", {"CODE_MOWER_DELTA_AUDIT_CONTEXT": "0"}, clear=False):
+            self.assertFalse(cap._parse_args(["--repo", "o/r", "--pr", "1"]).delta_context)
+
+        review_ctx = cap._CodexWrapperReviewContext(
+            stat="src/app.py | 1 +", diff="@@ -1,1 +1,1 @@\n+guard()\n",
+            was_truncated=False, full_diff_bytes=25, included_diff_bytes=25, hard_limit_bytes=1000,
+        )
+        with mock.patch.object(cap.secrets, "token_hex", return_value="0011223344556677"):
+            baseline = cap._codex_wrapper_review_prompt(
+                base_ref="origin/main", trusted_context="Plan text", review_context=review_ctx
+            )
+            empty_delta = cap._codex_wrapper_review_prompt(
+                base_ref="origin/main", trusted_context="Plan text", review_context=review_ctx, delta_context_text=""
+            )
+        self.assertEqual(baseline, empty_delta)
+
+        ctx = delta_audit.DeltaAuditContext(
+            lane="codex", current_head_sha="b" * 40, prev_head_sha="a" * 40,
+            prior_findings=(
+                delta_audit.PriorFinding(
+                    finding_id="F1", severity="P1", file="src/app.py", line=10, title="Missing guard"
+                ),
+            ),
+            delta=delta_audit.IncrementalDelta(
+                prev_sha="a" * 40, head_sha="b" * 40, history_rewritten=False,
+                changed_files=("src/app.py",), diff_text="+guard()\n", diff_bytes=9,
+            ),
+        )
+        with (
+            mock.patch.object(cap, "fetch_issue_comments", return_value=[]),
+            mock.patch.object(cap.code_mower_delta_audit, "build_delta_audit_context", return_value=ctx) as build_mock,
+        ):
+            delta_data = cap._delta_audit_context(
+                "owner/repo", 42, local_repo=Path("."), head_sha="b" * 40, token="tok",
+                trusted_authors=("github-actions[bot]",),
+            )
+        self.assertEqual(build_mock.call_args.kwargs["lane"], "codex")
+        self.assertEqual(build_mock.call_args.kwargs["trusted_authors"], ("github-actions[bot]",))
+
+        with mock.patch.object(cap.secrets, "token_hex", return_value="0011223344556677"):
+            prompt = cap._codex_wrapper_review_prompt(
+                base_ref="origin/main", trusted_context="Plan text", review_context=review_ctx,
+                delta_context_text=delta_data,
+            )
+        begin_tok = "----- BEGIN PRIOR ROUND DELTA CONTEXT [0011223344556677] -----"
+        end_tok = "----- END PRIOR ROUND DELTA CONTEXT [0011223344556677] -----"
+        before_data, rest = prompt.split(f"\n{begin_tok}\n", 1)
+        inside_data, _ = rest.split(f"\n{end_tok}\n", 1)
+        self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, before_data)
+        self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, inside_data)
+        self.assertIn("Missing guard", inside_data)
+        self.assertIn("+guard()", inside_data)
+
+        with mock.patch.object(cap, "fetch_issue_comments", side_effect=RuntimeError("network down")):
+            self.assertEqual(
+                cap._delta_audit_context("owner/repo", 42, local_repo=Path("."), head_sha="b" * 40, token="tok"),
+                "",
+            )
+        with (
+            mock.patch.object(cap, "fetch_issue_comments", return_value=[]),
+            mock.patch.object(cap.code_mower_delta_audit, "build_delta_audit_context", side_effect=OSError("git failed")),
+        ):
+            self.assertEqual(
+                cap._delta_audit_context("owner/repo", 42, local_repo=Path("."), head_sha="b" * 40, token="tok"),
+                "",
+            )
+
+    def test_run_codex_review_uses_wrapper_prompt_when_delta_context_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Code Mower"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "code-mower@example.com"], cwd=repo, check=True)
+            app_file = repo / "app.py"
+            app_file.write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+            subprocess.run(["git", "branch", "base"], cwd=repo, check=True)
+            app_file.write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "head"], cwd=repo, check=True)
+
+            prompts: list[str] = []
+
+            def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                prompts.append(str(kwargs.get("input", "")))
+                out_idx = command.index("--output-last-message") + 1
+                Path(command[out_idx]).write_text("No blockers.", encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0, stdout="No blockers.", stderr="")
+
+            config = cap.AuditConfig(github_token="", repo_paths={}, base_ref="base", include_delta_context=True)
+            with (
+                mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
+                mock.patch.object(cap, "run_subprocess_with_progress", side_effect=fake_run),
+            ):
+                cap.run_codex_review(config, repo, "", delta_context_text="## Prior Round Context\n- [P1] F1")
+
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("BEGIN PRIOR ROUND DELTA CONTEXT", prompts[0])
+        self.assertIn("- [P1] F1", prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

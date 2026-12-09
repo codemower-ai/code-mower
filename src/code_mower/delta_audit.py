@@ -25,6 +25,8 @@ HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MUL
 ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
 STRICT_FINDINGS_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->$")
 VALID_FINDINGS_SCHEMAS = frozenset({"codeMower.auditFindings.v1", "code_mower.auditFindings.v1"})
+DELTA_CONVERGENCE_SCHEMA = "code_mower.deltaConvergence.v1"
+VALID_VERDICTS = frozenset({"PASS", "BLOCKED"})
 SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 BLOCKER_SEVERITIES = frozenset({"P0", "P1", "P2"})
 DEFAULT_MAX_FINDINGS, MAX_ALLOWED_FINDINGS = 25, 100
@@ -445,3 +447,132 @@ def render_delta_audit_section(context: DeltaAuditContext, *, include_guidance: 
             if delta.truncated:
                 lines.append(f"*(Incremental diff truncated at {delta.diff_bytes} bytes; inspect the full PR diff for remaining changes.)*")
     return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True)
+class DeltaConvergenceMetrics:
+    """Privacy-safe, aggregate-only multi-round audit convergence telemetry."""
+
+    prior_head_sha: str | None
+    history_rewritten: bool
+    findings_available: bool
+    prior_finding_count: int | None
+    current_finding_count: int
+    recurring_finding_count: int | None
+    resolved_finding_count: int | None
+    new_finding_count: int | None
+    current_verdict: str
+    round_number: int | None = None
+    schema: str = DELTA_CONVERGENCE_SCHEMA
+
+    def __post_init__(self) -> None:
+        if self.schema != DELTA_CONVERGENCE_SCHEMA:
+            raise ValueError(f"invalid schema: expected {DELTA_CONVERGENCE_SCHEMA!r}")
+        if self.prior_head_sha is not None:
+            _validate_sha(self.prior_head_sha, "prior_head_sha")
+        if type(self.history_rewritten) is not bool:
+            raise ValueError("history_rewritten must be a bool")
+        if type(self.findings_available) is not bool:
+            raise ValueError("findings_available must be a bool")
+        if type(self.current_finding_count) is not int or self.current_finding_count < 0:
+            raise ValueError("current_finding_count must be a non-negative integer")
+        if not isinstance(self.current_verdict, str) or self.current_verdict not in VALID_VERDICTS:
+            raise ValueError(f"invalid current_verdict: {self.current_verdict!r}")
+        if self.round_number is not None and (type(self.round_number) is not int or self.round_number <= 0):
+            raise ValueError("round_number must be a positive integer")
+        prior_counts = (
+            self.prior_finding_count,
+            self.recurring_finding_count,
+            self.resolved_finding_count,
+            self.new_finding_count,
+        )
+        if not self.findings_available:
+            if any(value is not None for value in prior_counts):
+                raise ValueError("prior-dependent counts must be None when findings_available is False")
+        else:
+            if any(type(value) is not int or value < 0 for value in prior_counts):
+                raise ValueError("prior-dependent counts must be non-negative integers when findings_available is True")
+            assert self.prior_finding_count is not None
+            assert self.recurring_finding_count is not None
+            assert self.resolved_finding_count is not None
+            assert self.new_finding_count is not None
+            if self.recurring_finding_count + self.resolved_finding_count != self.prior_finding_count:
+                raise ValueError("recurring_finding_count + resolved_finding_count must equal prior_finding_count")
+            if self.recurring_finding_count + self.new_finding_count != self.current_finding_count:
+                raise ValueError("recurring_finding_count + new_finding_count must equal current_finding_count")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "prior_head_sha": self.prior_head_sha,
+            "history_rewritten": self.history_rewritten,
+            "findings_available": self.findings_available,
+            "prior_finding_count": self.prior_finding_count,
+            "current_finding_count": self.current_finding_count,
+            "recurring_finding_count": self.recurring_finding_count,
+            "resolved_finding_count": self.resolved_finding_count,
+            "new_finding_count": self.new_finding_count,
+            "current_verdict": self.current_verdict,
+            "round_number": self.round_number,
+        }
+
+
+def compute_convergence_metrics(
+    prior: DeltaAuditContext | None,
+    current_finding_ids: Sequence[str],
+    *,
+    current_verdict: str,
+    round_number: int | None = None,
+) -> DeltaConvergenceMetrics:
+    """Compute privacy-safe aggregate convergence counts between audit rounds."""
+    if prior is not None and not isinstance(prior, DeltaAuditContext):
+        raise ValueError("prior must be a DeltaAuditContext or None")
+    if isinstance(current_finding_ids, (str, bytes, bytearray)) or not isinstance(current_finding_ids, Sequence):
+        raise ValueError("current_finding_ids must be a sequence of non-empty strings")
+    current_ids: set[str] = set()
+    for raw_id in current_finding_ids:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ValueError("current_finding_ids elements must be non-empty strings")
+        current_ids.add(raw_id.strip())
+    if not isinstance(current_verdict, str) or current_verdict not in VALID_VERDICTS:
+        raise ValueError(f"invalid current_verdict: {current_verdict!r}")
+    if round_number is not None and (type(round_number) is not int or round_number <= 0):
+        raise ValueError("round_number must be a positive integer")
+
+    if prior is None:
+        prior_head_sha = None
+        history_rewritten = False
+        findings_available = True
+        prior_ids: set[str] = set()
+    else:
+        prior_head_sha = prior.prev_head_sha
+        history_rewritten = bool(prior.delta.history_rewritten) if prior.delta is not None else False
+        findings_available = prior.findings_available and not prior.findings_truncated
+        prior_ids = {f.finding_id.strip() for f in prior.prior_findings}
+
+    if not findings_available:
+        return DeltaConvergenceMetrics(
+            prior_head_sha=prior_head_sha,
+            history_rewritten=history_rewritten,
+            findings_available=False,
+            prior_finding_count=None,
+            current_finding_count=len(current_ids),
+            recurring_finding_count=None,
+            resolved_finding_count=None,
+            new_finding_count=None,
+            current_verdict=current_verdict,
+            round_number=round_number,
+        )
+
+    return DeltaConvergenceMetrics(
+        prior_head_sha=prior_head_sha,
+        history_rewritten=history_rewritten,
+        findings_available=True,
+        prior_finding_count=len(prior_ids),
+        current_finding_count=len(current_ids),
+        recurring_finding_count=len(prior_ids & current_ids),
+        resolved_finding_count=len(prior_ids - current_ids),
+        new_finding_count=len(current_ids - prior_ids),
+        current_verdict=current_verdict,
+        round_number=round_number,
+    )
