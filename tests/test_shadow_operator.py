@@ -257,21 +257,30 @@ class ShadowOperatorTests(unittest.TestCase):
             # Retire merged PR #1 -> excluded from active_items and counts, counted in retired_count.
             now[0] = 110.0
             self.assertTrue(op.retire_pr("Owner/Repo", 1, outcome="completed"))
-            self.assertTrue(op.retire_pr("owner/repo", 1, outcome="completed"))  # Idempotent.
+            now[0] = 115.0
+            self.assertTrue(op.retire_pr("owner/repo", 1, outcome="completed"))  # Idempotent: preserves retired_at=110.0.
             view = build_operator_lifecycle_view(store, lease_key="org/repo")
             self.assertEqual((view["queue"]["total_active"], view["queue"]["retired_count"], view["queue"]["counts"]["ready"], view["queue"]["counts"]["waiting"]), (1, 1, 0, 1))
             self.assertEqual([i["work_key"] for i in view["queue"]["active_items"]], ["pr:owner/repo#2"])
             retired_item = store.get_work_item("pr:owner/repo#1")
-            self.assertEqual((retired_item.state, retired_item.payload_metadata["retired"], retired_item.payload_metadata["retired_outcome"]), ("completed", True, "completed"))
-            # Reopening a retired PR via tick_observe transitions it cleanly back to active with retired=False.
+            self.assertEqual((retired_item.state, retired_item.payload_metadata["retired"], retired_item.payload_metadata["retired_outcome"], retired_item.payload_metadata["retired_at"]), ("completed", True, "completed", 110.0))
+            # Retire PR #2 at t=200; stale replays (observed_at <= 200) must NOT reopen it; fresh observed_at=210 reopens cleanly.
+            now[0] = 200.0
             self.assertTrue(op.retire_pr("owner/repo", 2, outcome="cancelled"))
-            now[0] = 120.0
-            op.tick_observe((_snap(2, repo="owner/repo", gate_state="waiting", observed_at=120.0, pending_lanes=("codex",), action_needed="wait_for_reviews"),))
+            self.assertEqual(store.get_work_item("pr:owner/repo#2").payload_metadata["retired_at"], 200.0)
+            for stale_obs in (150.0, 200.0):
+                now[0] = 205.0
+                res_stale = op.tick_observe((_snap(2, repo="owner/repo", gate_state="waiting", observed_at=stale_obs, pending_lanes=("codex",), action_needed="wait_for_reviews"),))
+                self.assertEqual((res_stale.items_recorded, res_stale.items_unchanged), (0, 1))
+                v_stale = build_operator_lifecycle_view(store, lease_key="org/repo")
+                self.assertEqual((v_stale["queue"]["retired_count"], v_stale["queue"]["active_items"]), (2, []))
+            now[0] = 210.0
+            op.tick_observe((_snap(2, repo="owner/repo", gate_state="waiting", observed_at=210.0, pending_lanes=("codex",), action_needed="wait_for_reviews"),))
             reopened = store.get_work_item("pr:owner/repo#2")
             self.assertEqual((reopened.state, reopened.payload_metadata["retired"]), ("waiting", False))
             self.assertNotIn("retired_outcome", reopened.payload_metadata)
-            # Retired PR #1 (updated_at=110) is cleanly pruned once past the retention cutoff (200 - 50 = 150).
-            now[0] = 200.0
+            self.assertNotIn("retired_at", reopened.payload_metadata)
+            # Retired PR #1 (updated_at=110) is cleanly pruned once past the retention cutoff (210 - 50 = 160).
             pruned = prune_terminal_records(store, op.current_lease, older_than_seconds=50.0)
             self.assertEqual((pruned.deleted_work_items, pruned.deleted_action_intents), (1, 1))
             self.assertIsNone(store.get_work_item("pr:owner/repo#1"))

@@ -200,7 +200,9 @@ class ShadowOperator:
                 with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
                     pass
                 return True
-            meta = {**existing.payload_metadata, "retired": True, "retired_outcome": out}
+            prev_ret = existing.payload_metadata.get("retired_at")
+            retired_at = float(prev_ret) if (isinstance(prev_ret, (int, float)) and not isinstance(prev_ret, bool) and math.isfinite(float(prev_ret))) else _req_num("now", self._store._clock())
+            meta = {**existing.payload_metadata, "retired": True, "retired_outcome": out, "retired_at": retired_at}
             self._store.upsert_work_item_fenced(lease.lease_key, lease.owner_id, lease.fencing_token, work_key=work_key, state=out, payload_metadata=meta)
             return True
         except StaleFencingTokenError:
@@ -279,6 +281,15 @@ class ShadowOperator:
                     unchanged += 1
                     continue
                 if same_lease:
+                    if existing.state in TERMINAL_WORK_STATES or existing.payload_metadata.get("retired") is True:
+                        ret_at = existing.payload_metadata.get("retired_at")
+                        if not (isinstance(ret_at, (int, float)) and not isinstance(ret_at, bool)):
+                            ret_at = existing.updated_at
+                        if ret_at <= lease.acquired_at and snap.observed_at <= ret_at:
+                            with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
+                                pass
+                            unchanged += 1
+                            continue
                     prev_obs = existing.payload_metadata.get("observed_at")
                     if isinstance(prev_obs, (int, float)) and not isinstance(prev_obs, bool) and prev_obs <= lease.acquired_at and prev_obs > snap.observed_at:
                         with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
