@@ -13,7 +13,7 @@ from typing import Any
 
 from code_mower import __version__
 from code_mower.operator_store import (
-    LeaseContentionError, LeaseRecord, OperatorStore, StaleFencingTokenError,
+    IdempotencyConflictError, LeaseContentionError, LeaseRecord, OperatorStore, StaleFencingTokenError,
     StoreSchemaError, StoreValidationError, _SECRET_RE, _req_num, _req_str, _serialize_metadata,
 )
 from code_mower.operator_store_ops import (
@@ -59,6 +59,13 @@ def _req_enum(name: str, value: Any, allowed: frozenset[str]) -> str:
     if not isinstance(value, str) or value not in allowed:
         raise StoreValidationError(f"{name} must be one of {sorted(allowed)}")
     return value
+
+def _finite_opt(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        if math.isfinite(val):
+            return val
+    return None
 
 def _req_lanes(name: str, value: Any) -> tuple[str, ...]:
     if not isinstance(value, tuple):
@@ -197,12 +204,20 @@ class ShadowOperator:
                         idempotency_key=intent.idempotency_key, status="succeeded",
                         outcome_metadata={"reconciled": True, "observe_only": True, "side_effects_executed": 0},
                     )
-            if existing.state == out and existing.payload_metadata.get("retired") is True and existing.payload_metadata.get("retired_outcome") == out:
+            prev_ret = _finite_opt(existing.payload_metadata.get("retired_at"))
+            prev_obs = _finite_opt(existing.payload_metadata.get("observed_at"))
+            if (
+                existing.state == out
+                and existing.payload_metadata.get("retired") is True
+                and existing.payload_metadata.get("retired_outcome") == out
+                and prev_ret is not None
+                and (prev_obs is None or prev_ret >= prev_obs)
+            ):
                 with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
                     pass
                 return True
-            prev_ret = existing.payload_metadata.get("retired_at")
-            retired_at = float(prev_ret) if (isinstance(prev_ret, (int, float)) and not isinstance(prev_ret, bool) and math.isfinite(float(prev_ret))) else _req_num("now", self._store._clock())
+            now_ts = _req_num("now", self._store._clock())
+            retired_at = max(x for x in (now_ts, prev_obs, prev_ret) if x is not None)
             meta = {**existing.payload_metadata, "retired": True, "retired_outcome": out, "retired_at": retired_at}
             self._store.upsert_work_item_fenced(lease.lease_key, lease.owner_id, lease.fencing_token, work_key=work_key, state=out, payload_metadata=meta)
             return True
@@ -224,18 +239,56 @@ class ShadowOperator:
             self._lease = None
             return None
 
-    def _record_and_settle_observe_intent(self, lease: LeaseRecord, work_key: str, payload: Mapping[str, Any], gate_state: str) -> bool:
-        ikey = _observation_idempotency_key(lease.lease_key, work_key, payload)
-        intent, created = self._store.record_action_intent_fenced(
-            lease.lease_key, lease.owner_id, lease.fencing_token,
-            idempotency_key=ikey, work_key=work_key, action_type="shadow_observe", request_payload=payload,
-        )
-        if intent.status in ("pending", "reconciling"):
-            self._store.settle_action_intent_fenced(
-                lease.lease_key, lease.owner_id, lease.fencing_token, idempotency_key=ikey, status="succeeded",
-                outcome_metadata={"observe_only": True, "side_effects_executed": 0, "gate_state": gate_state},
+    def _apply_observation_atomic(
+        self, lease: LeaseRecord, snap: ObservedPrSnapshot, work_key: str,
+        payload: Mapping[str, Any], intent_payload: Mapping[str, Any],
+    ) -> tuple[bool, bool]:
+        encoded_payload = _serialize_metadata(payload)
+        ikey = _observation_idempotency_key(lease.lease_key, work_key, intent_payload)
+        digest = self._store._compute_request_digest(work_key, "shadow_observe", intent_payload, None)
+        outcome_json = _serialize_metadata({"observe_only": True, "side_effects_executed": 0, "gate_state": snap.gate_state})
+        with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token) as (conn, lkey, token, ts):
+            self._store._assert_work_scope(conn, work_key, lkey)
+            row = conn.execute("SELECT state, payload_metadata_json, updated_at FROM work_items WHERE work_key=?", (work_key,)).fetchone()
+            existing_meta = json.loads(row["payload_metadata_json"]) if row is not None else None
+            meta_map = existing_meta if isinstance(existing_meta, Mapping) else {}
+            existing_state = str(row["state"]) if row is not None else None
+            is_exact = row is not None and existing_state == snap.gate_state and existing_meta == payload
+            if row is not None and not is_exact:
+                if existing_state in TERMINAL_WORK_STATES or meta_map.get("retired") is True:
+                    marks = [x for x in (_finite_opt(meta_map.get("retired_at")), _finite_opt(meta_map.get("observed_at")), _finite_opt(row["updated_at"])) if x is not None]
+                    if marks and snap.observed_at <= max(marks):
+                        return False, False
+                prev_obs = _finite_opt(meta_map.get("observed_at"))
+                if prev_obs is not None and prev_obs > snap.observed_at:
+                    return False, False
+            if not is_exact:
+                cur = conn.execute(
+                    "INSERT INTO work_items (work_key, lease_key, state, payload_metadata_json, fencing_token, updated_at) VALUES (?,?,?,?,?,?) "
+                    "ON CONFLICT(work_key) DO UPDATE SET state=excluded.state, payload_metadata_json=excluded.payload_metadata_json, "
+                    "fencing_token=excluded.fencing_token, updated_at=excluded.updated_at WHERE work_items.lease_key=excluded.lease_key",
+                    (work_key, lkey, snap.gate_state, encoded_payload, token, ts),
+                )
+                if cur.rowcount != 1:
+                    raise StaleFencingTokenError(f"work_key {work_key!r} is owned by a different lease scope than {lkey!r}")
+            existing_ai = conn.execute("SELECT * FROM action_intents WHERE idempotency_key=?", (ikey,)).fetchone()
+            if existing_ai is not None:
+                if existing_ai["lease_key"] != lkey:
+                    raise StaleFencingTokenError(f"idempotency_key {ikey!r} belongs to lease {existing_ai['lease_key']!r}, not {lkey!r}")
+                if existing_ai["work_key"] != work_key or existing_ai["action_type"] != "shadow_observe" or existing_ai["request_digest"] != digest:
+                    raise IdempotencyConflictError(f"idempotency_key {ikey!r} already bound to different work/action/request_digest")
+                if existing_ai["status"] in ("pending", "reconciling"):
+                    conn.execute(
+                        "UPDATE action_intents SET status='succeeded', settled_fencing_token=?, outcome_metadata_json=COALESCE(?, outcome_metadata_json), updated_at=? WHERE idempotency_key=? AND lease_key=?",
+                        (token, outcome_json, ts, ikey, lkey),
+                    )
+                return (not is_exact), False
+            conn.execute(
+                "INSERT INTO action_intents (idempotency_key, lease_key, work_key, action_type, request_digest, status, fencing_token, settled_fencing_token, outcome_metadata_json, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,'succeeded',?,?,?,?,?)",
+                (ikey, lkey, work_key, "shadow_observe", digest, token, token, outcome_json, ts, ts),
             )
-        return created
+            return (not is_exact), True
 
     def tick_observe(self, observations: Sequence[ObservedPrSnapshot]) -> ShadowTickResult:
         """Persist validated PR snapshots under singleton lease with zero external side effects."""
@@ -276,31 +329,10 @@ class ShadowOperator:
                     )
                     reconciled += 1
             for snap, work_key, payload, intent_payload in prepared:
-                existing = self._store.get_work_item(work_key)
-                same_lease = existing is not None and existing.lease_key == lease.lease_key
-                if same_lease and existing.state == snap.gate_state and existing.payload_metadata == payload:
-                    intents_created += int(self._record_and_settle_observe_intent(lease, work_key, intent_payload, snap.gate_state))
-                    unchanged += 1
-                    continue
-                if same_lease:
-                    if existing.state in TERMINAL_WORK_STATES or existing.payload_metadata.get("retired") is True:
-                        ret_at = existing.payload_metadata.get("retired_at")
-                        if not (isinstance(ret_at, (int, float)) and not isinstance(ret_at, bool)):
-                            ret_at = existing.updated_at
-                        if isinstance(ret_at, (int, float)) and not isinstance(ret_at, bool) and math.isfinite(ret_at) and snap.observed_at <= ret_at:
-                            with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
-                                pass
-                            unchanged += 1
-                            continue
-                    prev_obs = existing.payload_metadata.get("observed_at")
-                    if isinstance(prev_obs, (int, float)) and not isinstance(prev_obs, bool) and math.isfinite(prev_obs) and prev_obs > snap.observed_at:
-                        with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
-                            pass
-                        unchanged += 1
-                        continue
-                self._store.upsert_work_item_fenced(lease.lease_key, lease.owner_id, lease.fencing_token, work_key=work_key, state=snap.gate_state, payload_metadata=payload)
-                intents_created += int(self._record_and_settle_observe_intent(lease, work_key, intent_payload, snap.gate_state))
-                recorded += 1
+                did_record, did_create = self._apply_observation_atomic(lease, snap, work_key, payload, intent_payload)
+                recorded += int(did_record)
+                unchanged += int(not did_record)
+                intents_created += int(did_create)
         except StaleFencingTokenError:
             self._lease = None
             raise

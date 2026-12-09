@@ -9,10 +9,12 @@ import tempfile
 import unittest
 
 from code_mower import __version__
-from code_mower.operator_store import MAX_METADATA_BYTES, OperatorStore, StoreSchemaError, StoreValidationError, _serialize_metadata
+from code_mower.operator_store import (
+    MAX_METADATA_BYTES, IdempotencyConflictError, OperatorStore, StoreSchemaError, StoreValidationError, _serialize_metadata,
+)
 from code_mower.operator_store_ops import prune_terminal_records
 from code_mower.shadow_operator import (
-    LIFECYCLE_VIEW_SCHEMA, ObservedPrSnapshot, ShadowOperator, build_operator_lifecycle_view,
+    LIFECYCLE_VIEW_SCHEMA, ObservedPrSnapshot, ShadowOperator, _observation_idempotency_key, build_operator_lifecycle_view,
 )
 
 SHA40, SHA64 = "a" * 40, "b" * 64
@@ -298,6 +300,37 @@ class ShadowOperatorTests(unittest.TestCase):
             valid_boundary = _snap(3, pending_lanes=base_lanes + ("y" * (MAX_METADATA_BYTES - base_len - 72),), observed_at=100.0)
             self.assertEqual(op.tick_observe((valid_boundary,)).items_recorded, 1)
             self.assertTrue(op.retire_pr(valid_boundary.repo, valid_boundary.pr_number, outcome="cancelled"))
+
+    def test_rollback_retire_watermark_and_atomic_intent_rollback(self) -> None:
+        now = [200.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            op = ShadowOperator(store, lease_key="org/repo", owner_id="op-1", ttl_seconds=400.0, renewal_seconds=200.0)
+            snap_200 = _snap(1, repo="owner/repo", gate_state="ready", observed_at=200.0, pending_lanes=(), action_needed="none")
+            op.tick_observe((snap_200,))
+            # Roll clock back to t=180 and retire -> retired_at watermark preserves 200.0; replaying t=200 stays retired; t=201 reopens.
+            now[0] = 180.0
+            self.assertTrue(op.retire_pr("owner/repo", 1, outcome="completed"))
+            self.assertEqual(store.get_work_item(snap_200.work_key).payload_metadata["retired_at"], 200.0)
+            now[0] = 200.0
+            replay = op.tick_observe((snap_200,))
+            self.assertEqual((replay.items_recorded, replay.items_unchanged, store.get_work_item(snap_200.work_key).state), (0, 1, "completed"))
+            now[0] = 201.0
+            reopened = op.tick_observe((_snap(1, repo="owner/repo", gate_state="waiting", observed_at=201.0, pending_lanes=("codex",), action_needed="wait_for_reviews"),))
+            self.assertEqual((reopened.items_recorded, store.get_work_item(snap_200.work_key).state), (1, "waiting"))
+
+            # Atomicity: conflicting action_intents digest rolls back the work_items upsert completely.
+            snap_new = _snap(2, repo="owner/repo", gate_state="needs_fix", observed_at=201.0, blocked_lanes=("codex",), action_needed="fix_findings")
+            ikey = _observation_idempotency_key("org/repo", snap_new.work_key, snap_new.to_intent_payload())
+            lease = op.current_lease
+            assert lease is not None
+            store.record_action_intent_fenced(
+                lease.lease_key, lease.owner_id, lease.fencing_token,
+                idempotency_key=ikey, work_key=snap_new.work_key, action_type="shadow_observe", request_payload={"conflict": True},
+            )
+            store.settle_action_intent_fenced(lease.lease_key, lease.owner_id, lease.fencing_token, idempotency_key=ikey, status="succeeded")
+            with self.assertRaises(IdempotencyConflictError):
+                op.tick_observe((snap_new,))
+            self.assertIsNone(store.get_work_item(snap_new.work_key))
 
 
 if __name__ == "__main__":
