@@ -352,11 +352,24 @@ class PrBudgetTests(unittest.TestCase):
         self.assertEqual(agg.state, "success")
         self.assertIsNotNone(agg.pr_budget)
         assert agg.pr_budget is not None
+        self.assertEqual(agg.pr_budget["schema"], gate_reconciler.PR_BUDGET_AGGREGATE_SCHEMA)
         self.assertIs(agg.pr_budget["within_budget"], False)
-        self.assertIn("10", agg.pr_budget["by_pr"])
-        self.assertIn("42", agg.pr_budget["by_pr"])
+        self.assertEqual(agg.pr_budget["by_pr"]["10"]["schema"], pr_budget.PR_BUDGET_SCHEMA)
+        self.assertEqual(agg.pr_budget["by_pr"]["42"]["schema"], pr_budget.PR_BUDGET_SCHEMA)
         self.assertIn("PR #42", agg.pr_budget_summary or "")
         self.assertIn("EXCEEDED", agg.pr_budget_summary or "")
+
+        # Filename-only changed_files without explicit line counts must not fabricate 0 LOC -> WITHIN BUDGET.
+        names_only_snap = gate_reconciler.PullRequestSnapshot(
+            repo="owner/repo", repo_id=1, pr_number=99, head_sha=head_sha, state="open", draft=False,
+            author="dev", labels=("builder:antigravity",), head_ref="feat/names", base_ref="main",
+            updated_at="2026-01-01T00:00:00Z", changed_files=("a.py",), check_runs=base_snap.check_runs,
+        )
+        names_only_verdict = gate_reconciler.default_metadata_gate_evaluator(
+            names_only_snap, trusted_audit_app_slugs=("code-mower-app",),
+        )
+        self.assertEqual(names_only_verdict.state, "success")
+        self.assertIsNone(names_only_verdict.pr_budget)
 
 
 if __name__ == "__main__":

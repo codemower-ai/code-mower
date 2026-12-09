@@ -6,6 +6,7 @@ GitHub, provider, cloud, and output checks can move behind registries without
 changing the CLI contract.
 """
 
+from .audit_limits import check_local_pr_budget
 from .cloud import (
     DEFAULT_CLOUD_TOKEN_DIR,
     DEFAULT_CLOUD_TOKEN_ENV,
@@ -172,6 +173,7 @@ __all__ = [
     "auth_probe_output_detail",
     "build_doctor_run_plan",
     "check_cloud_token_surface",
+    "check_local_pr_budget",
     "CONTAINER_HYDRATED_SECRET_FILE_VARS",
     "CONTAINER_POSTURES",
     "CONTAINER_PROFILES",

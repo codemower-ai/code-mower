@@ -635,6 +635,20 @@ class GateVerdict:
         return payload
 
 
+PR_BUDGET_AGGREGATE_SCHEMA = "code_mower.prBudgetAggregate.v1"
+
+
+def _has_explicit_file_line_counts(entry: Any) -> bool:
+    if isinstance(entry, ChangedFileMetadata):
+        return True
+    if isinstance(entry, Mapping):
+        raw_add, raw_del = entry.get("additions"), entry.get("deletions")
+        return type(raw_add) is int and raw_add >= 0 and type(raw_del) is int and raw_del >= 0
+    if isinstance(entry, tuple) and len(entry) >= 4:
+        return type(entry[2]) is int and entry[2] >= 0 and type(entry[3]) is int and entry[3] >= 0
+    return False
+
+
 def evaluate_snapshot_pr_budget(
     snapshot: PullRequestSnapshot,
     *,
@@ -655,9 +669,13 @@ def evaluate_snapshot_pr_budget(
             thresholds=thresholds,
         )
     if snapshot.changed_files is not None and not snapshot.changed_files_incomplete:
+        if not all(_has_explicit_file_line_counts(item) for item in snapshot.changed_files):
+            return None
         normalized = [
             parsed for item in snapshot.changed_files if (parsed := _normalize_changed_file_entry(item)) is not None
         ]
+        if len(normalized) != len(snapshot.changed_files):
+            return None
         return pr_budget.evaluate_pr_budget(
             added_lines=sum(entry.additions for entry in normalized),
             deleted_lines=sum(entry.deletions for entry in normalized),
@@ -709,7 +727,7 @@ def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdic
     if budget_entries:
         exceeded = [entry for entry in budget_entries if not entry[1].get("within_budget", True)]
         agg_budget = {
-            "schema": pr_budget.PR_BUDGET_SCHEMA,
+            "schema": PR_BUDGET_AGGREGATE_SCHEMA,
             "advisory": True,
             "within_budget": not exceeded,
             "breaches": [f"PR #{pr_num}: {msg}" for pr_num, b, _ in exceeded for msg in (b.get("breaches") or ())],
