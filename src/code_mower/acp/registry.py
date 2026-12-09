@@ -25,11 +25,15 @@ DEFAULT_MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES = 1_048_576, 1_000
 SUPPORTED_DISTRIBUTION_KINDS, SUPPORTED_TRANSPORTS = frozenset({"binary", "uvx", "npx", "pip"}), frozenset({"acp", "acp_stdio"})
 INTEGRITY_PINNED_DIGEST, INTEGRITY_UNVERIFIED_MISSING, QUALIFICATION_UNTESTED = "pinned_digest", "unverified_missing_digest", "untested"
 MOVING_VERSION_TAGS = frozenset({"latest", "canary", "nightly", "next", "head", "main", "master", "edge", "rolling", "unpinned", "current", "stable", "tip"})
-_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash", "cmd", "powershell", "pwsh"})
 _ENV_VAL_OPTS = frozenset({"-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0"})
+_NPX_VAL_OPTS = frozenset({"-p", "--package", "--cache", "--prefix", "--userconfig", "--registry", "--node-options"})
+_UVX_VAL_OPTS = frozenset({"--from", "-p", "--python", "-w", "--with", "--index-url", "-i", "--extra-index-url", "--index", "--cache-dir", "--config-file", "--directory", "--project", "--default-index"})
+_PIP_VAL_OPTS = frozenset({"-t", "--target", "--prefix", "--root", "--src", "-i", "--index-url", "--extra-index-url", "-f", "--find-links", "--python-version", "--platform", "--implementation", "--abi", "--cache-dir", "--timeout", "--retries", "--proxy", "--cert", "--client-cert", "--trusted-host"})
 _FORBIDDEN_AUTH_KEYS = frozenset({"authority_granted", "review_authority", "merge_authority", "grants_review_authority", "grants_merge_authority", "auto_approve"})
 _SLUG_RE, _PLAT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z"), re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
-_VER_RE, _WILD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z"), re.compile(r"^v?\d+(?:\.[xX])+\Z")
+_VER_RE, _WILD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z"), re.compile(r"(?:^|\.)[xX*](?:\.|[-+]|\Z)")
+_NPM_PKG_RE, _PY_PKG_RE = re.compile(r"^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9][A-Za-z0-9._-]*\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?\Z")
 _MOVING_SUF_RE, _SHA256_RE = re.compile(r"(?:^|[._+-])(?:latest|canary|nightly|next|head|main|master)\Z"), re.compile(r"^[0-9a-f]{64}\Z")
 _SHELL_META = frozenset(";&|`$<>()")
 _SECRET_RE = re.compile(r"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|\bxox[baprs]-[A-Za-z0-9-]{10,}|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})")
@@ -49,7 +53,7 @@ def _req_str(v: Any, label: str, *, max_len: int = 128, pat: re.Pattern[str] | N
     return v
 def _req_ver(v: Any, label: str) -> str:
     t = _req_str(v, label, pat=_VER_RE)
-    if t.lower() in MOVING_VERSION_TAGS or _WILD_RE.fullmatch(t) or _MOVING_SUF_RE.search(t.lower()):
+    if t.lower() in MOVING_VERSION_TAGS or _WILD_RE.search(t) or _MOVING_SUF_RE.search(t.lower()):
         raise AcpRegistryError(f"{label} must be an explicit pinned version")
     return t
 def _opt_sha(v: Any) -> str | None:
@@ -60,31 +64,154 @@ def _req_list(v: Any, label: str) -> tuple[str, ...]:
     if isinstance(v, (str, bytes)) or not isinstance(v, (list, tuple)) or len(v) > 64:
         raise AcpRegistryError(f"{label} must be a list of at most 64 strings")
     return tuple(_req_str(item, f"{label}[]") for item in v)
-def _req_argv(v: Any) -> tuple[str, ...]:
-    if isinstance(v, (str, bytes)) or not isinstance(v, (list, tuple)) or not (1 <= len(v) <= 64):
-        raise AcpRegistryError("argv must be a non-empty list of strings (never a shell string)")
-    args = tuple(v)
-    if any(not isinstance(s, str) or not s or "\x00" in s or any(ord(c) < 32 or ord(c) == 127 for c in s) or _SECRET_RE.search(s) for s in args):
-        raise AcpRegistryError("argv elements must be non-empty printable strings without NUL/control/secret data")
-    exe, base = args[0], args[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if exe != exe.strip() or any(c.isspace() or c in _SHELL_META for c in exe) or base in _SHELLS:
-        raise AcpRegistryError("argv[0] must be a single non-shell executable without whitespace or shell syntax")
-    if base in {"env", "env.exe"}:
-        i, dd = 1, False
+def _exe_base(arg: str) -> str:
+    b = arg.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat", ".com"):
+        if b.endswith(ext):
+            return b[: -len(ext)]
+    return b
+def _unwrap_env(args: tuple[str, ...]) -> tuple[str, ...]:
+    i = 0
+    while i < len(args) and _exe_base(args[i]) == "env":
+        i, dd = i + 1, False
         while i < len(args):
             tok = args[i]
             if not dd and (tok.startswith("--split-string") or (tok.startswith("-") and not tok.startswith("--") and "S" in tok[1:])):
                 raise AcpRegistryError("argv must not use env split-string wrapper")
             if not dd and (tok == "--" or tok in _ENV_VAL_OPTS or tok.startswith("-") or ("=" in tok and not tok.startswith("="))):
                 dd, i = dd or tok == "--", i + (2 if tok in _ENV_VAL_OPTS else 1)
-            elif (tb := tok.replace("\\", "/").rsplit("/", 1)[-1].lower()) in {"env", "env.exe"}:
-                dd, i = False, i + 1
-            elif any(c.isspace() or c in _SHELL_META for c in tok) or tb in _SHELLS:
-                raise AcpRegistryError("argv must not wrap a shell executable via env")
             else:
-                return args
-        raise AcpRegistryError("argv env wrapper must specify a non-shell executable")
+                break
+        if i >= len(args):
+            raise AcpRegistryError("argv env wrapper must specify a non-shell executable")
+    return args[i:]
+def _req_argv(v: Any) -> tuple[str, ...]:
+    if isinstance(v, (str, bytes)) or not isinstance(v, (list, tuple)) or not (1 <= len(v) <= 64):
+        raise AcpRegistryError("argv must be a non-empty list of strings (never a shell string)")
+    args = tuple(v)
+    if any(not isinstance(s, str) or not s or "\x00" in s or any(ord(c) < 32 or ord(c) == 127 for c in s) or _SECRET_RE.search(s) for s in args):
+        raise AcpRegistryError("argv elements must be non-empty printable strings without NUL/control/secret data")
+    exe = args[0]
+    if exe != exe.strip() or any(c.isspace() or c in _SHELL_META for c in exe) or _exe_base(exe) in _SHELLS:
+        raise AcpRegistryError("argv[0] must be a single non-shell executable without whitespace or shell syntax")
+    cmd = _unwrap_env(args)
+    if any(c.isspace() or c in _SHELL_META for c in cmd[0]) or _exe_base(cmd[0]) in _SHELLS:
+        raise AcpRegistryError("argv must not wrap a shell executable via env")
     return args
+def _is_pinned_pkg(spec: str, expected_ver: str | None, *, npm: bool = False, allow_at: bool = True) -> bool:
+    sep = "@" if npm else ("==" if "==" in spec else ("@" if allow_at and "@" in spec else ""))
+    if not sep or sep not in spec:
+        return False
+    pkg, ver = spec.rsplit(sep, 1)
+    if not (_NPM_PKG_RE if npm else _PY_PKG_RE).fullmatch(pkg):
+        return False
+    try:
+        _req_ver(ver, "package_version")
+    except AcpRegistryError:
+        return False
+    return expected_ver is None or ver == expected_ver
+def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
+    if dist == "binary":
+        return
+    cmd = _unwrap_env(argv)
+    base = _exe_base(cmd[0])
+    if dist == "npx":
+        if base != "npx":
+            raise AcpRegistryError("npx distribution argv must invoke npx")
+        pkgs, i, pos = [], 1, None
+        while i < len(cmd):
+            t = cmd[i]
+            if t in {"-c", "--call"} or t.startswith("--call=") or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
+                raise AcpRegistryError("npx argv must not use shell -c/--call")
+            if t in {"-p", "--package"}:
+                if i + 1 >= len(cmd):
+                    raise AcpRegistryError("npx -p/--package requires a pinned package spec")
+                pkgs.append(cmd[i + 1])
+                i += 2
+            elif t.startswith("--package=") or (t.startswith("-p") and len(t) > 2):
+                pkgs.append(t.split("=", 1)[1] if t.startswith("--package=") else t[2:])
+                i += 1
+            elif t == "--":
+                pos = cmd[i + 1] if i + 1 < len(cmd) else None
+                break
+            elif t in _NPX_VAL_OPTS:
+                i += 2
+            elif t.startswith("-"):
+                i += 1
+            else:
+                pos = t
+                break
+        if pos is not None and _exe_base(pos) in _SHELLS:
+            raise AcpRegistryError("npx argv must not invoke a shell executable")
+        if pkgs:
+            if not all(_is_pinned_pkg(p, None, npm=True) for p in pkgs) or not any(_is_pinned_pkg(p, version, npm=True) for p in pkgs):
+                raise AcpRegistryError("npx -p/--package specs must be pinned and match entry version")
+        elif pos is None or not _is_pinned_pkg(pos, version, npm=True):
+            raise AcpRegistryError("npx argv package spec must be explicitly pinned to entry version")
+    elif dist == "uvx":
+        if base == "uvx":
+            i = 1
+        elif base == "uv" and len(cmd) >= 3 and cmd[1] == "tool" and cmd[2] == "run":
+            i = 3
+        else:
+            raise AcpRegistryError("uvx distribution argv must invoke uvx or 'uv tool run'")
+        from_spec, with_specs, pos = None, [], None
+        while i < len(cmd):
+            t = cmd[i]
+            if t == "--from" or t.startswith("--from="):
+                if from_spec is not None or (t == "--from" and i + 1 >= len(cmd)):
+                    raise AcpRegistryError("uvx --from must appear at most once with a pinned package spec")
+                from_spec, i = (cmd[i + 1], i + 2) if t == "--from" else (t.split("=", 1)[1], i + 1)
+            elif t in {"-w", "--with"} or t.startswith("--with=") or (t.startswith("-w") and len(t) > 2):
+                if t in {"-w", "--with"} and i + 1 >= len(cmd):
+                    raise AcpRegistryError("uvx --with requires a pinned package spec")
+                with_specs.append(cmd[i + 1] if t in {"-w", "--with"} else (t.split("=", 1)[1] if t.startswith("--with=") else t[2:]))
+                i += 2 if t in {"-w", "--with"} else 1
+            elif t == "--with-requirements" or t.startswith("--with-requirements="):
+                raise AcpRegistryError("uvx argv must not use unpinned --with-requirements")
+            elif t == "--":
+                pos = cmd[i + 1] if i + 1 < len(cmd) else None
+                break
+            elif t in _UVX_VAL_OPTS:
+                i += 2
+            elif t.startswith("-"):
+                i += 1
+            else:
+                pos = t
+                break
+        if pos is not None and _exe_base(pos) in _SHELLS:
+            raise AcpRegistryError("uvx argv must not invoke a shell executable")
+        if any(not _is_pinned_pkg(w, None, allow_at=True) for w in with_specs):
+            raise AcpRegistryError("uvx --with specs must be explicitly pinned")
+        target = from_spec if from_spec is not None else pos
+        if target is None or not _is_pinned_pkg(target, version, allow_at=True):
+            raise AcpRegistryError("uvx argv package spec must be explicitly pinned to entry version")
+    elif dist == "pip":
+        if base in {"pip", "pip3"}:
+            i = 1
+        elif base in {"python", "python3"} and len(cmd) >= 3 and cmd[1] == "-m" and cmd[2] == "pip":
+            i = 3
+        else:
+            raise AcpRegistryError("pip distribution argv must invoke pip or 'python -m pip'")
+        if i >= len(cmd) or cmd[i] != "install":
+            raise AcpRegistryError("pip distribution argv must use 'install' with pinned ==version spec")
+        specs, i = [], i + 1
+        while i < len(cmd):
+            t = cmd[i]
+            if t in {"-e", "--editable", "-r", "--requirement", "-c", "--constraint"} or t.startswith(("--editable=", "--requirement=", "--constraint=")) or (t.startswith("-") and not t.startswith("--") and t[1:2] in {"e", "r", "c"}):
+                raise AcpRegistryError("pip argv must not use editable or external requirements files")
+            if t == "--":
+                specs.extend(cmd[i + 1 :])
+                break
+            if t in _PIP_VAL_OPTS:
+                i += 2
+            elif t.startswith("-"):
+                i += 1
+            else:
+                specs.append(t)
+                i += 1
+        if not specs or not all(_is_pinned_pkg(s, None, allow_at=False) for s in specs) or not any(_is_pinned_pkg(s, version, allow_at=False) for s in specs):
+            raise AcpRegistryError("pip argv specs must be pinned with == and match entry version")
 def _val_common(aid: Any, ver: Any, aver: Any, tr: Any, dist: Any, sha: Any, integ: Any, qual: Any) -> tuple[str, str, str, str | None]:
     a, v, av = _req_str(aid, "agent_id", max_len=64, pat=_SLUG_RE), _req_ver(ver, "version"), _req_ver(aver, "adapter_version")
     if not isinstance(tr, str) or tr not in SUPPORTED_TRANSPORTS or not isinstance(dist, str) or dist not in SUPPORTED_DISTRIBUTION_KINDS:
@@ -123,6 +250,8 @@ class AcpRegistryEntry:
             raise AcpRegistryError("platforms must map valid platform keys to AcpPlatformLaunchSpec")
         for k, v in (("agent_id", aid), ("display_name", _req_str(self.display_name, "display_name")), ("version", ver), ("adapter_version", aver), ("platforms", MappingProxyType(dict(self.platforms))), ("runtime_requirements", _req_list(self.runtime_requirements, "runtime_requirements")), ("auth_methods", _req_list(self.auth_methods, "auth_methods")), ("sha256", d)):
             object.__setattr__(self, k, v)
+        for spec in self.platforms.values():
+            _val_dist_argv(self.distribution_kind, spec.argv, ver)
     def to_dict(self) -> dict[str, Any]:
         return {"agent_id": self.agent_id, "display_name": self.display_name, "version": self.version, "adapter_version": self.adapter_version, "transport": self.transport, "distribution_kind": self.distribution_kind, "platforms": {k: v.to_dict() for k, v in sorted(self.platforms.items())}, "runtime_requirements": list(self.runtime_requirements), "auth_methods": list(self.auth_methods), "sha256": self.sha256, "integrity_status": self.integrity_status, "qualification_state": self.qualification_state}
 @dataclass(frozen=True)
@@ -167,6 +296,7 @@ class AcpLockRecord:
         aid, ver, aver, d = _val_common(self.agent_id, self.version, self.adapter_version, self.transport, self.distribution_kind, self.sha256, self.integrity_status, self.qualification_state)
         for k, v in (("agent_id", aid), ("model", None if self.model is None else _req_str(self.model, "model")), ("version", ver), ("adapter_version", aver), ("argv", _req_argv(self.argv)), ("sha256", d), ("adapter_name", _req_str(self.adapter_name, "adapter_name", max_len=64, pat=_SLUG_RE)), ("substrate", _req_str(self.substrate, "substrate", max_len=64, pat=_SLUG_RE))):
             object.__setattr__(self, k, v)
+        _val_dist_argv(self.distribution_kind, self.argv, ver)
     def to_dict(self) -> dict[str, Any]:
         return {"schema": self.schema, "agent_id": self.agent_id, "model": self.model, "version": self.version, "adapter_name": self.adapter_name, "adapter_version": self.adapter_version, "transport": self.transport, "substrate": self.substrate, "distribution_kind": self.distribution_kind, "platform": self.platform, "argv": list(self.argv), "sha256": self.sha256, "integrity_status": self.integrity_status, "qualification_state": self.qualification_state, "role": self.role, "authority_granted": False}
     def to_json(self) -> str:
@@ -193,7 +323,10 @@ def parse_registry_index(raw_bytes: bytes | bytearray, *, max_bytes: int = DEFAU
         parsed = json.loads(payload.decode("utf-8"), object_pairs_hook=lambda ps: out if len(ps) == len(out := dict(ps)) else (_ for _ in ()).throw(ValueError("duplicate JSON key")), parse_constant=lambda t: (_ for _ in ()).throw(ValueError(t)))
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise AcpRegistryError(f"malformed registry JSON: {exc}") from exc
-    if not isinstance(parsed, dict) or isinstance(parsed.get("schema_version"), bool) or parsed.get("schema_version") not in SUPPORTED_REGISTRY_SCHEMA_VERSIONS or not isinstance(parsed.get("entries"), list) or len(parsed["entries"]) > MAX_REGISTRY_ENTRIES:
+    if not isinstance(parsed, dict):
+        raise AcpRegistryError("registry payload must be a JSON object")
+    sv = parsed.get("schema_version")
+    if isinstance(sv, bool) or not isinstance(sv, (int, str)) or sv not in SUPPORTED_REGISTRY_SCHEMA_VERSIONS or not isinstance(parsed.get("entries"), list) or len(parsed["entries"]) > MAX_REGISTRY_ENTRIES:
         raise AcpRegistryError("invalid registry root object, schema_version, or entries list")
     entries, seen = [], set()
     for raw in parsed["entries"]:

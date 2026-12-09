@@ -21,7 +21,7 @@ def _entry(**overrides: object) -> dict[str, object]:
         "adapter_version": "0.4.1", "transport": "acp_stdio", "distribution_kind": "uvx",
         "platforms": {
             "darwin-arm64": {"argv": ["uvx", "demo-acp==1.2.3", "--acp"]},
-            "linux-x86_64": {"argv": ["/usr/bin/env", "node", "demo.js", "--acp"], "sha256": DIGEST_B},
+            "linux-x86_64": {"argv": ["/usr/bin/env", "uvx", "--from", "demo-acp==1.2.3", "demo-acp", "--acp"], "sha256": DIGEST_B},
         },
         "runtime_requirements": ["python>=3.12"], "auth_methods": ["oauth_browser", "api_key_env"], "sha256": DIGEST_A, **overrides,
     }
@@ -35,7 +35,7 @@ class AcpRegistryTests(unittest.TestCase):
     def test_valid_parse_pinned_missing_digest_and_exports(self) -> None:
         self.assertIs(acp.parse_registry_index, parse_registry_index)
         self.assertTrue(issubclass(AcpRegistryError, (AcpError, ValueError)))
-        idx = parse_registry_index(_index_bytes(_entry(), _entry(agent_id="no-digest", sha256=None), schema_version="code_mower.acpRegistryIndex.v1"))
+        idx = parse_registry_index(_index_bytes(_entry(), _entry(agent_id="no-digest", sha256=None), _entry(agent_id="npx-agent", distribution_kind="npx", platforms={"darwin-arm64": {"argv": ["npx", "-y", "@scope/foo@1.2.3", "--acp"]}, "linux-x86_64": {"argv": ["npx", "--package=@scope/foo@1.2.3", "foo-bin"]}}), _entry(agent_id="pip-agent", distribution_kind="pip", platforms={"darwin-arm64": {"argv": ["python3", "-m", "pip", "install", "demo-acp==1.2.3"]}}), _entry(agent_id="bin-agent", distribution_kind="binary", platforms={"darwin-arm64": {"argv": ["/usr/bin/env", "node", "demo.js", "--acp"]}}), schema_version="code_mower.acpRegistryIndex.v1"))
         e1, e2 = idx.get_entry("demo-acp"), idx.get_entry("no-digest")
         assert e1 is not None and e2 is not None
         self.assertEqual((e1.integrity_status, e1.qualification_state, e2.integrity_status, e2.sha256), ("pinned_digest", "untested", "unverified_missing_digest", None))
@@ -56,16 +56,25 @@ class AcpRegistryTests(unittest.TestCase):
         bad: list[tuple[str, object]] = [
             ("non_bytes", "{}"), ("empty", b""), ("bad_utf8", b"\xff\xfe"), ("bad_json", b"{bad"), ("non_map", b"[]"),
             ("dup_key", b'{"schema_version":1,"schema_version":1,"entries":[]}'), ("nan", b'{"schema_version":NaN,"entries":[]}'),
-            ("bool_sv", _index_bytes(schema_version=True)), ("sv2", _index_bytes(schema_version=2)), ("dup_id", _index_bytes(_entry(), _entry())),
+            ("bool_sv", _index_bytes(schema_version=True)), ("float_sv", _index_bytes(schema_version=1.0)), ("list_sv", _index_bytes(schema_version=[])), ("dict_sv", _index_bytes(schema_version={})), ("sv2", _index_bytes(schema_version=2)), ("dup_id", _index_bytes(_entry(), _entry())),
             ("dist", _index_bytes(_entry(distribution_kind="curl_pipe"))), ("transport", _index_bytes(_entry(transport="http"))),
             ("empty_sha", _index_bytes(_entry(sha256=""))), ("upper_sha", _index_bytes(_entry(sha256="A" * 64))), ("short_sha", _index_bytes(_entry(sha256="abc123"))),
             ("qual", _index_bytes(_entry(qualification_state="promoted_reviewer"))), ("auth_key", _index_bytes(_entry(authority_granted=True))),
             ("shell_key", _index_bytes(_entry(platforms={"darwin-arm64": {"argv": ["demo"], "shell": True}}))),
         ]
-        for tag in ("latest", "Latest", "canary", "nightly", "next", "head", "main", "master", "1.x", "1.0-latest", ">=1.0.0", " ", ""):
+        for tag in ("latest", "Latest", "canary", "nightly", "next", "head", "main", "master", "1.x", "1.2.x", "1.2.X", "1.2.*", "1.2.3.x", "v2.0.X", "1.0-latest", "^1.2.3", "~1.2.3", ">=1.2.0", " ", ""):
             bad.extend([(f"v:{tag}", _index_bytes(_entry(version=tag))), (f"a:{tag}", _index_bytes(_entry(adapter_version=tag)))])
-        for argv in ("demo --acp", [], [""], ["demo", "a\x00b"], ["demo", "a\nb"], ["demo --acp"], ["demo;id"], ["sh", "-c", "x"], ["/bin/bash", "-lc", "x"], ["cmd.exe", "/c", "x"], ["pwsh", "-c", "x"], ["/usr/bin/env", "sh", "-c", "x"], ["/usr/bin/env", "-u", "HOME", "bash", "-c", "x"], ["/usr/bin/env", "-P", "/bin", "sh", "-c", "x"], ["/usr/bin/env", "-S", "sh -c x"], ["/usr/bin/env", "env", "zsh", "-c", "x"], ["/usr/bin/env"]):
-            bad.append((f"argv:{argv!r}", _index_bytes(_entry(platforms={"darwin-arm64": {"argv": argv}}))))
+        for argv in ("demo --acp", [], [""], ["demo", "a\x00b"], ["demo", "a\nb"], ["demo --acp"], ["demo;id"], ["sh", "-c", "x"], ["/bin/bash", "-lc", "x"], ["bash.exe", "-c", "x"], ["sh.exe", "-c", "x"], ["cmd.exe", "/c", "x"], ["pwsh", "-c", "x"], ["/usr/bin/env", "sh", "-c", "x"], ["/usr/bin/env", "bash.exe", "-c", "x"], ["/usr/bin/env", "-u", "HOME", "bash", "-c", "x"], ["/usr/bin/env", "-P", "/bin", "sh", "-c", "x"], ["/usr/bin/env", "-S", "sh -c x"], ["/usr/bin/env", "env", "zsh", "-c", "x"], ["/usr/bin/env"]):
+            bad.append((f"argv:{argv!r}", _index_bytes(_entry(distribution_kind="binary", platforms={"darwin-arm64": {"argv": argv}}))))
+        for kind, argv in (
+            ("uvx", ["uvx", "demo-acp"]), ("uvx", ["uvx", "demo-acp==2.0.0"]), ("uvx", ["uvx", "--from", "demo-acp", "demo-acp"]),
+            ("uvx", ["uvx", "-w", "unpinned", "demo-acp==1.2.3"]), ("uvx", ["node", "demo.js"]),
+            ("npx", ["npx", "@scope/foo"]), ("npx", ["npx", "-y", "@scope/foo@2.0.0"]), ("npx", ["npx", "-y", "@scope/foo@latest"]),
+            ("npx", ["npx", "-p", "@scope/foo@1.2.3", "-c", "id"]), ("npx", ["npx", "-p", "@scope/foo@2.0.0", "foo"]),
+            ("pip", ["pip", "install", "demo-acp"]), ("pip", ["pip", "install", "demo-acp==2.0.0"]), ("pip", ["pip", "install", "demo-acp>=1.2.3"]),
+            ("pip", ["pip", "install", "demo-acp==1.2.3", "unpinned"]), ("pip", ["pip", "install", "-r", "reqs.txt"]),
+        ):
+            bad.append((f"pin:{kind}:{argv!r}", _index_bytes(_entry(distribution_kind=kind, platforms={"darwin-arm64": {"argv": argv}}))))
         for name, raw in bad:
             with self.subTest(name=name), self.assertRaises(AcpRegistryError):
                 parse_registry_index(raw)  # type: ignore[arg-type]
@@ -83,6 +92,9 @@ class AcpRegistryTests(unittest.TestCase):
             loaded = load_cached_registry(cache, trusted_root=root)
             self.assertTrue(loaded.status == "loaded" and loaded.index is not None and loaded.index.get_entry("demo-acp") is not None)
             self.assertEqual(load_cached_registry(cache, trusted_root=root, max_bytes=16).status, "corrupt_cache")
+            for bad_sv in ([], {}, 1.0, True):
+                cache.write_bytes(_index_bytes(schema_version=bad_sv))
+                self.assertEqual(load_cached_registry(cache, trusted_root=root).status, "corrupt_cache")
             cache.write_bytes(b"{broken")
             self.assertEqual(load_cached_registry(cache, trusted_root=root).status, "corrupt_cache")
             with self.assertRaises(AcpRegistryError):
@@ -122,7 +134,7 @@ class AcpRegistryTests(unittest.TestCase):
             AcpLockRecord(**{**lock.__dict__, "authority_granted": True})
         clean = detect_lock_drift(lock, e1, platform="darwin-arm64")
         self.assertEqual((clean.drifted, clean.reasons, clean.requalification_required, clean.authority_granted), (False, (), False, False))
-        for patch, plat, reason in (({"version": "1.2.4"}, "darwin-arm64", "version_changed"), ({"adapter_version": "0.4.2"}, "darwin-arm64", "adapter_version_changed"), ({"transport": "acp"}, "darwin-arm64", "transport_changed"), ({"distribution_kind": "pip"}, "darwin-arm64", "distribution_kind_changed"), ({"platforms": {"darwin-arm64": {"argv": ["uvx", "demo-acp==1.2.3", "--strict"]}}}, "darwin-arm64", "argv_changed"), ({"platforms": {"linux-x86_64": {"argv": ["demo"]}}}, "darwin-arm64", "platform_removed"), ({"sha256": DIGEST_B}, "darwin-arm64", "sha256_changed"), ({"sha256": None}, "darwin-arm64", "integrity_status_changed")):
+        for patch, plat, reason in (({"version": "1.2.4", "platforms": {"darwin-arm64": {"argv": ["uvx", "demo-acp==1.2.4", "--acp"]}}}, "darwin-arm64", "version_changed"), ({"adapter_version": "0.4.2"}, "darwin-arm64", "adapter_version_changed"), ({"transport": "acp"}, "darwin-arm64", "transport_changed"), ({"distribution_kind": "binary"}, "darwin-arm64", "distribution_kind_changed"), ({"platforms": {"darwin-arm64": {"argv": ["uvx", "demo-acp==1.2.3", "--strict"]}}}, "darwin-arm64", "argv_changed"), ({"platforms": {"linux-x86_64": {"argv": ["uvx", "demo-acp==1.2.3"]}}}, "darwin-arm64", "platform_removed"), ({"sha256": DIGEST_B}, "darwin-arm64", "sha256_changed"), ({"sha256": None}, "darwin-arm64", "integrity_status_changed")):
             rep = detect_lock_drift(lock, parse_registry_index(_index_bytes(_entry(**patch))).entries[0], platform=plat)
             with self.subTest(reason=reason):
                 self.assertTrue(rep.drifted and rep.requalification_required and not rep.authority_granted and reason in rep.reasons and lock.version == "1.2.3")
