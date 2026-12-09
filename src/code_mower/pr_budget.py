@@ -167,7 +167,9 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
     lines = (norm[:-1] if norm.endswith("\n") else norm).split("\n") if norm else []
     added = deleted = old_rem = new_rem = 0
     files: set[str] = set()
+    plain_entries: list[tuple[str | None, str | None]] = []
     in_git = in_hunk = in_binary = git_prefixed = False
+    saw_git_prefixed = saw_git_unprefixed = False
     git_new = git_old = git_fb = plain_old = None
 
     def _flush() -> None:
@@ -175,6 +177,17 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
         if in_git and (chosen := git_new or git_old or git_fb):
             files.add(chosen)
         in_git, git_prefixed, git_new, git_old, git_fb = False, False, None, None, None
+
+    def _parse_binary_paths(raw_line: str, *, prefixed_hint: bool) -> tuple[str | None, str | None]:
+        body = raw_line[len("Binary files ") : -len(" differ")]
+        mid = (len(body) - 5) // 2
+        if len(body) >= 7 and (len(body) - 5) % 2 == 0 and body[mid : mid + 5] == " and " and body[:mid] == body[mid + 5 :]:
+            path = _norm_path(body[:mid], strip_tab=False)
+            return path, path
+        match = (_BINARY_GIT_RE.match(raw_line) if prefixed_hint else None) or _BINARY_GENERIC_RE.match(raw_line)
+        if match is None:
+            return None, None
+        return _norm_path(match.group(1), strip_tab=False), _norm_path(match.group(2), strip_tab=False)
 
     for line in lines:
         if in_binary:
@@ -205,20 +218,22 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
         if line.startswith("diff --git "):
             _flush()
             git_fb, git_prefixed = _parse_git_header(line)
+            saw_git_prefixed = saw_git_prefixed or git_prefixed
+            saw_git_unprefixed = saw_git_unprefixed or (not git_prefixed)
             in_git, in_hunk, plain_old = True, False, None
         elif line == "GIT binary patch":
             in_binary, in_hunk = True, False
-        elif (bm := (_BINARY_GIT_RE.match(line) if (not in_git or git_prefixed) else None) or _BINARY_GENERIC_RE.match(line)) is not None:
+        elif line.startswith("Binary files ") and line.endswith(" differ"):
             in_hunk = False
-            raw_old = _norm_path(bm.group(1), strip_tab=False)
-            raw_new = _norm_path(bm.group(2), strip_tab=False)
-            prefixed = git_prefixed if in_git else bool(raw_old and raw_new and raw_old.startswith("a/") and raw_new.startswith("b/"))
-            p_old = raw_old[2:] if prefixed and raw_old and raw_old.startswith("a/") else raw_old
-            p_new = raw_new[2:] if prefixed and raw_new and raw_new.startswith("b/") else raw_new
             if in_git:
-                git_new, git_old = p_new or git_new, git_old or p_old
-            elif chosen := (p_new or p_old):
-                files.add(chosen)
+                if git_new is None and git_old is None and git_fb is None:
+                    raw_old, raw_new = _parse_binary_paths(line, prefixed_hint=git_prefixed)
+                    git_new = raw_new[2:] if git_prefixed and raw_new and raw_new.startswith("b/") else raw_new
+                    git_old = raw_old[2:] if git_prefixed and raw_old and raw_old.startswith("a/") else raw_old
+            else:
+                raw_old, raw_new = _parse_binary_paths(line, prefixed_hint=True)
+                if raw_old or raw_new:
+                    plain_entries.append((raw_old, raw_new))
         elif (hm := _HUNK_RE.match(line)) is not None:
             in_hunk = True
             old_rem = int(hm.group(2)) if hm.group(2) is not None else 1
@@ -234,13 +249,21 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
             plain_old = _norm_path(line[4:])
         elif line.startswith("+++ "):
             plain_new = _norm_path(line[4:])
-            prefixed = bool(plain_old and plain_new and plain_old.startswith("a/") and plain_new.startswith("b/"))
-            p_new = plain_new[2:] if prefixed and plain_new else plain_new
-            p_old = plain_old[2:] if prefixed and plain_old else plain_old
-            if chosen := (p_new or p_old):
-                files.add(chosen)
+            if plain_old or plain_new:
+                plain_entries.append((plain_old, plain_new))
             plain_old = None
     _flush()
+
+    if plain_entries:
+        both = [(o, n) for o, n in plain_entries if o is not None and n is not None]
+        saw_prefixed = saw_git_prefixed or any(o.startswith("a/") and n.startswith("b/") for o, n in both)
+        saw_unprefixed = saw_git_unprefixed or any(not (o.startswith("a/") and n.startswith("b/")) for o, n in both)
+        use_prefix = saw_prefixed and not saw_unprefixed
+        for p_old, p_new in plain_entries:
+            n = p_new[2:] if use_prefix and p_new and p_new.startswith("b/") else p_new
+            o = p_old[2:] if use_prefix and p_old and p_old.startswith("a/") else p_old
+            if chosen := (n or o):
+                files.add(chosen)
     return (added, deleted, len(files), byte_count)
 
 

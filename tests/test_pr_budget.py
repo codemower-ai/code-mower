@@ -125,6 +125,20 @@ class PrBudgetTests(unittest.TestCase):
         )
         self.assertEqual(pr_budget.compute_diff_budget_metrics(no_prefix_plain)[:3], (2, 2, 2))
 
+        no_prefix_binary = (
+            "diff --git logo and mark.png logo and mark.png\n"
+            "Binary files logo and mark.png and logo and mark.png differ\n"
+            "diff --git mark.png mark.png\n"
+            "Binary files mark.png and mark.png differ\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(no_prefix_binary)[:3], (0, 0, 2))
+
+        headerless_prefixed_add = (
+            "--- a/b/foo\n+++ b/b/foo\n@@ -1 +1 @@\n-old\n+new\n"
+            "--- /dev/null\n+++ b/foo\n@@ -0,0 +1 @@\n+added\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(headerless_prefixed_add)[:3], (2, 1, 2))
+
     def test_threshold_and_input_validation_rejects_invalid_values(self) -> None:
         for bad in (0, -1, True, False, 1.5, "600", None):
             for field_name in ("max_loc", "max_files", "max_diff_bytes"):
