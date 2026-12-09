@@ -2,6 +2,10 @@
 
 Thanks for helping make Code Mower boringly reliable.
 
+Coding agents must also follow [AGENTS.md](AGENTS.md), including Codex commit
+provenance, cross-vendor review, the practical 600-line PR limit, and local
+preflight before pushing.
+
 ## Development Setup
 
 Use Python 3.12 or newer. CI exercises Python 3.12, 3.13, and 3.14.
