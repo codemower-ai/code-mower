@@ -49,8 +49,10 @@ def _req_max_bytes(v: Any) -> int:
     if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
         raise AcpRegistryError("max_bytes must be a positive integer")
     return v
+def _has_bad_char(s: str) -> bool:
+    return any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in s)
 def _req_str(v: Any, label: str, *, max_len: int = 128, pat: re.Pattern[str] | None = None) -> str:
-    if not isinstance(v, str) or not v or v != v.strip() or len(v) > max_len or any(ord(c) < 32 or ord(c) == 127 for c in v) or _SECRET_RE.search(v) or (pat is not None and not pat.fullmatch(v)):
+    if not isinstance(v, str) or not v or v != v.strip() or len(v) > max_len or _has_bad_char(v) or _SECRET_RE.search(v) or (pat is not None and not pat.fullmatch(v)):
         raise AcpRegistryError(f"invalid {label}")
     return v
 def _req_ver(v: Any, label: str) -> str:
@@ -91,8 +93,8 @@ def _req_argv(v: Any) -> tuple[str, ...]:
     if isinstance(v, (str, bytes)) or not isinstance(v, (list, tuple)) or not (1 <= len(v) <= 64):
         raise AcpRegistryError("argv must be a non-empty list of strings (never a shell string)")
     args = tuple(v)
-    if any(not isinstance(s, str) or not s or "\x00" in s or any(ord(c) < 32 or ord(c) == 127 for c in s) or _SECRET_RE.search(s) for s in args):
-        raise AcpRegistryError("argv elements must be non-empty printable strings without NUL/control/secret data")
+    if any(not isinstance(s, str) or not s or "\x00" in s or _has_bad_char(s) or _SECRET_RE.search(s) for s in args):
+        raise AcpRegistryError("argv elements must be non-empty printable strings without NUL/control/surrogate/secret data")
     exe = args[0]
     if exe != exe.strip() or any(c.isspace() or c in _SHELL_META for c in exe) or _exe_base(exe) in _SHELLS:
         raise AcpRegistryError("argv[0] must be a single non-shell executable without whitespace or shell syntax")
@@ -206,8 +208,8 @@ def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
                 break
         if pos is None or pos.startswith("-") or any(c.isspace() or c in _SHELL_META for c in pos) or _exe_base(pos) in _SHELLS:
             raise AcpRegistryError("uvx argv must specify a valid non-shell launch target")
-        if any(not _is_pinned_pkg(w, None, allow_at=True) for w in with_specs):
-            raise AcpRegistryError("uvx --with specs must be explicitly pinned")
+        if any(not _is_pinned_pkg(w, None, allow_at=False) for w in with_specs):
+            raise AcpRegistryError("uvx --with specs must be explicitly pinned with ==")
         target = from_spec if from_spec is not None else pos
         if not _is_pinned_pkg(target, version, allow_at=True):
             raise AcpRegistryError("uvx argv package spec must be explicitly pinned to entry version")
@@ -369,7 +371,7 @@ def _is_posix() -> bool:
     return os.name != "nt" and sys.platform != "win32" and hasattr(os, "getuid")
 def _anchor_path(path: str | Path, label: str) -> Path:
     raw = os.fspath(path) if isinstance(path, (str, os.PathLike)) else None
-    if not isinstance(raw, str) or not raw or "\x00" in raw:
+    if not isinstance(raw, str) or not raw or "\x00" in raw or any(0xD800 <= ord(c) <= 0xDFFF for c in raw):
         raise AcpRegistryError(f"{label} must be a non-empty local filesystem path")
     return Path(os.path.abspath(raw))
 def _assert_private(st: os.stat_result, path: Path, *, directory: bool = False) -> None:

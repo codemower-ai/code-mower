@@ -35,7 +35,7 @@ class AcpRegistryTests(unittest.TestCase):
     def test_valid_parse_pinned_missing_digest_and_exports(self) -> None:
         self.assertIs(acp.parse_registry_index, parse_registry_index)
         self.assertTrue(issubclass(AcpRegistryError, (AcpError, ValueError)))
-        idx = parse_registry_index(_index_bytes(_entry(), _entry(agent_id="no-digest", sha256=None), _entry(agent_id="npx-agent", distribution_kind="npx", platforms={"darwin-arm64": {"argv": ["npx", "-y", "@scope/foo@1.2.3", "--acp"]}, "linux-x86_64": {"argv": ["npx", "--package=@scope/foo@1.2.3", "foo-bin"]}, "win32-x86_64": {"argv": ["npx", "-pdemo-acp@1.2.3", "demo-acp"]}}), _entry(agent_id="npx-bundled", distribution_kind="npx", platforms={"darwin-arm64": {"argv": ["npx", "-ypdemo-acp@1.2.3", "agent-cli"]}, "linux-x86_64": {"argv": ["npx", "-p", "demo-acp@1.2.3", "demo-acp"]}}), _entry(agent_id="uvx-pep440", distribution_kind="uvx", version="1.2.3+cpu", platforms={"darwin-arm64": {"argv": ["uvx", "--python", "3.12", "demo-acp==1.2.3+cpu", "--acp"]}}), _entry(agent_id="pip-epoch", distribution_kind="pip", version="1!2.0.0", platforms={"darwin-arm64": {"argv": ["python3", "-m", "pip", "install", "--no-deps", "demo-acp==1!2.0.0"]}}), _entry(agent_id="bin-agent", distribution_kind="binary", platforms={"darwin-arm64": {"argv": ["/usr/bin/env", "node", "demo.js", "--acp"]}}), schema_version="code_mower.acpRegistryIndex.v1"))
+        idx = parse_registry_index(_index_bytes(_entry(), _entry(agent_id="no-digest", sha256=None), _entry(agent_id="npx-agent", distribution_kind="npx", platforms={"darwin-arm64": {"argv": ["npx", "-y", "@scope/foo@1.2.3", "--acp"]}, "linux-x86_64": {"argv": ["npx", "--package=@scope/foo@1.2.3", "foo-bin"]}, "win32-x86_64": {"argv": ["npx", "-pdemo-acp@1.2.3", "demo-acp"]}}), _entry(agent_id="npx-bundled", distribution_kind="npx", platforms={"darwin-arm64": {"argv": ["npx", "-ypdemo-acp@1.2.3", "agent-cli"]}, "linux-x86_64": {"argv": ["npx", "-p", "demo-acp@1.2.3", "demo-acp"]}}), _entry(agent_id="uvx-pep440", distribution_kind="uvx", version="1.2.3+cpu", platforms={"darwin-arm64": {"argv": ["uvx", "--python", "3.12", "--with", "helper==1.0.0", "demo-acp==1.2.3+cpu", "--acp"]}}), _entry(agent_id="pip-epoch", distribution_kind="pip", version="1!2.0.0", platforms={"darwin-arm64": {"argv": ["python3", "-m", "pip", "install", "--no-deps", "demo-acp==1!2.0.0"]}}), _entry(agent_id="bin-agent", distribution_kind="binary", platforms={"darwin-arm64": {"argv": ["/usr/bin/env", "node", "demo.js", "--acp"]}}), schema_version="code_mower.acpRegistryIndex.v1"))
         e1, e2 = idx.get_entry("demo-acp"), idx.get_entry("no-digest")
         assert e1 is not None and e2 is not None
         self.assertEqual((e1.integrity_status, e1.qualification_state, e2.integrity_status, e2.sha256), ("pinned_digest", "untested", "unverified_missing_digest", None))
@@ -68,7 +68,7 @@ class AcpRegistryTests(unittest.TestCase):
             bad.append((f"argv:{argv!r}", _index_bytes(_entry(distribution_kind="binary", platforms={"darwin-arm64": {"argv": argv}}))))
         for kind, argv in (
             ("uvx", ["uvx", "demo-acp"]), ("uvx", ["uvx", "demo-acp==2.0.0"]), ("uvx", ["uvx", "--from", "demo-acp", "demo-acp"]),
-            ("uvx", ["uvx", "--from", "demo-acp==1.2.3"]), ("uvx", ["uvx", "-w", "unpinned", "demo-acp==1.2.3"]), ("uvx", ["node", "demo.js"]),
+            ("uvx", ["uvx", "--from", "demo-acp==1.2.3"]), ("uvx", ["uvx", "-w", "unpinned", "demo-acp==1.2.3"]), ("uvx", ["uvx", "--with", "helper@1.0.0", "demo-acp==1.2.3"]), ("uvx", ["node", "demo.js"]),
             ("uvx", ["uvx", "--extra-index-url", "https://evil.test", "demo-acp==1.2.3"]), ("uvx", ["uvx", "--python", "--offline", "demo-acp==1.2.3"]),
             ("npx", ["npx", "@scope/foo"]), ("npx", ["npx", "-y", "@scope/foo@2.0.0"]), ("npx", ["npx", "-y", "@scope/foo@latest"]),
             ("npx", ["npx", "-p", "demo-acp@1.2.3"]), ("npx", ["npx", "-p", "unpinned-evil", "demo-acp@1.2.3"]), ("npx", ["npx", "-yc", "demo-acp@1.2.3"]),
@@ -86,6 +86,12 @@ class AcpRegistryTests(unittest.TestCase):
         for name, raw in bad:
             with self.subTest(name=name), self.assertRaises(AcpRegistryError):
                 parse_registry_index(raw)  # type: ignore[arg-type]
+        for surrogate_payload in (
+            _index_bytes(_entry()).replace(b'"Demo ACP Agent"', rb'"Demo \ud800 Agent"'),
+            _index_bytes(_entry(distribution_kind="binary", platforms={"darwin-arm64": {"argv": ["demo", "ARG"]}})).replace(b'"ARG"', rb'"\ud800"'),
+        ):
+            with self.assertRaises(AcpRegistryError):
+                parse_registry_index(surrogate_payload)
         fake_secret = "ghp_" + "A" * 36
         with self.assertRaises(AcpRegistryError) as ctx:
             parse_registry_index(_index_bytes(_entry(display_name=fake_secret)))
