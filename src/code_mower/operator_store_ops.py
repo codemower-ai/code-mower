@@ -335,22 +335,28 @@ def restore_snapshot(
     finally:
         os.close(src_fd)
 
-def _row_sort_key(row: tuple[Any, ...]) -> tuple[tuple[str, str], ...]:
-    return tuple((type(v).__name__, repr(v)) for v in row)
+def _typed_row(row: tuple[Any, ...]) -> tuple[tuple[str, Any], ...]:
+    return tuple((type(v).__name__, ("nan" if math.isnan(v) else (math.copysign(1.0, v), v)) if isinstance(v, float) else v) for v in row)
+
+def _row_sort_key(row: tuple[tuple[str, Any], ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((t, repr(v)) for t, v in row)
 
 def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
     ver_row = conn.execute("SELECT schema_version FROM schema_meta WHERE id=1").fetchone()
     if ver_row is None or not isinstance(ver_row[0], int):
         raise StoreSchemaError("missing schema_version")
-    uv_row = conn.execute("PRAGMA user_version").fetchone()
+    uv_row, app_row = conn.execute("PRAGMA user_version").fetchone(), conn.execute("PRAGMA application_id").fetchone()
     ddl = [tuple(r) for r in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC")]
     tables: dict[str, dict[str, Any]] = {}
     for (tbl,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND (name NOT LIKE 'sqlite_%' OR name='sqlite_sequence') ORDER BY name ASC"):
         q = str(tbl).replace('"', '""')
         cols = [str(r[1]) for r in conn.execute(f'PRAGMA table_info("{q}")')]
-        rows = sorted((tuple(r) for r in conn.execute(f'SELECT * FROM "{q}"')), key=_row_sort_key)
+        rows = sorted((_typed_row(tuple(r)) for r in conn.execute(f'SELECT * FROM "{q}"')), key=_row_sort_key)
         tables[str(tbl)] = {"columns": cols, "rows": rows}
-    return {"schema_version": int(ver_row[0]), "user_version": 0 if uv_row is None else int(uv_row[0]), "sqlite_master": ddl, "tables": tables}
+    return {
+        "schema_version": int(ver_row[0]), "user_version": 0 if uv_row is None else int(uv_row[0]),
+        "application_id": 0 if app_row is None else int(app_row[0]), "sqlite_master": ddl, "tables": tables,
+    }
 
 def _state_counts(state: Mapping[str, Any]) -> dict[str, int]:
     t = state["tables"]

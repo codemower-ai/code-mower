@@ -248,20 +248,24 @@ class OperatorStoreOpsTests(unittest.TestCase):
                 c = ddl_restored._conn_or_raise()
                 self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 0)
                 self.assertIsNone(c.execute("SELECT name FROM sqlite_master WHERE name='temp_extra'").fetchone())
-            # Dynamic full-table capture detects mutations in extension tables / mixed NULL+bytes+int values and rolls them back.
+            r_app = rehearse_snapshot_rollback(store, self.root / "backups" / "snap-app.db", mutate_fn=lambda iso: iso._conn_or_raise().execute("PRAGMA application_id = 12345"), trusted_root=self.root)
+            self.assertEqual((r_app.integrity_ok, r_app.mutation_observed, r_app.state_matches_pre_mutation), (True, True, True))
+            # Dynamic full-table capture preserves SQLite storage classes (int 1 vs float 1.0) and rolls back cleanly.
             ext_db, ext_target = self.root / "state" / "ext.db", self.root / "restored" / "ext-rollback.db"
             with OperatorStore(ext_db, clock=lambda: now[0]) as ext_store:
                 ec = ext_store._conn_or_raise()
-                ec.execute("CREATE TABLE ext_notes (k TEXT PRIMARY KEY, v ANY)")
+                ec.execute("CREATE TABLE ext_notes (k TEXT PRIMARY KEY, v BLOB)")
                 ec.executemany("INSERT INTO ext_notes (k, v) VALUES (?, ?)", [("a", None), ("b", 1), ("c", b"raw")])
                 r_ext = rehearse_snapshot_rollback(
                     ext_store, self.root / "backups" / "snap-ext.db",
-                    mutate_fn=lambda iso: iso._conn_or_raise().execute("UPDATE ext_notes SET v='changed' WHERE k='a'"),
+                    mutate_fn=lambda iso: iso._conn_or_raise().execute("UPDATE ext_notes SET v=? WHERE k='b'", (1.0,)),
                     restore_path=ext_target, trusted_root=self.root,
                 )
                 self.assertEqual((r_ext.integrity_ok, r_ext.mutation_observed, r_ext.state_matches_pre_mutation), (True, True, True))
             with OperatorStore(ext_target, clock=lambda: now[0], trusted_root=self.root) as ext_restored:
-                self.assertEqual([tuple(r) for r in ext_restored._conn_or_raise().execute("SELECT k, v FROM ext_notes ORDER BY k")], [("a", None), ("b", 1), ("c", b"raw")])
+                rows = [tuple(r) for r in ext_restored._conn_or_raise().execute("SELECT k, v FROM ext_notes ORDER BY k")]
+                self.assertEqual(rows, [("a", None), ("b", 1), ("c", b"raw")])
+                self.assertIs(type(rows[1][1]), int)
             # AUTOINCREMENT sqlite_sequence advance (insert + delete leaving rows identical) is detected and rolled back.
             seq_db, seq_target = self.root / "state" / "seq.db", self.root / "restored" / "seq-rollback.db"
             with OperatorStore(seq_db, clock=lambda: now[0]) as seq_store:
