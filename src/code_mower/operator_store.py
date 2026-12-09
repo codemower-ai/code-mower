@@ -126,6 +126,12 @@ def _req_num(name: str, value: Any, *, positive: bool = False) -> float:
         raise StoreValidationError(f"{name} must be {'> 0' if positive else '>= 0'}")
     return val
 
+def _compute_expires_at(ts: float, ttl: float) -> float:
+    expires_at = ts + ttl
+    if not math.isfinite(expires_at) or expires_at <= ts:
+        raise StoreValidationError("ttl_seconds produces non-finite or non-advancing expires_at")
+    return expires_at
+
 def _req_token(token: Any) -> int:
     if isinstance(token, bool) or not isinstance(token, int):
         raise StoreValidationError("fencing_token must be an integer")
@@ -389,6 +395,8 @@ class OperatorStore:
                 if row is None or not isinstance(row[0], int) or row[0] != SCHEMA_VERSION or not _REQUIRED_TABLES.issubset(tables):
                     raise StoreSchemaError(f"unsupported, newer, or incomplete schema version: {None if row is None else row[0]}")
                 _validate_schema_columns(tx)
+                if [r[0] for r in tx.execute("PRAGMA integrity_check")] != ["ok"] or tx.execute("PRAGMA foreign_key_check").fetchall():
+                    raise StoreSchemaError("SQLite integrity or foreign key check failed on open")
                 return
             if tables:
                 raise StoreSchemaError("refusing to initialize non-empty database without schema_meta")
@@ -464,7 +472,7 @@ class OperatorStore:
         key, owner, ttl = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id), _req_num("ttl_seconds", ttl_seconds, positive=True)
         with self._write_tx() as conn:
             ts = _req_num("now", self._clock())
-            expires_at = ts + ttl
+            expires_at = _compute_expires_at(ts, ttl)
             row = conn.execute("SELECT owner_id, fencing_token, expires_at FROM operator_leases WHERE lease_key=?", (key,)).fetchone()
             if row is not None and row["owner_id"] is not None and row["expires_at"] > ts and row["owner_id"] != owner:
                 raise LeaseContentionError(f"lease {key!r} held by {row['owner_id']!r}")
@@ -481,7 +489,7 @@ class OperatorStore:
         key, owner, token, ttl = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id), _req_token(fencing_token), _req_num("ttl_seconds", ttl_seconds, positive=True)
         with self._write_tx() as conn:
             ts = _req_num("now", self._clock())
-            expires_at = ts + ttl
+            expires_at = _compute_expires_at(ts, ttl)
             if conn.execute("UPDATE operator_leases SET acquired_at=?, expires_at=? WHERE lease_key=? AND owner_id=? AND fencing_token=? AND expires_at>?", (ts, expires_at, key, owner, token, ts)).rowcount != 1:
                 raise StaleFencingTokenError(f"lease {key!r} renewal rejected for {owner!r} token {token}")
         return LeaseRecord(key, owner, token, ts, expires_at)

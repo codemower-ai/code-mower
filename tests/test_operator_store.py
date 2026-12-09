@@ -112,6 +112,21 @@ class OperatorStoreTests(unittest.TestCase):
             self.assertIsNone(store.get_lease("repo/a"))
             now[0] = 126.0
             self.assertEqual(store.acquire_lease("repo/a", "owner-b", ttl_seconds=30.0).fencing_token, 3)
+            # Overflow (inf) and underflow (expires_at == now) TTLs fail closed on acquire and renew.
+            now[0] = 1e10
+            with self.assertRaises(StoreValidationError):
+                store.acquire_lease("repo/ttl", "owner-a", ttl_seconds=1e-30)
+            now[0] = 1e308
+            with self.assertRaises(StoreValidationError):
+                store.acquire_lease("repo/ttl", "owner-a", ttl_seconds=1e308)
+            now[0] = 1e10
+            tok = store.acquire_lease("repo/ttl", "owner-a", ttl_seconds=60.0).fencing_token
+            with self.assertRaises(StoreValidationError):
+                store.renew_lease("repo/ttl", "owner-a", tok, ttl_seconds=1e-30)
+            now[0] = 1e308
+            tok2 = store.acquire_lease("repo/ttl-hi", "owner-a", ttl_seconds=1e300).fencing_token
+            with self.assertRaises(StoreValidationError):
+                store.renew_lease("repo/ttl-hi", "owner-a", tok2, ttl_seconds=1e308)
 
     def test_stale_process_takeover_cannot_mutate_store(self) -> None:
         now = [1000.0]
@@ -223,6 +238,19 @@ class OperatorStoreTests(unittest.TestCase):
         corrupt.write_bytes(b"not a sqlite file")
         with self.assertRaises(StoreSchemaError):
             OperatorStore(corrupt)
+        # Corruption confined to non-header work_items pages fails closed on open via PRAGMA integrity_check.
+        paged = self.root / "state" / "paged-corrupt.db"
+        with OperatorStore(paged, clock=lambda: 10.0) as ps:
+            ps.acquire_lease("repo/p", "owner-a", ttl_seconds=60.0)
+            for idx in range(12):
+                ps.upsert_work_item_fenced("repo/p", "owner-a", 1, work_key=f"w-{idx}", state="admitted", payload_metadata={"pad": "z" * 4000})
+            ps._conn_or_raise().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        raw_bytes = bytearray(paged.read_bytes())
+        self.assertGreater(len(raw_bytes), 16384)
+        raw_bytes[-4096:] = b"\xff" * 4096
+        paged.write_bytes(raw_bytes)
+        with self.assertRaises(StoreSchemaError):
+            OperatorStore(paged)
         restored = self.root / "restored" / "operator.db"
         restored.parent.mkdir(mode=0o700)
         shutil.copyfile(snap, restored)
