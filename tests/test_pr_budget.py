@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+
+from code_mower import cli, pr_budget, preflight
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+def _make_repo(base_dir: Path, *, extra_lines: int = 10) -> Path:
+    repo = base_dir / "repo"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "dev@example.invalid")
+    _git(repo, "config", "user.name", "Test Dev")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "init")
+    _git(repo, "checkout", "-b", "feat/budget")
+    (repo / "app.py").write_text("".join(f"v{i} = {i}\n" for i in range(extra_lines)), encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "feat: update app")
+    return repo
+
+
+class PrBudgetTests(unittest.TestCase):
+    def test_within_budget_diff_and_exact_boundaries(self) -> None:
+        diff = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,2 +1,3 @@\n keep\n-old\n+new1\n+new2 café\n"
+        added, deleted, files, nbytes = pr_budget.compute_diff_budget_metrics(diff)
+        self.assertEqual((added, deleted, files, nbytes), (2, 1, 1, len(diff.encode("utf-8"))))
+        self.assertGreater(nbytes, len(diff))
+
+        report = pr_budget.evaluate_pr_budget(added_lines=added, deleted_lines=deleted, changed_files=files, diff_bytes=nbytes)
+        self.assertTrue(report.within_budget)
+        self.assertEqual((report.changed_loc, report.breaches, report.recommendations), (3, (), ()))
+        self.assertEqual(pr_budget.PrBudgetReport.from_dict(json.loads(json.dumps(report.to_dict()))), report)
+        summary = pr_budget.format_pr_budget_summary(report)
+        self.assertIn("WITHIN BUDGET", summary)
+        self.assertNotIn("Breaches:", summary)
+
+        at_edge = pr_budget.evaluate_pr_budget(added_lines=400, deleted_lines=200, changed_files=15, diff_bytes=180_000)
+        self.assertTrue(at_edge.within_budget)
+        self.assertEqual(at_edge.breaches, ())
+
+    def test_breaches_individual_and_combined_emit_stacked_pr_guidance(self) -> None:
+        loc_only = pr_budget.evaluate_pr_budget(added_lines=450, deleted_lines=200, changed_files=4, diff_bytes=20_000)
+        self.assertFalse(loc_only.within_budget)
+        self.assertEqual(len(loc_only.breaches), 1)
+        self.assertIn("changed LOC (650)", loc_only.breaches[0])
+        self.assertIn("stacked PRs", loc_only.recommendations[0])
+
+        files_only = pr_budget.evaluate_pr_budget(added_lines=10, deleted_lines=5, changed_files=16, diff_bytes=2_000)
+        self.assertFalse(files_only.within_budget)
+        self.assertEqual(len(files_only.breaches), 1)
+        self.assertIn("changed files (16)", files_only.breaches[0])
+        self.assertIn("vertically", files_only.recommendations[0])
+
+        bytes_only = pr_budget.evaluate_pr_budget(added_lines=5, deleted_lines=0, changed_files=1, diff_bytes=200_000)
+        self.assertFalse(bytes_only.within_budget)
+        self.assertEqual(len(bytes_only.breaches), 1)
+        self.assertIn("diff size (200000 bytes)", bytes_only.breaches[0])
+        self.assertIn("stacked PRs", bytes_only.recommendations[0])
+
+        custom = pr_budget.PrBudgetThresholds(max_loc=50, max_files=2, max_diff_bytes=1_000)
+        all_three = pr_budget.evaluate_pr_budget(added_lines=40, deleted_lines=20, changed_files=5, diff_bytes=5_000, thresholds=custom)
+        self.assertFalse(all_three.within_budget)
+        self.assertEqual((len(all_three.breaches), len(all_three.recommendations)), (3, 3))
+        summary = pr_budget.format_pr_budget_summary(all_three)
+        self.assertIn("EXCEEDED", summary)
+        self.assertIn("Breaches:", summary)
+        self.assertIn("Recommendations:", summary)
+
+    def test_binary_non_utf8_renames_and_special_hunk_lines(self) -> None:
+        raw_diff = (
+            b"diff --git a/old_name.py b/new_name.py\nsimilarity index 100%\nrename from old_name.py\nrename to new_name.py\n"
+            b"diff --git a/moved.py b/moved_edited.py\nsimilarity index 80%\nrename from moved.py\nrename to moved_edited.py\n"
+            b"--- a/moved.py\n+++ b/moved_edited.py\n@@ -1,2 +1,2 @@\n--- old rule\n-caf\xe9\n+++added_counter\n+caf\xe9_v2\n\\ No newline at end of file\n"
+            b"diff --git a/logo and mark.png b/logo and mark.png\nBinary files a/logo and mark.png and b/logo and mark.png differ\n"
+            b"diff --git a/blob.bin b/blob.bin\nGIT binary patch\nliteral 12\n+not_a_text_add\n-not_a_text_del\n"
+            b"diff --git a/removed.py b/removed.py\ndeleted file mode 100644\n--- a/removed.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(raw_diff), (2, 3, 5, len(raw_diff)))
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(raw_diff, diff_bytes=9999)[3], 9999)
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(""), (0, 0, 0, 0))
+
+    def test_threshold_and_input_validation_rejects_invalid_values(self) -> None:
+        for bad in (0, -1, True, False, 1.5, "600", None):
+            for field_name in ("max_loc", "max_files", "max_diff_bytes"):
+                with self.assertRaises(ValueError):
+                    pr_budget.PrBudgetThresholds(**{field_name: bad})  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            pr_budget.evaluate_pr_budget(added_lines=-1, deleted_lines=0, changed_files=1, diff_bytes=10)
+        with self.assertRaises(ValueError):
+            pr_budget.evaluate_pr_budget(added_lines=True, deleted_lines=0, changed_files=1, diff_bytes=10)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            pr_budget.PrBudgetReport(changed_loc=1, added_lines=1, deleted_lines=0, changed_files=1, diff_bytes=10, within_budget=True, breaches=("x",))
+        with self.assertRaises(TypeError):
+            pr_budget.compute_diff_budget_metrics(123)  # type: ignore[arg-type]
+
+    def test_preflight_cli_integration_advisory_json_text_and_validation(self) -> None:
+        help_out = StringIO()
+        with self.assertRaises(SystemExit) as help_exc, redirect_stdout(help_out):
+            cli.main(["preflight", "--help"])
+        self.assertEqual(help_exc.exception.code, 0)
+        self.assertIn("--max-loc", help_out.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp), extra_lines=10)
+
+            def pass_runner(_req: preflight.PreflightLaneRequest) -> dict:
+                return {"verdict": "pass", "findings": []}
+
+            out_json, err_json = StringIO(), StringIO()
+            with redirect_stdout(out_json), redirect_stderr(err_json):
+                rc = preflight.main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--max-loc", "5", "--json"],
+                    runner=pass_runner, env={},
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(out_json.getvalue())
+            self.assertEqual(payload["verdict"], "pass")
+            self.assertEqual(payload["pr_budget"]["schema"], pr_budget.PR_BUDGET_SCHEMA)
+            self.assertIs(payload["pr_budget"]["advisory"], True)
+            self.assertIs(payload["pr_budget"]["within_budget"], False)
+            self.assertEqual(payload["pr_budget"]["changed_loc"], 11)
+            self.assertTrue(payload["pr_budget"]["recommendations"])
+
+            out_txt, err_txt = StringIO(), StringIO()
+            with redirect_stdout(out_txt), redirect_stderr(err_txt):
+                rc_txt = preflight.main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--max-loc", "5"],
+                    runner=pass_runner, env={},
+                )
+            self.assertEqual(rc_txt, 0)
+            self.assertIn("PR budget (advisory): EXCEEDED", out_txt.getvalue())
+            self.assertIn("stacked PRs", out_txt.getvalue())
+
+            out_bad, err_bad = StringIO(), StringIO()
+            with redirect_stdout(out_bad), redirect_stderr(err_bad):
+                rc_bad = preflight.main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--max-loc", "0", "--json"],
+                    runner=pass_runner, env={},
+                )
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(json.loads(out_bad.getvalue())["error_code"], "INVALID_BUDGET")
+
+
+if __name__ == "__main__":
+    unittest.main()
