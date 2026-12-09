@@ -119,6 +119,7 @@ PACKAGE_FILES = (
     ("src/code_mower/code_mower_calibration.py", "src/code_mower/code_mower_calibration.py", "core"),
     ("src/code_mower/checks.py", "src/code_mower/checks.py", "core"),
     ("src/code_mower/decisions.py", "src/code_mower/decisions.py", "core"),
+    ("src/code_mower/delta_audit.py", "src/code_mower/delta_audit.py", "core"),
     ("src/code_mower/gate_health.py", "src/code_mower/gate_health.py", "core"),
     ("src/code_mower/github_app/__init__.py", "src/code_mower/github_app/__init__.py", "core"),
     ("src/code_mower/github_app/__main__.py", "src/code_mower/github_app/__main__.py", "core"),

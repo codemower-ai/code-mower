@@ -1,0 +1,388 @@
+"""Stateful delta re-auditing context for multi-round PR reviews (#1176)."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import contextlib
+import math
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, NamedTuple
+
+from . import audit_publication
+
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+LANE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MULTILINE)
+ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
+STRICT_FINDINGS_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->$")
+VALID_FINDINGS_SCHEMAS = frozenset({"codeMower.auditFindings.v1", "code_mower.auditFindings.v1"})
+SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+BLOCKER_SEVERITIES = frozenset({"P0", "P1", "P2"})
+DEFAULT_MAX_FINDINGS, MAX_ALLOWED_FINDINGS = 25, 100
+DEFAULT_MAX_DIFF_BYTES, MAX_NAME_ONLY_BYTES, MAX_CHANGED_FILES = 60_000, 256 * 1024, 200
+MAX_MARKER_TOKEN_BYTES, MAX_DECODED_PAYLOAD_BYTES = 64 * 1024, 64 * 1024
+DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_SAFE_GIT_ARGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.pager=cat", "-c", "protocol.file.allow=never")
+_DIFF_FLAGS = ("diff", "--no-color", "--no-textconv", "--no-relative", "--no-ext-diff", "--ignore-submodules=none")
+
+
+def _validate_sha(value: object, label: str = "sha") -> str:
+    if not isinstance(value, str) or SHA_RE.fullmatch(value) is None:
+        raise ValueError(f"invalid {label}: expected 40-char lowercase hex SHA")
+    return value
+
+
+def _validate_lane(lane: object) -> str:
+    normalized = str(lane or "").strip().lower()
+    if not LANE_RE.fullmatch(normalized):
+        raise ValueError("invalid lane identifier")
+    return normalized
+
+
+def _sanitize_inline(value: object, *, max_chars: int) -> str:
+    text = _CONTROL_CHARS_RE.sub(" ", audit_publication.ANSI_ESCAPE_RE.sub(" ", str(value or "")))
+    text = re.sub(r"\s+", " ", text.replace("<!--", "").replace("-->", "").replace("`", "")).strip()
+    return text[: max_chars - 3].rstrip() + "..." if len(text) > max_chars else text
+
+
+def _safe_fence(text: str, *, min_len: int = 3) -> str:
+    return "`" * max(min_len, max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0) + 1)
+
+
+@dataclass(frozen=True)
+class PriorFinding:
+    finding_id: str
+    severity: str
+    file: str
+    line: int
+    title: str
+
+    def __post_init__(self) -> None:
+        if self.severity not in SEVERITY_RANK:
+            raise ValueError(f"invalid finding severity: {self.severity!r}")
+        if type(self.line) is not int or not (0 <= self.line <= audit_publication.MAX_FINDING_LINE):
+            raise ValueError(f"invalid finding line: {self.line!r}")
+        if not all(isinstance(v, str) and v.strip() for v in (self.finding_id, self.file, self.title)):
+            raise ValueError("finding_id, file, and title must be non-empty strings")
+
+    @property
+    def is_blocker(self) -> bool:
+        return self.severity in BLOCKER_SEVERITIES
+
+
+class PriorFindingsResult(NamedTuple):
+    prev_head_sha: str | None
+    findings: tuple[PriorFinding, ...]
+    truncated: bool
+
+
+@dataclass(frozen=True)
+class IncrementalDelta:
+    prev_sha: str
+    head_sha: str
+    history_rewritten: bool
+    changed_files: tuple[str, ...] = ()
+    changed_files_truncated: bool = False
+    diff_text: str = ""
+    diff_bytes: int = 0
+    truncated: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_sha(self.prev_sha, "prev_sha")
+        _validate_sha(self.head_sha, "head_sha")
+        if type(self.diff_bytes) is not int or self.diff_bytes < 0:
+            raise ValueError("diff_bytes must be a non-negative integer")
+
+
+@dataclass(frozen=True)
+class DeltaAuditContext:
+    lane: str
+    current_head_sha: str
+    prev_head_sha: str | None
+    prior_findings: tuple[PriorFinding, ...] = ()
+    findings_truncated: bool = False
+    delta: IncrementalDelta | None = None
+
+    def __post_init__(self) -> None:
+        _validate_lane(self.lane)
+        _validate_sha(self.current_head_sha, "current_head_sha")
+        if self.prev_head_sha is not None:
+            _validate_sha(self.prev_head_sha, "prev_head_sha")
+        if self.delta is not None and (self.prev_head_sha is None or self.delta.prev_sha != self.prev_head_sha or self.delta.head_sha != self.current_head_sha):
+            raise ValueError("delta SHAs must match context SHAs")
+
+
+def _sanitize_findings_list(raw_items: Sequence[Any], *, max_findings: int, upstream_truncated: bool = False) -> tuple[tuple[PriorFinding, ...], bool] | None:
+    parsed: list[PriorFinding] = []
+    seen_ids: set[str] = set()
+    synth = 1
+    for item in raw_items:
+        if not isinstance(item, Mapping) or not isinstance(item.get("severity"), str):
+            return None
+        severity = item["severity"].strip().upper()
+        line = 0 if item.get("line", 0) is None else item.get("line", 0)
+        if severity not in SEVERITY_RANK or type(line) is not int or not (0 <= line <= audit_publication.MAX_FINDING_LINE):
+            return None
+        raw_id = item.get("finding_id")
+        if isinstance(raw_id, str) and raw_id not in seen_ids and audit_publication.FINDING_ID_RE.fullmatch(raw_id) and not audit_publication.contains_unsafe_finding_text(raw_id, check_high_entropy=False):
+            finding_id = raw_id
+        else:
+            while f"F{synth}" in seen_ids:
+                synth += 1
+            finding_id, synth = f"F{synth}", synth + 1
+        seen_ids.add(finding_id)
+        parsed.append(PriorFinding(finding_id=finding_id, severity=severity, line=line, file=audit_publication.sanitize_finding_file(item.get("file")), title=audit_publication.sanitize_finding_title(item.get("title"))))
+    parsed.sort(key=lambda f: (SEVERITY_RANK[f.severity], f.finding_id))
+    return tuple(parsed[:max_findings]), upstream_truncated or len(parsed) > max_findings
+
+
+def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_head_sha: str, max_findings: int) -> PriorFindingsResult | None:
+    markers = list(ANY_FINDINGS_MARKER_RE.finditer(body))
+    strict = STRICT_FINDINGS_MARKER_RE.fullmatch(markers[0].group(0)) if len(markers) == 1 else None
+    if strict is None or not (1 <= len(strict.group(1)) <= MAX_MARKER_TOKEN_BYTES):
+        return None
+    token = strict.group(1)
+    try:
+        raw = base64.urlsafe_b64decode((token + "=" * (-len(token) % 4)).encode("ascii"))
+        if len(raw) > MAX_DECODED_PAYLOAD_BYTES:
+            return None
+        payload = audit_publication.decode(raw.decode("utf-8"), MAX_DECODED_PAYLOAD_BYTES)
+    except (binascii.Error, ValueError, UnicodeDecodeError, audit_publication.Refused):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema") not in VALID_FINDINGS_SCHEMAS or str(payload.get("lane") or "").strip().lower() != expected_lane or type(payload.get("complete", True)) is not bool or not isinstance(payload.get("findings"), list):
+        return None
+    payload_sha = payload.get("head_sha")
+    if payload_sha is not None and (not isinstance(payload_sha, str) or SHA_RE.fullmatch(payload_sha) is None):
+        return None
+    header_shas = HEAD_SHA_LINE_RE.findall(body)
+    if len(header_shas) > 1 or (payload_sha and header_shas and payload_sha != header_shas[0]):
+        return None
+    comment_sha = payload_sha or (header_shas[0] if header_shas else None)
+    if comment_sha is None or comment_sha == current_head_sha:
+        return None
+    sanitized = _sanitize_findings_list(payload["findings"], max_findings=max_findings, upstream_truncated=(payload.get("complete", True) is False))
+    return None if sanitized is None else PriorFindingsResult(comment_sha, sanitized[0], sanitized[1])
+
+
+def extract_prior_findings_from_comments(
+    comments: Iterable[Mapping[str, Any]], *, lane: str, current_head_sha: str,
+    max_findings: int = DEFAULT_MAX_FINDINGS, trusted_authors: Collection[str] | None = None,
+) -> PriorFindingsResult:
+    """Find the most recent prior-head structured audit comment for `lane`."""
+    expected_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
+    if type(max_findings) is not int or not (1 <= max_findings <= MAX_ALLOWED_FINDINGS):
+        raise ValueError(f"max_findings must be an int in 1..{MAX_ALLOWED_FINDINGS}")
+    trusted_set = None if trusted_authors is None else frozenset(a.strip().casefold() for a in trusted_authors if isinstance(a, str) and a.strip())
+    up = expected_lane.upper()
+    pass_tr = f"<!-- {up}_AUDIT_STATE: {expected_lane}-audit-done -->"
+    non_pass = (f"<!-- {up}_AUDIT_STATE: {expected_lane}-audit-blocked -->", f"<!-- {up}_AUDIT_STATE: needs-{expected_lane}-audit -->")
+
+    for comment in reversed(list(comments)):
+        if not isinstance(comment, Mapping):
+            continue
+        if trusted_set is not None:
+            login = comment.get("user", {}).get("login") if isinstance(comment.get("user"), Mapping) else None
+            if not isinstance(login, str) or login.strip().casefold() not in trusted_set:
+                continue
+        body = comment.get("body")
+        if not isinstance(body, str) or not body:
+            continue
+        if audit_publication.MARKER in body:
+            try:
+                meta = audit_publication.metadata(body)
+            except audit_publication.Refused:
+                continue
+            if meta.get("lane") != expected_lane or meta["head_sha_start"] == current_sha:
+                continue
+            raw_pub = meta.get("findings")
+            if not isinstance(raw_pub, list):
+                return PriorFindingsResult(meta["head_sha_start"], (), False)
+            total = meta.get("findings_total")
+            sanitized = _sanitize_findings_list(raw_pub, max_findings=max_findings, upstream_truncated=bool(meta.get("findings_truncated")) or (type(total) is int and total > len(raw_pub)))
+            if sanitized is not None:
+                return PriorFindingsResult(meta["head_sha_start"], sanitized[0], sanitized[1])
+            continue
+        if ANY_FINDINGS_MARKER_RE.search(body) is not None:
+            if (extracted := _decode_findings_marker_comment(body, expected_lane=expected_lane, current_head_sha=current_sha, max_findings=max_findings)) is not None:
+                return extracted
+            continue
+        if body.count(pass_tr) == 1 and not any(t in body for t in non_pass):
+            header_shas = HEAD_SHA_LINE_RE.findall(body)
+            if len(header_shas) == 1 and header_shas[0] != current_sha:
+                return PriorFindingsResult(header_shas[0], (), False)
+    return PriorFindingsResult(None, (), False)
+
+
+def _decode_utf8_bounded(data: bytes, *, truncated: bool) -> str:
+    if truncated and data:
+        for back in range(1, min(4, len(data)) + 1):
+            b = data[-back]
+            if (b & 0xC0) != 0x80:
+                if back < (1 if b < 0x80 else 2 if (b & 0xE0) == 0xC0 else 3 if (b & 0xF0) == 0xE0 else 4):
+                    data = data[: len(data) - back]
+                break
+    return data.decode("utf-8", errors="replace")
+
+
+def _run_git_bounded(repo_path: Path, git_args: Sequence[str], *, max_bytes: int, timeout_seconds: float) -> tuple[int, bytes, bool, bool]:
+    env = {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "LC_ALL": "C"}
+    env.update({k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TMP", "TEMP") if k in os.environ})
+    proc = subprocess.Popen(["git", *_SAFE_GIT_ARGS, *git_args], cwd=str(repo_path), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=(os.name == "posix"))
+    chunks: list[bytes] = []
+    truncated = False
+
+    def _kill() -> None:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL) if os.name == "posix" else proc.kill()
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+
+    def _reader() -> None:
+        nonlocal truncated
+        assert proc.stdout is not None
+        remaining = max_bytes + 1
+        try:
+            while remaining > 0 and (chunk := proc.stdout.read(min(8192, remaining))):
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            if remaining <= 0:
+                truncated = True
+                _kill()
+        except OSError:
+            pass
+        finally:
+            proc.stdout.close()
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    reader.join(timeout=timeout_seconds)
+    timed_out = reader.is_alive()
+    if timed_out:
+        _kill()
+        reader.join(timeout=1.0)
+    rc = -1
+    for _ in range(2):
+        try:
+            rc = proc.wait(timeout=1.0)
+            break
+        except subprocess.TimeoutExpired:
+            _kill()
+    raw = b"".join(chunks)
+    if len(raw) > max_bytes:
+        truncated, raw = True, raw[:max_bytes]
+    return rc, raw, truncated, timed_out
+
+
+def compute_incremental_delta(
+    repo_path: Path, *, prev_sha: str, head_sha: str,
+    max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES, timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
+) -> IncrementalDelta:
+    """Compute bounded changed files and diff for ``prev_sha..head_sha``."""
+    prev, head = _validate_sha(prev_sha, "prev_sha"), _validate_sha(head_sha, "head_sha")
+    if type(max_diff_bytes) is not int or max_diff_bytes < 0:
+        raise ValueError("max_diff_bytes must be a non-negative integer")
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be a finite positive number")
+    repo = Path(repo_path)
+    if not repo.is_dir():
+        return IncrementalDelta(prev_sha=prev, head_sha=head, history_rewritten=True)
+    deadline = time.monotonic() + timeout_seconds
+
+    def _step(args: Sequence[str], max_b: int) -> tuple[int, bytes, bool, bool]:
+        rem = deadline - time.monotonic()
+        return (-1, b"", False, True) if rem <= 0 else _run_git_bounded(repo, args, max_bytes=max_b, timeout_seconds=rem)
+
+    try:
+        anc_rc, _, _, anc_to = _step(("merge-base", "--is-ancestor", prev, head), 0)
+        if anc_to or anc_rc != 0:
+            return IncrementalDelta(prev_sha=prev, head_sha=head, history_rewritten=True)
+        n_rc, n_raw, n_trunc, n_to = _step((*_DIFF_FLAGS, "--name-only", "-z", f"{prev}..{head}", "--"), MAX_NAME_ONLY_BYTES)
+        d_rc, d_raw, d_trunc, d_to = _step((*_DIFF_FLAGS, f"{prev}..{head}", "--"), max_diff_bytes)
+    except OSError:
+        return IncrementalDelta(prev_sha=prev, head_sha=head, history_rewritten=True)
+    if n_to or d_to or (not n_trunc and n_rc != 0) or (not d_trunc and d_rc != 0):
+        return IncrementalDelta(prev_sha=prev, head_sha=head, history_rewritten=True)
+    raw_paths = [p for p in n_raw.split(b"\x00") if p]
+    if n_trunc and raw_paths:
+        raw_paths = raw_paths[:-1]
+    diff_text = _decode_utf8_bounded(d_raw, truncated=d_trunc)
+    return IncrementalDelta(
+        prev_sha=prev, head_sha=head, history_rewritten=False,
+        changed_files=tuple(_sanitize_inline(p.decode("utf-8", errors="replace"), max_chars=240) for p in raw_paths[:MAX_CHANGED_FILES]),
+        changed_files_truncated=n_trunc or len(raw_paths) > MAX_CHANGED_FILES,
+        diff_text=diff_text, diff_bytes=len(diff_text.encode("utf-8")), truncated=d_trunc,
+    )
+
+
+def build_delta_audit_context(
+    comments: Iterable[Mapping[str, Any]], *, repo_path: Path, lane: str, current_head_sha: str,
+    max_findings: int = DEFAULT_MAX_FINDINGS, max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES,
+    timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, trusted_authors: Collection[str] | None = None,
+) -> DeltaAuditContext:
+    """Build complete delta re-audit context from PR comments and local git repo."""
+    normalized_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
+    extracted = extract_prior_findings_from_comments(comments, lane=normalized_lane, current_head_sha=current_sha, max_findings=max_findings, trusted_authors=trusted_authors)
+    if extracted.prev_head_sha is None:
+        return DeltaAuditContext(lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=None)
+    delta = compute_incremental_delta(repo_path, prev_sha=extracted.prev_head_sha, head_sha=current_sha, max_diff_bytes=max_diff_bytes, timeout_seconds=timeout_seconds)
+    return DeltaAuditContext(lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=extracted.prev_head_sha, prior_findings=extracted.findings, findings_truncated=extracted.truncated, delta=delta)
+
+
+def render_delta_audit_section(context: DeltaAuditContext) -> str:
+    """Render a deterministic, prompt-injection-resistant delta re-audit section."""
+    if context.prev_head_sha is None:
+        return ""
+    delta = context.delta
+    history_note = (
+        "history rewritten or prior commit unavailable locally (fallback to full PR diff)"
+        if delta is not None and delta.history_rewritten
+        else "linear descendant of prior audited head" if delta is not None else "incremental diff unavailable"
+    )
+    lines = [
+        "## Prior Round Context (Delta Re-Audit)", "",
+        f"- Lane: `{context.lane}`",
+        f"- Prior audited head: `{context.prev_head_sha[:12]}` (current head: `{context.current_head_sha[:12]}`)",
+        f"- History status: {history_note}", "",
+        "### Reviewer Guidance",
+        "1. Verify whether each prior blocking finding below is resolved in the current PR.",
+        "2. Focus primary scrutiny on newly changed code since the prior round.",
+        "3. Still report any genuine P0/P1/P2 defect or regression anywhere in the PR diff, without oscillating on already-settled unchanged code.",
+        "", "### Prior Findings",
+    ]
+    sorted_findings = sorted(context.prior_findings, key=lambda f: (SEVERITY_RANK[f.severity], f.finding_id))
+    for f in sorted_findings:
+        safe_file = _sanitize_inline(f.file, max_chars=audit_publication.MAX_FINDING_FILE_CHARS)
+        loc = f"{safe_file}:{f.line}" if f.line > 0 else safe_file
+        lines.append(f"- [{f.severity}] {_sanitize_inline(f.finding_id, max_chars=48)} — {loc} — {_sanitize_inline(f.title, max_chars=audit_publication.MAX_FINDING_TITLE_CHARS)}")
+    if not sorted_findings:
+        lines.append("- None recorded for the prior round.")
+    elif context.findings_truncated:
+        lines.append("- *(Prior findings truncated; additional findings were omitted.)*")
+    if delta is not None:
+        lines.append("")
+        if delta.history_rewritten:
+            lines.extend(["### Incremental Delta", "History was rewritten or prior commit is unavailable locally; review the full PR diff while verifying the prior findings checklist above."])
+        else:
+            span = f"{delta.prev_sha[:12]}..{delta.head_sha[:12]}"
+            lines.append(f"### Incremental Changed Files ({span})")
+            lines.extend([f"- {_sanitize_inline(p, max_chars=240)}" for p in delta.changed_files] or ["- *(No file changes between prior and current head.)*"])
+            if delta.changed_files_truncated:
+                lines.append("- *(Changed files list truncated.)*")
+            if delta.diff_text:
+                fence = _safe_fence(delta.diff_text)
+                lines.extend(["", f"### Incremental Diff ({span})", f"{fence}diff", delta.diff_text.rstrip("\n"), fence])
+            if delta.truncated:
+                lines.append(f"*(Incremental diff truncated at {delta.diff_bytes} bytes; inspect the full PR diff for remaining changes.)*")
+    return "\n".join(lines) + "\n"
