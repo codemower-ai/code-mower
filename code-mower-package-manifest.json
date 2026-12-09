@@ -784,6 +784,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/calibration_benchmark.py",
+      "target": "src/code_mower/calibration_benchmark.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/campaign_adapters.py",
       "target": "src/code_mower/campaign_adapters.py"
     },
