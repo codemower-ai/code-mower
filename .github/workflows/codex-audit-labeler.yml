@@ -68,18 +68,43 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
+      - name: Check optional GitHub App token configuration
+        id: app-token-check
+        env:
+          HAS_APP_ID: ${{ secrets.CODE_MOWER_APP_ID != '' }}
+          HAS_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ "${HAS_APP_ID}" = "true" ] && [ "${HAS_APP_PRIVATE_KEY}" = "true" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Mint optional GitHub App installation token
+        id: app-token
+        if: steps.app-token-check.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.CODE_MOWER_APP_ID }}
+          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}
+          permission-actions: write
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
+
       - name: Resolve verified publication comment
         id: publication
         if: github.event_name == 'repository_dispatch'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           TRAILER_LANE: codex
         run: python3 tools/audit_publication.py prepare-label-event
 
       - name: Apply Codex audit labels
         if: github.event_name != 'repository_dispatch' || steps.publication.outputs.ready == 'true'
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}
           CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS }}
           PYTHONPATH: src
@@ -96,7 +121,7 @@ jobs:
       - name: Recompute Code Mower gate
         if: github.event_name != 'repository_dispatch' || steps.publication.outputs.ready == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           PR_NUMBER: ${{ steps.publication.outputs.pr_number || github.event.issue.number }}
         run: |
           set -euo pipefail

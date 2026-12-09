@@ -1959,10 +1959,20 @@ urllib.request.urlopen=response
             self.assertIn("needs.prepare.outputs.ready == 'true'", cond, label)
             self.assertIn("needs.prepare.outputs.pr_number != ''", cond, label)
             self.assertIn("needs.prepare.outputs.head_sha != ''", cond, label)
-            step = finalizer["steps"][0]
+            step = next(
+                s for s in finalizer["steps"] if s.get("name") == "Dispatch Code Mower gate recomputation"
+            )
             self.assertIn("gh workflow run code-mower-gate.yml", step["run"], label)
             self.assertIn('-f "pr_number=${PR_NUMBER}"', step["run"], label)
             self.assertIn('-f "head_sha=${HEAD_SHA}"', step["run"], label)
+            mint = next(s for s in finalizer["steps"] if s.get("id") == "app-token")
+            self.assertEqual(
+                mint["uses"],
+                "actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349",
+                label,
+            )
+            self.assertEqual(mint["with"].get("permission-actions"), "write", label)
+            self.assertNotIn("permission-contents", mint["with"], label)
 
         # Informational-only installations do not generate code-mower-gate.yml and must omit recompute_gate.
         cfg_info_only = copy.deepcopy(cfg_with_gate)
@@ -3317,6 +3327,88 @@ class SealPropagationRetryTests(unittest.TestCase):
                 )
                 self.assertEqual(calls["jobs"], 1)
                 self.assertEqual(sleeps, [])
+
+
+    def test_optional_github_app_token_steps_are_sha_pinned_and_isolated(self):
+        import yaml
+
+        pinned = "actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349"
+        expected_workflows = (
+            ".github/workflows/code-mower-gate.yml",
+            ".github/workflows/local-audit-request.yml",
+            ".github/workflows/codex-audit-labeler.yml",
+            ".github/workflows/claude-audit-labeler.yml",
+            ".github/workflows/local-cli-audit.yml",
+        )
+        for rel_path in expected_workflows:
+            parsed = yaml.safe_load((ROOT / rel_path).read_text(encoding="utf-8"))
+            mint_steps = [
+                step
+                for job in parsed["jobs"].values()
+                for step in job.get("steps", [])
+                if step.get("id") == "app-token"
+            ]
+            self.assertTrue(mint_steps, rel_path)
+            for step in mint_steps:
+                self.assertEqual(step["uses"], pinned, rel_path)
+                self.assertTrue(step.get("continue-on-error"), rel_path)
+                self.assertEqual(
+                    step.get("if"),
+                    "steps.app-token-check.outputs.enabled == 'true'",
+                    rel_path,
+                )
+
+        # Gate and gate-health App tokens hold strictly read-only contents (for private-repo
+        # compare/commit reads), never contents: write (no merge authority via GH_TOKEN).
+        gate = yaml.safe_load((ROOT / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
+        gate_mint = next(s for s in gate["jobs"]["gate"]["steps"] if s.get("id") == "app-token")
+        self.assertEqual(gate_mint["with"].get("permission-contents"), "read")
+
+        from code_mower import config as cm_config, init as cm_init
+
+        starter = ROOT / "src/code_mower/templates/code-mower.example.yml"
+        cfg = cm_config.load_config(starter)
+        plan = cm_init.render_init_plan(cfg, config_path=str(starter))
+        health_entry = next(
+            row for row in plan.data["generated_files"] if row["path"] == cm_init.GATE_HEALTH_WORKFLOW_PATH
+        )
+        health_template = (
+            ROOT / "src/code_mower/templates/workflows/code-mower-gate-health.yml.j2"
+        ).read_text(encoding="utf-8")
+        health = yaml.safe_load(cm_init._render_workflow_template(health_template, health_entry))
+        health_mint = next(s for s in health["jobs"]["health"]["steps"] if s.get("id") == "app-token")
+        self.assertEqual(health_mint["with"].get("permission-contents"), "read")
+
+        # Self-hosted audit job processes untrusted PR checkouts and must NEVER receive
+        # GitHub App credentials or run create-github-app-token (only GitHub-hosted
+        # prepare / recompute_gate jobs may mint an optional App token).
+        local_entry = next(
+            row for row in plan.data["generated_files"] if row["path"] == cm_init.LOCAL_AUDIT_WORKFLOW_PATH
+        )
+        local_template = (
+            ROOT / "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2"
+        ).read_text(encoding="utf-8")
+        rendered_local = cm_init._render_workflow_template(local_template, local_entry)
+        for label, text in (
+            ("checked_in", (ROOT / ".github/workflows/local-cli-audit.yml").read_text(encoding="utf-8")),
+            ("rendered", rendered_local),
+        ):
+            parsed_local = yaml.safe_load(text)
+            audit_job = parsed_local["jobs"]["audit"]
+            serialized_audit_job = json.dumps(audit_job)
+            for forbidden in (
+                "CODE_MOWER_APP_PRIVATE_KEY",
+                "CODE_MOWER_APP_ID",
+                "create-github-app-token",
+            ):
+                self.assertNotIn(forbidden, serialized_audit_job, f"{label}:{forbidden}")
+            # GitHub-hosted prepare job still uses SHA-pinned optional App token.
+            prepare_mint = next(
+                s for s in parsed_local["jobs"]["prepare"]["steps"] if s.get("id") == "app-token"
+            )
+            self.assertEqual(prepare_mint["uses"], pinned, label)
+            self.assertEqual(prepare_mint["with"].get("permission-contents"), "read", label)
+            self.assertEqual(prepare_mint["with"].get("permission-pull-requests"), "read", label)
 
 
 if __name__ == "__main__":

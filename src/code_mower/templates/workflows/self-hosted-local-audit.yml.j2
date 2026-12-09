@@ -38,10 +38,31 @@ jobs:
         with:
           ref: {% raw %}${{ github.sha }}{% endraw %}
           persist-credentials: false
+      - name: Check optional GitHub App token configuration
+        id: app-token-check
+        env:
+          HAS_APP_ID: {% raw %}${{ secrets.CODE_MOWER_APP_ID != '' }}{% endraw %}
+          HAS_APP_PRIVATE_KEY: {% raw %}${{ secrets.CODE_MOWER_APP_PRIVATE_KEY != '' }}{% endraw %}
+        run: |
+          if [ "${HAS_APP_ID}" = "true" ] && [ "${HAS_APP_PRIVATE_KEY}" = "true" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Mint optional GitHub App installation token
+        id: app-token
+        if: steps.app-token-check.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: {% raw %}${{ secrets.CODE_MOWER_APP_ID }}{% endraw %}
+          private-key: {% raw %}${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}{% endraw %}
+          permission-contents: read
+          permission-pull-requests: read
       - name: Validate requested review against the current PR
         id: validate
         env:
-          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}
+          GH_TOKEN: {% raw %}${{ steps.app-token.outputs.token || github.token }}{% endraw %}
         run: python3 tools/audit_publication.py prepare-review
 
   audit:
