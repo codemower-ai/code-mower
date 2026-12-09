@@ -13,7 +13,7 @@ from typing import Any
 from code_mower import __version__
 from code_mower.operator_store import (
     LeaseContentionError, LeaseRecord, OperatorStore, StaleFencingTokenError,
-    StoreSchemaError, StoreValidationError, _SECRET_RE, _req_num, _req_str,
+    StoreSchemaError, StoreValidationError, _SECRET_RE, _req_num, _req_str, _serialize_metadata,
 )
 from code_mower.operator_store_ops import (
     _PERSONAL_PATH_RE, _build_projection_in_tx, _decode_redacted_json,
@@ -99,13 +99,16 @@ class ObservedPrSnapshot:
     @property
     def work_key(self) -> str: return f"pr:{self.repo}#{self.pr_number}"
 
-    def to_metadata(self) -> dict[str, Any]:
+    def to_intent_payload(self) -> dict[str, Any]:
         return redact_metadata({
             "schema": SHADOW_OBSERVATION_SCHEMA, "observe_only": True, "repo": self.repo,
             "pr_number": self.pr_number, "head_sha": self.head_sha, "gate_state": self.gate_state,
-            "observed_at": self.observed_at, "pending_lanes": list(self.pending_lanes),
-            "blocked_lanes": list(self.blocked_lanes), "action_needed": self.action_needed,
+            "pending_lanes": list(self.pending_lanes), "blocked_lanes": list(self.blocked_lanes),
+            "action_needed": self.action_needed,
         })
+
+    def to_metadata(self) -> dict[str, Any]:
+        return {**self.to_intent_payload(), "observed_at": self.observed_at}
 
 
 @dataclass(frozen=True)
@@ -121,6 +124,7 @@ class ShadowTickResult:
     items_recorded: int
     items_unchanged: int
     intents_recorded: int
+    intents_reconciled: int = 0
     observe_only: bool = True
     side_effects_executed: int = 0
 
@@ -198,7 +202,8 @@ class ShadowOperator:
         """Persist validated PR snapshots under singleton lease with zero external side effects."""
         if isinstance(observations, (str, bytes)) or not isinstance(observations, Sequence):
             raise StoreValidationError("observations must be a sequence of ObservedPrSnapshot")
-        validated, seen_prs = [], set()
+        prepared: list[tuple[ObservedPrSnapshot, str, dict[str, Any], dict[str, Any]]] = []
+        seen_prs: set[tuple[str, int]] = set()
         for item in observations:
             if not isinstance(item, ObservedPrSnapshot):
                 raise StoreValidationError("each observation must be an ObservedPrSnapshot")
@@ -206,22 +211,32 @@ class ShadowOperator:
             if pr_id in seen_prs:
                 raise StoreValidationError(f"duplicate observation for {item.repo}#{item.pr_number}")
             seen_prs.add(pr_id)
-            validated.append(item)
+            intent_payload, payload = item.to_intent_payload(), item.to_metadata()
+            _serialize_metadata(payload)
+            _serialize_metadata(intent_payload)
+            prepared.append((item, item.work_key, payload, intent_payload))
         lease = self._acquire_or_renew_lease()
         if lease is None:
             return ShadowTickResult(
                 lease_key=self._lease_key, owner_id=self._owner_id, status="standby_lease_held_by_other",
                 lease_acquired=False, fencing_token=None, observed_at=_req_num("now", self._store._clock()),
-                items_recorded=0, items_unchanged=0, intents_recorded=0,
+                items_recorded=0, items_unchanged=0, intents_recorded=0, intents_reconciled=0,
             )
-        recorded = unchanged = intents_created = 0
+        recorded = unchanged = intents_created = reconciled = 0
         try:
-            for snap in validated:
-                work_key, payload = snap.work_key, snap.to_metadata()
+            for intent in self._store.list_uncertain_intents(lease_key=lease.lease_key):
+                if intent.action_type == "shadow_observe":
+                    self._store.settle_action_intent_fenced(
+                        lease.lease_key, lease.owner_id, lease.fencing_token,
+                        idempotency_key=intent.idempotency_key, status="succeeded",
+                        outcome_metadata={"reconciled": True, "observe_only": True, "side_effects_executed": 0},
+                    )
+                    reconciled += 1
+            for snap, work_key, payload, intent_payload in prepared:
                 existing = self._store.get_work_item(work_key)
                 same_lease = existing is not None and existing.lease_key == lease.lease_key
                 if same_lease and existing.state == snap.gate_state and existing.payload_metadata == payload:
-                    intents_created += int(self._record_and_settle_observe_intent(lease, work_key, payload, snap.gate_state))
+                    intents_created += int(self._record_and_settle_observe_intent(lease, work_key, intent_payload, snap.gate_state))
                     unchanged += 1
                     continue
                 if same_lease:
@@ -232,7 +247,7 @@ class ShadowOperator:
                         unchanged += 1
                         continue
                 self._store.upsert_work_item_fenced(lease.lease_key, lease.owner_id, lease.fencing_token, work_key=work_key, state=snap.gate_state, payload_metadata=payload)
-                intents_created += int(self._record_and_settle_observe_intent(lease, work_key, payload, snap.gate_state))
+                intents_created += int(self._record_and_settle_observe_intent(lease, work_key, intent_payload, snap.gate_state))
                 recorded += 1
         except StaleFencingTokenError:
             self._lease = None
@@ -241,6 +256,7 @@ class ShadowOperator:
             lease_key=self._lease_key, owner_id=self._owner_id, status="observed", lease_acquired=True,
             fencing_token=lease.fencing_token, observed_at=lease.acquired_at,
             items_recorded=recorded, items_unchanged=unchanged, intents_recorded=intents_created,
+            intents_reconciled=reconciled,
         )
 
 

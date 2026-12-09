@@ -175,6 +175,39 @@ class ShadowOperatorTests(unittest.TestCase):
             for forbidden in (secret_tok, mac_home, '"diff"', '"prompt"'):
                 self.assertNotIn(forbidden, serialized)
 
+    def test_reconciles_crashed_shadow_intent_and_bounds_polling_and_oversized_batch(self) -> None:
+        now = [100.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            op = ShadowOperator(store, lease_key="org/repo", owner_id="op-1", ttl_seconds=60.0, renewal_seconds=30.0)
+            # 1. Pre-validation rejects batch with oversized snapshot before acquiring lease or writing earlier items.
+            oversized = _snap(2, pending_lanes=tuple(f"lane-{i:04d}-" + "x" * 100 for i in range(180)))
+            with self.assertRaises(StoreValidationError):
+                op.tick_observe((_snap(1, observed_at=100.0), oversized))
+            self.assertIsNone(store.get_lease("org/repo"))
+            self.assertIsNone(store.get_work_item("pr:codemower-ai/code-mower#1"))
+
+            # 2. Routine polling with advancing observed_at on unchanged PR state reuses 1 settled intent.
+            for idx in range(5):
+                now[0] = 100.0 + idx * 10.0
+                res = op.tick_observe((_snap(1, head_sha=SHA40, gate_state="waiting", observed_at=now[0]),))
+                self.assertEqual((res.items_recorded, res.intents_recorded, res.intents_reconciled), (1, 1 if idx == 0 else 0, 0))
+            view = build_operator_lifecycle_view(store, lease_key="org/repo")
+            self.assertEqual((view["freshness"]["last_observed_at"], view["store_totals"]["action_intents"]), (140.0, 1))
+
+            # 3. Crash leaving a pending shadow_observe intent on an older SHA reconciles cleanly on next tick.
+            lease = store.get_lease("org/repo")
+            assert lease is not None
+            store.record_action_intent_fenced(
+                lease.lease_key, lease.owner_id, lease.fencing_token,
+                idempotency_key="shadow-observe:crashed-old-sha", work_key="pr:codemower-ai/code-mower#1",
+                action_type="shadow_observe", request_payload={"head_sha": SHA40, "observe_only": True},
+            )
+            self.assertTrue(build_operator_lifecycle_view(store, lease_key="org/repo")["queue"]["recovery_needed"])
+            now[0] = 150.0
+            rec = op.tick_observe((_snap(1, head_sha=SHA64, gate_state="ready", observed_at=150.0, pending_lanes=(), action_needed="none"),))
+            after = build_operator_lifecycle_view(store, lease_key="org/repo")
+            self.assertEqual((rec.intents_reconciled, rec.intents_recorded, after["queue"]["uncertain_intent_count"], after["queue"]["recovery_needed"]), (1, 1, 0, False))
+
 
 if __name__ == "__main__":
     unittest.main()
