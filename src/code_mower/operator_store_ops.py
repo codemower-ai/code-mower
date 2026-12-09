@@ -165,8 +165,17 @@ def prune_terminal_records(store: OperatorStore, lease: LeaseRecord, *, older_th
         cutoff = ts - age
         if not math.isfinite(cutoff):
             raise StoreValidationError("retention cutoff must be finite")
-        cur_ai = conn.execute("DELETE FROM action_intents WHERE lease_key=? AND status IN ('succeeded','failed') AND updated_at<? AND NOT EXISTS (SELECT 1 FROM work_items wi WHERE wi.lease_key=action_intents.lease_key AND wi.work_key=action_intents.work_key AND wi.state NOT IN ('completed','failed','cancelled'))", (lkey, cutoff))
-        cur_wi = conn.execute("DELETE FROM work_items WHERE lease_key=? AND state IN ('completed','failed','cancelled') AND updated_at<? AND NOT EXISTS (SELECT 1 FROM action_intents ai WHERE ai.lease_key=work_items.lease_key AND ai.work_key=work_items.work_key AND ai.status IN ('pending','reconciling'))", (lkey, cutoff))
+        cur_ai = conn.execute(
+            "DELETE FROM action_intents WHERE lease_key=? AND status IN ('succeeded','failed') AND updated_at<? "
+            "AND NOT EXISTS (SELECT 1 FROM work_items wi WHERE wi.lease_key=action_intents.lease_key AND wi.work_key=action_intents.work_key AND wi.state NOT IN ('completed','failed','cancelled')) "
+            "AND NOT EXISTS (SELECT 1 FROM action_intents u WHERE u.lease_key=action_intents.lease_key AND u.work_key=action_intents.work_key AND u.status NOT IN ('succeeded','failed'))",
+            (lkey, cutoff),
+        )
+        cur_wi = conn.execute(
+            "DELETE FROM work_items WHERE lease_key=? AND state IN ('completed','failed','cancelled') AND updated_at<? "
+            "AND NOT EXISTS (SELECT 1 FROM action_intents ai WHERE ai.lease_key=work_items.lease_key AND ai.work_key=work_items.work_key)",
+            (lkey, cutoff),
+        )
         return StoreDeletionResult(lkey, cur_wi.rowcount, cur_ai.rowcount, ts, cutoff=cutoff)
 
 def purge_lease_scope(store: OperatorStore, lease: LeaseRecord) -> StoreDeletionResult:
@@ -267,6 +276,13 @@ def restore_snapshot(backup_path: str | Path, dest_path: str | Path, *, active_s
     if stat.S_IMODE(st_p.st_mode) & 0o077:
         raise StoreSecurityError(f"snapshot parent must be private (0700): {src.parent}")
     _assert_private(os.lstat(src), src)
+    for s in _SIDECARS:
+        sidecar = Path(f"{src}{s}")
+        try:
+            _assert_private(os.lstat(sidecar), sidecar)
+        except FileNotFoundError:
+            continue
+        raise StoreValidationError(f"refusing to restore snapshot with journal sidecar: {sidecar}")
     if active_store is not None:
         _assert_not_protected(src, (active_store.path,), "backup_path")
     try:

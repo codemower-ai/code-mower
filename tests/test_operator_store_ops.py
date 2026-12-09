@@ -76,10 +76,15 @@ class OperatorStoreOpsTests(unittest.TestCase):
             la = store.acquire_lease("repo/a", "owner-a", ttl_seconds=400.0, renewal_seconds=200.0)
             lb = store.acquire_lease("repo/b", "owner-b", ttl_seconds=400.0, renewal_seconds=200.0)
             now[0] = 110.0
-            for wk, st in (("wa-old-done", "completed"), ("wa-old-cancel", "cancelled"), ("wa-old-active", "executing"), ("wa-done-uncertain", "completed")):
+            for wk, st in (("wa-old-done", "completed"), ("wa-old-cancel", "cancelled"), ("wa-old-active", "executing"), ("wa-done-uncertain", "completed"), ("wa-done-recent-ai", "completed")):
                 store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key=wk, state=st, payload_metadata={"w": wk})
             store.upsert_work_item_fenced("repo/b", "owner-b", lb.fencing_token, work_key="wb-old-done", state="completed", payload_metadata={"w": "b"})
-            for ik, wk, settle in (("ia-settled-old", "wa-old-done", "succeeded"), ("ia-settled-active", "wa-old-active", "succeeded"), ("ia-uncertain", "wa-done-uncertain", None)):
+            for ik, wk, settle in (
+                ("ia-settled-old", "wa-old-done", "succeeded"),
+                ("ia-settled-active", "wa-old-active", "succeeded"),
+                ("ia-settled-with-uncertain", "wa-done-uncertain", "succeeded"),
+                ("ia-uncertain", "wa-done-uncertain", None),
+            ):
                 store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key=ik, work_key=wk, action_type="comment")
                 if settle:
                     store.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key=ik, status=settle)
@@ -87,6 +92,8 @@ class OperatorStoreOpsTests(unittest.TestCase):
             store.settle_action_intent_fenced("repo/b", "owner-b", lb.fencing_token, idempotency_key="ib-settled-old", status="failed")
             now[0] = 190.0
             store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="wa-new-done", state="failed", payload_metadata={"n": 6})
+            store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="ia-recent-settled", work_key="wa-done-recent-ai", action_type="comment")
+            store.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="ia-recent-settled", status="succeeded")
             for bad in (True, False, -1.0, math.nan, math.inf, "10"):
                 with self.assertRaises(StoreValidationError):
                     prune_terminal_records(store, la, older_than_seconds=bad)  # type: ignore[arg-type]
@@ -94,12 +101,12 @@ class OperatorStoreOpsTests(unittest.TestCase):
             res = prune_terminal_records(store, la, older_than_seconds=50.0)
             self.assertEqual((res.lease_key, res.deleted_work_items, res.deleted_action_intents, res.cutoff), ("repo/a", 2, 1, 150.0))
             self.assertEqual((store.get_work_item("wa-old-done"), store.get_work_item("wa-old-cancel"), store.get_action_intent("ia-settled-old")), (None, None, None))
-            for kept in ("wa-old-active", "wa-done-uncertain", "wa-new-done", "wb-old-done"):
+            for kept in ("wa-old-active", "wa-done-uncertain", "wa-done-recent-ai", "wa-new-done", "wb-old-done"):
                 self.assertIsNotNone(store.get_work_item(kept))
-            for kept in ("ia-settled-active", "ia-uncertain", "ib-settled-old"):
+            for kept in ("ia-settled-active", "ia-settled-with-uncertain", "ia-uncertain", "ia-recent-settled", "ib-settled-old"):
                 self.assertIsNotNone(store.get_action_intent(kept))
             purged = purge_lease_scope(store, la)
-            self.assertEqual((purged.lease_key, purged.deleted_work_items, purged.deleted_action_intents), ("repo/a", 3, 2))
+            self.assertEqual((purged.lease_key, purged.deleted_work_items, purged.deleted_action_intents), ("repo/a", 4, 4))
             self.assertEqual((store.get_work_item("wa-old-active"), store.get_action_intent("ia-uncertain"), store.get_lease("repo/a").fencing_token), (None, None, 1))
             self.assertTrue(store.get_work_item("wb-old-done") is not None and store.get_action_intent("ib-settled-old") is not None)
             now[0] = 300.0  # Renewal-gap [300, 500) and post-takeover stale token fail closed.
@@ -210,6 +217,15 @@ class OperatorStoreOpsTests(unittest.TestCase):
         for bad_snap in (corrupt_snap, empty_snap, upgraded):
             with self.assertRaises(StoreSchemaError):
                 restore_snapshot(bad_snap, rolled_back, trusted_root=self.root)
+        # Reject restoring a snapshot that has an uncheckpointed journal sidecar without touching destination.
+        sidecar_wal = Path(f"{self.root / 'backups' / 'snap2.db'}-wal")
+        sidecar_wal.write_bytes(b"wal")
+        os.chmod(sidecar_wal, 0o600)
+        try:
+            with self.assertRaises(StoreValidationError):
+                restore_snapshot(self.root / "backups" / "snap2.db", rolled_back, trusted_root=self.root)
+        finally:
+            sidecar_wal.unlink()
         self.assertFalse(any(p.name.endswith(".tmp") for p in rolled_back.parent.iterdir()))
         with OperatorStore(rolled_back, clock=lambda: now[0], trusted_root=self.root) as recovered:
             self.assertTrue(recovered.verify_integrity())
