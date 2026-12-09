@@ -84,6 +84,12 @@ class DeltaAuditTests(unittest.TestCase):
         self.assertEqual(delta_audit.extract_prior_findings_from_comments([older, unhashable_newer], lane="claude", current_head_sha=SHA_B).prev_head_sha, SHA_A)
         newer = _comment(f"Head SHA: `{SHA_C}`\nClaude Audit: PASS\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->")
         self.assertEqual(delta_audit.extract_prior_findings_from_comments([older, newer], lane="claude", current_head_sha=SHA_B), (SHA_C, (), False, True, "PASS"))
+        corrupt_blocked = _comment(f"Head SHA: `{SHA_C}`\n<!-- CODE_MOWER_AUDIT_FINDINGS: !!!corrupt!!! -->\n<!-- CLAUDE_AUDIT_STATE: claude-audit-blocked -->")
+        older_pass = _comment(f"Head SHA: `{SHA_A}`\nClaude Audit: PASS\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->")
+        self.assertEqual(
+            delta_audit.extract_prior_findings_from_comments([older_pass, corrupt_blocked], lane="claude", current_head_sha=SHA_B),
+            (SHA_C, (), False, False, "BLOCKED"),
+        )
 
     def test_publication_comment_extraction(self) -> None:
         val = {
@@ -102,7 +108,7 @@ class DeltaAuditTests(unittest.TestCase):
         res_unavail = delta_audit.extract_prior_findings_from_comments([_comment(blocked_body, author="github-actions[bot]")], lane="claude", current_head_sha=SHA_B, trusted_authors=("github-actions[bot]",))
         self.assertEqual((res_unavail.prev_head_sha, res_unavail.findings, res_unavail.findings_available, res_unavail.prior_verdict), (SHA_A, (), False, "BLOCKED"))
         rendered_unavail = delta_audit.render_delta_audit_section(delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, findings_available=False, prior_verdict="BLOCKED"))
-        self.assertIn("structured findings were not published", rendered_unavail)
+        self.assertIn("structured findings were not available", rendered_unavail)
         self.assertNotIn("None recorded for the prior round", rendered_unavail)
 
     def test_git_delta_linear_truncated_force_push_and_invalid_sha(self) -> None:

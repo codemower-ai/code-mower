@@ -243,15 +243,17 @@ def extract_prior_findings_from_comments(
             sanitized = _sanitize_findings_list(raw_pub, max_findings=max_findings, upstream_truncated=bool(meta.get("findings_truncated")) or (type(total) is int and total > len(raw_pub)))
             if sanitized is not None:
                 return PriorFindingsResult(meta["head_sha_start"], sanitized[0], sanitized[1], True, verdict)
-            continue
-        if ANY_FINDINGS_MARKER_RE.search(body) is not None:
+            return PriorFindingsResult(meta["head_sha_start"], (), False, False, verdict)
+        has_findings_marker = (
+            ANY_FINDINGS_MARKER_RE.search(body) is not None or "CODE_MOWER_AUDIT_FINDINGS" in body
+        )
+        if has_findings_marker:
             if (extracted := _decode_findings_marker_comment(body, expected_lane=expected_lane, current_head_sha=current_sha, max_findings=max_findings)) is not None:
                 return extracted
-            continue
         if body.count(pass_tr) == 1 and block_tr not in body and requeue_tr not in body:
             header_shas = HEAD_SHA_LINE_RE.findall(body)
             if len(header_shas) == 1 and header_shas[0] != current_sha:
-                return PriorFindingsResult(header_shas[0], (), False, True, "PASS")
+                return PriorFindingsResult(header_shas[0], (), False, not has_findings_marker, "PASS")
         if body.count(block_tr) == 1 and pass_tr not in body and requeue_tr not in body:
             header_shas = HEAD_SHA_LINE_RE.findall(body)
             if len(header_shas) == 1 and header_shas[0] != current_sha:
@@ -416,7 +418,7 @@ def render_delta_audit_section(context: DeltaAuditContext, *, include_guidance: 
     if not context.findings_available:
         lines.append(
             f"- **Warning:** Prior audit verdict was `{context.prior_verdict or 'BLOCKED'}`, "
-            "but structured findings were not published in the PR comment; inspect the full PR diff "
+            "but structured findings were not available in the PR comment; inspect the full PR diff "
             "carefully rather than assuming prior blockers are resolved."
         )
     for f in sorted_findings:
