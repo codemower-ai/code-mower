@@ -334,7 +334,7 @@ class OperatorStoreTests(unittest.TestCase):
 
             def spy_open(path, flags, *args):
                 fd = orig_open(path, flags, *args)
-                if Path(path) == dest.parent:
+                if Path(path) in (dest.parent, dest.parent.parent):
                     dir_fds.add(fd)
                 return fd
 
@@ -342,7 +342,14 @@ class OperatorStoreTests(unittest.TestCase):
                     mock.patch("code_mower.operator_store.os.replace", side_effect=lambda a, b: (events.append("replace"), orig_replace(a, b))[1]), \
                     mock.patch("code_mower.operator_store.os.fsync", side_effect=lambda fd: (events.append("fsync_dir" if fd in dir_fds else "fsync_file"), orig_fsync(fd))[1]):
                 s1.backup_snapshot(dest)
-            self.assertEqual(events, ["fsync_file", "replace", "fsync_dir"])
+            self.assertEqual(events, ["fsync_file", "replace", "fsync_dir", "fsync_dir"])
+            nested_dest = self.root / "nested-a" / "nested-b" / "snap.db"
+            with mock.patch("code_mower.operator_store._fsync_dir") as m_fsync_dir:
+                s1.backup_snapshot(nested_dest)
+            self.assertEqual(
+                [call.args[0] for call in m_fsync_dir.call_args_list],
+                [self.root / "nested-a" / "nested-b", self.root / "nested-a", self.root],
+            )
         orig_mkdir = os.mkdir
         with mock.patch("code_mower.operator_store.os.mkdir", side_effect=lambda p, m=0o777: (orig_mkdir(p, m), (_ for _ in ()).throw(FileExistsError(p)))):
             with OperatorStore(self.root / "race-ok" / "operator.db") as s3:

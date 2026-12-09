@@ -219,7 +219,7 @@ def _validate_ancestors(parent: Path, trusted_root: Path | None = None) -> None:
         if not stat.S_ISDIR(st.st_mode):
             raise StoreSecurityError(f"store path traverses non-directory ancestor: {cur}")
 
-def _ensure_secure_parent(parent: Path, trusted_root: Path | None = None) -> None:
+def _ensure_secure_parent(parent: Path, trusted_root: Path | None = None) -> tuple[Path, ...]:
     _validate_ancestors(parent, trusted_root)
     missing: list[Path] = []
     cur = parent
@@ -231,25 +231,28 @@ def _ensure_secure_parent(parent: Path, trusted_root: Path | None = None) -> Non
     st = os.lstat(cur)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise StoreSecurityError(f"store parent must be a real directory, not symlink: {cur}")
-    created_dirs: set[Path] = set()
+    created_dirs: list[Path] = []
+    created_set: set[Path] = set()
     for d in reversed(missing):
         try:
             os.mkdir(d, 0o700)
-            created_dirs.add(d)
+            created_dirs.append(d)
+            created_set.add(d)
         except FileExistsError:
             pass
         st_d = os.lstat(d)
         _assert_private(st_d, d, directory=True)
-        if d in created_dirs:
+        if d in created_set:
             if stat.S_IMODE(st_d.st_mode) != 0o700:
                 os.chmod(d, 0o700)
         elif stat.S_IMODE(st_d.st_mode) & 0o077:
             raise StoreSecurityError(f"existing store directory must be private (0700): {d}")
-    if parent not in created_dirs:
+    if parent not in created_set:
         st_p = os.lstat(parent)
         _assert_private(st_p, parent, directory=True)
         if stat.S_IMODE(st_p.st_mode) & 0o077:
             raise StoreSecurityError(f"existing store directory must be private (0700): {parent}")
+    return tuple(created_dirs)
 
 def _harden_existing_file(path: Path) -> None:
     try:
@@ -427,7 +430,7 @@ class OperatorStore:
         """Create an atomic, integrity-verified 0o600 SQLite snapshot at ``dest``."""
         conn, dest_path = self._conn_or_raise(), _anchor_fs_path(dest, "backup destination")
         root = None if trusted_root is None else _anchor_fs_path(trusted_root, "trusted_root")
-        _ensure_secure_parent(dest_path.parent, root)
+        created_dirs = _ensure_secure_parent(dest_path.parent, root)
         try:
             _assert_private(os.lstat(dest_path), dest_path)
         except FileNotFoundError:
@@ -458,7 +461,12 @@ class OperatorStore:
             finally:
                 os.close(fd)
             os.replace(tmp_path, dest_path)
-            _fsync_dir(dest_path.parent)
+            dirs_to_sync: list[Path] = [dest_path.parent]
+            for created_dir in reversed(created_dirs):
+                if created_dir.parent not in dirs_to_sync:
+                    dirs_to_sync.append(created_dir.parent)
+            for directory in dirs_to_sync:
+                _fsync_dir(directory)
             return dest_path
         except BaseException:
             try:
