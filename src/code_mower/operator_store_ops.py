@@ -360,17 +360,18 @@ def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
     tables: dict[str, dict[str, Any]] = {}
     for (tbl,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name ASC"):
         q = str(tbl).replace('"', '""')
-        cols = [str(r[1]) for r in conn.execute(f'PRAGMA table_info("{q}")')]
+        cols = [str(r[1]) for r in conn.execute(f'PRAGMA table_xinfo("{q}")')]
         col_lowers = {c.lower() for c in cols}
         alias = next((a for a in ("_rowid_", "oid", "rowid") if a not in col_lowers), None)
+        col_list = ", ".join(f'"{c.replace(chr(34), chr(34) * 2)}"' for c in cols) if cols else "*"
         raw_rows = None
         if alias is not None:
             try:
-                raw_rows = conn.execute(f'SELECT "{alias}", * FROM "{q}"').fetchall()
+                raw_rows = conn.execute(f'SELECT "{alias}", {col_list} FROM "{q}"').fetchall()
             except sqlite3.OperationalError:
                 raw_rows = None
         if raw_rows is None:
-            raw_rows = conn.execute(f'SELECT * FROM "{q}"').fetchall()
+            raw_rows = conn.execute(f'SELECT {col_list} FROM "{q}"').fetchall()
         rows = sorted((_typed_row(tuple(r)) for r in raw_rows), key=_row_sort_key)
         tables[str(tbl)] = {"columns": cols, "rows": rows}
     return {

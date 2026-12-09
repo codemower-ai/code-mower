@@ -286,6 +286,20 @@ class OperatorStoreOpsTests(unittest.TestCase):
                 self.assertEqual((r_rid.integrity_ok, r_rid.mutation_observed, r_rid.state_matches_pre_mutation), (True, True, True))
             with OperatorStore(rid_target, clock=lambda: now[0], trusted_root=self.root) as rid_restored:
                 self.assertEqual(rid_restored._conn_or_raise().execute("SELECT _rowid_ FROM ext_notes WHERE k='a'").fetchone()[0], orig_rid)
+                # Table with a generated `_rowid_` column uses next unshadowed alias (`oid`) via PRAGMA table_xinfo.
+                rc = rid_restored._conn_or_raise()
+                rc.execute('CREATE TABLE ext_gen (k TEXT PRIMARY KEY, "_rowid_" TEXT GENERATED ALWAYS AS (k) VIRTUAL)')
+                rc.execute("INSERT INTO ext_gen (k) VALUES ('g1')")
+                orig_oid = rc.execute("SELECT oid FROM ext_gen WHERE k='g1'").fetchone()[0]
+                gen_target = self.root / "restored" / "gen-rollback.db"
+                r_gen = rehearse_snapshot_rollback(
+                    rid_restored, self.root / "backups" / "snap-gen.db",
+                    mutate_fn=lambda iso: iso._conn_or_raise().execute("UPDATE ext_gen SET oid = oid + 50 WHERE k='g1'"),
+                    restore_path=gen_target, trusted_root=self.root,
+                )
+                self.assertEqual((r_gen.integrity_ok, r_gen.mutation_observed, r_gen.state_matches_pre_mutation), (True, True, True))
+            with OperatorStore(gen_target, clock=lambda: now[0], trusted_root=self.root) as gen_restored:
+                self.assertEqual(gen_restored._conn_or_raise().execute("SELECT oid FROM ext_gen WHERE k='g1'").fetchone()[0], orig_oid)
             # AUTOINCREMENT sqlite_sequence advance (insert + delete leaving rows identical) is detected and rolled back.
             seq_db, seq_target = self.root / "state" / "seq.db", self.root / "restored" / "seq-rollback.db"
             with OperatorStore(seq_db, clock=lambda: now[0]) as seq_store:
