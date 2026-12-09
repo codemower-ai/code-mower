@@ -27,15 +27,15 @@ INTEGRITY_PINNED_DIGEST, INTEGRITY_UNVERIFIED_MISSING, QUALIFICATION_UNTESTED = 
 MOVING_VERSION_TAGS = frozenset({"latest", "canary", "nightly", "next", "head", "main", "master", "edge", "rolling", "unpinned", "current", "stable", "tip"})
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash", "cmd", "powershell", "pwsh"})
 _ENV_VAL_OPTS = frozenset({"-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0"})
-_NPX_VAL_OPTS = frozenset({"--cache", "--prefix", "--userconfig", "--registry", "--node-options"})
-_UVX_VAL_OPTS = frozenset({"-p", "--python", "--index-url", "-i", "--extra-index-url", "--index", "--cache-dir", "--config-file", "--directory", "--project", "--default-index"})
-_PIP_VAL_OPTS = frozenset({"-t", "--target", "--prefix", "--root", "--src", "-i", "--index-url", "--extra-index-url", "-f", "--find-links", "--python-version", "--platform", "--implementation", "--abi", "--cache-dir", "--timeout", "--retries", "--proxy", "--cert", "--client-cert", "--trusted-host"})
+_NPX_BOOL_FLAGS = frozenset({"-y", "--yes", "-q", "--quiet", "--no-install", "--no"})
+_UVX_BOOL_FLAGS = frozenset({"-q", "--quiet", "--offline", "--no-cache"})
+_PIP_BOOL_FLAGS = frozenset({"-q", "--quiet", "--no-deps", "--require-hashes", "--no-cache-dir"})
 _FORBIDDEN_AUTH_KEYS = frozenset({"authority_granted", "review_authority", "merge_authority", "grants_review_authority", "grants_merge_authority", "auto_approve"})
 _SLUG_RE, _PLAT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z"), re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
-_VER_RE, _WILD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z"), re.compile(r"(?:^|\.)[xX*](?:\.|[-+]|\Z)")
+_VER_RE, _WILD_RE = re.compile(r"^(?:[0-9]+!)?[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z"), re.compile(r"(?:^|\.)[xX*](?:\.|[-+]|\Z)")
 _NPM_PKG_RE, _PY_PKG_RE = re.compile(r"^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9][A-Za-z0-9._-]*\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?\Z")
 _NPM_SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z")
-_PEP440_RE = re.compile(r"^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?\Z")
+_PEP440_RE = re.compile(r"^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?\Z")
 _MOVING_SUF_RE, _SHA256_RE = re.compile(r"(?:^|[._+-])(?:latest|canary|nightly|next|head|main|master)\Z"), re.compile(r"^[0-9a-f]{64}\Z")
 _SHELL_META = frozenset(";&|`$<>()")
 _SECRET_RE = re.compile(r"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|\bxox[baprs]-[A-Za-z0-9-]{10,}|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})")
@@ -125,9 +125,9 @@ def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
         pkgs, i, pos = [], 1, None
         while i < len(cmd):
             t = cmd[i]
-            if t == "--call" or t.startswith("--call="):
-                raise AcpRegistryError("npx argv must not use shell -c/--call")
-            if t in {"-p", "--package"}:
+            if t in _NPX_BOOL_FLAGS:
+                i += 1
+            elif t in {"-p", "--package"}:
                 if i + 1 >= len(cmd):
                     raise AcpRegistryError("npx -p/--package requires a pinned package spec")
                 pkgs.append(cmd[i + 1])
@@ -138,14 +138,11 @@ def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
             elif t == "--":
                 pos = cmd[i + 1] if i + 1 < len(cmd) else None
                 break
-            elif t in _NPX_VAL_OPTS:
-                i += 2
             elif t.startswith("-") and not t.startswith("--") and len(t) > 1:
-                flags = t[1:]
-                matched_p = False
+                flags, matched_p = t[1:], False
                 for j, ch in enumerate(flags):
-                    if ch == "c":
-                        raise AcpRegistryError("npx argv must not use shell -c/--call")
+                    if ch in {"y", "q"}:
+                        continue
                     if ch == "p":
                         rest = flags[j + 1 :]
                         if rest:
@@ -158,14 +155,15 @@ def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
                             i += 2
                         matched_p = True
                         break
+                    raise AcpRegistryError(f"unsupported npx flag in argv: -{ch}")
                 if not matched_p:
                     i += 1
             elif t.startswith("-"):
-                i += 1
+                raise AcpRegistryError("unsupported npx option in argv")
             else:
                 pos = t
                 break
-        if pos is None or any(c.isspace() or c in _SHELL_META for c in pos) or _exe_base(pos) in _SHELLS:
+        if pos is None or pos.startswith("-") or any(c.isspace() or c in _SHELL_META for c in pos) or _exe_base(pos) in _SHELLS:
             raise AcpRegistryError("npx argv must specify a valid non-shell launch target")
         if pkgs:
             if not all(_is_pinned_pkg(p, None, npm=True) for p in pkgs) or not any(_is_pinned_pkg(p, version, npm=True) for p in pkgs):
@@ -182,7 +180,9 @@ def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
         from_spec, with_specs, pos = None, [], None
         while i < len(cmd):
             t = cmd[i]
-            if t == "--from" or t.startswith("--from="):
+            if t in _UVX_BOOL_FLAGS:
+                i += 1
+            elif t == "--from" or t.startswith("--from="):
                 if from_spec is not None or (t == "--from" and i + 1 >= len(cmd)):
                     raise AcpRegistryError("uvx --from must appear at most once with a pinned package spec")
                 from_spec, i = (cmd[i + 1], i + 2) if t == "--from" else (t.split("=", 1)[1], i + 1)
@@ -191,19 +191,20 @@ def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
                     raise AcpRegistryError("uvx --with requires a pinned package spec")
                 with_specs.append(cmd[i + 1] if t in {"-w", "--with"} else (t.split("=", 1)[1] if t.startswith("--with=") else t[2:]))
                 i += 2 if t in {"-w", "--with"} else 1
-            elif t == "--with-requirements" or t.startswith("--with-requirements="):
-                raise AcpRegistryError("uvx argv must not use unpinned --with-requirements")
+            elif t in {"-p", "--python"} or t.startswith("--python="):
+                val = (cmd[i + 1] if i + 1 < len(cmd) else "") if t in {"-p", "--python"} else t.split("=", 1)[1]
+                if not val or val.startswith("-") or any(c.isspace() or c in _SHELL_META for c in val):
+                    raise AcpRegistryError("uvx -p/--python requires a valid non-flag value")
+                i += 2 if t in {"-p", "--python"} else 1
             elif t == "--":
                 pos = cmd[i + 1] if i + 1 < len(cmd) else None
                 break
-            elif t in _UVX_VAL_OPTS:
-                i += 2
             elif t.startswith("-"):
-                i += 1
+                raise AcpRegistryError("unsupported uvx option in argv")
             else:
                 pos = t
                 break
-        if pos is None or any(c.isspace() or c in _SHELL_META for c in pos) or _exe_base(pos) in _SHELLS:
+        if pos is None or pos.startswith("-") or any(c.isspace() or c in _SHELL_META for c in pos) or _exe_base(pos) in _SHELLS:
             raise AcpRegistryError("uvx argv must specify a valid non-shell launch target")
         if any(not _is_pinned_pkg(w, None, allow_at=True) for w in with_specs):
             raise AcpRegistryError("uvx --with specs must be explicitly pinned")
@@ -222,15 +223,13 @@ def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
         specs, i = [], i + 1
         while i < len(cmd):
             t = cmd[i]
-            if t in {"-e", "--editable", "-r", "--requirement", "-c", "--constraint"} or t.startswith(("--editable=", "--requirement=", "--constraint=")) or (t.startswith("-") and not t.startswith("--") and t[1:2] in {"e", "r", "c"}):
-                raise AcpRegistryError("pip argv must not use editable or external requirements files")
-            if t == "--":
+            if t in _PIP_BOOL_FLAGS:
+                i += 1
+            elif t == "--":
                 specs.extend(cmd[i + 1 :])
                 break
-            if t in _PIP_VAL_OPTS:
-                i += 2
             elif t.startswith("-"):
-                i += 1
+                raise AcpRegistryError("unsupported pip install option in argv")
             else:
                 specs.append(t)
                 i += 1
