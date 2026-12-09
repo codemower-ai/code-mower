@@ -15,9 +15,29 @@ jobs:
       ((github.event.label.name == 'needs-codex-audit' || github.event.label.name == 'needs-claude-audit') || (contains(github.event.pull_request.labels.*.name, 'needs-codex-audit') || contains(github.event.pull_request.labels.*.name, 'needs-claude-audit')))
     runs-on: ubuntu-latest
     steps:
+      - name: Check optional GitHub App token configuration
+        id: app-token-check
+        env:
+          HAS_APP_ID: ${{ secrets.CODE_MOWER_APP_ID != '' }}
+          HAS_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ "${HAS_APP_ID}" = "true" ] && [ "${HAS_APP_PRIVATE_KEY}" = "true" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Mint optional GitHub App installation token
+        id: app-token
+        if: steps.app-token-check.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.CODE_MOWER_APP_ID }}
+          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}
+          permission-contents: write
       - name: Request supervised local review
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |

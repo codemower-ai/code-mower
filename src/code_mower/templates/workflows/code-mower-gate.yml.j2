@@ -59,13 +59,39 @@ jobs:
           ref: {% raw %}${{ github.event.repository.default_branch }}{% endraw %}
           persist-credentials: false
 
+      - name: Check optional GitHub App token configuration
+        id: app-token-check
+        env:
+          HAS_APP_ID: {% raw %}${{ secrets.CODE_MOWER_APP_ID != '' }}{% endraw %}
+          HAS_APP_PRIVATE_KEY: {% raw %}${{ secrets.CODE_MOWER_APP_PRIVATE_KEY != '' }}{% endraw %}
+        run: |
+          if [ "${HAS_APP_ID}" = "true" ] && [ "${HAS_APP_PRIVATE_KEY}" = "true" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Mint optional GitHub App installation token
+        id: app-token
+        if: steps.app-token-check.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: {% raw %}${{ secrets.CODE_MOWER_APP_ID }}{% endraw %}
+          private-key: {% raw %}${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}{% endraw %}
+          permission-actions: read
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: write
+
       - name: Clear stale Code Mower gate override
         if: >-
           github.event_name == 'pull_request_target' &&
           github.event.action == 'synchronize' &&
           env.CODE_MOWER_GATE_OVERRIDE_LABEL != ''
         env:
-          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}
+          GH_TOKEN: {% raw %}${{ steps.app-token.outputs.token || github.token }}{% endraw %}
           PR_NUMBER: {% raw %}${{ github.event.pull_request.number }}{% endraw %}
         run: |
           set -euo pipefail
@@ -89,7 +115,7 @@ jobs:
 
       - name: Publish Code Mower gate status
         env:
-          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}
+          GH_TOKEN: {% raw %}${{ steps.app-token.outputs.token || github.token }}{% endraw %}
           CODE_MOWER_GATE_AUTOMERGE_TOKEN: {% raw %}${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}{% endraw %}
           PR_NUMBER: {% raw %}${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number }}{% endraw %}
           HEAD_SHA: {% raw %}${{ github.event.pull_request.head.sha || github.event.inputs.head_sha }}{% endraw %}
