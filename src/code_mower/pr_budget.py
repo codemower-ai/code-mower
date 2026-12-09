@@ -93,17 +93,21 @@ class PrBudgetReport:
         )
 
 
-def _norm_path(raw: str) -> str | None:
-    cleaned = raw.split("\t", 1)[0].strip()
+def _norm_path(raw: str, *, prefix: str = "", strip_tab: bool = True) -> str | None:
+    cleaned = raw.rstrip("\r\n")
+    if strip_tab:
+        cleaned = cleaned.split("\t", 1)[0]
     if not cleaned or cleaned == "/dev/null":
         return None
     if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
         cleaned = cleaned[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    return (cleaned[2:] if cleaned.startswith(("a/", "b/")) else cleaned) or None
+    if prefix and cleaned.startswith(prefix):
+        cleaned = cleaned[len(prefix) :]
+    return cleaned or None
 
 
 def _git_header_path(line: str) -> str | None:
-    rest = line[11:].strip()
+    rest = line[11:].rstrip("\r\n")
     if not rest:
         return None
     half = (len(rest) - 1) // 2
@@ -111,8 +115,11 @@ def _git_header_path(line: str) -> str | None:
         return rest[2:half]
     if '"' in rest:
         tokens = _TOKEN_RE.findall(rest)
-        return _norm_path(tokens[-1]) if tokens else None
-    return _norm_path("b/" + rest.rsplit(" b/", 1)[1]) if " b/" in rest else _norm_path(rest.split()[-1])
+        return _norm_path(tokens[-1], prefix="b/", strip_tab=False) if tokens else None
+    if " b/" in rest:
+        return _norm_path("b/" + rest.rsplit(" b/", 1)[1], prefix="b/", strip_tab=False)
+    parts = rest.split(" ")
+    return _norm_path(parts[-1], prefix="b/", strip_tab=False) if parts else None
 
 
 def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | None = None) -> tuple[int, int, int, int]:
@@ -170,7 +177,9 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
         elif line == "GIT binary patch":
             in_binary, in_hunk = True, False
         elif (bm := _BINARY_GIT_RE.match(line) or _BINARY_GENERIC_RE.match(line)) is not None:
-            in_hunk, p_old, p_new = False, _norm_path(bm.group(1)), _norm_path(bm.group(2))
+            in_hunk = False
+            p_old = _norm_path(bm.group(1), prefix="a/", strip_tab=False)
+            p_new = _norm_path(bm.group(2), prefix="b/", strip_tab=False)
             if in_git:
                 git_new, git_old = p_new or git_new, git_old or p_old
             elif chosen := (p_new or p_old):
@@ -181,15 +190,15 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
             new_rem = int(hm.group(4)) if hm.group(4) is not None else 1
         elif in_git:
             if line.startswith(("rename to ", "copy to ")):
-                git_new = _norm_path(line.split(" to ", 1)[1]) or git_new
+                git_new = _norm_path(line.split(" to ", 1)[1], strip_tab=False) or git_new
             elif line.startswith("+++ "):
-                git_new = _norm_path(line[4:]) or git_new
+                git_new = _norm_path(line[4:], prefix="b/") or git_new
             elif line.startswith("--- ") and git_old is None:
-                git_old = _norm_path(line[4:])
+                git_old = _norm_path(line[4:], prefix="a/")
         elif line.startswith("--- "):
-            plain_old = _norm_path(line[4:])
+            plain_old = _norm_path(line[4:], prefix="a/")
         elif line.startswith("+++ "):
-            if chosen := (_norm_path(line[4:]) or plain_old):
+            if chosen := (_norm_path(line[4:], prefix="b/") or plain_old):
                 files.add(chosen)
             plain_old = None
     _flush()

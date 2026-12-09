@@ -91,6 +91,19 @@ class PrBudgetTests(unittest.TestCase):
         self.assertEqual(pr_budget.compute_diff_budget_metrics(raw_diff, diff_bytes=9999)[3], 9999)
         self.assertEqual(pr_budget.compute_diff_budget_metrics(""), (0, 0, 0, 0))
 
+    def test_rename_target_prefixes_and_filename_whitespace_stay_distinct(self) -> None:
+        ab_renames = (
+            "diff --git a/old1.py b/a/config.py\nsimilarity index 100%\nrename from old1.py\nrename to a/config.py\n"
+            "diff --git a/old2.py b/b/config.py\nsimilarity index 100%\nrename from old2.py\nrename to b/config.py\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(ab_renames)[:3], (0, 0, 2))
+
+        ws_files = (
+            "diff --git a/config.py b/config.py\n--- a/config.py\n+++ b/config.py\n@@ -1 +1 @@\n-x=1\n+x=2\n"
+            "diff --git a/config.py  b/config.py \n--- a/config.py \t\n+++ b/config.py \t\n@@ -1 +1 @@\n-y=1\n+y=2\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(ws_files)[:3], (2, 2, 2))
+
     def test_threshold_and_input_validation_rejects_invalid_values(self) -> None:
         for bad in (0, -1, True, False, 1.5, "600", None):
             for field_name in ("max_loc", "max_files", "max_diff_bytes"):
