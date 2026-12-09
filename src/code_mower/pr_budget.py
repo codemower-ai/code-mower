@@ -46,15 +46,17 @@ class PrBudgetReport:
     added_lines: int
     deleted_lines: int
     changed_files: int
-    diff_bytes: int
+    diff_bytes: int | None
     within_budget: bool
     breaches: tuple[str, ...] = ()
     recommendations: tuple[str, ...] = ()
     thresholds: PrBudgetThresholds = field(default_factory=PrBudgetThresholds)
 
     def __post_init__(self) -> None:
-        for name in ("changed_loc", "added_lines", "deleted_lines", "changed_files", "diff_bytes"):
+        for name in ("changed_loc", "added_lines", "deleted_lines", "changed_files"):
             _validate_int(getattr(self, name), name, minimum=0)
+        if self.diff_bytes is not None:
+            _validate_int(self.diff_bytes, "diff_bytes", minimum=0)
         if self.changed_loc != self.added_lines + self.deleted_lines:
             raise ValueError("changed_loc must equal added_lines + deleted_lines")
         if type(self.within_budget) is not bool:
@@ -68,7 +70,7 @@ class PrBudgetReport:
         expected_within = (
             self.changed_loc <= self.thresholds.max_loc
             and self.changed_files <= self.thresholds.max_files
-            and self.diff_bytes <= self.thresholds.max_diff_bytes
+            and (self.diff_bytes is None or self.diff_bytes <= self.thresholds.max_diff_bytes)
         )
         if self.within_budget != expected_within:
             raise ValueError("within_budget must match threshold evaluation")
@@ -79,7 +81,8 @@ class PrBudgetReport:
         return {
             "schema": PR_BUDGET_SCHEMA, "advisory": True,
             "changed_loc": self.changed_loc, "added_lines": self.added_lines, "deleted_lines": self.deleted_lines,
-            "changed_files": self.changed_files, "diff_bytes": self.diff_bytes, "within_budget": self.within_budget,
+            "changed_files": self.changed_files, "diff_bytes": self.diff_bytes,
+            "diff_bytes_evaluated": self.diff_bytes is not None, "within_budget": self.within_budget,
             "thresholds": self.thresholds.to_dict(), "breaches": list(self.breaches), "recommendations": list(self.recommendations),
         }
 
@@ -226,11 +229,12 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
 
 
 def evaluate_pr_budget(
-    *, added_lines: int, deleted_lines: int, changed_files: int, diff_bytes: int, thresholds: PrBudgetThresholds | None = None
+    *, added_lines: int, deleted_lines: int, changed_files: int, diff_bytes: int | None, thresholds: PrBudgetThresholds | None = None
 ) -> PrBudgetReport:
     """Evaluate PR diff metrics against advisory thresholds and emit stacked-PR guidance."""
     added, deleted = _validate_int(added_lines, "added_lines", minimum=0), _validate_int(deleted_lines, "deleted_lines", minimum=0)
-    files, nbytes = _validate_int(changed_files, "changed_files", minimum=0), _validate_int(diff_bytes, "diff_bytes", minimum=0)
+    files = _validate_int(changed_files, "changed_files", minimum=0)
+    nbytes = None if diff_bytes is None else _validate_int(diff_bytes, "diff_bytes", minimum=0)
     limits = PrBudgetThresholds() if thresholds is None else thresholds
     if not isinstance(limits, PrBudgetThresholds):
         raise TypeError("thresholds must be a PrBudgetThresholds instance")
@@ -246,7 +250,7 @@ def evaluate_pr_budget(
         recommendations.append(
             f"Slice changes vertically by subsystem or module to stay within <= {limits.max_files} files per PR and keep review scope focused."
         )
-    if nbytes > limits.max_diff_bytes:
+    if nbytes is not None and nbytes > limits.max_diff_bytes:
         breaches.append(f"diff size ({nbytes} bytes) exceeds advisory budget ({limits.max_diff_bytes} bytes)")
         recommendations.append(
             f"Keep each PR diff under {limits.max_diff_bytes} bytes by separating generated artifacts, fixtures, or large refactors into prerequisite stacked PRs."
@@ -262,11 +266,16 @@ def format_pr_budget_summary(report: PrBudgetReport) -> str:
     if not isinstance(report, PrBudgetReport):
         raise TypeError("report must be a PrBudgetReport instance")
     t = report.thresholds
+    bytes_part = (
+        f"{report.diff_bytes} bytes {'<=' if report.diff_bytes <= t.max_diff_bytes else '>'} {t.max_diff_bytes}"
+        if report.diff_bytes is not None
+        else "diff bytes not evaluated"
+    )
     lines = [
         f"PR budget (advisory): {'WITHIN BUDGET' if report.within_budget else 'EXCEEDED'} ("
         f"{report.changed_loc} LOC [+{report.added_lines}/-{report.deleted_lines}] {'<=' if report.changed_loc <= t.max_loc else '>'} {t.max_loc}, "
         f"{report.changed_files} file(s) {'<=' if report.changed_files <= t.max_files else '>'} {t.max_files}, "
-        f"{report.diff_bytes} bytes {'<=' if report.diff_bytes <= t.max_diff_bytes else '>'} {t.max_diff_bytes})"
+        f"{bytes_part})"
     ]
     if report.breaches:
         lines.extend(["Breaches:", *(f"  - {item}" for item in report.breaches)])

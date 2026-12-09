@@ -641,7 +641,7 @@ def evaluate_snapshot_pr_budget(
     thresholds: pr_budget.PrBudgetThresholds | None = None,
 ) -> pr_budget.PrBudgetReport | None:
     """Compute an advisory PR budget report from snapshot metadata (never blocks merge)."""
-    diff_bytes = snapshot.diff_bytes if type(snapshot.diff_bytes) is int and snapshot.diff_bytes >= 0 else 0
+    diff_bytes = snapshot.diff_bytes if type(snapshot.diff_bytes) is int and snapshot.diff_bytes >= 0 else None
     if (
         type(snapshot.additions) is int and snapshot.additions >= 0
         and type(snapshot.deletions) is int and snapshot.deletions >= 0
@@ -703,6 +703,21 @@ def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdic
     pr_list = ", ".join(f"#{v.pr_number}" for v in ordered)
     description = f"Shared HEAD ({pr_list}): #{primary.pr_number} {primary.description}"[:140]
     reasons = tuple(sorted({r for v in ordered for r in v.reasons} | {"shared_head_aggregated"}))
+    budget_entries = [(v.pr_number, v.pr_budget, v.pr_budget_summary) for v in ordered if v.pr_budget is not None]
+    agg_budget: dict[str, Any] | None = None
+    agg_summary: str | None = None
+    if budget_entries:
+        exceeded = [entry for entry in budget_entries if not entry[1].get("within_budget", True)]
+        agg_budget = {
+            "schema": pr_budget.PR_BUDGET_SCHEMA,
+            "advisory": True,
+            "within_budget": not exceeded,
+            "breaches": [f"PR #{pr_num}: {msg}" for pr_num, b, _ in exceeded for msg in (b.get("breaches") or ())],
+            "recommendations": list(dict.fromkeys(rec for _, b, _ in exceeded for rec in (b.get("recommendations") or ()))),
+            "by_pr": {str(pr_num): dict(b) for pr_num, b, _ in budget_entries},
+        }
+        summary_lines = [f"PR #{pr_num}: {summary}" for pr_num, _, summary in (exceeded or budget_entries) if summary]
+        agg_summary = "\n".join(summary_lines) if summary_lines else None
     return GateVerdict(
         repo=primary.repo,
         pr_number=ordered[0].pr_number,
@@ -712,8 +727,8 @@ def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdic
         context=primary.context,
         target_url=primary.target_url,
         reasons=reasons,
-        pr_budget=primary.pr_budget,
-        pr_budget_summary=primary.pr_budget_summary,
+        pr_budget=agg_budget,
+        pr_budget_summary=agg_summary,
     )
 
 

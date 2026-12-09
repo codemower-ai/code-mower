@@ -201,6 +201,13 @@ class PrBudgetTests(unittest.TestCase):
             pr_budget.PrBudgetReport(changed_loc=1, added_lines=1, deleted_lines=0, changed_files=1, diff_bytes=10, within_budget=True, breaches=("x",))
         with self.assertRaises(ValueError):
             pr_budget.PrBudgetReport(changed_loc=700, added_lines=700, deleted_lines=0, changed_files=1, diff_bytes=10, within_budget=True, breaches=())
+        with self.assertRaises(ValueError):
+            pr_budget.PrBudgetReport(changed_loc=700, added_lines=700, deleted_lines=0, changed_files=1, diff_bytes=None, within_budget=True, breaches=())
+        meta_only = pr_budget.evaluate_pr_budget(added_lines=10, deleted_lines=5, changed_files=2, diff_bytes=None)
+        self.assertTrue(meta_only.within_budget)
+        self.assertIsNone(meta_only.diff_bytes)
+        self.assertIs(meta_only.to_dict()["diff_bytes_evaluated"], False)
+        self.assertIn("diff bytes not evaluated", pr_budget.format_pr_budget_summary(meta_only))
         with self.assertRaises(TypeError):
             pr_budget.compute_diff_budget_metrics(123)  # type: ignore[arg-type]
 
@@ -321,12 +328,35 @@ class PrBudgetTests(unittest.TestCase):
         self.assertIsNotNone(verdict.pr_budget)
         assert verdict.pr_budget is not None
         self.assertIs(verdict.pr_budget["within_budget"], False)
+        self.assertIsNone(verdict.pr_budget["diff_bytes"])
+        self.assertIs(verdict.pr_budget["diff_bytes_evaluated"], False)
         self.assertEqual(verdict.pr_budget["changed_loc"], 700)
         self.assertIn("EXCEEDED", verdict.pr_budget_summary or "")
+        self.assertIn("diff bytes not evaluated", verdict.pr_budget_summary or "")
         self.assertIn("stacked PRs", verdict.pr_budget_summary or "")
         as_json = verdict.to_dict()
         self.assertEqual(as_json["state"], "success")
         self.assertIs(as_json["pr_budget"]["advisory"], True)
+
+        # Shared-HEAD aggregation preserves over-budget warning from secondary PR even when primary PR is small.
+        small_snap = gate_reconciler.PullRequestSnapshot(
+            repo="owner/repo", repo_id=1, pr_number=10, head_sha=head_sha, state="open", draft=False,
+            author="dev", labels=("builder:antigravity",), head_ref="feat/small", base_ref="release",
+            updated_at="2026-01-01T00:00:00Z",
+            changed_files=(gate_reconciler.ChangedFileMetadata(filename="src/core.py", status="modified", additions=5, deletions=2),),
+            check_runs=base_snap.check_runs, additions=5, deletions=2, changed_files_count=1,
+        )
+        small_verdict = gate_reconciler.default_metadata_gate_evaluator(small_snap, trusted_audit_app_slugs=("code-mower-app",))
+        self.assertIs(small_verdict.pr_budget["within_budget"], True)  # type: ignore[index]
+        agg = gate_reconciler.aggregate_shared_head_verdict([small_verdict, verdict])
+        self.assertEqual(agg.state, "success")
+        self.assertIsNotNone(agg.pr_budget)
+        assert agg.pr_budget is not None
+        self.assertIs(agg.pr_budget["within_budget"], False)
+        self.assertIn("10", agg.pr_budget["by_pr"])
+        self.assertIn("42", agg.pr_budget["by_pr"])
+        self.assertIn("PR #42", agg.pr_budget_summary or "")
+        self.assertIn("EXCEEDED", agg.pr_budget_summary or "")
 
 
 if __name__ == "__main__":

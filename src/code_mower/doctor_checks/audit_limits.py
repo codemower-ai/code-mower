@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import threading
@@ -11,13 +12,15 @@ from typing import Any, Mapping
 
 from code_mower import audit_limits as code_mower_audit_limits
 from code_mower import pr_budget as code_mower_pr_budget
-from code_mower import preflight as code_mower_preflight
 
 from .github_api import _github_api_list
 from .models import STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
 from .privacy import auth_probe_output_detail
 
 DEFAULT_PR_DIFF_SAMPLE_LIMIT = 20
+_DEFAULT_BASE_REF = "origin/main"
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_~.-]{0,199}$")
+_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SAFE_GIT_ARGS = (
     "-c", "core.hooksPath=/dev/null",
     "-c", "core.fsmonitor=false",
@@ -202,16 +205,22 @@ def check_recent_pr_diff_median(
 def check_local_pr_budget(
     repo_root: Path | str = ".",
     *,
-    base_ref: str = code_mower_preflight.DEFAULT_BASE_REF,
+    base_ref: str = _DEFAULT_BASE_REF,
     thresholds: code_mower_pr_budget.PrBudgetThresholds | None = None,
     timeout: int = 30,
 ) -> DoctorCheck:
     """Advisory local branch PR size check for `code-mower doctor --pr-budget`."""
     if thresholds is not None and not isinstance(thresholds, code_mower_pr_budget.PrBudgetThresholds):
         raise TypeError("thresholds must be a PrBudgetThresholds instance")
-    try:
-        safe_base = code_mower_preflight.validate_base_ref(base_ref)
-    except code_mower_preflight.PreflightError:
+    safe_base = base_ref.strip() if isinstance(base_ref, str) else ""
+    if (
+        not safe_base
+        or _SAFE_GIT_REF_RE.fullmatch(safe_base) is None
+        or ".." in safe_base
+        or "//" in safe_base
+        or safe_base.endswith("/")
+        or any(seg.startswith(".") or seg.endswith((".", ".lock")) for seg in safe_base.split("/"))
+    ):
         return DoctorCheck(name="runtime.pr_budget", status=STATUS_SKIP, message="PR budget check skipped: invalid base git ref")
     root = Path(repo_root).expanduser().resolve()
     if not root.is_dir():
@@ -232,7 +241,7 @@ def check_local_pr_budget(
     base_p = _git(toplevel, ("rev-parse", "--verify", "--end-of-options", f"{safe_base}^{{commit}}"))
     head_sha = head_p.stdout.decode("utf-8", errors="replace").strip().lower() if head_p and head_p.returncode == 0 else ""
     base_sha = base_p.stdout.decode("utf-8", errors="replace").strip().lower() if base_p and base_p.returncode == 0 else ""
-    if code_mower_preflight.HEX_SHA_RE.fullmatch(head_sha) is None or code_mower_preflight.HEX_SHA_RE.fullmatch(base_sha) is None:
+    if _HEX_SHA_RE.fullmatch(head_sha) is None or _HEX_SHA_RE.fullmatch(base_sha) is None:
         return DoctorCheck(name="runtime.pr_budget", status=STATUS_SKIP, message=f"PR budget check skipped: git ref '{safe_base}' or HEAD unavailable")
 
     diff_range = f"{base_sha}...{head_sha}"
