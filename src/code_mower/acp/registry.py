@@ -387,8 +387,15 @@ def _anchor_path(path: str | Path, label: str) -> Path:
     if not isinstance(raw, str) or not raw or "\x00" in raw or any(0xD800 <= ord(c) <= 0xDFFF for c in raw):
         raise AcpRegistryError(f"{label} must be a non-empty local filesystem path")
     return Path(os.path.abspath(raw))
+def _is_reparse_or_link(path: Path, st: os.stat_result) -> bool:
+    return (
+        stat.S_ISLNK(st.st_mode)
+        or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
+        or bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+        or bool(getattr(st, "st_reparse_tag", 0))
+    )
 def _assert_private(st: os.stat_result, path: Path, *, directory: bool = False) -> None:
-    if stat.S_ISLNK(st.st_mode) or not (stat.S_ISDIR(st.st_mode) if directory else (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)) or (_is_posix() and st.st_uid != os.getuid()):
+    if _is_reparse_or_link(path, st) or not (stat.S_ISDIR(st.st_mode) if directory else (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)) or (_is_posix() and st.st_uid != os.getuid()):
         raise AcpRegistryError(f"unsafe or unowned cache path: {path.name}")
 def _open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
     try:
@@ -407,10 +414,10 @@ def _validate_ancestors(parent: Path, trusted_root: Path | None = None) -> None:
                 st = os.lstat(cur)
             except FileNotFoundError:
                 return
-            if stat.S_ISLNK(st.st_mode):
-                if darwin_ok and sys.platform == "darwin" and len(cur.parts) == 2 and cur.parts[0] == "/" and cur.parts[1] in {"var", "tmp", "etc"} and os.readlink(cur) == f"private/{cur.parts[1]}":
+            if _is_reparse_or_link(cur, st):
+                if darwin_ok and sys.platform == "darwin" and stat.S_ISLNK(st.st_mode) and len(cur.parts) == 2 and cur.parts[0] == "/" and cur.parts[1] in {"var", "tmp", "etc"} and os.readlink(cur) == f"private/{cur.parts[1]}":
                     continue
-                raise AcpRegistryError(f"cache path traverses symlinked ancestor: {cur.name}")
+                raise AcpRegistryError(f"cache path traverses symlinked or reparse ancestor: {cur.name}")
             if not stat.S_ISDIR(st.st_mode):
                 raise AcpRegistryError(f"cache path traverses non-directory ancestor: {cur.name}")
             if uid is not None:
@@ -431,9 +438,11 @@ def _validate_ancestors(parent: Path, trusted_root: Path | None = None) -> None:
         st_r, rel = os.lstat(root), parent.relative_to(root)
     except (FileNotFoundError, ValueError) as exc:
         raise AcpRegistryError("trusted_root missing or cache path escapes trusted_root") from exc
-    if stat.S_ISLNK(st_r.st_mode) or not stat.S_ISDIR(st_r.st_mode):
+    if _is_reparse_or_link(root, st_r) or not stat.S_ISDIR(st_r.st_mode):
         raise AcpRegistryError("trusted_root must be a real directory")
     _walk(root, rel.parts, False, True)
+    if not Path(os.path.realpath(parent)).is_relative_to(Path(os.path.realpath(root))):
+        raise AcpRegistryError("resolved cache parent escapes trusted_root")
 def _ensure_secure_parent(parent: Path, trusted_root: Path | None = None) -> tuple[Path, ...]:
     _validate_ancestors(parent, trusted_root)
     missing, cur = [], parent
@@ -443,7 +452,7 @@ def _ensure_secure_parent(parent: Path, trusted_root: Path | None = None) -> tup
         missing.append(cur)
         cur = cur.parent
     st = os.lstat(cur)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    if _is_reparse_or_link(cur, st) or not stat.S_ISDIR(st.st_mode):
         raise AcpRegistryError("cache parent ancestor must be a real directory")
     created: list[Path] = []
     posix = _is_posix()
@@ -477,8 +486,11 @@ def save_cached_registry(cache_path: str | Path, raw_bytes: bytes | bytearray, *
     if len(payload) > cap:
         raise AcpRegistryError(f"canonical registry payload exceeds max_bytes limit ({cap})")
     dest = _anchor_path(cache_path, "cache_path")
-    created = _ensure_secure_parent(dest.parent, None if trusted_root is None else _anchor_path(trusted_root, "trusted_root"))
+    root = None if trusted_root is None else _anchor_path(trusted_root, "trusted_root")
+    created = _ensure_secure_parent(dest.parent, root)
     _check_dest(dest)
+    if root is not None and not Path(os.path.realpath(dest)).is_relative_to(Path(os.path.realpath(root))):
+        raise AcpRegistryError("resolved cache target escapes trusted_root")
     tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
     fd = _open_nofollow(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -509,7 +521,8 @@ def save_cached_registry(cache_path: str | Path, raw_bytes: bytes | bytearray, *
 def load_cached_registry(cache_path: str | Path, *, trusted_root: str | Path | None = None, max_bytes: int = DEFAULT_MAX_REGISTRY_BYTES) -> RegistryLoadResult:
     """Load a bounded offline ACP registry cache without any network calls."""
     cap, path = _req_max_bytes(max_bytes), _anchor_path(cache_path, "cache_path")
-    _validate_ancestors(path.parent, None if trusted_root is None else _anchor_path(trusted_root, "trusted_root"))
+    root = None if trusted_root is None else _anchor_path(trusted_root, "trusted_root")
+    _validate_ancestors(path.parent, root)
     posix = _is_posix()
     try:
         st_p = os.lstat(path.parent)
@@ -517,6 +530,8 @@ def load_cached_registry(cache_path: str | Path, *, trusted_root: str | Path | N
         if posix and (stat.S_IMODE(st_p.st_mode) & 0o077):
             raise AcpRegistryError("cache parent directory must be private (0700)")
         _assert_private(os.lstat(path), path)
+        if root is not None and not Path(os.path.realpath(path)).is_relative_to(Path(os.path.realpath(root))):
+            raise AcpRegistryError("resolved cache target escapes trusted_root")
         fd = _open_nofollow(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return RegistryLoadResult(status="unavailable_offline", error="registry cache not found", cache_path=path)

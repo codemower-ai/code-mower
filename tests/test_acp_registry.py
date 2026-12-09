@@ -173,6 +173,22 @@ class AcpRegistryTests(unittest.TestCase):
                     load_cached_registry(win_sym, trusted_root=win_root)
                 with self.assertRaises(AcpRegistryError):
                     save_cached_registry(win_sym, _index_bytes(), trusted_root=win_root)
+                junc_dir = win_root / "junc"
+                junc_dir.mkdir(mode=0o700)
+                with mock.patch("code_mower.acp.registry.os.path.isjunction", create=True, side_effect=lambda p: Path(p) == junc_dir):
+                    with self.assertRaises(AcpRegistryError):
+                        save_cached_registry(junc_dir / "registry.json", _index_bytes(), trusted_root=win_root)
+                    with self.assertRaises(AcpRegistryError):
+                        load_cached_registry(junc_dir / "registry.json", trusted_root=win_root)
+                class _ReparseStat:
+                    def __init__(self, st: os.stat_result, is_reparse: bool) -> None:
+                        self.st_mode, self.st_nlink, self.st_uid, self.st_size = st.st_mode, st.st_nlink, st.st_uid, st.st_size
+                        self.st_file_attributes = 0x0400 if is_reparse else 0
+                with mock.patch("code_mower.acp.registry.os.lstat", side_effect=lambda p: _ReparseStat(_win_stat(real_lstat, p), Path(p) == junc_dir)):
+                    with self.assertRaises(AcpRegistryError):
+                        save_cached_registry(junc_dir / "registry.json", _index_bytes(), trusted_root=win_root)
+                    with self.assertRaises(AcpRegistryError):
+                        load_cached_registry(junc_dir / "registry.json", trusted_root=win_root)
 
     def test_lock_materialization_and_drift_detection(self) -> None:
         idx = parse_registry_index(_index_bytes(_entry(), _entry(agent_id="nodig", sha256=None)))
