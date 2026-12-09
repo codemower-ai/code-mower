@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import unittest
 from pathlib import Path
+from unittest import mock
 
 from code_mower import decisions, trailer_comment_labeler
 from code_mower.audit_labeler_lib import GitHubToken, IssueCommentPaginationLimitExceeded
@@ -621,17 +624,16 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
     assert decision.add_label == "codex-audit-blocked"
     assert reason == "label blocked"
 
-    # 5. Newer audit requeue ('needs' or newer stale-head verdict) is preserved.
+    # 5. Newer current-head (or SHA-less) audit requeue ('needs') is preserved, while
+    #    stale non-current-head comments posted after a valid current-head verdict are
+    #    ignored just like in the normal label-update path.
     for requeue_body in (
         f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n"
         "HEAD_CHANGED_DURING_REVIEW: reviewed stale head\n"
         "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->",
-        "## Codex audit\nHead SHA: `1111111111111111111111111111111111111111`\n"
+        "## Codex audit\n"
         "HEAD_CHANGED_DURING_REVIEW: reviewed stale head\n"
         "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->",
-        "## Codex audit\nHead SHA: `1111111111111111111111111111111111111111`\n"
-        "Codex Audit: PASS\n"
-        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->",
     ):
         requeue_comment = {
             "id": 1004,
@@ -649,9 +651,35 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
         assert decision is None
         assert "requeue" in reason
 
-    # 5b. Attested stale-head workflow-bot audit result also preserves requeue.
-    from unittest import mock
+    for stale_body in (
+        "## Codex audit\nHead SHA: `1111111111111111111111111111111111111111`\n"
+        "HEAD_CHANGED_DURING_REVIEW: reviewed stale head\n"
+        "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->",
+        "## Codex audit\nHead SHA: `1111111111111111111111111111111111111111`\n"
+        "Codex Audit: PASS\n"
+        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->",
+    ):
+        stale_comment = {
+            "id": 1004,
+            "created_at": "2026-12-06T00:02:00Z",
+            "user": {"login": "codex-audit-bot"},
+            "body": stale_body,
+        }
+        decision, reason = resolve_label_decision(
+            _event("repo-owner", decision_body, action="created", comment_id=1002),
+            current_head_sha=HEAD_SHA,
+            config=config,
+            issue_comments=[audit_comment, decision_comment, stale_comment],
+            decision_authorities=("repo-owner",),
+        )
+        assert decision is not None
+        assert decision.add_label == "codex-audit-done"
+        assert "codex-audit-blocked" in decision.remove_labels
+        assert reason == "label done"
 
+    # 5b. Stale-head workflow-bot audit result posted after a valid current-head verdict
+    #     is skipped without attestation so decision reconciliation resolves the blocker,
+    #     and without a current-head verdict reconciliation still skips cleanly.
     from code_mower import trailer_comment_labeler as labeler_mod
 
     monkeypatch.setenv("CODEX_BOT_AUTHORS", "github-actions[bot]")
@@ -681,9 +709,22 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
             issue_comments=[audit_comment, decision_comment, stale_bot_comment],
             decision_authorities=("repo-owner",),
         )
+    assert decision is not None
+    assert decision.add_label == "codex-audit-done"
+    assert reason == "label done"
+    assert attested_heads == []
+
+    with mock.patch.object(labeler_mod, "github_actions_comment_attested", side_effect=_fake_attested):
+        decision, reason = labeler_mod.resolve_label_decision(
+            _event("repo-owner", decision_body, action="created", comment_id=1002),
+            current_head_sha=HEAD_SHA,
+            config=bot_config,
+            issue_comments=[decision_comment, stale_bot_comment],
+            decision_authorities=("repo-owner",),
+        )
     assert decision is None
-    assert "requeue" in reason
-    assert stale_bot_sha in attested_heads
+    assert "no current-head terminal audit comment" in reason
+    assert attested_heads == []
     monkeypatch.delenv("CODEX_BOT_AUTHORS", raising=False)
 
     # 5c. Explicitly pending needs-audit label on unchanged head is preserved.
@@ -720,8 +761,6 @@ def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeyp
 
     # 5d. Bounded snapshot retry catches lagging GitHub comment history on decision events
     #     without resurrecting comments that remain absent across all attempts.
-    from unittest import mock
-
     from code_mower import trailer_comment_labeler as labeler_mod
 
     created_event = _event("repo-owner", decision_body, action="created", comment_id=1002)
@@ -1166,3 +1205,118 @@ def test_main_uses_fresh_attestation_cache_during_final_reconciliation(monkeypat
     # detecting the newer blocked verdict and aborting the stale label mutation.
     assert run_fetches.count("20002") == 2
     assert applied == []
+
+
+class TestStaleDecisionReconciliation(unittest.TestCase):
+    def test_decision_resolves_current_head_blocker_despite_later_stale_audit_comment(self) -> None:
+        stale_sha = "1111111111111111111111111111111111111111"
+        finding_id = decisions.stable_finding_id("codex", "Sample blocker", "src/app.py")
+        marker = decisions.render_audit_findings_marker(
+            lane="codex",
+            findings=[
+                {
+                    "finding_id": finding_id,
+                    "severity": "P2",
+                    "title": "Sample blocker",
+                    "file": "src/app.py",
+                    "line": 10,
+                }
+            ],
+            complete=True,
+        )
+        current_blocked = {
+            "id": 2001,
+            "created_at": "2026-12-09T00:00:00Z",
+            "user": {"login": "codex-audit-bot"},
+            "body": (
+                f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n{marker}\n"
+                "<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->"
+            ),
+        }
+        decision_body = decisions.render_decision_comment(
+            decisions.DecisionRecord(
+                id="OWNER-2",
+                scope="finding",
+                resolves="",
+                finding_id=finding_id,
+                by="owner",
+                ref="#1193",
+            ),
+            note="accepted",
+        )
+        decision_comment = {
+            "id": 2003,
+            "created_at": "2026-12-09T00:02:00Z",
+            "user": {"login": "repo-owner"},
+            "body": decision_body,
+        }
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CODEX_BOT_AUTHORS", None)
+            config = load_lane_config("codex")
+
+            for stale_body in (
+                f"## Codex audit\nHead SHA: `{stale_sha}`\n"
+                "Codex Audit: PASS\n"
+                "<!-- CODEX_AUDIT_STATE: codex-audit-done -->",
+                f"## Codex audit\nHead SHA: `{stale_sha}`\n"
+                "HEAD_CHANGED_DURING_REVIEW: reviewed stale head\n"
+                "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->",
+            ):
+                stale_comment = {
+                    "id": 2002,
+                    "created_at": "2026-12-09T00:01:00Z",
+                    "user": {"login": "codex-audit-bot"},
+                    "body": stale_body,
+                }
+                # Normal label-update path ignores the stale comment because a valid
+                # current-head verdict already exists.
+                stale_decision, stale_reason = resolve_label_decision(
+                    _event("codex-audit-bot", stale_body, action="created", comment_id=2002),
+                    current_head_sha=HEAD_SHA,
+                    config=config,
+                    issue_comments=[current_blocked, stale_comment],
+                    decision_authorities=("repo-owner",),
+                )
+                self.assertIsNone(stale_decision)
+                self.assertEqual(stale_reason, "newer current-head audit verdict already exists")
+
+                # Decision reconciliation applies the exact same stale-verdict precedence
+                # and resolves the current-head blocker instead of treating the stale
+                # comment as a requeue.
+                decision, reason = resolve_label_decision(
+                    _event("repo-owner", decision_body, action="created", comment_id=2003),
+                    current_head_sha=HEAD_SHA,
+                    config=config,
+                    issue_comments=[current_blocked, stale_comment, decision_comment],
+                    decision_authorities=("repo-owner",),
+                    current_labels=("codex-audit-blocked",),
+                )
+                self.assertIsNotNone(decision)
+                assert decision is not None
+                self.assertEqual(decision.add_label, "codex-audit-done")
+                self.assertEqual(decision.remove_labels, ("needs-codex-audit", "codex-audit-blocked"))
+                self.assertEqual(decision.reviewed_sha, HEAD_SHA)
+                self.assertEqual(reason, "label done")
+
+            # A genuine current-head requeue posted after the blocker still preserves needs-audit.
+            current_requeue = {
+                "id": 2002,
+                "created_at": "2026-12-09T00:01:00Z",
+                "user": {"login": "codex-audit-bot"},
+                "body": (
+                    f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n"
+                    "HEAD_CHANGED_DURING_REVIEW: reviewed stale head\n"
+                    "<!-- CODEX_AUDIT_STATE: needs-codex-audit -->"
+                ),
+            }
+            requeue_decision, requeue_reason = resolve_label_decision(
+                _event("repo-owner", decision_body, action="created", comment_id=2003),
+                current_head_sha=HEAD_SHA,
+                config=config,
+                issue_comments=[current_blocked, current_requeue, decision_comment],
+                decision_authorities=("repo-owner",),
+                current_labels=("codex-audit-blocked",),
+            )
+            self.assertIsNone(requeue_decision)
+            self.assertIn("requeue", requeue_reason)
