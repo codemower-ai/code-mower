@@ -49,6 +49,41 @@ class CalibrationBenchmarkTests(unittest.TestCase):
         )
         self.assertEqual(boundary.vendors[0].true_positives, 1)
 
+    def test_max_cardinality_bipartite_matching_and_line_zero_unknown_location(self) -> None:
+        # Codex regression 1: greedy picks (d@10, f@15) and leaves d@20 unmatched; max-cardinality matches BOTH.
+        pair_case = BenchmarkCase(
+            "case-bipartite",
+            "Two nearby defects",
+            (
+                DefectGroundTruth("case-bipartite", "deadlock", "src/a.py", 10, 10, "P1", "First defect"),
+                DefectGroundTruth("case-bipartite", "snapshot_race", "src/a.py", 20, 20, "P1", "Second defect"),
+            ),
+            False,
+        )
+        vm_bi = evaluate_calibration_benchmark(
+            (pair_case,),
+            [VendorRunInput("codex", "case-bipartite", "BLOCKED", [_f("src/a.py", 15, "P1", "Mid"), _f("src/a.py", 5, "P1", "Low")])],
+            line_tolerance=5,
+        ).vendors[0]
+        self.assertEqual((vm_bi.true_positives, vm_bi.false_negatives, vm_bi.false_positives), (2, 0, 0))
+
+        # Codex regression 2: line=0 finding is accepted on ReviewerFinding but never matches near-top defects (line 2).
+        near_top_case = BenchmarkCase(
+            "case-line-zero",
+            "Top-of-file and mid-file defects",
+            (
+                DefectGroundTruth("case-line-zero", "bundle_leak", "src/top.py", 2, 2, "P0", "Near top defect"),
+                DefectGroundTruth("case-line-zero", "deadlock", "src/top.py", 40, 42, "P1", "Mid file defect"),
+            ),
+            False,
+        )
+        vm_zero = evaluate_calibration_benchmark(
+            (near_top_case,),
+            [VendorRunInput("claude", "case-line-zero", "BLOCKED", [_f("src/top.py", 0, "P0", "Unknown line"), _f("src/top.py", 41, "P1", "Matched mid")])],
+            line_tolerance=5,
+        ).vendors[0]
+        self.assertEqual((vm_zero.true_positives, vm_zero.false_negatives, vm_zero.false_positives, vm_zero.blocking_false_positives), (1, 1, 1, 1))
+
     def test_per_vendor_metrics_severity_calibration_fpr_and_wilson_bounds(self) -> None:
         cases = default_seeded_benchmark_cases()
         d0, d1, d2 = cases[0].defects[0], cases[1].defects[0], cases[2].defects[0]
@@ -144,7 +179,7 @@ class CalibrationBenchmarkTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 DefectGroundTruth(*bad_gt)  # type: ignore[arg-type]
-        for bad_f in ((d0.file_path, False, "P0", "Bool"), (d0.file_path, -3, "P0", "Neg"), (d0.file_path, 0, "P0", "Zero"), (d0.file_path, 10, "P9", "Bad")):
+        for bad_f in ((d0.file_path, False, "P0", "Bool"), (d0.file_path, -3, "P0", "Neg"), (d0.file_path, 10, "P9", "Bad")):
             with self.assertRaises(ValueError):
                 ReviewerFinding(*bad_f)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):

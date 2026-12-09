@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 import json
@@ -172,7 +173,7 @@ class ReviewerFinding:
     finding_id: str | None = None
 
     def __post_init__(self) -> None:
-        _set(self, file=normalize_relative_path(self.file, "finding.file"), line=_require_int(self.line, "finding.line"),
+        _set(self, file=normalize_relative_path(self.file, "finding.file"), line=_require_int(self.line, "finding.line", min_value=0),
              severity=_norm_enum(self.severity, "finding.severity", VALID_SEVERITIES), title=_require_clean_text(self.title, "finding.title"),
              finding_id=None if self.finding_id is None else _require_id(self.finding_id, "finding.finding_id"))
 
@@ -269,18 +270,64 @@ def default_seeded_benchmark_cases() -> tuple[BenchmarkCase, ...]:
 
 
 def _match_case(defects: tuple[DefectGroundTruth, ...], findings: tuple[ReviewerFinding, ...], tol: int) -> tuple[dict[int, int], list[int]]:
-    candidates = sorted(
-        (max(0, d.line_start - f.line, f.line - d.line_end), abs(SEVERITY_RANK[f.severity] - SEVERITY_RANK[d.expected_severity]), d_idx, f_idx)
-        for d_idx, d in enumerate(defects) for f_idx, f in enumerate(findings)
-        if f.file == d.file_path and (d.line_start - tol) <= f.line <= (d.line_end + tol)
-    )
+    """Exact maximum-cardinality min-cost bipartite matching (distance, severity error, indices)."""
+    nd, nf = len(defects), len(findings)
+    if not nd or not nf:
+        return {}, list(range(nf))
+    src, sink, zero = 0, nd + nf + 1, (0, 0, 0, 0)
+    adj: list[list[list[Any]]] = [[] for _ in range(sink + 1)]
+
+    def add_edge(u: int, v: int, cost: tuple[int, int, int, int]) -> None:
+        adj[u].append([v, len(adj[v]), 1, cost])
+        adj[v].append([u, len(adj[u]) - 1, 0, (-cost[0], -cost[1], -cost[2], -cost[3])])
+
+    for d_idx, d in enumerate(defects):
+        add_edge(src, 1 + d_idx, zero)
+        low, high, exp_rank = d.line_start - tol, d.line_end + tol, SEVERITY_RANK[d.expected_severity]
+        for f_idx, f in enumerate(findings):
+            if f.line > 0 and f.file == d.file_path and low <= f.line <= high:
+                dist = max(0, d.line_start - f.line, f.line - d.line_end)
+                add_edge(1 + d_idx, 1 + nd + f_idx, (dist, abs(SEVERITY_RANK[f.severity] - exp_rank), f_idx, d_idx))
+    for f_idx in range(nf):
+        add_edge(1 + nd + f_idx, sink, zero)
+
+    while True:
+        best: list[tuple[int, int, int, int] | None] = [None] * (sink + 1)
+        prev_u, prev_e, in_q, q = [-1] * (sink + 1), [-1] * (sink + 1), [False] * (sink + 1), deque([src])
+        best[src], in_q[src] = zero, True
+        while q:
+            u = q.popleft()
+            in_q[u], bu = False, best[u]
+            if bu is None:
+                continue
+            for ei, (v, _, cap, c) in enumerate(adj[u]):
+                if cap <= 0:
+                    continue
+                cand = (bu[0] + c[0], bu[1] + c[1], bu[2] + c[2], bu[3] + c[3])
+                if best[v] is None or cand < best[v]:
+                    best[v], prev_u[v], prev_e[v] = cand, u, ei
+                    if not in_q[v]:
+                        in_q[v] = True
+                        q.append(v)
+        if best[sink] is None:
+            break
+        cur = sink
+        while cur != src:
+            u, ei = prev_u[cur], prev_e[cur]
+            edge = adj[u][ei]
+            edge[2] -= 1
+            adj[cur][edge[1]][2] += 1
+            cur = u
+
     matched_d: dict[int, int] = {}
     matched_f: set[int] = set()
-    for _, _, d_idx, f_idx in candidates:
-        if d_idx not in matched_d and f_idx not in matched_f:
-            matched_d[d_idx] = f_idx
-            matched_f.add(f_idx)
-    return matched_d, [i for i in range(len(findings)) if i not in matched_f]
+    for d_idx in range(nd):
+        for v, _, cap, _ in adj[1 + d_idx]:
+            if 1 + nd <= v < sink and cap == 0:
+                matched_d[d_idx] = v - (1 + nd)
+                matched_f.add(v - (1 + nd))
+                break
+    return matched_d, [i for i in range(nf) if i not in matched_f]
 
 
 def evaluate_calibration_benchmark(
