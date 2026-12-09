@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import subprocess
 
 from ..audit_labeler_lib import lineage_admission, lineage_decision, lineage_snapshot, lineage_identity, lineage_authorities
-from ..builder_lineage import Authorities, ContractError, History
+from ..builder_lineage import Authorities, ContractError, History, MAX_COMMIT_MESSAGES
 from .. import config as repository_config
 from ..decisions import decision_authorities_from_env
 from ..review_authority import resolve_repository_config
@@ -34,17 +35,44 @@ def trusted_policy(checkout, base_sha, *, extra_authorities=()):
     return config, identity, authority
 
 
+def _git_commit_messages(checkout, base_sha: str, head_sha: str) -> tuple[str, ...]:
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", base_sha) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
+        raise ContractError("Exact 40-hex base and head SHAs required for commit trailer lookup")
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(checkout), "log", "-z", "--format=%B",
+             f"--max-count={MAX_COMMIT_MESSAGES + 1}", f"{base_sha}..{head_sha}"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+        )
+        raw = proc.stdout.decode("utf-8") if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        raise ContractError("PR commit history unreadable from trusted checkout") from exc
+    if raw is None:
+        raise ContractError("PR commit history unreadable from trusted checkout")
+    parts = raw.split("\x00")[:-1] if raw.endswith("\x00") else (raw.split("\x00") if raw else [])
+    if len(parts) > MAX_COMMIT_MESSAGES:
+        raise ContractError("PR commit count exceeds bounded trailer inspection limit")
+    return tuple(parts)
+
+
 def acquire(repo, number, payload, *, checkout, base_sha, fetch_comments,
-            reviewer=None, reviewer_accounts=(), extra_authorities=(), private_store=None):
+            reviewer=None, reviewer_accounts=(), extra_authorities=(),
+            private_store=None, commit_messages=None):
     _, identity, authorities = trusted_policy(checkout, base_sha,
                                               extra_authorities=extra_authorities)
     if reviewer is not None:
         identity = identity.with_reviewer_floor(reviewer, reviewer_accounts)
     target, author, labels = lineage_snapshot(repo, number, payload)
     history = History(fetch_comments())
+    messages = (
+        _git_commit_messages(checkout, base_sha, target.head_sha)
+        if commit_messages is None
+        else commit_messages
+    )
     private = () if private_store is None else private_store.read(target)["episodes"]
     bound, decision = lineage_decision(target, identity, authorities, history,
-                                     author=author, labels=labels, private=private)
+                                     author=author, labels=labels, private=private,
+                                     commit_messages=messages)
     if reviewer is not None:
         lineage_admission(decision, reviewer)
     return bound, decision

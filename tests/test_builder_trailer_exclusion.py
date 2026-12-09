@@ -1,0 +1,153 @@
+"""Focused tests for PR-side CODE_MOWER_BUILDER commit trailer author-exclusion (#1206)."""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+from code_mower import preflight
+from code_mower.audit_labeler_lib import lineage_commit_messages, lineage_identity
+from code_mower.builder_lineage import (
+    Chain, ContractError, Identity, MAX_COMMIT_MESSAGES, Target,
+    admit, commit_builder_lanes, extract_commit_builder_trailers, resolve, resolve_identity_only,
+)
+from code_mower.provider_runners.lineage import acquire
+from lineage_consumer_fixtures import HEAD, REPO, complete_pr, git, pinned_repo, policy
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class BuilderTrailerExclusionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.identity = lineage_identity(policy())
+
+    def test_non_prefix_branch_trailers_exclude_same_vendor_and_admit_cross_vendor(self) -> None:
+        for branch, msg, excluded, admitted in (
+            ("iter/fix-1", "Fix bug\n\nCODE_MOWER_BUILDER:claude", "claude", "codex"),
+            ("feat/demo", "Add feature\r\n\r\ncode_mower_builder: codex-cli", "codex", "claude"),
+        ):
+            dec = resolve(Chain.from_arrivals(Target(REPO, 42, branch, HEAD), []),
+                          self.identity, "human", [], commit_messages=[msg])
+            self.assertEqual((dec.status, dec.current_writer), ("ready", excluded))
+            self.assertFalse(admit(dec, excluded))
+            self.assertTrue(admit(dec, admitted))
+
+    def test_aliases_human_prose_disabled_identity_and_preflight_parity(self) -> None:
+        for token, expected in (
+            ("claude-code", {"claude"}), ("claude_code", {"claude"}), ("anthropic", {"claude"}),
+            ("openai", {"codex"}), ("cursor", {"cursor"}), ("gemini", {"gemini"}),
+            ("devin", {"devin"}), ("antigravity", {"antigravity"}), ("grok-bot", {"grok-bot"}),
+            ("human", set()),
+        ):
+            msg = f"Subject\n\nCODE_MOWER_BUILDER:{token}"
+            self.assertEqual(commit_builder_lanes([msg]), frozenset(expected))
+            self.assertEqual(preflight._extract_commit_builder_trailers(msg), list(extract_commit_builder_trailers(msg)))
+
+        prose = "Subject\n\nThis paragraph mentions CODE_MOWER_BUILDER:claude:\nCODE_MOWER_BUILDER:claude"
+        self.assertEqual(extract_commit_builder_trailers(prose), ())
+        body_and_trailer = "Subject\n\nBody:\nCODE_MOWER_BUILDER:claude\n\nCODE_MOWER_BUILDER:\n  codex"
+        self.assertEqual(commit_builder_lanes([body_and_trailer]), frozenset({"codex"}))
+        self.assertEqual(preflight._extract_commit_builder_trailers(body_and_trailer), ["codex"])
+
+        dec = resolve_identity_only(Identity({"enabled": False}), "human", [], "iter/x",
+                                    commit_messages=["S\n\nCODE_MOWER_BUILDER:claude"])
+        self.assertEqual((dec.status, dec.contributors), ("ready", ()))
+
+    def test_conflicting_malformed_and_unbounded_trailers_fail_closed(self) -> None:
+        chain = Chain.from_arrivals(Target(REPO, 42, "iter/multi", HEAD), [])
+        for labels, messages in (
+            ([], ["C1\n\nCODE_MOWER_BUILDER:claude", "C2\n\nCODE_MOWER_BUILDER:codex"]),
+            ([], ["C1\n\nCODE_MOWER_BUILDER: codex,\n  claude"]),
+            (["builder:codex"], ["C1\n\nCODE_MOWER_BUILDER:claude"]),
+        ):
+            dec = resolve(chain, self.identity, "human", labels, commit_messages=messages)
+            self.assertEqual((dec.status, dec.reason), ("conflict", "identity_branch_conflict"))
+            self.assertFalse(admit(dec, "claude") or admit(dec, "codex"))
+
+        for bad in (["S\n\nCODE_MOWER_BUILDER: !!!"], ["S\n\nCODE_MOWER_BUILDER:"],
+                    ["S\n\nCODE_MOWER_BUILDER: claude, "], "not-a-list", ["ok"] * (MAX_COMMIT_MESSAGES + 1)):
+            with self.assertRaises(ContractError):
+                resolve(chain, self.identity, "human", [], commit_messages=bad)
+
+    def test_acquire_reads_git_commit_trailers_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = pinned_repo(repo, policy())
+            git(repo, "checkout", "-qb", "iter/test")
+            (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+            git(repo, "add", "a.txt")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Iter change\n\nCODE_MOWER_BUILDER:claude")
+            head = git(repo, "rev-parse", "HEAD")
+            pr = complete_pr(branch="iter/test", head=head, labels=[])
+            with self.assertRaises(ContractError):
+                acquire(REPO, 42, pr, checkout=repo, base_sha=base, fetch_comments=lambda: [], reviewer="claude")
+            _, decision = acquire(REPO, 42, pr, checkout=repo, base_sha=base, fetch_comments=lambda: [], reviewer="codex")
+            self.assertEqual((decision.status, decision.contributors), ("ready", ("claude",)))
+            with self.assertRaises(ContractError):
+                acquire(REPO, 42, complete_pr(branch="iter/test", head="f" * 40, labels=[]),
+                        checkout=repo, base_sha=base, fetch_comments=lambda: [], reviewer="codex")
+
+    def test_lineage_commit_messages_pagination_and_gate_workflow(self) -> None:
+        pages = {1: [{"sha": HEAD, "commit": {"message": "Work\n\nCODE_MOWER_BUILDER:claude"}}]}
+        self.assertEqual(lineage_commit_messages(lambda p, _s: pages.get(p, []), expected_count=1, expected_head_sha=HEAD),
+                         ("Work\n\nCODE_MOWER_BUILDER:claude",))
+        for kwargs in ({"expected_count": 251}, {"expected_count": 2, "expected_head_sha": HEAD},
+                       {"expected_count": 1, "expected_head_sha": "c" * 40}):
+            with self.assertRaises(ContractError):
+                lineage_commit_messages(lambda p, _s: pages.get(p, []), **kwargs)
+
+        lanes = [{"id": lane, "author_lane": lane, "done": f"{lane}-audit-done",
+                  "blocked": f"{lane}-audit-blocked", "bot_authors": f"{lane}-audit-bot"}
+                 for lane in ("codex", "claude")]
+        codex_pass = {"user": {"login": "codex-audit-bot"},
+                      "body": f"Head SHA: `{HEAD}`\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"}
+        marker = 'python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<\'PY\'\n'
+        for source in (ROOT / ".github/workflows/code-mower-gate.yml",
+                       ROOT / "src/code_mower/templates/workflows/code-mower-gate.yml.j2"):
+            script = textwrap.dedent(source.read_text(encoding="utf-8").split(marker, 1)[1].split("\n          PY", 1)[0])
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                pr = complete_pr(branch="iter/fix-1", labels=["codex-audit-done"])
+                paths = []
+                for name, data in (("labels", pr["labels"]), ("comments", [[codex_pass]]),
+                                   ("events", []), ("pr", pr), ("runs", [])):
+                    p = tmp_path / f"{name}.json"
+                    p.write_text(json.dumps(data), encoding="utf-8")
+                    paths.append(str(p))
+                base_env = os.environ | {
+                    "PYTHONPATH": str(ROOT / "src"),
+                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps(self.identity.to_mapping()),
+                    "CODE_MOWER_GATE_LANES_JSON": json.dumps(lanes), "CODE_MOWER_DECISION_AUTHORITIES": "",
+                    "HEAD_SHA": HEAD, "PR_NUMBER": "42", "GITHUB_REPOSITORY": REPO,
+                    "CODE_MOWER_OWNER_LOGIN": "", "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "",
+                    "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "",
+                }
+                for commits_payload, extra, expected_state, expected_text in (
+                    (["Fix\n\nCODE_MOWER_BUILDER:claude"], {}, "success", "passed"),
+                    (["C1\n\nCODE_MOWER_BUILDER:claude", "C2\n\nCODE_MOWER_BUILDER:codex"], {}, "failure", "identity_branch_conflict"),
+                    ({"code": "bounded_commit_messages", "message": "PR commits truncated"}, {}, "failure", "PR commits truncated"),
+                    (None, {"GITHUB_ACTIONS": "true"}, "failure", "missing"),
+                ):
+                    env = dict(base_env) | extra
+                    if commits_payload is not None:
+                        cpath = tmp_path / "commits.json"
+                        cpath.write_text(json.dumps(commits_payload), encoding="utf-8")
+                        env["COMMITS_FILE"] = str(cpath)
+                    else:
+                        env.pop("COMMITS_FILE", None)
+                    res = subprocess.run([sys.executable, "-c", script, *paths], env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    out = {k: shlex.split(v)[0] for line in res.stdout.splitlines() if "=" in line for k, v in (line.split("=", 1),) if v}
+                    self.assertEqual(out["gate_state"], expected_state, out)
+                    self.assertIn(expected_text, out["gate_description"])
+
+
+if __name__ == "__main__":
+    unittest.main()

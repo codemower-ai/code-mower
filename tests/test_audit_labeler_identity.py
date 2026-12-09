@@ -147,6 +147,7 @@ class ExactHeadLabelTransition(unittest.TestCase):
                 redirect_stdout(stdout),
                 patch.object(trailer, "fetch_pull_request", return_value=pull_request),
                 patch.object(trailer, "fetch_issue_comments", **history),
+                patch.object(trailer, "fetch_pr_commit_messages", return_value=()),
                 patch.object(trailer, "apply_label_decision") as apply,
             ):
                 self.assertEqual(trailer.main(["--lane", "claude"]), 0)

@@ -213,8 +213,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             tmp_path = Path(tmp)
             repo = tmp_path / "repo"
             repo.mkdir()
-            pinned_repo(repo)
-            head_sha = "a" * 40
+            head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}
             pr_payload = complete_pr(pr_payload)
             placeholder = cap.parse_structured_claude_verdict(
@@ -312,8 +311,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             tmp_path = Path(tmp)
             repo = tmp_path / "repo"
             repo.mkdir()
-            pinned_repo(repo)
-            head_sha = "b" * 40
+            head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}
             pr_payload = complete_pr(pr_payload)
             clean = cap.parse_structured_claude_verdict(
@@ -388,8 +386,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             tmp_path = Path(tmp)
             repo = tmp_path / "repo"
             repo.mkdir()
-            pinned_repo(repo)
-            head_sha = "c" * 40
+            head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}
             pr_payload = complete_pr(pr_payload)
             placeholder = cap.parse_structured_claude_verdict(
@@ -477,8 +474,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             tmp_path = Path(tmp)
             repo = tmp_path / "repo"
             repo.mkdir()
-            pinned_repo(repo)
-            head_sha = "d" * 40
+            head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}
             pr_payload = complete_pr(pr_payload)
             diff_context = cap.DiffContext(
@@ -555,8 +551,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             tmp_path = Path(tmp)
             repo = tmp_path / "repo"
             repo.mkdir()
-            pinned_repo(repo)
-            head_sha = "e" * 40
+            head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/large"}, "title": "Fix"}
             pr_payload = complete_pr(pr_payload)
             clean = cap.parse_structured_claude_verdict(
@@ -631,8 +626,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             tmp_path = Path(tmp)
             repo = tmp_path / "repo"
             repo.mkdir()
-            pinned_repo(repo)
-            head_sha = "f" * 40
+            head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/huge"}, "title": "Fix"}
             pr_payload = complete_pr(pr_payload)
             diff_context = cap.DiffContext(

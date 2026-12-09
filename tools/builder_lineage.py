@@ -19,6 +19,7 @@ import re
 
 MAX_EPISODES = 32
 MAX_RAW_ARRIVALS = 560
+MAX_COMMIT_MESSAGES = 250
 LINEAGE_SCHEMA = "code_mower.builderLineage.v1"
 LINEAGE_MARKER = "CODE_MOWER_BUILDER_LINEAGE"
 LINEAGE_CONTROL_PREFIX = f"<!-- {LINEAGE_MARKER}"
@@ -28,6 +29,24 @@ HANDOFF_WRITER_STATES = frozenset({"terminated", "completed", "cancelled"})
 # because the only writer it can name is the lane that opened the pull request.
 CREATION_WRITER_STATES = HANDOFF_WRITER_STATES
 FIRST_EPISODE_KINDS = frozenset({"handoff", "creation"})
+_TRAILER_KEY_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\s*:.*$")
+_TRAILER_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\s*:\s*\S.*$")
+_BUILDER_TRAILER_RE = re.compile(r"^CODE_MOWER_BUILDER\s*:\s*(.*?)\s*$", re.IGNORECASE)
+_BUILDER_TRAILER_ALIASES: dict[str, str | None] = {
+    alias: lane for lane, aliases in (
+        ("codex", ("codex", "codex-cli", "codex-audit", "openai", "openai-codex", "gpt", "chatgpt")),
+        ("claude", ("claude", "claude-code", "claude-cli", "claude-audit", "claude-review", "anthropic")),
+        ("cursor", ("cursor", "cursor-agent", "cursor-cloud-agent", "cursor-bugbot", "cursor-grok-bot")),
+        ("antigravity", ("antigravity", "agy", "antigravity-cli", "antigravity-audit", "google")),
+        ("gemini", ("gemini", "gemini-cli", "gemini-audit", "google-gemini")),
+        ("devin", ("devin", "devin-cli", "devin-cloud", "devin-api-v3", "devin-audit", "cognition")),
+        ("grok-bot", ("grok", "grok-build", "grok-bot", "xai")),
+        ("muse", ("muse", "muse-cli", "muse-audit")),
+        ("hermes", ("hermes", "hermes-cli", "hermes-audit")),
+        ("gitar", ("gitar",)),
+        (None, ("human", "operator")),
+    ) for alias in aliases
+}
 
 
 class ContractError(ValueError):
@@ -480,7 +499,79 @@ def _decision(target: Target | None, contributors: Iterable[str], writer: str | 
     return decision
 
 
-def _signals(identity: Identity, author: object, labels: object, branch: object) -> tuple[set, str | None]:
+def extract_commit_builder_trailers(commit_message: str) -> tuple[str, ...]:
+    """Extract `CODE_MOWER_BUILDER:` values strictly from a commit's final trailer paragraph."""
+    if not isinstance(commit_message, str):
+        raise ContractError("commit message must be text")
+    paragraphs, current = [], []
+    for raw_line in commit_message.replace("\r\n", "\n").splitlines():
+        if raw_line.strip():
+            current.append(raw_line)
+        elif current:
+            paragraphs.append(current)
+            current = []
+    if current:
+        paragraphs.append(current)
+    if len(paragraphs) < 2:
+        return ()
+    unfolded: list[str] = []
+    for line in paragraphs[-1]:
+        if line[:1] in {" ", "\t"} and line.strip():
+            if not unfolded:
+                return ()
+            unfolded[-1] = f"{unfolded[-1]} {line.strip()}"
+        elif _TRAILER_KEY_LINE_RE.match(line):
+            unfolded.append(line.strip())
+        else:
+            return ()
+    values: list[str] = []
+    for entry in unfolded:
+        if (match := _BUILDER_TRAILER_RE.match(entry)) is not None:
+            values.append(match.group(1))
+        elif not _TRAILER_LINE_RE.match(entry):
+            return ()
+    return tuple(values)
+
+
+def normalize_builder_trailer_token(raw: object) -> str | None:
+    """Normalize one `CODE_MOWER_BUILDER` token to a canonical lane (or None for human)."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ContractError("empty CODE_MOWER_BUILDER commit trailer")
+    token = re.sub(r"[\s_]+", "-", raw.strip().lower())
+    if token not in _BUILDER_TRAILER_ALIASES:
+        raise ContractError("invalid CODE_MOWER_BUILDER commit trailer")
+    return _BUILDER_TRAILER_ALIASES[token]
+
+
+def _commit_messages(value: object) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ContractError("commit_messages must be an iterable of strings")
+    try:
+        iterator = iter(value)
+    except TypeError as exc:
+        raise ContractError("commit_messages must be an iterable of strings") from exc
+    messages: list[str] = []
+    for item in iterator:
+        if len(messages) >= MAX_COMMIT_MESSAGES or not isinstance(item, str):
+            raise ContractError("invalid commit_messages item or budget exceeded")
+        messages.append(item)
+    return tuple(messages)
+
+
+def commit_builder_lanes(commit_messages: Iterable[str]) -> frozenset[str]:
+    """Return canonical AI builder lanes declared by `CODE_MOWER_BUILDER:` commit trailers."""
+    lanes: set[str] = set()
+    for message in _commit_messages(commit_messages):
+        for raw_value in extract_commit_builder_trailers(message):
+            parts = [part.strip() for part in raw_value.split(",")]
+            if not parts or any(not part for part in parts):
+                raise ContractError("empty CODE_MOWER_BUILDER commit trailer")
+            lanes.update(lane for part in parts if (lane := normalize_builder_trailer_token(part)) is not None)
+    return frozenset(lanes)
+
+
+def _signals(identity: Identity, author: object, labels: object, branch: object,
+             *, commit_messages: Iterable[str] = ()) -> tuple[set, str | None]:
     if not isinstance(identity, Identity):
         raise ContractError("resolution requires Identity")
     # Empty author explicitly means no known author; malformed types still fail.
@@ -489,12 +580,14 @@ def _signals(identity: Identity, author: object, labels: object, branch: object)
         raise ContractError("labels must be an explicit collection")
     label_keys = tuple(_text(label, "label") for label in labels)
     branch = _branch(branch)
+    messages = _commit_messages(commit_messages)
     if not identity.enabled:
         return set(), None
     label_map, author_map = dict(identity.labels), dict(identity.authors)
     lanes = {label_map[label] for label in label_keys if label in label_map}
     if account in author_map:
         lanes.add(author_map[account])
+    lanes.update(commit_builder_lanes(messages))
     prefixes = [(prefix, lane) for prefix, lane in identity.branch_prefixes
                 if branch.lower().startswith(prefix)] if identity.require_verified_lineage else []
     branch_lane = max(prefixes, key=lambda item: len(item[0]))[1] if prefixes else None
@@ -502,8 +595,10 @@ def _signals(identity: Identity, author: object, labels: object, branch: object)
 
 
 def _identity_decision(target: Target | None, identity: Identity, author: object,
-                       labels: object, branch: object) -> Lineage:
-    lanes, branch_lane = _signals(identity, author, labels, branch)
+                       labels: object, branch: object,
+                       *, commit_messages: Iterable[str] = ()) -> Lineage:
+    lanes, branch_lane = _signals(identity, author, labels, branch,
+                                  commit_messages=commit_messages)
     if branch_lane:
         lanes.add(branch_lane)
     if len(lanes) > 1:
@@ -513,18 +608,23 @@ def _identity_decision(target: Target | None, identity: Identity, author: object
     return _decision(target, lanes, writer, "ready", "identity_matched" if writer else "no_identity")
 
 
-def resolve_identity_only(identity: Identity, author: object, labels: object, branch: object) -> Lineage:
+def resolve_identity_only(identity: Identity, author: object, labels: object, branch: object,
+                          *, commit_messages: Iterable[str] = ()) -> Lineage:
     """Explicit identity-only control; accepts no Target, History or evidence."""
-    return _identity_decision(None, identity, author, labels, branch)
+    return _identity_decision(None, identity, author, labels, branch,
+                              commit_messages=commit_messages)
 
 
-def resolve(chain: Chain, identity: Identity, author: object, labels: object) -> Lineage:
+def resolve(chain: Chain, identity: Identity, author: object, labels: object,
+            *, commit_messages: Iterable[str] = ()) -> Lineage:
     """Resolve against the Chain's own exact Target; stale final heads wait."""
     if not isinstance(chain, Chain):
         raise ContractError("exact resolution requires a validated Chain")
     if not chain.episodes:
-        return _identity_decision(chain.target, identity, author, labels, chain.target.branch)
-    lanes, branch_lane = _signals(identity, author, labels, chain.target.branch)
+        return _identity_decision(chain.target, identity, author, labels, chain.target.branch,
+                                  commit_messages=commit_messages)
+    lanes, branch_lane = _signals(identity, author, labels, chain.target.branch,
+                                  commit_messages=commit_messages)
     contributors = {lane for e in chain.episodes for lane in (e.source_lane, e.destination_lane)}
     if branch_lane:
         lanes.add(branch_lane)

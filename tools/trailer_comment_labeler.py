@@ -29,6 +29,7 @@ if __package__ and __package__.startswith("code_mower"):
         lineage_from_environment,
         lineage_core,
         extract_reviewed_sha,
+        fetch_pr_commit_messages,
         fetch_pull_request,
         fetch_issue_comments,
         github_actions_comment_attested,
@@ -51,6 +52,7 @@ else:
         lineage_from_environment,
         lineage_core,
             extract_reviewed_sha,
+            fetch_pr_commit_messages,
             fetch_pull_request,
             fetch_issue_comments,
             github_actions_comment_attested,
@@ -72,6 +74,7 @@ else:
         lineage_from_environment,
         lineage_core,
             extract_reviewed_sha,
+            fetch_pr_commit_messages,
             fetch_pull_request,
             fetch_issue_comments,
             github_actions_comment_attested,
@@ -841,9 +844,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             tokens=tokens,
                             **attestation_cache.lookup_kwargs())
                     )
+                    commit_messages = fetch_pr_commit_messages(
+                        repo, issue_number, pr_payload=pr_current, tokens=tokens
+                    )
                     lineage = lineage_from_environment(repo, issue_number, pr_current,
                         lineage_core.History(issue_comments), reviewer=args.lane,
-                        accounts=tuple(config.default_authors if publication_attested else config.comment_authors()))
+                        accounts=tuple(config.default_authors if publication_attested else config.comment_authors()),
+                        commit_messages=commit_messages)
                 except (ValueError, KeyError, RuntimeError) as exc:
                     comment_history_complete = False
                     print(

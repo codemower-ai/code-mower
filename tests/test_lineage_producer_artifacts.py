@@ -20,11 +20,11 @@ from code_mower.audit_labeler_lib import lineage_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
-# #1020 stage 1 adds the initial issue-to-PR `creation` episode kind to the pure
-# contract, so both mirrors of that one file move together to the digest below.
-# The accepted #963 handoff/continuation semantics and their rendered marker
-# bytes are unchanged, and tests/test_lineage_creation.py asserts both.
-CORE_HASH = "645b7a0dbd92fd5ac9bec743ce19baa70104d8b4ee1f2c5db552bff4b9e1b4ca"
+# #1206 adds pure commit-trailer (`CODE_MOWER_BUILDER:<vendor>`) extraction and
+# monotonic contributor-lane resolution to the pure contract, so both mirrors of
+# that file move together to the digest below while preserving all prior #963 /
+# #1020 handoff, continuation, and creation semantics verbatim.
+CORE_HASH = "cd0e1949a3d5dd72c9302a786de44aa04769c6d4a7d305898f5c8bd26e4be1c8"
 ASSETS = ("workflows/builder-lineage-producer.yml.j2", "lanes/lineage-producer.sh")
 
 
