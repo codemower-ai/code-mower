@@ -454,16 +454,29 @@ class ReconciliationCheckpoint:
             raise
 
 
+_UNSET_LINE_COUNT: Any = object()
+
+
 @dataclass(frozen=True)
 class ChangedFileMetadata:
     """Strictly metadata-only PR changed-file entry (zero patch or file contents)."""
 
     filename: str
     status: str = "modified"
-    additions: int = 0
-    deletions: int = 0
+    additions: int = _UNSET_LINE_COUNT
+    deletions: int = _UNSET_LINE_COUNT
     previous_filename: str | None = None
-    has_line_counts: bool = True
+    has_line_counts: bool | None = None
+
+    def __post_init__(self) -> None:
+        add_omitted = self.additions is _UNSET_LINE_COUNT
+        del_omitted = self.deletions is _UNSET_LINE_COUNT
+        if add_omitted:
+            object.__setattr__(self, "additions", 0)
+        if del_omitted:
+            object.__setattr__(self, "deletions", 0)
+        if self.has_line_counts is None:
+            object.__setattr__(self, "has_line_counts", not (add_omitted or del_omitted))
 
 
 def _normalize_changed_file_entry(

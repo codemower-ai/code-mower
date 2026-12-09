@@ -90,7 +90,6 @@ ENV_TRUSTED_AUDIT_CREATORS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_CREATORS"
 ENV_OWNER_LOGINS = "CODE_MOWER_GITHUB_APP_OWNER_LOGINS"
 ENV_PR_BUDGET_MAX_LOC = "CODE_MOWER_PR_BUDGET_MAX_LOC"
 ENV_PR_BUDGET_MAX_FILES = "CODE_MOWER_PR_BUDGET_MAX_FILES"
-ENV_PR_BUDGET_MAX_DIFF_BYTES = "CODE_MOWER_PR_BUDGET_MAX_DIFF_BYTES"
 
 
 def resolve_pr_budget_thresholds(
@@ -98,7 +97,6 @@ def resolve_pr_budget_thresholds(
     env: Mapping[str, str],
     max_loc: int | None = None,
     max_files: int | None = None,
-    max_diff_bytes: int | None = None,
 ) -> pr_budget.PrBudgetThresholds | None:
     """Resolve optional advisory PR budget thresholds from CLI flags or env vars."""
 
@@ -115,13 +113,11 @@ def resolve_pr_budget_thresholds(
 
     loc = _pick(max_loc, ENV_PR_BUDGET_MAX_LOC)
     files = _pick(max_files, ENV_PR_BUDGET_MAX_FILES)
-    nbytes = _pick(max_diff_bytes, ENV_PR_BUDGET_MAX_DIFF_BYTES)
-    if loc is None and files is None and nbytes is None:
+    if loc is None and files is None:
         return None
     return pr_budget.PrBudgetThresholds(
         max_loc=pr_budget.DEFAULT_MAX_LOC if loc is None else loc,
         max_files=pr_budget.DEFAULT_MAX_FILES if files is None else files,
-        max_diff_bytes=pr_budget.DEFAULT_MAX_DIFF_BYTES if nbytes is None else nbytes,
     )
 
 
@@ -1446,12 +1442,6 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=f"Advisory PR budget max changed files (default: {pr_budget.DEFAULT_MAX_FILES}; env: {ENV_PR_BUDGET_MAX_FILES})",
     )
-    parser.add_argument(
-        "--max-diff-bytes",
-        type=int,
-        default=None,
-        help=f"Advisory PR budget max diff bytes (default: {pr_budget.DEFAULT_MAX_DIFF_BYTES}; env: {ENV_PR_BUDGET_MAX_DIFF_BYTES})",
-    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1594,7 +1584,6 @@ def _build_reconciler_from_args(
         env=source,
         max_loc=args.max_loc,
         max_files=args.max_files,
-        max_diff_bytes=args.max_diff_bytes,
     )
     return Reconciler(
         client,

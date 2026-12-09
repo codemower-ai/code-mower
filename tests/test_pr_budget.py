@@ -426,9 +426,24 @@ class PrBudgetTests(unittest.TestCase):
         self.assertEqual(built_verdict.state, "success")
         self.assertIsNone(built_verdict.pr_budget)
 
+        # Direct ChangedFileMetadata(filename=...) without counts sets has_line_counts=False; explicit 0/0 sets True.
+        omitted_entry = gate_reconciler.ChangedFileMetadata(filename="app.py")
+        explicit_zero = gate_reconciler.ChangedFileMetadata(filename="app.py", additions=0, deletions=0)
+        self.assertIs(omitted_entry.has_line_counts, False)
+        self.assertEqual((omitted_entry.additions, omitted_entry.deletions), (0, 0))
+        self.assertIs(explicit_zero.has_line_counts, True)
+        omitted_snap = gate_reconciler.PullRequestSnapshot(
+            repo="owner/repo", repo_id=1, pr_number=102, head_sha=head_sha, state="open", draft=False,
+            author="dev", labels=("builder:antigravity",), head_ref="feat/omitted", base_ref="main",
+            updated_at="2026-01-01T00:00:00Z", changed_files=(omitted_entry,), check_runs=base_snap.check_runs,
+        )
+        self.assertIsNone(
+            gate_reconciler.default_metadata_gate_evaluator(omitted_snap, trusted_audit_app_slugs=("code-mower-app",)).pr_budget
+        )
+
         # Custom budget_thresholds wire through Reconciler + github-app CLI env/flags and reconcile --once text output.
         custom_thresholds = gate_cli.resolve_pr_budget_thresholds(
-            env={"CODE_MOWER_PR_BUDGET_MAX_FILES": "2"}, max_loc=5, max_files=None, max_diff_bytes=None,
+            env={"CODE_MOWER_PR_BUDGET_MAX_FILES": "2"}, max_loc=5, max_files=None,
         )
         self.assertEqual(custom_thresholds, pr_budget.PrBudgetThresholds(max_loc=5, max_files=2))
         custom_reconciler = gate_reconciler.Reconciler(
