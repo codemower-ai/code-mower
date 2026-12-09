@@ -150,7 +150,8 @@ class ShadowOperatorTests(unittest.TestCase):
             with self.assertRaises(StoreValidationError):
                 ShadowOperator(store, lease_key="org/repo", owner_id="op-1", ttl_seconds=30.0, renewal_seconds=30.0)
             for kwargs in (
-                {"repo": "noslash"}, {"repo": "../evil"}, {"pr_number": True}, {"pr_number": 0},
+                {"repo": "noslash"}, {"repo": "../evil"}, {"repo": "org/" + "GHP_" + "A" * 30},
+                {"pr_number": True}, {"pr_number": 0},
                 {"head_sha": "abc"}, {"head_sha": "A" * 40}, {"gate_state": "merged"},
                 {"action_needed": "auto_merge"}, {"observed_at": True}, {"observed_at": math.nan},
                 {"observed_at": -1.0}, {"pending_lanes": "codex"}, {"pending_lanes": ("a", "a")},
@@ -159,6 +160,8 @@ class ShadowOperatorTests(unittest.TestCase):
                 with self.assertRaises(StoreValidationError):
                     _snap(**kwargs)  # type: ignore[arg-type]
             op = ShadowOperator(store, lease_key="org/repo", owner_id="op-1")
+            with self.assertRaises(StoreValidationError):
+                op.retire_pr("org/" + "GHP_" + "A" * 30, 1)
             with self.assertRaises(StoreValidationError):
                 op.tick_observe((_snap(1), _snap(1, gate_state="ready", action_needed="none")))
             self.assertIsNone(store.get_lease("org/repo"))

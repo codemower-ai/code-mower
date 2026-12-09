@@ -37,10 +37,8 @@ _LEASE_STATUS_MAP = {"active": "active", "in_renewal_gap": "renewal_gap", "expir
 
 def _req_repo(value: Any) -> str:
     raw = _req_str("repo", value)
-    if _SECRET_RE.search(raw):
-        raise StoreValidationError("repo must match 'owner/name' without secret material")
     repo = raw.strip().lower()
-    if not _REPO_RE.fullmatch(repo):
+    if _SECRET_RE.search(raw) or _SECRET_RE.search(repo) or not _REPO_RE.fullmatch(repo):
         raise StoreValidationError("repo must match 'owner/name' without secret material")
     owner, name = repo.split("/", 1)
     if owner in {".", ".."} or name in {".", ".."}:
