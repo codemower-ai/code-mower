@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 from typing import Any
 
 from code_mower import __version__
@@ -254,6 +255,7 @@ class ShadowOperator:
             seen_prs.add(pr_id)
             intent_payload, payload = item.to_intent_payload(), item.to_metadata()
             _serialize_metadata(payload)
+            _serialize_metadata({**payload, "retired": True, "retired_outcome": "cancelled", "retired_at": sys.float_info.max})
             _serialize_metadata(intent_payload)
             prepared.append((item, item.work_key, payload, intent_payload))
         lease = self._acquire_or_renew_lease()

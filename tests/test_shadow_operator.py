@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from code_mower import __version__
-from code_mower.operator_store import OperatorStore, StoreSchemaError, StoreValidationError
+from code_mower.operator_store import MAX_METADATA_BYTES, OperatorStore, StoreSchemaError, StoreValidationError, _serialize_metadata
 from code_mower.operator_store_ops import prune_terminal_records
 from code_mower.shadow_operator import (
     LIFECYCLE_VIEW_SCHEMA, ObservedPrSnapshot, ShadowOperator, build_operator_lifecycle_view,
@@ -285,6 +285,21 @@ class ShadowOperatorTests(unittest.TestCase):
             self.assertEqual((pruned.deleted_work_items, pruned.deleted_action_intents), (1, 1))
             self.assertIsNone(store.get_work_item("pr:owner/repo#1"))
             self.assertIsNotNone(store.get_work_item("pr:owner/repo#2"))
+
+    def test_reserves_metadata_headroom_for_retirement(self) -> None:
+        with OperatorStore(self.db_path, clock=lambda: 100.0) as store:
+            op = ShadowOperator(store, lease_key="org/repo", owner_id="op-1")
+            base_lanes = tuple(f"lane-{i:03d}-" + "x" * 100 for i in range(142)) + ("f" * 100,)
+            base_len = len(_serialize_metadata(_snap(3, pending_lanes=base_lanes, observed_at=100.0).to_metadata()).encode("utf-8"))
+            near_limit = _snap(3, pending_lanes=base_lanes + ("y" * (MAX_METADATA_BYTES - base_len - 10),), observed_at=100.0)
+            self.assertLessEqual(len(_serialize_metadata(near_limit.to_metadata()).encode("utf-8")), MAX_METADATA_BYTES)
+            with self.assertRaises(StoreValidationError):
+                op.tick_observe((near_limit,))
+            self.assertIsNone(store.get_lease("org/repo"))
+            self.assertIsNone(store.get_work_item(near_limit.work_key))
+            valid_boundary = _snap(3, pending_lanes=base_lanes + ("y" * (MAX_METADATA_BYTES - base_len - 72),), observed_at=100.0)
+            self.assertEqual(op.tick_observe((valid_boundary,)).items_recorded, 1)
+            self.assertTrue(op.retire_pr(valid_boundary.repo, valid_boundary.pr_number, outcome="cancelled"))
 
 
 if __name__ == "__main__":
