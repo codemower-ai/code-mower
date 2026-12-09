@@ -11,7 +11,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from code_mower import preflight
+from code_mower import lane_delivery, lane_status, preflight
 from code_mower.audit_labeler_lib import lineage_commit_messages, lineage_identity
 from code_mower.builder_lineage import (
     Chain, ContractError, Identity, MAX_COMMIT_MESSAGES, Target,
@@ -62,24 +62,31 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
 
         grok_cfg = policy()
         grok_cfg["builder_identity"]["labels"]["builder:grok-bot"] = "cursor"
+        grok_cfg["builder_identity"]["labels"]["builder:custom"] = "claude"
         grok_cfg["builder_identity"]["trailers"] = {
             "CODE_MOWER_BUILDER:grok-bot": "cursor",
-            "CODE_MOWER_BUILDER:custom-agent": "claude",
+            "CODE_MOWER_BUILDER:custom": "codex",
         }
         grok_id = lineage_identity(grok_cfg)
-        self.assertNotIn("trailers", grok_id.to_mapping())
+        self.assertEqual(dict(grok_id.labels)["builder:custom"], "claude")
+        self.assertEqual(dict(grok_id.trailers)["custom"], "codex")
+        self.assertEqual(dict(grok_id.trailers)["grok-bot"], "cursor")
         for labels, msg, expected_lane in (
             (["builder:grok-bot"], "Fix\n\nCODE_MOWER_BUILDER:grok", "cursor"),
             ([], "Fix\n\nCODE_MOWER_BUILDER:grok", "cursor"),
-            ([], "Fix\n\nCODE_MOWER_BUILDER:custom-agent", "claude"),
+            (["builder:custom"], "Plain commit", "claude"),
+            ([], "Fix\n\nCODE_MOWER_BUILDER:custom", "codex"),
         ):
             resolved = resolve(Chain.from_arrivals(Target(REPO, 42, "iter/grok", HEAD), []),
                                grok_id, "human", labels, commit_messages=[msg])
             self.assertEqual((resolved.status, resolved.contributors), ("ready", (expected_lane,)))
             self.assertFalse(admit(resolved, expected_lane))
-            self.assertTrue(admit(resolved, "codex"))
+        both = resolve(Chain.from_arrivals(Target(REPO, 42, "iter/grok", HEAD), []),
+                       grok_id, "human", ["builder:custom"], commit_messages=["Fix\n\nCODE_MOWER_BUILDER:custom"])
+        self.assertEqual((both.status, both.contributors), ("conflict", ("claude", "codex")))
+
         bad_cfg = policy()
-        bad_cfg["builder_identity"]["trailers"] = {"CODE_MOWER_BUILDER:codex": "claude"}
+        bad_cfg["builder_identity"]["trailers"] = {"CODE_MOWER_BUILDER:foo_bar": "claude", "CODE_MOWER_BUILDER:foo-bar": "codex"}
         with self.assertRaises(ContractError):
             lineage_identity(bad_cfg)
 
@@ -171,6 +178,72 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
                     out = {k: shlex.split(v)[0] for line in res.stdout.splitlines() if "=" in line for k, v in (line.split("=", 1),) if v}
                     self.assertEqual(out["gate_state"], expected_state, out)
                     self.assertIn(expected_text, out["gate_description"])
+
+    def test_lane_status_and_lane_delivery_agree_with_gate_on_trailer_pr(self) -> None:
+        import argparse
+        import base64
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from lineage_consumer_fixtures import BASE, policy_text
+        from test_controller import _config
+
+        cfg = _config()
+        cfg["builder_identity"] = policy()["builder_identity"]
+        cfg["decisions"] = policy()["decisions"]
+        commit_item = {"sha": HEAD, "commit": {"message": "Iter work\n\nCODE_MOWER_BUILDER:claude"}}
+
+        def gh_status(args):
+            if args[:2] == ["pr", "list"]:
+                return [{"number": 42, "headRefName": "iter/feature", "headRefOid": HEAD,
+                         "author": {"login": "human"}, "labels": [], "isDraft": False,
+                         "mergeStateStatus": "CLEAN", "statusCheckRollup": []}]
+            if args[:2] == ["run", "list"]:
+                return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return [commit_item]
+            return []
+
+        report = lane_status.collect_status(
+            repo=REPO, gh_json_runner=gh_status, lineage_config=cfg,
+            command_runner=lambda args: subprocess.CompletedProcess(args, 0, "", ""),
+        )
+        status_lin = report["remote"]["pull_requests"][0]["lineage"]
+        self.assertEqual((status_lin["status"], status_lin["current_writer"], status_lin["contributors"]),
+                         ("ready", "claude", ["claude"]))
+        self.assertEqual(status_lin["admitted_reviewers"], ["codex"])
+
+        pr_payload = complete_pr(branch="iter/feature", head=HEAD, labels=[]) | {"commits": 1}
+
+        class FakeIO:
+            def _json(self, endpoint):
+                if endpoint == f"repos/{REPO}/pulls/42":
+                    return pr_payload
+                if endpoint == f"repos/{REPO}/git/trees/{BASE}":
+                    return {"truncated": False, "tree": [{"path": "code-mower.yml", "type": "blob", "sha": "d" * 40}]}
+                if endpoint == f"repos/{REPO}/git/blobs/{'d' * 40}":
+                    return {"encoding": "base64", "content": base64.b64encode(policy_text(cfg).encode()).decode()}
+                if "/commits?" in endpoint:
+                    return [commit_item]
+                raise AssertionError(endpoint)
+
+            def history(self, _target):
+                from code_mower.builder_lineage import History
+                return History([])
+
+            def commit_messages(self, target, *, expected_count=None):
+                return lineage_commit_messages(
+                    lambda page, size: self._json(f"repos/{target.repo}/pulls/{target.pr_number}/commits?per_page={size}&page={page}"),
+                    expected_count=expected_count, expected_head_sha=target.head_sha,
+                )
+
+        stdout = io.StringIO()
+        with patch("code_mower.builder_lineage_producer.GitHub", return_value=FakeIO()), redirect_stdout(stdout):
+            rc = lane_delivery._lineage_owner_main(argparse.Namespace(repo=REPO, pr=42, lineage_store=None))
+        self.assertEqual(rc, 0)
+        owner_lin = json.loads(stdout.getvalue())
+        self.assertEqual((owner_lin["status"], owner_lin["current_writer"], owner_lin["contributors"]),
+                         ("ready", "claude", ["claude"]))
 
 
 if __name__ == "__main__":

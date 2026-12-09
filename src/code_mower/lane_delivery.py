@@ -1497,8 +1497,9 @@ def _handoff_main(args: argparse.Namespace) -> int:
         target, author, labels = lineage_snapshot(args.repo, int(args.target_pr.split('#')[1]), raw)
         _, identity, authority = remote_policy(io, target, raw['base']['sha'])
         selected = ProducerStore(args.lineage_store).read(target)
+        commit_messages = io.commit_messages(target, expected_count=raw.get("commits"))
         chain, decision = lineage_decision(target, identity, authority, io.history(target),
-            author=author, labels=labels, private=selected['episodes'])
+            author=author, labels=labels, private=selected['episodes'], commit_messages=commit_messages)
         ownership = Observation(chain, decision)
     handoff = validate_handoff(
         source_lane=args.source_lane,
@@ -2385,7 +2386,7 @@ def _start_lineage_round(args, *, io=None, runtime_observation=None):
     """One launcher lifetime owns registration, stopped delivery and publication."""
     from .audit_labeler_lib import lineage_decision
     from .builder_lineage_producer import GitHub, Observation, ProducerStore, Transport, exact_snapshot, publish
-    from .provider_runners.lineage import require_capabilities, trusted_policy
+    from .provider_runners.lineage import _git_commit_messages, require_capabilities, trusted_policy
     from . import lane_handoff, lane_runtime
     require_capabilities()
     if args.lineage_output is None:
@@ -2419,8 +2420,10 @@ def _start_lineage_round(args, *, io=None, runtime_observation=None):
     # A selected continuation or re-handoff must read the existing private record.
     previous = store.read(before.target) if store is not None and not args.lineage_create else None
     history = io.history(before.target)
+    before_commits = _git_commit_messages(checkout, args.lineage_base, before.target.head_sha)
     chain, decision = lineage_decision(before.target, identity, authorities, history,
-        author=before.author, labels=before.labels, private=previous["episodes"] if previous is not None else ())
+        author=before.author, labels=before.labels, private=previous["episodes"] if previous is not None else (),
+        commit_messages=before_commits)
     ownership = Observation(chain, decision) if previous is not None else None
     if decision.status != "ready":
         raise LaneDeliveryError("Lineage pre-launch " + decision.reason)
@@ -2454,15 +2457,18 @@ def _start_lineage_round(args, *, io=None, runtime_observation=None):
             delivery = lineage_continuation(observer, after.target, previous)
         else:
             delivery = None
+        after_commits = _git_commit_messages(checkout, args.lineage_base, after.target.head_sha)
         if delivery is not None:
             store.record(delivery, after.target, identity, authorities, io.history(after.target),
                 author=after.author, labels=after.labels, config=config,
-                runtime_observation=runtime_observation, create=args.lineage_create)
-            publication = publish(io, after.target, identity, authorities, store.read(after.target)['episodes'])
+                runtime_observation=runtime_observation, create=args.lineage_create,
+                commit_messages=after_commits)
+            publication = publish(io, after.target, identity, authorities, store.read(after.target)['episodes'],
+                commit_messages=after_commits)
             observation = publication.observation
         else:
             final_chain, final_decision = lineage_decision(after.target, identity, authorities, io.history(after.target),
-                author=after.author, labels=after.labels)
+                author=after.author, labels=after.labels, commit_messages=after_commits)
             observation = Observation(final_chain, final_decision)
         if args.lineage_output is None:
             raise LaneDeliveryError("Attribution output required")
@@ -2480,8 +2486,9 @@ def _lineage_owner_main(args):
     target, author, labels = lineage_snapshot(args.repo, args.pr, raw)
     _, identity, authority = remote_policy(io, target, raw['base']['sha'])
     private = ProducerStore(args.lineage_store).read(target)['episodes'] if args.lineage_store else ()
+    commit_messages = io.commit_messages(target, expected_count=raw.get("commits"))
     _, decision = lineage_decision(target, identity, authority, io.history(target),
-        author=author, labels=labels, private=private)
+        author=author, labels=labels, private=private, commit_messages=commit_messages)
     print(json.dumps(lineage_projection(decision)))
     return 0 if decision.status == 'ready' else 2
 

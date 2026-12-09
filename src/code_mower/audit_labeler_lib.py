@@ -108,16 +108,18 @@ def lineage_identity(config):
     trailers = raw.get("trailers", {})
     if not isinstance(trailers, dict):
         raise lineage_core.ContractError("Malformed identity mapping")
+    parsed_trailers: dict[str, Any] = {}
     for raw_key, lane in trailers.items():
         if not isinstance(raw_key, str) or (match := lineage_core._BUILDER_TRAILER_RE.match(raw_key.strip())) is None or not match.group(1):
             raise lineage_core.ContractError("Malformed builder trailer mapping")
         token = re.sub(r"[\s_]+", "-", match.group(1).strip().lower())
-        label_key = f"builder:{token}"
         target_lane = aliases.get(lane, lane) if isinstance(lane, str) else lane
-        previous = value["labels"].get(label_key)
+        previous = parsed_trailers.get(token)
         if previous is not None and previous != target_lane:
-            raise lineage_core.ContractError("Conflicting builder label and trailer mapping")
-        value["labels"][label_key] = target_lane
+            raise lineage_core.ContractError("Conflicting normalized trailers aliases")
+        parsed_trailers[token] = target_lane
+    if parsed_trailers:
+        value["trailers"] = parsed_trailers
     value["require_verified_lineage"] = bool(value["branch_prefixes"])
     return lineage_core.Identity(value)
 

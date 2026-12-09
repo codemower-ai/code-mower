@@ -58,7 +58,7 @@ class Observation:
     decision: object
 
 
-def observe(target, identity, authorities, history, private, *, author, labels):
+def observe(target, identity, authorities, history, private, *, author, labels, commit_messages=()):
     """Consume all raw arrivals in one budget, then resolve exactly once."""
     if not isinstance(target, Target) or not isinstance(identity, Identity):
         raise ProducerRefusal("Exact target and explicit identity policy required.")
@@ -67,7 +67,7 @@ def observe(target, identity, authorities, history, private, *, author, labels):
     if not isinstance(history, History):
         raise ProducerRefusal("Readable authenticated history required.")
     bound = Chain.from_arrivals(target, _arrivals(history, private, authorities))
-    decision = resolve(bound, identity, author, labels)
+    decision = resolve(bound, identity, author, labels, commit_messages=commit_messages)
     if decision.status != "ready":
         raise ProducerRefusal("Lineage is not ready: " + decision.reason)
     return Observation(bound, decision)
@@ -151,7 +151,7 @@ class Publication:
     labels_attempted: bool
 
 
-def publish(io, target, identity, authorities, private):
+def publish(io, target, identity, authorities, private, *, commit_messages=()):
     """Explicit POST -> public-only semantic readback -> fresh labels -> verification.
 
     A refusal after POST truthfully reports the partial effect. No retry occurs.
@@ -161,7 +161,8 @@ def publish(io, target, identity, authorities, private):
         initial = exact_snapshot(io, target)
         public = io.history(target)
         observation = observe(target, identity, authorities, public, private,
-                              author=initial.author, labels=initial.labels)
+                              author=initial.author, labels=initial.labels,
+                              commit_messages=commit_messages)
         expected = observation.chain.episodes
         body = render(observation.chain)  # Empty chains cannot be published.
         # Validate the plan before POST, including configured destination label.
@@ -282,7 +283,7 @@ class ProducerStore:
             return self._read(locked.read(), target)
 
     def record(self, delivery, target, identity, authorities, history, *, author, labels,
-               config, runtime_observation, create=False):
+               config, runtime_observation, create=False, commit_messages=()):
         if not isinstance(delivery, VerifiedDelivery):
             raise ProducerRefusal("Verified supervised delivery required.")
         require_producer(delivery.transport, config, runtime_observation)
@@ -303,7 +304,8 @@ class ProducerStore:
                 if raw["round_id"] == delivery.round_id and previous[-1] != delivery.episode.to_mapping():
                     raise ProducerRefusal("Conflicting replay of a supervised round.")
             observation = observe(target, identity, authorities, history,
-                                  chain(previous, (delivery.episode,)), author=author, labels=labels)
+                                  chain(previous, (delivery.episode,)), author=author, labels=labels,
+                                  commit_messages=commit_messages)
             episodes = [e.to_mapping() for e in observation.chain.episodes]
             updated = dict(schema="code_mower.lineageProducer.v1", repo=target.repo,
                            pr_number=target.pr_number, branch=target.branch, episodes=episodes,
@@ -358,6 +360,16 @@ class GitHub:
         return fetch_history(lambda page, size: self._json(
             f"repos/{target.repo}/issues/{target.pr_number}/comments?per_page={size}&page={page}",
             include_response_bytes=True))
+
+    def commit_messages(self, target, *, expected_count=None):
+        from .audit_labeler_lib import lineage_commit_messages
+        return lineage_commit_messages(
+            lambda page, size: self._json(
+                f"repos/{target.repo}/pulls/{target.pr_number}/commits?per_page={size}&page={page}"
+            ),
+            expected_count=expected_count,
+            expected_head_sha=target.head_sha,
+        )
 
     def pulls_for_branch(self, repo, branch):
         """Every PR ever opened from one same-repository branch, in one finite read.

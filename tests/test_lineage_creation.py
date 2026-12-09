@@ -840,7 +840,7 @@ class CreationLauncherTests(unittest.TestCase):
             with self.assertRaises(ProducerRefusal):
                 REAL_CHECKOUT(link, before.target)
             observer, _ = lane_delivery._start_lineage_round(
-                self.args(cwd=link, lineage_issue=None, lineage_branch=None, lineage_created=None,
+                self.args(cwd=link, lineage_base=head, lineage_issue=None, lineage_branch=None, lineage_created=None,
                           lineage_before=selection, lineage_store=None, lineage_create=True),
                 io=history, runtime_observation=lambda: "ready")
         self.assertEqual(observer.before, before.target)

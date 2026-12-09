@@ -212,12 +212,24 @@ class Episode:
         return {key: getattr(self, key) for key in sorted(_EPISODE_FIELDS)}
 
 
+def _trailer_token(value: object) -> str:
+    value = _text(value, "trailers")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", value):
+        raise ContractError("invalid trailer token")
+    return value
+
+
 def _aliases(value: object, section: str) -> tuple[tuple[str, str], ...]:
     if not isinstance(value, Mapping):
         raise ContractError(f"{section} must be a mapping")
     result = {}
     for key, lane in value.items():
-        key = _account(key) if section == "authors" else _text(key, section)
+        if section == "authors":
+            key = _account(key)
+        elif section == "trailers":
+            key = _trailer_token(key)
+        else:
+            key = _text(key, section)
         lane = _lane(lane)
         if key in result and result[key] != lane:
             raise ContractError(f"conflicting normalized {section} aliases")
@@ -237,17 +249,18 @@ class Identity:
     labels: tuple[tuple[str, str], ...]
     authors: tuple[tuple[str, str], ...]
     branch_prefixes: tuple[tuple[str, str], ...]
+    trailers: tuple[tuple[str, str], ...]
     require_verified_lineage: bool
 
     def __init__(self, value: object):
         value = _mapping(value, {"enabled", "labels", "authors", "branch_prefixes",
-                                 "require_verified_lineage"})
+                                 "trailers", "require_verified_lineage"})
         for key in ("enabled", "require_verified_lineage"):
             flag = value.get(key, False)
             if type(flag) is not bool:
                 raise ContractError(f"{key} must be boolean")
             object.__setattr__(self, key, flag)
-        for key in ("labels", "authors", "branch_prefixes"):
+        for key in ("labels", "authors", "branch_prefixes", "trailers"):
             object.__setattr__(self, key, _aliases(value.get(key, {}), key))
 
     @classmethod
@@ -259,9 +272,12 @@ class Identity:
         return cls(_json(value))
 
     def to_mapping(self) -> dict:
-        return dict(enabled=self.enabled, labels=dict(self.labels), authors=dict(self.authors),
+        data = dict(enabled=self.enabled, labels=dict(self.labels), authors=dict(self.authors),
                     branch_prefixes=dict(self.branch_prefixes),
                     require_verified_lineage=self.require_verified_lineage)
+        if self.trailers:
+            data["trailers"] = dict(self.trailers)
+        return data
 
     def with_reviewer_floor(self, reviewer: object, accounts: object) -> Identity:
         """Add explicit own-reviewer accounts and builder label; remapping rejects.
@@ -533,19 +549,19 @@ def extract_commit_builder_trailers(commit_message: str) -> tuple[str, ...]:
     return tuple(values)
 
 
-def normalize_builder_trailer_token(raw: object, *, label_map: Mapping[str, str] | None = None) -> str | None:
+def normalize_builder_trailer_token(raw: object, *, trailer_map: Mapping[str, str] | None = None) -> str | None:
     """Normalize one `CODE_MOWER_BUILDER` token to a canonical lane (or None for human)."""
     if not isinstance(raw, str) or not raw.strip():
         raise ContractError("empty CODE_MOWER_BUILDER commit trailer")
     token = re.sub(r"[\s_]+", "-", raw.strip().lower())
-    if label_map is not None and f"builder:{token}" in label_map:
-        return label_map[f"builder:{token}"]
+    if trailer_map is not None and token in trailer_map:
+        return trailer_map[token]
     if token not in _BUILDER_TRAILER_ALIASES:
         raise ContractError("invalid CODE_MOWER_BUILDER commit trailer")
     lane = _BUILDER_TRAILER_ALIASES[token]
-    if lane is None or label_map is None:
+    if lane is None or trailer_map is None:
         return lane
-    return label_map.get(f"builder:{lane}", lane)
+    return trailer_map.get(lane, lane)
 
 
 def _commit_messages(value: object) -> tuple[str, ...]:
@@ -563,7 +579,7 @@ def _commit_messages(value: object) -> tuple[str, ...]:
     return tuple(messages)
 
 
-def commit_builder_lanes(commit_messages: Iterable[str], *, label_map: Mapping[str, str] | None = None) -> frozenset[str]:
+def commit_builder_lanes(commit_messages: Iterable[str], *, trailer_map: Mapping[str, str] | None = None) -> frozenset[str]:
     """Return canonical AI builder lanes declared by `CODE_MOWER_BUILDER:` commit trailers."""
     lanes: set[str] = set()
     for message in _commit_messages(commit_messages):
@@ -573,7 +589,7 @@ def commit_builder_lanes(commit_messages: Iterable[str], *, label_map: Mapping[s
                 raise ContractError("empty CODE_MOWER_BUILDER commit trailer")
             lanes.update(
                 lane for part in parts
-                if (lane := normalize_builder_trailer_token(part, label_map=label_map)) is not None
+                if (lane := normalize_builder_trailer_token(part, trailer_map=trailer_map)) is not None
             )
     return frozenset(lanes)
 
@@ -591,11 +607,11 @@ def _signals(identity: Identity, author: object, labels: object, branch: object,
     messages = _commit_messages(commit_messages)
     if not identity.enabled:
         return set(), None
-    label_map, author_map = dict(identity.labels), dict(identity.authors)
+    label_map, author_map, trailer_map = dict(identity.labels), dict(identity.authors), dict(identity.trailers)
     lanes = {label_map[label] for label in label_keys if label in label_map}
     if account in author_map:
         lanes.add(author_map[account])
-    lanes.update(commit_builder_lanes(messages, label_map=label_map))
+    lanes.update(commit_builder_lanes(messages, trailer_map=trailer_map))
     prefixes = [(prefix, lane) for prefix, lane in identity.branch_prefixes
                 if branch.lower().startswith(prefix)] if identity.require_verified_lineage else []
     branch_lane = max(prefixes, key=lambda item: len(item[0]))[1] if prefixes else None

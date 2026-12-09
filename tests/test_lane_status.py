@@ -58,7 +58,7 @@ class LaneStatusTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -152,7 +152,7 @@ class LaneStatusTests(TestCase):
                         "url": "https://github.com/owner/repo/actions/runs/99",
                     }
                 ]
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -285,7 +285,7 @@ class LaneStatusTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -327,7 +327,7 @@ class LaneStatusTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -371,7 +371,7 @@ class LaneStatusTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -645,7 +645,7 @@ class LaneStatusTests(TestCase):
                 return []
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -935,7 +935,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -972,7 +972,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -1089,7 +1089,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -1334,7 +1334,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -1464,7 +1464,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -1597,6 +1597,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return [
                     {
@@ -1644,7 +1646,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -1682,7 +1684,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -1722,7 +1724,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and "/comments?" in args[1]:
+            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                 return []
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -1774,7 +1776,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                         return [raw_pr]
                     if args[:2] == ["run", "list"]:
                         return []
-                    if args[0] == "api" and "/comments?" in args[1]:
+                    if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                         return []
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -1896,7 +1898,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                             ]
                         if args[:2] == ["run", "list"]:
                             return []
-                        if args[0] == "api" and "/comments?" in args[1]:
+                        if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                             if history_available:
                                 return []
                             raise lane_status.LaneStatusUnavailable("history unavailable")
@@ -1949,7 +1951,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                         ]
                     if args[:2] == ["run", "list"]:
                         return []
-                    if args[0] == "api" and "/comments?" in args[1]:
+                    if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                         return []
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -2012,7 +2014,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                         ]
                     if args[:2] == ["run", "list"]:
                         return []
-                    if args[0] == "api" and "/comments?" in args[1]:
+                    if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
                         return []
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 

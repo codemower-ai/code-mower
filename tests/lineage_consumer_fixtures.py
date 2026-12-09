@@ -208,6 +208,7 @@ if sys.argv[1] == 'gh':
         raw = {'truncated': False, 'tree': [{'path': 'code-mower.yml', 'type': 'blob', 'sha': 'd'*40}]}
     elif '/git/blobs/' in endpoint:
         raw = {'encoding': 'base64', 'content': base64.b64encode(f['policy'].encode()).decode()}
+    elif '/commits?' in endpoint: raw = []
     elif '/pulls/' in endpoint:
         raw = p
     elif '/comments?' in endpoint: raw = []

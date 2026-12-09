@@ -34,7 +34,7 @@ ENV_LINE_RE = re.compile(
     re.MULTILINE,
 )
 IDENTITY_FIELDS = frozenset(
-    {"enabled", "labels", "authors", "branch_prefixes", "require_verified_lineage"}
+    {"enabled", "labels", "authors", "branch_prefixes", "trailers", "require_verified_lineage"}
 )
 # Every trusted consumer of the value: the gate plus both trailer labelers.
 TRUSTED_WORKFLOWS = (

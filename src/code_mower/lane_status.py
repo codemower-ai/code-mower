@@ -637,7 +637,14 @@ def _remote(
         if isinstance(pr, Mapping)
     ]
 
-    from .audit_labeler_lib import lineage_identity, lineage_decision, lineage_history, lineage_projection, lineage_authorities
+    from .audit_labeler_lib import (
+        lineage_authorities,
+        lineage_commit_messages,
+        lineage_decision,
+        lineage_history,
+        lineage_identity,
+        lineage_projection,
+    )
     from .builder_lineage import Target, ContractError, admit, lineage_control_comments
     from . import config as policy_config
     budget = 64  # Global history requests, including terminal probes; every listed PR stays visible.
@@ -692,6 +699,14 @@ def _remote(
             history = lineage_history(page)
             history_validated = True
 
+            def commit_page(number, size, target=target):
+                nonlocal budget
+                if budget <= 0:
+                    raise ContractError("Global lineage retrieval budget exhausted")
+                budget -= 1
+                return gh_json_runner(["api", f"repos/{target.repo}/pulls/{target.pr_number}/commits?per_page={size}&page={number}"])
+            commit_messages = lineage_commit_messages(commit_page, expected_head_sha=target.head_sha)
+
             for comment in history.comments:
                 if (comment.account in authority.accounts
                         and lineage_control_comments(comment.body)):
@@ -699,7 +714,7 @@ def _remote(
                     break
 
             chain, decision = lineage_decision(target, identity, authority, history,
-                author=author_login, labels=label_names)
+                author=author_login, labels=label_names, commit_messages=commit_messages)
             pr["lineage"] = lineage_projection(decision)
             pr["lineage"]["repo"] = target.repo
             pr["lineage"]["pr_number"] = target.pr_number

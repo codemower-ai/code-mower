@@ -24,7 +24,7 @@ BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
 # monotonic contributor-lane resolution to the pure contract, so both mirrors of
 # that file move together to the digest below while preserving all prior #963 /
 # #1020 handoff, continuation, and creation semantics verbatim.
-CORE_HASH = "4b19afc920a0b56f36f8705f1df258c57a24ef616c7d71fa4dfbb1731f981d88"
+CORE_HASH = "4545caed361baea367936fd10274be6eab68c9ea5d3f4455d5726adf72932ffd"
 ASSETS = ("workflows/builder-lineage-producer.yml.j2", "lanes/lineage-producer.sh")
 
 
