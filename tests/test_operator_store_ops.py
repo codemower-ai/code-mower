@@ -76,7 +76,7 @@ class OperatorStoreOpsTests(unittest.TestCase):
             la = store.acquire_lease("repo/a", "owner-a", ttl_seconds=400.0, renewal_seconds=200.0)
             lb = store.acquire_lease("repo/b", "owner-b", ttl_seconds=400.0, renewal_seconds=200.0)
             now[0] = 110.0
-            for wk, st in (("wa-old-done", "completed"), ("wa-old-cancel", "cancelled"), ("wa-old-active", "executing"), ("wa-done-uncertain", "completed"), ("wa-done-recent-ai", "completed")):
+            for wk, st in (("wa-old-done", "completed"), ("wa-old-cancel", "cancelled"), ("wa-old-active", "executing"), ("wa-done-uncertain", "completed"), ("wa-done-recent-ai", "completed"), ("wa-recent-done-old-ai", "executing")):
                 store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key=wk, state=st, payload_metadata={"w": wk})
             store.upsert_work_item_fenced("repo/b", "owner-b", lb.fencing_token, work_key="wb-old-done", state="completed", payload_metadata={"w": "b"})
             for ik, wk, settle in (
@@ -84,6 +84,7 @@ class OperatorStoreOpsTests(unittest.TestCase):
                 ("ia-settled-active", "wa-old-active", "succeeded"),
                 ("ia-settled-with-uncertain", "wa-done-uncertain", "succeeded"),
                 ("ia-uncertain", "wa-done-uncertain", None),
+                ("ia-old-on-recent-done", "wa-recent-done-old-ai", "succeeded"),
             ):
                 store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key=ik, work_key=wk, action_type="comment")
                 if settle:
@@ -92,6 +93,7 @@ class OperatorStoreOpsTests(unittest.TestCase):
             store.settle_action_intent_fenced("repo/b", "owner-b", lb.fencing_token, idempotency_key="ib-settled-old", status="failed")
             now[0] = 190.0
             store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="wa-new-done", state="failed", payload_metadata={"n": 6})
+            store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="wa-recent-done-old-ai", state="completed", payload_metadata={"n": 7})
             store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="ia-recent-settled", work_key="wa-done-recent-ai", action_type="comment")
             store.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="ia-recent-settled", status="succeeded")
             for bad in (True, False, -1.0, math.nan, math.inf, "10"):
@@ -101,12 +103,12 @@ class OperatorStoreOpsTests(unittest.TestCase):
             res = prune_terminal_records(store, la, older_than_seconds=50.0)
             self.assertEqual((res.lease_key, res.deleted_work_items, res.deleted_action_intents, res.cutoff), ("repo/a", 2, 1, 150.0))
             self.assertEqual((store.get_work_item("wa-old-done"), store.get_work_item("wa-old-cancel"), store.get_action_intent("ia-settled-old")), (None, None, None))
-            for kept in ("wa-old-active", "wa-done-uncertain", "wa-done-recent-ai", "wa-new-done", "wb-old-done"):
+            for kept in ("wa-old-active", "wa-done-uncertain", "wa-done-recent-ai", "wa-recent-done-old-ai", "wa-new-done", "wb-old-done"):
                 self.assertIsNotNone(store.get_work_item(kept))
-            for kept in ("ia-settled-active", "ia-settled-with-uncertain", "ia-uncertain", "ia-recent-settled", "ib-settled-old"):
+            for kept in ("ia-settled-active", "ia-settled-with-uncertain", "ia-uncertain", "ia-recent-settled", "ia-old-on-recent-done", "ib-settled-old"):
                 self.assertIsNotNone(store.get_action_intent(kept))
             purged = purge_lease_scope(store, la)
-            self.assertEqual((purged.lease_key, purged.deleted_work_items, purged.deleted_action_intents), ("repo/a", 4, 4))
+            self.assertEqual((purged.lease_key, purged.deleted_work_items, purged.deleted_action_intents), ("repo/a", 5, 5))
             self.assertEqual((store.get_work_item("wa-old-active"), store.get_action_intent("ia-uncertain"), store.get_lease("repo/a").fencing_token), (None, None, 1))
             self.assertTrue(store.get_work_item("wb-old-done") is not None and store.get_action_intent("ib-settled-old") is not None)
             now[0] = 300.0  # Renewal-gap [300, 500) and post-takeover stale token fail closed.
@@ -179,18 +181,26 @@ class OperatorStoreOpsTests(unittest.TestCase):
             r1 = rehearse_snapshot_rollback(store, self.root / "backups" / "snap1.db", trusted_root=self.root)
             self.assertEqual((r1.integrity_ok, r1.mutation_observed, r1.state_matches_pre_mutation, r1.restore_path, r1.pre_mutation_counts), (True, True, True, None, r1.restored_counts))
             self.assertGreater(r1.post_mutation_counts["work_items"], r1.pre_mutation_counts["work_items"])
+            # Live store is never mutated by rehearsal!
+            self.assertEqual(build_operator_store_projection(store)["work_items"]["total"], 1)
             self.assertFalse(any(p.name.startswith(".rollback-rehearsal-") for p in (self.root / "backups").iterdir()))
-            for bad_kw in ({"mutate_fn": lambda _s: None}, {"restore_path": self.db_path}):
-                with self.assertRaises(StoreValidationError):
-                    rehearse_snapshot_rollback(store, self.root / "backups" / "snap-bad.db", **bad_kw)
-            restored_target = self.root / "restored" / "rollback.db"
-            def custom_mut(s: OperatorStore) -> None:
+            with self.assertRaises(StoreValidationError):
+                rehearse_snapshot_rollback(store, self.root / "backups" / "snap-bad.db", restore_path=self.db_path)
+            # No-op mutate_fn on isolated copy reports mutation_observed=False even if live store mutates concurrently.
+            def live_concurrent_only(_isolated: OperatorStore) -> None:
                 now[0] += 1.0
-                s.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="w1", state="failed", payload_metadata={"attempt": 2})
-                s.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="idem-uncertain", status="failed")
+                store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="w-live-only", state="observed", payload_metadata={"live": True})
+            r_noop = rehearse_snapshot_rollback(store, self.root / "backups" / "snap-noop.db", mutate_fn=live_concurrent_only, trusted_root=self.root)
+            self.assertEqual((r_noop.integrity_ok, r_noop.mutation_observed, r_noop.state_matches_pre_mutation), (True, False, True))
+            restored_target = self.root / "restored" / "rollback.db"
+            def custom_mut(isolated: OperatorStore) -> None:
+                now[0] += 1.0
+                isolated.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="w1", state="failed", payload_metadata={"attempt": 2})
+                isolated.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="idem-uncertain", status="failed")
             r2 = rehearse_snapshot_rollback(store, self.root / "backups" / "snap2.db", mutate_fn=custom_mut, restore_path=restored_target, trusted_root=self.root)
-            self.assertEqual((r2.restore_path, r2.schema_version, r2.integrity_ok, r2.state_matches_pre_mutation), (restored_target, SCHEMA_VERSION, True, True))
+            self.assertEqual((r2.restore_path, r2.schema_version, r2.integrity_ok, r2.mutation_observed, r2.state_matches_pre_mutation), (restored_target, SCHEMA_VERSION, True, True, True))
             self.assertEqual(stat.S_IMODE(os.lstat(restored_target).st_mode), 0o600)
+            self.assertEqual(store.get_work_item("w1").state, "executing")  # Live store untouched by custom_mut.
             # Baseline captured directly from completed snapshot (no TOCTOU if store changes before backup_snapshot completes).
             orig_backup = store.backup_snapshot
             def racing_backup(dest, *, trusted_root=None):
@@ -199,7 +209,7 @@ class OperatorStoreOpsTests(unittest.TestCase):
                 return orig_backup(dest, trusted_root=trusted_root)
             with mock.patch.object(store, "backup_snapshot", side_effect=racing_backup):
                 r3 = rehearse_snapshot_rollback(store, self.root / "backups" / "snap3.db", trusted_root=self.root)
-            self.assertTrue(r3.integrity_ok and r3.state_matches_pre_mutation)
+            self.assertTrue(r3.integrity_ok and r3.mutation_observed and r3.state_matches_pre_mutation)
         # Forward schema upgrade failure + staged validation preserves existing valid destination DB on corrupt/empty/incompatible restore.
         upgraded, rolled_back = self.root / "upgraded" / "operator.db", self.root / "rolled-back" / "operator.db"
         restore_snapshot(self.root / "backups" / "snap2.db", upgraded, trusted_root=self.root)

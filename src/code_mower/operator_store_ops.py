@@ -165,18 +165,28 @@ def prune_terminal_records(store: OperatorStore, lease: LeaseRecord, *, older_th
         cutoff = ts - age
         if not math.isfinite(cutoff):
             raise StoreValidationError("retention cutoff must be finite")
-        cur_ai = conn.execute(
-            "DELETE FROM action_intents WHERE lease_key=? AND status IN ('succeeded','failed') AND updated_at<? "
-            "AND NOT EXISTS (SELECT 1 FROM work_items wi WHERE wi.lease_key=action_intents.lease_key AND wi.work_key=action_intents.work_key AND wi.state NOT IN ('completed','failed','cancelled')) "
-            "AND NOT EXISTS (SELECT 1 FROM action_intents u WHERE u.lease_key=action_intents.lease_key AND u.work_key=action_intents.work_key AND u.status NOT IN ('succeeded','failed'))",
+        eligible_works = [
+            r[0] for r in conn.execute(
+                "SELECT work_key FROM work_items WHERE lease_key=? AND state IN ('completed','failed','cancelled') AND updated_at<? "
+                "AND NOT EXISTS (SELECT 1 FROM action_intents ai WHERE ai.lease_key=work_items.lease_key "
+                "AND ai.work_key=work_items.work_key AND (ai.status NOT IN ('succeeded','failed') OR ai.updated_at>=?))",
+                (lkey, cutoff, cutoff),
+            )
+        ]
+        deleted_ai = conn.execute(
+            "DELETE FROM action_intents WHERE lease_key=? "
+            "AND NOT EXISTS (SELECT 1 FROM work_items wi WHERE wi.lease_key=action_intents.lease_key AND wi.work_key=action_intents.work_key) "
+            "AND NOT EXISTS (SELECT 1 FROM action_intents o WHERE o.lease_key=action_intents.lease_key "
+            "AND o.work_key=action_intents.work_key AND (o.status NOT IN ('succeeded','failed') OR o.updated_at>=?))",
             (lkey, cutoff),
-        )
-        cur_wi = conn.execute(
-            "DELETE FROM work_items WHERE lease_key=? AND state IN ('completed','failed','cancelled') AND updated_at<? "
-            "AND NOT EXISTS (SELECT 1 FROM action_intents ai WHERE ai.lease_key=work_items.lease_key AND ai.work_key=work_items.work_key)",
-            (lkey, cutoff),
-        )
-        return StoreDeletionResult(lkey, cur_wi.rowcount, cur_ai.rowcount, ts, cutoff=cutoff)
+        ).rowcount
+        deleted_wi = 0
+        for idx in range(0, len(eligible_works), 500):
+            batch = eligible_works[idx:idx + 500]
+            marks = ",".join("?" * len(batch))
+            deleted_ai += conn.execute(f"DELETE FROM action_intents WHERE lease_key=? AND work_key IN ({marks})", (lkey, *batch)).rowcount
+            deleted_wi += conn.execute(f"DELETE FROM work_items WHERE lease_key=? AND work_key IN ({marks})", (lkey, *batch)).rowcount
+        return StoreDeletionResult(lkey, deleted_wi, deleted_ai, ts, cutoff=cutoff)
 
 def purge_lease_scope(store: OperatorStore, lease: LeaseRecord) -> StoreDeletionResult:
     """Fenced deletion of all work items and action intents belonging strictly to ``lease.lease_key``."""
@@ -341,24 +351,25 @@ def rehearse_snapshot_rollback(
     pre_state = _verify_sqlite_file(snap, capture=True)
     if pre_state is None:
         raise StoreSchemaError("failed to capture snapshot baseline state")
-    (mutate_fn or _default_rehearsal_mutate)(store)
-    post_state = _capture_state(store)
-    if post_state == pre_state:
-        raise StoreValidationError("rehearsal mutation did not alter store state")
     ephemeral_dir: Path | None = None
     if target is None:
         ephemeral_dir = Path(tempfile.mkdtemp(prefix=".rollback-rehearsal-", dir=str(snap.parent)))
         os.chmod(ephemeral_dir, 0o700)
         target = ephemeral_dir / "restored.db"
     try:
+        staged = restore_snapshot(snap, target, active_store=store, trusted_root=root)
+        with OperatorStore(staged, clock=store._clock, trusted_root=root) as isolated:
+            (mutate_fn or _default_rehearsal_mutate)(isolated)
+            post_state = _capture_state(isolated)
+            isolated._conn_or_raise().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        mutation_observed = post_state != pre_state
         restored_file = restore_snapshot(snap, target, active_store=store, trusted_root=root)
-        with OperatorStore(restored_file, clock=store._clock, trusted_root=root) as restored:
-            integrity_ok, restored_state = restored.verify_integrity(), _capture_state(restored)
-        if restored_state != pre_state:
+        restored_state = _verify_sqlite_file(restored_file, capture=True)
+        if restored_state is None or restored_state != pre_state:
             raise StoreSchemaError("restored snapshot state diverged from pre-mutation snapshot")
         return RollbackRehearsalResult(
             backup_path=snap, restore_path=None if ephemeral_dir is not None else restored_file,
-            schema_version=restored_state["schema_version"], integrity_ok=integrity_ok, mutation_observed=True, state_matches_pre_mutation=True,
+            schema_version=restored_state["schema_version"], integrity_ok=True, mutation_observed=mutation_observed, state_matches_pre_mutation=True,
             pre_mutation_counts={k: len(pre_state[k]) for k in ("leases", "work_items", "action_intents")},
             post_mutation_counts={k: len(post_state[k]) for k in ("leases", "work_items", "action_intents")},
             restored_counts={k: len(restored_state[k]) for k in ("leases", "work_items", "action_intents")},
