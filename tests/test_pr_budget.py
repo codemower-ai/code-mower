@@ -139,6 +139,18 @@ class PrBudgetTests(unittest.TestCase):
         )
         self.assertEqual(pr_budget.compute_diff_budget_metrics(headerless_prefixed_add)[:3], (2, 1, 2))
 
+        mnemonic_mode_changes = (
+            "diff --git i/first mark.png w/first mark.png\nold mode 100644\nnew mode 100755\n"
+            "diff --git i/second mark.png w/second mark.png\nold mode 100644\nnew mode 100755\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(mnemonic_mode_changes)[:3], (0, 0, 2))
+
+        headerless_binary_adds = (
+            "Binary files /dev/null and logo and mark.png differ\n"
+            "Binary files /dev/null and mark.png differ\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(headerless_binary_adds)[:3], (0, 0, 2))
+
     def test_threshold_and_input_validation_rejects_invalid_values(self) -> None:
         for bad in (0, -1, True, False, 1.5, "600", None):
             for field_name in ("max_loc", "max_files", "max_diff_bytes"):

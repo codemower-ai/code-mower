@@ -147,10 +147,18 @@ def _parse_git_header(line: str) -> tuple[str | None, bool]:
             prefixed = p_old.startswith("a/") and p_new.startswith("b/")
             return (p_new[2:] if prefixed else p_new) or None, prefixed
         return (_norm_path(tokens[-1], strip_tab=False) if tokens else None), False
+    if "/" in rest:
+        first_slash = rest.find("/")
+        pos = rest.find(" ", first_slash + 1)
+        while pos != -1:
+            left, right = rest[:pos], rest[pos + 1 :]
+            r_slash = right.find("/")
+            if r_slash > 0 and left[first_slash + 1 :] == right[r_slash + 1 :] and right[r_slash + 1 :]:
+                return _norm_path(right, strip_tab=False), False
+            pos = rest.find(" ", pos + 1)
     if rest.startswith("a/") and " b/" in rest:
         return _norm_path("b/" + rest.rsplit(" b/", 1)[1], prefix="b/", strip_tab=False), True
-    parts = rest.split(" ")
-    return (_norm_path(parts[-1], strip_tab=False) if parts else None), False
+    return _norm_path(rest, strip_tab=False), False
 
 
 def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | None = None) -> tuple[int, int, int, int]:
@@ -180,10 +188,23 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
 
     def _parse_binary_paths(raw_line: str, *, prefixed_hint: bool) -> tuple[str | None, str | None]:
         body = raw_line[len("Binary files ") : -len(" differ")]
+        if body.startswith("/dev/null and "):
+            return None, _norm_path(body[len("/dev/null and ") :], strip_tab=False)
+        if body.endswith(" and /dev/null"):
+            return _norm_path(body[: -len(" and /dev/null")], strip_tab=False), None
         mid = (len(body) - 5) // 2
         if len(body) >= 7 and (len(body) - 5) % 2 == 0 and body[mid : mid + 5] == " and " and body[:mid] == body[mid + 5 :]:
             path = _norm_path(body[:mid], strip_tab=False)
             return path, path
+        if "/" in body:
+            first_slash = body.find("/")
+            pos = body.find(" and ", first_slash + 1)
+            while pos != -1:
+                left, right = body[:pos], body[pos + 5 :]
+                r_slash = right.find("/")
+                if r_slash > 0 and left[first_slash + 1 :] == right[r_slash + 1 :] and right[r_slash + 1 :]:
+                    return _norm_path(left, strip_tab=False), _norm_path(right, strip_tab=False)
+                pos = body.find(" and ", pos + 1)
         match = (_BINARY_GIT_RE.match(raw_line) if prefixed_hint else None) or _BINARY_GENERIC_RE.match(raw_line)
         if match is None:
             return None, None
