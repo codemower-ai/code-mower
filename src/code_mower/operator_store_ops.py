@@ -203,11 +203,18 @@ def purge_lease_scope(store: OperatorStore, lease: LeaseRecord) -> StoreDeletion
         wi_n = conn.execute("DELETE FROM work_items WHERE lease_key=?", (lkey,)).rowcount
         return StoreDeletionResult(lkey, wi_n, ai_n, ts)
 
+def _db_and_sidecars(path: Path) -> set[Path]:
+    return {p.resolve() for p in (path, *(Path(f"{path}{s}") for s in _SIDECARS))}
+
 def _assert_not_protected(path: Path, forbidden_bases: tuple[Path, ...], label: str) -> None:
-    protected = tuple(p for base in forbidden_bases for p in (base, *(Path(f"{base}{s}") for s in _SIDECARS)))
-    resolved = path.resolve()
-    if any(resolved == p.resolve() for p in protected) or (path.exists() and any(p.exists() and os.path.samefile(path, p) for p in protected)):
-        raise StoreValidationError(f"{label} must differ from active store, source, and sidecar paths")
+    path_paths = (path, *(Path(f"{path}{s}") for s in _SIDECARS))
+    path_group = _db_and_sidecars(path)
+    for base in forbidden_bases:
+        if not path_group.isdisjoint(_db_and_sidecars(base)):
+            raise StoreValidationError(f"{label} must differ from active store, source, and sidecar paths")
+        base_paths = (base, *(Path(f"{base}{s}") for s in _SIDECARS))
+        if any(p1.exists() and p2.exists() and os.path.samefile(p1, p2) for p1 in path_paths for p2 in base_paths):
+            raise StoreValidationError(f"{label} must differ from active store, source, and sidecar paths")
 
 def _check_dest(dest_path: Path, *, forbidden_bases: tuple[Path, ...], trusted_root: Path | None, label: str) -> None:
     _validate_ancestors(dest_path.parent, trusted_root)
@@ -328,20 +335,29 @@ def restore_snapshot(
     finally:
         os.close(src_fd)
 
+def _row_sort_key(row: tuple[Any, ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((type(v).__name__, repr(v)) for v in row)
+
 def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
-    meta_rows = [tuple(r) for r in conn.execute("SELECT id, schema_version, updated_at FROM schema_meta ORDER BY id ASC")]
-    ver_row = next((r for r in meta_rows if r[0] == 1), None)
-    if ver_row is None or not isinstance(ver_row[1], int):
+    ver_row = conn.execute("SELECT schema_version FROM schema_meta WHERE id=1").fetchone()
+    if ver_row is None or not isinstance(ver_row[0], int):
         raise StoreSchemaError("missing schema_version")
     uv_row = conn.execute("PRAGMA user_version").fetchone()
+    ddl = [tuple(r) for r in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC")]
+    tables: dict[str, dict[str, Any]] = {}
+    for (tbl,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC"):
+        q = str(tbl).replace('"', '""')
+        cols = [str(r[1]) for r in conn.execute(f'PRAGMA table_info("{q}")')]
+        rows = sorted((tuple(r) for r in conn.execute(f'SELECT * FROM "{q}"')), key=_row_sort_key)
+        tables[str(tbl)] = {"columns": cols, "rows": rows}
+    return {"schema_version": int(ver_row[0]), "user_version": 0 if uv_row is None else int(uv_row[0]), "sqlite_master": ddl, "tables": tables}
+
+def _state_counts(state: Mapping[str, Any]) -> dict[str, int]:
+    t = state["tables"]
     return {
-        "schema_version": int(ver_row[1]),
-        "user_version": 0 if uv_row is None else int(uv_row[0]),
-        "sqlite_master": [tuple(r) for r in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC")],
-        "schema_meta": meta_rows,
-        "leases": [tuple(r) for r in conn.execute("SELECT lease_key, owner_id, fencing_token, acquired_at, renew_by, expires_at FROM operator_leases ORDER BY lease_key ASC")],
-        "work_items": [tuple(r) for r in conn.execute("SELECT work_key, lease_key, state, payload_metadata_json, fencing_token, updated_at FROM work_items ORDER BY work_key ASC")],
-        "action_intents": [tuple(r) for r in conn.execute("SELECT idempotency_key, lease_key, work_key, action_type, request_digest, status, fencing_token, settled_fencing_token, outcome_metadata_json, created_at, updated_at FROM action_intents ORDER BY idempotency_key ASC")],
+        "leases": len(t.get("operator_leases", {}).get("rows", ())),
+        "work_items": len(t.get("work_items", {}).get("rows", ())),
+        "action_intents": len(t.get("action_intents", {}).get("rows", ())),
     }
 
 def _capture_state(store: OperatorStore) -> dict[str, Any]:
@@ -364,6 +380,7 @@ def rehearse_snapshot_rollback(
         raise StoreValidationError("store must be an OperatorStore and mutate_fn callable if provided")
     backup_dest, root = _anchor_fs_path(backup_path, "backup_path"), (None if trusted_root is None else _anchor_fs_path(trusted_root, "trusted_root"))
     target = None if restore_path is None else _anchor_fs_path(restore_path, "restore_path")
+    _check_dest(backup_dest, forbidden_bases=(store.path,), trusted_root=root, label="backup_path")
     if target is not None:
         _check_dest(target, forbidden_bases=(store.path, backup_dest), trusted_root=root, label="restore destination")
     snap = store.backup_snapshot(backup_dest, trusted_root=root)
@@ -390,9 +407,7 @@ def rehearse_snapshot_rollback(
         return RollbackRehearsalResult(
             backup_path=snap, restore_path=published,
             schema_version=restored_state["schema_version"], integrity_ok=True, mutation_observed=mutation_observed, state_matches_pre_mutation=True,
-            pre_mutation_counts={k: len(pre_state[k]) for k in ("leases", "work_items", "action_intents")},
-            post_mutation_counts={k: len(post_state[k]) for k in ("leases", "work_items", "action_intents")},
-            restored_counts={k: len(restored_state[k]) for k in ("leases", "work_items", "action_intents")},
+            pre_mutation_counts=_state_counts(pre_state), post_mutation_counts=_state_counts(post_state), restored_counts=_state_counts(restored_state),
         )
     finally:
         shutil.rmtree(ephemeral_dir, ignore_errors=True)

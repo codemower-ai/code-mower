@@ -192,6 +192,12 @@ class OperatorStoreOpsTests(unittest.TestCase):
             self.assertFalse(any(p.name.startswith(".rollback-rehearsal-") for p in (self.root / "backups").iterdir()))
             with self.assertRaises(StoreValidationError):
                 rehearse_snapshot_rollback(store, self.root / "backups" / "snap-bad.db", restore_path=self.db_path)
+            # Symmetric sidecar overlap (backup_path == restore_path-wal) rejected BEFORE creating backup_path.
+            sym_restore = self.root / "restored" / "sym.db"
+            sym_backup = Path(f"{sym_restore}-wal")
+            with self.assertRaises(StoreValidationError):
+                rehearse_snapshot_rollback(store, sym_backup, restore_path=sym_restore, trusted_root=self.root)
+            self.assertFalse(sym_backup.exists())
             # No-op mutate_fn on isolated copy reports mutation_observed=False even if live store mutates concurrently.
             def live_concurrent_only(_isolated: OperatorStore) -> None:
                 now[0] += 1.0
@@ -242,6 +248,20 @@ class OperatorStoreOpsTests(unittest.TestCase):
                 c = ddl_restored._conn_or_raise()
                 self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 0)
                 self.assertIsNone(c.execute("SELECT name FROM sqlite_master WHERE name='temp_extra'").fetchone())
+            # Dynamic full-table capture detects mutations in extension tables / mixed NULL+bytes+int values and rolls them back.
+            ext_db, ext_target = self.root / "state" / "ext.db", self.root / "restored" / "ext-rollback.db"
+            with OperatorStore(ext_db, clock=lambda: now[0]) as ext_store:
+                ec = ext_store._conn_or_raise()
+                ec.execute("CREATE TABLE ext_notes (k TEXT PRIMARY KEY, v ANY)")
+                ec.executemany("INSERT INTO ext_notes (k, v) VALUES (?, ?)", [("a", None), ("b", 1), ("c", b"raw")])
+                r_ext = rehearse_snapshot_rollback(
+                    ext_store, self.root / "backups" / "snap-ext.db",
+                    mutate_fn=lambda iso: iso._conn_or_raise().execute("UPDATE ext_notes SET v='changed' WHERE k='a'"),
+                    restore_path=ext_target, trusted_root=self.root,
+                )
+                self.assertEqual((r_ext.integrity_ok, r_ext.mutation_observed, r_ext.state_matches_pre_mutation), (True, True, True))
+            with OperatorStore(ext_target, clock=lambda: now[0], trusted_root=self.root) as ext_restored:
+                self.assertEqual([tuple(r) for r in ext_restored._conn_or_raise().execute("SELECT k, v FROM ext_notes ORDER BY k")], [("a", None), ("b", 1), ("c", b"raw")])
             # Tampering backup_path right before final publish fails closed BEFORE os.replace(), leaving restore_path untouched.
             alt_snap = self.root / "backups" / "alt-valid.db"
             with OperatorStore(self.root / "state" / "alt.db", clock=lambda: 999.0) as alt:
