@@ -8,7 +8,9 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 from code_mower.operator_store import (
     MAX_METADATA_BYTES,
@@ -155,6 +157,95 @@ class OperatorStoreTests(unittest.TestCase):
             self.assertTrue(store.verify_integrity())
             self.assertEqual(store.get_work_item("w1").state, "admitted")
             self.assertEqual(store.get_lease("repo/main").fencing_token, 1)
+
+    def test_cross_scope_lease_isolation(self) -> None:
+        with OperatorStore(self.db_path) as store:
+            store.acquire_lease("repo/a", "owner-a", ttl_seconds=60.0, now=100.0)
+            store.acquire_lease("repo/b", "owner-b", ttl_seconds=60.0, now=100.0)
+            item_a = store.upsert_work_item_fenced("repo/a", "owner-a", 1, work_key="w-shared", state="claimed", payload_metadata={"n": 1}, now=101.0)
+            intent_a, _ = store.record_action_intent_fenced("repo/a", "owner-a", 1, idempotency_key="idem-a", work_key="w-shared", action_type="comment", now=102.0)
+            self.assertEqual((item_a.lease_key, intent_a.lease_key), ("repo/a", "repo/a"))
+            with self.assertRaises(StaleFencingTokenError):
+                store.upsert_work_item_fenced("repo/b", "owner-b", 1, work_key="w-shared", state="failed", payload_metadata={"n": 2}, now=103.0)
+            with self.assertRaises(StaleFencingTokenError):
+                store.record_action_intent_fenced("repo/b", "owner-b", 1, idempotency_key="idem-a", work_key="w-shared", action_type="comment", now=103.0)
+            with self.assertRaises(StaleFencingTokenError):
+                store.record_action_intent_fenced("repo/b", "owner-b", 1, idempotency_key="idem-b", work_key="w-shared", action_type="comment", now=103.0)
+            with self.assertRaises(StaleFencingTokenError):
+                store.settle_action_intent_fenced("repo/b", "owner-b", 1, idempotency_key="idem-a", status="reconciling", now=103.0)
+            self.assertEqual(store.get_work_item("w-shared").state, "claimed")
+            self.assertEqual(store.get_action_intent("idem-a").status, "pending")
+            self.assertEqual(len(store.list_uncertain_intents(lease_key="repo/a")), 1)
+            self.assertEqual(store.list_uncertain_intents(lease_key="repo/b"), ())
+
+    def test_expiry_evaluated_after_begin_immediate_lock(self) -> None:
+        now_box, seen_in_tx, errors = [100.0], [], []
+        ready, locked = threading.Event(), threading.Event()
+        with OperatorStore(self.db_path, clock=lambda: now_box[0]) as s:
+            self.assertEqual(s.acquire_lease("repo/a", "owner-a", ttl_seconds=10.0).expires_at, 110.0)
+            self.assertEqual(s.renew_lease("repo/a", "owner-a", 1, ttl_seconds=10.0).expires_at, 110.0)
+
+        def worker() -> None:
+            holder: list[OperatorStore] = []
+            def wclock() -> float:
+                if holder:
+                    seen_in_tx.append(holder[0]._conn_or_raise().in_transaction)
+                return now_box[0]
+            with OperatorStore(self.db_path, clock=wclock) as wstore:
+                holder.append(wstore)
+                ready.set()
+                locked.wait(timeout=2.0)
+                try:
+                    wstore.upsert_work_item_fenced("repo/a", "owner-a", 1, work_key="w1", state="executing", payload_metadata={"ok": True})
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        self.assertTrue(ready.wait(timeout=2.0))
+        blocker = sqlite3.connect(str(self.db_path), isolation_level=None)
+        blocker.execute("BEGIN IMMEDIATE")
+        now_box[0] = 105.0
+        locked.set()
+        threading.Event().wait(0.05)
+        now_box[0] = 115.0
+        blocker.execute("COMMIT")
+        blocker.close()
+        thread.join(timeout=5.0)
+        self.assertEqual((len(errors), type(errors[0]), seen_in_tx), (1, StaleFencingTokenError, [True]))
+        with OperatorStore(self.db_path) as check_store:
+            self.assertIsNone(check_store.get_work_item("w1"))
+
+    def test_live_reopen_no_fd_concurrent_mkdir_and_backup_dir_fsync(self) -> None:
+        with OperatorStore(self.db_path) as s1:
+            s1.acquire_lease("repo/a", "owner-a", ttl_seconds=30.0, now=10.0)
+            live_paths = {str(self.db_path), *(f"{self.db_path}{s}" for s in ("-wal", "-shm", "-journal"))}
+            with mock.patch("code_mower.operator_store.os.open", wraps=os.open) as m_open:
+                with OperatorStore(self.db_path) as s2:
+                    self.assertEqual(s2.get_lease("repo/a").owner_id, "owner-a")
+                self.assertEqual({str(c.args[0]) for c in m_open.call_args_list} & live_paths, set())
+            events, dir_fds, dest = [], set(), self.root / "backups" / "snap.db"
+            orig_open, orig_replace, orig_fsync = os.open, os.replace, os.fsync
+
+            def spy_open(path, flags, *args):
+                fd = orig_open(path, flags, *args)
+                if Path(path) == dest.parent:
+                    dir_fds.add(fd)
+                return fd
+
+            with mock.patch("code_mower.operator_store.os.open", side_effect=spy_open), \
+                    mock.patch("code_mower.operator_store.os.replace", side_effect=lambda a, b: (events.append("replace"), orig_replace(a, b))[1]), \
+                    mock.patch("code_mower.operator_store.os.fsync", side_effect=lambda fd: (events.append("fsync_dir" if fd in dir_fds else "fsync_file"), orig_fsync(fd))[1]):
+                s1.backup_snapshot(dest)
+            self.assertEqual(events, ["fsync_file", "replace", "fsync_dir"])
+        orig_mkdir = os.mkdir
+        with mock.patch("code_mower.operator_store.os.mkdir", side_effect=lambda p, m=0o777: (orig_mkdir(p, m), (_ for _ in ()).throw(FileExistsError(p)))):
+            with OperatorStore(self.root / "race-ok" / "operator.db") as s3:
+                self.assertEqual(stat.S_IMODE(os.lstat(s3.path.parent).st_mode), 0o700)
+                self.assertTrue(s3.verify_integrity())
+        with mock.patch("code_mower.operator_store.os.mkdir", side_effect=lambda p, m=0o777: (os.symlink(self.db_path.parent, p), (_ for _ in ()).throw(FileExistsError(p)))):
+            with self.assertRaises(StoreSecurityError):
+                OperatorStore(self.root / "race-link" / "operator.db")
 
 
 if __name__ == "__main__":
