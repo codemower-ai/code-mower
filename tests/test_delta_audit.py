@@ -195,6 +195,83 @@ class DeltaAuditTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {"CODE_MOWER_DELTA_AUDIT_CONTEXT": "1"}, clear=False):
             self.assertTrue(claude_audit_pr._parse_args(["--repo", "o/r", "--pr", "1"]).delta_context)
 
+    def test_convergence_metrics_round1_round2_unavailable_dupes_and_validation(self) -> None:
+        r1 = delta_audit.compute_convergence_metrics(
+            None, ["F1", "F2"], current_verdict="BLOCKED", round_number=1
+        )
+        self.assertEqual(r1.schema, "code_mower.deltaConvergence.v1")
+        self.assertEqual(
+            (r1.prior_head_sha, r1.history_rewritten, r1.findings_available, r1.prior_finding_count,
+             r1.current_finding_count, r1.recurring_finding_count, r1.resolved_finding_count,
+             r1.new_finding_count, r1.current_verdict, r1.round_number),
+            (None, False, True, 0, 2, 0, 0, 2, "BLOCKED", 1),
+        )
+
+        prior_ctx = delta_audit.DeltaAuditContext(
+            lane="codex", current_head_sha=SHA_B, prev_head_sha=SHA_A,
+            prior_findings=(
+                delta_audit.PriorFinding("F1", "P1", "src/secret_path.py", 10, "Secret title one"),
+                delta_audit.PriorFinding("F2", "P2", "src/other.py", 20, "Secret title two"),
+            ),
+            delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=True),
+        )
+        r2 = delta_audit.compute_convergence_metrics(
+            prior_ctx, ["F2", "F2", " F3 ", "F3"], current_verdict="BLOCKED", round_number=2
+        )
+        self.assertEqual(
+            (r2.prior_head_sha, r2.history_rewritten, r2.findings_available, r2.prior_finding_count,
+             r2.current_finding_count, r2.recurring_finding_count, r2.resolved_finding_count,
+             r2.new_finding_count, r2.current_verdict, r2.round_number),
+            (SHA_A, True, True, 2, 2, 1, 1, 1, "BLOCKED", 2),
+        )
+        payload = json.dumps(r2.to_dict())
+        self.assertEqual(json.loads(payload)["schema"], "code_mower.deltaConvergence.v1")
+        for private_token in ("Secret title", "secret_path.py", "F1", "F2", "F3"):
+            self.assertNotIn(private_token, payload)
+
+        unavail_ctx = delta_audit.DeltaAuditContext(
+            lane="codex", current_head_sha=SHA_B, prev_head_sha=SHA_A,
+            findings_available=False, prior_verdict="BLOCKED",
+        )
+        r2_unavail = delta_audit.compute_convergence_metrics(
+            unavail_ctx, ["F9"], current_verdict="PASS"
+        )
+        self.assertFalse(r2_unavail.findings_available)
+        self.assertEqual(r2_unavail.current_finding_count, 1)
+        self.assertIsNone(r2_unavail.prior_finding_count)
+        self.assertIsNone(r2_unavail.recurring_finding_count)
+        self.assertIsNone(r2_unavail.resolved_finding_count)
+        self.assertIsNone(r2_unavail.new_finding_count)
+        self.assertIsNone(r2_unavail.round_number)
+
+        trunc_ctx = delta_audit.DeltaAuditContext(
+            lane="codex", current_head_sha=SHA_B, prev_head_sha=SHA_A,
+            prior_findings=(delta_audit.PriorFinding("F1", "P1", "a.py", 1, "Truncated"),),
+            findings_truncated=True, findings_available=True, prior_verdict="BLOCKED",
+        )
+        r2_trunc = delta_audit.compute_convergence_metrics(trunc_ctx, ["F1"], current_verdict="BLOCKED")
+        self.assertFalse(r2_trunc.findings_available)
+        self.assertIsNone(r2_trunc.prior_finding_count)
+        self.assertEqual(r2_trunc.current_finding_count, 1)
+
+        for bad_verdict in ("pass", "UNKNOWN", "", 123, ["PASS"]):
+            with self.assertRaises(ValueError):
+                delta_audit.compute_convergence_metrics(None, [], current_verdict=bad_verdict)  # type: ignore[arg-type]
+        for bad_round in (True, False, 0, -1, 1.5, "2"):
+            with self.assertRaises(ValueError):
+                delta_audit.compute_convergence_metrics(None, [], current_verdict="PASS", round_number=bad_round)  # type: ignore[arg-type]
+        for bad_ids in ("F1", b"F1", [""], ["  "], [123]):
+            with self.assertRaises(ValueError):
+                delta_audit.compute_convergence_metrics(None, bad_ids, current_verdict="PASS")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            delta_audit.compute_convergence_metrics("not-a-ctx", [], current_verdict="PASS")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            delta_audit.DeltaConvergenceMetrics(
+                prior_head_sha=SHA_A, history_rewritten=False, findings_available=False,
+                prior_finding_count=0, current_finding_count=0, recurring_finding_count=None,
+                resolved_finding_count=None, new_finding_count=None, current_verdict="PASS",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
