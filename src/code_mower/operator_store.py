@@ -24,7 +24,7 @@ BUSY_TIMEOUT_MS = 5000
 MAX_METADATA_BYTES = 16_384
 _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
     "schema_meta": frozenset({"id", "schema_version", "updated_at"}),
-    "operator_leases": frozenset({"lease_key", "owner_id", "fencing_token", "acquired_at", "expires_at"}),
+    "operator_leases": frozenset({"lease_key", "owner_id", "fencing_token", "acquired_at", "renew_by", "expires_at"}),
     "work_items": frozenset({"work_key", "lease_key", "state", "payload_metadata_json", "fencing_token", "updated_at"}),
     "action_intents": frozenset({
         "idempotency_key", "lease_key", "work_key", "action_type", "request_digest", "status",
@@ -58,7 +58,7 @@ _SECRET_RE = re.compile(
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SCHEMA_STMTS = (
     "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY CHECK (id=1), schema_version INTEGER NOT NULL CHECK (schema_version>=1), updated_at REAL NOT NULL)",
-    "CREATE TABLE operator_leases (lease_key TEXT PRIMARY KEY, owner_id TEXT, fencing_token INTEGER NOT NULL CHECK (fencing_token>=1), acquired_at REAL NOT NULL, expires_at REAL NOT NULL)",
+    "CREATE TABLE operator_leases (lease_key TEXT PRIMARY KEY, owner_id TEXT, fencing_token INTEGER NOT NULL CHECK (fencing_token>=1), acquired_at REAL NOT NULL, renew_by REAL NOT NULL, expires_at REAL NOT NULL)",
     "CREATE TABLE work_items (work_key TEXT PRIMARY KEY, lease_key TEXT NOT NULL, state TEXT NOT NULL, payload_metadata_json TEXT NOT NULL, fencing_token INTEGER NOT NULL CHECK (fencing_token>=1), updated_at REAL NOT NULL)",
     "CREATE TABLE action_intents (idempotency_key TEXT PRIMARY KEY, lease_key TEXT NOT NULL, work_key TEXT NOT NULL, action_type TEXT NOT NULL, request_digest TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending','reconciling','succeeded','failed')), fencing_token INTEGER NOT NULL CHECK (fencing_token>=1), settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)",
     "CREATE INDEX idx_action_intents_work_status ON action_intents (work_key, status)",
@@ -87,6 +87,7 @@ class LeaseRecord:
     owner_id: str
     fencing_token: int
     acquired_at: float
+    renew_by: float
     expires_at: float
 
 @dataclass(frozen=True)
@@ -126,11 +127,14 @@ def _req_num(name: str, value: Any, *, positive: bool = False) -> float:
         raise StoreValidationError(f"{name} must be {'> 0' if positive else '>= 0'}")
     return val
 
-def _compute_expires_at(ts: float, ttl: float) -> float:
-    expires_at = ts + ttl
-    if not math.isfinite(expires_at) or expires_at <= ts:
-        raise StoreValidationError("ttl_seconds produces non-finite or non-advancing expires_at")
-    return expires_at
+def _compute_lease_deadlines(ts: float, ttl: float, renewal: float | None) -> tuple[float, float]:
+    ren = ttl / 2.0 if renewal is None else _req_num("renewal_seconds", renewal, positive=True)
+    if ren >= ttl:
+        raise StoreValidationError("renewal_seconds must be strictly less than ttl_seconds")
+    renew_by, expires_at = ts + ren, ts + ttl
+    if not (math.isfinite(renew_by) and math.isfinite(expires_at)) or not (ts < renew_by < expires_at):
+        raise StoreValidationError("lease deadlines must be finite and satisfy acquired_at < renew_by < expires_at")
+    return renew_by, expires_at
 
 def _req_token(token: Any) -> int:
     if isinstance(token, bool) or not isinstance(token, int):
@@ -380,8 +384,11 @@ class OperatorStore:
         lkey, owner, token = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id), _req_token(fencing_token)
         with self._write_tx() as conn:
             ts = _req_num("now", self._clock())
-            if conn.execute("SELECT 1 FROM operator_leases WHERE lease_key=? AND owner_id=? AND fencing_token=? AND expires_at>?", (lkey, owner, token, ts)).fetchone() is None:
-                raise StaleFencingTokenError(f"stale or expired lease {lkey!r} for {owner!r} token {token}")
+            if conn.execute(
+                "SELECT 1 FROM operator_leases WHERE lease_key=? AND owner_id=? AND fencing_token=? AND acquired_at<=? AND renew_by>? AND expires_at>?",
+                (lkey, owner, token, ts, ts, ts),
+            ).fetchone() is None:
+                raise StaleFencingTokenError(f"stale, past-renew_by, or expired lease {lkey!r} for {owner!r} token {token}")
             yield conn, lkey, token, ts
 
     def _configure_and_init(self) -> None:
@@ -475,42 +482,50 @@ class OperatorStore:
                 pass
             raise
 
-    def acquire_lease(self, lease_key: str, owner_id: str, *, ttl_seconds: float) -> LeaseRecord:
-        """Acquire/take over singleton lease; strictly increments ``fencing_token`` (same-owner re-acquire also increments; use ``renew_lease`` to keep token)."""
+    def acquire_lease(self, lease_key: str, owner_id: str, *, ttl_seconds: float, renewal_seconds: float | None = None) -> LeaseRecord:
+        """Acquire/take over singleton lease; strictly increments ``fencing_token``.
+
+        Chronology satisfies ``acquired_at < renew_by < expires_at``: fenced writes
+        require ``acquired_at <= now < renew_by``; renewal is allowed before
+        ``expires_at``; takeover by a new owner is only allowed once ``now >= expires_at``.
+        """
         key, owner, ttl = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id), _req_num("ttl_seconds", ttl_seconds, positive=True)
         with self._write_tx() as conn:
             ts = _req_num("now", self._clock())
-            expires_at = _compute_expires_at(ts, ttl)
+            renew_by, expires_at = _compute_lease_deadlines(ts, ttl, renewal_seconds)
             row = conn.execute("SELECT owner_id, fencing_token, expires_at FROM operator_leases WHERE lease_key=?", (key,)).fetchone()
             if row is not None and row["owner_id"] is not None and row["expires_at"] > ts and row["owner_id"] != owner:
                 raise LeaseContentionError(f"lease {key!r} held by {row['owner_id']!r}")
             token = 1 if row is None else int(row["fencing_token"]) + 1
             conn.execute(
-                "INSERT INTO operator_leases (lease_key, owner_id, fencing_token, acquired_at, expires_at) VALUES (?,?,?,?,?) "
-                "ON CONFLICT(lease_key) DO UPDATE SET owner_id=excluded.owner_id, fencing_token=excluded.fencing_token, acquired_at=excluded.acquired_at, expires_at=excluded.expires_at",
-                (key, owner, token, ts, expires_at),
+                "INSERT INTO operator_leases (lease_key, owner_id, fencing_token, acquired_at, renew_by, expires_at) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(lease_key) DO UPDATE SET owner_id=excluded.owner_id, fencing_token=excluded.fencing_token, acquired_at=excluded.acquired_at, renew_by=excluded.renew_by, expires_at=excluded.expires_at",
+                (key, owner, token, ts, renew_by, expires_at),
             )
-        return LeaseRecord(key, owner, token, ts, expires_at)
+        return LeaseRecord(key, owner, token, ts, renew_by, expires_at)
 
-    def renew_lease(self, lease_key: str, owner_id: str, fencing_token: int, *, ttl_seconds: float) -> LeaseRecord:
-        """Extend an active lease via strict CAS while retaining its ``fencing_token``."""
+    def renew_lease(self, lease_key: str, owner_id: str, fencing_token: int, *, ttl_seconds: float, renewal_seconds: float | None = None) -> LeaseRecord:
+        """Extend an active lease before ``expires_at`` via strict CAS while retaining ``fencing_token``."""
         key, owner, token, ttl = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id), _req_token(fencing_token), _req_num("ttl_seconds", ttl_seconds, positive=True)
         with self._write_tx() as conn:
             ts = _req_num("now", self._clock())
-            expires_at = _compute_expires_at(ts, ttl)
-            if conn.execute("UPDATE operator_leases SET acquired_at=?, expires_at=? WHERE lease_key=? AND owner_id=? AND fencing_token=? AND expires_at>?", (ts, expires_at, key, owner, token, ts)).rowcount != 1:
+            renew_by, expires_at = _compute_lease_deadlines(ts, ttl, renewal_seconds)
+            if conn.execute(
+                "UPDATE operator_leases SET acquired_at=?, renew_by=?, expires_at=? WHERE lease_key=? AND owner_id=? AND fencing_token=? AND acquired_at<=? AND expires_at>?",
+                (ts, renew_by, expires_at, key, owner, token, ts, ts),
+            ).rowcount != 1:
                 raise StaleFencingTokenError(f"lease {key!r} renewal rejected for {owner!r} token {token}")
-        return LeaseRecord(key, owner, token, ts, expires_at)
+        return LeaseRecord(key, owner, token, ts, renew_by, expires_at)
 
     def release_lease(self, lease_key: str, owner_id: str, fencing_token: int) -> bool:
         """Release a lease via CAS while preserving its monotonic ``fencing_token``."""
         key, owner, token = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id), _req_token(fencing_token)
         with self._write_tx() as conn:
-            return conn.execute("UPDATE operator_leases SET owner_id=NULL, expires_at=0.0 WHERE lease_key=? AND owner_id=? AND fencing_token=?", (key, owner, token)).rowcount == 1
+            return conn.execute("UPDATE operator_leases SET owner_id=NULL, acquired_at=0.0, renew_by=0.0, expires_at=0.0 WHERE lease_key=? AND owner_id=? AND fencing_token=?", (key, owner, token)).rowcount == 1
 
     def get_lease(self, lease_key: str) -> LeaseRecord | None:
         row = self._conn_or_raise().execute("SELECT * FROM operator_leases WHERE lease_key=?", (_req_str("lease_key", lease_key),)).fetchone()
-        return None if row is None or row["owner_id"] is None else LeaseRecord(row["lease_key"], row["owner_id"], int(row["fencing_token"]), float(row["acquired_at"]), float(row["expires_at"]))
+        return None if row is None or row["owner_id"] is None else LeaseRecord(row["lease_key"], row["owner_id"], int(row["fencing_token"]), float(row["acquired_at"]), float(row["renew_by"]), float(row["expires_at"]))
 
     def _assert_work_scope(self, conn: sqlite3.Connection, wkey: str, lkey: str) -> None:
         for tbl in ("work_items", "action_intents"):

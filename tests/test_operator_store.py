@@ -86,7 +86,7 @@ class OperatorStoreTests(unittest.TestCase):
         now = [100.0]
         with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
             l1 = store.acquire_lease("repo/a", "owner-a", ttl_seconds=30.0)
-            self.assertEqual((l1.fencing_token, l1.acquired_at, l1.expires_at), (1, 100.0, 130.0))
+            self.assertEqual((l1.fencing_token, l1.acquired_at, l1.renew_by, l1.expires_at), (1, 100.0, 115.0, 130.0))
             with self.assertRaises(TypeError):
                 store.acquire_lease("repo/a", "owner-a", ttl_seconds=30.0, now=100.0)  # type: ignore[call-arg]
             now[0] = 110.0
@@ -94,7 +94,7 @@ class OperatorStoreTests(unittest.TestCase):
                 store.acquire_lease("repo/a", "owner-b", ttl_seconds=30.0)
             now[0] = 120.0
             r1 = store.renew_lease("repo/a", "owner-a", 1, ttl_seconds=30.0)
-            self.assertEqual((r1.fencing_token, r1.acquired_at, r1.expires_at), (1, 120.0, 150.0))
+            self.assertEqual((r1.fencing_token, r1.acquired_at, r1.renew_by, r1.expires_at), (1, 120.0, 135.0, 150.0))
             now[0] = 125.0
             with self.assertRaises(StaleFencingTokenError):
                 store.renew_lease("repo/a", "owner-b", 1, ttl_seconds=30.0)
@@ -310,10 +310,10 @@ class OperatorStoreTests(unittest.TestCase):
         self.assertTrue(ready.wait(timeout=2.0))
         blocker = sqlite3.connect(str(self.db_path), isolation_level=None)
         blocker.execute("BEGIN IMMEDIATE")
-        now_box[0] = 105.0
+        now_box[0] = 104.0
         locked.set()
         threading.Event().wait(0.05)
-        now_box[0] = 115.0
+        now_box[0] = 106.0
         blocker.execute("COMMIT")
         blocker.close()
         thread.join(timeout=5.0)
@@ -382,10 +382,11 @@ class OperatorStoreTests(unittest.TestCase):
             self.assertFalse(s5._conn_or_raise().in_transaction)
             interrupt[0] = False
             self.assertEqual(s5.acquire_lease("repo/kb", "owner-a", ttl_seconds=30.0).fencing_token, 1)
-        # Missing required column (request_digest / lease_key) or missing PK/UNIQUE fails closed.
+        # Missing required column (request_digest / renew_by) or missing PK/UNIQUE fails closed.
         for name, ddl in (
-            ("incomplete.db", "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL); INSERT INTO schema_meta VALUES (1,1,1.0); CREATE TABLE operator_leases (lease_key TEXT PRIMARY KEY, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, expires_at REAL); CREATE TABLE work_items (work_key TEXT PRIMARY KEY, lease_key TEXT, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL); CREATE TABLE action_intents (idempotency_key TEXT PRIMARY KEY, lease_key TEXT, work_key TEXT, action_type TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"),
-            ("no-pk.db", "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL); INSERT INTO schema_meta VALUES (1,1,1.0); CREATE TABLE operator_leases (lease_key TEXT, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, expires_at REAL); CREATE TABLE work_items (work_key TEXT, lease_key TEXT, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL); CREATE TABLE action_intents (idempotency_key TEXT, lease_key TEXT, work_key TEXT, action_type TEXT, request_digest TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"),
+            ("incomplete.db", "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL); INSERT INTO schema_meta VALUES (1,1,1.0); CREATE TABLE operator_leases (lease_key TEXT PRIMARY KEY, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, renew_by REAL, expires_at REAL); CREATE TABLE work_items (work_key TEXT PRIMARY KEY, lease_key TEXT, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL); CREATE TABLE action_intents (idempotency_key TEXT PRIMARY KEY, lease_key TEXT, work_key TEXT, action_type TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"),
+            ("no-renew-by.db", "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL); INSERT INTO schema_meta VALUES (1,1,1.0); CREATE TABLE operator_leases (lease_key TEXT PRIMARY KEY, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, expires_at REAL); CREATE TABLE work_items (work_key TEXT PRIMARY KEY, lease_key TEXT, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL); CREATE TABLE action_intents (idempotency_key TEXT PRIMARY KEY, lease_key TEXT, work_key TEXT, action_type TEXT, request_digest TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"),
+            ("no-pk.db", "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL); INSERT INTO schema_meta VALUES (1,1,1.0); CREATE TABLE operator_leases (lease_key TEXT, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, renew_by REAL, expires_at REAL); CREATE TABLE work_items (work_key TEXT, lease_key TEXT, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL); CREATE TABLE action_intents (idempotency_key TEXT, lease_key TEXT, work_key TEXT, action_type TEXT, request_digest TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"),
         ):
             bad_db = self.root / "state" / name
             conn = sqlite3.connect(str(bad_db))
@@ -413,6 +414,40 @@ class OperatorStoreTests(unittest.TestCase):
                         rel_store.backup_snapshot(target)
         finally:
             os.chdir(orig_cwd)
+
+    def test_renew_by_deadline_and_takeover_safety_gap(self) -> None:
+        now = [100.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            with self.assertRaises(StoreValidationError):
+                store.acquire_lease("repo/g", "owner-a", ttl_seconds=30.0, renewal_seconds=30.0)
+            with self.assertRaises(StoreValidationError):
+                store.acquire_lease("repo/g", "owner-a", ttl_seconds=30.0, renewal_seconds=0.0)
+            lease = store.acquire_lease("repo/g", "owner-a", ttl_seconds=30.0, renewal_seconds=20.0)
+            self.assertEqual((lease.acquired_at, lease.renew_by, lease.expires_at), (100.0, 120.0, 130.0))
+            now[0] = 119.0
+            store.upsert_work_item_fenced("repo/g", "owner-a", 1, work_key="wg", state="claimed", payload_metadata={"ok": 1})
+            intent, _ = store.record_action_intent_fenced("repo/g", "owner-a", 1, idempotency_key="ig", work_key="wg", action_type="comment")
+            # At renew_by (120.0) and inside [renew_by, expires_at) safety gap:
+            # holder cannot mutate, another owner cannot take over, but holder CAN renew before expires_at.
+            for t in (120.0, 125.0):
+                now[0] = t
+                with self.assertRaises(StaleFencingTokenError):
+                    store.upsert_work_item_fenced("repo/g", "owner-a", 1, work_key="wg", state="executing", payload_metadata={"ok": 2})
+                with self.assertRaises(StaleFencingTokenError):
+                    store.record_action_intent_fenced("repo/g", "owner-a", 1, idempotency_key="ig2", work_key="wg", action_type="comment")
+                with self.assertRaises(StaleFencingTokenError):
+                    store.settle_action_intent_fenced("repo/g", "owner-a", 1, idempotency_key=intent.idempotency_key, status="reconciling")
+                with self.assertRaises(LeaseContentionError):
+                    store.acquire_lease("repo/g", "owner-b", ttl_seconds=30.0, renewal_seconds=20.0)
+            renewed = store.renew_lease("repo/g", "owner-a", 1, ttl_seconds=30.0, renewal_seconds=20.0)
+            self.assertEqual((renewed.fencing_token, renewed.acquired_at, renewed.renew_by, renewed.expires_at), (1, 125.0, 145.0, 155.0))
+            store.upsert_work_item_fenced("repo/g", "owner-a", 1, work_key="wg", state="executing", payload_metadata={"ok": 3})
+            # At expires_at (155.0): renewal fails and takeover by owner-b succeeds with token 2.
+            now[0] = 155.0
+            with self.assertRaises(StaleFencingTokenError):
+                store.renew_lease("repo/g", "owner-a", 1, ttl_seconds=30.0, renewal_seconds=20.0)
+            takeover = store.acquire_lease("repo/g", "owner-b", ttl_seconds=30.0, renewal_seconds=20.0)
+            self.assertEqual((takeover.fencing_token, takeover.renew_by, takeover.expires_at), (2, 175.0, 185.0))
 
 
 if __name__ == "__main__":
