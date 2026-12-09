@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import audit_publication
+from . import config as code_mower_config
 from . import policy_profiles
 from . import pr_budget
 from . import prompts as review_prompts
@@ -777,6 +778,50 @@ def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: 
     }, prepared
 
 
+def _load_repo_policy_profile(repo_root: Path) -> policy_profiles.PolicyProfile | None:
+    """Load `audit.policy_profile` from `<repo_root>/code-mower.yml` when present."""
+    config_path = repo_root / "code-mower.yml"
+    if config_path.is_symlink():
+        raise PreflightError("INVALID_CONFIG", "repository code-mower.yml must be a regular file")
+    if not config_path.exists():
+        return None
+    if not config_path.is_file():
+        raise PreflightError("INVALID_CONFIG", "repository code-mower.yml must be a regular file")
+    try:
+        if config_path.stat().st_size > audit_publication.MAX_CONFIG_BYTES:
+            raise PreflightError("INVALID_CONFIG", "repository code-mower.yml exceeds maximum config size")
+        cfg = code_mower_config.load_config(config_path)
+    except PreflightError:
+        raise
+    except (code_mower_config.ConfigError, OSError) as exc:
+        raise PreflightError("INVALID_CONFIG", "unable to parse repository code-mower.yml") from exc
+    try:
+        return policy_profiles.policy_profile_from_config(cfg)
+    except ValueError as exc:
+        raise PreflightError(
+            "INVALID_POLICY_PROFILE",
+            f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}",
+        ) from exc
+
+
+def _build_policy_compliance(
+    profile: policy_profiles.PolicyProfile, *, peers_evaluated_locally: int
+) -> dict[str, Any]:
+    unevaluated: list[str] = []
+    if peers_evaluated_locally < profile.require_independent_peers:
+        unevaluated.append("independent_peers")
+    if profile.require_audit_evidence:
+        unevaluated.append("audit_evidence")
+    return {
+        "profile": profile.name,
+        "severity_gating_applied": True,
+        "peers_evaluated_locally": peers_evaluated_locally,
+        "peers_required_for_merge": profile.require_independent_peers,
+        "audit_evidence_required_for_merge": profile.require_audit_evidence,
+        "unevaluated_locally": unevaluated,
+    }
+
+
 def run_preflight(
     *, repo_root: Path | str = ".", base_ref: str = DEFAULT_BASE_REF, builder: str | None = None,
     lane: str = "auto", fail_on: str | None = None, policy_profile: str | None = None,
@@ -786,27 +831,33 @@ def run_preflight(
     budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
 ) -> dict[str, Any]:
     """Run local cross-vendor preflight audit and return a sanitized structured report."""
-    try:
-        resolved_profile = policy_profiles.resolve_policy_profile(policy_profile)
-    except ValueError as exc:
-        raise PreflightError(
-            "INVALID_POLICY_PROFILE",
-            f"policy profile must be one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}",
-        ) from exc
-    if fail_on is None:
-        fail_on_upper = resolved_profile.default_fail_on
-    elif isinstance(fail_on, str):
-        fail_on_upper = fail_on.strip().upper()
+    explicit_profile: policy_profiles.PolicyProfile | None = None
+    if policy_profile is not None:
+        try:
+            explicit_profile = policy_profiles.resolve_policy_profile(policy_profile)
+        except ValueError as exc:
+            raise PreflightError(
+                "INVALID_POLICY_PROFILE",
+                f"policy profile must be one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}",
+            ) from exc
+    if fail_on is not None:
+        fail_on_explicit = fail_on.strip().upper() if isinstance(fail_on, str) else ""
+        if fail_on_explicit not in FAIL_ON_RANKS:
+            raise PreflightError("INVALID_FAIL_ON", "fail-on severity must be p0, p1, or p2")
     else:
-        fail_on_upper = ""
-    if fail_on_upper not in FAIL_ON_RANKS:
-        raise PreflightError("INVALID_FAIL_ON", "fail-on severity must be p0, p1, or p2")
+        fail_on_explicit = None
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS):
         raise PreflightError("INVALID_TIMEOUT", f"timeout must be an integer between 1 and {MAX_TIMEOUT_SECONDS}")
     if budget_thresholds is not None and not isinstance(budget_thresholds, pr_budget.PrBudgetThresholds):
         raise PreflightError("INVALID_BUDGET", "budget thresholds must be a PrBudgetThresholds instance")
 
     root = _resolve_git_toplevel(Path(repo_root).expanduser().resolve())
+    resolved_profile = (
+        explicit_profile
+        if explicit_profile is not None
+        else (_load_repo_policy_profile(root) or policy_profiles.resolve_policy_profile(None))
+    )
+    fail_on_upper = fail_on_explicit if fail_on_explicit is not None else resolved_profile.default_fail_on
     diff = collect_local_diff(root, base_ref)
     builder_providers, builder_families, builder_source = resolve_builder_identities(
         repo_root=root, builder=builder, env=env, head_sha=diff.head_sha
@@ -858,13 +909,17 @@ def run_preflight(
     total_findings = sum(item["findings_total"] for item in lane_results)
     overall_verdict = "blocked" if any(item["verdict"] == "blocked" for item in lane_results) else "pass"
     exit_code = EXIT_BLOCKED if overall_verdict == "blocked" else EXIT_PASS
+    policy_compliance = _build_policy_compliance(
+        resolved_profile,
+        peers_evaluated_locally=len({item["vendor_family"] for item in lane_results}),
+    )
     return {
         "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
         "preflight_only": True, "merge_authority": False, "notice": PREFLIGHT_BANNER,
         "base_ref": diff.base_ref, "base_sha": diff.base_sha, "head_sha": diff.head_sha,
         "builder": builder_providers[0] if len(builder_providers) == 1 else ",".join(builder_providers),
         "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
-        "policy_profile": resolved_profile.name,
+        "policy_profile": resolved_profile.name, "policy_compliance": policy_compliance,
         "fail_on": fail_on_upper, "diff_summary": diff.summary_dict(), "pr_budget": budget_report.to_dict(),
         "verdict": overall_verdict, "exit_code": exit_code, "lanes": lane_results,
         "findings_total": total_findings,
@@ -888,6 +943,25 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
         lines.extend(pr_budget.format_pr_budget_summary(pr_budget.PrBudgetReport.from_dict(raw_budget)).splitlines())
     if isinstance(report.get("policy_profile"), str):
         lines.append(f"Policy profile: {report['policy_profile']}")
+    raw_compliance = report.get("policy_compliance")
+    if isinstance(raw_compliance, Mapping):
+        unevaluated = raw_compliance.get("unevaluated_locally")
+        if isinstance(unevaluated, (list, tuple)) and unevaluated:
+            peers_local = raw_compliance.get("peers_evaluated_locally", 0)
+            peers_req = raw_compliance.get("peers_required_for_merge", 0)
+            gaps: list[str] = []
+            if "independent_peers" in unevaluated:
+                gaps.append(f"independent peer count ({peers_req} required)")
+            if "audit_evidence" in unevaluated:
+                gaps.append("attested audit evidence")
+            if gaps:
+                profile_label = raw_compliance.get("profile") or report.get("policy_profile", "team")
+                lane_word = "lane" if peers_local == 1 else "lanes"
+                verb_pair = ("remains", "is") if len(gaps) == 1 else ("remain", "are")
+                lines.append(
+                    f"Note ({profile_label}): local preflight checked severity gating on {peers_local} {lane_word}; "
+                    f"{' and '.join(gaps)} {verb_pair[0]} unevaluated locally and {verb_pair[1]} enforced by the CI merge gate."
+                )
     lines.extend([f"Fail-on threshold: {report['fail_on']}", ""])
     for lane_item in report["lanes"]:
         lines.append(

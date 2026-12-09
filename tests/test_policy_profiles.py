@@ -144,21 +144,30 @@ class PolicyProfilesTests(unittest.TestCase):
             def p1_runner(_req: preflight.PreflightLaneRequest) -> dict:
                 return {"verdict": "blocked", "findings": [{"severity": "P1", "title": "Blocks solo and team", "file": "app.py", "line": 2, "detail": "x"}]}
 
-            # Default preserves team / P2 blocking behavior.
+            # Default preserves team / P2 blocking behavior and reports unevaluated independent_peers on 1 lane.
             rc_default, out_default, _ = _run_preflight_main(
                 ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"], runner=p2_runner
             )
             self.assertEqual(rc_default, 1)
             default_payload = json.loads(out_default)
             self.assertEqual((default_payload["policy_profile"], default_payload["fail_on"]), ("team", "P2"))
+            self.assertEqual(
+                default_payload["policy_compliance"],
+                {
+                    "profile": "team", "severity_gating_applied": True, "peers_evaluated_locally": 1,
+                    "peers_required_for_merge": 2, "audit_evidence_required_for_merge": False,
+                    "unevaluated_locally": ["independent_peers"],
+                },
+            )
 
-            # --policy-profile solo sets fail_on="P1": P2 passes (exit 0), P1 blocks (exit 1).
+            # --policy-profile solo sets fail_on="P1": P2 passes (exit 0), P1 blocks (exit 1), unevaluated_locally=[].
             rc_solo_p2, out_solo_p2, _ = _run_preflight_main(
                 ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--policy-profile", "solo", "--json"], runner=p2_runner
             )
             self.assertEqual(rc_solo_p2, 0)
             solo_payload = json.loads(out_solo_p2)
             self.assertEqual((solo_payload["policy_profile"], solo_payload["fail_on"], solo_payload["verdict"]), ("solo", "P1", "pass"))
+            self.assertEqual(solo_payload["policy_compliance"]["unevaluated_locally"], [])
             rc_solo_p1, _, _ = _run_preflight_main(
                 ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--policy-profile", "SOLO", "--json"], runner=p1_runner
             )
@@ -173,13 +182,29 @@ class PolicyProfilesTests(unittest.TestCase):
             ov = json.loads(out_override)
             self.assertEqual((ov["policy_profile"], ov["fail_on"], ov["verdict"]), ("team", "P0", "pass"))
 
-            # Human-readable output includes Policy profile line.
+            # Regulated reports both unevaluated_locally gaps in JSON and explicit CI gate notice in text.
+            rc_reg, out_reg, _ = _run_preflight_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--policy-profile", "regulated", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc_reg, 0)
+            self.assertEqual(
+                json.loads(out_reg)["policy_compliance"],
+                {
+                    "profile": "regulated", "severity_gating_applied": True, "peers_evaluated_locally": 1,
+                    "peers_required_for_merge": 2, "audit_evidence_required_for_merge": True,
+                    "unevaluated_locally": ["independent_peers", "audit_evidence"],
+                },
+            )
             rc_txt, text_out, _ = _run_preflight_main(
                 ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--policy-profile", "regulated"],
                 runner=lambda _req: {"verdict": "pass", "findings": []},
             )
             self.assertEqual(rc_txt, 0)
             self.assertIn("Policy profile: regulated", text_out)
+            self.assertIn("Note (regulated):", text_out)
+            self.assertIn("independent peer count (2 required)", text_out)
+            self.assertIn("attested audit evidence", text_out)
             self.assertIn("Fail-on threshold: P2", text_out)
 
             # Invalid --policy-profile fails closed on CLI (INVALID_ARGS) and Python API (INVALID_POLICY_PROFILE).
@@ -191,6 +216,40 @@ class PolicyProfilesTests(unittest.TestCase):
             with self.assertRaises(preflight.PreflightError) as err_ctx:
                 preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", policy_profile="bogus", runner=p2_runner)
             self.assertEqual(err_ctx.exception.code, "INVALID_POLICY_PROFILE")
+
+    def test_preflight_loads_repo_code_mower_yml_policy_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+
+            def p2_runner(_req: preflight.PreflightLaneRequest) -> dict:
+                return {"verdict": "blocked", "findings": [{"severity": "P2", "title": "Advisory under solo", "file": "app.py", "line": 2, "detail": "x"}]}
+
+            (repo / "code-mower.yml").write_text("audit:\n  policy_profile: solo\n", encoding="utf-8")
+
+            # Without --policy-profile, run_preflight() loads solo from code-mower.yml (P2 is advisory -> pass).
+            rc_cfg, out_cfg, _ = _run_preflight_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"], runner=p2_runner
+            )
+            self.assertEqual(rc_cfg, 0)
+            cfg_payload = json.loads(out_cfg)
+            self.assertEqual((cfg_payload["policy_profile"], cfg_payload["fail_on"], cfg_payload["verdict"]), ("solo", "P1", "pass"))
+            self.assertEqual(cfg_payload["policy_compliance"]["unevaluated_locally"], [])
+
+            # Explicit --policy-profile team overrides code-mower.yml back to P2 blocking.
+            rc_cli, out_cli, _ = _run_preflight_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--policy-profile", "team", "--json"], runner=p2_runner
+            )
+            self.assertEqual(rc_cli, 1)
+            cli_payload = json.loads(out_cli)
+            self.assertEqual((cli_payload["policy_profile"], cli_payload["fail_on"], cli_payload["verdict"]), ("team", "P2", "blocked"))
+
+            # Invalid audit.policy_profile in code-mower.yml fails closed (exit 2, INVALID_POLICY_PROFILE).
+            (repo / "code-mower.yml").write_text("audit:\n  policy_profile: invalid\n", encoding="utf-8")
+            rc_invalid, out_invalid, _ = _run_preflight_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"], runner=p2_runner
+            )
+            self.assertEqual(rc_invalid, 2)
+            self.assertEqual(json.loads(out_invalid)["error_code"], "INVALID_POLICY_PROFILE")
 
 
 if __name__ == "__main__":
