@@ -27,8 +27,8 @@ INTEGRITY_PINNED_DIGEST, INTEGRITY_UNVERIFIED_MISSING, QUALIFICATION_UNTESTED = 
 MOVING_VERSION_TAGS = frozenset({"latest", "canary", "nightly", "next", "head", "main", "master", "edge", "rolling", "unpinned", "current", "stable", "tip"})
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash", "cmd", "powershell", "pwsh"})
 _ENV_VAL_OPTS = frozenset({"-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0"})
-_NPX_VAL_OPTS = frozenset({"-p", "--package", "--cache", "--prefix", "--userconfig", "--registry", "--node-options"})
-_UVX_VAL_OPTS = frozenset({"--from", "-p", "--python", "-w", "--with", "--index-url", "-i", "--extra-index-url", "--index", "--cache-dir", "--config-file", "--directory", "--project", "--default-index"})
+_NPX_VAL_OPTS = frozenset({"--cache", "--prefix", "--userconfig", "--registry", "--node-options"})
+_UVX_VAL_OPTS = frozenset({"-p", "--python", "--index-url", "-i", "--extra-index-url", "--index", "--cache-dir", "--config-file", "--directory", "--project", "--default-index"})
 _PIP_VAL_OPTS = frozenset({"-t", "--target", "--prefix", "--root", "--src", "-i", "--index-url", "--extra-index-url", "-f", "--find-links", "--python-version", "--platform", "--implementation", "--abi", "--cache-dir", "--timeout", "--retries", "--proxy", "--cert", "--client-cert", "--trusted-host"})
 _FORBIDDEN_AUTH_KEYS = frozenset({"authority_granted", "review_authority", "merge_authority", "grants_review_authority", "grants_merge_authority", "auto_approve"})
 _SLUG_RE, _PLAT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z"), re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -127,7 +127,7 @@ def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
             t = cmd[i]
             if t == "--call" or t.startswith("--call="):
                 raise AcpRegistryError("npx argv must not use shell -c/--call")
-            if t == "--package":
+            if t in {"-p", "--package"}:
                 if i + 1 >= len(cmd):
                     raise AcpRegistryError("npx -p/--package requires a pinned package spec")
                 pkgs.append(cmd[i + 1])
