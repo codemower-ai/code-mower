@@ -144,10 +144,16 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
     norm = text.replace("\r\n", "\n")
     lines = (norm[:-1] if norm.endswith("\n") else norm).split("\n") if norm else []
     added = deleted = old_rem = new_rem = 0
-    files: set[tuple[str, str]] = set()
+    files: set[tuple[str, ...]] = set()
     plain_entries: list[tuple[str | None, str | None]] = []
     in_git = in_hunk = in_binary = False
-    plain_old: str | None = None
+    git_header = git_from = git_to = plain_old = None
+
+    def _flush_git() -> None:
+        nonlocal in_git, git_header, git_from, git_to
+        if in_git and git_header:
+            files.add(("git", git_header, git_from or "", git_to or ""))
+        in_git, git_header, git_from, git_to = False, None, None, None
 
     def _parse_binary_paths(raw_line: str) -> tuple[str | None, str | None]:
         body = raw_line[len("Binary files ") : -len(" differ")]
@@ -195,9 +201,8 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
                 continue
             in_hunk = False
         if line.startswith("diff --git "):
-            header = line[11:].rstrip("\r\n")
-            if header:
-                files.add(("git", header))
+            _flush_git()
+            git_header = line[11:].rstrip("\r\n") or None
             in_git, in_hunk, plain_old = True, False, None
         elif line == "GIT binary patch":
             in_binary, in_hunk = True, False
@@ -211,7 +216,12 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
             old_rem = int(hm.group(2)) if hm.group(2) is not None else 1
             new_rem = int(hm.group(4)) if hm.group(4) is not None else 1
             in_hunk = old_rem > 0 or new_rem > 0
-        elif not in_git:
+        elif in_git:
+            if line.startswith(("rename from ", "copy from ")):
+                git_from = _norm_path(line.split(" from ", 1)[1], strip_tab=False) or git_from
+            elif line.startswith(("rename to ", "copy to ")):
+                git_to = _norm_path(line.split(" to ", 1)[1], strip_tab=False) or git_to
+        else:
             if line.startswith("--- "):
                 plain_old = _norm_path(line[4:])
             elif line.startswith("+++ "):
@@ -219,6 +229,7 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
                 if plain_old or plain_new:
                     plain_entries.append((plain_old, plain_new))
                 plain_old = None
+    _flush_git()
 
     if plain_entries:
         both = [(o, n) for o, n in plain_entries if o is not None and n is not None]

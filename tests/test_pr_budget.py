@@ -173,6 +173,12 @@ class PrBudgetTests(unittest.TestCase):
         self.assertEqual(pr_budget.compute_diff_budget_metrics(surrogate_str), (1, 1, 1, len(surrogate_raw)))
         self.assertEqual(pr_budget.compute_diff_budget_metrics(surrogate_str, diff_bytes=123), (1, 1, 1, 123))
 
+        ambiguous_renames = (
+            "diff --git a/foo b/bar b/baz\nsimilarity index 100%\nrename from foo\nrename to bar b/baz\n"
+            "diff --git a/foo b/bar b/baz\nsimilarity index 100%\nrename from foo b/bar\nrename to baz\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(ambiguous_renames)[:3], (0, 0, 2))
+
     def test_threshold_and_input_validation_rejects_invalid_values(self) -> None:
         for bad in (0, -1, True, False, 1.5, "600", None):
             for field_name in ("max_loc", "max_files", "max_diff_bytes"):
