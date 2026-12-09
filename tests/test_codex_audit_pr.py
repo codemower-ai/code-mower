@@ -1284,5 +1284,47 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertIn("L2: +second = 3", prompt)
 
 
+    def test_run_codex_review_wires_and_cleans_ephemeral_scratch_tmpdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            worktree = Path(tmp) / "wt"
+            worktree.mkdir()
+            seen: list[tuple[list[str], dict[str, str], Path]] = []
+
+            def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                env = dict(kwargs["env"])  # type: ignore[arg-type]
+                scratch = Path(env["TMPDIR"])
+                seen.append((list(command), env, scratch))
+                self.assertTrue(scratch.is_dir())
+                self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
+                self.assertNotIn(worktree.resolve(), scratch.resolve().parents)
+                self.assertEqual(env["TEMP"], str(scratch))
+                self.assertEqual(env["TMP"], str(scratch))
+                self.assertEqual(env["PYTEST_DEBUG_TEMPROOT"], str(scratch))
+                self.assertIn("--sandbox", command)
+                self.assertEqual(command[command.index("--sandbox") + 1], "read-only")
+                if len(seen) == 1:
+                    out_idx = command.index("--output-last-message") + 1
+                    Path(command[out_idx]).write_text("No blockers.", encoding="utf-8")
+                    return subprocess.CompletedProcess(command, 0, stdout="No blockers.", stderr="")
+                return subprocess.CompletedProcess(command, 2, stdout="", stderr="boom")
+
+            config = cap.AuditConfig(github_token="", repo_paths={}, base_ref="origin/main")
+            with (
+                mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
+                mock.patch.object(cap, "run_subprocess_with_progress", side_effect=fake_run),
+            ):
+                prose, _ = cap.run_codex_review(config, worktree)
+                self.assertEqual(prose, "No blockers.")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    cap.run_codex_review(config, worktree)
+
+            self.assertEqual(len(seen), 2)
+            # Both success and failure paths clean up their ephemeral scratch TMPDIRs.
+            for _cmd, _env, scratch in seen:
+                self.assertFalse(scratch.exists())
+                self.assertFalse(scratch.parent.exists())
+            self.assertNotEqual(seen[0][2], seen[1][2])
+
+
 if __name__ == "__main__":
     unittest.main()

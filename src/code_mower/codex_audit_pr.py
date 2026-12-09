@@ -1175,7 +1175,11 @@ def _discover_venv(local_repo: Path) -> Optional[Path]:
     return None
 
 
-def _build_subprocess_env(venv_path: Optional[Path]) -> Dict[str, str]:
+def _build_subprocess_env(
+    venv_path: Optional[Path],
+    *,
+    temp_dir: Optional[Path] = None,
+) -> Dict[str, str]:
     """Return an env dict for the `codex review` subprocess.
 
     When `venv_path` is a real path with `bin/python`, prepend
@@ -1214,6 +1218,14 @@ def _build_subprocess_env(venv_path: Optional[Path]) -> Dict[str, str]:
     from code_mower.provider_runners.github_auth import provider_unset_env_names
     for sensitive in provider_unset_env_names(env):
         env.pop(sensitive, None)
+    if temp_dir is not None and str(temp_dir) not in ("", ".") and not temp_dir.is_symlink():
+        abs_temp = temp_dir.resolve()
+        if abs_temp.is_dir():
+            temp_str = str(abs_temp)
+            env["TMPDIR"] = temp_str
+            env["TEMP"] = temp_str
+            env["TMP"] = temp_str
+            env["PYTEST_DEBUG_TEMPROOT"] = temp_str
     if venv_path is None:
         return env
     # Path("") and Path(".") both stringify as "." and resolve to cwd.
@@ -1462,54 +1474,56 @@ def run_codex_review(
         env_name="CODEX_CLI_PATH",
     )
     tmp_dir = _make_secure_temp_dir("codex-audit-review-")
-    review_path = tmp_dir / "review.txt"
-    prompt = ""
-    context_omission_notice = ""
-    if trusted_context.strip() or config.private_evidence:
-        wrapper_context = _build_codex_wrapper_review_context(
-            worktree_path,
-            config,
-        )
-        if wrapper_context.was_truncated:
-            if config.private_evidence:
-                shutil.rmtree(str(tmp_dir), ignore_errors=True)
-                raise ContextError("private evidence cannot be omitted from the review")
-            context_omission_notice = _codex_context_omission_notice(
-                diff_bytes=wrapper_context.full_diff_bytes,
-                hard_limit_bytes=wrapper_context.hard_limit_bytes,
+    try:
+        scratch_tmp = tmp_dir / "tmp"
+        scratch_tmp.mkdir(mode=0o700)
+        os.chmod(scratch_tmp, 0o700)
+        review_path = tmp_dir / "review.txt"
+        prompt = ""
+        context_omission_notice = ""
+        if trusted_context.strip() or config.private_evidence:
+            wrapper_context = _build_codex_wrapper_review_context(
+                worktree_path,
+                config,
             )
-        else:
+            if wrapper_context.was_truncated:
+                if config.private_evidence:
+                    raise ContextError("private evidence cannot be omitted from the review")
+                context_omission_notice = _codex_context_omission_notice(
+                    diff_bytes=wrapper_context.full_diff_bytes,
+                    hard_limit_bytes=wrapper_context.hard_limit_bytes,
+                )
+            else:
+                command = _codex_exec_command(
+                    config,
+                    "--sandbox",
+                    "read-only",
+                    "--output-last-message",
+                    str(review_path),
+                    "-",
+                    skip_git_repo_check=True,
+                )
+                cwd = tmp_dir
+                prompt = _codex_wrapper_review_prompt(
+                    base_ref=config.base_ref,
+                    trusted_context=trusted_context,
+                    review_context=wrapper_context,
+                    private_evidence_text=config.private_evidence,
+                )
+                env = _build_subprocess_env(None, temp_dir=scratch_tmp)
+        if not prompt:
             command = _codex_exec_command(
                 config,
                 "--sandbox",
                 "read-only",
+                "review",
+                "--base",
+                config.base_ref,
                 "--output-last-message",
                 str(review_path),
-                "-",
-                skip_git_repo_check=True,
             )
-            cwd = tmp_dir
-            prompt = _codex_wrapper_review_prompt(
-                base_ref=config.base_ref,
-                trusted_context=trusted_context,
-                review_context=wrapper_context,
-                private_evidence_text=config.private_evidence,
-            )
-            env = _build_subprocess_env(None)
-    if not prompt:
-        command = _codex_exec_command(
-            config,
-            "--sandbox",
-            "read-only",
-            "review",
-            "--base",
-            config.base_ref,
-            "--output-last-message",
-            str(review_path),
-        )
-        cwd = worktree_path
-        env = _build_subprocess_env(config.venv_path)
-    try:
+            cwd = worktree_path
+            env = _build_subprocess_env(config.venv_path, temp_dir=scratch_tmp)
         run_kwargs: Dict[str, Any] = {
             "progress": config.progress or AuditProgress("codex-audit"),
             "phase": "codex-review",
