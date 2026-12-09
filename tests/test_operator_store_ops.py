@@ -257,6 +257,17 @@ class OperatorStoreOpsTests(unittest.TestCase):
             # ANALYZE populates sqlite_stat1; full sqlite_master capture detects it and verifies rollback removes it.
             r_stat = rehearse_snapshot_rollback(store, self.root / "backups" / "snap-stat.db", mutate_fn=lambda iso: iso._conn_or_raise().execute("ANALYZE"), trusted_root=self.root)
             self.assertEqual((r_stat.integrity_ok, r_stat.mutation_observed, r_stat.state_matches_pre_mutation), (True, True, True))
+            # Schema-destructive mutation (DROP TABLE schema_meta) and falsy callable mutate_fn both work cleanly.
+            drop_target = self.root / "restored" / "drop-rollback.db"
+            r_drop = rehearse_snapshot_rollback(store, self.root / "backups" / "snap-drop.db", mutate_fn=lambda iso: iso._conn_or_raise().execute("DROP TABLE schema_meta"), restore_path=drop_target, trusted_root=self.root)
+            self.assertEqual((r_drop.integrity_ok, r_drop.mutation_observed, r_drop.state_matches_pre_mutation, r_drop.schema_version), (True, True, True, SCHEMA_VERSION))
+            with OperatorStore(drop_target, clock=lambda: now[0], trusted_root=self.root) as drop_restored:
+                self.assertEqual(drop_restored.schema_version(), SCHEMA_VERSION)
+            class _FalsyNoop:
+                def __bool__(self) -> bool: return False
+                def __call__(self, _iso: OperatorStore) -> None: pass
+            r_falsy = rehearse_snapshot_rollback(store, self.root / "backups" / "snap-falsy.db", mutate_fn=_FalsyNoop(), trusted_root=self.root)
+            self.assertEqual((r_falsy.integrity_ok, r_falsy.mutation_observed, r_falsy.state_matches_pre_mutation), (True, False, True))
             # Dynamic full-table capture preserves SQLite storage classes (int 1 vs float 1.0) and rolls back cleanly.
             ext_db, ext_target = self.root / "state" / "ext.db", self.root / "restored" / "ext-rollback.db"
             with OperatorStore(ext_db, clock=lambda: now[0]) as ext_store:

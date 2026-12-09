@@ -352,9 +352,6 @@ def _row_sort_key(row: tuple[tuple[str, Any], ...]) -> tuple[tuple[str, str], ..
     return tuple((t, repr(v)) for t, v in row)
 
 def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
-    ver_row = conn.execute("SELECT schema_version FROM schema_meta WHERE id=1").fetchone()
-    if ver_row is None or not isinstance(ver_row[0], int):
-        raise StoreSchemaError("missing schema_version")
     uv_row, app_row = conn.execute("PRAGMA user_version").fetchone(), conn.execute("PRAGMA application_id").fetchone()
     ddl = [tuple(r) for r in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type ASC, name ASC")]
     tables: dict[str, dict[str, Any]] = {}
@@ -375,7 +372,7 @@ def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
         rows = sorted((_typed_row(tuple(r)) for r in raw_rows), key=_row_sort_key)
         tables[str(tbl)] = {"columns": cols, "rows": rows}
     return {
-        "schema_version": int(ver_row[0]), "user_version": 0 if uv_row is None else int(uv_row[0]),
+        "user_version": 0 if uv_row is None else int(uv_row[0]),
         "application_id": 0 if app_row is None else int(app_row[0]), "sqlite_master": ddl, "tables": tables,
     }
 
@@ -420,7 +417,7 @@ def rehearse_snapshot_rollback(
     try:
         staged = restore_snapshot(snap, rehearsal_db, active_store=store, trusted_root=root)
         with OperatorStore(staged, clock=store._clock, trusted_root=root) as isolated:
-            (mutate_fn or _default_rehearsal_mutate)(isolated)
+            (_default_rehearsal_mutate if mutate_fn is None else mutate_fn)(isolated)
             post_state = _capture_state(isolated)
             isolated._conn_or_raise().execute("PRAGMA wal_checkpoint(TRUNCATE)")
         mutation_observed = post_state != pre_state
@@ -433,7 +430,7 @@ def rehearse_snapshot_rollback(
             published = restore_snapshot(snap, target, active_store=store, trusted_root=root, expected_state=pre_state)
         return RollbackRehearsalResult(
             backup_path=snap, restore_path=published,
-            schema_version=restored_state["schema_version"], integrity_ok=True, mutation_observed=mutation_observed, state_matches_pre_mutation=True,
+            schema_version=SCHEMA_VERSION, integrity_ok=True, mutation_observed=mutation_observed, state_matches_pre_mutation=True,
             pre_mutation_counts=_state_counts(pre_state), post_mutation_counts=_state_counts(post_state), restored_counts=_state_counts(restored_state),
         )
     finally:
