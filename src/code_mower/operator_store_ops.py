@@ -351,7 +351,17 @@ def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
     for (tbl,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND (name NOT LIKE 'sqlite_%' OR name='sqlite_sequence') ORDER BY name ASC"):
         q = str(tbl).replace('"', '""')
         cols = [str(r[1]) for r in conn.execute(f'PRAGMA table_info("{q}")')]
-        rows = sorted((_typed_row(tuple(r)) for r in conn.execute(f'SELECT * FROM "{q}"')), key=_row_sort_key)
+        col_lowers = {c.lower() for c in cols}
+        alias = next((a for a in ("_rowid_", "oid", "rowid") if a not in col_lowers), None)
+        raw_rows = None
+        if alias is not None:
+            try:
+                raw_rows = conn.execute(f'SELECT "{alias}", * FROM "{q}"').fetchall()
+            except sqlite3.OperationalError:
+                raw_rows = None
+        if raw_rows is None:
+            raw_rows = conn.execute(f'SELECT * FROM "{q}"').fetchall()
+        rows = sorted((_typed_row(tuple(r)) for r in raw_rows), key=_row_sort_key)
         tables[str(tbl)] = {"columns": cols, "rows": rows}
     return {
         "schema_version": int(ver_row[0]), "user_version": 0 if uv_row is None else int(uv_row[0]),

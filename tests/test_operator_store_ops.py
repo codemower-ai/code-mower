@@ -266,6 +266,19 @@ class OperatorStoreOpsTests(unittest.TestCase):
                 rows = [tuple(r) for r in ext_restored._conn_or_raise().execute("SELECT k, v FROM ext_notes ORDER BY k")]
                 self.assertEqual(rows, [("a", None), ("b", 1), ("c", b"raw")])
                 self.assertIs(type(rows[1][1]), int)
+                # Implicit rowid-only change (plus WITHOUT ROWID compatibility) is detected and rolled back.
+                orig_rid = ext_restored._conn_or_raise().execute("SELECT _rowid_ FROM ext_notes WHERE k='a'").fetchone()[0]
+                ext_restored._conn_or_raise().execute("CREATE TABLE ext_no_rid (k TEXT PRIMARY KEY, v INT) WITHOUT ROWID")
+                ext_restored._conn_or_raise().execute("INSERT INTO ext_no_rid VALUES ('x', 1)")
+                rid_target = self.root / "restored" / "rid-rollback.db"
+                r_rid = rehearse_snapshot_rollback(
+                    ext_restored, self.root / "backups" / "snap-rid.db",
+                    mutate_fn=lambda iso: iso._conn_or_raise().execute("UPDATE ext_notes SET _rowid_ = _rowid_ + 100 WHERE k='a'"),
+                    restore_path=rid_target, trusted_root=self.root,
+                )
+                self.assertEqual((r_rid.integrity_ok, r_rid.mutation_observed, r_rid.state_matches_pre_mutation), (True, True, True))
+            with OperatorStore(rid_target, clock=lambda: now[0], trusted_root=self.root) as rid_restored:
+                self.assertEqual(rid_restored._conn_or_raise().execute("SELECT _rowid_ FROM ext_notes WHERE k='a'").fetchone()[0], orig_rid)
             # AUTOINCREMENT sqlite_sequence advance (insert + delete leaving rows identical) is detected and rolled back.
             seq_db, seq_target = self.root / "state" / "seq.db", self.root / "restored" / "seq-rollback.db"
             with OperatorStore(seq_db, clock=lambda: now[0]) as seq_store:
