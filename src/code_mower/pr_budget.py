@@ -11,8 +11,6 @@ PR_BUDGET_SCHEMA = "code_mower.prBudget.v1"
 DEFAULT_MAX_LOC, DEFAULT_MAX_FILES, DEFAULT_MAX_DIFF_BYTES = 600, 15, 180_000
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-_BINARY_GIT_RE = re.compile(r'^Binary files (.+?) and (b/.+|/dev/null|"b/.+") differ$')
-_BINARY_GENERIC_RE = re.compile(r"^Binary files (.+) and (.+) differ$")
 _GIT_ESCAPES: dict[str, int] = {
     "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A, "r": 0x0D, "t": 0x09, "v": 0x0B, '"': 0x22, "\\": 0x5C,
 }
@@ -67,6 +65,13 @@ class PrBudgetReport:
             val = getattr(self, name)
             if not isinstance(val, tuple) or not all(isinstance(item, str) for item in val):
                 raise TypeError(f"{name} must be a tuple of strings")
+        expected_within = (
+            self.changed_loc <= self.thresholds.max_loc
+            and self.changed_files <= self.thresholds.max_files
+            and self.diff_bytes <= self.thresholds.max_diff_bytes
+        )
+        if self.within_budget != expected_within:
+            raise ValueError("within_budget must match threshold evaluation")
         if self.within_budget != (not self.breaches):
             raise ValueError("within_budget must match whether breaches is empty")
 
@@ -155,30 +160,6 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
             files.add(("git", git_header, git_from or "", git_to or ""))
         in_git, git_header, git_from, git_to = False, None, None, None
 
-    def _parse_binary_paths(raw_line: str) -> tuple[str | None, str | None]:
-        body = raw_line[len("Binary files ") : -len(" differ")]
-        if body.startswith("/dev/null and "):
-            return None, _norm_path(body[len("/dev/null and ") :], strip_tab=False)
-        if body.endswith(" and /dev/null"):
-            return _norm_path(body[: -len(" and /dev/null")], strip_tab=False), None
-        mid = (len(body) - 5) // 2
-        if len(body) >= 7 and (len(body) - 5) % 2 == 0 and body[mid : mid + 5] == " and " and body[:mid] == body[mid + 5 :]:
-            path = _norm_path(body[:mid], strip_tab=False)
-            return path, path
-        if "/" in body:
-            first_slash = body.find("/")
-            pos = body.find(" and ", first_slash + 1)
-            while pos != -1:
-                left, right = body[:pos], body[pos + 5 :]
-                r_slash = right.find("/")
-                if r_slash > 0 and left[first_slash + 1 :] == right[r_slash + 1 :] and right[r_slash + 1 :]:
-                    return _norm_path(left, strip_tab=False), _norm_path(right, strip_tab=False)
-                pos = body.find(" and ", pos + 1)
-        match = _BINARY_GIT_RE.match(raw_line) or _BINARY_GENERIC_RE.match(raw_line)
-        if match is None:
-            return None, None
-        return _norm_path(match.group(1), strip_tab=False), _norm_path(match.group(2), strip_tab=False)
-
     for line in lines:
         if in_binary:
             if not line.startswith("diff --git "):
@@ -209,9 +190,9 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
         elif line.startswith("Binary files ") and line.endswith(" differ"):
             in_hunk = False
             if not in_git:
-                raw_old, raw_new = _parse_binary_paths(line)
-                if raw_old or raw_new:
-                    plain_entries.append((raw_old, raw_new))
+                body = line[len("Binary files ") : -len(" differ")]
+                if body:
+                    files.add(("binary", body))
         elif (hm := _HUNK_RE.match(line)) is not None:
             old_rem = int(hm.group(2)) if hm.group(2) is not None else 1
             new_rem = int(hm.group(4)) if hm.group(4) is not None else 1

@@ -179,6 +179,12 @@ class PrBudgetTests(unittest.TestCase):
         )
         self.assertEqual(pr_budget.compute_diff_budget_metrics(ambiguous_renames)[:3], (0, 0, 2))
 
+        nested_binary = (
+            "Binary files old/tree/foo and bar.png and new/foo and bar.png differ\n"
+            "Binary files old/tree/baz and bar.png and new/baz and bar.png differ\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(nested_binary)[:3], (0, 0, 2))
+
     def test_threshold_and_input_validation_rejects_invalid_values(self) -> None:
         for bad in (0, -1, True, False, 1.5, "600", None):
             for field_name in ("max_loc", "max_files", "max_diff_bytes"):
@@ -190,6 +196,8 @@ class PrBudgetTests(unittest.TestCase):
             pr_budget.evaluate_pr_budget(added_lines=True, deleted_lines=0, changed_files=1, diff_bytes=10)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             pr_budget.PrBudgetReport(changed_loc=1, added_lines=1, deleted_lines=0, changed_files=1, diff_bytes=10, within_budget=True, breaches=("x",))
+        with self.assertRaises(ValueError):
+            pr_budget.PrBudgetReport(changed_loc=700, added_lines=700, deleted_lines=0, changed_files=1, diff_bytes=10, within_budget=True, breaches=())
         with self.assertRaises(TypeError):
             pr_budget.compute_diff_budget_metrics(123)  # type: ignore[arg-type]
 
