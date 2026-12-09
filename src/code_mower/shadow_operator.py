@@ -32,8 +32,11 @@ _LEASE_STATUS_MAP = {"active": "active", "in_renewal_gap": "renewal_gap", "expir
 
 
 def _req_repo(value: Any) -> str:
-    repo = _req_str("repo", value)
-    if not _REPO_RE.fullmatch(repo) or _SECRET_RE.search(repo):
+    raw = _req_str("repo", value)
+    if _SECRET_RE.search(raw):
+        raise StoreValidationError("repo must match 'owner/name' without secret material")
+    repo = raw.strip().lower()
+    if not _REPO_RE.fullmatch(repo):
         raise StoreValidationError("repo must match 'owner/name' without secret material")
     owner, name = repo.split("/", 1)
     if owner in {".", ".."} or name in {".", ".."}:
@@ -202,11 +205,14 @@ class ShadowOperator:
         """Persist validated PR snapshots under singleton lease with zero external side effects."""
         if isinstance(observations, (str, bytes)) or not isinstance(observations, Sequence):
             raise StoreValidationError("observations must be a sequence of ObservedPrSnapshot")
+        now = _req_num("now", self._store._clock())
         prepared: list[tuple[ObservedPrSnapshot, str, dict[str, Any], dict[str, Any]]] = []
         seen_prs: set[tuple[str, int]] = set()
         for item in observations:
             if not isinstance(item, ObservedPrSnapshot):
                 raise StoreValidationError("each observation must be an ObservedPrSnapshot")
+            if item.observed_at > now:
+                raise StoreValidationError("observed_at cannot be in the future relative to store clock")
             pr_id = (item.repo, item.pr_number)
             if pr_id in seen_prs:
                 raise StoreValidationError(f"duplicate observation for {item.repo}#{item.pr_number}")
@@ -241,7 +247,7 @@ class ShadowOperator:
                     continue
                 if same_lease:
                     prev_obs = existing.payload_metadata.get("observed_at")
-                    if isinstance(prev_obs, (int, float)) and not isinstance(prev_obs, bool) and prev_obs > snap.observed_at:
+                    if isinstance(prev_obs, (int, float)) and not isinstance(prev_obs, bool) and prev_obs <= lease.acquired_at and prev_obs > snap.observed_at:
                         with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
                             pass
                         unchanged += 1

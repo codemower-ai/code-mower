@@ -208,6 +208,36 @@ class ShadowOperatorTests(unittest.TestCase):
             after = build_operator_lifecycle_view(store, lease_key="org/repo")
             self.assertEqual((rec.intents_reconciled, rec.intents_recorded, after["queue"]["uncertain_intent_count"], after["queue"]["recovery_needed"]), (1, 1, 0, False))
 
+    def test_repo_normalization_and_future_observed_at_handling(self) -> None:
+        now = [100.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            op = ShadowOperator(store, lease_key="org/repo", owner_id="op-1", ttl_seconds=60.0, renewal_seconds=30.0)
+            # 1. Mixed-case repo duplicates in the same tick are rejected before lease acquire.
+            with self.assertRaises(StoreValidationError):
+                op.tick_observe((_snap(1, repo="Owner/Repo", observed_at=100.0), _snap(1, repo="owner/repo", observed_at=100.0)))
+            self.assertIsNone(store.get_lease("org/repo"))
+            # 2. Future observed_at > store._clock() is rejected before lease acquire or writes.
+            with self.assertRaises(ValueError):
+                op.tick_observe((_snap(1, repo="Owner/Repo", observed_at=105.0),))
+            self.assertIsNone(store.get_lease("org/repo"))
+            self.assertIsNone(store.get_work_item("pr:owner/repo#1"))
+            # 3. Sequential ticks with mixed-case repo update the exact same canonical work_key.
+            op.tick_observe((_snap(1, repo="Owner/Repo", gate_state="waiting", observed_at=100.0),))
+            now[0] = 110.0
+            op.tick_observe((_snap(1, repo="owner/repo", gate_state="ready", observed_at=110.0, pending_lanes=(), action_needed="none"),))
+            self.assertEqual((store.get_work_item("pr:owner/repo#1").state, build_operator_lifecycle_view(store, lease_key="org/repo")["queue"]["total_active"]), ("ready", 1))
+            # 4. Valid current observation supersedes a preexisting corrupted future timestamp in the DB.
+            store._conn_or_raise().execute(
+                "UPDATE work_items SET payload_metadata_json=? WHERE work_key='pr:owner/repo#1'",
+                (json.dumps({**_snap(1, repo="owner/repo", gate_state="ready", observed_at=999.0, pending_lanes=(), action_needed="none").to_metadata()}),),
+            )
+            skewed = build_operator_lifecycle_view(store, lease_key="org/repo")
+            self.assertEqual((skewed["freshness"]["freshness_state"], skewed["freshness"]["clock_skew"]), ("stale", True))
+            now[0] = 120.0
+            res = op.tick_observe((_snap(1, repo="owner/repo", gate_state="needs_fix", observed_at=120.0, blocked_lanes=("codex",), action_needed="fix_findings"),))
+            recovered = build_operator_lifecycle_view(store, lease_key="org/repo")
+            self.assertEqual((res.items_recorded, store.get_work_item("pr:owner/repo#1").state, recovered["freshness"]["last_observed_at"], recovered["freshness"]["freshness_state"], recovered["freshness"]["clock_skew"]), (1, "needs_fix", 120.0, "fresh", False))
+
 
 if __name__ == "__main__":
     unittest.main()
