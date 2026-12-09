@@ -133,9 +133,24 @@ class OperatorStoreTests(unittest.TestCase):
     def test_metadata_privacy_bounds_and_schema_backup_rollback(self) -> None:
         with OperatorStore(self.db_path) as store:
             lease = store.acquire_lease("repo/main", "owner-a", ttl_seconds=60.0, now=10.0)
-            for bad in ({"diff": "@@ -1 +1 @@"}, {"nested": {"prompt": "raw"}}, {"note": "ghp_" + "A" * 30}, {"blob": "x" * (MAX_METADATA_BYTES + 1)}):
-                with self.assertRaises(StoreValidationError):
+            for bad in (
+                {"diff": "@@ -1 +1 @@"},
+                {"nested": {"prompt": "raw"}},
+                {"note": "ghp_" + "A" * 30},
+                {"ghp_" + "A" * 30: "ok"},
+                {"nested": [{"Bearer " + "x" * 24: 1}]},
+                {"blob": "x" * (MAX_METADATA_BYTES + 1)},
+            ):
+                with self.assertRaises(ValueError):
                     store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w1", state="admitted", payload_metadata=bad, now=11.0)
+            for active_dest in (self.db_path, *(Path(f"{self.db_path}{s}") for s in ("-wal", "-shm", "-journal"))):
+                with self.assertRaises(StoreValidationError):
+                    store.backup_snapshot(active_dest)
+            link_dest = self.root / "backups" / "link.db"
+            link_dest.parent.mkdir(mode=0o700, exist_ok=True)
+            os.symlink(self.root / "backups" / "target.db", link_dest)
+            with self.assertRaises(StoreSecurityError):
+                store.backup_snapshot(link_dest)
             store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w1", state="admitted", payload_metadata={"head_sha": "a" * 40, "attempt": 1}, now=12.0)
             snap = store.backup_snapshot(self.root / "backups" / "snap-v1.db")
             self.assertEqual(stat.S_IMODE(os.lstat(snap).st_mode), 0o600)
@@ -246,6 +261,32 @@ class OperatorStoreTests(unittest.TestCase):
         with mock.patch("code_mower.operator_store.os.mkdir", side_effect=lambda p, m=0o777: (os.symlink(self.db_path.parent, p), (_ for _ in ()).throw(FileExistsError(p)))):
             with self.assertRaises(StoreSecurityError):
                 OperatorStore(self.root / "race-link" / "operator.db")
+        # Disappearing sidecar during concurrent reopen never crashes.
+        wal_path, orig_lstat = Path(f"{self.db_path}-wal"), os.lstat
+
+        def disappearing_wal(path):
+            if Path(path) == wal_path:
+                raise FileNotFoundError(path)
+            return orig_lstat(path)
+
+        with mock.patch("code_mower.operator_store.os.lstat", side_effect=disappearing_wal):
+            with OperatorStore(self.db_path) as s4:
+                self.assertTrue(s4.verify_integrity())
+        # BaseException (KeyboardInterrupt) inside a write transaction rolls back cleanly.
+        interrupt = [False]
+
+        def flaky_clock() -> float:
+            if interrupt[0]:
+                raise KeyboardInterrupt("simulated ctrl-c")
+            return 200.0
+
+        with OperatorStore(self.db_path, clock=flaky_clock) as s5:
+            interrupt[0] = True
+            with self.assertRaises(KeyboardInterrupt):
+                s5.acquire_lease("repo/kb", "owner-a", ttl_seconds=30.0)
+            self.assertFalse(s5._conn_or_raise().in_transaction)
+            interrupt[0] = False
+            self.assertEqual(s5.acquire_lease("repo/kb", "owner-a", ttl_seconds=30.0).fencing_token, 1)
 
 
 if __name__ == "__main__":

@@ -53,7 +53,7 @@ class StoreSchemaError(OperatorStoreError):
     """Unsupported, newer, or corrupt store schema or SQLite integrity failure."""
 class StoreSecurityError(OperatorStoreError):
     """DB path violates symlink, ownership, or permission invariants."""
-class StoreValidationError(OperatorStoreError):
+class StoreValidationError(OperatorStoreError, ValueError):
     """Invalid input, metadata bound/privacy violation, or illegal transition."""
 class LeaseContentionError(OperatorStoreError):
     """Lease is actively held by a different owner."""
@@ -126,7 +126,7 @@ def _validate_meta(value: Any, depth: int = 0) -> None:
             _validate_meta(item, depth + 1)
     elif isinstance(value, Mapping):
         for k, item in value.items():
-            if not isinstance(k, str) or not k or len(k) > 128 or k.lower() in FORBIDDEN_METADATA_KEYS:
+            if not isinstance(k, str) or not k or len(k) > 128 or k.lower() in FORBIDDEN_METADATA_KEYS or _SECRET_RE.search(k):
                 raise StoreValidationError(f"disallowed metadata key: {k!r}")
             _validate_meta(item, depth + 1)
     elif not isinstance(value, (float, str)):
@@ -169,11 +169,13 @@ def _ensure_secure_parent(parent: Path) -> None:
             os.chmod(d, 0o700)
 
 def _harden_existing_file(path: Path) -> None:
-    if os.path.lexists(path):
+    try:
         st = os.lstat(path)
         _assert_private(st, path)
         if stat.S_IMODE(st.st_mode) != 0o600:
             os.chmod(path, 0o600)
+    except FileNotFoundError:
+        return
 
 def _open_nofollow(path: Path, flags: int) -> int:
     try:
@@ -186,7 +188,7 @@ def _open_nofollow(path: Path, flags: int) -> int:
         _assert_private(os.fstat(fd), path)
         os.fchmod(fd, 0o600)
         return fd
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
 
@@ -238,7 +240,7 @@ class OperatorStore:
         except sqlite3.DatabaseError as exc:
             self.close()
             raise StoreSchemaError(f"corrupt or unreadable SQLite store: {exc}") from exc
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -264,7 +266,7 @@ class OperatorStore:
         try:
             yield conn
             conn.execute("COMMIT")
-        except Exception:
+        except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
@@ -322,15 +324,23 @@ class OperatorStore:
         conn, dest_path = self._conn_or_raise(), Path(dest)
         _fs_path(dest_path, "backup destination")
         _ensure_secure_parent(dest_path.parent)
-        if os.path.lexists(dest_path):
+        try:
             _assert_private(os.lstat(dest_path), dest_path)
-            if os.path.samefile(dest_path, self._path):
-                raise StoreValidationError("backup destination must differ from active store path")
+        except FileNotFoundError:
+            pass
+        active_paths = (self._path, *(Path(f"{self._path}{s}") for s in _SIDECARS))
+        dest_resolved = dest_path.resolve()
+        if any(dest_resolved == p.resolve() for p in active_paths) or (
+            dest_path.exists() and any(p.exists() and os.path.samefile(dest_path, p) for p in active_paths)
+        ):
+            raise StoreValidationError("backup destination must differ from active store and sidecar paths")
         for s in _SIDECARS:
             sidecar = Path(f"{dest_path}{s}")
-            if os.path.lexists(sidecar):
+            try:
                 _assert_private(os.lstat(sidecar), sidecar)
-                raise StoreValidationError(f"refusing to overwrite destination with sidecar: {sidecar}")
+            except FileNotFoundError:
+                continue
+            raise StoreValidationError(f"refusing to overwrite destination with sidecar: {sidecar}")
         tmp_path = dest_path.parent / f".{dest_path.name}.{uuid.uuid4().hex}.tmp"
         os.close(_open_nofollow(tmp_path, os.O_RDWR | os.O_CREAT | os.O_EXCL))
         try:
@@ -346,9 +356,11 @@ class OperatorStore:
             os.replace(tmp_path, dest_path)
             _fsync_dir(dest_path.parent)
             return dest_path
-        except Exception:
-            if os.path.lexists(tmp_path):
+        except BaseException:
+            try:
                 os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
             raise
 
     def acquire_lease(self, lease_key: str, owner_id: str, *, ttl_seconds: float, now: float | None = None) -> LeaseRecord:
