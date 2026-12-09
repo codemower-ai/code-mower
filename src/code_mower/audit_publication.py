@@ -47,6 +47,8 @@ REDACTED_VALUE = "[redacted]"
 REDACTED_TITLE = "[redacted finding title]"
 LABEL_RUN_ATTEMPTS = 60
 LABEL_RUN_DELAY = 2
+SEAL_PREFIX = "Code Mower reviewer seal "
+SEAL_PROPAGATION_RETRY_DELAYS = (1.0, 2.0, 4.0)
 MAX_AGE = 24 * 60 * 60
 MAX_PAGES = 10
 FIELDS = frozenset(
@@ -819,7 +821,7 @@ def receipt_name(value, comment_id):
 
 
 def seal_name(value):
-    return "Code Mower reviewer seal " + digest(canonical(value))
+    return SEAL_PREFIX + digest(canonical(value))
 
 
 def _load_verified_source_job(io, value, repository):
@@ -847,7 +849,7 @@ def _load_verified_source_job(io, value, repository):
         and job.get("run_attempt") == value["source_run_attempt"]
         and job.get("name") == f"audit ({value['lane']})"
     ]
-    return source, lane_jobs
+    return source, lane_jobs, jobs
 
 
 def _source_job_matches_seal(lane_jobs, value):
@@ -865,7 +867,57 @@ def _source_job_matches_seal(lane_jobs, value):
     return len(bound) == 1 and len(sealed) == 1 and sealed[0].get("id") == value["source_job_id"]
 
 
-def verify_source(io, value, repository):
+def _seal_step_propagation_pending(lane_jobs, all_jobs, candidates):
+    """Return True only when an in-progress bound job may still be propagating its seal step."""
+    source_job_id = candidates[0]["source_job_id"]
+    bound = [job for job in lane_jobs if job.get("id") == source_job_id]
+    if len(bound) != 1:
+        return False
+    expected_names = {seal_name(c) for c in candidates}
+    if any(
+        job.get("id") != source_job_id
+        and isinstance(job.get("steps"), list)
+        and any(isinstance(s, dict) and s.get("name") in expected_names for s in job["steps"])
+        for job in all_jobs
+    ):
+        return False
+    steps = bound[0].get("steps", [])
+    if not isinstance(steps, list):
+        return False
+    expected_steps = []
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        name = step.get("name")
+        if isinstance(name, str) and name.startswith(SEAL_PREFIX) and name not in expected_names:
+            return False
+        if name in expected_names:
+            expected_steps.append(step)
+    if any(s.get("status") == "completed" and s.get("conclusion") != "success" for s in expected_steps):
+        return False
+    if any(s.get("status") != "completed" for s in expected_steps):
+        return True
+    return not expected_steps and bound[0].get("status") != "completed"
+
+
+def _load_verified_source_with_seal_retry(
+    io, candidates, repository, *, retry_delays=SEAL_PROPAGATION_RETRY_DELAYS, sleep=time.sleep
+):
+    for attempt in range(len(retry_delays) + 1):
+        source, lane_jobs, all_jobs = _load_verified_source_job(io, candidates[0], repository)
+        for candidate in candidates:
+            if _source_job_matches_seal(lane_jobs, candidate):
+                return source, lane_jobs, candidate
+        if attempt < len(retry_delays) and _seal_step_propagation_pending(lane_jobs, all_jobs, candidates):
+            sleep(retry_delays[attempt])
+            continue
+        return source, lane_jobs, None
+    raise AssertionError("unreachable")
+
+
+def verify_source(
+    io, value, repository, *, retry_delays=SEAL_PROPAGATION_RETRY_DELAYS, sleep=time.sleep
+):
     """Require a completed seal step in a default-branch reviewer job.
 
     Dispatch credentials cannot write Actions job/step records. The enclosing
@@ -874,11 +926,10 @@ def verify_source(io, value, repository):
     wrapper. Unlike pull_request_target there is no alternate base-ref workflow
     that a builder can replace. The sealed digest binds the actual reviewed head.
     """
-    source, lane_jobs = _load_verified_source_job(io, value, repository)
-    require(
-        _source_job_matches_seal(lane_jobs, value),
-        "source reviewer seal missing or ambiguous",
+    source, _lane_jobs, matched = _load_verified_source_with_seal_retry(
+        io, (value,), repository, retry_delays=retry_delays, sleep=sleep
     )
+    require(matched is not None, "source reviewer seal missing or ambiguous")
     return source
 
 
@@ -1120,7 +1171,7 @@ def recent_runs(io, value):
     )
 
 
-def publish(event, env, io, *, now=None, include_structured_findings=None):
+def publish(event, env, io, *, now=None, include_structured_findings=None, sleep=time.sleep):
     require(
         env.get("GITHUB_EVENT_NAME") == "repository_dispatch" and event.get("action") == EVENT,
         "wrong dispatch event",
@@ -1166,7 +1217,7 @@ def publish(event, env, io, *, now=None, include_structured_findings=None):
     run = io.request(f"/actions/runs/{run_id}")
     verify_run(run, repository, run_id=run_id)
     require(run["head_sha"] == env.get("GITHUB_SHA"), "wrong publishing run binding")
-    verify_source(io, value, repository)
+    verify_source(io, value, repository, sleep=sleep)
     # The per-digest workflow concurrency group serializes reservations for the
     # same artifact. Successful receipt jobs are a second durable replay ledger
     # even if a comment is deleted.
@@ -1203,7 +1254,7 @@ def publish(event, env, io, *, now=None, include_structured_findings=None):
     path = f"/issues/comments/{comment['id']}"
     try:
         current_pr(io, value)
-        verify_source(io, value, repository)
+        verify_source(io, value, repository, sleep=sleep)
         body = render(value, run, comment["id"])
         posted = io.request(path, method="PATCH", body={"body": body})
         require(
@@ -1213,7 +1264,7 @@ def publish(event, env, io, *, now=None, include_structured_findings=None):
             "comment publication mismatch",
         )
         current_pr(io, value)
-        verify_source(io, value, repository)
+        verify_source(io, value, repository, sleep=sleep)
         return posted
     except Exception:
         # Consumers require successful completion: even a failed cleanup cannot
@@ -1409,17 +1460,17 @@ def submit(
                 now=now_ts,
                 include_structured_findings=True,
             )
-            _, lane_jobs = _load_verified_source_job(io, meta_value, repository)
-            if _source_job_matches_seal(lane_jobs, rich_value):
-                value = rich_value
-            elif _source_job_matches_seal(lane_jobs, meta_value):
-                value = meta_value
-            else:
-                raise Refused("source reviewer seal missing or ambiguous")
+            _, _, matched = _load_verified_source_with_seal_retry(
+                io, (rich_value, meta_value), repository, sleep=sleep
+            )
+            require(matched is not None, "source reviewer seal missing or ambiguous")
+            value = matched
         else:
-            _, lane_jobs = _load_verified_source_job(io, meta_value, repository)
-            if _source_job_matches_seal(lane_jobs, meta_value):
-                value = meta_value
+            _, lane_jobs, matched = _load_verified_source_with_seal_retry(
+                io, (meta_value,), repository, sleep=sleep
+            )
+            if matched is not None:
+                value = matched
             else:
                 if repository.get("private") is False:
                     rich_value = project_local(
@@ -1451,7 +1502,7 @@ def submit_value(value, *, io, timeout=900, clock=time.monotonic, sleep=time.sle
             _default_branch_include_structured_findings(io, repository),
             "structured findings not enabled",
         )
-    verify_source(io, value, repository)
+    verify_source(io, value, repository, sleep=sleep)
     current_pr(io, value)
     require(
         not any(
