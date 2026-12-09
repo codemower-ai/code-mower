@@ -1714,6 +1714,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/operator_store.py",
+      "target": "src/code_mower/operator_store.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/package.py",
       "target": "src/code_mower/package.py"
     },
