@@ -31,13 +31,13 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from .. import audit_publication
+from .. import audit_publication, pr_budget
 from ..participants import ALIASES as PARTICIPANT_ALIASES
 from ..provider_registry import REFERENCE_PROVIDERS
 from .auth import (
@@ -596,6 +596,10 @@ class PullRequestSnapshot:
     actions_read_enabled: bool = False
     owner_approved: bool = False
     repo_private: bool | None = None
+    additions: int | None = None
+    deletions: int | None = None
+    changed_files_count: int | None = None
+    diff_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -610,9 +614,11 @@ class GateVerdict:
     context: str = GATE_STATUS_CONTEXT
     target_url: str | None = None
     reasons: tuple[str, ...] = ()
+    pr_budget: Mapping[str, Any] | None = None
+    pr_budget_summary: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "repo": self.repo,
             "pr_number": self.pr_number,
             "head_sha": self.head_sha,
@@ -622,6 +628,44 @@ class GateVerdict:
             "target_url": self.target_url,
             "reasons": list(self.reasons),
         }
+        if self.pr_budget is not None:
+            payload["pr_budget"] = dict(self.pr_budget)
+        if self.pr_budget_summary is not None:
+            payload["pr_budget_summary"] = self.pr_budget_summary
+        return payload
+
+
+def evaluate_snapshot_pr_budget(
+    snapshot: PullRequestSnapshot,
+    *,
+    thresholds: pr_budget.PrBudgetThresholds | None = None,
+) -> pr_budget.PrBudgetReport | None:
+    """Compute an advisory PR budget report from snapshot metadata (never blocks merge)."""
+    diff_bytes = snapshot.diff_bytes if type(snapshot.diff_bytes) is int and snapshot.diff_bytes >= 0 else 0
+    if (
+        type(snapshot.additions) is int and snapshot.additions >= 0
+        and type(snapshot.deletions) is int and snapshot.deletions >= 0
+        and type(snapshot.changed_files_count) is int and snapshot.changed_files_count >= 0
+    ):
+        return pr_budget.evaluate_pr_budget(
+            added_lines=snapshot.additions,
+            deleted_lines=snapshot.deletions,
+            changed_files=snapshot.changed_files_count,
+            diff_bytes=diff_bytes,
+            thresholds=thresholds,
+        )
+    if snapshot.changed_files is not None and not snapshot.changed_files_incomplete:
+        normalized = [
+            parsed for item in snapshot.changed_files if (parsed := _normalize_changed_file_entry(item)) is not None
+        ]
+        return pr_budget.evaluate_pr_budget(
+            added_lines=sum(entry.additions for entry in normalized),
+            deleted_lines=sum(entry.deletions for entry in normalized),
+            changed_files=len(normalized),
+            diff_bytes=diff_bytes,
+            thresholds=thresholds,
+        )
+    return None
 
 
 GateEvaluator = Callable[[PullRequestSnapshot], GateVerdict]
@@ -668,6 +712,8 @@ def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdic
         context=primary.context,
         target_url=primary.target_url,
         reasons=reasons,
+        pr_budget=primary.pr_budget,
+        pr_budget_summary=primary.pr_budget_summary,
     )
 
 
@@ -1161,6 +1207,36 @@ def extract_exact_head_audit_verdicts(
 
 
 def default_metadata_gate_evaluator(
+    snapshot: PullRequestSnapshot,
+    *,
+    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+    require_changed_files: bool = True,
+    protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES,
+    owner_approval_labels: frozenset[str] = frozenset(),
+    budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
+) -> GateVerdict:
+    verdict = _evaluate_metadata_gate_core(
+        snapshot,
+        trusted_audit_authors=trusted_audit_authors,
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
+        require_changed_files=require_changed_files,
+        protected_path_prefixes=protected_path_prefixes,
+        owner_approval_labels=owner_approval_labels,
+    )
+    budget_report = evaluate_snapshot_pr_budget(snapshot, thresholds=budget_thresholds)
+    if budget_report is None:
+        return verdict
+    return replace(
+        verdict,
+        pr_budget=budget_report.to_dict(),
+        pr_budget_summary=pr_budget.format_pr_budget_summary(budget_report).strip(),
+    )
+
+
+def _evaluate_metadata_gate_core(
     snapshot: PullRequestSnapshot,
     *,
     trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
@@ -2425,6 +2501,9 @@ class Reconciler:
                 owner_logins=self._owner_logins,
             )
 
+        raw_additions = pr_payload.get("additions")
+        raw_deletions = pr_payload.get("deletions")
+        raw_changed_count = pr_payload.get("changed_files")
         return PullRequestSnapshot(
             repo=slug,
             repo_id=repo_id,
@@ -2447,6 +2526,9 @@ class Reconciler:
             actions_read_enabled=self._client.actions_read_enabled,
             owner_approved=owner_approved,
             repo_private=repo_private,
+            additions=raw_additions if type(raw_additions) is int and raw_additions >= 0 else None,
+            deletions=raw_deletions if type(raw_deletions) is int and raw_deletions >= 0 else None,
+            changed_files_count=raw_changed_count if type(raw_changed_count) is int and raw_changed_count >= 0 else None,
         )
 
     def reconcile_pr(

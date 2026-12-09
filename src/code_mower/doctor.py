@@ -478,6 +478,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--operational-evidence", type=Path,
         help="Include closed local acceptance observations; never polls, retries or uploads",
     )
+    parser.add_argument(
+        "--pr-budget",
+        action="store_true",
+        help="evaluate local branch diff against advisory PR size thresholds",
+    )
+    parser.add_argument(
+        "--base",
+        default="origin/main",
+        help="base git ref for --pr-budget (default: origin/main)",
+    )
+    parser.add_argument("--max-loc", type=int, default=None, help="advisory max changed LOC for --pr-budget")
+    parser.add_argument("--max-files", type=int, default=None, help="advisory max changed files for --pr-budget")
+    parser.add_argument("--max-diff-bytes", type=int, default=None, help="advisory max diff bytes for --pr-budget")
     detail_group = parser.add_mutually_exclusive_group()
     detail_group.add_argument(
         "--concise",
@@ -514,6 +527,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
+    if any(v is not None for v in (args.max_loc, args.max_files, args.max_diff_bytes)) and not args.pr_budget:
+        parser.error("--max-loc, --max-files, and --max-diff-bytes require --pr-budget")
     runner_environ = None
     if args.runner_env_file is not None:
         if not args.runner:
@@ -653,6 +668,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 message="operational_evidence_invalid",
             ),)
         report = replace(report, checks=report.checks + evidence_checks)
+
+    if args.pr_budget:
+        from code_mower import pr_budget as code_mower_pr_budget
+        from code_mower.doctor_checks.audit_limits import check_local_pr_budget
+
+        try:
+            thresholds = code_mower_pr_budget.PrBudgetThresholds(
+                max_loc=code_mower_pr_budget.DEFAULT_MAX_LOC if args.max_loc is None else args.max_loc,
+                max_files=code_mower_pr_budget.DEFAULT_MAX_FILES if args.max_files is None else args.max_files,
+                max_diff_bytes=code_mower_pr_budget.DEFAULT_MAX_DIFF_BYTES if args.max_diff_bytes is None else args.max_diff_bytes,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        budget_check = check_local_pr_budget(repo_root=Path.cwd(), base_ref=args.base, thresholds=thresholds)
+        report = replace(report, checks=report.checks + (budget_check,))
 
     # JSON keeps the complete report, and the explicit advanced and campaign
     # modes keep the full text view: a concise run only changes what a default

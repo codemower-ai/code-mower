@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -8,7 +9,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 
-from code_mower import cli, pr_budget, preflight
+from code_mower import cli, doctor, pr_budget, preflight
+from code_mower.doctor_checks import audit_limits as doctor_audit_limits
+from code_mower.github_app import reconciler as gate_reconciler
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -247,6 +250,83 @@ class PrBudgetTests(unittest.TestCase):
                 )
             self.assertEqual(rc_bad, 2)
             self.assertEqual(json.loads(out_bad.getvalue())["error_code"], "INVALID_BUDGET")
+
+    def test_doctor_pr_budget_advisory_pass_warn_skip_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Non-git directory and invalid base ref return SKIP (never FAIL).
+            skip_nogit = doctor_audit_limits.check_local_pr_budget(tmp_path, base_ref="main")
+            self.assertEqual(skip_nogit.status, doctor.STATUS_SKIP)
+            repo = _make_repo(tmp_path, extra_lines=10)
+            skip_badref = doctor_audit_limits.check_local_pr_budget(repo, base_ref="--exec=evil")
+            self.assertEqual(skip_badref.status, doctor.STATUS_SKIP)
+            skip_empty = doctor_audit_limits.check_local_pr_budget(repo, base_ref="HEAD")
+            self.assertEqual(skip_empty.status, doctor.STATUS_SKIP)
+
+            # Within budget -> PASS; exceeded -> WARN with stacked-PR remediation (never FAIL).
+            ok_chk = doctor_audit_limits.check_local_pr_budget(repo, base_ref="main")
+            self.assertEqual(ok_chk.status, doctor.STATUS_PASS)
+            self.assertIn("WITHIN BUDGET", ok_chk.message)
+            warn_chk = doctor_audit_limits.check_local_pr_budget(
+                repo, base_ref="main", thresholds=pr_budget.PrBudgetThresholds(max_loc=5),
+            )
+            self.assertEqual(warn_chk.status, doctor.STATUS_WARN)
+            self.assertIn("EXCEEDED", warn_chk.message)
+            self.assertIn("stacked PRs", warn_chk.remediation or "")
+
+            # End-to-end `doctor --easy --pr-budget --json` stays advisory (exit 0 on WARN).
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+                out_doc, err_doc = StringIO(), StringIO()
+                with redirect_stdout(out_doc), redirect_stderr(err_doc):
+                    rc_doc = doctor.main(["--easy", "--pr-budget", "--base", "main", "--max-loc", "5", "--json"])
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc_doc, 0)
+            doc_payload = json.loads(out_doc.getvalue())
+            budget_checks = [c for c in doc_payload["checks"] if c["name"] == "runtime.pr_budget"]
+            self.assertEqual(len(budget_checks), 1)
+            self.assertEqual(budget_checks[0]["status"], doctor.STATUS_WARN)
+            self.assertIs(budget_checks[0]["detail"]["pr_budget"]["within_budget"], False)
+
+    def test_gate_evaluator_attaches_advisory_pr_budget_without_changing_verdict(self) -> None:
+        head_sha = "a" * 40
+        base_snap = gate_reconciler.PullRequestSnapshot(
+            repo="owner/repo",
+            repo_id=1,
+            pr_number=42,
+            head_sha=head_sha,
+            state="open",
+            draft=False,
+            author="dev",
+            labels=("builder:antigravity",),
+            head_ref="feat/big",
+            base_ref="main",
+            updated_at="2026-01-01T00:00:00Z",
+            changed_files=(
+                gate_reconciler.ChangedFileMetadata(filename="src/core.py", status="modified", additions=450, deletions=250),
+            ),
+            check_runs=(
+                {"name": "ci", "status": "completed", "conclusion": "success", "head_sha": head_sha},
+                {"name": "code-mower/audit/codex", "status": "completed", "conclusion": "success", "head_sha": head_sha, "app": {"slug": "code-mower-app"}},
+                {"name": "code-mower/audit/claude", "status": "completed", "conclusion": "success", "head_sha": head_sha, "app": {"slug": "code-mower-app"}},
+            ),
+            additions=450,
+            deletions=250,
+            changed_files_count=1,
+        )
+        verdict = gate_reconciler.default_metadata_gate_evaluator(base_snap, trusted_audit_app_slugs=("code-mower-app",))
+        self.assertEqual(verdict.state, "success")
+        self.assertIsNotNone(verdict.pr_budget)
+        assert verdict.pr_budget is not None
+        self.assertIs(verdict.pr_budget["within_budget"], False)
+        self.assertEqual(verdict.pr_budget["changed_loc"], 700)
+        self.assertIn("EXCEEDED", verdict.pr_budget_summary or "")
+        self.assertIn("stacked PRs", verdict.pr_budget_summary or "")
+        as_json = verdict.to_dict()
+        self.assertEqual(as_json["state"], "success")
+        self.assertIs(as_json["pr_budget"]["advisory"], True)
 
 
 if __name__ == "__main__":
