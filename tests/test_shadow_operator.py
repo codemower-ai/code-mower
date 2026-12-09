@@ -10,6 +10,7 @@ import unittest
 
 from code_mower import __version__
 from code_mower.operator_store import OperatorStore, StoreSchemaError, StoreValidationError
+from code_mower.operator_store_ops import prune_terminal_records
 from code_mower.shadow_operator import (
     LIFECYCLE_VIEW_SCHEMA, ObservedPrSnapshot, ShadowOperator, build_operator_lifecycle_view,
 )
@@ -237,6 +238,44 @@ class ShadowOperatorTests(unittest.TestCase):
             res = op.tick_observe((_snap(1, repo="owner/repo", gate_state="needs_fix", observed_at=120.0, blocked_lanes=("codex",), action_needed="fix_findings"),))
             recovered = build_operator_lifecycle_view(store, lease_key="org/repo")
             self.assertEqual((res.items_recorded, store.get_work_item("pr:owner/repo#1").state, recovered["freshness"]["last_observed_at"], recovered["freshness"]["freshness_state"], recovered["freshness"]["clock_skew"]), (1, "needs_fix", 120.0, "fresh", False))
+
+    def test_retire_pr_excludes_from_active_queue_allows_prune_and_reopen(self) -> None:
+        now = [100.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            op = ShadowOperator(store, lease_key="org/repo", owner_id="op-1", ttl_seconds=400.0, renewal_seconds=200.0)
+            op2 = ShadowOperator(store, lease_key="org/repo", owner_id="op-2", ttl_seconds=400.0, renewal_seconds=200.0)
+            with self.assertRaises(StoreValidationError):
+                op.retire_pr("owner/repo", 1, outcome="merged")
+            self.assertIsNone(store.get_lease("org/repo"))
+            self.assertFalse(op.retire_pr("owner/repo", 999))  # Non-existent PR returns False.
+            op.tick_observe((
+                _snap(1, repo="Owner/Repo", gate_state="ready", observed_at=100.0, pending_lanes=(), action_needed="none"),
+                _snap(2, repo="owner/repo", gate_state="waiting", observed_at=100.0, pending_lanes=("codex",), action_needed="wait_for_reviews"),
+            ))
+            # Another holder cannot retire while op holds the lease.
+            self.assertFalse(op2.retire_pr("owner/repo", 1, outcome="completed"))
+            # Retire merged PR #1 -> excluded from active_items and counts, counted in retired_count.
+            now[0] = 110.0
+            self.assertTrue(op.retire_pr("Owner/Repo", 1, outcome="completed"))
+            self.assertTrue(op.retire_pr("owner/repo", 1, outcome="completed"))  # Idempotent.
+            view = build_operator_lifecycle_view(store, lease_key="org/repo")
+            self.assertEqual((view["queue"]["total_active"], view["queue"]["retired_count"], view["queue"]["counts"]["ready"], view["queue"]["counts"]["waiting"]), (1, 1, 0, 1))
+            self.assertEqual([i["work_key"] for i in view["queue"]["active_items"]], ["pr:owner/repo#2"])
+            retired_item = store.get_work_item("pr:owner/repo#1")
+            self.assertEqual((retired_item.state, retired_item.payload_metadata["retired"], retired_item.payload_metadata["retired_outcome"]), ("completed", True, "completed"))
+            # Reopening a retired PR via tick_observe transitions it cleanly back to active with retired=False.
+            self.assertTrue(op.retire_pr("owner/repo", 2, outcome="cancelled"))
+            now[0] = 120.0
+            op.tick_observe((_snap(2, repo="owner/repo", gate_state="waiting", observed_at=120.0, pending_lanes=("codex",), action_needed="wait_for_reviews"),))
+            reopened = store.get_work_item("pr:owner/repo#2")
+            self.assertEqual((reopened.state, reopened.payload_metadata["retired"]), ("waiting", False))
+            self.assertNotIn("retired_outcome", reopened.payload_metadata)
+            # Retired PR #1 (updated_at=110) is cleanly pruned once past the retention cutoff (200 - 50 = 150).
+            now[0] = 200.0
+            pruned = prune_terminal_records(store, op.current_lease, older_than_seconds=50.0)
+            self.assertEqual((pruned.deleted_work_items, pruned.deleted_action_intents), (1, 1))
+            self.assertIsNone(store.get_work_item("pr:owner/repo#1"))
+            self.assertIsNotNone(store.get_work_item("pr:owner/repo#2"))
 
 
 if __name__ == "__main__":

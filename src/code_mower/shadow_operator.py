@@ -16,15 +16,16 @@ from code_mower.operator_store import (
     StoreSchemaError, StoreValidationError, _SECRET_RE, _req_num, _req_str, _serialize_metadata,
 )
 from code_mower.operator_store_ops import (
-    _PERSONAL_PATH_RE, _build_projection_in_tx, _decode_redacted_json,
+    TERMINAL_WORK_STATES, _PERSONAL_PATH_RE, _build_projection_in_tx, _decode_redacted_json,
     _finite_float, _read_tx, _redact_str, redact_metadata,
 )
 
 LIFECYCLE_VIEW_SCHEMA = "code_mower.operatorLifecycleView.v1"
 SHADOW_OBSERVATION_SCHEMA = "code_mower.shadowObservation.v1"
 GATE_STATES = ("ready", "waiting", "needs_fix", "needs_you", "stale", "eval_failed")
+RETIRE_OUTCOMES = ("completed", "cancelled")
 ACTION_NEEDED_VALUES = ("none", "wait_for_reviews", "fix_findings", "owner_decision", "reconcile_failed_eval")
-_GATE_STATE_SET, _ACTION_NEEDED_SET = frozenset(GATE_STATES), frozenset(ACTION_NEEDED_VALUES)
+_GATE_STATE_SET, _ACTION_NEEDED_SET, _RETIRE_OUTCOME_SET = frozenset(GATE_STATES), frozenset(ACTION_NEEDED_VALUES), frozenset(RETIRE_OUTCOMES)
 _GATE_PRIORITY = {"needs_you": 0, "eval_failed": 1, "needs_fix": 2, "stale": 3, "waiting": 4, "ready": 5}
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
 _SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -111,7 +112,7 @@ class ObservedPrSnapshot:
         })
 
     def to_metadata(self) -> dict[str, Any]:
-        return {**self.to_intent_payload(), "observed_at": self.observed_at}
+        return {**self.to_intent_payload(), "observed_at": self.observed_at, "retired": False}
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,38 @@ class ShadowOperator:
         released = self._store.release_lease(self._lease_key, self._owner_id, self._lease.fencing_token)
         self._lease = None
         return released
+
+    def retire_pr(self, repo: str, pr_number: int, *, outcome: str = "completed") -> bool:
+        """Transition a closed/merged PR work item to a terminal state eligible for retention pruning."""
+        norm_repo, pr_num = _req_repo(repo), _req_pr_number(pr_number)
+        out = _req_enum("outcome", outcome, _RETIRE_OUTCOME_SET)
+        work_key = f"pr:{norm_repo}#{pr_num}"
+        if len(work_key) > 256:
+            raise StoreValidationError("derived work_key exceeds 256 characters")
+        lease = self._acquire_or_renew_lease()
+        if lease is None:
+            return False
+        existing = self._store.get_work_item(work_key)
+        if existing is None or existing.lease_key != lease.lease_key:
+            return False
+        try:
+            for intent in self._store.list_uncertain_intents(work_key=work_key, lease_key=lease.lease_key):
+                if intent.action_type == "shadow_observe":
+                    self._store.settle_action_intent_fenced(
+                        lease.lease_key, lease.owner_id, lease.fencing_token,
+                        idempotency_key=intent.idempotency_key, status="succeeded",
+                        outcome_metadata={"reconciled": True, "observe_only": True, "side_effects_executed": 0},
+                    )
+            if existing.state == out and existing.payload_metadata.get("retired") is True and existing.payload_metadata.get("retired_outcome") == out:
+                with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
+                    pass
+                return True
+            meta = {**existing.payload_metadata, "retired": True, "retired_outcome": out}
+            self._store.upsert_work_item_fenced(lease.lease_key, lease.owner_id, lease.fencing_token, work_key=work_key, state=out, payload_metadata=meta)
+            return True
+        except StaleFencingTokenError:
+            self._lease = None
+            raise
 
     def _acquire_or_renew_lease(self) -> LeaseRecord | None:
         if self._lease is not None:
@@ -291,10 +324,18 @@ def build_operator_lifecycle_view(
         if lease_state is None:
             raise StoreSchemaError(f"unexpected lease status in projection: {raw_status!r}")
         lease_info = {"lease_key": entry["lease_key"], "owner_id": entry["owner_id"], "fencing_token": entry["fencing_token"], "lease_state": lease_state, "acquired_at": entry["acquired_at"], "renew_by": entry["renew_by"], "expires_at": entry["expires_at"], "clock_skew": raw_status == "clock_skew"}
-    counts, active_items, last_observed_at = {state: 0 for state in GATE_STATES}, [], None
+    counts, active_items, retired_count, last_observed_at = {state: 0 for state in GATE_STATES}, [], 0, None
     for row in rows:
         meta = _decode_redacted_json(row["payload_metadata_json"], "payload_metadata_json") or {}
         state = str(row["state"])
+        if state in TERMINAL_WORK_STATES:
+            retired_count += 1
+            if meta.get("schema") == SHADOW_OBSERVATION_SCHEMA and "observed_at" in meta:
+                obs_at = _finite_float("observed_at", meta["observed_at"])
+                if obs_at < 0.0:
+                    raise StoreSchemaError("negative observed_at timestamp in operator store")
+                last_observed_at = obs_at if (last_observed_at is None or obs_at > last_observed_at) else last_observed_at
+            continue
         if state not in _GATE_STATE_SET:
             if meta.get("schema") == SHADOW_OBSERVATION_SCHEMA:
                 raise StoreSchemaError(f"unexpected shadow gate_state in store: {state!r}")
@@ -332,6 +373,6 @@ def build_operator_lifecycle_view(
         "privacy_boundary": {"loopback_default": True, "metadata_only": True, "source_uploaded": False},
         "lease": lease_info,
         "freshness": {"last_observed_at": last_observed_at, "age_seconds": age_seconds, "stale_after_seconds": stale_after, "freshness_state": freshness_state, "clock_skew": freshness_skew},
-        "queue": {"counts": counts, "total_active": len(active_items), "active_items": active_items, "uncertain_intent_count": uncertain_intents, "recovery_needed": uncertain_intents > 0 or lease_state in ("renewal_gap", "expired")},
+        "queue": {"counts": counts, "total_active": len(active_items), "retired_count": retired_count, "active_items": active_items, "uncertain_intent_count": uncertain_intents, "recovery_needed": uncertain_intents > 0 or lease_state in ("renewal_gap", "expired")},
         "store_totals": dict(projection["totals"]),
     }
