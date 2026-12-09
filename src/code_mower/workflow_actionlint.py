@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -9,6 +10,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
+
+import yaml
 
 
 ACTIONLINT_IGNORES = ("SC2016", "SC2034")
@@ -21,7 +24,23 @@ BUILTIN_SELF_HOSTED_LABELS = {
     "arm",
     "arm64",
 }
-INLINE_RUNS_ON_RE = re.compile(r"^\s*runs-on:\s*\[(?P<labels>[^\]]+)\]\s*(?:#.*)?$")
+INLINE_RUNS_ON_RE = re.compile(r"^\s*runs-on:\s*(?P<value>\[.*\])\s*(?:#.*)?$")
+_PLAIN_YAML_RUNNER_LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_YAML_NON_STRING_KEYWORDS = frozenset(
+    {
+        "true",
+        "false",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "y",
+        "n",
+        "null",
+        "nan",
+        "inf",
+    }
+)
 
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 WhichFn = Callable[[str], str | None]
@@ -67,11 +86,23 @@ def is_github_workflow_path(path: str) -> bool:
 def _unquote_yaml_scalar(value: str) -> str:
     value = value.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        try:
+            decoded = yaml.load(value, Loader=yaml.BaseLoader)
+        except yaml.YAMLError:
+            decoded = None
+        if isinstance(decoded, str):
+            return decoded
         return value[1:-1]
     return value
 
 
 def _parse_inline_labels(raw: str) -> tuple[str, ...]:
+    try:
+        parsed = yaml.load(f"[{raw}]", Loader=yaml.BaseLoader)
+    except yaml.YAMLError:
+        parsed = None
+    if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
+        return tuple(item.strip() for item in parsed if item.strip())
     labels = []
     for item in raw.split(","):
         label = _unquote_yaml_scalar(item)
@@ -80,34 +111,75 @@ def _parse_inline_labels(raw: str) -> tuple[str, ...]:
     return tuple(labels)
 
 
+def _labels_from_runs_on_value(runs_on: object) -> tuple[str, ...]:
+    if isinstance(runs_on, Mapping):
+        runs_on = runs_on.get("labels")
+    if isinstance(runs_on, list):
+        items = [
+            item.strip()
+            for item in runs_on
+            if isinstance(item, str) and item.strip()
+        ]
+        if "self-hosted" in {label.lower() for label in items}:
+            return tuple(items)
+    return ()
+
+
 def self_hosted_runs_on_labels(text: str) -> tuple[tuple[str, ...], ...]:
     """Return each self-hosted ``runs-on`` label set from a workflow text.
 
-    The generated Code Mower workflows currently use inline arrays. This helper
-    also supports the simple block-list shape to keep the doctor check useful
-    for hand-edited generated workflows.
+    Uses PyYAML's string-preserving ``BaseLoader`` to parse complete workflow
+    YAML without implicit bool/number coercion (preserving unquoted ``on``/
+    ``off``/``08`` as exact strings while decoding quoted escapes, brackets,
+    and Unicode), with a line-level fallback for partial workflow fragments.
     """
+
+    try:
+        payload = yaml.load(text, Loader=yaml.BaseLoader)
+    except yaml.YAMLError:
+        payload = None
+    if isinstance(payload, Mapping):
+        jobs = payload.get("jobs")
+        if isinstance(jobs, Mapping):
+            parsed_blocks: list[tuple[str, ...]] = []
+            for job in jobs.values():
+                if not isinstance(job, Mapping) or "runs-on" not in job:
+                    continue
+                labels = _labels_from_runs_on_value(job["runs-on"])
+                if labels:
+                    parsed_blocks.append(labels)
+            return tuple(parsed_blocks)
 
     blocks: list[tuple[str, ...]] = []
     lines = text.splitlines()
     index = 0
     while index < len(lines):
         line = lines[index]
-        inline = INLINE_RUNS_ON_RE.match(line)
-        if inline:
-            labels = _parse_inline_labels(inline.group("labels"))
-            if "self-hosted" in {label.lower() for label in labels}:
-                blocks.append(labels)
+        stripped = line.strip()
+        if stripped.startswith("runs-on:") and stripped != "runs-on:":
+            raw_value = stripped.split(":", 1)[1].strip()
+            if raw_value.startswith("["):
+                try:
+                    parsed_inline = yaml.load(raw_value, Loader=yaml.BaseLoader)
+                except yaml.YAMLError:
+                    parsed_inline = None
+                labels = _labels_from_runs_on_value(parsed_inline)
+                if not labels:
+                    inner = raw_value[1:-1] if raw_value.endswith("]") else raw_value[1:]
+                    candidate = _parse_inline_labels(inner)
+                    if "self-hosted" in {label.lower() for label in candidate}:
+                        labels = candidate
+                if labels:
+                    blocks.append(labels)
             index += 1
             continue
 
-        stripped = line.strip()
         if stripped != "runs-on:":
             index += 1
             continue
 
         indent = len(line) - len(line.lstrip(" "))
-        labels: list[str] = []
+        block_labels: list[str] = []
         index += 1
         while index < len(lines):
             child = lines[index]
@@ -116,10 +188,10 @@ def self_hosted_runs_on_labels(text: str) -> tuple[tuple[str, ...], ...]:
             if child_indent <= indent or not child_stripped:
                 break
             if child_stripped.startswith("- "):
-                labels.append(_unquote_yaml_scalar(child_stripped[2:]))
+                block_labels.append(_unquote_yaml_scalar(child_stripped[2:]))
             index += 1
-        if "self-hosted" in {label.lower() for label in labels}:
-            blocks.append(tuple(label for label in labels if label))
+        if "self-hosted" in {label.lower() for label in block_labels}:
+            blocks.append(tuple(label for label in block_labels if label))
     return tuple(blocks)
 
 
@@ -133,12 +205,28 @@ def custom_self_hosted_runner_labels(workflows: Sequence[GeneratedWorkflow]) -> 
     return tuple(sorted(labels))
 
 
+def _yaml_runner_label(label: str) -> str:
+    """Emit an unquoted YAML scalar only when unambiguous in both YAML 1.1 and 1.2."""
+
+    if (
+        _PLAIN_YAML_RUNNER_LABEL_RE.fullmatch(label)
+        and label.lower() not in _YAML_NON_STRING_KEYWORDS
+    ):
+        try:
+            parsed = yaml.safe_load(label)
+        except yaml.YAMLError:
+            parsed = None
+        if type(parsed) is str and parsed == label:
+            return label
+    return json.dumps(label, ensure_ascii=False)
+
+
 def actionlint_config_text(labels: Sequence[str]) -> str:
     lines = ["self-hosted-runner:", "  labels:"]
     unique = sorted({label for label in labels if label})
     if not unique:
         unique = ["code-mower-audit"]
-    lines.extend(f"    - {label}" for label in unique)
+    lines.extend(f"    - {_yaml_runner_label(label)}" for label in unique)
     return "\n".join(lines) + "\n"
 
 

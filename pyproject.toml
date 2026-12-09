@@ -67,6 +67,7 @@ where = ["src"]
     "docs/v162-release-runbook.md",
     "docs/operator-contract-v1.md",
     "docs/github-app-setup.md",
+    "docs/linux-container-runtime.md",
     "docs/slack-setup.md",
     "docs/graphify-setup.md",
 ]

@@ -1,0 +1,112 @@
+# Local Compose pilot for the Code Mower Linux container runtime (Issue #1086).
+#
+# Profiles distinguish the three v1.7 operational postures:
+# - demonstrator: offline-safe, metadata-only rehearsal requiring zero secrets.
+# - shadow: read-only observation posture; no remote mutations permitted.
+# - active-supervised: explicit human-supervised posture with runtime secrets
+#   injected via env vars or the optional docker/compose.secrets.yaml override
+#   (no active mutation loop included).
+#
+# Rehearsal commands (from repository root):
+#   Build:    docker compose -f docker/compose.yaml --profile demonstrator build
+#   Start:    docker compose -f docker/compose.yaml --profile demonstrator up -d
+#   Secrets:  docker compose -f docker/compose.yaml -f docker/compose.secrets.yaml --profile shadow up -d
+#   Health:   docker compose -f docker/compose.yaml --profile demonstrator exec operator-demonstrator python -m code_mower.container_entrypoint doctor --container --json
+#   Restart:  docker compose -f docker/compose.yaml --profile demonstrator restart
+#   Upgrade:  CODE_MOWER_IMAGE=code-mower-runtime:<new-tag> docker compose -f docker/compose.yaml --profile demonstrator up -d --no-build
+#   Rollback: CODE_MOWER_IMAGE=code-mower-runtime:<prev-tag> docker compose -f docker/compose.yaml --profile demonstrator up -d --no-build
+#   Destroy:  docker compose -f docker/compose.yaml --profile demonstrator down -v
+
+x-code-mower-runtime: &code-mower-runtime
+  build:
+    context: ..
+    dockerfile: docker/runtime.Dockerfile
+    args:
+      PYTHON_IMAGE: ${CODE_MOWER_PYTHON_IMAGE:-python:3.12.10-slim-bookworm}
+      CODE_MOWER_UID: ${CODE_MOWER_UID:-10001}
+      CODE_MOWER_GID: ${CODE_MOWER_GID:-10001}
+  image: ${CODE_MOWER_IMAGE:-code-mower-runtime:local}
+  user: "${CODE_MOWER_UID:-10001}:${CODE_MOWER_GID:-10001}"
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=64m
+    - /run/code-mower:rw,noexec,nosuid,size=16m
+  volumes:
+    - code_mower_data:/var/lib/code-mower
+  stop_signal: SIGTERM
+  stop_grace_period: 30s
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "python", "-m", "code_mower.container_entrypoint", "doctor", "--container", "--healthcheck"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 10s
+  # Hydrates mounted *_FILE runtime secrets in memory, validates container
+  # readiness on startup, and waits cleanly for SIGTERM/SIGINT.
+  # Does not execute an active mutation loop.
+  entrypoint: ["python", "-m", "code_mower.container_entrypoint"]
+  command: ["--standby"]
+
+x-code-mower-credential-env: &code-mower-credential-env
+  CODE_MOWER_GITHUB_APP_API_BASE_URL: ${CODE_MOWER_GITHUB_APP_API_BASE_URL:-https://api.github.com}
+  GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+  GH_TOKEN: ${GH_TOKEN:-}
+  GITHUB_TOKEN_FILE: ${GITHUB_TOKEN_FILE:-}
+  CODE_MOWER_GITHUB_APP_ID: ${CODE_MOWER_GITHUB_APP_ID:-}
+  CODE_MOWER_GITHUB_APP_INSTALLATION_ID: ${CODE_MOWER_GITHUB_APP_INSTALLATION_ID:-}
+  CODE_MOWER_GITHUB_APP_PRIVATE_KEY: ${CODE_MOWER_GITHUB_APP_PRIVATE_KEY:-}
+  CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE: ${CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_API_KEY_FILE: ${OPENAI_API_KEY_FILE:-}
+  CODEX_API_KEY: ${CODEX_API_KEY:-}
+  CODEX_API_KEY_FILE: ${CODEX_API_KEY_FILE:-}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  ANTHROPIC_API_KEY_FILE: ${ANTHROPIC_API_KEY_FILE:-}
+  CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+
+services:
+  operator-demonstrator:
+    <<: *code-mower-runtime
+    profiles:
+      - demonstrator
+    environment:
+      CODE_MOWER_DATA_DIR: /var/lib/code-mower
+      CODE_MOWER_STATE_DIR: /var/lib/code-mower
+      CODE_MOWER_POSTURE: demonstrator
+      CODE_MOWER_CONTAINER_PROFILE: metadata-only
+      CODE_MOWER_WRITES_ENABLED: "false"
+      CODE_MOWER_CONTAINER_OFFLINE: ${CODE_MOWER_CONTAINER_OFFLINE:-true}
+
+  operator-shadow:
+    <<: *code-mower-runtime
+    profiles:
+      - shadow
+    environment:
+      <<: *code-mower-credential-env
+      CODE_MOWER_DATA_DIR: /var/lib/code-mower
+      CODE_MOWER_STATE_DIR: /var/lib/code-mower
+      CODE_MOWER_POSTURE: shadow
+      CODE_MOWER_CONTAINER_PROFILE: ${CODE_MOWER_CONTAINER_PROFILE:-both}
+      CODE_MOWER_WRITES_ENABLED: "false"
+
+  operator-active-supervised:
+    <<: *code-mower-runtime
+    profiles:
+      - active-supervised
+    environment:
+      <<: *code-mower-credential-env
+      CODE_MOWER_DATA_DIR: /var/lib/code-mower
+      CODE_MOWER_STATE_DIR: /var/lib/code-mower
+      CODE_MOWER_POSTURE: active-supervised
+      CODE_MOWER_CONTAINER_PROFILE: ${CODE_MOWER_CONTAINER_PROFILE:-both}
+      # Active mutation loop is intentionally not included in the v1.7 runtime package.
+      CODE_MOWER_WRITES_ENABLED: "false"
+
+volumes:
+  code_mower_data:
+    name: ${CODE_MOWER_DATA_VOLUME:-code_mower_data}

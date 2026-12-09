@@ -49,8 +49,23 @@
     },
     {
       "kind": "package",
+      "source": "docker/compose.secrets.yaml",
+      "target": "docker/compose.secrets.yaml"
+    },
+    {
+      "kind": "package",
+      "source": "docker/compose.yaml",
+      "target": "docker/compose.yaml"
+    },
+    {
+      "kind": "package",
       "source": "docker/gate.Dockerfile",
       "target": "docker/gate.Dockerfile"
+    },
+    {
+      "kind": "package",
+      "source": "docker/runtime.Dockerfile",
+      "target": "docker/runtime.Dockerfile"
     },
     {
       "kind": "doc",
@@ -191,6 +206,11 @@
       "kind": "doc",
       "source": "docs/lens-calibration-report.md",
       "target": "docs/lens-calibration-report.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/linux-container-runtime.md",
+      "target": "docs/linux-container-runtime.md"
     },
     {
       "kind": "doc",
@@ -944,6 +964,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/container_entrypoint.py",
+      "target": "src/code_mower/container_entrypoint.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/context_audit.py",
       "target": "src/code_mower/context_audit.py"
     },
@@ -1146,6 +1171,11 @@
       "kind": "core",
       "source": "src/code_mower/doctor_checks/common.py",
       "target": "src/code_mower/doctor_checks/common.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/doctor_checks/container.py",
+      "target": "src/code_mower/doctor_checks/container.py"
     },
     {
       "kind": "core",

@@ -29,6 +29,7 @@ historical release evidence and are not current operating guidance.
 | Install Rehearsal | [First-User Install Rehearsal](first-user-install-rehearsal.md) |
 | Installation | [Install And Bootstrap](install.md) |
 | Jira | [Jira Cloud Setup](jira-cloud-setup.md) |
+| Linux Container Runtime | [Linux Container Runtime And Compose Pilot](linux-container-runtime.md) |
 | Operator Contract | [Operator contract v1](operator-contract-v1.md) |
 | Package Publication | [PyPI Release Runbook](pypi-release.md) |
 | Provider Selection | [Code Mower Provider Matrix](provider-matrix.md) |

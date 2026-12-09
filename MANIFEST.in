@@ -7,6 +7,9 @@ include src/code_mower/*.json
 include release.yml
 recursive-include docs *.md
 include docker/gate.Dockerfile
+include docker/runtime.Dockerfile
+include docker/compose.yaml
+include docker/compose.secrets.yaml
 include requirements/*.txt
 include LICENSE
 include NOTICE
