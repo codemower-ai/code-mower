@@ -489,8 +489,18 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/acp/telemetry.py",
+      "target": "src/code_mower/acp/telemetry.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/acp/transport.py",
       "target": "src/code_mower/acp/transport.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/acp/validation.py",
+      "target": "src/code_mower/acp/validation.py"
     },
     {
       "kind": "adapter",

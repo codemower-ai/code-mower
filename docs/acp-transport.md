@@ -86,13 +86,69 @@ newline-delimited JSON-RPC 2.0 over `stdio`:
   (`#1116`–`#1118`) validate structured output and provenance separately before
   emitting any review artifact.
 
+## Transport Completion vs. Validated Code Mower Outcomes
+
+ACP v1 defines protocol turn completion (`stopReason: "end_turn"`) and streamed
+tool updates, **not** Code Mower delivery evidence or `PASS`/`BLOCKED` review
+verdicts. Downstream runners validate every ACP run through
+`code_mower.acp.validation`:
+
+- **`end_turn` is never `PASS` or delivered:** A protocol completion or
+  completed tool call with missing, prose-only, malformed, or unverified output
+  remains `incomplete` or `unknown` with `gate_signal=None`.
+- **Exact identity, schema, and evidence binding:** `validate_acp_review_verdict()`
+  and `validate_acp_builder_result()` require the exact expected `job_id`,
+  `repository`, `expected_head_sha`, a supported versioned schema
+  (`code_mower.acpReviewResult.v1` / `code_mower.acpBuilderResult.v1`),
+  `status: "completed"`, and required independent evidence (verified review head
+  and changed-file findings for reviewers; `lane_delivery.classify_delivery()`
+  or an independently observed commit advance for builders).
+- **Fail-closed non-success mapping:** Refusal, token/turn limits, cancellation,
+  permission pause, timeout, disconnect, malformed JSON, duplicate JSON keys,
+  dropped stream updates, fixture-shaped payloads, missing/mismatched commit
+  SHAs, and contradictory verdict/finding sets map to explicit non-success
+  outcomes (`unknown`, `incomplete`, or `failed`) and produce **no** gate
+  signal.
+- **Lineage and artifact ownership:** Validation preserves actual
+  `agent_product`, `model_id`, `adapter_version`, and `transport="acp"`
+  provenance for contributor exclusion (`builder_lineage.admit()`) and reviewer
+  independence. Code Mower exclusively constructs and publishes
+  `code_mower.auditVerdictArtifact.v1` payloads (`build_acp_verdict_artifact_payload()`)
+  only after validation succeeds; raw ACP conversations are never published.
+
+## Sanitized Board Telemetry and Measurement Limits
+
+`code_mower.acp.telemetry` projects ACP streams into Code Mower's existing
+metadata-only `code_mower.boardEvent.v1`, `code_mower.boardObservation.v1`, and
+`code_mower.benchmarkEvent.v1` shapes without introducing any uncoordinated
+cloud upload schema:
+
+- **Strict allowlist and zero-leak boundary:** `AcpTelemetryProjector` emits
+  only allowlisted tool categories/statuses, waiting-for-permission,
+  cancellation, completion, timestamps, counts, and measured latency. Source
+  code, diffs, arbitrary tool titles, chat messages, reasoning, raw tool
+  arguments/output, personal paths, credentials, and raw provider session IDs
+  are strictly discarded and checked before emission.
+- **Idempotent deduplication:** Duplicate, partial, and replayed notifications
+  (matching sequence numbers, notification IDs, or already-terminal tool calls)
+  are deduplicated so completed tool calls, lifecycle events, and cost are
+  never double-counted.
+- **Cumulative cost and billing usage limits:** `AcpCostTracker` accepts
+  optional ACP cumulative cost only with declared ISO-4217 `currency`, `scope`,
+  `provenance`, and `observed`/`settled` semantics. Cumulative snapshots are
+  tracked monotonically (never summed per update). Missing values, currency
+  changes, and provider resets are explicitly flagged as `unknown`
+  (`cumulative_amount=None`). Context-window occupancy (`used`/`size`) is
+  tracked separately and is **never** treated as input/output billing usage;
+  missing billing token counts remain `unknown`.
+
 ## Offline Verification
 
-Run the zero-network offline contract suite (powered by
+Run the zero-network offline contract suites (powered by
 `tests/fixtures/fake_acp_agent.py`):
 
 ```bash
-python -m unittest tests/test_acp_client.py
+python -m unittest tests/test_acp_client.py tests/test_acp_validation_telemetry.py
 ```
 
 See also the supporting research note in [ACP Bridge Spike](acp-bridge-spike.md).
