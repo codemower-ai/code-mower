@@ -24,7 +24,7 @@ from code_mower.builder_lineage import (
 from code_mower.builder_lineage_producer import (
     GitHub, ProducerRefusal, ProducerStore, Snapshot, Transport, decode_transport,
 )
-from code_mower.context_contract import ContextError
+from code_mower.audit_labeler_lib import GITHUB_COMMENT_RESPONSE_BYTES
 from code_mower.context_store import MAX_STATE_BYTES
 from lineage_producer_fixtures import MemoryStore, episode as handoff_episode, sha, target as pr_target
 
@@ -1183,13 +1183,17 @@ class CreationFrontierTransportTests(unittest.TestCase):
             self.assertEqual(GitHub().pull_frontier(REPO), PR)
         (endpoint, requested), = sizes
         self.assertEqual(requested, 1, f"frontier read must request one pull request: {endpoint}")
-        # The same payload at a full page is what the decoder refuses, so the
-        # bound above is load-bearing rather than merely tidier.
-        oversized = json.dumps([dict(pull_payload(number=PR - offset), body="x" * 4096,
-                                     title="t" * 256, labels=[]) for offset in range(100)])
-        self.assertGreater(len(oversized.encode("utf-8")), MAX_STATE_BYTES)
-        with self.assertRaises(ContextError):
-            decode_transport(oversized)
+        # Multi-round PR payloads exceeding the 256 KiB local state-file cap
+        # decode cleanly under the bounded GitHub transport ceiling, while
+        # payloads exceeding the transport budget still fail closed.
+        large_page = json.dumps([dict(pull_payload(number=PR - offset), body="x" * 4096,
+                                      title="t" * 256, labels=[]) for offset in range(100)])
+        self.assertGreater(len(large_page.encode("utf-8")), MAX_STATE_BYTES)
+        self.assertEqual(len(decode_transport(large_page)), 100)
+        with self.assertRaises(ProducerRefusal):
+            decode_transport(large_page, maximum_bytes=MAX_STATE_BYTES)
+        with self.assertRaises(ProducerRefusal):
+            decode_transport('"' + "x" * GITHUB_COMMENT_RESPONSE_BYTES + '"')
 
     def test_the_frontier_refuses_an_unreadable_or_overlong_response(self):
         for reason, payload in (

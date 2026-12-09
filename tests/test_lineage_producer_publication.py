@@ -1,17 +1,19 @@
 """Raw ingress, shared bounds, public readback and exact effect ordering."""
+import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from code_mower.audit_labeler_lib import GitHubCommentPage
+from code_mower.audit_labeler_lib import GITHUB_COMMENT_RESPONSE_BYTES, GitHubCommentPage
 from code_mower.builder_lineage import Authorities, ContractError, History, Identity
 from code_mower.builder_lineage_producer import (
     GitHub, ProducerRefusal, Snapshot, decode_transport, fetch_history, observe, publish,
     selected_history,
 )
 from code_mower.builder_runs import record_lineage_builder
+from code_mower.context_store import MAX_STATE_BYTES
 from lineage_producer_fixtures import (
     AUTHORITY, GitHubIO, POLICY, TRANSPORT, comments, episode, observation_args, sha, target,
 )
@@ -238,6 +240,69 @@ class BoundsTests(unittest.TestCase):
         for raw in ('null', '{"x":1,"x":2}', '[{"body":null}]'):
             with self.assertRaises(ValueError):
                 History(decode_transport(raw))
+
+    def test_decode_transport_handles_over_300kb_comments_and_over_40_commits(self):
+        # Multi-round PR accumulating >300 KiB of issue comments (above 256 KiB MAX_STATE_BYTES).
+        lineage_comment = comments([episode()])[0]
+        comment_records = [
+            {
+                "id": index,
+                "body": f"## Codex audit round {index}\n\n" + ("finding detail " * 550),
+                "user": {"login": "github-actions[bot]"},
+            }
+            for index in range(1, 41)
+        ] + [lineage_comment | {"id": 999}]
+        raw_comments = json.dumps(comment_records)
+        self.assertGreater(len(raw_comments.encode("utf-8")), 300 * 1024)
+        self.assertGreater(len(raw_comments.encode("utf-8")), MAX_STATE_BYTES)
+
+        decoded_comments = decode_transport(raw_comments)
+        history = History(decoded_comments)
+        observation = observe(
+            target(), POLICY, AUTHORITY, history, (), author="devin-bot[bot]", labels=("builder:claude",)
+        )
+        self.assertEqual(observation.decision.status, "ready")
+        self.assertEqual(observation.decision.current_writer, "claude")
+
+        # GitHub.history() also reads >300 KiB comment pages cleanly end-to-end.
+        fake_proc = mock.Mock(stdout=raw_comments)
+        with mock.patch("code_mower.builder_lineage_producer.subprocess.run", return_value=fake_proc):
+            gh_history = GitHub().history(target())
+        self.assertEqual(len(gh_history.comments), len(comment_records))
+
+        # Multi-round PR accumulating >40 commit payloads (>300 KiB total JSON).
+        commit_records = [
+            {
+                "sha": sha(index),
+                "commit": {
+                    "message": (
+                        f"fix(round-{index}): refine contract\n\n"
+                        + ("changelog context " * 380)
+                        + "\nCODE_MOWER_BUILDER:antigravity"
+                    ),
+                    "author": {"name": "Builder", "email": "builder@example.com"},
+                },
+                "author": {"login": "builder-bot[bot]"},
+            }
+            for index in range(1, 51)
+        ]
+        raw_commits = json.dumps(commit_records)
+        self.assertGreater(len(commit_records), 40)
+        self.assertGreater(len(raw_commits.encode("utf-8")), 300 * 1024)
+        decoded_commits = decode_transport(raw_commits)
+        self.assertEqual(len(decoded_commits), 50)
+        self.assertTrue(
+            all("CODE_MOWER_BUILDER:antigravity" in item["commit"]["message"] for item in decoded_commits)
+        )
+
+        # Strict fail-closed validation and bounded transport ceiling remain enforced.
+        for bad_raw in (None, 42, '{"dup":1,"dup":2}', '{"x":NaN}', "{"):
+            with self.subTest(bad_raw=bad_raw), self.assertRaises(ProducerRefusal):
+                decode_transport(bad_raw)
+        with self.assertRaises(ProducerRefusal):
+            decode_transport(raw_comments, maximum_bytes=MAX_STATE_BYTES)
+        with self.assertRaises(ProducerRefusal):
+            decode_transport('"' + ("a" * GITHUB_COMMENT_RESPONSE_BYTES) + '"')
 
 
 class AttributionTests(unittest.TestCase):
