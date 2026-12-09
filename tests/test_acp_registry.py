@@ -139,6 +139,20 @@ class AcpRegistryTests(unittest.TestCase):
                 with self.assertRaises(AcpRegistryError):
                     load_cached_registry(nested_priv / "registry.json", trusted_root=use_root)
             self.assertEqual(stat.S_IMODE(os.lstat(world).st_mode), 0o777)
+            win_root = root.resolve()
+            win_cache, win_sym = win_root / "world" / "win_nested" / "registry.json", win_root / "sym.json"
+            real_lstat, real_fstat = os.lstat, os.fstat
+            def _win_stat(fn, arg):
+                st = fn(arg)
+                mode = (stat.S_IFMT(st.st_mode) | (0o777 if stat.S_ISDIR(st.st_mode) else 0o666)) if not stat.S_ISLNK(st.st_mode) else st.st_mode
+                return os.stat_result((mode, *st[1:]))
+            with mock.patch("code_mower.acp.registry.sys.platform", "win32"), mock.patch("code_mower.acp.registry.os.lstat", side_effect=lambda p: _win_stat(real_lstat, p)), mock.patch("code_mower.acp.registry.os.fstat", side_effect=lambda fd: _win_stat(real_fstat, fd)):
+                save_cached_registry(win_cache, _index_bytes(), trusted_root=win_root)
+                self.assertEqual(load_cached_registry(win_cache, trusted_root=win_root).status, "loaded")
+                with self.assertRaises(AcpRegistryError):
+                    load_cached_registry(win_sym, trusted_root=win_root)
+                with self.assertRaises(AcpRegistryError):
+                    save_cached_registry(win_sym, _index_bytes(), trusted_root=win_root)
 
     def test_lock_materialization_and_drift_detection(self) -> None:
         idx = parse_registry_index(_index_bytes(_entry(), _entry(agent_id="nodig", sha256=None)))

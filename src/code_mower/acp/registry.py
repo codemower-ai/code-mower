@@ -365,13 +365,15 @@ def parse_registry_index(raw_bytes: bytes | bytearray, *, max_bytes: int = DEFAU
         entries.append(entry)
     return AcpRegistryIndex(schema_version=parsed["schema_version"], entries=tuple(entries), raw_sha256=hashlib.sha256(payload).hexdigest())
 
+def _is_posix() -> bool:
+    return os.name != "nt" and sys.platform != "win32" and hasattr(os, "getuid")
 def _anchor_path(path: str | Path, label: str) -> Path:
     raw = os.fspath(path) if isinstance(path, (str, os.PathLike)) else None
     if not isinstance(raw, str) or not raw or "\x00" in raw:
         raise AcpRegistryError(f"{label} must be a non-empty local filesystem path")
     return Path(os.path.abspath(raw))
 def _assert_private(st: os.stat_result, path: Path, *, directory: bool = False) -> None:
-    if stat.S_ISLNK(st.st_mode) or not (stat.S_ISDIR(st.st_mode) if directory else (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+    if stat.S_ISLNK(st.st_mode) or not (stat.S_ISDIR(st.st_mode) if directory else (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)) or (_is_posix() and st.st_uid != os.getuid()):
         raise AcpRegistryError(f"unsafe or unowned cache path: {path.name}")
 def _open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
     try:
@@ -383,7 +385,7 @@ def _open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
 def _validate_ancestors(parent: Path, trusted_root: Path | None = None) -> None:
     def _walk(base: Path, parts: tuple[str, ...], darwin_ok: bool, strict_below: bool) -> None:
         cur = base
-        uid = os.getuid() if hasattr(os, "getuid") else None
+        uid = os.getuid() if _is_posix() else None
         for part in parts:
             cur = cur / part
             try:
@@ -429,18 +431,21 @@ def _ensure_secure_parent(parent: Path, trusted_root: Path | None = None) -> tup
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise AcpRegistryError("cache parent ancestor must be a real directory")
     created: list[Path] = []
+    posix = _is_posix()
     for d in reversed(missing):
         with suppress(FileExistsError):
             os.mkdir(d, 0o700)
             created.append(d)
         st_d = os.lstat(d)
         _assert_private(st_d, d, directory=True)
-        if d in created and stat.S_IMODE(st_d.st_mode) != 0o700:
+        if posix and d in created and stat.S_IMODE(st_d.st_mode) != 0o700:
             os.chmod(d, 0o700)
-        elif d not in created and (stat.S_IMODE(st_d.st_mode) & 0o077):
+        elif posix and d not in created and (stat.S_IMODE(st_d.st_mode) & 0o077):
             raise AcpRegistryError("existing cache parent directory must be private (0700)")
-    if not missing and (_assert_private(st, parent, directory=True) or (stat.S_IMODE(st.st_mode) & 0o077)):
-        raise AcpRegistryError("existing cache parent directory must be private (0700)")
+    if not missing:
+        _assert_private(st, parent, directory=True)
+        if posix and (stat.S_IMODE(st.st_mode) & 0o077):
+            raise AcpRegistryError("existing cache parent directory must be private (0700)")
     return tuple(created)
 def _check_dest(dest: Path) -> None:
     with suppress(FileNotFoundError):
@@ -464,7 +469,8 @@ def save_cached_registry(cache_path: str | Path, raw_bytes: bytes | bytearray, *
     try:
         try:
             _assert_private(os.fstat(fd), tmp)
-            getattr(os, "fchmod", lambda *_: None)(fd, 0o600)
+            if _is_posix() and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
             view, off = memoryview(payload), 0
             while off < len(view):
                 off += os.write(fd, view[off:])
@@ -473,7 +479,7 @@ def save_cached_registry(cache_path: str | Path, raw_bytes: bytes | bytearray, *
             os.close(fd)
         _check_dest(dest)
         os.replace(tmp, dest)
-        for d in (dict.fromkeys([dest.parent, *(c.parent for c in reversed(created))]) if os.name == "posix" else ()):
+        for d in (dict.fromkeys([dest.parent, *(c.parent for c in reversed(created))]) if _is_posix() else ()):
             dfd = _open_nofollow(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 os.fsync(dfd)
@@ -489,18 +495,20 @@ def load_cached_registry(cache_path: str | Path, *, trusted_root: str | Path | N
     """Load a bounded offline ACP registry cache without any network calls."""
     cap, path = _req_max_bytes(max_bytes), _anchor_path(cache_path, "cache_path")
     _validate_ancestors(path.parent, None if trusted_root is None else _anchor_path(trusted_root, "trusted_root"))
+    posix = _is_posix()
     try:
         st_p = os.lstat(path.parent)
         _assert_private(st_p, path.parent, directory=True)
-        if stat.S_IMODE(st_p.st_mode) & 0o077:
+        if posix and (stat.S_IMODE(st_p.st_mode) & 0o077):
             raise AcpRegistryError("cache parent directory must be private (0700)")
+        _assert_private(os.lstat(path), path)
         fd = _open_nofollow(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return RegistryLoadResult(status="unavailable_offline", error="registry cache not found", cache_path=path)
     try:
         st = os.fstat(fd)
         _assert_private(st, path)
-        if stat.S_IMODE(st.st_mode) & 0o022:
+        if posix and (stat.S_IMODE(st.st_mode) & 0o022):
             raise AcpRegistryError("cache file must not be group/world-writable")
         chunks, total = [], cap + 1 if st.st_size > cap else 0
         while total <= cap and (chunk := os.read(fd, min(65_536, cap + 1 - total))):
