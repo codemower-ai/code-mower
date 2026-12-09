@@ -151,6 +151,12 @@ class PrBudgetTests(unittest.TestCase):
         )
         self.assertEqual(pr_budget.compute_diff_budget_metrics(headerless_binary_adds)[:3], (0, 0, 2))
 
+        custom_prefix_diff = (
+            "diff --git old/foo new/foo\n--- old/foo\n+++ new/foo\n@@ -1 +1 @@\n-1\n+2\n"
+            "diff --git old/bar new/new/foo\nsimilarity index 100%\nrename from bar\nrename to new/foo\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(custom_prefix_diff)[:3], (1, 1, 2))
+
     def test_threshold_and_input_validation_rejects_invalid_values(self) -> None:
         for bad in (0, -1, True, False, 1.5, "600", None):
             for field_name in ("max_loc", "max_files", "max_diff_bytes"):
