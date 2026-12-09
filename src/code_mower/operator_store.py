@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import sys
 import time
 from typing import Any
 import uuid
@@ -174,7 +175,46 @@ def _assert_private(st: os.stat_result, path: Path, *, directory: bool = False) 
     if stat.S_ISLNK(st.st_mode) or not ok or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
         raise StoreSecurityError(f"unsafe or unowned store path (symlinks/links rejected): {path}")
 
-def _ensure_secure_parent(parent: Path) -> None:
+def _is_darwin_root_alias(path: Path) -> bool:
+    return (
+        sys.platform == "darwin"
+        and len(path.parts) == 2
+        and path.parts[0] == "/"
+        and path.parts[1] in {"var", "tmp", "etc"}
+        and os.readlink(path) == f"private/{path.parts[1]}"
+    )
+
+def _validate_ancestors(parent: Path, trusted_root: Path | None = None) -> None:
+    if trusted_root is not None:
+        root = _anchor_fs_path(trusted_root, "trusted_root")
+        try:
+            st_r = os.lstat(root)
+        except FileNotFoundError as exc:
+            raise StoreSecurityError(f"trusted_root does not exist: {root}") from exc
+        if stat.S_ISLNK(st_r.st_mode) or not stat.S_ISDIR(st_r.st_mode):
+            raise StoreSecurityError(f"trusted_root must be a real directory: {root}")
+        try:
+            rel = parent.relative_to(root)
+        except ValueError as exc:
+            raise StoreSecurityError(f"store path {parent} escapes trusted_root {root}") from exc
+        cur, parts, allow_darwin = root, rel.parts, False
+    else:
+        cur, parts, allow_darwin = Path(parent.anchor), parent.parts[1:], True
+    for part in parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(st.st_mode):
+            if allow_darwin and _is_darwin_root_alias(cur):
+                continue
+            raise StoreSecurityError(f"store path traverses symlinked ancestor directory: {cur}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise StoreSecurityError(f"store path traverses non-directory ancestor: {cur}")
+
+def _ensure_secure_parent(parent: Path, trusted_root: Path | None = None) -> None:
+    _validate_ancestors(parent, trusted_root)
     missing: list[Path] = []
     cur = parent
     while not os.path.lexists(cur):
@@ -270,12 +310,13 @@ def _validate_schema_columns(conn: sqlite3.Connection) -> None:
 class OperatorStore:
     """Durable single-tenant SQLite store with singleton leases and fenced CAS writes."""
 
-    def __init__(self, db_path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, db_path: str | Path, *, clock: Callable[[], float] = time.time, trusted_root: str | Path | None = None) -> None:
         if not callable(clock):
             raise StoreValidationError("clock must be callable")
         self._path = _anchor_fs_path(db_path, "db_path")
         self._clock = clock
-        _ensure_secure_parent(self._path.parent)
+        self._trusted_root = None if trusted_root is None else _anchor_fs_path(trusted_root, "trusted_root")
+        _ensure_secure_parent(self._path.parent, self._trusted_root)
         for s in _SIDECARS:
             _harden_existing_file(Path(f"{self._path}{s}"))
         if os.path.lexists(self._path):
@@ -374,10 +415,11 @@ class OperatorStore:
         _validate_schema_columns(conn)
         return True
 
-    def backup_snapshot(self, dest: str | Path) -> Path:
+    def backup_snapshot(self, dest: str | Path, *, trusted_root: str | Path | None = None) -> Path:
         """Create an atomic, integrity-verified 0o600 SQLite snapshot at ``dest``."""
         conn, dest_path = self._conn_or_raise(), _anchor_fs_path(dest, "backup destination")
-        _ensure_secure_parent(dest_path.parent)
+        root = None if trusted_root is None else _anchor_fs_path(trusted_root, "trusted_root")
+        _ensure_secure_parent(dest_path.parent, root)
         try:
             _assert_private(os.lstat(dest_path), dest_path)
         except FileNotFoundError:

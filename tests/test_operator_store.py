@@ -61,6 +61,26 @@ class OperatorStoreTests(unittest.TestCase):
         for bad_path in (link_db, dangling, link_dir / "operator.db", wal_db):
             with self.assertRaises(StoreSecurityError):
                 OperatorStore(bad_path)
+        # Nested symlink ancestor (base/link_a/real_b/operator.db) rejected by open and backup_snapshot.
+        real_a = self.root / "real_a"
+        real_b = real_a / "real_b"
+        real_a.mkdir(mode=0o700)
+        real_b.mkdir(mode=0o700)
+        link_a = self.root / "link_a"
+        os.symlink(real_a, link_a)
+        nested_via_link = link_a / "real_b" / "operator.db"
+        with self.assertRaises(StoreSecurityError):
+            OperatorStore(nested_via_link)
+        with self.assertRaises(StoreSecurityError):
+            OperatorStore(nested_via_link, trusted_root=self.root)
+        with OperatorStore(real_b / "ok.db", trusted_root=self.root) as rooted:
+            self.assertTrue(rooted.verify_integrity())
+            with self.assertRaises(StoreSecurityError):
+                rooted.backup_snapshot(link_a / "real_b" / "snap.db")
+            with self.assertRaises(StoreSecurityError):
+                rooted.backup_snapshot(link_a / "real_b" / "snap.db", trusted_root=self.root)
+        with self.assertRaises(StoreSecurityError):
+            OperatorStore(self.db_path, trusted_root=real_a)
 
     def test_lease_acquire_contention_renew_and_monotonic_release(self) -> None:
         now = [100.0]
