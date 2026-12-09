@@ -16,6 +16,7 @@ from unittest import mock
 from code_mower.operator_store import (
     MAX_METADATA_BYTES,
     SCHEMA_VERSION,
+    IdempotencyConflictError,
     LeaseContentionError,
     OperatorStore,
     OperatorStoreError,
@@ -51,10 +52,8 @@ class OperatorStoreTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(self.db_path).st_mode), 0o600)
         with self.assertRaises(OperatorStoreError):
             store.get_lease("repo/a")
-        link_db = self.root / "state" / "link.db"
-        dangling = self.root / "state" / "dangling.db"
-        link_dir = self.root / "dir-link"
-        wal_db = self.root / "state" / "wal-target.db"
+        link_db, dangling = self.root / "state" / "link.db", self.root / "state" / "dangling.db"
+        link_dir, wal_db = self.root / "dir-link", self.root / "state" / "wal-target.db"
         os.symlink(self.db_path, link_db)
         os.symlink(self.root / "state" / "missing.db", dangling)
         os.symlink(self.db_path.parent, link_dir)
@@ -64,76 +63,106 @@ class OperatorStoreTests(unittest.TestCase):
                 OperatorStore(bad_path)
 
     def test_lease_acquire_contention_renew_and_monotonic_release(self) -> None:
-        with OperatorStore(self.db_path) as store:
-            l1 = store.acquire_lease("repo/a", "owner-a", ttl_seconds=30.0, now=100.0)
+        now = [100.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            l1 = store.acquire_lease("repo/a", "owner-a", ttl_seconds=30.0)
             self.assertEqual((l1.fencing_token, l1.acquired_at, l1.expires_at), (1, 100.0, 130.0))
+            with self.assertRaises(TypeError):
+                store.acquire_lease("repo/a", "owner-a", ttl_seconds=30.0, now=100.0)  # type: ignore[call-arg]
+            now[0] = 110.0
             with self.assertRaises(LeaseContentionError):
-                store.acquire_lease("repo/a", "owner-b", ttl_seconds=30.0, now=110.0)
-            r1 = store.renew_lease("repo/a", "owner-a", 1, ttl_seconds=30.0, now=120.0)
+                store.acquire_lease("repo/a", "owner-b", ttl_seconds=30.0)
+            now[0] = 120.0
+            r1 = store.renew_lease("repo/a", "owner-a", 1, ttl_seconds=30.0)
             self.assertEqual((r1.fencing_token, r1.acquired_at, r1.expires_at), (1, 120.0, 150.0))
+            now[0] = 125.0
             with self.assertRaises(StaleFencingTokenError):
-                store.renew_lease("repo/a", "owner-b", 1, ttl_seconds=30.0, now=125.0)
+                store.renew_lease("repo/a", "owner-b", 1, ttl_seconds=30.0)
+            now[0] = 150.0
             with self.assertRaises(StaleFencingTokenError):
-                store.renew_lease("repo/a", "owner-a", 1, ttl_seconds=30.0, now=150.0)
+                store.renew_lease("repo/a", "owner-a", 1, ttl_seconds=30.0)
             # Same-owner re-acquire increments fencing token to fence prior instances.
-            l2 = store.acquire_lease("repo/a", "owner-a", ttl_seconds=30.0, now=125.0)
+            now[0] = 125.0
+            l2 = store.acquire_lease("repo/a", "owner-a", ttl_seconds=30.0)
             self.assertEqual(l2.fencing_token, 2)
             self.assertFalse(store.release_lease("repo/a", "owner-a", 1))
             self.assertFalse(store.release_lease("repo/a", "owner-b", 2))
             self.assertTrue(store.release_lease("repo/a", "owner-a", 2))
             self.assertFalse(store.release_lease("repo/a", "owner-a", 2))
             self.assertIsNone(store.get_lease("repo/a"))
-            self.assertEqual(store.acquire_lease("repo/a", "owner-b", ttl_seconds=30.0, now=126.0).fencing_token, 3)
+            now[0] = 126.0
+            self.assertEqual(store.acquire_lease("repo/a", "owner-b", ttl_seconds=30.0).fencing_token, 3)
 
     def test_stale_process_takeover_cannot_mutate_store(self) -> None:
-        with OperatorStore(self.db_path) as store:
-            self.assertEqual(store.acquire_lease("repo/main", "owner-a", ttl_seconds=20.0, now=1000.0).fencing_token, 1)
-            store.upsert_work_item_fenced("repo/main", "owner-a", 1, work_key="pr#1", state="claimed", payload_metadata={"repo": "example/repo", "pr": 1}, now=1005.0)
-            self.assertEqual(store.acquire_lease("repo/main", "owner-b", ttl_seconds=20.0, now=1020.0).fencing_token, 2)
-            store.upsert_work_item_fenced("repo/main", "owner-b", 2, work_key="pr#1", state="executing", payload_metadata={"repo": "example/repo", "pr": 1, "attempt": 2}, now=1021.0)
-            intent_b, created = store.record_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="act-b", work_key="pr#1", action_type="comment", now=1022.0)
+        now = [1000.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            self.assertEqual(store.acquire_lease("repo/main", "owner-a", ttl_seconds=20.0).fencing_token, 1)
+            now[0] = 1005.0
+            store.upsert_work_item_fenced("repo/main", "owner-a", 1, work_key="pr#1", state="claimed", payload_metadata={"repo": "example/repo", "pr": 1})
+            now[0] = 1020.0
+            self.assertEqual(store.acquire_lease("repo/main", "owner-b", ttl_seconds=20.0).fencing_token, 2)
+            now[0] = 1021.0
+            store.upsert_work_item_fenced("repo/main", "owner-b", 2, work_key="pr#1", state="executing", payload_metadata={"repo": "example/repo", "pr": 1, "attempt": 2})
+            now[0] = 1022.0
+            intent_b, created = store.record_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="act-b", work_key="pr#1", action_type="comment")
             self.assertTrue(created)
+            now[0] = 1023.0
             with self.assertRaises(StaleFencingTokenError):
-                store.renew_lease("repo/main", "owner-a", 1, ttl_seconds=20.0, now=1023.0)
+                store.renew_lease("repo/main", "owner-a", 1, ttl_seconds=20.0)
             with self.assertRaises(StaleFencingTokenError):
-                store.upsert_work_item_fenced("repo/main", "owner-a", 1, work_key="pr#1", state="failed", payload_metadata={"pr": 1}, now=1023.0)
+                store.upsert_work_item_fenced("repo/main", "owner-a", 1, work_key="pr#1", state="failed", payload_metadata={"pr": 1})
             with self.assertRaises(StaleFencingTokenError):
-                store.record_action_intent_fenced("repo/main", "owner-a", 1, idempotency_key="act-a", work_key="pr#1", action_type="comment", now=1023.0)
+                store.record_action_intent_fenced("repo/main", "owner-a", 1, idempotency_key="act-a", work_key="pr#1", action_type="comment")
             with self.assertRaises(StaleFencingTokenError):
-                store.settle_action_intent_fenced("repo/main", "owner-a", 1, idempotency_key=intent_b.idempotency_key, status="failed", now=1023.0)
+                store.settle_action_intent_fenced("repo/main", "owner-a", 1, idempotency_key=intent_b.idempotency_key, status="failed")
             self.assertFalse(store.release_lease("repo/main", "owner-a", 1))
             self.assertEqual(store.get_lease("repo/main").owner_id, "owner-b")
             self.assertEqual((store.get_work_item("pr#1").state, store.get_work_item("pr#1").fencing_token), ("executing", 2))
             self.assertIsNone(store.get_action_intent("act-a"))
             self.assertEqual(store.get_action_intent("act-b").status, "pending")
 
-    def test_crash_restart_idempotency_and_reconciliation_settlement(self) -> None:
-        with OperatorStore(self.db_path) as store:
-            lease = store.acquire_lease("repo/main", "owner-a", ttl_seconds=60.0, now=500.0)
-            intent, created = store.record_action_intent_fenced("repo/main", "owner-a", lease.fencing_token, idempotency_key="idem-1", work_key="work-1", action_type="dispatch", now=501.0)
+    def test_crash_restart_idempotency_request_digest_and_settlement(self) -> None:
+        now = [500.0]
+        payload_v1 = {"head_sha": "a" * 40, "kind": "audit"}
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            lease = store.acquire_lease("repo/main", "owner-a", ttl_seconds=60.0)
+            now[0] = 501.0
+            intent, created = store.record_action_intent_fenced("repo/main", "owner-a", lease.fencing_token, idempotency_key="idem-1", work_key="work-1", action_type="dispatch", request_payload=payload_v1)
             self.assertTrue(created)
-            self.assertEqual((intent.status, intent.fencing_token), ("pending", 1))
-        with OperatorStore(self.db_path) as store:
+            self.assertEqual((intent.status, intent.fencing_token, len(intent.request_digest)), ("pending", 1, 64))
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
             self.assertEqual([i.idempotency_key for i in store.list_uncertain_intents()], ["idem-1"])
             self.assertEqual(len(store.list_uncertain_intents(work_key="work-1")), 1)
             self.assertEqual(len(store.list_uncertain_intents(work_key="work-other")), 0)
-            self.assertEqual(store.acquire_lease("repo/main", "owner-b", ttl_seconds=60.0, now=561.0).fencing_token, 2)
-            dup, created2 = store.record_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", work_key="work-1", action_type="dispatch", now=562.0)
+            now[0] = 561.0
+            self.assertEqual(store.acquire_lease("repo/main", "owner-b", ttl_seconds=60.0).fencing_token, 2)
+            now[0] = 562.0
+            dup, created2 = store.record_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", work_key="work-1", action_type="dispatch", request_payload=payload_v1)
             self.assertFalse(created2)
-            self.assertEqual((dup.idempotency_key, dup.fencing_token), ("idem-1", 1))
-            with self.assertRaises(StoreValidationError):
-                store.record_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", work_key="work-2", action_type="dispatch", now=562.0)
-            rec = store.settle_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", status="reconciling", now=563.0)
+            self.assertEqual((dup.idempotency_key, dup.fencing_token, dup.request_digest), ("idem-1", 1, intent.request_digest))
+            # Same idempotency_key with different request_payload or work_key raises IdempotencyConflictError (StoreValidationError/ValueError).
+            with self.assertRaises(IdempotencyConflictError):
+                store.record_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", work_key="work-1", action_type="dispatch", request_payload={"head_sha": "b" * 40, "kind": "audit"})
+            with self.assertRaises(IdempotencyConflictError):
+                store.record_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", work_key="work-1", action_type="dispatch", request_digest="0" * 64)
+            with self.assertRaises(IdempotencyConflictError):
+                store.record_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", work_key="work-2", action_type="dispatch", request_payload=payload_v1)
+            now[0] = 563.0
+            rec = store.settle_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", status="reconciling")
             self.assertEqual((rec.status, rec.fencing_token, rec.settled_fencing_token), ("reconciling", 1, 2))
-            done = store.settle_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", status="succeeded", outcome_metadata={"remote_id": "run-7"}, now=564.0)
+            now[0] = 564.0
+            done = store.settle_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", status="succeeded", outcome_metadata={"remote_id": "run-7"})
             self.assertEqual((done.status, done.fencing_token, done.settled_fencing_token, done.outcome_metadata), ("succeeded", 1, 2, {"remote_id": "run-7"}))
             self.assertEqual(store.list_uncertain_intents(), ())
+            now[0] = 565.0
             with self.assertRaises(StoreValidationError):
-                store.settle_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", status="failed", now=565.0)
+                store.settle_action_intent_fenced("repo/main", "owner-b", 2, idempotency_key="idem-1", status="failed")
 
     def test_metadata_privacy_bounds_and_schema_backup_rollback(self) -> None:
-        with OperatorStore(self.db_path) as store:
-            lease = store.acquire_lease("repo/main", "owner-a", ttl_seconds=60.0, now=10.0)
+        now = [10.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            lease = store.acquire_lease("repo/main", "owner-a", ttl_seconds=60.0)
+            now[0] = 11.0
             secret_key, secret_val = "ghp_" + "A" * 30, "Bearer " + "x" * 24
             for bad in (
                 {"diff": "@@ -1 +1 @@"},
@@ -144,11 +173,11 @@ class OperatorStoreTests(unittest.TestCase):
                 {"blob": "x" * (MAX_METADATA_BYTES + 1)},
             ):
                 with self.assertRaises(ValueError) as ctx:
-                    store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w1", state="admitted", payload_metadata=bad, now=11.0)
+                    store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w1", state="admitted", payload_metadata=bad)
                 self.assertNotIn(secret_key, str(ctx.exception))
                 self.assertNotIn(secret_val, str(ctx.exception))
             nested_ro = MappingProxyType({"head_sha": "a" * 40, "nested": MappingProxyType({"tags": ("a", "b")})})
-            rec = store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w-ro", state="admitted", payload_metadata=nested_ro, now=11.5)
+            rec = store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w-ro", state="admitted", payload_metadata=nested_ro)
             self.assertEqual(rec.payload_metadata, {"head_sha": "a" * 40, "nested": {"tags": ["a", "b"]}})
             for active_dest in (self.db_path, *(Path(f"{self.db_path}{s}") for s in ("-wal", "-shm", "-journal"))):
                 with self.assertRaises(StoreValidationError):
@@ -158,10 +187,12 @@ class OperatorStoreTests(unittest.TestCase):
             os.symlink(self.root / "backups" / "target.db", link_dest)
             with self.assertRaises(StoreSecurityError):
                 store.backup_snapshot(link_dest)
-            store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w1", state="admitted", payload_metadata={"head_sha": "a" * 40, "attempt": 1}, now=12.0)
+            now[0] = 12.0
+            store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w1", state="admitted", payload_metadata={"head_sha": "a" * 40, "attempt": 1})
             snap = store.backup_snapshot(self.root / "backups" / "snap-v1.db")
             self.assertEqual(stat.S_IMODE(os.lstat(snap).st_mode), 0o600)
-            store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w1", state="failed", payload_metadata={"attempt": 2}, now=13.0)
+            now[0] = 13.0
+            store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w1", state="failed", payload_metadata={"attempt": 2})
         raw = sqlite3.connect(str(self.db_path))
         raw.execute("UPDATE schema_meta SET schema_version = ?", (SCHEMA_VERSION + 1,))
         raw.commit()
@@ -181,20 +212,24 @@ class OperatorStoreTests(unittest.TestCase):
             self.assertEqual(store.get_lease("repo/main").fencing_token, 1)
 
     def test_cross_scope_lease_isolation(self) -> None:
-        with OperatorStore(self.db_path) as store:
-            store.acquire_lease("repo/a", "owner-a", ttl_seconds=60.0, now=100.0)
-            store.acquire_lease("repo/b", "owner-b", ttl_seconds=60.0, now=100.0)
-            item_a = store.upsert_work_item_fenced("repo/a", "owner-a", 1, work_key="w-shared", state="claimed", payload_metadata={"n": 1}, now=101.0)
-            intent_a, _ = store.record_action_intent_fenced("repo/a", "owner-a", 1, idempotency_key="idem-a", work_key="w-shared", action_type="comment", now=102.0)
+        now = [100.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            store.acquire_lease("repo/a", "owner-a", ttl_seconds=60.0)
+            store.acquire_lease("repo/b", "owner-b", ttl_seconds=60.0)
+            now[0] = 101.0
+            item_a = store.upsert_work_item_fenced("repo/a", "owner-a", 1, work_key="w-shared", state="claimed", payload_metadata={"n": 1})
+            now[0] = 102.0
+            intent_a, _ = store.record_action_intent_fenced("repo/a", "owner-a", 1, idempotency_key="idem-a", work_key="w-shared", action_type="comment")
             self.assertEqual((item_a.lease_key, intent_a.lease_key), ("repo/a", "repo/a"))
+            now[0] = 103.0
             with self.assertRaises(StaleFencingTokenError):
-                store.upsert_work_item_fenced("repo/b", "owner-b", 1, work_key="w-shared", state="failed", payload_metadata={"n": 2}, now=103.0)
+                store.upsert_work_item_fenced("repo/b", "owner-b", 1, work_key="w-shared", state="failed", payload_metadata={"n": 2})
             with self.assertRaises(StaleFencingTokenError):
-                store.record_action_intent_fenced("repo/b", "owner-b", 1, idempotency_key="idem-a", work_key="w-shared", action_type="comment", now=103.0)
+                store.record_action_intent_fenced("repo/b", "owner-b", 1, idempotency_key="idem-a", work_key="w-shared", action_type="comment")
             with self.assertRaises(StaleFencingTokenError):
-                store.record_action_intent_fenced("repo/b", "owner-b", 1, idempotency_key="idem-b", work_key="w-shared", action_type="comment", now=103.0)
+                store.record_action_intent_fenced("repo/b", "owner-b", 1, idempotency_key="idem-b", work_key="w-shared", action_type="comment")
             with self.assertRaises(StaleFencingTokenError):
-                store.settle_action_intent_fenced("repo/b", "owner-b", 1, idempotency_key="idem-a", status="reconciling", now=103.0)
+                store.settle_action_intent_fenced("repo/b", "owner-b", 1, idempotency_key="idem-a", status="reconciling")
             self.assertEqual(store.get_work_item("w-shared").state, "claimed")
             self.assertEqual(store.get_action_intent("idem-a").status, "pending")
             self.assertEqual(len(store.list_uncertain_intents(lease_key="repo/a")), 1)
@@ -239,8 +274,8 @@ class OperatorStoreTests(unittest.TestCase):
             self.assertIsNone(check_store.get_work_item("w1"))
 
     def test_live_reopen_no_fd_concurrent_mkdir_and_backup_dir_fsync(self) -> None:
-        with OperatorStore(self.db_path) as s1:
-            s1.acquire_lease("repo/a", "owner-a", ttl_seconds=30.0, now=10.0)
+        with OperatorStore(self.db_path, clock=lambda: 10.0) as s1:
+            s1.acquire_lease("repo/a", "owner-a", ttl_seconds=30.0)
             live_paths = {str(self.db_path), *(f"{self.db_path}{s}" for s in ("-wal", "-shm", "-journal"))}
             with mock.patch("code_mower.operator_store.os.open", wraps=os.open) as m_open:
                 with OperatorStore(self.db_path) as s2:
@@ -268,7 +303,6 @@ class OperatorStoreTests(unittest.TestCase):
         with mock.patch("code_mower.operator_store.os.mkdir", side_effect=lambda p, m=0o777: (os.symlink(self.db_path.parent, p), (_ for _ in ()).throw(FileExistsError(p)))):
             with self.assertRaises(StoreSecurityError):
                 OperatorStore(self.root / "race-link" / "operator.db")
-        # Disappearing sidecar during concurrent reopen never crashes.
         wal_path, orig_lstat = Path(f"{self.db_path}-wal"), os.lstat
 
         def disappearing_wal(path):
@@ -279,7 +313,6 @@ class OperatorStoreTests(unittest.TestCase):
         with mock.patch("code_mower.operator_store.os.lstat", side_effect=disappearing_wal):
             with OperatorStore(self.db_path) as s4:
                 self.assertTrue(s4.verify_integrity())
-        # BaseException (KeyboardInterrupt) inside a write transaction rolls back cleanly.
         interrupt = [False]
 
         def flaky_clock() -> float:
@@ -294,42 +327,24 @@ class OperatorStoreTests(unittest.TestCase):
             self.assertFalse(s5._conn_or_raise().in_transaction)
             interrupt[0] = False
             self.assertEqual(s5.acquire_lease("repo/kb", "owner-a", ttl_seconds=30.0).fencing_token, 1)
-        # Missing required column on SCHEMA_VERSION DB fails closed on open.
-        incomplete_db = self.root / "state" / "incomplete.db"
-        conn = sqlite3.connect(str(incomplete_db))
-        conn.executescript(
-            "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL);"
-            "INSERT INTO schema_meta VALUES (1, 1, 1.0);"
-            "CREATE TABLE operator_leases (lease_key TEXT PRIMARY KEY, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, expires_at REAL);"
-            "CREATE TABLE work_items (work_key TEXT PRIMARY KEY, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL);"
-            "CREATE TABLE action_intents (idempotency_key TEXT PRIMARY KEY, lease_key TEXT, work_key TEXT, action_type TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"
-        )
-        conn.commit()
-        conn.close()
-        with self.assertRaises(StoreSchemaError):
-            OperatorStore(incomplete_db)
-        # All column names present, but missing PK/UNIQUE constraints fails closed on open.
-        no_pk_db = self.root / "state" / "no-pk.db"
-        conn = sqlite3.connect(str(no_pk_db))
-        conn.executescript(
-            "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL);"
-            "INSERT INTO schema_meta VALUES (1, 1, 1.0);"
-            "CREATE TABLE operator_leases (lease_key TEXT, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, expires_at REAL);"
-            "CREATE TABLE work_items (work_key TEXT, lease_key TEXT, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL);"
-            "CREATE TABLE action_intents (idempotency_key TEXT, lease_key TEXT, work_key TEXT, action_type TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"
-        )
-        conn.commit()
-        conn.close()
-        with self.assertRaises(StoreSchemaError):
-            OperatorStore(no_pk_db)
-        # Existing 0o755 directory is rejected fail-closed without mutating its permissions.
+        # Missing required column (request_digest / lease_key) or missing PK/UNIQUE fails closed.
+        for name, ddl in (
+            ("incomplete.db", "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL); INSERT INTO schema_meta VALUES (1,1,1.0); CREATE TABLE operator_leases (lease_key TEXT PRIMARY KEY, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, expires_at REAL); CREATE TABLE work_items (work_key TEXT PRIMARY KEY, lease_key TEXT, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL); CREATE TABLE action_intents (idempotency_key TEXT PRIMARY KEY, lease_key TEXT, work_key TEXT, action_type TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"),
+            ("no-pk.db", "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL); INSERT INTO schema_meta VALUES (1,1,1.0); CREATE TABLE operator_leases (lease_key TEXT, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, expires_at REAL); CREATE TABLE work_items (work_key TEXT, lease_key TEXT, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL); CREATE TABLE action_intents (idempotency_key TEXT, lease_key TEXT, work_key TEXT, action_type TEXT, request_digest TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"),
+        ):
+            bad_db = self.root / "state" / name
+            conn = sqlite3.connect(str(bad_db))
+            conn.executescript(ddl)
+            conn.commit()
+            conn.close()
+            with self.assertRaises(StoreSchemaError):
+                OperatorStore(bad_db)
         shared_dir = self.root / "shared-755"
         shared_dir.mkdir(mode=0o755)
         os.chmod(shared_dir, 0o755)
         with self.assertRaises(StoreSecurityError):
             OperatorStore(shared_dir / "operator.db")
         self.assertEqual(stat.S_IMODE(os.lstat(shared_dir).st_mode), 0o755)
-        # Relative db_path is anchored as absolute so os.chdir() cannot bypass active-DB/sidecar backup guard.
         dir1, dir2, orig_cwd = self.root / "cwd1", self.root / "cwd2", os.getcwd()
         dir1.mkdir(mode=0o700)
         dir2.mkdir(mode=0o700)

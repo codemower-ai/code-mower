@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import errno
+import hashlib
 import json
 import math
 import os
@@ -25,7 +26,7 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
     "operator_leases": frozenset({"lease_key", "owner_id", "fencing_token", "acquired_at", "expires_at"}),
     "work_items": frozenset({"work_key", "lease_key", "state", "payload_metadata_json", "fencing_token", "updated_at"}),
     "action_intents": frozenset({
-        "idempotency_key", "lease_key", "work_key", "action_type", "status",
+        "idempotency_key", "lease_key", "work_key", "action_type", "request_digest", "status",
         "fencing_token", "settled_fencing_token", "outcome_metadata_json", "created_at", "updated_at",
     }),
 }
@@ -53,11 +54,12 @@ _SECRET_RE = re.compile(
     r"|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}"
     r"|\bxox[baprs]-[A-Za-z0-9-]{10,}|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})"
 )
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SCHEMA_STMTS = (
     "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY CHECK (id=1), schema_version INTEGER NOT NULL CHECK (schema_version>=1), updated_at REAL NOT NULL)",
     "CREATE TABLE operator_leases (lease_key TEXT PRIMARY KEY, owner_id TEXT, fencing_token INTEGER NOT NULL CHECK (fencing_token>=1), acquired_at REAL NOT NULL, expires_at REAL NOT NULL)",
     "CREATE TABLE work_items (work_key TEXT PRIMARY KEY, lease_key TEXT NOT NULL, state TEXT NOT NULL, payload_metadata_json TEXT NOT NULL, fencing_token INTEGER NOT NULL CHECK (fencing_token>=1), updated_at REAL NOT NULL)",
-    "CREATE TABLE action_intents (idempotency_key TEXT PRIMARY KEY, lease_key TEXT NOT NULL, work_key TEXT NOT NULL, action_type TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending','reconciling','succeeded','failed')), fencing_token INTEGER NOT NULL CHECK (fencing_token>=1), settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+    "CREATE TABLE action_intents (idempotency_key TEXT PRIMARY KEY, lease_key TEXT NOT NULL, work_key TEXT NOT NULL, action_type TEXT NOT NULL, request_digest TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending','reconciling','succeeded','failed')), fencing_token INTEGER NOT NULL CHECK (fencing_token>=1), settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)",
     "CREATE INDEX idx_action_intents_work_status ON action_intents (work_key, status)",
 )
 
@@ -70,6 +72,8 @@ class StoreSecurityError(OperatorStoreError):
     """DB path violates symlink, ownership, or permission invariants."""
 class StoreValidationError(OperatorStoreError, ValueError):
     """Invalid input, metadata bound/privacy violation, or illegal transition."""
+class IdempotencyConflictError(StoreValidationError):
+    """Idempotency key reused with a different work key, action type, or request digest."""
 class LeaseContentionError(OperatorStoreError):
     """Lease is actively held by a different owner."""
 class StaleFencingTokenError(OperatorStoreError):
@@ -105,6 +109,7 @@ class ActionIntent:
     settled_fencing_token: int | None = None
     outcome_metadata: dict[str, Any] | None = None
     lease_key: str = ""
+    request_digest: str = ""
 
 
 def _req_str(name: str, value: Any) -> str:
@@ -321,11 +326,10 @@ class OperatorStore:
             raise
 
     @contextmanager
-    def _fenced_tx(self, lease_key: str, owner_id: str, fencing_token: int, now: float | None) -> Iterator[tuple[sqlite3.Connection, str, int, float]]:
+    def _fenced_tx(self, lease_key: str, owner_id: str, fencing_token: int) -> Iterator[tuple[sqlite3.Connection, str, int, float]]:
         lkey, owner, token = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id), _req_token(fencing_token)
-        fixed_now = None if now is None else _req_num("now", now)
         with self._write_tx() as conn:
-            ts = _req_num("now", self._clock()) if fixed_now is None else fixed_now
+            ts = _req_num("now", self._clock())
             if conn.execute("SELECT 1 FROM operator_leases WHERE lease_key=? AND owner_id=? AND fencing_token=? AND expires_at>?", (lkey, owner, token, ts)).fetchone() is None:
                 raise StaleFencingTokenError(f"stale or expired lease {lkey!r} for {owner!r} token {token}")
             yield conn, lkey, token, ts
@@ -413,12 +417,11 @@ class OperatorStore:
                 pass
             raise
 
-    def acquire_lease(self, lease_key: str, owner_id: str, *, ttl_seconds: float, now: float | None = None) -> LeaseRecord:
+    def acquire_lease(self, lease_key: str, owner_id: str, *, ttl_seconds: float) -> LeaseRecord:
         """Acquire/take over singleton lease; strictly increments ``fencing_token`` (same-owner re-acquire also increments; use ``renew_lease`` to keep token)."""
         key, owner, ttl = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id), _req_num("ttl_seconds", ttl_seconds, positive=True)
-        fixed_now = None if now is None else _req_num("now", now)
         with self._write_tx() as conn:
-            ts = _req_num("now", self._clock()) if fixed_now is None else fixed_now
+            ts = _req_num("now", self._clock())
             expires_at = ts + ttl
             row = conn.execute("SELECT owner_id, fencing_token, expires_at FROM operator_leases WHERE lease_key=?", (key,)).fetchone()
             if row is not None and row["owner_id"] is not None and row["expires_at"] > ts and row["owner_id"] != owner:
@@ -431,12 +434,11 @@ class OperatorStore:
             )
         return LeaseRecord(key, owner, token, ts, expires_at)
 
-    def renew_lease(self, lease_key: str, owner_id: str, fencing_token: int, *, ttl_seconds: float, now: float | None = None) -> LeaseRecord:
+    def renew_lease(self, lease_key: str, owner_id: str, fencing_token: int, *, ttl_seconds: float) -> LeaseRecord:
         """Extend an active lease via strict CAS while retaining its ``fencing_token``."""
-        key, owner, token = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id), _req_token(fencing_token)
-        ttl, fixed_now = _req_num("ttl_seconds", ttl_seconds, positive=True), (None if now is None else _req_num("now", now))
+        key, owner, token, ttl = _req_str("lease_key", lease_key), _req_str("owner_id", owner_id), _req_token(fencing_token), _req_num("ttl_seconds", ttl_seconds, positive=True)
         with self._write_tx() as conn:
-            ts = _req_num("now", self._clock()) if fixed_now is None else fixed_now
+            ts = _req_num("now", self._clock())
             expires_at = ts + ttl
             if conn.execute("UPDATE operator_leases SET acquired_at=?, expires_at=? WHERE lease_key=? AND owner_id=? AND fencing_token=? AND expires_at>?", (ts, expires_at, key, owner, token, ts)).rowcount != 1:
                 raise StaleFencingTokenError(f"lease {key!r} renewal rejected for {owner!r} token {token}")
@@ -458,10 +460,10 @@ class OperatorStore:
             if foreign is not None:
                 raise StaleFencingTokenError(f"work_key {wkey!r} is bound to lease {foreign['lease_key']!r}, not {lkey!r}")
 
-    def upsert_work_item_fenced(self, lease_key: str, owner_id: str, fencing_token: int, *, work_key: str, state: str, payload_metadata: Mapping[str, Any], now: float | None = None) -> WorkItemRecord:
+    def upsert_work_item_fenced(self, lease_key: str, owner_id: str, fencing_token: int, *, work_key: str, state: str, payload_metadata: Mapping[str, Any]) -> WorkItemRecord:
         """Atomically verify active lease and lease scope, then upsert metadata-only work item."""
         wkey, wstate, encoded = _req_str("work_key", work_key), _req_str("state", state), _serialize_metadata(payload_metadata)
-        with self._fenced_tx(lease_key, owner_id, fencing_token, now) as (conn, lkey, token, ts):
+        with self._fenced_tx(lease_key, owner_id, fencing_token) as (conn, lkey, token, ts):
             self._assert_work_scope(conn, wkey, lkey)
             cur = conn.execute(
                 "INSERT INTO work_items (work_key, lease_key, state, payload_metadata_json, fencing_token, updated_at) VALUES (?,?,?,?,?,?) "
@@ -479,22 +481,36 @@ class OperatorStore:
     @staticmethod
     def _row_to_intent(row: sqlite3.Row) -> ActionIntent:
         outcome, settled = row["outcome_metadata_json"], row["settled_fencing_token"]
-        return ActionIntent(row["idempotency_key"], row["work_key"], row["action_type"], row["status"], int(row["fencing_token"]), float(row["created_at"]), float(row["updated_at"]), int(settled) if settled is not None else None, json.loads(outcome) if outcome is not None else None, row["lease_key"])
+        return ActionIntent(row["idempotency_key"], row["work_key"], row["action_type"], row["status"], int(row["fencing_token"]), float(row["created_at"]), float(row["updated_at"]), int(settled) if settled is not None else None, json.loads(outcome) if outcome is not None else None, row["lease_key"], row["request_digest"])
 
-    def record_action_intent_fenced(self, lease_key: str, owner_id: str, fencing_token: int, *, idempotency_key: str, work_key: str, action_type: str, now: float | None = None) -> tuple[ActionIntent, bool]:
-        """Atomically record a ``pending`` intent bound to ``lease_key`` or return the existing entry."""
+    @staticmethod
+    def _compute_request_digest(work_key: str, action_type: str, request_payload: Mapping[str, Any] | None, request_digest: str | None) -> str:
+        if request_digest is not None and (not isinstance(request_digest, str) or not _DIGEST_RE.fullmatch(request_digest)):
+            raise StoreValidationError("request_digest must be a 64-char lowercase hex sha256 digest")
+        if request_payload is not None or request_digest is None:
+            payload_json = "{}" if request_payload is None else _serialize_metadata(request_payload)
+            canonical = json.dumps({"action_type": action_type, "payload": json.loads(payload_json), "work_key": work_key}, allow_nan=False, separators=(",", ":"), sort_keys=True)
+            computed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if request_digest is not None and request_digest != computed:
+                raise StoreValidationError("request_digest does not match request_payload")
+            return computed
+        return request_digest
+
+    def record_action_intent_fenced(self, lease_key: str, owner_id: str, fencing_token: int, *, idempotency_key: str, work_key: str, action_type: str, request_payload: Mapping[str, Any] | None = None, request_digest: str | None = None) -> tuple[ActionIntent, bool]:
+        """Atomically record a ``pending`` intent bound to ``lease_key`` and ``request_digest`` or return the matching existing entry."""
         ikey, wkey, atype = _req_str("idempotency_key", idempotency_key), _req_str("work_key", work_key), _req_str("action_type", action_type)
-        with self._fenced_tx(lease_key, owner_id, fencing_token, now) as (conn, lkey, token, ts):
+        digest = self._compute_request_digest(wkey, atype, request_payload, request_digest)
+        with self._fenced_tx(lease_key, owner_id, fencing_token) as (conn, lkey, token, ts):
             self._assert_work_scope(conn, wkey, lkey)
             existing = conn.execute("SELECT * FROM action_intents WHERE idempotency_key=?", (ikey,)).fetchone()
             if existing is not None:
                 if existing["lease_key"] != lkey:
                     raise StaleFencingTokenError(f"idempotency_key {ikey!r} belongs to lease {existing['lease_key']!r}, not {lkey!r}")
-                if existing["work_key"] != wkey or existing["action_type"] != atype:
-                    raise StoreValidationError(f"idempotency_key {ikey!r} already bound to different work/action")
+                if existing["work_key"] != wkey or existing["action_type"] != atype or existing["request_digest"] != digest:
+                    raise IdempotencyConflictError(f"idempotency_key {ikey!r} already bound to different work/action/request_digest")
                 return self._row_to_intent(existing), False
-            conn.execute("INSERT INTO action_intents (idempotency_key, lease_key, work_key, action_type, status, fencing_token, settled_fencing_token, outcome_metadata_json, created_at, updated_at) VALUES (?,?,?,?,'pending',?,NULL,NULL,?,?)", (ikey, lkey, wkey, atype, token, ts, ts))
-            return ActionIntent(ikey, wkey, atype, "pending", token, ts, ts, lease_key=lkey), True
+            conn.execute("INSERT INTO action_intents (idempotency_key, lease_key, work_key, action_type, request_digest, status, fencing_token, settled_fencing_token, outcome_metadata_json, created_at, updated_at) VALUES (?,?,?,?,?,'pending',?,NULL,NULL,?,?)", (ikey, lkey, wkey, atype, digest, token, ts, ts))
+            return ActionIntent(ikey, wkey, atype, "pending", token, ts, ts, lease_key=lkey, request_digest=digest), True
 
     def list_uncertain_intents(self, work_key: str | None = None, *, lease_key: str | None = None) -> tuple[ActionIntent, ...]:
         """List non-terminal (``pending`` or ``reconciling``) action intents for recovery."""
@@ -512,10 +528,10 @@ class OperatorStore:
         row = self._conn_or_raise().execute("SELECT * FROM action_intents WHERE idempotency_key=?", (_req_str("idempotency_key", idempotency_key),)).fetchone()
         return None if row is None else self._row_to_intent(row)
 
-    def settle_action_intent_fenced(self, lease_key: str, owner_id: str, fencing_token: int, *, idempotency_key: str, status: str, outcome_metadata: Mapping[str, Any] | None = None, now: float | None = None) -> ActionIntent:
+    def settle_action_intent_fenced(self, lease_key: str, owner_id: str, fencing_token: int, *, idempotency_key: str, status: str, outcome_metadata: Mapping[str, Any] | None = None) -> ActionIntent:
         """Transition an action intent (``pending``->``reconciling``->``succeeded``/``failed``) under its owning lease."""
         ikey, encoded = _req_str("idempotency_key", idempotency_key), (_serialize_metadata(outcome_metadata) if outcome_metadata is not None else None)
-        with self._fenced_tx(lease_key, owner_id, fencing_token, now) as (conn, lkey, token, ts):
+        with self._fenced_tx(lease_key, owner_id, fencing_token) as (conn, lkey, token, ts):
             row = conn.execute("SELECT * FROM action_intents WHERE idempotency_key=?", (ikey,)).fetchone()
             if row is None:
                 raise StoreValidationError(f"unknown action intent: {ikey!r}")
