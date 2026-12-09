@@ -20,6 +20,7 @@ SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 BLOCKING_SEVERITIES: frozenset[str] = frozenset({"P0", "P1", "P2"})
 VALID_VERDICTS: frozenset[str] = frozenset({"PASS", "BLOCKED"})
 ALLOWED_FINDING_KEYS: frozenset[str] = frozenset({"file", "line", "severity", "title", "finding_id"})
+REDACTED_PATH = "[redacted-path]"
 MAX_LINE, MAX_PATH_CHARS, MAX_TEXT_CHARS, WILSON_Z_95 = 1_000_000, 160, 240, 1.959963984540054
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
@@ -173,7 +174,9 @@ class ReviewerFinding:
     finding_id: str | None = None
 
     def __post_init__(self) -> None:
-        _set(self, file=normalize_relative_path(self.file, "finding.file"), line=_require_int(self.line, "finding.line", min_value=0),
+        raw_file = _check_str(self.file, "finding.file").strip()
+        norm_file = REDACTED_PATH if raw_file == REDACTED_PATH else normalize_relative_path(raw_file, "finding.file")
+        _set(self, file=norm_file, line=_require_int(self.line, "finding.line", min_value=0),
              severity=_norm_enum(self.severity, "finding.severity", VALID_SEVERITIES), title=_require_clean_text(self.title, "finding.title"),
              finding_id=None if self.finding_id is None else _require_id(self.finding_id, "finding.finding_id"))
 
@@ -197,9 +200,15 @@ class VendorRunInput:
     findings: tuple[ReviewerFinding, ...]
 
     def __post_init__(self) -> None:
+        parsed = tuple(ReviewerFinding.from_record(x) for x in _iter_items(self.findings, "findings"))
+        seen_ids: set[str] = set()
+        for item in parsed:
+            if item.finding_id is not None:
+                if item.finding_id in seen_ids:
+                    raise ValueError(f"duplicate finding_id in vendor run: {item.finding_id!r}")
+                seen_ids.add(item.finding_id)
         _set(self, vendor_id=_require_id(self.vendor_id, "vendor_id", vendor=True), case_id=_require_id(self.case_id, "case_id"),
-             verdict=_norm_enum(self.verdict, "verdict", VALID_VERDICTS),
-             findings=tuple(ReviewerFinding.from_record(x) for x in _iter_items(self.findings, "findings")))
+             verdict=_norm_enum(self.verdict, "verdict", VALID_VERDICTS), findings=parsed)
 
 
 @dataclass(frozen=True)
@@ -281,11 +290,18 @@ def _match_case(defects: tuple[DefectGroundTruth, ...], findings: tuple[Reviewer
         adj[u].append([v, len(adj[v]), 1, cost])
         adj[v].append([u, len(adj[u]) - 1, 0, (-cost[0], -cost[1], -cost[2], -cost[3])])
 
+    eligible_f: set[int] = set()
+    seen_keys: set[tuple[str, int, str, str]] = set()
+    for f_idx, f in enumerate(findings):
+        key = (f.file, f.line, f.severity, f.title)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            eligible_f.add(f_idx)
     for d_idx, d in enumerate(defects):
         add_edge(src, 1 + d_idx, zero)
         low, high, exp_rank = d.line_start - tol, d.line_end + tol, SEVERITY_RANK[d.expected_severity]
         for f_idx, f in enumerate(findings):
-            if f.line > 0 and f.file == d.file_path and low <= f.line <= high:
+            if f_idx in eligible_f and f.line > 0 and f.file != REDACTED_PATH and f.file == d.file_path and low <= f.line <= high:
                 dist = max(0, d.line_start - f.line, f.line - d.line_end)
                 add_edge(1 + d_idx, 1 + nd + f_idx, (dist, abs(SEVERITY_RANK[f.severity] - exp_rank), f_idx, d_idx))
     for f_idx in range(nf):

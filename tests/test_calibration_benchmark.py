@@ -8,6 +8,7 @@ import unittest
 
 from code_mower.calibration_benchmark import (
     DEFECT_CLASSES,
+    REDACTED_PATH,
     SCHEMA,
     BenchmarkCase,
     DefectGroundTruth,
@@ -50,39 +51,39 @@ class CalibrationBenchmarkTests(unittest.TestCase):
         self.assertEqual(boundary.vendors[0].true_positives, 1)
 
     def test_max_cardinality_bipartite_matching_and_line_zero_unknown_location(self) -> None:
-        # Codex regression 1: greedy picks (d@10, f@15) and leaves d@20 unmatched; max-cardinality matches BOTH.
-        pair_case = BenchmarkCase(
-            "case-bipartite",
-            "Two nearby defects",
-            (
-                DefectGroundTruth("case-bipartite", "deadlock", "src/a.py", 10, 10, "P1", "First defect"),
-                DefectGroundTruth("case-bipartite", "snapshot_race", "src/a.py", 20, 20, "P1", "Second defect"),
-            ),
-            False,
-        )
+        # Codex regression 1: max-cardinality bipartite matching matches both defects@10,20 with findings@15,5.
+        pair_case = BenchmarkCase("case-bipartite", "Two nearby defects", (
+            DefectGroundTruth("case-bipartite", "deadlock", "src/a.py", 10, 10, "P1", "First defect"),
+            DefectGroundTruth("case-bipartite", "snapshot_race", "src/a.py", 20, 20, "P1", "Second defect"),
+        ), False)
         vm_bi = evaluate_calibration_benchmark(
-            (pair_case,),
-            [VendorRunInput("codex", "case-bipartite", "BLOCKED", [_f("src/a.py", 15, "P1", "Mid"), _f("src/a.py", 5, "P1", "Low")])],
-            line_tolerance=5,
+            (pair_case,), [VendorRunInput("codex", "case-bipartite", "BLOCKED", [_f("src/a.py", 15, "P1", "Mid"), _f("src/a.py", 5, "P1", "Low")])], line_tolerance=5
         ).vendors[0]
         self.assertEqual((vm_bi.true_positives, vm_bi.false_negatives, vm_bi.false_positives), (2, 0, 0))
 
-        # Codex regression 2: line=0 finding is accepted on ReviewerFinding but never matches near-top defects (line 2).
-        near_top_case = BenchmarkCase(
-            "case-line-zero",
-            "Top-of-file and mid-file defects",
-            (
-                DefectGroundTruth("case-line-zero", "bundle_leak", "src/top.py", 2, 2, "P0", "Near top defect"),
-                DefectGroundTruth("case-line-zero", "deadlock", "src/top.py", 40, 42, "P1", "Mid file defect"),
-            ),
-            False,
-        )
+        # Codex regressions 2 & 3: line=0 and [redacted-path] accepted on ReviewerFinding but never match defects.
+        near_top = BenchmarkCase("case-line-zero", "Top and mid defects", (
+            DefectGroundTruth("case-line-zero", "bundle_leak", "src/top.py", 2, 2, "P0", "Near top defect"),
+            DefectGroundTruth("case-line-zero", "deadlock", "src/top.py", 40, 42, "P1", "Mid file defect"),
+        ), False)
         vm_zero = evaluate_calibration_benchmark(
-            (near_top_case,),
-            [VendorRunInput("claude", "case-line-zero", "BLOCKED", [_f("src/top.py", 0, "P0", "Unknown line"), _f("src/top.py", 41, "P1", "Matched mid")])],
-            line_tolerance=5,
+            (near_top,), [VendorRunInput("claude", "case-line-zero", "BLOCKED", [_f("src/top.py", 0, "P0", "Unknown line"), _f(REDACTED_PATH, 2, "P0", "Redacted path"), _f("src/top.py", 41, "P1", "Matched mid")])], line_tolerance=5
         ).vendors[0]
-        self.assertEqual((vm_zero.true_positives, vm_zero.false_negatives, vm_zero.false_positives, vm_zero.blocking_false_positives), (1, 1, 1, 1))
+        self.assertEqual((vm_zero.true_positives, vm_zero.false_negatives, vm_zero.false_positives, vm_zero.blocking_false_positives), (1, 1, 2, 2))
+        with self.assertRaises(ValueError):
+            DefectGroundTruth("c-redacted", "deadlock", REDACTED_PATH, 1, 2, "P0", "Summary")
+
+        # Codex regression 4: duplicate finding_id rejected; identical findings without IDs match at most 1 defect.
+        overlap = BenchmarkCase("case-overlap", "Overlapping nearby defects", (
+            DefectGroundTruth("case-overlap", "deadlock", "src/x.py", 10, 10, "P1", "Defect one"),
+            DefectGroundTruth("case-overlap", "snapshot_race", "src/x.py", 12, 12, "P1", "Defect two"),
+        ), False)
+        with self.assertRaises(ValueError):
+            VendorRunInput("codex", "case-overlap", "BLOCKED", [_f("src/x.py", 11, "P1", "Repeat", finding_id="F1"), _f("src/x.py", 11, "P1", "Repeat", finding_id="F1")])
+        vm_dup = evaluate_calibration_benchmark(
+            (overlap,), [VendorRunInput("codex", "case-overlap", "BLOCKED", [_f("src/x.py", 11, "P1", "Repeat"), _f("src/x.py", 11, "P1", "Repeat")])], line_tolerance=5
+        ).vendors[0]
+        self.assertEqual((vm_dup.true_positives, vm_dup.false_negatives, vm_dup.false_positives, vm_dup.blocking_false_positives), (1, 1, 1, 1))
 
     def test_per_vendor_metrics_severity_calibration_fpr_and_wilson_bounds(self) -> None:
         cases = default_seeded_benchmark_cases()
