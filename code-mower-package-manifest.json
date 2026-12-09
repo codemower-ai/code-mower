@@ -519,6 +519,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/acp/registry.py",
+      "target": "src/code_mower/acp/registry.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/acp/sdk.py",
       "target": "src/code_mower/acp/sdk.py"
     },
