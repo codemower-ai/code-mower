@@ -229,6 +229,34 @@ class OperatorStoreOpsTests(unittest.TestCase):
             self.assertEqual((r_meta.integrity_ok, r_meta.mutation_observed, r_meta.state_matches_pre_mutation), (True, True, True))
             with OperatorStore(meta_target, clock=lambda: now[0], trusted_root=self.root) as meta_restored:
                 self.assertEqual(meta_restored._conn_or_raise().execute("SELECT updated_at FROM schema_meta WHERE id=1").fetchone()[0], orig_meta_ts)
+            # Schema-only DDL/user_version mutations are detected and rolled back cleanly.
+            def ddl_mut(iso: OperatorStore) -> None:
+                c = iso._conn_or_raise()
+                c.execute("CREATE TABLE temp_extra (id INTEGER PRIMARY KEY)")
+                c.execute("CREATE INDEX idx_temp_state ON work_items(state)")
+                c.execute("PRAGMA user_version = 7")
+            ddl_target = self.root / "restored" / "ddl-rollback.db"
+            r_ddl = rehearse_snapshot_rollback(store, self.root / "backups" / "snap-ddl.db", mutate_fn=ddl_mut, restore_path=ddl_target, trusted_root=self.root)
+            self.assertEqual((r_ddl.integrity_ok, r_ddl.mutation_observed, r_ddl.state_matches_pre_mutation), (True, True, True))
+            with OperatorStore(ddl_target, clock=lambda: now[0], trusted_root=self.root) as ddl_restored:
+                c = ddl_restored._conn_or_raise()
+                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 0)
+                self.assertIsNone(c.execute("SELECT name FROM sqlite_master WHERE name='temp_extra'").fetchone())
+            # Tampering backup_path right before final publish fails closed BEFORE os.replace(), leaving restore_path untouched.
+            alt_snap = self.root / "backups" / "alt-valid.db"
+            with OperatorStore(self.root / "state" / "alt.db", clock=lambda: 999.0) as alt:
+                alt.backup_snapshot(alt_snap, trusted_root=self.root)
+            tamper_snap, before_tamper = self.root / "backups" / "snap-tamper.db", restored_target.read_bytes()
+            orig_restore = restore_snapshot
+            def tamper_on_publish(src, dst, **kw):
+                if Path(os.path.abspath(dst)) == restored_target:
+                    orig_restore(alt_snap, tamper_snap, trusted_root=self.root)
+                return orig_restore(src, dst, **kw)
+            with mock.patch("code_mower.operator_store_ops.restore_snapshot", side_effect=tamper_on_publish):
+                with self.assertRaises(StoreSchemaError):
+                    rehearse_snapshot_rollback(store, tamper_snap, restore_path=restored_target, trusted_root=self.root)
+            self.assertEqual(restored_target.read_bytes(), before_tamper)
+            self.assertFalse(any(p.name.endswith(".tmp") for p in restored_target.parent.iterdir()))
             # Baseline captured directly from completed snapshot (no TOCTOU if store changes before backup_snapshot completes).
             orig_backup = store.backup_snapshot
             def racing_backup(dest, *, trusted_root=None):

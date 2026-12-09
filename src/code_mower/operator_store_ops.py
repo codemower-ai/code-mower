@@ -229,7 +229,7 @@ def _write_all(fd: int, data: bytes) -> None:
     while written < len(view):
         written += os.write(fd, view[written:])
 
-def _verify_sqlite_file(path: Path, *, capture: bool = False) -> dict[str, Any] | None:
+def _verify_sqlite_file(path: Path, *, capture: bool = False, expected_state: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     _assert_private(os.lstat(path), path)
     try:
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True, isolation_level=None)) as conn:
@@ -241,7 +241,12 @@ def _verify_sqlite_file(path: Path, *, capture: bool = False) -> dict[str, Any] 
             if row is None or not isinstance(row[0], int) or row[0] != SCHEMA_VERSION:
                 raise StoreSchemaError("staged snapshot has unsupported or missing schema_version")
             _validate_schema_columns(conn)
-            return _capture_state_conn(conn) if capture else None
+            if capture or expected_state is not None:
+                state = _capture_state_conn(conn)
+                if expected_state is not None and state != expected_state:
+                    raise StoreSchemaError("staged snapshot state diverged from expected baseline")
+                return state if capture else None
+            return None
     except sqlite3.DatabaseError as exc:
         raise StoreSchemaError(f"staged snapshot is corrupt or unreadable: {exc}") from exc
 
@@ -280,7 +285,10 @@ def export_redacted_metadata(store: OperatorStore, dest_path: str | Path, *, lea
     encoded = (json.dumps({"schema": EXPORT_SCHEMA, "projection": projection, "work_items": work_items, "action_intents": action_intents}, allow_nan=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     return _atomic_write_private(dest, _ensure_secure_parent(dest.parent, root), lambda fd: _write_all(fd, encoded))
 
-def restore_snapshot(backup_path: str | Path, dest_path: str | Path, *, active_store: OperatorStore | None = None, trusted_root: str | Path | None = None) -> Path:
+def restore_snapshot(
+    backup_path: str | Path, dest_path: str | Path, *, active_store: OperatorStore | None = None,
+    trusted_root: str | Path | None = None, expected_state: Mapping[str, Any] | None = None,
+) -> Path:
     """Atomically restore a verified 0o600 SQLite snapshot to ``dest_path`` with directory fsyncs."""
     src, dest = _anchor_fs_path(backup_path, "backup_path"), _anchor_fs_path(dest_path, "restore destination")
     root = None if trusted_root is None else _anchor_fs_path(trusted_root, "trusted_root")
@@ -316,7 +324,7 @@ def restore_snapshot(backup_path: str | Path, dest_path: str | Path, *, active_s
         if stat.S_IMODE(st_open.st_mode) & 0o077:
             raise StoreSecurityError(f"snapshot source must be private (0600): {src}")
         _check_dest(dest, forbidden_bases=((src,) if active_store is None else (src, active_store.path)), trusted_root=root, label="restore destination")
-        return _atomic_write_private(dest, _ensure_secure_parent(dest.parent, root), _copy, validate=_verify_sqlite_file)
+        return _atomic_write_private(dest, _ensure_secure_parent(dest.parent, root), _copy, validate=lambda p: _verify_sqlite_file(p, expected_state=expected_state))
     finally:
         os.close(src_fd)
 
@@ -325,8 +333,11 @@ def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
     ver_row = next((r for r in meta_rows if r[0] == 1), None)
     if ver_row is None or not isinstance(ver_row[1], int):
         raise StoreSchemaError("missing schema_version")
+    uv_row = conn.execute("PRAGMA user_version").fetchone()
     return {
         "schema_version": int(ver_row[1]),
+        "user_version": 0 if uv_row is None else int(uv_row[0]),
+        "sqlite_master": [tuple(r) for r in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC")],
         "schema_meta": meta_rows,
         "leases": [tuple(r) for r in conn.execute("SELECT lease_key, owner_id, fencing_token, acquired_at, renew_by, expires_at FROM operator_leases ORDER BY lease_key ASC")],
         "work_items": [tuple(r) for r in conn.execute("SELECT work_key, lease_key, state, payload_metadata_json, fencing_token, updated_at FROM work_items ORDER BY work_key ASC")],
@@ -369,16 +380,13 @@ def rehearse_snapshot_rollback(
             post_state = _capture_state(isolated)
             isolated._conn_or_raise().execute("PRAGMA wal_checkpoint(TRUNCATE)")
         mutation_observed = post_state != pre_state
-        rolled = restore_snapshot(snap, rehearsal_db, active_store=store, trusted_root=root)
-        restored_state = _verify_sqlite_file(rolled, capture=True)
-        if restored_state is None or restored_state != pre_state:
+        rolled = restore_snapshot(snap, rehearsal_db, active_store=store, trusted_root=root, expected_state=pre_state)
+        restored_state = _verify_sqlite_file(rolled, capture=True, expected_state=pre_state)
+        if restored_state is None:
             raise StoreSchemaError("restored snapshot state diverged from pre-mutation snapshot")
         published: Path | None = None
         if target is not None:
-            published = restore_snapshot(snap, target, active_store=store, trusted_root=root)
-            pub_state = _verify_sqlite_file(published, capture=True)
-            if pub_state is None or pub_state != pre_state:
-                raise StoreSchemaError("published restore_path diverged from verified snapshot")
+            published = restore_snapshot(snap, target, active_store=store, trusted_root=root, expected_state=pre_state)
         return RollbackRehearsalResult(
             backup_path=snap, restore_path=published,
             schema_version=restored_state["schema_version"], integrity_ok=True, mutation_observed=mutation_observed, state_matches_pre_mutation=True,
