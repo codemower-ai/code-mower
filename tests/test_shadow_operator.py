@@ -405,6 +405,23 @@ class ShadowOperatorTests(unittest.TestCase):
             r6 = op.tick_observe((_snap(10, repo="owner/repo", gate_state="waiting", observed_at=115.0),))
             self.assertEqual((r6.items_recorded, r6.intents_recorded, store.get_action_intent(f"{ikey_miss}:r2")), (1, 0, None))
 
+    def test_retire_watermark_prevents_premature_prune_on_clock_rollback(self) -> None:
+        now = [200.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            op = ShadowOperator(store, lease_key="org/repo", owner_id="op-1", ttl_seconds=400.0, renewal_seconds=200.0)
+            snap = _snap(1, repo="owner/repo", gate_state="ready", observed_at=200.0, pending_lanes=(), action_needed="none")
+            op.tick_observe((snap,))
+            now[0] = 100.0  # Roll clock back before retiring -> updated_at and retired_at both preserve 200.0.
+            self.assertTrue(op.retire_pr("owner/repo", 1, outcome="completed"))
+            item = store.get_work_item(snap.work_key)
+            self.assertEqual((item.payload_metadata["retired_at"], item.updated_at), (200.0, 200.0))
+            now[0] = 180.0  # Cutoff 130 (>= 100, < 200) must NOT prematurely prune the retired PR.
+            p_early = prune_terminal_records(store, op.current_lease, older_than_seconds=50.0)
+            self.assertEqual((p_early.deleted_work_items, store.get_work_item(snap.work_key) is not None), (0, True))
+            now[0] = 260.0  # Cutoff 210 (> 200) cleanly prunes once watermark passes cutoff.
+            p_due = prune_terminal_records(store, op.current_lease, older_than_seconds=50.0)
+            self.assertEqual((p_due.deleted_work_items, store.get_work_item(snap.work_key)), (1, None))
+
 
 if __name__ == "__main__":
     unittest.main()

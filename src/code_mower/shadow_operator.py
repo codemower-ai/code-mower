@@ -202,23 +202,33 @@ class ShadowOperator:
             for intent in self._store.list_uncertain_intents(work_key=work_key, lease_key=lease.lease_key):
                 if intent.action_type == "shadow_observe":
                     self._reconcile_uncertain_intent(lease, intent)
-            prev_ret = _finite_opt(existing.payload_metadata.get("retired_at"))
-            prev_obs = _finite_opt(existing.payload_metadata.get("observed_at"))
-            if (
-                existing.state == out
-                and existing.payload_metadata.get("retired") is True
-                and existing.payload_metadata.get("retired_outcome") == out
-                and prev_ret is not None
-                and (prev_obs is None or prev_ret >= prev_obs)
-            ):
-                with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
-                    pass
+            with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token) as (conn, lkey, token, ts):
+                row = conn.execute("SELECT lease_key, state, payload_metadata_json, updated_at FROM work_items WHERE work_key=?", (work_key,)).fetchone()
+                if row is None or row["lease_key"] != lkey:
+                    return False
+                existing_meta = json.loads(row["payload_metadata_json"])
+                meta_map = existing_meta if isinstance(existing_meta, Mapping) else {}
+                prev_ret, prev_obs, prev_upd = _finite_opt(meta_map.get("retired_at")), _finite_opt(meta_map.get("observed_at")), _finite_opt(row["updated_at"])
+                min_marks = [x for x in (prev_obs, prev_ret, prev_upd) if x is not None]
+                if (
+                    str(row["state"]) == out
+                    and meta_map.get("retired") is True
+                    and meta_map.get("retired_outcome") == out
+                    and prev_ret is not None
+                    and prev_upd is not None
+                    and (not min_marks or prev_ret >= max(min_marks))
+                    and prev_upd >= prev_ret
+                ):
+                    return True
+                retired_at = max(x for x in (ts, prev_obs, prev_ret, prev_upd) if x is not None)
+                meta = {**meta_map, "retired": True, "retired_outcome": out, "retired_at": retired_at}
+                cur = conn.execute(
+                    "UPDATE work_items SET state=?, payload_metadata_json=?, fencing_token=?, updated_at=? WHERE work_key=? AND lease_key=?",
+                    (out, _serialize_metadata(meta), token, retired_at, work_key, lkey),
+                )
+                if cur.rowcount != 1:
+                    raise StaleFencingTokenError(f"work_key {work_key!r} is owned by a different lease scope than {lkey!r}")
                 return True
-            now_ts = _req_num("now", self._store._clock())
-            retired_at = max(x for x in (now_ts, prev_obs, prev_ret) if x is not None)
-            meta = {**existing.payload_metadata, "retired": True, "retired_outcome": out, "retired_at": retired_at}
-            self._store.upsert_work_item_fenced(lease.lease_key, lease.owner_id, lease.fencing_token, work_key=work_key, state=out, payload_metadata=meta)
-            return True
         except StaleFencingTokenError:
             self._lease = None
             raise
@@ -291,11 +301,13 @@ class ShadowOperator:
                 if prev_obs is not None and prev_obs > snap.observed_at:
                     return False, False, False
             if not is_exact:
+                prev_upd = _finite_opt(row["updated_at"]) if row is not None else None
+                effective_updated_at = max(ts, prev_upd) if prev_upd is not None else ts
                 cur = conn.execute(
                     "INSERT INTO work_items (work_key, lease_key, state, payload_metadata_json, fencing_token, updated_at) VALUES (?,?,?,?,?,?) "
                     "ON CONFLICT(work_key) DO UPDATE SET state=excluded.state, payload_metadata_json=excluded.payload_metadata_json, "
                     "fencing_token=excluded.fencing_token, updated_at=excluded.updated_at WHERE work_items.lease_key=excluded.lease_key",
-                    (work_key, lkey, snap.gate_state, encoded_payload, token, ts),
+                    (work_key, lkey, snap.gate_state, encoded_payload, token, effective_updated_at),
                 )
                 if cur.rowcount != 1:
                     raise StaleFencingTokenError(f"work_key {work_key!r} is owned by a different lease scope than {lkey!r}")
