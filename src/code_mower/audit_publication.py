@@ -66,7 +66,7 @@ FIELDS = frozenset(
         "source_job_id",
     }
 )
-OPTIONAL_FIELDS = frozenset({"findings"})
+OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated"})
 FINDING_FIELDS = frozenset({"finding_id", "severity", "file", "line", "title"})
 FINDING_SEVERITIES = ("P0", "P1", "P2", "P3")
 FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
@@ -783,6 +783,10 @@ def validate(text, expected_digest, *, now=None):
         "invalid publication schema",
     )
     if "findings" not in value:
+        require(
+            "findings_total" not in value and "findings_truncated" not in value,
+            "invalid publication findings",
+        )
         require(len(text.encode("utf-8")) <= MAX_METADATA_BYTES, "input size limit")
     require(value["schema"] == SCHEMA, "unsupported publication schema")
     require(canonical(value) == text, "noncanonical publication bytes")
@@ -813,6 +817,24 @@ def validate(text, expected_digest, *, now=None):
         require(0 <= now - value["created_at"] <= MAX_AGE, "artifact stale or future dated")
     if "findings" in value:
         validate_findings(value["findings"])
+        if "findings_total" in value:
+            require(
+                type(value["findings_total"]) is int
+                and len(value["findings"]) <= value["findings_total"] <= MAX_FINDING_LINE,
+                "invalid publication findings",
+            )
+        if "findings_truncated" in value:
+            require(type(value["findings_truncated"]) is bool, "invalid publication findings")
+            if value["findings_truncated"] is False and "findings_total" in value:
+                require(
+                    value["findings_total"] == len(value["findings"]),
+                    "invalid publication findings",
+                )
+        if "findings_total" in value and value["findings_total"] > len(value["findings"]):
+            require(
+                value.get("findings_truncated") is not False,
+                "invalid publication findings",
+            )
     return value
 
 
@@ -981,8 +1003,21 @@ def reservation(value):
     return f"<!-- CODE_MOWER_AUDIT_RESERVATION: sha256={digest(canonical(value))} -->"
 
 
-def _render_findings_section(findings):
+def _render_findings_section(findings, *, findings_total=None, findings_truncated=False):
+    is_truncated = bool(findings_truncated) or (
+        findings_total is not None and findings_total > len(findings)
+    )
     if not findings:
+        if is_truncated:
+            if findings_total is not None and findings_total > 0:
+                return (
+                    "Sanitized findings summary (public repository opt-in): "
+                    f"Showing 0 of {findings_total} findings (truncated; full review details remain in the local audit artifact).\n"
+                )
+            return (
+                "Sanitized findings summary (public repository opt-in): "
+                "Additional findings were truncated (full review details remain in the local audit artifact).\n"
+            )
         return "Sanitized findings summary (public repository opt-in): none.\n"
     rows = [
         "Sanitized findings summary (public repository opt-in; full review details remain in the local audit artifact):",
@@ -995,6 +1030,13 @@ def _render_findings_section(findings):
             f"| {item['finding_id']} | {item['severity']} | `{item['file']}` | "
             f"{item['line']} | {item['title']} |"
         )
+    if is_truncated:
+        if findings_total is not None and findings_total > len(findings):
+            rows.append("")
+            rows.append(f"Showing {len(findings)} of {findings_total} findings (truncated).")
+        else:
+            rows.append("")
+            rows.append(f"Showing {len(findings)} of {len(findings)}+ findings (truncated).")
     return "\n".join(rows) + "\n\n"
 
 
@@ -1006,7 +1048,11 @@ def render(value, run, comment_id):
     )
     if "findings" in value:
         validate_findings(value["findings"])
-        details_block = _render_findings_section(value["findings"])
+        details_block = _render_findings_section(
+            value["findings"],
+            findings_total=value.get("findings_total"),
+            findings_truncated=bool(value.get("findings_truncated", False)),
+        )
     else:
         details_block = "Review details remain in the local audit artifact.\n"
     body = (
@@ -1325,8 +1371,10 @@ def project_local(artifact, repository, *, lane, now, include_structured_finding
         "source_job_id": artifact.get("source_job_id"),
     }
     if include_structured_findings:
-        sanitized, _ = extract_sanitized_findings(artifact)
+        sanitized, total_valid, truncated = extract_sanitized_findings_with_metadata(artifact)
         value["findings"] = sanitized
+        value["findings_total"] = total_valid
+        value["findings_truncated"] = truncated
     text = canonical(value)
     validate(text, digest(text), now=now)
     require(
@@ -1575,7 +1623,9 @@ def prepare_label_event(event, env, io, *, sleep=time.sleep):
     require(
         event.get("action") == LABEL_EVENT
         and isinstance(payload, dict)
-        and set(payload) == {"publication_run_id"}
+        and set(payload) <= {"publication_run_id", "lane"}
+        and "publication_run_id" in payload
+        and ("lane" not in payload or payload.get("lane") in ("claude", "codex"))
         and positive(payload.get("publication_run_id")),
         "missing publication run",
     )
@@ -1592,13 +1642,16 @@ def prepare_label_event(event, env, io, *, sleep=time.sleep):
     verify_run(run, repository, run_id=run_id, terminal=True)
     proof = receipts(run)
     require(len(proof) == 1, "publication receipt missing or ambiguous")
-    number = int(RECEIPT.fullmatch(proof[0]["name"])[1])
+    receipt_match = RECEIPT.fullmatch(proof[0]["name"])
+    number = int(receipt_match[1])
+    receipt_comment_id = int(receipt_match[2])
     comments = io.pages(f"/issues/{number}/comments")
     pr = io.request(f"/pulls/{number}")
     accepted = [
         item
         for item in comments
-        if item.get("user", {}).get("login") == "github-actions[bot]"
+        if item.get("id") == receipt_comment_id
+        and item.get("user", {}).get("login") == "github-actions[bot]"
         and attested(
             body=item.get("body"),
             comment_id=item.get("id"),
@@ -1682,7 +1735,7 @@ def main():
             value = metadata(posted["body"])
             with Path(env["GITHUB_OUTPUT"]).open("a") as output:
                 output.write(
-                    f"pr_number={value['pr_number']}\ncomment_id={posted['id']}\ndigest={digest(canonical(value))}\n"
+                    f"pr_number={value['pr_number']}\ncomment_id={posted['id']}\ndigest={digest(canonical(value))}\nlane={value['lane']}\n"
                 )
         elif sys.argv[1:] == ["prepare-label-event"]:
             require(

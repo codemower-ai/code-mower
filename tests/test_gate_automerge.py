@@ -23,12 +23,22 @@ CHECKED_IN = ROOT / ".github/workflows/code-mower-gate.yml"
 
 BEGIN = "# CODE_MOWER_GATE_AUTOMERGE_BEGIN"
 END = "# CODE_MOWER_GATE_AUTOMERGE_END"
+REVOKE_BEGIN = "# CODE_MOWER_GATE_AUTOMERGE_REVOKE_BEGIN"
+REVOKE_END = "# CODE_MOWER_GATE_AUTOMERGE_REVOKE_END"
 
 HEAD_SHA = "abc123def456abc123def456abc123def456abc1"
 
 FAKE_GH = textwrap.dedent("""\
     #!/bin/bash
     if [ "${1:-}" = "api" ]; then
+      for arg in "$@"; do
+        case "$arg" in
+          *statuses/*)
+            echo "${GH_TOKEN:-} :: $*" >> "${FAKE_GH_LOG}"
+            exit 0
+            ;;
+        esac
+      done
       printf '%s\n' "${FAKE_LABELS_JSON:-[]}"
       exit 0
     fi
@@ -84,27 +94,36 @@ def _run_block(
     *,
     max_attempts: str = "5",
     opt_in: bool = True,
+    pr_payload: dict | None = None,
+    gate_state: str = "success",
 ) -> tuple[int, str, list[str]]:
     """Run the extracted gate block against a fake ``gh``; return exit/output/calls."""
     block = _automerge_block(TEMPLATE)
-    script = (
-        "set -euo pipefail\n"
-        'PR_NUMBER="466"\n'
-        'GITHUB_REPOSITORY="owner/repo"\n'
-        f'HEAD_SHA="{HEAD_SHA}"\n'
-        'CODE_MOWER_GATE_AUTOMERGE_TOKEN="merge-token-123"\n'
-        'GH_TOKEN="read-token"\n'
-        f'CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS="{max_attempts}"\n'
-        'CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY="0"\n'
-        'CODE_MOWER_GATE_AUTO_MERGE_LABEL="code-mower:auto-merge"\n'
-        f'FAKE_GH_SCENARIO="{scenario}"\n'
-        'export PR_NUMBER GITHUB_REPOSITORY HEAD_SHA CODE_MOWER_GATE_AUTOMERGE_TOKEN '
-        "GH_TOKEN CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS "
-        "CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY FAKE_GH_SCENARIO\n"
-        + "\n".join(line[10:] if line.startswith(" " * 10) else line for line in block.splitlines())
-        + "\n"
-    )
     with tempfile.TemporaryDirectory() as tmp:
+        pr_path = Path(tmp) / "pr.json"
+        if pr_payload is not None:
+            import json
+            pr_path.write_text(json.dumps(pr_payload), encoding="utf-8")
+        pr_file_assignment = f'pr_file="{pr_path}"\n' if pr_payload is not None else ""
+        script = (
+            "set -euo pipefail\n"
+            'PR_NUMBER="466"\n'
+            'GITHUB_REPOSITORY="owner/repo"\n'
+            f'HEAD_SHA="{HEAD_SHA}"\n'
+            f'gate_state="{gate_state}"\n'
+            f"{pr_file_assignment}"
+            'CODE_MOWER_GATE_AUTOMERGE_TOKEN="merge-token-123"\n'
+            'GH_TOKEN="read-token"\n'
+            f'CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS="{max_attempts}"\n'
+            'CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY="0"\n'
+            'CODE_MOWER_GATE_AUTO_MERGE_LABEL="code-mower:auto-merge"\n'
+            f'FAKE_GH_SCENARIO="{scenario}"\n'
+            'export PR_NUMBER GITHUB_REPOSITORY HEAD_SHA CODE_MOWER_GATE_AUTOMERGE_TOKEN '
+            "GH_TOKEN CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS "
+            "CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY FAKE_GH_SCENARIO\n"
+            + "\n".join(line[10:] if line.startswith(" " * 10) else line for line in block.splitlines())
+            + "\n"
+        )
         fake_bin = Path(tmp) / "bin"
         fake_bin.mkdir()
         gh_path = fake_bin / "gh"
@@ -136,6 +155,17 @@ def _run_block(
 class GateAutomergeTemplateTests(unittest.TestCase):
     def test_authored_template_and_checked_in_blocks_match(self) -> None:
         self.assertEqual(_automerge_block(TEMPLATE), _automerge_block(CHECKED_IN))
+        for path in (TEMPLATE, CHECKED_IN):
+            text = path.read_text(encoding="utf-8")
+            revoke_start = text.index(REVOKE_BEGIN)
+            revoke_end = text.index(REVOKE_END)
+            status_post = text.index('gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}"')
+            self.assertLess(revoke_start, revoke_end, str(path))
+            self.assertLess(revoke_end, status_post, str(path))
+        self.assertEqual(
+            TEMPLATE.read_text(encoding="utf-8").split(REVOKE_BEGIN, 1)[1].split(REVOKE_END, 1)[0],
+            CHECKED_IN.read_text(encoding="utf-8").split(REVOKE_BEGIN, 1)[1].split(REVOKE_END, 1)[0],
+        )
 
     def test_single_head_pinned_merge_command(self) -> None:
         block = _automerge_block(TEMPLATE)
@@ -174,6 +204,147 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertEqual(calls, [], output)
         self.assertIn("Auto-merge remains off", output)
+
+    def test_absent_opt_in_label_disables_queued_auto_merge_best_effort(self) -> None:
+        queued_pr = {"number": 466, "auto_merge": {"enabled_by": {"login": "owner"}, "merge_method": "squash"}}
+        code, output, calls = _run_block("success-queue", opt_in=False, pr_payload=queued_pr)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(calls), 1, output)
+        self.assertIn("--disable-auto", calls[0])
+        self.assertTrue(calls[0].startswith("merge-token-123 ::"), calls[0])
+        self.assertIn("Disabled queued auto-merge", output)
+
+        # Late revocation failure fails closed: republishes gate status as state=failure
+        # instead of leaving a previously published green status standing.
+        code_err, out_err, calls_err = _run_block("forbidden", opt_in=False, pr_payload=queued_pr)
+        self.assertEqual(code_err, 0, out_err)
+        self.assertEqual(len(calls_err), 2, out_err)
+        self.assertIn("--disable-auto", calls_err[0])
+        self.assertIn(f"statuses/{HEAD_SHA}", calls_err[1])
+        self.assertIn("state=failure", calls_err[1])
+        self.assertNotIn("state=success", calls_err[1])
+        self.assertIn("republishing gate failure", out_err)
+        self.assertNotIn("Code Mower gate is green", out_err)
+
+        # When auto_merge is null on the PR, --disable-auto is never invoked.
+        code_null, out_null, calls_null = _run_block(
+            "success-queue", opt_in=False, pr_payload={"number": 466, "auto_merge": None}
+        )
+        self.assertEqual(code_null, 0, out_null)
+        self.assertEqual(calls_null, [], out_null)
+
+    def test_queued_auto_merge_revocation_executes_before_green_status_publish(self) -> None:
+        import json
+
+        text = TEMPLATE.read_text(encoding="utf-8")
+        pre_to_status = text.split(REVOKE_BEGIN, 1)[1].split('echo "Code Mower gate:', 1)[0]
+        dedented = "\n".join(
+            line[10:] if line.startswith(" " * 10) else line for line in pre_to_status.splitlines()
+        )
+        stub_gh = textwrap.dedent("""\
+            #!/bin/bash
+            echo "$*" >> "${CALL_ORDER_LOG}"
+            if [ "${1:-}" = "api" ]; then
+              for arg in "$@"; do
+                case "$arg" in
+                  *labels*)
+                    if [ "${FAKE_REVOKE_SCENARIO:-ok}" = "labels-error" ]; then
+                      echo "HTTP 500" >&2
+                      exit 1
+                    fi
+                    printf '[]\\n'
+                    exit 0
+                    ;;
+                esac
+              done
+              exit 0
+            fi
+            if [ "${1:-}" = "pr" ] && [ "${FAKE_REVOKE_SCENARIO:-ok}" = "disable-error" ]; then
+              echo "GraphQL: Resource not accessible by integration (HTTP 403)" >&2
+              exit 1
+            fi
+            exit 0
+            """)
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            gh_path = bin_dir / "gh"
+            gh_path.write_text(stub_gh, encoding="utf-8")
+            gh_path.chmod(gh_path.stat().st_mode | stat.S_IXUSR)
+            pr_path = Path(tmp) / "pr.json"
+            pr_path.write_text(
+                json.dumps({"number": 466, "auto_merge": {"merge_method": "squash"}}),
+                encoding="utf-8",
+            )
+            order_log = Path(tmp) / "order.log"
+            script = (
+                "set -euo pipefail\n"
+                'PR_NUMBER="466"\n'
+                'GITHUB_REPOSITORY="owner/repo"\n'
+                'GITHUB_RUN_ID="999"\n'
+                f'HEAD_SHA="{HEAD_SHA}"\n'
+                'CODE_MOWER_GATE_CONTEXT="code-mower/gate"\n'
+                'CODE_MOWER_GATE_ENABLE_AUTO_MERGE="true"\n'
+                'CODE_MOWER_GATE_AUTO_MERGE_LABEL="code-mower:auto-merge"\n'
+                'CODE_MOWER_GATE_AUTOMERGE_TOKEN="merge-token"\n'
+                'GH_TOKEN="read-token"\n'
+                'gate_state="success"\n'
+                'gate_description="Code Mower merge gate passed"\n'
+                f'pr_file="{pr_path}"\n'
+                + dedented
+                + "\n"
+            )
+            # 1. Successful revocation runs strictly before publishing state=success.
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+            env["CALL_ORDER_LOG"] = str(order_log)
+            env["FAKE_REVOKE_SCENARIO"] = "ok"
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            calls = order_log.read_text(encoding="utf-8").splitlines()
+            disable_idx = next(i for i, c in enumerate(calls) if "--disable-auto" in c)
+            status_idx = next(i for i, c in enumerate(calls) if f"statuses/{HEAD_SHA}" in c)
+            self.assertLess(disable_idx, status_idx, calls)
+            self.assertIn("state=success", calls[status_idx], calls)
+
+            # 2. Failed --disable-auto fails closed: NEVER publishes state=success.
+            order_log.unlink(missing_ok=True)
+            env["FAKE_REVOKE_SCENARIO"] = "disable-error"
+            proc_fail = subprocess.run(
+                ["bash", "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_fail.returncode, 0, proc_fail.stdout + proc_fail.stderr)
+            fail_calls = order_log.read_text(encoding="utf-8").splitlines()
+            fail_status = next(c for c in fail_calls if f"statuses/{HEAD_SHA}" in c)
+            self.assertIn("state=failure", fail_status, fail_calls)
+            self.assertNotIn("state=success", fail_status, fail_calls)
+            self.assertIn("Failed to revoke queued auto-merge", fail_status, fail_calls)
+
+            # 3. Failed label verification while auto_merge is queued also fails closed.
+            order_log.unlink(missing_ok=True)
+            env["FAKE_REVOKE_SCENARIO"] = "labels-error"
+            proc_lbl = subprocess.run(
+                ["bash", "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_lbl.returncode, 0, proc_lbl.stdout + proc_lbl.stderr)
+            lbl_calls = order_log.read_text(encoding="utf-8").splitlines()
+            lbl_status = next(c for c in lbl_calls if f"statuses/{HEAD_SHA}" in c)
+            self.assertIn("state=failure", lbl_status, lbl_calls)
+            self.assertNotIn("state=success", lbl_status, lbl_calls)
 
     def test_queue_later_single_call(self) -> None:
         code, output, calls = _run_block("success-queue")

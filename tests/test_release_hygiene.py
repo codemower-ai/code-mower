@@ -2805,30 +2805,44 @@ jobs:
     def test_gate_decision_reports_attested_non_current_heads(self) -> None:
         head_sha = "a" * 40
         old_head = "b" * 40
-        result = self._run_gate_template_decision(
-            lanes=[
-                {
-                    "id": "claude",
-                    "display_name": "Claude",
-                    "done": "claude-audit-done",
-                    "blocked": "claude-audit-blocked",
-                    "builder_label": "builder:claude",
-                    "bot_authors": "claude-audit-bot,claude-audit-bot[bot]",
-                }
-            ],
+        lanes = [
+            {
+                "id": "claude",
+                "display_name": "Claude",
+                "done": "claude-audit-done",
+                "blocked": "claude-audit-blocked",
+                "builder_label": "builder:claude",
+                "bot_authors": "claude-audit-bot,claude-audit-bot[bot]",
+            }
+        ]
+        comments = [
+            {
+                "body": "Head SHA: `" + old_head + "`\n"
+                "<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->",
+                "user": {"login": "claude-audit-bot"},
+            },
+            {
+                "body": "Head SHA: `" + head_sha + "`\n"
+                "<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->",
+                "user": {"login": "claude-audit-bot"},
+            },
+        ]
+        # Linear PR without force-push/restore skips non-current head warning checks.
+        linear = self._run_gate_template_decision(
+            lanes=lanes,
             labels={"claude-audit-done"},
-            comments=[
-                {
-                    "body": "Head SHA: `" + old_head + "`\n"
-                    "<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->",
-                    "user": {"login": "claude-audit-bot"},
-                },
-                {
-                    "body": "Head SHA: `" + head_sha + "`\n"
-                    "<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->",
-                    "user": {"login": "claude-audit-bot"},
-                },
-            ],
+            comments=comments,
+            head_sha=head_sha,
+        )
+        self.assertEqual(json.loads(linear["history_warning_heads"]), [])
+        self.assertEqual(linear["gate_state"], "success")
+
+        # Force-pushed PR reports attested non-current heads for history-rewrite notice.
+        result = self._run_gate_template_decision(
+            lanes=lanes,
+            labels={"claude-audit-done"},
+            comments=comments,
+            events=[{"event": "head_ref_force_pushed", "after_commit": {"sha": head_sha}}],
             head_sha=head_sha,
         )
 

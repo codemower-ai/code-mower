@@ -18,6 +18,7 @@ jobs:
       pr_number: ${{ steps.publish.outputs.pr_number }}
       comment_id: ${{ steps.publish.outputs.comment_id }}
       digest: ${{ steps.publish.outputs.digest }}
+      lane: ${{ steps.publish.outputs.lane }}
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -46,7 +47,7 @@ jobs:
   # carrying no audit assertion. Consumers fetch and verify this run, receipt,
   # published comment and current PR/head before applying a label.
   reconcile:
-    needs: receipt
+    needs: [publish, receipt]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -54,12 +55,14 @@ jobs:
       - name: Notify verified audit labelers
         env:
           GH_TOKEN: ${{ github.token }}
+          PUBLICATION_LANE: ${{ needs.publish.outputs.lane }}
         run: |
           set -u
           for attempt in 1 2 3; do
             if gh api -X POST "repos/${GITHUB_REPOSITORY}/dispatches" \
               -f event_type=code-mower-local-audit-published \
-              -F "client_payload[publication_run_id]=${GITHUB_RUN_ID}"; then
+              -F "client_payload[publication_run_id]=${GITHUB_RUN_ID}" \
+              -f "client_payload[lane]=${PUBLICATION_LANE}"; then
               exit 0
             fi
             sleep "$((attempt * 2))"

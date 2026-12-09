@@ -22,7 +22,7 @@ env:
 jobs:
   label:
     if: >-
-      (github.event_name == 'repository_dispatch' && github.event.action == 'code-mower-local-audit-published') ||
+      (github.event_name == 'repository_dispatch' && github.event.action == 'code-mower-local-audit-published' && (!github.event.client_payload.lane || github.event.client_payload.lane == 'claude')) ||
       (
         github.event_name == 'issue_comment' &&
         github.event.issue.pull_request &&
@@ -102,9 +102,11 @@ jobs:
         run: python3 tools/audit_publication.py prepare-label-event
 
       - name: Apply Claude audit labels
+        id: apply_labels
         if: github.event_name != 'repository_dispatch' || steps.publication.outputs.ready == 'true'
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          CODE_MOWER_LABEL_WRITE_TOKEN: ${{ github.token }}
           DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}
           CLAUDE_AUDIT_BOT_AUTHORS: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS }}
           PYTHONPATH: src
@@ -119,7 +121,10 @@ jobs:
           fi
 
       - name: Recompute Code Mower gate
-        if: github.event_name != 'repository_dispatch' || steps.publication.outputs.ready == 'true'
+        if: >-
+          always() &&
+          (github.event_name != 'repository_dispatch' || steps.publication.outputs.ready == 'true') &&
+          (steps.apply_labels.outcome == 'success' || steps.apply_labels.outputs.labels_mutated == 'true')
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           PR_NUMBER: ${{ steps.publication.outputs.pr_number || github.event.issue.number }}
