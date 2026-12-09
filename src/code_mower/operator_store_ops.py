@@ -79,6 +79,13 @@ def _finite_float(name: str, value: Any) -> float:
 def _redact_str(value: str) -> str:
     return "[REDACTED]" if (_SECRET_RE.search(value) or _PERSONAL_PATH_RE.search(value)) else value
 
+def _is_sensitive_key(key: str) -> bool:
+    norm = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", key)).lower()
+    return (
+        norm in _FORBIDDEN_KEYS or key.lower() in _FORBIDDEN_KEYS
+        or bool(_SENSITIVE_KEY_RE.search(norm) or _SECRET_RE.search(key) or _PERSONAL_PATH_RE.search(key))
+    )
+
 def redact_metadata(value: Any, *, depth: int = 0) -> Any:
     """Recursively strip forbidden/secret keys and redact secret or personal-path values."""
     if depth > 8:
@@ -94,7 +101,7 @@ def redact_metadata(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, (list, tuple)):
         return [redact_metadata(item, depth=depth + 1) for item in value]
     if isinstance(value, Mapping):
-        return {k: redact_metadata(value[k], depth=depth + 1) for k in sorted(k for k in value if isinstance(k, str)) if k and k.lower() not in _FORBIDDEN_KEYS and not (_SENSITIVE_KEY_RE.search(k) or _SECRET_RE.search(k) or _PERSONAL_PATH_RE.search(k))}
+        return {k: redact_metadata(value[k], depth=depth + 1) for k in sorted(k for k in value if isinstance(k, str)) if k and not _is_sensitive_key(k)}
     return "[REDACTED_TYPE]"
 
 def _decode_redacted_json(raw: str | None, label: str) -> dict[str, Any] | None:
