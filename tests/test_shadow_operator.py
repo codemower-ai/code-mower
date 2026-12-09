@@ -56,6 +56,9 @@ class ShadowOperatorTests(unittest.TestCase):
             now[0] = 125.0
             res4 = op.tick_observe((_snap(1, head_sha=SHA40, gate_state="needs_fix", observed_at=90.0, blocked_lanes=("codex",), action_needed="fix_findings"),))
             self.assertEqual((res4.items_recorded, res4.items_unchanged, store.get_work_item(s1.work_key).state), (0, 1, "ready"))
+            # Equal-timestamp conflicting replay (observed_at == 120.0) must not regress state either.
+            res_eq = op.tick_observe((_snap(1, head_sha=SHA40, gate_state="waiting", observed_at=120.0, pending_lanes=("codex",), action_needed="wait_for_reviews"),))
+            self.assertEqual((res_eq.items_recorded, res_eq.items_unchanged, store.get_work_item(s1.work_key).state), (0, 1, "ready"))
             res5 = op.tick_observe(())
             self.assertEqual((res5.status, res5.lease_acquired, res5.items_recorded, res5.side_effects_executed), ("observed", True, 0, 0))
 

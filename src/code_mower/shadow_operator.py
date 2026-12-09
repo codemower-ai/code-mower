@@ -298,7 +298,7 @@ class ShadowOperator:
                     if marks and snap.observed_at <= max(marks):
                         return False, False, False
                 prev_obs = _finite_opt(meta_map.get("observed_at"))
-                if prev_obs is not None and prev_obs > snap.observed_at:
+                if prev_obs is not None and prev_obs >= snap.observed_at:
                     return False, False, False
             if not is_exact:
                 prev_upd = _finite_opt(row["updated_at"]) if row is not None else None
