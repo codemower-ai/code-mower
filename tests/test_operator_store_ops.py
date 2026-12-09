@@ -262,6 +262,20 @@ class OperatorStoreOpsTests(unittest.TestCase):
                 self.assertEqual((r_ext.integrity_ok, r_ext.mutation_observed, r_ext.state_matches_pre_mutation), (True, True, True))
             with OperatorStore(ext_target, clock=lambda: now[0], trusted_root=self.root) as ext_restored:
                 self.assertEqual([tuple(r) for r in ext_restored._conn_or_raise().execute("SELECT k, v FROM ext_notes ORDER BY k")], [("a", None), ("b", 1), ("c", b"raw")])
+            # AUTOINCREMENT sqlite_sequence advance (insert + delete leaving rows identical) is detected and rolled back.
+            seq_db, seq_target = self.root / "state" / "seq.db", self.root / "restored" / "seq-rollback.db"
+            with OperatorStore(seq_db, clock=lambda: now[0]) as seq_store:
+                sc = seq_store._conn_or_raise()
+                sc.execute("CREATE TABLE ext_seq (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT)")
+                sc.execute("INSERT INTO ext_seq (label) VALUES ('seed')")
+                def seq_mut(iso: OperatorStore) -> None:
+                    ic = iso._conn_or_raise()
+                    ic.execute("INSERT INTO ext_seq (label) VALUES ('tmp')")
+                    ic.execute("DELETE FROM ext_seq WHERE label='tmp'")
+                r_seq = rehearse_snapshot_rollback(seq_store, self.root / "backups" / "snap-seq.db", mutate_fn=seq_mut, restore_path=seq_target, trusted_root=self.root)
+                self.assertEqual((r_seq.integrity_ok, r_seq.mutation_observed, r_seq.state_matches_pre_mutation), (True, True, True))
+            with OperatorStore(seq_target, clock=lambda: now[0], trusted_root=self.root) as seq_restored:
+                self.assertEqual(seq_restored._conn_or_raise().execute("SELECT seq FROM sqlite_sequence WHERE name='ext_seq'").fetchone()[0], 1)
             # Tampering backup_path right before final publish fails closed BEFORE os.replace(), leaving restore_path untouched.
             alt_snap = self.root / "backups" / "alt-valid.db"
             with OperatorStore(self.root / "state" / "alt.db", clock=lambda: 999.0) as alt:

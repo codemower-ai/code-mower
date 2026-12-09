@@ -345,7 +345,7 @@ def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
     uv_row = conn.execute("PRAGMA user_version").fetchone()
     ddl = [tuple(r) for r in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC")]
     tables: dict[str, dict[str, Any]] = {}
-    for (tbl,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC"):
+    for (tbl,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND (name NOT LIKE 'sqlite_%' OR name='sqlite_sequence') ORDER BY name ASC"):
         q = str(tbl).replace('"', '""')
         cols = [str(r[1]) for r in conn.execute(f'PRAGMA table_info("{q}")')]
         rows = sorted((tuple(r) for r in conn.execute(f'SELECT * FROM "{q}"')), key=_row_sort_key)
