@@ -20,7 +20,16 @@ import uuid
 SCHEMA_VERSION = 1
 BUSY_TIMEOUT_MS = 5000
 MAX_METADATA_BYTES = 16_384
-_REQUIRED_TABLES = frozenset({"schema_meta", "operator_leases", "work_items", "action_intents"})
+_REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
+    "schema_meta": frozenset({"id", "schema_version", "updated_at"}),
+    "operator_leases": frozenset({"lease_key", "owner_id", "fencing_token", "acquired_at", "expires_at"}),
+    "work_items": frozenset({"work_key", "lease_key", "state", "payload_metadata_json", "fencing_token", "updated_at"}),
+    "action_intents": frozenset({
+        "idempotency_key", "lease_key", "work_key", "action_type", "status",
+        "fencing_token", "settled_fencing_token", "outcome_metadata_json", "created_at", "updated_at",
+    }),
+}
+_REQUIRED_TABLES = frozenset(_REQUIRED_COLUMNS)
 _SIDECARS = ("-wal", "-shm", "-journal")
 _INTENT_TRANSITIONS = {
     "pending": frozenset({"reconciling", "succeeded", "failed"}),
@@ -112,31 +121,39 @@ def _req_token(token: Any) -> int:
         raise StaleFencingTokenError(f"invalid fencing_token {token}")
     return token
 
-def _validate_meta(value: Any, depth: int = 0) -> None:
+def _validate_meta(value: Any, depth: int = 0) -> Any:
     if depth > 8:
         raise StoreValidationError("metadata nesting exceeds allowed depth")
     if value is None or isinstance(value, (bool, int)):
-        return
-    if isinstance(value, float) and not math.isfinite(value):
-        raise StoreValidationError("metadata floats must be finite")
-    elif isinstance(value, str) and _SECRET_RE.search(value):
-        raise StoreValidationError("metadata must not contain secret material")
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _validate_meta(item, depth + 1)
-    elif isinstance(value, Mapping):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise StoreValidationError("metadata floats must be finite")
+        return value
+    if isinstance(value, str):
+        if _SECRET_RE.search(value):
+            raise StoreValidationError("metadata value contains disallowed secret-like material")
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_validate_meta(item, depth + 1) for item in value]
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
         for k, item in value.items():
-            if not isinstance(k, str) or not k or len(k) > 128 or k.lower() in FORBIDDEN_METADATA_KEYS or _SECRET_RE.search(k):
-                raise StoreValidationError(f"disallowed metadata key: {k!r}")
-            _validate_meta(item, depth + 1)
-    elif not isinstance(value, (float, str)):
-        raise StoreValidationError(f"unsupported metadata value type: {type(value).__name__}")
+            if not isinstance(k, str) or not k or len(k) > 128:
+                raise StoreValidationError("metadata keys must be non-empty strings <= 128 chars")
+            if _SECRET_RE.search(k):
+                raise StoreValidationError("metadata key contains disallowed secret-like material")
+            if k.lower() in FORBIDDEN_METADATA_KEYS:
+                raise StoreValidationError(f"forbidden metadata key: {k.lower()!r}")
+            out[k] = _validate_meta(item, depth + 1)
+        return out
+    raise StoreValidationError(f"unsupported metadata value type: {type(value).__name__}")
 
 def _serialize_metadata(payload_metadata: Mapping[str, Any]) -> str:
     if not isinstance(payload_metadata, Mapping):
         raise StoreValidationError("payload_metadata must be a JSON object mapping")
-    _validate_meta(payload_metadata)
-    encoded = json.dumps(payload_metadata, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    normalized = _validate_meta(payload_metadata)
+    encoded = json.dumps(normalized, allow_nan=False, separators=(",", ":"), sort_keys=True)
     if len(encoded.encode("utf-8")) > MAX_METADATA_BYTES:
         raise StoreValidationError(f"payload_metadata exceeds {MAX_METADATA_BYTES} byte limit")
     return encoded
@@ -206,11 +223,17 @@ def _fsync_dir(directory: Path) -> None:
     finally:
         os.close(dir_fd)
 
-def _fs_path(path: Path, label: str) -> str:
-    raw = str(path)
-    if not raw or raw == ":memory:" or raw.startswith("file:"):
+def _anchor_fs_path(path: str | Path, label: str) -> Path:
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw or raw == ":memory:" or raw.startswith("file:"):
         raise StoreValidationError(f"{label} must be a local filesystem path")
-    return raw
+    return Path(os.path.abspath(raw))
+
+def _validate_schema_columns(conn: sqlite3.Connection) -> None:
+    for table, required in _REQUIRED_COLUMNS.items():
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if not required.issubset(cols):
+            raise StoreSchemaError(f"incomplete schema columns for table {table!r}")
 
 
 class OperatorStore:
@@ -219,8 +242,8 @@ class OperatorStore:
     def __init__(self, db_path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
         if not callable(clock):
             raise StoreValidationError("clock must be callable")
-        self._path, self._clock = Path(db_path), clock
-        raw = _fs_path(self._path, "db_path")
+        self._path = _anchor_fs_path(db_path, "db_path")
+        self._clock = clock
         _ensure_secure_parent(self._path.parent)
         for s in _SIDECARS:
             _harden_existing_file(Path(f"{self._path}{s}"))
@@ -231,7 +254,7 @@ class OperatorStore:
                 os.close(_open_nofollow(self._path, os.O_RDWR | os.O_CREAT | os.O_EXCL))
             except FileExistsError:
                 _harden_existing_file(self._path)
-        self._conn: sqlite3.Connection | None = sqlite3.connect(raw, timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+        self._conn: sqlite3.Connection | None = sqlite3.connect(str(self._path), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         try:
             self._configure_and_init()
@@ -294,6 +317,7 @@ class OperatorStore:
                 row = tx.execute("SELECT schema_version FROM schema_meta WHERE id=1").fetchone()
                 if row is None or not isinstance(row[0], int) or row[0] != SCHEMA_VERSION or not _REQUIRED_TABLES.issubset(tables):
                     raise StoreSchemaError(f"unsupported, newer, or incomplete schema version: {None if row is None else row[0]}")
+                _validate_schema_columns(tx)
                 return
             if tables:
                 raise StoreSchemaError("refusing to initialize non-empty database without schema_meta")
@@ -317,12 +341,12 @@ class OperatorStore:
             raise StoreSchemaError(f"SQLite integrity check failed: {exc}") from exc
         if not ok or not _REQUIRED_TABLES.issubset(tables) or self.schema_version() != SCHEMA_VERSION:
             raise StoreSchemaError("SQLite integrity, foreign key, or schema check failed")
+        _validate_schema_columns(conn)
         return True
 
     def backup_snapshot(self, dest: str | Path) -> Path:
         """Create an atomic, integrity-verified 0o600 SQLite snapshot at ``dest``."""
-        conn, dest_path = self._conn_or_raise(), Path(dest)
-        _fs_path(dest_path, "backup destination")
+        conn, dest_path = self._conn_or_raise(), _anchor_fs_path(dest, "backup destination")
         _ensure_secure_parent(dest_path.parent)
         try:
             _assert_private(os.lstat(dest_path), dest_path)

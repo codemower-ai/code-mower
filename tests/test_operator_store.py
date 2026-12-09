@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import tempfile
 import threading
+from types import MappingProxyType
 import unittest
 from unittest import mock
 
@@ -133,16 +134,22 @@ class OperatorStoreTests(unittest.TestCase):
     def test_metadata_privacy_bounds_and_schema_backup_rollback(self) -> None:
         with OperatorStore(self.db_path) as store:
             lease = store.acquire_lease("repo/main", "owner-a", ttl_seconds=60.0, now=10.0)
+            secret_key, secret_val = "ghp_" + "A" * 30, "Bearer " + "x" * 24
             for bad in (
                 {"diff": "@@ -1 +1 @@"},
                 {"nested": {"prompt": "raw"}},
-                {"note": "ghp_" + "A" * 30},
-                {"ghp_" + "A" * 30: "ok"},
-                {"nested": [{"Bearer " + "x" * 24: 1}]},
+                {"note": secret_val},
+                {secret_key: "ok"},
+                {"nested": [{secret_val: 1}]},
                 {"blob": "x" * (MAX_METADATA_BYTES + 1)},
             ):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as ctx:
                     store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w1", state="admitted", payload_metadata=bad, now=11.0)
+                self.assertNotIn(secret_key, str(ctx.exception))
+                self.assertNotIn(secret_val, str(ctx.exception))
+            nested_ro = MappingProxyType({"head_sha": "a" * 40, "nested": MappingProxyType({"tags": ("a", "b")})})
+            rec = store.upsert_work_item_fenced("repo/main", "owner-a", lease.fencing_token, work_key="w-ro", state="admitted", payload_metadata=nested_ro, now=11.5)
+            self.assertEqual(rec.payload_metadata, {"head_sha": "a" * 40, "nested": {"tags": ["a", "b"]}})
             for active_dest in (self.db_path, *(Path(f"{self.db_path}{s}") for s in ("-wal", "-shm", "-journal"))):
                 with self.assertRaises(StoreValidationError):
                     store.backup_snapshot(active_dest)
@@ -287,6 +294,34 @@ class OperatorStoreTests(unittest.TestCase):
             self.assertFalse(s5._conn_or_raise().in_transaction)
             interrupt[0] = False
             self.assertEqual(s5.acquire_lease("repo/kb", "owner-a", ttl_seconds=30.0).fencing_token, 1)
+        # Missing required column on SCHEMA_VERSION DB fails closed on open.
+        incomplete_db = self.root / "state" / "incomplete.db"
+        conn = sqlite3.connect(str(incomplete_db))
+        conn.executescript(
+            "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL);"
+            "INSERT INTO schema_meta VALUES (1, 1, 1.0);"
+            "CREATE TABLE operator_leases (lease_key TEXT PRIMARY KEY, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, expires_at REAL);"
+            "CREATE TABLE work_items (work_key TEXT PRIMARY KEY, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL);"
+            "CREATE TABLE action_intents (idempotency_key TEXT PRIMARY KEY, lease_key TEXT, work_key TEXT, action_type TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"
+        )
+        conn.commit()
+        conn.close()
+        with self.assertRaises(StoreSchemaError):
+            OperatorStore(incomplete_db)
+        # Relative db_path is anchored as absolute so os.chdir() cannot bypass active-DB/sidecar backup guard.
+        dir1, dir2, orig_cwd = self.root / "cwd1", self.root / "cwd2", os.getcwd()
+        dir1.mkdir(mode=0o700)
+        dir2.mkdir(mode=0o700)
+        try:
+            os.chdir(dir1)
+            with OperatorStore("rel.db") as rel_store:
+                self.assertTrue(rel_store.path.is_absolute())
+                os.chdir(dir2)
+                for target in (dir1 / "rel.db", dir1 / "rel.db-wal", dir1 / "rel.db-shm", dir1 / "rel.db-journal"):
+                    with self.assertRaises(StoreValidationError):
+                        rel_store.backup_snapshot(target)
+        finally:
+            os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":
