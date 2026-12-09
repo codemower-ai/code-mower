@@ -29,6 +29,12 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
         "fencing_token", "settled_fencing_token", "outcome_metadata_json", "created_at", "updated_at",
     }),
 }
+_REQUIRED_KEYS: dict[str, str] = {
+    "schema_meta": "id",
+    "operator_leases": "lease_key",
+    "work_items": "work_key",
+    "action_intents": "idempotency_key",
+}
 _REQUIRED_TABLES = frozenset(_REQUIRED_COLUMNS)
 _SIDECARS = ("-wal", "-shm", "-journal")
 _INTENT_TRANSITIONS = {
@@ -174,16 +180,25 @@ def _ensure_secure_parent(parent: Path) -> None:
     st = os.lstat(cur)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise StoreSecurityError(f"store parent must be a real directory, not symlink: {cur}")
-    for d in (*reversed(missing), parent):
-        if d in missing:
-            try:
-                os.mkdir(d, 0o700)
-            except FileExistsError:
-                pass
+    created_dirs: set[Path] = set()
+    for d in reversed(missing):
+        try:
+            os.mkdir(d, 0o700)
+            created_dirs.add(d)
+        except FileExistsError:
+            pass
         st_d = os.lstat(d)
         _assert_private(st_d, d, directory=True)
-        if stat.S_IMODE(st_d.st_mode) != 0o700:
-            os.chmod(d, 0o700)
+        if d in created_dirs:
+            if stat.S_IMODE(st_d.st_mode) != 0o700:
+                os.chmod(d, 0o700)
+        elif stat.S_IMODE(st_d.st_mode) & 0o077:
+            raise StoreSecurityError(f"existing store directory must be private (0700): {d}")
+    if parent not in created_dirs:
+        st_p = os.lstat(parent)
+        _assert_private(st_p, parent, directory=True)
+        if stat.S_IMODE(st_p.st_mode) & 0o077:
+            raise StoreSecurityError(f"existing store directory must be private (0700): {parent}")
 
 def _harden_existing_file(path: Path) -> None:
     try:
@@ -231,9 +246,20 @@ def _anchor_fs_path(path: str | Path, label: str) -> Path:
 
 def _validate_schema_columns(conn: sqlite3.Connection) -> None:
     for table, required in _REQUIRED_COLUMNS.items():
-        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        info = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        cols = {r[1] for r in info}
         if not required.issubset(cols):
             raise StoreSchemaError(f"incomplete schema columns for table {table!r}")
+        key_col = _REQUIRED_KEYS[table]
+        pk_cols = tuple(r[1] for r in sorted((r for r in info if r[5] > 0), key=lambda r: r[5]))
+        unique_cols: set[tuple[str, ...]] = set()
+        for idx in conn.execute(f"PRAGMA index_list({table})").fetchall():
+            if idx[2] == 1 and idx[4] == 0:
+                escaped = str(idx[1]).replace('"', '""')
+                idx_info = conn.execute(f'PRAGMA index_info("{escaped}")').fetchall()
+                unique_cols.add(tuple(r[2] for r in sorted(idx_info, key=lambda r: r[0])))
+        if pk_cols != (key_col,) and (key_col,) not in unique_cols:
+            raise StoreSchemaError(f"missing PRIMARY KEY or UNIQUE constraint on {table}.{key_col}")
 
 
 class OperatorStore:

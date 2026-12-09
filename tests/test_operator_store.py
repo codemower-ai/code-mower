@@ -308,6 +308,27 @@ class OperatorStoreTests(unittest.TestCase):
         conn.close()
         with self.assertRaises(StoreSchemaError):
             OperatorStore(incomplete_db)
+        # All column names present, but missing PK/UNIQUE constraints fails closed on open.
+        no_pk_db = self.root / "state" / "no-pk.db"
+        conn = sqlite3.connect(str(no_pk_db))
+        conn.executescript(
+            "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER, updated_at REAL);"
+            "INSERT INTO schema_meta VALUES (1, 1, 1.0);"
+            "CREATE TABLE operator_leases (lease_key TEXT, owner_id TEXT, fencing_token INTEGER, acquired_at REAL, expires_at REAL);"
+            "CREATE TABLE work_items (work_key TEXT, lease_key TEXT, state TEXT, payload_metadata_json TEXT, fencing_token INTEGER, updated_at REAL);"
+            "CREATE TABLE action_intents (idempotency_key TEXT, lease_key TEXT, work_key TEXT, action_type TEXT, status TEXT, fencing_token INTEGER, settled_fencing_token INTEGER, outcome_metadata_json TEXT, created_at REAL, updated_at REAL);"
+        )
+        conn.commit()
+        conn.close()
+        with self.assertRaises(StoreSchemaError):
+            OperatorStore(no_pk_db)
+        # Existing 0o755 directory is rejected fail-closed without mutating its permissions.
+        shared_dir = self.root / "shared-755"
+        shared_dir.mkdir(mode=0o755)
+        os.chmod(shared_dir, 0o755)
+        with self.assertRaises(StoreSecurityError):
+            OperatorStore(shared_dir / "operator.db")
+        self.assertEqual(stat.S_IMODE(os.lstat(shared_dir).st_mode), 0o755)
         # Relative db_path is anchored as absolute so os.chdir() cannot bypass active-DB/sidecar backup guard.
         dir1, dir2, orig_cwd = self.root / "cwd1", self.root / "cwd2", os.getcwd()
         dir1.mkdir(mode=0o700)
