@@ -13,7 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from code_mower import board_observation, board_store, builder_lineage  # noqa: E402
+from code_mower import __version__, board_observation, board_store, builder_lineage  # noqa: E402
 from code_mower.acp.errors import (  # noqa: E402
     AcpAuthRequiredError,
     AcpCancelledError,
@@ -93,7 +93,7 @@ def _prompt_result(
     expected_head_sha: str = BASE_SHA,
     agent_id: str = "devin",
     model_id: str = "devin-review-v2",
-    adapter_version: str = "1.6.2",
+    adapter_version: str = __version__,
 ) -> AcpPromptResult:
     return AcpPromptResult(
         session_id="sess-private-raw-id-999",
@@ -209,7 +209,7 @@ class AcpReviewValidationTests(unittest.TestCase):
         self.assertFalse(result.publication_authorized)
         self.assertEqual(result.provenance.agent_product, "devin")
         self.assertEqual(result.provenance.model_id, "devin-review-v2")
-        self.assertEqual(result.provenance.adapter_version, "1.6.2")
+        self.assertEqual(result.provenance.adapter_version, __version__)
         self.assertEqual(result.provenance.transport, "acp")
 
         finding = {
@@ -2086,7 +2086,7 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
             role=role,
             agent_product="devin",
             model_id="devin-review-v2",
-            adapter_version="1.6.2",
+            adapter_version=__version__,
         )
 
     def test_deduplicates_duplicate_partial_and_replayed_notifications(self) -> None:
@@ -6946,7 +6946,7 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
             agent_version="1.2.3",
             model_id="gpt-5.4",
             adapter_name="code-mower-acp",
-            adapter_version="1.6.2",
+            adapter_version=__version__,
             transport="acp",
             transport_wire="acp_stdio",
             protocol_version=1,
@@ -6965,13 +6965,13 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
         self.assertEqual(cp["agent_version"], "1.2.3")
         self.assertEqual(cp["model_id"], "gpt-5.4")
         self.assertEqual(cp["adapter_name"], "code-mower-acp")
-        self.assertEqual(cp["adapter_version"], "1.6.2")
+        self.assertEqual(cp["adapter_version"], __version__)
         self.assertEqual(cp["transport_wire"], "acp_stdio")
         cloud_clean = proj_clean.to_cloud_event(observed_at=t0 + timedelta(seconds=2))
         validate_cloud_event(cloud_clean)
         self.assertEqual(cloud_clean["tool"]["tool_name"], "codex-acp")
         self.assertEqual(cloud_clean["tool"]["model"], "gpt-5.4")
-        self.assertEqual(cloud_clean["dimensions"]["adapter_version"], "1.6.2")
+        self.assertEqual(cloud_clean["dimensions"]["adapter_version"], __version__)
 
     def test_recurring_live_unsequenced_notifications_refresh_heartbeat_without_double_counting(
         self,
@@ -7047,7 +7047,7 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
             role="builder",
             agent_id="acp-bridge",
             model_id="unknown",
-            adapter_version="1.6.2",
+            adapter_version=__version__,
             elapsed_s=5.0,
             output_text=json.dumps(bld_payload),
         )
@@ -7094,7 +7094,7 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
             role="builder",
             agent_id="claude-bridge",
             model_id="claude-sonnet-4",
-            adapter_version="1.6.2",
+            adapter_version=__version__,
             output_text=json.dumps(bld_payload),
         )
         with self.assertRaises(ValueError):
@@ -8237,7 +8237,7 @@ class AcpTelemetryPrivacyTests(unittest.TestCase):
             role="reviewer",
             agent_product="devin",
             model_id="devin-review-v2",
-            adapter_version="1.6.2",
+            adapter_version=__version__,
         )
         projector = AcpTelemetryProjector(
             job_id=JOB_ID,
