@@ -157,6 +157,12 @@ class PrBudgetTests(unittest.TestCase):
         )
         self.assertEqual(pr_budget.compute_diff_budget_metrics(custom_prefix_diff)[:3], (1, 1, 2))
 
+        multi_component_prefix_diff = (
+            "diff --git old/tree/foo new/tree/foo\n--- old/tree/foo\n+++ new/tree/foo\n@@ -1 +1 @@\n-1\n+2\n"
+            "diff --git old/tree/bar new/tree/tree/foo\nsimilarity index 100%\nrename from bar\nrename to tree/foo\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(multi_component_prefix_diff)[:3], (1, 1, 2))
+
     def test_threshold_and_input_validation_rejects_invalid_values(self) -> None:
         for bad in (0, -1, True, False, 1.5, "600", None):
             for field_name in ("max_loc", "max_files", "max_diff_bytes"):
