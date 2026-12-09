@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 1.6.2
-previous_version: 1.6.1
-previous_wheel_sha256: 55ca8de92a83091c647bc0c4e608e1e50218188be86fa94f0e94e267f123d685
-tag: v1.6.2
-package_spec: code-mower==1.6.2
+version: 1.7.0
+previous_version: 1.6.2
+previous_wheel_sha256: a3ac43a0f4a6c86fdbbf8a28f2de4b2052b203e4fdc796274aca8b6af204ad8a
+tag: v1.7.0
+package_spec: code-mower==1.7.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v162-release-notes.md
-  qualification: docs/v162-qualification.md
-  runbook: docs/v162-release-runbook.md
+  notes: docs/v170-release-notes.md
+  qualification: docs/v170-qualification.md
+  runbook: docs/v170-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -25,6 +25,14 @@ required_modules:
   - lane_status.py
   - doctor.py
   - doctor_checks/share_safe.py
+  - doctor_checks/container.py
+  - preflight.py
+  - container_entrypoint.py
+  - github_app/cli.py
+  - github_app/reconciler.py
+  - acp/client.py
+  - acp/validation.py
+  - acp/telemetry.py
   - cloud_client/operations.py
   - control_surface_summary.py
   - control_surface_session_summary.schema.json
@@ -38,9 +46,11 @@ required_modules:
   - supervisor_contract_v2.py
   - templates/slack/hosted-app-manifest.json
 required_docs:
-  - docs/v162-release-notes.md
-  - docs/v162-qualification.md
-  - docs/v162-release-runbook.md
+  - docs/v170-release-notes.md
+  - docs/v170-qualification.md
+  - docs/v170-release-runbook.md
+  - docs/linux-container-runtime.md
+  - docs/github-app-setup.md
   - docs/slack-setup.md
   - docs/graphify-setup.md
 rehearsal_schema: code_mower.release_rehearsal.v1

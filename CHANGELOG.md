@@ -7,6 +7,51 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.7.0 — GitHub App gate reconciliation, Linux container runtime, ACP transport, and local preflight
+
+Code Mower 1.7.0 ships the foundational v1.7 runtime capabilities alongside
+workflow, gate, runner, and CI reliability hardening. See the
+[release notes](docs/v170-release-notes.md) and the
+[qualification contract](docs/v170-qualification.md).
+
+- Add GitHub App service credentials, DB-free webhook and periodic gate
+  reconciliation publishing `code-mower/gate`, and gate container packaging
+  (#1088, #1170, `docker/gate.Dockerfile`, `docs/github-app-setup.md`).
+- Package a non-root Linux runtime container (`docker/runtime.Dockerfile`),
+  Docker Compose pilot overlays (`docker/compose.yaml`,
+  `docker/compose.secrets.yaml`), secret-file entrypoint hydration
+  (`container_entrypoint.py`), and `code-mower doctor --container` diagnostics
+  (#1086, #1187, `docs/linux-container-runtime.md`).
+- Add the optional `acp` extra and shared Python ACP v1 stdio client with
+  capability negotiation (#1115, #1169, `docs/acp-transport.md`), plus the
+  fail-closed validated results boundary and sanitized Board/usage telemetry
+  (#1116, #1171).
+- Add local pre-flight adversarial audit via `code-mower preflight` (#1175,
+  #1186).
+- Support opt-in sanitized findings summaries on audit publication and expose
+  read-only `audit_verdict_get` via MCP (#1152, #1165).
+- Support optional SHA-pinned GitHub App tokens with `github.token` fallback
+  in generated workflows while keeping private keys off self-hosted audit
+  runners (#1185), and add quiet label-write tokens plus newest-first
+  `head_sha` attestation short-circuiting to eliminate App-token label storms
+  (#1188, #1189).
+- Harden doctor, worktree, gate, labeler, and audit subprocess behavior:
+  detect GitHub's public-repo `pull_request_target` default policy block in
+  `doctor` (#1166), skip redundant remote base fetches when local
+  `origin/<base>` matches live PR base SHA (#1180), retry transient seal step
+  propagation lag in `submit-staged` (#1181), decode GitHub transport payloads
+  under a bounded 8 MiB cap (#1182), provide an ephemeral per-run `0o700`
+  scratch `TMPDIR` to read-only Codex audit subprocesses (#1184), revalidate
+  the auto-merge authorization label before every retry attempt (#1192), and
+  skip stale-head audit comments during decision reconciliation (#1193).
+- Tier PR CI to parallel Python 3.12 unittest execution while preserving the
+  full Python 3.12–3.14 matrix on `release/*`, `main`, and tags (#1190, #1191);
+  bump `pytest` to `9.2.0` and widen `mcp` to `<2.4` (#1161); consolidate
+  GitHub Actions SHA pin updates (#1162); add `.github/CODEOWNERS` (#1163);
+  and publish the sanitized Phase 0B empirical cross-vendor interop matrix
+  (#1168), `v2-strategy-synthesis.md` sync (#1164), and Day 1–2 operational
+  roadmap updates (#1183).
+
 ## 1.6.2 — workflow, audit, Antigravity orchestrator, and release-binding reliability
 
 Code Mower 1.6.2 consolidates workflow and audit reliability fixes, first-class
