@@ -31,13 +31,13 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from .. import audit_publication
+from .. import audit_publication, pr_budget
 from ..participants import ALIASES as PARTICIPANT_ALIASES
 from ..provider_registry import REFERENCE_PROVIDERS
 from .auth import (
@@ -454,15 +454,29 @@ class ReconciliationCheckpoint:
             raise
 
 
+_UNSET_LINE_COUNT: Any = object()
+
+
 @dataclass(frozen=True)
 class ChangedFileMetadata:
     """Strictly metadata-only PR changed-file entry (zero patch or file contents)."""
 
     filename: str
     status: str = "modified"
-    additions: int = 0
-    deletions: int = 0
+    additions: int = _UNSET_LINE_COUNT
+    deletions: int = _UNSET_LINE_COUNT
     previous_filename: str | None = None
+    has_line_counts: bool | None = None
+
+    def __post_init__(self) -> None:
+        add_omitted = self.additions is _UNSET_LINE_COUNT
+        del_omitted = self.deletions is _UNSET_LINE_COUNT
+        if add_omitted:
+            object.__setattr__(self, "additions", 0)
+        if del_omitted:
+            object.__setattr__(self, "deletions", 0)
+        if self.has_line_counts is None:
+            object.__setattr__(self, "has_line_counts", not (add_omitted or del_omitted))
 
 
 def _normalize_changed_file_entry(
@@ -473,13 +487,14 @@ def _normalize_changed_file_entry(
         return entry if cleaned else None
     if isinstance(entry, str):
         cleaned = entry.strip()
-        return ChangedFileMetadata(filename=cleaned) if cleaned else None
+        return ChangedFileMetadata(filename=cleaned, has_line_counts=False) if cleaned else None
     if isinstance(entry, Mapping):
         filename = str(entry.get("filename") or "").strip()
         if not filename:
             return None
         additions = entry.get("additions")
         deletions = entry.get("deletions")
+        has_counts = type(additions) is int and additions >= 0 and type(deletions) is int and deletions >= 0
         raw_prev = entry.get("previous_filename")
         previous_filename = (
             raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
@@ -490,14 +505,16 @@ def _normalize_changed_file_entry(
             additions=additions if type(additions) is int and additions >= 0 else 0,
             deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
             previous_filename=previous_filename,
+            has_line_counts=has_counts,
         )
     if isinstance(entry, tuple) and len(entry) >= 1:
         filename = str(entry[0] or "").strip()
         if not filename:
             return None
         status = str(entry[1] or "modified").strip().lower() if len(entry) > 1 else "modified"
-        raw_add = entry[2] if len(entry) > 2 else 0
-        raw_del = entry[3] if len(entry) > 3 else 0
+        raw_add = entry[2] if len(entry) > 2 else None
+        raw_del = entry[3] if len(entry) > 3 else None
+        has_counts = len(entry) >= 4 and type(raw_add) is int and raw_add >= 0 and type(raw_del) is int and raw_del >= 0
         raw_prev = entry[4] if len(entry) > 4 else None
         previous_filename = (
             raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
@@ -508,6 +525,7 @@ def _normalize_changed_file_entry(
             additions=raw_add if type(raw_add) is int and raw_add >= 0 else 0,
             deletions=raw_del if type(raw_del) is int and raw_del >= 0 else 0,
             previous_filename=previous_filename,
+            has_line_counts=has_counts,
         )
     return None
 
@@ -596,6 +614,10 @@ class PullRequestSnapshot:
     actions_read_enabled: bool = False
     owner_approved: bool = False
     repo_private: bool | None = None
+    additions: int | None = None
+    deletions: int | None = None
+    changed_files_count: int | None = None
+    diff_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -610,9 +632,11 @@ class GateVerdict:
     context: str = GATE_STATUS_CONTEXT
     target_url: str | None = None
     reasons: tuple[str, ...] = ()
+    pr_budget: Mapping[str, Any] | None = None
+    pr_budget_summary: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "repo": self.repo,
             "pr_number": self.pr_number,
             "head_sha": self.head_sha,
@@ -622,6 +646,68 @@ class GateVerdict:
             "target_url": self.target_url,
             "reasons": list(self.reasons),
         }
+        if self.pr_budget is not None:
+            payload["pr_budget"] = dict(self.pr_budget)
+        if self.pr_budget_summary is not None:
+            payload["pr_budget_summary"] = self.pr_budget_summary
+        return payload
+
+
+PR_BUDGET_AGGREGATE_SCHEMA = "code_mower.prBudgetAggregate.v1"
+
+
+def _as_non_negative_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _has_explicit_file_line_counts(entry: Any) -> bool:
+    if isinstance(entry, ChangedFileMetadata):
+        return (
+            entry.has_line_counts is True
+            and _as_non_negative_int(entry.additions) is not None
+            and _as_non_negative_int(entry.deletions) is not None
+        )
+    if isinstance(entry, Mapping):
+        return _as_non_negative_int(entry.get("additions")) is not None and _as_non_negative_int(entry.get("deletions")) is not None
+    if isinstance(entry, tuple) and len(entry) >= 4:
+        return _as_non_negative_int(entry[2]) is not None and _as_non_negative_int(entry[3]) is not None
+    return False
+
+
+def evaluate_snapshot_pr_budget(
+    snapshot: PullRequestSnapshot,
+    *,
+    thresholds: pr_budget.PrBudgetThresholds | None = None,
+) -> pr_budget.PrBudgetReport | None:
+    """Compute an advisory PR budget report from snapshot metadata (never blocks merge)."""
+    diff_bytes = _as_non_negative_int(snapshot.diff_bytes)
+    additions = _as_non_negative_int(snapshot.additions)
+    deletions = _as_non_negative_int(snapshot.deletions)
+    files_count = _as_non_negative_int(snapshot.changed_files_count)
+    if additions is not None and deletions is not None and files_count is not None:
+        return pr_budget.evaluate_pr_budget(
+            added_lines=additions,
+            deleted_lines=deletions,
+            changed_files=files_count,
+            diff_bytes=diff_bytes,
+            thresholds=thresholds,
+        )
+    if snapshot.changed_files is not None and not snapshot.changed_files_incomplete:
+        if not all(_has_explicit_file_line_counts(item) for item in snapshot.changed_files):
+            return None
+        normalized = [
+            parsed for item in snapshot.changed_files if (parsed := _normalize_changed_file_entry(item)) is not None
+        ]
+        if len(normalized) != len(snapshot.changed_files):
+            return None
+        return pr_budget.evaluate_pr_budget(
+            added_lines=sum(entry.additions for entry in normalized),
+            deleted_lines=sum(entry.deletions for entry in normalized),
+            changed_files=len(normalized),
+            diff_bytes=diff_bytes,
+            thresholds=thresholds,
+        )
+    return None
 
 
 GateEvaluator = Callable[[PullRequestSnapshot], GateVerdict]
@@ -659,6 +745,30 @@ def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdic
     pr_list = ", ".join(f"#{v.pr_number}" for v in ordered)
     description = f"Shared HEAD ({pr_list}): #{primary.pr_number} {primary.description}"[:140]
     reasons = tuple(sorted({r for v in ordered for r in v.reasons} | {"shared_head_aggregated"}))
+    budget_entries = [(v.pr_number, v.pr_budget, v.pr_budget_summary) for v in ordered if v.pr_budget is not None]
+    unevaluated_prs = [v.pr_number for v in ordered if v.pr_budget is None]
+    agg_budget: dict[str, Any] | None = None
+    agg_summary: str | None = None
+    if budget_entries:
+        exceeded = [entry for entry in budget_entries if entry[1].get("within_budget") is False]
+        has_unknown = any(entry[1].get("within_budget") is None for entry in budget_entries)
+        complete = not unevaluated_prs and not has_unknown
+        agg_within: bool | None = False if exceeded else (True if complete else None)
+        agg_budget = {
+            "schema": PR_BUDGET_AGGREGATE_SCHEMA,
+            "advisory": True,
+            "within_budget": agg_within,
+            "complete": complete,
+            "unevaluated_prs": unevaluated_prs,
+            "breaches": [f"PR #{pr_num}: {msg}" for pr_num, b, _ in exceeded for msg in (b.get("breaches") or ())],
+            "recommendations": list(dict.fromkeys(rec for _, b, _ in exceeded for rec in (b.get("recommendations") or ()))),
+            "by_pr": {str(pr_num): dict(b) for pr_num, b, _ in budget_entries},
+        }
+        summary_lines = [f"PR #{pr_num}: {summary}" for pr_num, _, summary in (exceeded or budget_entries) if summary]
+        if unevaluated_prs:
+            missing_list = ", ".join(f"PR #{num}" for num in unevaluated_prs)
+            summary_lines.append(f"PR budget (advisory): incomplete ({missing_list} unevaluated)")
+        agg_summary = "\n".join(summary_lines) if summary_lines else None
     return GateVerdict(
         repo=primary.repo,
         pr_number=ordered[0].pr_number,
@@ -668,6 +778,8 @@ def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdic
         context=primary.context,
         target_url=primary.target_url,
         reasons=reasons,
+        pr_budget=agg_budget,
+        pr_budget_summary=agg_summary,
     )
 
 
@@ -1161,6 +1273,36 @@ def extract_exact_head_audit_verdicts(
 
 
 def default_metadata_gate_evaluator(
+    snapshot: PullRequestSnapshot,
+    *,
+    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+    require_changed_files: bool = True,
+    protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES,
+    owner_approval_labels: frozenset[str] = frozenset(),
+    budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
+) -> GateVerdict:
+    verdict = _evaluate_metadata_gate_core(
+        snapshot,
+        trusted_audit_authors=trusted_audit_authors,
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
+        require_changed_files=require_changed_files,
+        protected_path_prefixes=protected_path_prefixes,
+        owner_approval_labels=owner_approval_labels,
+    )
+    budget_report = evaluate_snapshot_pr_budget(snapshot, thresholds=budget_thresholds)
+    if budget_report is None:
+        return verdict
+    return replace(
+        verdict,
+        pr_budget=budget_report.to_dict(),
+        pr_budget_summary=pr_budget.format_pr_budget_summary(budget_report).strip(),
+    )
+
+
+def _evaluate_metadata_gate_core(
     snapshot: PullRequestSnapshot,
     *,
     trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
@@ -1688,7 +1830,10 @@ class Reconciler:
         trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
         trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
         owner_logins: Sequence[str] | frozenset[str] = (),
+        budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
     ) -> None:
+        if budget_thresholds is not None and not isinstance(budget_thresholds, pr_budget.PrBudgetThresholds):
+            raise TypeError("budget_thresholds must be a PrBudgetThresholds instance")
         validated_slugs, validated_creators = validate_trusted_audit_identities(
             trusted_audit_app_slugs=trusted_audit_app_slugs,
             trusted_audit_creators=trusted_audit_creators,
@@ -1698,6 +1843,7 @@ class Reconciler:
         self._owner_logins = tuple(
             sorted({str(login).strip().lower() for login in owner_logins if str(login).strip()})
         )
+        self._budget_thresholds = budget_thresholds
         self._client = client
         self._webhook_secret = webhook_secret
         if evaluator is not None:
@@ -1707,6 +1853,7 @@ class Reconciler:
                 default_metadata_gate_evaluator,
                 trusted_audit_app_slugs=self._trusted_audit_app_slugs,
                 trusted_audit_creators=self._trusted_audit_creators,
+                budget_thresholds=self._budget_thresholds,
             )
         self._deduplicator = (
             deduplicator if deduplicator is not None else DeliveryDeduplicator(clock=clock)
@@ -2349,6 +2496,7 @@ class Reconciler:
                     continue
                 additions = item.get("additions")
                 deletions = item.get("deletions")
+                has_counts = _as_non_negative_int(additions) is not None and _as_non_negative_int(deletions) is not None
                 raw_prev = item.get("previous_filename")
                 previous_filename = (
                     raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
@@ -2360,6 +2508,7 @@ class Reconciler:
                         additions=additions if type(additions) is int and additions >= 0 else 0,
                         deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
                         previous_filename=previous_filename,
+                        has_line_counts=has_counts,
                     )
                 )
             # Fail closed when PR changed_files count is missing/invalid, exceeds GitHub's
@@ -2425,6 +2574,9 @@ class Reconciler:
                 owner_logins=self._owner_logins,
             )
 
+        raw_additions = pr_payload.get("additions")
+        raw_deletions = pr_payload.get("deletions")
+        raw_changed_count = pr_payload.get("changed_files")
         return PullRequestSnapshot(
             repo=slug,
             repo_id=repo_id,
@@ -2447,6 +2599,9 @@ class Reconciler:
             actions_read_enabled=self._client.actions_read_enabled,
             owner_approved=owner_approved,
             repo_private=repo_private,
+            additions=raw_additions if type(raw_additions) is int and raw_additions >= 0 else None,
+            deletions=raw_deletions if type(raw_deletions) is int and raw_deletions >= 0 else None,
+            changed_files_count=raw_changed_count if type(raw_changed_count) is int and raw_changed_count >= 0 else None,
         )
 
     def reconcile_pr(

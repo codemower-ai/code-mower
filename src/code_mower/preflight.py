@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import audit_publication
+from . import pr_budget
 from . import prompts as review_prompts
 from .claude_cli_environment import clean_claude_cli_env
 from .decisions import AUDIT_FINDINGS_SCHEMA, stable_finding_id
@@ -780,6 +781,7 @@ def run_preflight(
     lane: str = "auto", fail_on: str = "P2", allow_empty: bool = False,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS, env: Mapping[str, str] | None = None,
     runner: RunnerCallable | None = None,
+    budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
 ) -> dict[str, Any]:
     """Run local cross-vendor preflight audit and return a sanitized structured report."""
     fail_on_upper = str(fail_on or "").strip().upper()
@@ -787,6 +789,8 @@ def run_preflight(
         raise PreflightError("INVALID_FAIL_ON", "fail-on severity must be p0, p1, or p2")
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS):
         raise PreflightError("INVALID_TIMEOUT", f"timeout must be an integer between 1 and {MAX_TIMEOUT_SECONDS}")
+    if budget_thresholds is not None and not isinstance(budget_thresholds, pr_budget.PrBudgetThresholds):
+        raise PreflightError("INVALID_BUDGET", "budget thresholds must be a PrBudgetThresholds instance")
 
     root = _resolve_git_toplevel(Path(repo_root).expanduser().resolve())
     diff = collect_local_diff(root, base_ref)
@@ -830,6 +834,13 @@ def run_preflight(
     except audit_publication.Refused as exc:
         raise PreflightError("UNSAFE_FINDING_PAYLOAD", "aggregated findings failed schema validation") from exc
 
+    budget_report = pr_budget.evaluate_pr_budget(
+        added_lines=diff.insertions,
+        deleted_lines=diff.deletions,
+        changed_files=diff.files,
+        diff_bytes=diff.diff_bytes,
+        thresholds=budget_thresholds,
+    )
     total_findings = sum(item["findings_total"] for item in lane_results)
     overall_verdict = "blocked" if any(item["verdict"] == "blocked" for item in lane_results) else "pass"
     exit_code = EXIT_BLOCKED if overall_verdict == "blocked" else EXIT_PASS
@@ -839,7 +850,7 @@ def run_preflight(
         "base_ref": diff.base_ref, "base_sha": diff.base_sha, "head_sha": diff.head_sha,
         "builder": builder_providers[0] if len(builder_providers) == 1 else ",".join(builder_providers),
         "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
-        "fail_on": fail_on_upper, "diff_summary": diff.summary_dict(),
+        "fail_on": fail_on_upper, "diff_summary": diff.summary_dict(), "pr_budget": budget_report.to_dict(),
         "verdict": overall_verdict, "exit_code": exit_code, "lanes": lane_results,
         "findings_total": total_findings,
         "findings_truncated": top_truncated or any(item["findings_truncated"] for item in lane_results) or (len(top_findings) < total_findings),
@@ -856,8 +867,11 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
         f"Base: {report['base_ref']} ({report['base_sha'][:12]}...{report['head_sha'][:12]})",
         f"Builder: {report['builder']} (family: {', '.join(report['builder_families'])}; source: {report['builder_source']})",
         f"Diff summary (advisory): {s['files']} file(s), +{s['insertions']} -{s['deletions']}, {s['diff_bytes']} bytes",
-        f"Fail-on threshold: {report['fail_on']}", "",
     ]
+    raw_budget = report.get("pr_budget")
+    if isinstance(raw_budget, Mapping):
+        lines.extend(pr_budget.format_pr_budget_summary(pr_budget.PrBudgetReport.from_dict(raw_budget)).splitlines())
+    lines.extend([f"Fail-on threshold: {report['fail_on']}", ""])
     for lane_item in report["lanes"]:
         lines.append(
             f"Lane {lane_item['lane']} ({lane_item['vendor_family']}): {lane_item['verdict'].upper()} "
@@ -888,6 +902,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fail-on", default="p2", choices=("p2", "p1", "p0", "P2", "P1", "P0"), help="Blocking severity threshold.")
     parser.add_argument("--allow-empty", action="store_true", help="Allow running on an empty diff.")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Per-lane timeout in seconds.")
+    parser.add_argument("--max-loc", type=int, default=pr_budget.DEFAULT_MAX_LOC, help=f"Advisory PR budget max changed LOC (default: {pr_budget.DEFAULT_MAX_LOC}).")
+    parser.add_argument("--max-files", type=int, default=pr_budget.DEFAULT_MAX_FILES, help=f"Advisory PR budget max changed files (default: {pr_budget.DEFAULT_MAX_FILES}).")
+    parser.add_argument("--max-diff-bytes", type=int, default=pr_budget.DEFAULT_MAX_DIFF_BYTES, help=f"Advisory PR budget max diff bytes (default: {pr_budget.DEFAULT_MAX_DIFF_BYTES}).")
     parser.add_argument("--repo-root", default=".", help="Path to local git repository (default: current directory).")
     parser.add_argument("--json", action="store_true", help="Emit sanitized structured JSON output.")
     return parser
@@ -904,10 +921,16 @@ def main(
     try:
         args = _build_parser().parse_args(raw_argv)
         want_json = bool(args.json)
+        try:
+            budget_thresholds = pr_budget.PrBudgetThresholds(
+                max_loc=args.max_loc, max_files=args.max_files, max_diff_bytes=args.max_diff_bytes
+            )
+        except ValueError as exc:
+            raise PreflightError("INVALID_BUDGET", str(exc)) from exc
         report = run_preflight(
             repo_root=args.repo_root, base_ref=args.base, builder=args.builder, lane=args.lane,
             fail_on=args.fail_on, allow_empty=args.allow_empty, timeout_seconds=args.timeout,
-            env=env, runner=runner,
+            env=env, runner=runner, budget_thresholds=budget_thresholds,
         )
     except PreflightError as exc:
         if want_json:
