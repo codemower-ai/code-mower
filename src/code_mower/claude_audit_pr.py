@@ -2126,6 +2126,12 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=_env_flag("CODE_MOWER_NO_DECISION_CONTEXT"),
         help="Disable CODE_MOWER_DECISION registry injection from PR comments.",
     )
+    ap.add_argument(
+        "--delta-context",
+        action="store_true",
+        default=_env_flag("CODE_MOWER_DELTA_AUDIT_CONTEXT"),
+        help="Enable opt-in stateful prior-round delta re-audit context.",
+    )
     ap.add_argument("--allow-claude-owned", action="store_true", default=_env_flag("CLAUDE_AUDIT_ALLOW_CLAUDE_OWNED"))
     ap.add_argument("--dry-run", action="store_true", default=_env_flag("CLAUDE_AUDIT_DRY_RUN"))
     ap.add_argument("--read-token-from-stdin", action="store_true")
@@ -2280,6 +2286,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_plan_context_bytes=args.max_plan_context_bytes,
             max_plan_context_file_bytes=args.max_plan_context_file_bytes,
             include_decision_context=not args.no_decision_context,
+            include_delta_context=args.delta_context,
             # Fail closed until the fetched base decides: nothing rendered before
             # that resolution may claim authority this run has not verified.
             merge_authority=False,

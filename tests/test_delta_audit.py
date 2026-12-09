@@ -40,7 +40,7 @@ def _init_repo(repo: Path) -> str:
 
 class DeltaAuditTests(unittest.TestCase):
     def test_round1_empty_comments_and_backwards_compat(self) -> None:
-        self.assertEqual(delta_audit.extract_prior_findings_from_comments([], lane="claude", current_head_sha=SHA_B), (None, (), False))
+        self.assertEqual(delta_audit.extract_prior_findings_from_comments([], lane="claude", current_head_sha=SHA_B), (None, (), False, True, None))
         self.assertEqual(delta_audit.render_delta_audit_section(delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=None)), "")
         kwargs = dict(repo="owner/repo", pr_number=1, head_sha=SHA_B, base_ref="origin/main", branch_name="feat/x", title="T", diff_stat="1 file", diff_text="+a", was_truncated=False)
         with mock.patch.object(claude_audit_pr.secrets, "token_hex", return_value="0011223344556677"):
@@ -74,12 +74,16 @@ class DeltaAuditTests(unittest.TestCase):
             _comment(f"Head SHA: `{SHA_A}`\n{oversized}"),
             _comment(f"Head SHA: `{SHA_A}`\n<!-- CODE_MOWER_AUDIT_FINDINGS: {dup_key} -->"),
             _comment(f"Head SHA: `{SHA_A}`\n" + _marker({"schema": "wrong.v1", "lane": "claude", "findings": []})),
+            _comment(f"Head SHA: `{SHA_A}`\n" + _marker({"schema": ["bad"], "lane": "claude", "findings": []})),
+            _comment(f"Head SHA: `{SHA_A}`\n" + _marker({"schema": {"nested": True}, "lane": ["claude"], "findings": []})),
             _comment(f"Head SHA: `{SHA_A}`\n" + _marker({"schema": "code_mower.auditFindings.v1", "lane": "claude", "head_sha": SHA_C, "findings": []})),
         ]
-        self.assertEqual(delta_audit.extract_prior_findings_from_comments(bad, lane="claude", current_head_sha=SHA_B), (None, (), False))
+        self.assertEqual(delta_audit.extract_prior_findings_from_comments(bad, lane="claude", current_head_sha=SHA_B), (None, (), False, True, None))
         older = _comment(f"Head SHA: `{SHA_A}`\n" + _marker({"schema": "codeMower.auditFindings.v1", "lane": "claude", "complete": True, "findings": [{"finding_id": "F1", "severity": "P1", "file": "a.py", "line": 2, "title": "Old"}]}))
+        unhashable_newer = _comment(f"Head SHA: `{SHA_C}`\n" + _marker({"schema": ["bad"], "lane": "claude", "findings": []}))
+        self.assertEqual(delta_audit.extract_prior_findings_from_comments([older, unhashable_newer], lane="claude", current_head_sha=SHA_B).prev_head_sha, SHA_A)
         newer = _comment(f"Head SHA: `{SHA_C}`\nClaude Audit: PASS\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->")
-        self.assertEqual(delta_audit.extract_prior_findings_from_comments([older, newer], lane="claude", current_head_sha=SHA_B), (SHA_C, (), False))
+        self.assertEqual(delta_audit.extract_prior_findings_from_comments([older, newer], lane="claude", current_head_sha=SHA_B), (SHA_C, (), False, True, "PASS"))
 
     def test_publication_comment_extraction(self) -> None:
         val = {
@@ -91,7 +95,15 @@ class DeltaAuditTests(unittest.TestCase):
         }
         body = audit_publication.render(val, {"id": 99, "head_sha": SHA_C}, 123)
         res = delta_audit.extract_prior_findings_from_comments([_comment(body, author="github-actions[bot]")], lane="claude", current_head_sha=SHA_B, trusted_authors=("github-actions[bot]",))
-        self.assertEqual((res.prev_head_sha, res.truncated, res.findings[0].finding_id), (SHA_A, True, "F1"))
+        self.assertEqual((res.prev_head_sha, res.truncated, res.findings_available, res.prior_verdict, res.findings[0].finding_id), (SHA_A, True, True, "BLOCKED", "F1"))
+
+        meta_only_blocked = {k: v for k, v in val.items() if k not in {"findings", "findings_total", "findings_truncated"}}
+        blocked_body = audit_publication.render(meta_only_blocked, {"id": 100, "head_sha": SHA_C}, 124)
+        res_unavail = delta_audit.extract_prior_findings_from_comments([_comment(blocked_body, author="github-actions[bot]")], lane="claude", current_head_sha=SHA_B, trusted_authors=("github-actions[bot]",))
+        self.assertEqual((res_unavail.prev_head_sha, res_unavail.findings, res_unavail.findings_available, res_unavail.prior_verdict), (SHA_A, (), False, "BLOCKED"))
+        rendered_unavail = delta_audit.render_delta_audit_section(delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, findings_available=False, prior_verdict="BLOCKED"))
+        self.assertIn("structured findings were not published", rendered_unavail)
+        self.assertNotIn("None recorded for the prior round", rendered_unavail)
 
     def test_git_delta_linear_truncated_force_push_and_invalid_sha(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -110,6 +122,17 @@ class DeltaAuditTests(unittest.TestCase):
             clipped = delta_audit.compute_incremental_delta(repo, prev_sha=sha1, head_sha=sha2, max_diff_bytes=80)
             self.assertEqual((clipped.history_rewritten, clipped.truncated), (False, True))
             self.assertLessEqual(clipped.diff_bytes, 80)
+
+            (repo / "latin.txt").write_bytes(b"\xff" * 40 + b"\n")
+            _git(repo, "add", "latin.txt")
+            _git(repo, "commit", "-q", "-m", "non-utf8")
+            sha3 = _git(repo, "rev-parse", "HEAD")
+            non_utf8 = delta_audit.compute_incremental_delta(repo, prev_sha=sha2, head_sha=sha3, max_diff_bytes=30)
+            self.assertEqual((non_utf8.history_rewritten, non_utf8.truncated), (False, True))
+            self.assertLessEqual(len(non_utf8.diff_text.encode("utf-8")), 30)
+            self.assertLessEqual(non_utf8.diff_bytes, 30)
+            dec_text, dec_bytes, dec_trunc = delta_audit._decode_utf8_bounded(b"\xff" * 10, max_bytes=20, truncated=False)
+            self.assertTrue(dec_trunc and dec_bytes == len(dec_text.encode("utf-8")) <= 20)
 
             _git(repo, "checkout", "-q", "--orphan", "rewritten")
             (repo / "other.py").write_text("ok = True\n", encoding="utf-8")
@@ -145,6 +168,14 @@ class DeltaAuditTests(unittest.TestCase):
         self.assertIn("Prior Round Context (Delta Re-Audit)", prompt)
         with mock.patch.object(claude_audit_pr, "fetch_issue_comments", side_effect=RuntimeError("boom")):
             self.assertEqual(claude_audit_pr._delta_audit_context("owner/repo", 1, local_repo=Path("."), head_sha=SHA_B, token="tok"), "")
+
+    def test_claude_cli_delta_context_flag_and_env(self) -> None:
+        with mock.patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("CODE_MOWER_DELTA_AUDIT_CONTEXT", None)
+            self.assertFalse(claude_audit_pr._parse_args(["--repo", "o/r", "--pr", "1"]).delta_context)
+            self.assertTrue(claude_audit_pr._parse_args(["--repo", "o/r", "--pr", "1", "--delta-context"]).delta_context)
+        with mock.patch.dict("os.environ", {"CODE_MOWER_DELTA_AUDIT_CONTEXT": "1"}, clear=False):
+            self.assertTrue(claude_audit_pr._parse_args(["--repo", "o/r", "--pr", "1"]).delta_context)
 
 
 if __name__ == "__main__":
