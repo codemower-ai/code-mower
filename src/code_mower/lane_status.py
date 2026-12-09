@@ -663,6 +663,7 @@ def _remote(
         has_lineage_markers = False
         prerequisites_validated = False
         history_validated = False
+        commits_validated = False
         raw_labels = raw_pr.get("labels")
         label_names = [item.get("name", "") for item in raw_labels if isinstance(item, Mapping)] if isinstance(raw_labels, list) else []
         raw_author = raw_pr.get("author")
@@ -715,6 +716,7 @@ def _remote(
 
             chain, decision = lineage_decision(target, identity, authority, history,
                 author=author_login, labels=label_names, commit_messages=commit_messages)
+            commits_validated = True
             pr["lineage"] = lineage_projection(decision)
             pr["lineage"]["repo"] = target.repo
             pr["lineage"]["pr_number"] = target.pr_number
@@ -756,11 +758,15 @@ def _remote(
                     "admitted_reviewers": [],
                     "next_action": "restore readable lineage metadata and rerun status",
                 }
+            elif history_validated and not commits_validated and identity is not None and identity.enabled:
+                pr["lineage"] = {"status": "unknown", "reason": "lineage_unreadable",
+                                 "current_writer": None, "contributors": [], "admitted_reviewers": []}
             else:
                 pr["lineage"] = {"status": "unmanaged", "reason": "no_code_mower_provenance",
                                  "current_writer": None, "contributors": [], "admitted_reviewers": []}
         except (ValueError, KeyError, TypeError, RuntimeError):
-            if not prerequisites_validated or not history_validated:
+            if (not prerequisites_validated or not history_validated
+                    or (identity is not None and identity.enabled and not commits_validated)):
                 pr["lineage"] = {"status": "unknown", "reason": "lineage_unreadable",
                                  "current_writer": None, "contributors": [], "admitted_reviewers": []}
             else:

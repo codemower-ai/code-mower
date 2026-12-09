@@ -2192,3 +2192,51 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 self.assertEqual(pr["lineage"]["status"], "unknown")
                 self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
                 self.assertEqual(pr["next_action"], "owner action required")
+
+    def test_unreadable_or_truncated_commit_provenance_is_unknown_not_unmanaged(self) -> None:
+        head_sha = "abcdef0123456789abcdef0123456789abcdef01"
+        cases = (
+            ("unavailable", lambda _endpoint: (_ for _ in ()).throw(lane_status.LaneStatusUnavailable("commits failed"))),
+            ("truncated", lambda _endpoint: [{"sha": f"{i:040x}", "commit": {"message": "c"}} for i in range(100)]),
+            ("head-mismatch", lambda _endpoint: [{"sha": "0" * 40, "commit": {"message": "c"}}]),
+            ("malformed-trailer", lambda _endpoint: [{"sha": head_sha, "commit": {"message": "Fix\n\nCODE_MOWER_BUILDER: !!!"}}]),
+        )
+        for name, commits_handler in cases:
+            with self.subTest(case=name):
+                def gh_json(args: list[str], handler=commits_handler) -> object:
+                    if args[:2] == ["pr", "list"]:
+                        return [
+                            {
+                                "number": 340,
+                                "title": "Unclaimed PR with unreadable commits",
+                                "url": "https://github.com/owner/repo/pull/340",
+                                "headRefName": "iter/work",
+                                "headRefOid": head_sha,
+                                "author": {"login": "developer"},
+                                "isDraft": False,
+                                "mergeStateStatus": "CLEAN",
+                                "updatedAt": NOW.isoformat().replace("+00:00", "Z"),
+                                "labels": [],
+                                "statusCheckRollup": [],
+                            }
+                        ]
+                    if args[:2] == ["run", "list"]:
+                        return []
+                    if args[0] == "api" and "/comments?" in args[1]:
+                        return []
+                    if args[0] == "api" and "/commits?" in args[1]:
+                        return handler(args[1])
+                    raise lane_status.LaneStatusUnavailable("unexpected gh call")
+
+                report = lane_status.collect_status(
+                    lineage_config=policy(),
+                    repo="owner/repo",
+                    gh_json_runner=gh_json,
+                    command_runner=lambda _args: _completed(""),
+                    now=NOW,
+                )
+
+                pr = report["remote"]["pull_requests"][0]
+                self.assertEqual(pr["lineage"]["status"], "unknown")
+                self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
+                self.assertEqual(pr["next_action"], "owner action required")
