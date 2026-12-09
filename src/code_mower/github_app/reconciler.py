@@ -1817,7 +1817,10 @@ class Reconciler:
         trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
         trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
         owner_logins: Sequence[str] | frozenset[str] = (),
+        budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
     ) -> None:
+        if budget_thresholds is not None and not isinstance(budget_thresholds, pr_budget.PrBudgetThresholds):
+            raise TypeError("budget_thresholds must be a PrBudgetThresholds instance")
         validated_slugs, validated_creators = validate_trusted_audit_identities(
             trusted_audit_app_slugs=trusted_audit_app_slugs,
             trusted_audit_creators=trusted_audit_creators,
@@ -1827,6 +1830,7 @@ class Reconciler:
         self._owner_logins = tuple(
             sorted({str(login).strip().lower() for login in owner_logins if str(login).strip()})
         )
+        self._budget_thresholds = budget_thresholds
         self._client = client
         self._webhook_secret = webhook_secret
         if evaluator is not None:
@@ -1836,6 +1840,7 @@ class Reconciler:
                 default_metadata_gate_evaluator,
                 trusted_audit_app_slugs=self._trusted_audit_app_slugs,
                 trusted_audit_creators=self._trusted_audit_creators,
+                budget_thresholds=self._budget_thresholds,
             )
         self._deduplicator = (
             deduplicator if deduplicator is not None else DeliveryDeduplicator(clock=clock)

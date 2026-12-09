@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
 
+from .. import pr_budget
 from .auth import (
     DEFAULT_API_BASE_URL,
     GitHubAppAuthError,
@@ -87,6 +88,41 @@ ENV_ACTIONS_READ = "CODE_MOWER_GITHUB_APP_ACTIONS_READ"
 ENV_TRUSTED_AUDIT_APP_SLUGS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS"
 ENV_TRUSTED_AUDIT_CREATORS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_CREATORS"
 ENV_OWNER_LOGINS = "CODE_MOWER_GITHUB_APP_OWNER_LOGINS"
+ENV_PR_BUDGET_MAX_LOC = "CODE_MOWER_PR_BUDGET_MAX_LOC"
+ENV_PR_BUDGET_MAX_FILES = "CODE_MOWER_PR_BUDGET_MAX_FILES"
+ENV_PR_BUDGET_MAX_DIFF_BYTES = "CODE_MOWER_PR_BUDGET_MAX_DIFF_BYTES"
+
+
+def resolve_pr_budget_thresholds(
+    *,
+    env: Mapping[str, str],
+    max_loc: int | None = None,
+    max_files: int | None = None,
+    max_diff_bytes: int | None = None,
+) -> pr_budget.PrBudgetThresholds | None:
+    """Resolve optional advisory PR budget thresholds from CLI flags or env vars."""
+
+    def _pick(cli_val: int | None, env_key: str) -> int | None:
+        if cli_val is not None:
+            return cli_val
+        raw = env.get(env_key, "").strip()
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ValueError(f"invalid {env_key}; expected a positive integer") from exc
+
+    loc = _pick(max_loc, ENV_PR_BUDGET_MAX_LOC)
+    files = _pick(max_files, ENV_PR_BUDGET_MAX_FILES)
+    nbytes = _pick(max_diff_bytes, ENV_PR_BUDGET_MAX_DIFF_BYTES)
+    if loc is None and files is None and nbytes is None:
+        return None
+    return pr_budget.PrBudgetThresholds(
+        max_loc=pr_budget.DEFAULT_MAX_LOC if loc is None else loc,
+        max_files=pr_budget.DEFAULT_MAX_FILES if files is None else files,
+        max_diff_bytes=pr_budget.DEFAULT_MAX_DIFF_BYTES if nbytes is None else nbytes,
+    )
 
 
 _INVALID_HOST_CHARS = frozenset("/\\?#@")
@@ -1398,6 +1434,24 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
             f"env: {ENV_OWNER_LOGINS})"
         ),
     )
+    parser.add_argument(
+        "--max-loc",
+        type=int,
+        default=None,
+        help=f"Advisory PR budget max changed LOC (default: {pr_budget.DEFAULT_MAX_LOC}; env: {ENV_PR_BUDGET_MAX_LOC})",
+    )
+    parser.add_argument(
+        "--max-files",
+        type=int,
+        default=None,
+        help=f"Advisory PR budget max changed files (default: {pr_budget.DEFAULT_MAX_FILES}; env: {ENV_PR_BUDGET_MAX_FILES})",
+    )
+    parser.add_argument(
+        "--max-diff-bytes",
+        type=int,
+        default=None,
+        help=f"Advisory PR budget max diff bytes (default: {pr_budget.DEFAULT_MAX_DIFF_BYTES}; env: {ENV_PR_BUDGET_MAX_DIFF_BYTES})",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1536,6 +1590,12 @@ def _build_reconciler_from_args(
     dispatcher: TaskDispatcher | None = (
         HttpCallbackTaskDispatcher(callback_url) if callback_url else None
     )
+    budget_thresholds = resolve_pr_budget_thresholds(
+        env=source,
+        max_loc=args.max_loc,
+        max_files=args.max_files,
+        max_diff_bytes=args.max_diff_bytes,
+    )
     return Reconciler(
         client,
         webhook_secret=webhook_secret,
@@ -1544,6 +1604,7 @@ def _build_reconciler_from_args(
         trusted_audit_app_slugs=trusted_app_slugs,
         trusted_audit_creators=trusted_creators,
         owner_logins=owner_logins,
+        budget_thresholds=budget_thresholds,
     )
 
 
@@ -1619,6 +1680,19 @@ def main(
                 f"github-app reconcile --once: profile={report.profile} "
                 f"repos={len(report.repositories)} halted={report.halted}"
             )
+            for repo_res in report.repositories:
+                for pr_res in repo_res.pr_results:
+                    verdict = pr_res.verdict
+                    if (
+                        verdict is not None
+                        and verdict.pr_budget is not None
+                        and verdict.pr_budget.get("within_budget") is False
+                        and verdict.pr_budget_summary
+                    ):
+                        summary_lines = verdict.pr_budget_summary.splitlines()
+                        print(f"advisory: {pr_res.repo}#{pr_res.pr_number}: {summary_lines[0]}")
+                        for extra_line in summary_lines[1:]:
+                            print(f"  {extra_line}")
             if report.owner_action is not None:
                 print(f"owner_action: {report.owner_action.owner_action}", file=sys.stderr)
         if report.halted:

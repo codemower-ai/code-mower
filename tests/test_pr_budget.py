@@ -11,6 +11,7 @@ from pathlib import Path
 
 from code_mower import cli, doctor, pr_budget, preflight
 from code_mower.doctor_checks import audit_limits as doctor_audit_limits
+from code_mower.github_app import cli as gate_cli
 from code_mower.github_app import reconciler as gate_reconciler
 
 
@@ -424,6 +425,49 @@ class PrBudgetTests(unittest.TestCase):
         )
         self.assertEqual(built_verdict.state, "success")
         self.assertIsNone(built_verdict.pr_budget)
+
+        # Custom budget_thresholds wire through Reconciler + github-app CLI env/flags and reconcile --once text output.
+        custom_thresholds = gate_cli.resolve_pr_budget_thresholds(
+            env={"CODE_MOWER_PR_BUDGET_MAX_FILES": "2"}, max_loc=5, max_files=None, max_diff_bytes=None,
+        )
+        self.assertEqual(custom_thresholds, pr_budget.PrBudgetThresholds(max_loc=5, max_files=2))
+        custom_reconciler = gate_reconciler.Reconciler(
+            client=_StubClient(),  # type: ignore[arg-type]
+            trusted_audit_app_slugs=("code-mower-app",),
+            budget_thresholds=custom_thresholds,
+        )
+        custom_verdict = custom_reconciler._evaluator(small_snap)
+        self.assertEqual(custom_verdict.state, "success")
+        self.assertIsNotNone(custom_verdict.pr_budget)
+        assert custom_verdict.pr_budget is not None
+        self.assertIs(custom_verdict.pr_budget["within_budget"], False)
+
+        class _StubPollReconciler:
+            def poll_once(self, *, repos=None, force=False):
+                return gate_reconciler.PollSweepReport(
+                    schema="code_mower.githubAppPollSweep.v1",
+                    profile="shadow",
+                    observed_at="2026-01-01T00:00:00Z",
+                    halted=False,
+                    repositories=(
+                        gate_reconciler.RepoPollResult(
+                            repo="owner/repo", status="reconciled", not_modified=False, etag=None, open_pr_count=1,
+                            pr_results=(
+                                gate_reconciler.PrReconcileResult(
+                                    repo="owner/repo", pr_number=10, head_sha=head_sha, source="poll",
+                                    profile="shadow", status="shadow_observed", verdict=custom_verdict,
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+
+        out_rec, err_rec = StringIO(), StringIO()
+        with redirect_stdout(out_rec), redirect_stderr(err_rec):
+            rc_rec = gate_cli.main(["reconcile", "--once"], reconciler=_StubPollReconciler())  # type: ignore[arg-type]
+        self.assertEqual(rc_rec, 0)
+        self.assertIn("advisory: owner/repo#10: PR budget (advisory): EXCEEDED", out_rec.getvalue())
+        self.assertIn("stacked PRs", out_rec.getvalue())
 
 
 if __name__ == "__main__":
