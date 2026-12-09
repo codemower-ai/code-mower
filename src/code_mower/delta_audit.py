@@ -32,6 +32,12 @@ DEFAULT_MAX_DIFF_BYTES, MAX_NAME_ONLY_BYTES, MAX_CHANGED_FILES = 60_000, 256 * 1
 MAX_MARKER_TOKEN_BYTES, MAX_DECODED_PAYLOAD_BYTES = 64 * 1024, 64 * 1024
 DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+DELTA_AUDIT_REVIEWER_GUIDANCE = (
+    "1. Verify whether each prior blocking finding listed in the delta context data is resolved in the current PR.\n"
+    "2. Focus primary scrutiny on newly changed code since the prior round.\n"
+    "3. Still report any genuine P0/P1/P2 defect or regression anywhere in the PR diff, "
+    "without oscillating on already-settled unchanged code."
+)
 _SAFE_GIT_ARGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.pager=cat", "-c", "protocol.file.allow=never")
 _DIFF_FLAGS = ("diff", "--no-color", "--no-textconv", "--no-relative", "--no-ext-diff", "--ignore-submodules=none")
 
@@ -385,7 +391,7 @@ def build_delta_audit_context(
     )
 
 
-def render_delta_audit_section(context: DeltaAuditContext) -> str:
+def render_delta_audit_section(context: DeltaAuditContext, *, include_guidance: bool = True) -> str:
     """Render a deterministic, prompt-injection-resistant delta re-audit section."""
     if context.prev_head_sha is None:
         return ""
@@ -399,15 +405,13 @@ def render_delta_audit_section(context: DeltaAuditContext) -> str:
         "## Prior Round Context (Delta Re-Audit)", "",
         f"- Lane: `{context.lane}`",
         f"- Prior audited head: `{context.prev_head_sha[:12]}` (current head: `{context.current_head_sha[:12]}`)",
-        f"- History status: {history_note}", "",
-        "### Reviewer Guidance",
-        "1. Verify whether each prior blocking finding below is resolved in the current PR.",
-        "2. Focus primary scrutiny on newly changed code since the prior round.",
-        "3. Still report any genuine P0/P1/P2 defect or regression anywhere in the PR diff, without oscillating on already-settled unchanged code.",
-        "", "### Prior Findings",
+        f"- History status: {history_note}",
     ]
     if context.prior_verdict:
         lines.insert(4, f"- Prior verdict: `{context.prior_verdict}`")
+    if include_guidance:
+        lines.extend(["", "### Reviewer Guidance", *DELTA_AUDIT_REVIEWER_GUIDANCE.splitlines()])
+    lines.extend(["", "### Prior Findings"])
     sorted_findings = sorted(context.prior_findings, key=lambda f: (SEVERITY_RANK[f.severity], f.finding_id))
     if not context.findings_available:
         lines.append(

@@ -861,6 +861,43 @@ class ClaudeAuditPrTests(unittest.TestCase):
         self.assertEqual(parsed_p3.verdict, "UNKNOWN")
         self.assertIn("line must be >= 0", parsed_p3.prose)
 
+    def test_delta_context_places_guidance_outside_untrusted_delimiter(self) -> None:
+        from code_mower import delta_audit
+
+        ctx = delta_audit.DeltaAuditContext(
+            lane="claude",
+            current_head_sha="b" * 40,
+            prev_head_sha="a" * 40,
+            prior_findings=(
+                delta_audit.PriorFinding(
+                    finding_id="F1", severity="P1", file="src/app.py", line=10, title="Missing guard"
+                ),
+            ),
+            delta=delta_audit.IncrementalDelta(
+                prev_sha="a" * 40, head_sha="b" * 40, history_rewritten=False,
+                changed_files=("src/app.py",), diff_text="+guard()\n", diff_bytes=9,
+            ),
+        )
+        with mock.patch.object(cap, "fetch_issue_comments", return_value=[]):
+            with mock.patch.object(cap.code_mower_delta_audit, "build_delta_audit_context", return_value=ctx):
+                delta_data = cap._delta_audit_context(
+                    "owner/repo", 42, local_repo=Path("."), head_sha="b" * 40, token="tok"
+                )
+        with mock.patch.object(cap.secrets, "token_hex", return_value="0011223344556677"):
+            prompt = cap._review_prompt(
+                repo="owner/repo", pr_number=42, head_sha="b" * 40, base_ref="origin/main",
+                branch_name="human/fix", title="Fix", diff_stat="src/app.py | 1 +",
+                diff_text="+guard()\n", was_truncated=False, delta_context_text=delta_data,
+            )
+        begin_tok = "----- BEGIN PRIOR ROUND DELTA CONTEXT [0011223344556677] -----"
+        end_tok = "----- END PRIOR ROUND DELTA CONTEXT [0011223344556677] -----"
+        before_data, rest = prompt.split(f"\n{begin_tok}\n", 1)
+        inside_data, _ = rest.split(f"\n{end_tok}\n", 1)
+        self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, before_data)
+        self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, inside_data)
+        self.assertIn("Missing guard", inside_data)
+        self.assertIn("+guard()", inside_data)
+
 
 if __name__ == "__main__":
     unittest.main()

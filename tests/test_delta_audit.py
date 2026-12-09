@@ -163,9 +163,21 @@ class DeltaAuditTests(unittest.TestCase):
         finding_line = next(line for line in section.splitlines() if line.startswith("- [P1]"))
         self.assertNotIn("`", finding_line)
 
-        prompt = claude_audit_pr._review_prompt(repo="owner/repo", pr_number=1, head_sha=SHA_B, base_ref="origin/main", branch_name="feat/x", title="T", diff_stat="1 file", diff_text="+a", was_truncated=False, delta_context_text=section)
-        self.assertIn("BEGIN PRIOR ROUND DELTA CONTEXT", prompt)
-        self.assertIn("Prior Round Context (Delta Re-Audit)", prompt)
+        data_only = delta_audit.render_delta_audit_section(
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, prior_findings=(finding,), findings_truncated=True, delta=delta),
+            include_guidance=False,
+        )
+        self.assertNotIn("### Reviewer Guidance", data_only)
+        with mock.patch.object(claude_audit_pr.secrets, "token_hex", return_value="deadbeef11223344"):
+            prompt = claude_audit_pr._review_prompt(repo="owner/repo", pr_number=1, head_sha=SHA_B, base_ref="origin/main", branch_name="feat/x", title="T", diff_stat="1 file", diff_text="+a", was_truncated=False, delta_context_text=data_only)
+        begin_tok = "----- BEGIN PRIOR ROUND DELTA CONTEXT [deadbeef11223344] -----"
+        end_tok = "----- END PRIOR ROUND DELTA CONTEXT [deadbeef11223344] -----"
+        before_data, rest = prompt.split(f"\n{begin_tok}\n", 1)
+        inside_data, _ = rest.split(f"\n{end_tok}\n", 1)
+        self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, before_data)
+        self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, inside_data)
+        self.assertIn("- [P1] F1", inside_data)
+        self.assertIn("+payload", inside_data)
         with mock.patch.object(claude_audit_pr, "fetch_issue_comments", side_effect=RuntimeError("boom")):
             self.assertEqual(claude_audit_pr._delta_audit_context("owner/repo", 1, local_repo=Path("."), head_sha=SHA_B, token="tok"), "")
 
