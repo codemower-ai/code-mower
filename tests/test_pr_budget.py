@@ -371,6 +371,29 @@ class PrBudgetTests(unittest.TestCase):
         self.assertEqual(names_only_verdict.state, "success")
         self.assertIsNone(names_only_verdict.pr_budget)
 
+        # Negative ChangedFileMetadata counts must degrade to pr_budget=None without crashing gate evaluation.
+        neg_snap = gate_reconciler.PullRequestSnapshot(
+            repo="owner/repo", repo_id=1, pr_number=100, head_sha=head_sha, state="open", draft=False,
+            author="dev", labels=("builder:antigravity",), head_ref="feat/neg", base_ref="main",
+            updated_at="2026-01-01T00:00:00Z",
+            changed_files=(gate_reconciler.ChangedFileMetadata(filename="a.py", status="modified", additions=-1, deletions=0),),
+            check_runs=base_snap.check_runs,
+        )
+        neg_verdict = gate_reconciler.default_metadata_gate_evaluator(
+            neg_snap, trusted_audit_app_slugs=("code-mower-app",),
+        )
+        self.assertEqual(neg_verdict.state, "success")
+        self.assertIsNone(neg_verdict.pr_budget)
+
+        # Shared-HEAD aggregate with one passing PR and one unevaluated PR must not claim unconditional within_budget=True.
+        partial_agg = gate_reconciler.aggregate_shared_head_verdict([small_verdict, names_only_verdict])
+        self.assertIsNotNone(partial_agg.pr_budget)
+        assert partial_agg.pr_budget is not None
+        self.assertIsNone(partial_agg.pr_budget["within_budget"])
+        self.assertIs(partial_agg.pr_budget["complete"], False)
+        self.assertEqual(partial_agg.pr_budget["unevaluated_prs"], [99])
+        self.assertIn("incomplete (PR #99 unevaluated)", partial_agg.pr_budget_summary or "")
+
 
 if __name__ == "__main__":
     unittest.main()

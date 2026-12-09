@@ -638,14 +638,17 @@ class GateVerdict:
 PR_BUDGET_AGGREGATE_SCHEMA = "code_mower.prBudgetAggregate.v1"
 
 
+def _as_non_negative_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
 def _has_explicit_file_line_counts(entry: Any) -> bool:
     if isinstance(entry, ChangedFileMetadata):
-        return True
+        return _as_non_negative_int(entry.additions) is not None and _as_non_negative_int(entry.deletions) is not None
     if isinstance(entry, Mapping):
-        raw_add, raw_del = entry.get("additions"), entry.get("deletions")
-        return type(raw_add) is int and raw_add >= 0 and type(raw_del) is int and raw_del >= 0
+        return _as_non_negative_int(entry.get("additions")) is not None and _as_non_negative_int(entry.get("deletions")) is not None
     if isinstance(entry, tuple) and len(entry) >= 4:
-        return type(entry[2]) is int and entry[2] >= 0 and type(entry[3]) is int and entry[3] >= 0
+        return _as_non_negative_int(entry[2]) is not None and _as_non_negative_int(entry[3]) is not None
     return False
 
 
@@ -655,16 +658,15 @@ def evaluate_snapshot_pr_budget(
     thresholds: pr_budget.PrBudgetThresholds | None = None,
 ) -> pr_budget.PrBudgetReport | None:
     """Compute an advisory PR budget report from snapshot metadata (never blocks merge)."""
-    diff_bytes = snapshot.diff_bytes if type(snapshot.diff_bytes) is int and snapshot.diff_bytes >= 0 else None
-    if (
-        type(snapshot.additions) is int and snapshot.additions >= 0
-        and type(snapshot.deletions) is int and snapshot.deletions >= 0
-        and type(snapshot.changed_files_count) is int and snapshot.changed_files_count >= 0
-    ):
+    diff_bytes = _as_non_negative_int(snapshot.diff_bytes)
+    additions = _as_non_negative_int(snapshot.additions)
+    deletions = _as_non_negative_int(snapshot.deletions)
+    files_count = _as_non_negative_int(snapshot.changed_files_count)
+    if additions is not None and deletions is not None and files_count is not None:
         return pr_budget.evaluate_pr_budget(
-            added_lines=snapshot.additions,
-            deleted_lines=snapshot.deletions,
-            changed_files=snapshot.changed_files_count,
+            added_lines=additions,
+            deleted_lines=deletions,
+            changed_files=files_count,
             diff_bytes=diff_bytes,
             thresholds=thresholds,
         )
@@ -722,19 +724,28 @@ def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdic
     description = f"Shared HEAD ({pr_list}): #{primary.pr_number} {primary.description}"[:140]
     reasons = tuple(sorted({r for v in ordered for r in v.reasons} | {"shared_head_aggregated"}))
     budget_entries = [(v.pr_number, v.pr_budget, v.pr_budget_summary) for v in ordered if v.pr_budget is not None]
+    unevaluated_prs = [v.pr_number for v in ordered if v.pr_budget is None]
     agg_budget: dict[str, Any] | None = None
     agg_summary: str | None = None
     if budget_entries:
-        exceeded = [entry for entry in budget_entries if not entry[1].get("within_budget", True)]
+        exceeded = [entry for entry in budget_entries if entry[1].get("within_budget") is False]
+        has_unknown = any(entry[1].get("within_budget") is None for entry in budget_entries)
+        complete = not unevaluated_prs and not has_unknown
+        agg_within: bool | None = False if exceeded else (True if complete else None)
         agg_budget = {
             "schema": PR_BUDGET_AGGREGATE_SCHEMA,
             "advisory": True,
-            "within_budget": not exceeded,
+            "within_budget": agg_within,
+            "complete": complete,
+            "unevaluated_prs": unevaluated_prs,
             "breaches": [f"PR #{pr_num}: {msg}" for pr_num, b, _ in exceeded for msg in (b.get("breaches") or ())],
             "recommendations": list(dict.fromkeys(rec for _, b, _ in exceeded for rec in (b.get("recommendations") or ()))),
             "by_pr": {str(pr_num): dict(b) for pr_num, b, _ in budget_entries},
         }
         summary_lines = [f"PR #{pr_num}: {summary}" for pr_num, _, summary in (exceeded or budget_entries) if summary]
+        if unevaluated_prs:
+            missing_list = ", ".join(f"PR #{num}" for num in unevaluated_prs)
+            summary_lines.append(f"PR budget (advisory): incomplete ({missing_list} unevaluated)")
         agg_summary = "\n".join(summary_lines) if summary_lines else None
     return GateVerdict(
         repo=primary.repo,
