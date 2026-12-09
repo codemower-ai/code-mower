@@ -129,12 +129,17 @@ def _norm_path(raw: str, *, strip_tab: bool = True) -> str | None:
 def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | None = None) -> tuple[int, int, int, int]:
     """Parse a unified diff into `(added_lines, deleted_lines, changed_files, diff_bytes)`."""
     if isinstance(diff_text, bytes):
-        measured, text = len(diff_text), diff_text.decode("utf-8", errors="surrogateescape")
+        text = diff_text.decode("utf-8", errors="surrogateescape")
+        byte_count = len(diff_text) if diff_bytes is None else _validate_int(diff_bytes, "diff_bytes", minimum=0)
     elif isinstance(diff_text, str):
-        measured, text = len(diff_text.encode("utf-8")), diff_text
+        text = diff_text
+        byte_count = (
+            len(diff_text.encode("utf-8", errors="surrogateescape"))
+            if diff_bytes is None
+            else _validate_int(diff_bytes, "diff_bytes", minimum=0)
+        )
     else:
         raise TypeError("diff_text must be str or bytes")
-    byte_count = measured if diff_bytes is None else _validate_int(diff_bytes, "diff_bytes", minimum=0)
 
     norm = text.replace("\r\n", "\n")
     lines = (norm[:-1] if norm.endswith("\n") else norm).split("\n") if norm else []
@@ -176,24 +181,19 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
         if in_hunk:
             if line.startswith("\\"):
                 continue
-            if old_rem > 0 or new_rem > 0:
-                if line.startswith("+") and new_rem > 0:
-                    added, new_rem = added + 1, new_rem - 1
-                    continue
-                if line.startswith("-") and old_rem > 0:
-                    deleted, old_rem = deleted + 1, old_rem - 1
-                    continue
-                if (line.startswith(" ") or line == "") and old_rem > 0 and new_rem > 0:
-                    old_rem, new_rem = old_rem - 1, new_rem - 1
-                    continue
-                in_hunk = False
-            elif line.startswith(("diff --git ", "@@ ", "--- ", "+++ ", "Binary files ")) or line == "GIT binary patch":
-                in_hunk = False
-            elif line.startswith(("+", "-", " ")) or line == "":
-                added, deleted = added + int(line.startswith("+")), deleted + int(line.startswith("-"))
+            if line.startswith("+") and new_rem > 0:
+                added, new_rem = added + 1, new_rem - 1
+                in_hunk = old_rem > 0 or new_rem > 0
                 continue
-            else:
-                in_hunk = False
+            if line.startswith("-") and old_rem > 0:
+                deleted, old_rem = deleted + 1, old_rem - 1
+                in_hunk = old_rem > 0 or new_rem > 0
+                continue
+            if (line.startswith(" ") or line == "") and old_rem > 0 and new_rem > 0:
+                old_rem, new_rem = old_rem - 1, new_rem - 1
+                in_hunk = old_rem > 0 or new_rem > 0
+                continue
+            in_hunk = False
         if line.startswith("diff --git "):
             header = line[11:].rstrip("\r\n")
             if header:
@@ -208,9 +208,9 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
                 if raw_old or raw_new:
                     plain_entries.append((raw_old, raw_new))
         elif (hm := _HUNK_RE.match(line)) is not None:
-            in_hunk = True
             old_rem = int(hm.group(2)) if hm.group(2) is not None else 1
             new_rem = int(hm.group(4)) if hm.group(4) is not None else 1
+            in_hunk = old_rem > 0 or new_rem > 0
         elif not in_git:
             if line.startswith("--- "):
                 plain_old = _norm_path(line[4:])

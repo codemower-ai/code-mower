@@ -163,6 +163,16 @@ class PrBudgetTests(unittest.TestCase):
         )
         self.assertEqual(pr_budget.compute_diff_budget_metrics(multi_component_prefix_diff)[:3], (1, 1, 2))
 
+        format_patch = (
+            "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n-- \n2.45.0\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(format_patch)[:3], (1, 1, 1))
+
+        surrogate_raw = b"diff --git a/x.bin b/x.bin\n--- a/x.bin\n+++ b/x.bin\n@@ -1 +1 @@\n-\xff\n+\xfe\n"
+        surrogate_str = surrogate_raw.decode("utf-8", errors="surrogateescape")
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(surrogate_str), (1, 1, 1, len(surrogate_raw)))
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(surrogate_str, diff_bytes=123), (1, 1, 1, 123))
+
     def test_threshold_and_input_validation_rejects_invalid_values(self) -> None:
         for bad in (0, -1, True, False, 1.5, "600", None):
             for field_name in ("max_loc", "max_files", "max_diff_bytes"):
