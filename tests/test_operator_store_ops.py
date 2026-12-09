@@ -1,0 +1,208 @@
+"""Stdlib unittest coverage for OperatorStore projection, retention, export, and rollback ops."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import tempfile
+import unittest
+from unittest import mock
+
+from code_mower.operator_store import (
+    SCHEMA_VERSION, OperatorStore, OperatorStoreError, StaleFencingTokenError,
+    StoreSchemaError, StoreSecurityError, StoreValidationError,
+)
+from code_mower.operator_store_ops import (
+    EXPORT_SCHEMA, PROJECTION_SCHEMA, build_operator_store_projection, export_redacted_metadata,
+    prune_terminal_records, purge_lease_scope, redact_metadata, rehearse_snapshot_rollback,
+    restore_snapshot,
+)
+
+
+class OperatorStoreOpsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root, self.db_path = Path(self._tmp.name), Path(self._tmp.name) / "state" / "operator.db"
+
+    def tearDown(self) -> None: self._tmp.cleanup()
+
+    def test_projection_lease_states_counts_and_privacy(self) -> None:
+        now = [100.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            la = store.acquire_lease("repo/a", "owner-a", ttl_seconds=60.0, renewal_seconds=30.0)
+            lb = store.acquire_lease("repo/b", "owner-b", ttl_seconds=20.0, renewal_seconds=10.0)
+            store.acquire_lease("repo/c", "owner-c", ttl_seconds=10.0, renewal_seconds=5.0)
+            ld = store.acquire_lease("repo/d", "owner-d", ttl_seconds=60.0, renewal_seconds=30.0)
+            store.release_lease("repo/d", "owner-d", ld.fencing_token)
+            now[0] = 101.0
+            store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="wa-done", state="completed", payload_metadata={"pr": 1})
+            store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="wa-run", state="executing", payload_metadata={"pr": 2})
+            store.upsert_work_item_fenced("repo/b", "owner-b", lb.fencing_token, work_key="wb-fail", state="failed", payload_metadata={"pr": 3})
+            store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="ia-1", work_key="wa-done", action_type="comment")
+            store.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="ia-1", status="succeeded", outcome_metadata={"ok": True})
+            store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="ia-2", work_key="wa-run", action_type="dispatch")
+            store.record_action_intent_fenced("repo/b", "owner-b", lb.fencing_token, idempotency_key="ib-1", work_key="wb-fail", action_type="comment")
+            store.settle_action_intent_fenced("repo/b", "owner-b", lb.fencing_token, idempotency_key="ib-1", status="reconciling")
+            now[0] = 115.0  # repo/a active, repo/b in_renewal_gap, repo/c expired, repo/d released
+            proj = build_operator_store_projection(store)
+            self.assertEqual((proj["schema"], proj["schema_version"], proj["observed_at"]), (PROJECTION_SCHEMA, SCHEMA_VERSION, 115.0))
+            self.assertEqual({x["lease_key"]: x["status"] for x in proj["leases"]}, {"repo/a": "active", "repo/b": "in_renewal_gap", "repo/c": "expired", "repo/d": "released"})
+            self.assertEqual(proj["lease_counts"], {"active": 1, "in_renewal_gap": 1, "expired": 1, "released": 1, "clock_skew": 0})
+            self.assertEqual(proj["work_items"], {"total": 3, "terminal": 2, "non_terminal": 1, "by_state": {"completed": 1, "executing": 1, "failed": 1}})
+            self.assertEqual(proj["action_intents"], {"total": 3, "settled": 1, "uncertain": 2, "by_status": {"pending": 1, "reconciling": 1, "succeeded": 1, "failed": 0}})
+            self.assertEqual(proj["totals"], {"leases": 4, "work_items": 3, "action_intents": 3, "rows": 10})
+            scoped = build_operator_store_projection(store, lease_key="repo/a")
+            self.assertEqual((scoped["lease_key"], scoped["totals"]["rows"], scoped["work_items"]["total"], scoped["action_intents"]["settled"], scoped["action_intents"]["uncertain"]), ("repo/a", 5, 2, 1, 1))
+            now[0] = 50.0  # Clock skew before acquired_at
+            self.assertEqual(build_operator_store_projection(store, lease_key="repo/a")["leases"][0]["status"], "clock_skew")
+            secret_tok = "ghp_" + "Z" * 30
+            conn = store._conn_or_raise()
+            conn.execute("UPDATE operator_leases SET owner_id=? WHERE lease_key='repo/c'", (f"Bearer {secret_tok}",))
+            conn.execute("UPDATE work_items SET payload_metadata_json=? WHERE work_key='wa-done'", (json.dumps({"diff": secret_tok, "path": "/Users/alice/private.py"}),))
+            proj_json = json.dumps(build_operator_store_projection(store))
+            for forbidden in (secret_tok, "/Users/alice", "payload_metadata"):
+                self.assertNotIn(forbidden, proj_json)
+            conn.execute("UPDATE operator_leases SET renew_by=expires_at WHERE lease_key='repo/a'")
+            with self.assertRaises(StoreSchemaError):
+                build_operator_store_projection(store)
+
+    def test_prune_terminal_records_and_purge_lease_scope_fenced(self) -> None:
+        now = [100.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            la = store.acquire_lease("repo/a", "owner-a", ttl_seconds=400.0, renewal_seconds=200.0)
+            lb = store.acquire_lease("repo/b", "owner-b", ttl_seconds=400.0, renewal_seconds=200.0)
+            now[0] = 110.0
+            for wk, st in (("wa-old-done", "completed"), ("wa-old-cancel", "cancelled"), ("wa-old-active", "executing"), ("wa-done-uncertain", "completed")):
+                store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key=wk, state=st, payload_metadata={"w": wk})
+            store.upsert_work_item_fenced("repo/b", "owner-b", lb.fencing_token, work_key="wb-old-done", state="completed", payload_metadata={"w": "b"})
+            for ik, wk, settle in (("ia-settled-old", "wa-old-done", "succeeded"), ("ia-settled-active", "wa-old-active", "succeeded"), ("ia-uncertain", "wa-done-uncertain", None)):
+                store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key=ik, work_key=wk, action_type="comment")
+                if settle:
+                    store.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key=ik, status=settle)
+            store.record_action_intent_fenced("repo/b", "owner-b", lb.fencing_token, idempotency_key="ib-settled-old", work_key="wb-old-done", action_type="comment")
+            store.settle_action_intent_fenced("repo/b", "owner-b", lb.fencing_token, idempotency_key="ib-settled-old", status="failed")
+            now[0] = 190.0
+            store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="wa-new-done", state="failed", payload_metadata={"n": 6})
+            for bad in (True, False, -1.0, math.nan, math.inf, "10"):
+                with self.assertRaises(StoreValidationError):
+                    prune_terminal_records(store, la, older_than_seconds=bad)  # type: ignore[arg-type]
+            now[0] = 200.0  # cutoff=150; repo/a active until 300
+            res = prune_terminal_records(store, la, older_than_seconds=50.0)
+            self.assertEqual((res.lease_key, res.deleted_work_items, res.deleted_action_intents, res.cutoff), ("repo/a", 2, 1, 150.0))
+            self.assertEqual((store.get_work_item("wa-old-done"), store.get_work_item("wa-old-cancel"), store.get_action_intent("ia-settled-old")), (None, None, None))
+            for kept in ("wa-old-active", "wa-done-uncertain", "wa-new-done", "wb-old-done"):
+                self.assertIsNotNone(store.get_work_item(kept))
+            for kept in ("ia-settled-active", "ia-uncertain", "ib-settled-old"):
+                self.assertIsNotNone(store.get_action_intent(kept))
+            purged = purge_lease_scope(store, la)
+            self.assertEqual((purged.lease_key, purged.deleted_work_items, purged.deleted_action_intents), ("repo/a", 3, 2))
+            self.assertEqual((store.get_work_item("wa-old-active"), store.get_action_intent("ia-uncertain"), store.get_lease("repo/a").fencing_token), (None, None, 1))
+            self.assertTrue(store.get_work_item("wb-old-done") is not None and store.get_action_intent("ib-settled-old") is not None)
+            now[0] = 300.0  # Renewal-gap [300, 500) and post-takeover stale token fail closed.
+            for fn in (lambda: prune_terminal_records(store, la, older_than_seconds=0.0), lambda: purge_lease_scope(store, la)):
+                with self.assertRaises(StaleFencingTokenError):
+                    fn()
+            now[0] = 500.0
+            self.assertEqual(store.acquire_lease("repo/a", "owner-a2", ttl_seconds=60.0).fencing_token, 2)
+            with self.assertRaises(StaleFencingTokenError):
+                prune_terminal_records(store, la, older_than_seconds=0.0)
+
+    def test_export_redacted_metadata_atomic_private_and_safe(self) -> None:
+        now = [200.0]
+        secret_tok, secret_key = "sk-ant-" + "A" * 28, "ghp_" + "B" * 30
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            la = store.acquire_lease("repo/a", "owner-a", ttl_seconds=60.0)
+            store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="w1", state="completed", payload_metadata={"pr": 7})
+            store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="i1", work_key="w1", action_type="comment")
+            store.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="i1", status="succeeded", outcome_metadata={"remote_id": "r1"})
+            dirty = {"pr": 7, "diff": "@@ secret @@", "source_code": "x=1", "my_api_key": "k", secret_key: "v", "note": f"Bearer {secret_tok}", "home": "/Users/alice/repo/a.py", "win": r"C:\Users\bob\k.txt"}
+            conn = store._conn_or_raise()
+            conn.execute("UPDATE work_items SET payload_metadata_json=? WHERE work_key='w1'", (json.dumps(dirty),))
+            conn.execute("UPDATE action_intents SET outcome_metadata_json=? WHERE idempotency_key='i1'", (json.dumps({"remote_id": "r1", "raw_output": secret_tok}),))
+            dest = self.root / "exports" / "nested" / "meta.json"
+            live_paths = {str(self.db_path), *(f"{self.db_path}{s}" for s in ("-wal", "-shm", "-journal"))}
+            events, orig_fsync, orig_replace = [], os.fsync, os.replace
+            with mock.patch("code_mower.operator_store_ops.os.open", wraps=os.open) as m_open, \
+                    mock.patch("code_mower.operator_store_ops.os.fsync", side_effect=lambda fd: (events.append("fsync_file"), orig_fsync(fd))[1]), \
+                    mock.patch("code_mower.operator_store_ops.os.replace", side_effect=lambda a, b: (events.append("replace"), orig_replace(a, b))[1]), \
+                    mock.patch("code_mower.operator_store_ops._fsync_dir", side_effect=lambda d: events.append(("fsync_dir", d))):
+                out = export_redacted_metadata(store, dest, trusted_root=self.root)
+            self.assertEqual(stat.S_IMODE(os.lstat(out).st_mode), 0o600)
+            self.assertEqual({str(c.args[0]) for c in m_open.call_args_list} & live_paths, set())
+            self.assertEqual(events, ["fsync_file", "replace", ("fsync_dir", self.root / "exports" / "nested"), ("fsync_dir", self.root / "exports"), ("fsync_dir", self.root)])
+            raw_text = out.read_text(encoding="utf-8")
+            for leaked in (secret_tok, secret_key, "@@ secret @@", "source_code", "my_api_key", "raw_output", "/Users/alice", r"C:\Users\bob"):
+                self.assertNotIn(leaked, raw_text)
+            parsed = json.loads(raw_text)
+            self.assertEqual((parsed["schema"], parsed["projection"]["schema"]), (EXPORT_SCHEMA, PROJECTION_SCHEMA))
+            self.assertEqual(parsed["work_items"][0]["payload_metadata"], {"home": "[REDACTED]", "note": "[REDACTED]", "pr": 7, "win": "[REDACTED]"})
+            self.assertEqual(parsed["action_intents"][0]["outcome_metadata"], {"remote_id": "r1"})
+            self.assertEqual(redact_metadata({"prompt": "x", "nested": [{"token": "y", "ok": 1}]}), {"nested": [{"ok": 1}]})
+            for bad_dest in (self.db_path, *(Path(f"{self.db_path}{s}") for s in ("-wal", "-shm", "-journal"))):
+                with self.assertRaises(StoreValidationError):
+                    export_redacted_metadata(store, bad_dest)
+            link_dest, link_dir = self.root / "exports" / "link.json", self.root / "exp-link"
+            os.symlink(out, link_dest)
+            os.symlink(self.root / "exports", link_dir)
+            world_dir = self.root / "world-755"
+            world_dir.mkdir(mode=0o755)
+            os.chmod(world_dir, 0o755)
+            for sec_dest, kw in ((link_dest, {}), (link_dir / "nested" / "x.json", {}), (self.root / "outside.json", {"trusted_root": self.root / "exports"}), (world_dir / "meta.json", {})):
+                with self.assertRaises(StoreSecurityError):
+                    export_redacted_metadata(store, sec_dest, **kw)
+            with mock.patch("code_mower.operator_store_ops.os.fsync", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    export_redacted_metadata(store, self.root / "exports" / "interrupted.json")
+            self.assertFalse(any(p.name.endswith(".tmp") for p in (self.root / "exports").iterdir()))
+        with self.assertRaises(OperatorStoreError):
+            export_redacted_metadata(store, self.root / "never-created" / "meta.json")
+        self.assertFalse((self.root / "never-created").exists())
+
+    def test_rehearse_snapshot_rollback_and_schema_upgrade_recovery(self) -> None:
+        now = [300.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            la = store.acquire_lease("repo/a", "owner-a", ttl_seconds=120.0)
+            store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="w1", state="executing", payload_metadata={"attempt": 1})
+            store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="idem-uncertain", work_key="w1", action_type="dispatch", request_payload={"sha": "a" * 40})
+            r1 = rehearse_snapshot_rollback(store, self.root / "backups" / "snap1.db", trusted_root=self.root)
+            self.assertEqual((r1.integrity_ok, r1.mutation_observed, r1.state_matches_pre_mutation, r1.restore_path, r1.pre_mutation_counts), (True, True, True, None, r1.restored_counts))
+            self.assertGreater(r1.post_mutation_counts["work_items"], r1.pre_mutation_counts["work_items"])
+            self.assertFalse(any(p.name.startswith(".rollback-rehearsal-") for p in (self.root / "backups").iterdir()))
+            for bad_kw in ({"mutate_fn": lambda _s: None}, {"restore_path": self.db_path}):
+                with self.assertRaises(StoreValidationError):
+                    rehearse_snapshot_rollback(store, self.root / "backups" / "snap-bad.db", **bad_kw)
+            restored_target = self.root / "restored" / "rollback.db"
+            def custom_mut(s: OperatorStore) -> None:
+                now[0] += 1.0
+                s.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="w1", state="failed", payload_metadata={"attempt": 2})
+                s.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="idem-uncertain", status="failed")
+            r2 = rehearse_snapshot_rollback(store, self.root / "backups" / "snap2.db", mutate_fn=custom_mut, restore_path=restored_target, trusted_root=self.root)
+            self.assertEqual((r2.restore_path, r2.schema_version, r2.integrity_ok, r2.state_matches_pre_mutation), (restored_target, SCHEMA_VERSION, True, True))
+            self.assertEqual(stat.S_IMODE(os.lstat(restored_target).st_mode), 0o600)
+        # Forward schema upgrade failure + rollback restores pre-upgrade state & uncertain intent recovery.
+        upgraded, rolled_back = self.root / "upgraded" / "operator.db", self.root / "rolled-back" / "operator.db"
+        restore_snapshot(self.root / "backups" / "snap2.db", upgraded, trusted_root=self.root)
+        raw = sqlite3.connect(str(upgraded))
+        raw.execute("UPDATE schema_meta SET schema_version = ?", (SCHEMA_VERSION + 1,))
+        raw.commit()
+        raw.close()
+        with self.assertRaises(StoreSchemaError):
+            OperatorStore(upgraded, trusted_root=self.root)
+        restore_snapshot(self.root / "backups" / "snap2.db", rolled_back, trusted_root=self.root)
+        with OperatorStore(rolled_back, clock=lambda: now[0], trusted_root=self.root) as recovered:
+            self.assertTrue(recovered.verify_integrity())
+            self.assertEqual(recovered.get_work_item("w1").state, "executing")
+            self.assertEqual([i.idempotency_key for i in recovered.list_uncertain_intents()], ["idem-uncertain"])
+            now[0] = 500.0
+            la_new = recovered.acquire_lease("repo/a", "owner-recovery", ttl_seconds=60.0)
+            recovered.settle_action_intent_fenced("repo/a", "owner-recovery", la_new.fencing_token, idempotency_key="idem-uncertain", status="reconciling")
+            done = recovered.settle_action_intent_fenced("repo/a", "owner-recovery", la_new.fencing_token, idempotency_key="idem-uncertain", status="succeeded")
+            self.assertEqual((done.status, done.settled_fencing_token, recovered.list_uncertain_intents()), ("succeeded", 2, ()))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,330 @@
+"""Retention, redacted projection/export, deletion, and rollback rehearsal for OperatorStore."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+import errno
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import tempfile
+from typing import Any
+import uuid
+
+from code_mower.operator_store import (
+    FORBIDDEN_METADATA_KEYS, SCHEMA_VERSION, LeaseRecord, OperatorStore, StoreSchemaError,
+    StoreSecurityError, StoreValidationError, _SECRET_RE, _SIDECARS, _anchor_fs_path,
+    _assert_private, _ensure_secure_parent, _fsync_dir, _open_nofollow, _req_num,
+    _req_str, _validate_ancestors,
+)
+
+PROJECTION_SCHEMA = "code_mower.operatorStoreProjection.v1"
+EXPORT_SCHEMA = "code_mower.operatorStoreExport.v1"
+TERMINAL_WORK_STATES = frozenset({"completed", "failed", "cancelled"})
+SETTLED_INTENT_STATUSES = frozenset({"succeeded", "failed"})
+UNCERTAIN_INTENT_STATUSES = frozenset({"pending", "reconciling"})
+_ALL_INTENT_STATUSES = ("pending", "reconciling", "succeeded", "failed")
+_ALL_LEASE_STATUSES = ("active", "in_renewal_gap", "expired", "released", "clock_skew")
+_FORBIDDEN_KEYS = FORBIDDEN_METADATA_KEYS | frozenset({"apikey", "auth", "bearer", "env", "environment", "file_content", "jwt", "passwd", "source", "source_code", "stderr", "stdout", "token"})
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(?:^|[_.-])(?:secret|secrets|password|passwd|credential|credentials|api[_-]?key|private[_-]?key|"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer|authorization|cookie|prompt|prompts|"
+    r"transcript|transcripts|raw[_-]?(?:provider[_-]?)?output|issue[_-]?body|source[_-]?code)(?:$|[_.-])"
+)
+_PERSONAL_PATH_RE = re.compile(r"(?:^|[\s'\"=(,])(?:/(?:Users|home)/[^\s'\"/]+(?:/[^\s'\"]*)?|[A-Za-z]:\\Users\\[^\s'\"\\]+(?:\\[^\s'\"]*)?)")
+
+
+@dataclass(frozen=True)
+class StoreDeletionResult:
+    lease_key: str
+    deleted_work_items: int
+    deleted_action_intents: int
+    observed_at: float
+    cutoff: float | None = None
+
+@dataclass(frozen=True)
+class RollbackRehearsalResult:
+    backup_path: Path
+    restore_path: Path | None
+    schema_version: int
+    integrity_ok: bool
+    mutation_observed: bool
+    state_matches_pre_mutation: bool
+    pre_mutation_counts: dict[str, int]
+    post_mutation_counts: dict[str, int]
+    restored_counts: dict[str, int]
+
+
+def _finite_float(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise StoreSchemaError(f"non-finite numeric column {name!r} in operator store")
+    return float(value)
+
+def _redact_str(value: str) -> str:
+    return "[REDACTED]" if (_SECRET_RE.search(value) or _PERSONAL_PATH_RE.search(value)) else value
+
+def redact_metadata(value: Any, *, depth: int = 0) -> Any:
+    """Recursively strip forbidden/secret keys and redact secret or personal-path values."""
+    if depth > 8:
+        return "[REDACTED_DEPTH]"
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise StoreSchemaError("non-finite float in stored metadata")
+        return value
+    if isinstance(value, str):
+        return _redact_str(value)
+    if isinstance(value, (list, tuple)):
+        return [redact_metadata(item, depth=depth + 1) for item in value]
+    if isinstance(value, Mapping):
+        return {k: redact_metadata(value[k], depth=depth + 1) for k in sorted(k for k in value if isinstance(k, str)) if k and k.lower() not in _FORBIDDEN_KEYS and not (_SENSITIVE_KEY_RE.search(k) or _SECRET_RE.search(k) or _PERSONAL_PATH_RE.search(k))}
+    return "[REDACTED_TYPE]"
+
+def _decode_redacted_json(raw: str | None, label: str) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise StoreSchemaError(f"corrupt JSON in {label}") from exc
+    if not isinstance(parsed, Mapping):
+        raise StoreSchemaError(f"expected JSON object in {label}")
+    return redact_metadata(parsed)
+
+@contextmanager
+def _read_tx(store: OperatorStore) -> Iterator[sqlite3.Connection]:
+    if not isinstance(store, OperatorStore):
+        raise StoreValidationError("store must be an OperatorStore")
+    conn = store._conn_or_raise()
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+def _build_projection_in_tx(conn: sqlite3.Connection, now: float, lease_key: str | None) -> dict[str, Any]:
+    row = conn.execute("SELECT schema_version FROM schema_meta WHERE id=1").fetchone()
+    if row is None or not isinstance(row[0], int) or row[0] != SCHEMA_VERSION:
+        raise StoreSchemaError("unsupported or missing schema_version")
+    where, params = (" WHERE lease_key=?", (lease_key,)) if lease_key is not None else ("", ())
+    lease_counts, leases = {s: 0 for s in _ALL_LEASE_STATUSES}, []
+    for r in conn.execute(f"SELECT lease_key, owner_id, fencing_token, acquired_at, renew_by, expires_at FROM operator_leases{where} ORDER BY lease_key ASC", params):
+        acq, ren, exp = _finite_float("acquired_at", r["acquired_at"]), _finite_float("renew_by", r["renew_by"]), _finite_float("expires_at", r["expires_at"])
+        if r["owner_id"] is not None and not (acq < ren < exp):
+            raise StoreSchemaError("invalid lease deadline chronology in operator store")
+        status = "released" if r["owner_id"] is None else ("clock_skew" if now < acq else ("active" if now < ren else ("in_renewal_gap" if now < exp else "expired")))
+        lease_counts[status] += 1
+        leases.append({"lease_key": _redact_str(str(r["lease_key"])), "owner_id": None if r["owner_id"] is None else _redact_str(str(r["owner_id"])), "fencing_token": int(r["fencing_token"]), "acquired_at": acq, "renew_by": ren, "expires_at": exp, "status": status})
+    wi_by_state: dict[str, int] = {}
+    wi_total = wi_terminal = 0
+    for r in conn.execute(f"SELECT state, COUNT(*) AS c FROM work_items{where} GROUP BY state ORDER BY state ASC", params):
+        raw_state, cnt = str(r["state"]), int(r["c"])
+        safe_state = _redact_str(raw_state)
+        wi_by_state[safe_state] = wi_by_state.get(safe_state, 0) + cnt
+        wi_total, wi_terminal = wi_total + cnt, wi_terminal + (cnt if raw_state in TERMINAL_WORK_STATES else 0)
+    ai_by_status = {s: 0 for s in _ALL_INTENT_STATUSES}
+    ai_total = ai_settled = ai_uncertain = 0
+    for r in conn.execute(f"SELECT status, COUNT(*) AS c FROM action_intents{where} GROUP BY status ORDER BY status ASC", params):
+        st_name, cnt = str(r["status"]), int(r["c"])
+        if st_name not in ai_by_status:
+            raise StoreSchemaError(f"unexpected action_intent status in store: {st_name!r}")
+        ai_by_status[st_name], ai_total = cnt, ai_total + cnt
+        ai_settled, ai_uncertain = ai_settled + (cnt if st_name in SETTLED_INTENT_STATUSES else 0), ai_uncertain + (cnt if st_name in UNCERTAIN_INTENT_STATUSES else 0)
+    return {
+        "schema": PROJECTION_SCHEMA, "schema_version": int(row[0]), "observed_at": now, "lease_key": None if lease_key is None else _redact_str(lease_key),
+        "leases": leases, "lease_counts": lease_counts,
+        "work_items": {"total": wi_total, "terminal": wi_terminal, "non_terminal": wi_total - wi_terminal, "by_state": wi_by_state},
+        "action_intents": {"total": ai_total, "settled": ai_settled, "uncertain": ai_uncertain, "by_status": ai_by_status},
+        "totals": {"leases": len(leases), "work_items": wi_total, "action_intents": ai_total, "rows": len(leases) + wi_total + ai_total},
+    }
+
+def build_operator_store_projection(store: OperatorStore, *, lease_key: str | None = None) -> dict[str, Any]:
+    """Build a deterministic, versioned metadata-only Board/Cloud summary projection."""
+    lkey = None if lease_key is None else _req_str("lease_key", lease_key)
+    with _read_tx(store) as conn:
+        return _build_projection_in_tx(conn, _req_num("now", store._clock()), lkey)
+
+def prune_terminal_records(store: OperatorStore, lease: LeaseRecord, *, older_than_seconds: float) -> StoreDeletionResult:
+    """Fenced retention prune of terminal work items and settled intents older than ``older_than_seconds``."""
+    if not isinstance(store, OperatorStore) or not isinstance(lease, LeaseRecord):
+        raise StoreValidationError("store must be an OperatorStore and lease must be a LeaseRecord")
+    age = _req_num("older_than_seconds", older_than_seconds, positive=False)
+    with store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token) as (conn, lkey, _token, ts):
+        cutoff = ts - age
+        if not math.isfinite(cutoff):
+            raise StoreValidationError("retention cutoff must be finite")
+        cur_ai = conn.execute("DELETE FROM action_intents WHERE lease_key=? AND status IN ('succeeded','failed') AND updated_at<? AND NOT EXISTS (SELECT 1 FROM work_items wi WHERE wi.lease_key=action_intents.lease_key AND wi.work_key=action_intents.work_key AND wi.state NOT IN ('completed','failed','cancelled'))", (lkey, cutoff))
+        cur_wi = conn.execute("DELETE FROM work_items WHERE lease_key=? AND state IN ('completed','failed','cancelled') AND updated_at<? AND NOT EXISTS (SELECT 1 FROM action_intents ai WHERE ai.lease_key=work_items.lease_key AND ai.work_key=work_items.work_key AND ai.status IN ('pending','reconciling'))", (lkey, cutoff))
+        return StoreDeletionResult(lkey, cur_wi.rowcount, cur_ai.rowcount, ts, cutoff=cutoff)
+
+def purge_lease_scope(store: OperatorStore, lease: LeaseRecord) -> StoreDeletionResult:
+    """Fenced deletion of all work items and action intents belonging strictly to ``lease.lease_key``."""
+    if not isinstance(store, OperatorStore) or not isinstance(lease, LeaseRecord):
+        raise StoreValidationError("store must be an OperatorStore and lease must be a LeaseRecord")
+    with store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token) as (conn, lkey, _token, ts):
+        ai_n = conn.execute("DELETE FROM action_intents WHERE lease_key=?", (lkey,)).rowcount
+        wi_n = conn.execute("DELETE FROM work_items WHERE lease_key=?", (lkey,)).rowcount
+        return StoreDeletionResult(lkey, wi_n, ai_n, ts)
+
+def _assert_not_protected(path: Path, forbidden_bases: tuple[Path, ...], label: str) -> None:
+    protected = tuple(p for base in forbidden_bases for p in (base, *(Path(f"{base}{s}") for s in _SIDECARS)))
+    resolved = path.resolve()
+    if any(resolved == p.resolve() for p in protected) or (path.exists() and any(p.exists() and os.path.samefile(path, p) for p in protected)):
+        raise StoreValidationError(f"{label} must differ from active store, source, and sidecar paths")
+
+def _check_dest(dest_path: Path, *, forbidden_bases: tuple[Path, ...], trusted_root: Path | None, label: str) -> None:
+    _validate_ancestors(dest_path.parent, trusted_root)
+    try:
+        _assert_private(os.lstat(dest_path), dest_path)
+    except FileNotFoundError:
+        pass
+    _assert_not_protected(dest_path, forbidden_bases, label)
+    for s in _SIDECARS:
+        sidecar = Path(f"{dest_path}{s}")
+        try:
+            _assert_private(os.lstat(sidecar), sidecar)
+        except FileNotFoundError:
+            continue
+        raise StoreValidationError(f"refusing to overwrite destination with sidecar: {sidecar}")
+
+def _write_all(fd: int, data: bytes) -> None:
+    view, written = memoryview(data), 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+
+def _atomic_write_private(dest_path: Path, created_dirs: tuple[Path, ...], writer: Callable[[int], None]) -> Path:
+    tmp_path = dest_path.parent / f".{dest_path.name}.{uuid.uuid4().hex}.tmp"
+    fd = _open_nofollow(tmp_path, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+    try:
+        try:
+            writer(fd)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, dest_path)
+        dirs = [dest_path.parent] + [d.parent for d in reversed(created_dirs)]
+        for d in dict.fromkeys(dirs):
+            _fsync_dir(d)
+        return dest_path
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+def export_redacted_metadata(store: OperatorStore, dest_path: str | Path, *, lease_key: str | None = None, trusted_root: str | Path | None = None) -> Path:
+    """Atomically export deterministic redacted metadata-only JSON with 0o600 permissions."""
+    lkey = None if lease_key is None else _req_str("lease_key", lease_key)
+    dest, root = _anchor_fs_path(dest_path, "export destination"), (None if trusted_root is None else _anchor_fs_path(trusted_root, "trusted_root"))
+    where, params = (" WHERE lease_key=?", (lkey,)) if lkey is not None else ("", ())
+    with _read_tx(store) as conn:
+        projection = _build_projection_in_tx(conn, _req_num("now", store._clock()), lkey)
+        work_items = [{"work_key": _redact_str(str(r["work_key"])), "lease_key": _redact_str(str(r["lease_key"])), "state": _redact_str(str(r["state"])), "fencing_token": int(r["fencing_token"]), "updated_at": _finite_float("updated_at", r["updated_at"]), "payload_metadata": _decode_redacted_json(r["payload_metadata_json"], "payload_metadata_json")} for r in conn.execute(f"SELECT * FROM work_items{where} ORDER BY work_key ASC", params)]
+        action_intents = [{"idempotency_key": _redact_str(str(r["idempotency_key"])), "lease_key": _redact_str(str(r["lease_key"])), "work_key": _redact_str(str(r["work_key"])), "action_type": _redact_str(str(r["action_type"])), "request_digest": _redact_str(str(r["request_digest"])), "status": _redact_str(str(r["status"])), "fencing_token": int(r["fencing_token"]), "settled_fencing_token": None if r["settled_fencing_token"] is None else int(r["settled_fencing_token"]), "created_at": _finite_float("created_at", r["created_at"]), "updated_at": _finite_float("updated_at", r["updated_at"]), "outcome_metadata": _decode_redacted_json(r["outcome_metadata_json"], "outcome_metadata_json")} for r in conn.execute(f"SELECT * FROM action_intents{where} ORDER BY idempotency_key ASC", params)]
+    _check_dest(dest, forbidden_bases=(store.path,), trusted_root=root, label="export destination")
+    encoded = (json.dumps({"schema": EXPORT_SCHEMA, "projection": projection, "work_items": work_items, "action_intents": action_intents}, allow_nan=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return _atomic_write_private(dest, _ensure_secure_parent(dest.parent, root), lambda fd: _write_all(fd, encoded))
+
+def restore_snapshot(backup_path: str | Path, dest_path: str | Path, *, active_store: OperatorStore | None = None, trusted_root: str | Path | None = None) -> Path:
+    """Atomically restore a verified 0o600 SQLite snapshot to ``dest_path`` with directory fsyncs."""
+    src, dest = _anchor_fs_path(backup_path, "backup_path"), _anchor_fs_path(dest_path, "restore destination")
+    root = None if trusted_root is None else _anchor_fs_path(trusted_root, "trusted_root")
+    if active_store is not None and not isinstance(active_store, OperatorStore):
+        raise StoreValidationError("active_store must be an OperatorStore")
+    _validate_ancestors(src.parent, root)
+    st_p = os.lstat(src.parent)
+    _assert_private(st_p, src.parent, directory=True)
+    if stat.S_IMODE(st_p.st_mode) & 0o077:
+        raise StoreSecurityError(f"snapshot parent must be private (0700): {src.parent}")
+    _assert_private(os.lstat(src), src)
+    if active_store is not None:
+        _assert_not_protected(src, (active_store.path,), "backup_path")
+    try:
+        src_fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise StoreSecurityError(f"refusing symlinked snapshot source: {src}") from exc
+        raise
+    def _copy(dst_fd: int) -> None:
+        while chunk := os.read(src_fd, 65536):
+            _write_all(dst_fd, chunk)
+    try:
+        st_open = os.fstat(src_fd)
+        _assert_private(st_open, src)
+        if stat.S_IMODE(st_open.st_mode) & 0o077:
+            raise StoreSecurityError(f"snapshot source must be private (0600): {src}")
+        _check_dest(dest, forbidden_bases=((src,) if active_store is None else (src, active_store.path)), trusted_root=root, label="restore destination")
+        return _atomic_write_private(dest, _ensure_secure_parent(dest.parent, root), _copy)
+    finally:
+        os.close(src_fd)
+
+def _capture_state(store: OperatorStore) -> dict[str, Any]:
+    with _read_tx(store) as conn:
+        ver_row = conn.execute("SELECT schema_version FROM schema_meta WHERE id=1").fetchone()
+        if ver_row is None or not isinstance(ver_row[0], int):
+            raise StoreSchemaError("missing schema_version")
+        return {
+            "schema_version": int(ver_row[0]),
+            "leases": [tuple(r) for r in conn.execute("SELECT lease_key, owner_id, fencing_token, acquired_at, renew_by, expires_at FROM operator_leases ORDER BY lease_key ASC")],
+            "work_items": [tuple(r) for r in conn.execute("SELECT work_key, lease_key, state, payload_metadata_json, fencing_token, updated_at FROM work_items ORDER BY work_key ASC")],
+            "action_intents": [tuple(r) for r in conn.execute("SELECT idempotency_key, lease_key, work_key, action_type, request_digest, status, fencing_token, settled_fencing_token, outcome_metadata_json, created_at, updated_at FROM action_intents ORDER BY idempotency_key ASC")],
+        }
+
+def _default_rehearsal_mutate(store: OperatorStore) -> None:
+    suffix = uuid.uuid4().hex[:12]
+    lkey = f"__rehearsal__/{suffix}"
+    lease = store.acquire_lease(lkey, "rollback-rehearsal", ttl_seconds=60.0)
+    store.upsert_work_item_fenced(lkey, lease.owner_id, lease.fencing_token, work_key=f"__rehearsal__/work/{suffix}", state="observed", payload_metadata={"rehearsal": True})
+    store.release_lease(lkey, lease.owner_id, lease.fencing_token)
+
+def rehearse_snapshot_rollback(
+    store: OperatorStore, backup_path: str | Path, *, mutate_fn: Callable[[OperatorStore], None] | None = None,
+    restore_path: str | Path | None = None, trusted_root: str | Path | None = None,
+) -> RollbackRehearsalResult:
+    """Rehearse backup_snapshot -> post-backup mutation -> isolated restore -> integrity + state equality."""
+    if not isinstance(store, OperatorStore) or (mutate_fn is not None and not callable(mutate_fn)):
+        raise StoreValidationError("store must be an OperatorStore and mutate_fn callable if provided")
+    backup_dest, root = _anchor_fs_path(backup_path, "backup_path"), (None if trusted_root is None else _anchor_fs_path(trusted_root, "trusted_root"))
+    target = None if restore_path is None else _anchor_fs_path(restore_path, "restore_path")
+    if target is not None:
+        _check_dest(target, forbidden_bases=(store.path, backup_dest), trusted_root=root, label="restore destination")
+    pre_state = _capture_state(store)
+    snap = store.backup_snapshot(backup_dest, trusted_root=root)
+    (mutate_fn or _default_rehearsal_mutate)(store)
+    post_state = _capture_state(store)
+    if post_state == pre_state:
+        raise StoreValidationError("rehearsal mutation did not alter store state")
+    ephemeral_dir: Path | None = None
+    if target is None:
+        ephemeral_dir = Path(tempfile.mkdtemp(prefix=".rollback-rehearsal-", dir=str(snap.parent)))
+        os.chmod(ephemeral_dir, 0o700)
+        target = ephemeral_dir / "restored.db"
+    try:
+        restored_file = restore_snapshot(snap, target, active_store=store, trusted_root=root)
+        with OperatorStore(restored_file, clock=store._clock, trusted_root=root) as restored:
+            integrity_ok, restored_state = restored.verify_integrity(), _capture_state(restored)
+        if restored_state != pre_state:
+            raise StoreSchemaError("restored snapshot state diverged from pre-mutation snapshot")
+        return RollbackRehearsalResult(
+            backup_path=snap, restore_path=None if ephemeral_dir is not None else restored_file,
+            schema_version=restored_state["schema_version"], integrity_ok=integrity_ok, mutation_observed=True, state_matches_pre_mutation=True,
+            pre_mutation_counts={k: len(pre_state[k]) for k in ("leases", "work_items", "action_intents")},
+            post_mutation_counts={k: len(post_state[k]) for k in ("leases", "work_items", "action_intents")},
+            restored_counts={k: len(restored_state[k]) for k in ("leases", "work_items", "action_intents")},
+        )
+    finally:
+        if ephemeral_dir is not None:
+            shutil.rmtree(ephemeral_dir, ignore_errors=True)
