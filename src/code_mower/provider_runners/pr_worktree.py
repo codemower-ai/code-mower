@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import shutil
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Sequence
 
 from .git import local_head_sha, run_git
+
+_SHA40_RE = re.compile(r"[0-9a-fA-F]{40}")
 
 
 class FetchedHeadMismatch(RuntimeError):
@@ -34,47 +38,157 @@ def run_git_text(
     return run_git(repo_path, args, timeout=timeout).stdout
 
 
-def fetch_base_ref(repo_path: Path, base_ref: str, *, remote: str = "origin") -> None:
-    """Refresh ``base_ref`` from ``remote`` for provider review diffs."""
+def _base_ref_target(base_ref: str, *, remote: str = "origin") -> tuple[str | None, str, str, bool]:
+    """Map ``base_ref`` to ``(remote_branch, local_ref, fetch_refspec, temporary)``."""
 
-    if "/" in base_ref and base_ref.startswith(f"{remote}/"):
-        remote_branch = base_ref[len(f"{remote}/") :]
-        run_git(repo_path, ["fetch", remote, remote_branch])
-        return
-    run_git(repo_path, ["fetch", remote, base_ref])
-
-
-def fetch_base_ref_sha(repo_path: Path, base_ref: str, *, remote: str = "origin") -> str:
-    """Fetch ``base_ref`` and return the resolved commit SHA.
-
-    Common branch forms are fetched into their remote-tracking refs. Less common
-    refs are fetched into a temporary namespace and deleted after resolution so
-    callers can build stable diff ranges without leaving repo-local residue.
-    """
-
-    temporary_ref = False
+    remote_tracking_prefix = f"refs/remotes/{remote}/"
+    if base_ref.startswith(remote_tracking_prefix):
+        remote_branch = base_ref[len(remote_tracking_prefix) :]
+        return remote_branch, base_ref, f"+{remote_branch}:{base_ref}", False
     if base_ref.startswith(f"{remote}/"):
         remote_branch = base_ref[len(f"{remote}/") :]
         local_ref = f"refs/remotes/{remote}/{remote_branch}"
-        fetch_refspec = f"+{remote_branch}:{local_ref}"
-    elif base_ref.startswith("refs/heads/"):
+        return remote_branch, local_ref, f"+{remote_branch}:{local_ref}", False
+    if base_ref.startswith("refs/heads/"):
         remote_branch = base_ref[len("refs/heads/") :]
         local_ref = f"refs/remotes/{remote}/{remote_branch}"
-        fetch_refspec = f"+{base_ref}:{local_ref}"
-    elif "/" not in base_ref:
+        return remote_branch, local_ref, f"+{base_ref}:{local_ref}", False
+    if "/" not in base_ref:
         local_ref = f"refs/remotes/{remote}/{base_ref}"
-        fetch_refspec = f"+{base_ref}:{local_ref}"
-    else:
-        local_ref = f"refs/code-mower/base/{os.getpid()}-{secrets.token_hex(8)}"
-        fetch_refspec = f"+{base_ref}:{local_ref}"
-        temporary_ref = True
+        return base_ref, local_ref, f"+{base_ref}:{local_ref}", False
+    local_ref = f"refs/code-mower/base/{os.getpid()}-{secrets.token_hex(8)}"
+    fetch_refspec = f"+{base_ref}:{local_ref}"
+    return None, local_ref, fetch_refspec, True
 
+
+def _local_base_ref_matching_sha(
+    repo_path: Path,
+    remote_branch: str | None,
+    local_ref: str,
+    expected_base_sha: str | None,
+    expected_base_ref: str | None,
+    *,
+    revalidate_base_sha: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Return local commit SHA when ``local_ref`` already resolves to ``expected_base_sha``."""
+
+    if not isinstance(expected_base_sha, str) or remote_branch in (None, "", "HEAD"):
+        return None
+    normalized = expected_base_sha.strip()
+    if not _SHA40_RE.fullmatch(normalized):
+        return None
+    if expected_base_ref is not None and (
+        not isinstance(expected_base_ref, str) or remote_branch != expected_base_ref.strip()
+    ):
+        return None
+    completed = run_git(repo_path, ["rev-parse", "--verify", f"{local_ref}^{{commit}}"], check=False)
+    if completed.returncode != 0:
+        return None
+    resolved = completed.stdout.strip()
+    if resolved.lower() != normalized.lower():
+        return None
+    if revalidate_base_sha is not None:
+        try:
+            fresh_sha = revalidate_base_sha()
+        except Exception:  # noqa: BLE001 - revalidation failure must fall back to git fetch.
+            return None
+        if (
+            not isinstance(fresh_sha, str)
+            or not _SHA40_RE.fullmatch(fresh_sha.strip())
+            or fresh_sha.strip().lower() != resolved.lower()
+        ):
+            return None
+    return resolved
+
+
+def fetch_base_ref(
+    repo_path: Path,
+    base_ref: str,
+    *,
+    remote: str = "origin",
+    expected_base_sha: str | None = None,
+    expected_base_ref: str | None = None,
+    revalidate_base_sha: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Refresh ``base_ref`` from ``remote`` unless local tracking ref already matches.
+
+    Only explicit remote-tracking refs (``<remote>/<branch>`` or
+    ``refs/remotes/<remote>/<branch>``) are eligible for the skip-fetch fast path
+    so bare local branches and ``refs/heads/*`` preserve their existing resolution
+    semantics. Returns the validated immutable commit SHA when the remote fetch
+    is skipped so callers can pin it directly without re-reading a mutable ref.
+    """
+
+    remote_tracking_prefix = f"refs/remotes/{remote}/"
+    is_explicit_remote_tracking = base_ref.startswith(
+        (f"{remote}/", remote_tracking_prefix)
+    )
+    if is_explicit_remote_tracking:
+        remote_branch, local_ref, _refspec, temporary_ref = _base_ref_target(
+            base_ref, remote=remote
+        )
+        if not temporary_ref:
+            matched = _local_base_ref_matching_sha(
+                repo_path,
+                remote_branch,
+                local_ref,
+                expected_base_sha,
+                expected_base_ref,
+                revalidate_base_sha=revalidate_base_sha,
+            )
+            if matched is not None:
+                return matched
+    if base_ref.startswith(remote_tracking_prefix):
+        branch_name = base_ref[len(remote_tracking_prefix) :]
+        refspec = "HEAD" if branch_name == "HEAD" else f"+refs/heads/{branch_name}:{base_ref}"
+        run_git(repo_path, ["fetch", remote, refspec])
+        return None
+    if "/" in base_ref and base_ref.startswith(f"{remote}/"):
+        branch_name = base_ref[len(f"{remote}/") :]
+        refspec = (
+            "HEAD"
+            if branch_name == "HEAD"
+            else f"+refs/heads/{branch_name}:refs/remotes/{remote}/{branch_name}"
+        )
+        run_git(repo_path, ["fetch", remote, refspec])
+        return None
+    run_git(repo_path, ["fetch", remote, base_ref])
+    return None
+
+
+def fetch_base_ref_sha(
+    repo_path: Path,
+    base_ref: str,
+    *,
+    remote: str = "origin",
+    expected_base_sha: str | None = None,
+    expected_base_ref: str | None = None,
+    revalidate_base_sha: Callable[[], str | None] | None = None,
+) -> str:
+    """Fetch ``base_ref`` and return the resolved commit SHA.
+
+    Skips remote ``git fetch`` when ``expected_base_sha`` matches the local
+    remote-tracking ref commit (and ``expected_base_ref`` / live
+    ``revalidate_base_sha`` if provided).
+    """
+
+    remote_branch, local_ref, fetch_refspec, temporary_ref = _base_ref_target(
+        base_ref, remote=remote
+    )
+    if not temporary_ref:
+        matched = _local_base_ref_matching_sha(
+            repo_path,
+            remote_branch,
+            local_ref,
+            expected_base_sha,
+            expected_base_ref,
+            revalidate_base_sha=revalidate_base_sha,
+        )
+        if matched is not None:
+            return matched
     try:
         run_git(repo_path, ["fetch", remote, fetch_refspec])
-        return run_git_text(
-            repo_path,
-            ["rev-parse", "--verify", f"{local_ref}^{{commit}}"],
-        ).strip()
+        return run_git_text(repo_path, ["rev-parse", "--verify", f"{local_ref}^{{commit}}"]).strip()
     finally:
         if temporary_ref:
             run_git(repo_path, ["update-ref", "-d", local_ref], check=False)

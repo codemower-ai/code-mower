@@ -25,6 +25,7 @@ from .github_auth import (
 )
 from .github_pr import (
     edit_pr_comment,
+    fetch_branch_head_sha,
     fetch_issue_comments,
     fetch_pull_request,
     fetch_pull_request_diff,
@@ -70,6 +71,7 @@ from .workspace import (
 )
 
 __all__ = [
+    "fetch_branch_head_sha",
     "fetch_pull_request",
     "fetch_pull_request_diff",
     "fetch_pull_request_files",

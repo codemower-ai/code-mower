@@ -23,7 +23,7 @@ import urllib.error
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from code_mower import context_audit, context_delivery, context_review
 from code_mower.review_authority import AuthorityRequest as ReviewAuthorityRequest
@@ -44,6 +44,7 @@ if __package__ in {None, "", "tools"}:
             bind_actions_run_comment_id,
             clip_text as _clip_text,
             edit_pr_comment,
+            fetch_branch_head_sha,
             fetch_issue_comments,
             fetch_pull_request,
             fetch_base_ref_sha as _shared_fetch_base_ref_sha,
@@ -87,6 +88,7 @@ if __package__ in {None, "", "tools"}:
             bind_actions_run_comment_id,
             clip_text as _clip_text,
             edit_pr_comment,
+            fetch_branch_head_sha,
             fetch_issue_comments,
             fetch_pull_request,
             fetch_base_ref_sha as _shared_fetch_base_ref_sha,
@@ -125,6 +127,7 @@ else:  # pragma: no cover - exercised after package extraction.
         bind_actions_run_comment_id,
         clip_text as _clip_text,
         edit_pr_comment,
+        fetch_branch_head_sha,
         fetch_issue_comments,
         fetch_base_ref_sha as _shared_fetch_base_ref_sha,
         fetch_pull_request,
@@ -814,8 +817,21 @@ def _run_git(local_repo: Path, args: List[str], *, timeout: int = 60) -> str:
     return _shared_run_git_text(local_repo, args, timeout=timeout)
 
 
-def _fetch_base_sha_for_diff(local_repo: Path, base_ref: str) -> str:
-    return _shared_fetch_base_ref_sha(local_repo, base_ref)
+def _fetch_base_sha_for_diff(
+    local_repo: Path,
+    base_ref: str,
+    *,
+    expected_base_sha: str | None = None,
+    expected_base_ref: str | None = None,
+    revalidate_base_sha: Callable[[], str | None] | None = None,
+) -> str:
+    return _shared_fetch_base_ref_sha(
+        local_repo,
+        base_ref,
+        expected_base_sha=expected_base_sha,
+        expected_base_ref=expected_base_ref,
+        revalidate_base_sha=revalidate_base_sha,
+    )
 
 
 def _fetch_pr_head_sha_for_diff(
@@ -953,6 +969,10 @@ def _build_diff_context(
     max_diff_bytes: int,
     expected_head_sha: str,
     max_diff_hard_limit_bytes: Optional[int] = None,
+    *,
+    expected_base_sha: str | None = None,
+    expected_base_ref: str | None = None,
+    revalidate_base_sha: Callable[[], str | None] | None = None,
 ) -> DiffContext:
     if max_diff_bytes <= 0:
         raise ValueError("max_diff_bytes must be greater than zero")
@@ -968,7 +988,13 @@ def _build_diff_context(
             "max_diff_hard_limit_bytes must be greater than or equal to max_diff_bytes"
         )
 
-    fetched_base_ref = _fetch_base_sha_for_diff(local_repo, base_ref)
+    fetched_base_ref = _fetch_base_sha_for_diff(
+        local_repo,
+        base_ref,
+        expected_base_sha=expected_base_sha,
+        expected_base_ref=expected_base_ref,
+        revalidate_base_sha=revalidate_base_sha,
+    )
     fetched_head_ref = _fetch_pr_head_sha_for_diff(
         local_repo,
         pr_number,
@@ -1412,6 +1438,8 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         flush=True,
     )
 
+    pr_base = pr_meta.get("base") if isinstance(pr_meta.get("base"), dict) else {}
+    pr_base_ref = pr_base.get("ref") or ""
     try:
         diff_context = _build_diff_context(
             local_repo,
@@ -1420,6 +1448,13 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             config.max_diff_bytes,
             head_sha_start,
             config.max_diff_hard_limit_bytes,
+            expected_base_sha=pr_base.get("sha"),
+            expected_base_ref=pr_base_ref,
+            revalidate_base_sha=(
+                (lambda: fetch_branch_head_sha(repo, pr_base_ref, token=config.github_token))
+                if isinstance(pr_base_ref, str) and pr_base_ref.strip()
+                else None
+            ),
         )
     except FetchedHeadMismatch as exc:
         # The base was fetched before the head mismatch was detected, so the

@@ -35,7 +35,7 @@ import time
 import urllib.error
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
@@ -49,6 +49,7 @@ if __package__ in {None, ""}:
         build_allowlisted_child_env,
         clip_text,
         fetch_base_ref_sha,
+        fetch_branch_head_sha,
     fetch_pr_head_sha_unless_local_matches,
     fetch_pull_request,
         format_audit_comment_header,
@@ -76,6 +77,7 @@ elif __package__ == "tools":  # pragma: no cover - direct helper execution
         build_allowlisted_child_env,
         clip_text,
         fetch_base_ref_sha,
+        fetch_branch_head_sha,
     fetch_pr_head_sha_unless_local_matches,
     fetch_pull_request,
         format_audit_comment_header,
@@ -103,6 +105,7 @@ else:  # pragma: no cover - exercised after package extraction
         build_allowlisted_child_env,
         clip_text,
         fetch_base_ref_sha,
+        fetch_branch_head_sha,
     fetch_pr_head_sha_unless_local_matches,
     fetch_pull_request,
         format_audit_comment_header,
@@ -469,11 +472,24 @@ def _run_git_limited(
     return text, result.stdout_bytes, result.stdout_truncated
 
 
-def _resolve_base_ref(repo_path: Path, base_ref: str) -> str:
+def _resolve_base_ref(
+    repo_path: Path,
+    base_ref: str,
+    *,
+    expected_base_sha: str | None = None,
+    expected_base_ref: str | None = None,
+    revalidate_base_sha: Callable[[], str | None] | None = None,
+) -> str:
     """Resolve the current base SHA, fetching when a remote is configured."""
 
     try:
-        return fetch_base_ref_sha(repo_path, base_ref)
+        return fetch_base_ref_sha(
+            repo_path,
+            base_ref,
+            expected_base_sha=expected_base_sha,
+            expected_base_ref=expected_base_ref,
+            revalidate_base_sha=revalidate_base_sha,
+        )
     except (subprocess.CalledProcessError, OSError):
         # If no remote is configured, fall back to a purely local ref so the
         # wrapper still works in checked-out test fixtures and offline repos.
@@ -1203,7 +1219,19 @@ def _do_audit_pr(config: AuditConfig) -> AuditResult:
     )
     head_sha_start = verify["local_head_sha"]
 
-    fetched_base = _resolve_base_ref(repo_path, config.base_ref)
+    pr_base = pr_meta.get("base") if isinstance(pr_meta.get("base"), dict) else {}
+    pr_base_ref = pr_base.get("ref") or ""
+    fetched_base = _resolve_base_ref(
+        repo_path,
+        config.base_ref,
+        expected_base_sha=pr_base.get("sha"),
+        expected_base_ref=pr_base_ref,
+        revalidate_base_sha=(
+            (lambda: fetch_branch_head_sha(config.repo, pr_base_ref, token=config.github_token))
+            if isinstance(pr_base_ref, str) and pr_base_ref.strip()
+            else None
+        ),
+    )
     from .provider_runners.github_pr import fetch_issue_comments
     from .provider_runners.lineage import acquire
     from .audit_labeler_lib import lineage_snapshot
