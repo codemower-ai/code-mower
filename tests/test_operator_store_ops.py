@@ -129,7 +129,13 @@ class OperatorStoreOpsTests(unittest.TestCase):
             store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="i1", work_key="w1", action_type="comment")
             store.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="i1", status="succeeded", outcome_metadata={"remote_id": "r1"})
             mac_home = "/" + "Users/example"
-            dirty = {"pr": 7, "diff": "@@ secret @@", "source_code": "x=1", "my_api_key": "k", secret_key: "v", "note": f"Bearer {secret_tok}", "home": f"{mac_home}/repo/a.py", "linux": "/home/example/a.py", "win": r"C:\Users\bob\k.txt"}
+            file_uri_mac, file_uri_host, file_uri_win = f"file://{mac_home}/repo", f"file://localhost{mac_home}/k", "file:///C:/" + "Users/bob/a.py"
+            dirty = {
+                "pr": 7, "diff": "@@ secret @@", "source_code": "x=1", "my_api_key": "k", secret_key: "v",
+                file_uri_mac: "strip-key", "file:///home/example/k": "strip-linux-key",
+                "note": f"Bearer {secret_tok}", "home": f"{mac_home}/repo/a.py", "linux": "/home/example/a.py",
+                "win": r"C:\Users\bob\k.txt", "uri_mac": file_uri_host, "uri_home": "file:///home/example/p", "uri_win": file_uri_win,
+            }
             conn = store._conn_or_raise()
             conn.execute("UPDATE work_items SET payload_metadata_json=? WHERE work_key='w1'", (json.dumps(dirty),))
             conn.execute("UPDATE action_intents SET outcome_metadata_json=? WHERE idempotency_key='i1'", (json.dumps({"remote_id": "r1", "raw_output": secret_tok}),))
@@ -145,11 +151,11 @@ class OperatorStoreOpsTests(unittest.TestCase):
             self.assertEqual({str(c.args[0]) for c in m_open.call_args_list} & live_paths, set())
             self.assertEqual(events, ["fsync_file", "replace", ("fsync_dir", self.root / "exports" / "nested"), ("fsync_dir", self.root / "exports"), ("fsync_dir", self.root)])
             raw_text = out.read_text(encoding="utf-8")
-            for leaked in (secret_tok, secret_key, "@@ secret @@", "source_code", "my_api_key", "raw_output", mac_home, "/home/example", r"C:\Users\bob"):
+            for leaked in (secret_tok, secret_key, "@@ secret @@", "source_code", "my_api_key", "raw_output", mac_home, "/home/example", r"C:\Users\bob", "strip-key", "strip-linux-key", file_uri_win):
                 self.assertNotIn(leaked, raw_text)
             parsed = json.loads(raw_text)
             self.assertEqual((parsed["schema"], parsed["projection"]["schema"]), (EXPORT_SCHEMA, PROJECTION_SCHEMA))
-            self.assertEqual(parsed["work_items"][0]["payload_metadata"], {"home": "[REDACTED]", "linux": "[REDACTED]", "note": "[REDACTED]", "pr": 7, "win": "[REDACTED]"})
+            self.assertEqual(parsed["work_items"][0]["payload_metadata"], {"home": "[REDACTED]", "linux": "[REDACTED]", "note": "[REDACTED]", "pr": 7, "uri_home": "[REDACTED]", "uri_mac": "[REDACTED]", "uri_win": "[REDACTED]", "win": "[REDACTED]"})
             self.assertEqual(parsed["action_intents"][0]["outcome_metadata"], {"remote_id": "r1"})
             self.assertEqual(redact_metadata({"prompt": "x", "nested": [{"token": "y", "ok": 1}]}), {"nested": [{"ok": 1}]})
             for bad_dest in (self.db_path, *(Path(f"{self.db_path}{s}") for s in ("-wal", "-shm", "-journal"))):
@@ -201,6 +207,17 @@ class OperatorStoreOpsTests(unittest.TestCase):
             self.assertEqual((r2.restore_path, r2.schema_version, r2.integrity_ok, r2.mutation_observed, r2.state_matches_pre_mutation), (restored_target, SCHEMA_VERSION, True, True, True))
             self.assertEqual(stat.S_IMODE(os.lstat(restored_target).st_mode), 0o600)
             self.assertEqual(store.get_work_item("w1").state, "executing")  # Live store untouched by custom_mut.
+            # Failed mutate_fn after committing on isolated rehearsal DB must NEVER overwrite existing restore_path.
+            before_bytes = restored_target.read_bytes()
+            def failing_mut(isolated: OperatorStore) -> None:
+                now[0] += 1.0
+                isolated.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="w1", state="cancelled", payload_metadata={"boom": True})
+                raise RuntimeError("rehearsal abort")
+            with self.assertRaises(RuntimeError):
+                rehearse_snapshot_rollback(store, self.root / "backups" / "snap-fail.db", mutate_fn=failing_mut, restore_path=restored_target, trusted_root=self.root)
+            self.assertEqual(restored_target.read_bytes(), before_bytes)
+            with OperatorStore(restored_target, clock=lambda: now[0], trusted_root=self.root) as intact:
+                self.assertEqual(intact.get_work_item("w1").state, "executing")
             # Baseline captured directly from completed snapshot (no TOCTOU if store changes before backup_snapshot completes).
             orig_backup = store.backup_snapshot
             def racing_backup(dest, *, trusted_root=None):

@@ -38,7 +38,13 @@ _SENSITIVE_KEY_RE = re.compile(
     r"access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer|authorization|cookie|prompt|prompts|"
     r"transcript|transcripts|raw[_-]?(?:provider[_-]?)?output|issue[_-]?body|source[_-]?code)(?:$|[_.-])"
 )
-_PERSONAL_PATH_RE = re.compile(r"(?:^|[\s'\"=(,])(?:/(?:Users|home)/[^\s'\"/]+(?:/[^\s'\"]*)?|[A-Za-z]:\\Users\\[^\s'\"\\]+(?:\\[^\s'\"]*)?)")
+_PERSONAL_PATH_RE = re.compile(
+    r"(?i)(?:^|[\s'\"=(,])(?:"
+    r"file://(?:[^/\s'\"\\]*)?/(?:(?:Users|home)/[^\s'\"/]+(?:/[^\s'\"]*)?|[A-Za-z](?::|%3a)[/\\]Users[/\\][^\s'\"/\\]+(?:[/\\][^\s'\"]*)?)"
+    r"|/(?:Users|home)/[^\s'\"/]+(?:/[^\s'\"]*)?"
+    r"|[A-Za-z]:[/\\]Users[/\\][^\s'\"/\\]+(?:[/\\][^\s'\"]*)?"
+    r")"
+)
 
 
 @dataclass(frozen=True)
@@ -351,29 +357,32 @@ def rehearse_snapshot_rollback(
     pre_state = _verify_sqlite_file(snap, capture=True)
     if pre_state is None:
         raise StoreSchemaError("failed to capture snapshot baseline state")
-    ephemeral_dir: Path | None = None
-    if target is None:
-        ephemeral_dir = Path(tempfile.mkdtemp(prefix=".rollback-rehearsal-", dir=str(snap.parent)))
-        os.chmod(ephemeral_dir, 0o700)
-        target = ephemeral_dir / "restored.db"
+    ephemeral_dir = Path(tempfile.mkdtemp(prefix=".rollback-rehearsal-", dir=str(snap.parent)))
+    os.chmod(ephemeral_dir, 0o700)
+    rehearsal_db = ephemeral_dir / "rehearsal.db"
     try:
-        staged = restore_snapshot(snap, target, active_store=store, trusted_root=root)
+        staged = restore_snapshot(snap, rehearsal_db, active_store=store, trusted_root=root)
         with OperatorStore(staged, clock=store._clock, trusted_root=root) as isolated:
             (mutate_fn or _default_rehearsal_mutate)(isolated)
             post_state = _capture_state(isolated)
             isolated._conn_or_raise().execute("PRAGMA wal_checkpoint(TRUNCATE)")
         mutation_observed = post_state != pre_state
-        restored_file = restore_snapshot(snap, target, active_store=store, trusted_root=root)
-        restored_state = _verify_sqlite_file(restored_file, capture=True)
+        rolled = restore_snapshot(snap, rehearsal_db, active_store=store, trusted_root=root)
+        restored_state = _verify_sqlite_file(rolled, capture=True)
         if restored_state is None or restored_state != pre_state:
             raise StoreSchemaError("restored snapshot state diverged from pre-mutation snapshot")
+        published: Path | None = None
+        if target is not None:
+            published = restore_snapshot(snap, target, active_store=store, trusted_root=root)
+            pub_state = _verify_sqlite_file(published, capture=True)
+            if pub_state is None or pub_state != pre_state:
+                raise StoreSchemaError("published restore_path diverged from verified snapshot")
         return RollbackRehearsalResult(
-            backup_path=snap, restore_path=None if ephemeral_dir is not None else restored_file,
+            backup_path=snap, restore_path=published,
             schema_version=restored_state["schema_version"], integrity_ok=True, mutation_observed=mutation_observed, state_matches_pre_mutation=True,
             pre_mutation_counts={k: len(pre_state[k]) for k in ("leases", "work_items", "action_intents")},
             post_mutation_counts={k: len(post_state[k]) for k in ("leases", "work_items", "action_intents")},
             restored_counts={k: len(restored_state[k]) for k in ("leases", "work_items", "action_intents")},
         )
     finally:
-        if ephemeral_dir is not None:
-            shutil.rmtree(ephemeral_dir, ignore_errors=True)
+        shutil.rmtree(ephemeral_dir, ignore_errors=True)
