@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import errno
 import json
@@ -20,9 +20,9 @@ import uuid
 
 from code_mower.operator_store import (
     FORBIDDEN_METADATA_KEYS, SCHEMA_VERSION, LeaseRecord, OperatorStore, StoreSchemaError,
-    StoreSecurityError, StoreValidationError, _SECRET_RE, _SIDECARS, _anchor_fs_path,
-    _assert_private, _ensure_secure_parent, _fsync_dir, _open_nofollow, _req_num,
-    _req_str, _validate_ancestors,
+    StoreSecurityError, StoreValidationError, _REQUIRED_TABLES, _SECRET_RE, _SIDECARS,
+    _anchor_fs_path, _assert_private, _ensure_secure_parent, _fsync_dir, _open_nofollow,
+    _req_num, _req_str, _validate_ancestors, _validate_schema_columns,
 )
 
 PROJECTION_SCHEMA = "code_mower.operatorStoreProjection.v1"
@@ -204,7 +204,23 @@ def _write_all(fd: int, data: bytes) -> None:
     while written < len(view):
         written += os.write(fd, view[written:])
 
-def _atomic_write_private(dest_path: Path, created_dirs: tuple[Path, ...], writer: Callable[[int], None]) -> Path:
+def _verify_sqlite_file(path: Path, *, capture: bool = False) -> dict[str, Any] | None:
+    _assert_private(os.lstat(path), path)
+    try:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True, isolation_level=None)) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+            ok = [r[0] for r in conn.execute("PRAGMA integrity_check")] == ["ok"] and not conn.execute("PRAGMA foreign_key_check").fetchall()
+            if not ok or not _REQUIRED_TABLES.issubset(tables):
+                raise StoreSchemaError("staged snapshot failed SQLite integrity, foreign key, or table check")
+            row = conn.execute("SELECT schema_version FROM schema_meta WHERE id=1").fetchone()
+            if row is None or not isinstance(row[0], int) or row[0] != SCHEMA_VERSION:
+                raise StoreSchemaError("staged snapshot has unsupported or missing schema_version")
+            _validate_schema_columns(conn)
+            return _capture_state_conn(conn) if capture else None
+    except sqlite3.DatabaseError as exc:
+        raise StoreSchemaError(f"staged snapshot is corrupt or unreadable: {exc}") from exc
+
+def _atomic_write_private(dest_path: Path, created_dirs: tuple[Path, ...], writer: Callable[[int], None], *, validate: Callable[[Path], None] | None = None) -> Path:
     tmp_path = dest_path.parent / f".{dest_path.name}.{uuid.uuid4().hex}.tmp"
     fd = _open_nofollow(tmp_path, os.O_RDWR | os.O_CREAT | os.O_EXCL)
     try:
@@ -213,9 +229,10 @@ def _atomic_write_private(dest_path: Path, created_dirs: tuple[Path, ...], write
             os.fsync(fd)
         finally:
             os.close(fd)
+        if validate is not None:
+            validate(tmp_path)
         os.replace(tmp_path, dest_path)
-        dirs = [dest_path.parent] + [d.parent for d in reversed(created_dirs)]
-        for d in dict.fromkeys(dirs):
+        for d in dict.fromkeys([dest_path.parent, *(c.parent for c in reversed(created_dirs))]):
             _fsync_dir(d)
         return dest_path
     except BaseException:
@@ -267,21 +284,24 @@ def restore_snapshot(backup_path: str | Path, dest_path: str | Path, *, active_s
         if stat.S_IMODE(st_open.st_mode) & 0o077:
             raise StoreSecurityError(f"snapshot source must be private (0600): {src}")
         _check_dest(dest, forbidden_bases=((src,) if active_store is None else (src, active_store.path)), trusted_root=root, label="restore destination")
-        return _atomic_write_private(dest, _ensure_secure_parent(dest.parent, root), _copy)
+        return _atomic_write_private(dest, _ensure_secure_parent(dest.parent, root), _copy, validate=_verify_sqlite_file)
     finally:
         os.close(src_fd)
 
+def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
+    ver_row = conn.execute("SELECT schema_version FROM schema_meta WHERE id=1").fetchone()
+    if ver_row is None or not isinstance(ver_row[0], int):
+        raise StoreSchemaError("missing schema_version")
+    return {
+        "schema_version": int(ver_row[0]),
+        "leases": [tuple(r) for r in conn.execute("SELECT lease_key, owner_id, fencing_token, acquired_at, renew_by, expires_at FROM operator_leases ORDER BY lease_key ASC")],
+        "work_items": [tuple(r) for r in conn.execute("SELECT work_key, lease_key, state, payload_metadata_json, fencing_token, updated_at FROM work_items ORDER BY work_key ASC")],
+        "action_intents": [tuple(r) for r in conn.execute("SELECT idempotency_key, lease_key, work_key, action_type, request_digest, status, fencing_token, settled_fencing_token, outcome_metadata_json, created_at, updated_at FROM action_intents ORDER BY idempotency_key ASC")],
+    }
+
 def _capture_state(store: OperatorStore) -> dict[str, Any]:
     with _read_tx(store) as conn:
-        ver_row = conn.execute("SELECT schema_version FROM schema_meta WHERE id=1").fetchone()
-        if ver_row is None or not isinstance(ver_row[0], int):
-            raise StoreSchemaError("missing schema_version")
-        return {
-            "schema_version": int(ver_row[0]),
-            "leases": [tuple(r) for r in conn.execute("SELECT lease_key, owner_id, fencing_token, acquired_at, renew_by, expires_at FROM operator_leases ORDER BY lease_key ASC")],
-            "work_items": [tuple(r) for r in conn.execute("SELECT work_key, lease_key, state, payload_metadata_json, fencing_token, updated_at FROM work_items ORDER BY work_key ASC")],
-            "action_intents": [tuple(r) for r in conn.execute("SELECT idempotency_key, lease_key, work_key, action_type, request_digest, status, fencing_token, settled_fencing_token, outcome_metadata_json, created_at, updated_at FROM action_intents ORDER BY idempotency_key ASC")],
-        }
+        return _capture_state_conn(conn)
 
 def _default_rehearsal_mutate(store: OperatorStore) -> None:
     suffix = uuid.uuid4().hex[:12]
@@ -301,8 +321,10 @@ def rehearse_snapshot_rollback(
     target = None if restore_path is None else _anchor_fs_path(restore_path, "restore_path")
     if target is not None:
         _check_dest(target, forbidden_bases=(store.path, backup_dest), trusted_root=root, label="restore destination")
-    pre_state = _capture_state(store)
     snap = store.backup_snapshot(backup_dest, trusted_root=root)
+    pre_state = _verify_sqlite_file(snap, capture=True)
+    if pre_state is None:
+        raise StoreSchemaError("failed to capture snapshot baseline state")
     (mutate_fn or _default_rehearsal_mutate)(store)
     post_state = _capture_state(store)
     if post_state == pre_state:

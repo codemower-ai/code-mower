@@ -59,12 +59,12 @@ class OperatorStoreOpsTests(unittest.TestCase):
             self.assertEqual((scoped["lease_key"], scoped["totals"]["rows"], scoped["work_items"]["total"], scoped["action_intents"]["settled"], scoped["action_intents"]["uncertain"]), ("repo/a", 5, 2, 1, 1))
             now[0] = 50.0  # Clock skew before acquired_at
             self.assertEqual(build_operator_store_projection(store, lease_key="repo/a")["leases"][0]["status"], "clock_skew")
-            secret_tok = "ghp_" + "Z" * 30
+            secret_tok, mac_home = "ghp_" + "Z" * 30, "/" + "Users/example"
             conn = store._conn_or_raise()
             conn.execute("UPDATE operator_leases SET owner_id=? WHERE lease_key='repo/c'", (f"Bearer {secret_tok}",))
-            conn.execute("UPDATE work_items SET payload_metadata_json=? WHERE work_key='wa-done'", (json.dumps({"diff": secret_tok, "path": "/Users/alice/private.py"}),))
+            conn.execute("UPDATE work_items SET payload_metadata_json=? WHERE work_key='wa-done'", (json.dumps({"diff": secret_tok, "path": f"{mac_home}/private.py"}),))
             proj_json = json.dumps(build_operator_store_projection(store))
-            for forbidden in (secret_tok, "/Users/alice", "payload_metadata"):
+            for forbidden in (secret_tok, mac_home, "payload_metadata"):
                 self.assertNotIn(forbidden, proj_json)
             conn.execute("UPDATE operator_leases SET renew_by=expires_at WHERE lease_key='repo/a'")
             with self.assertRaises(StoreSchemaError):
@@ -119,7 +119,8 @@ class OperatorStoreOpsTests(unittest.TestCase):
             store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="w1", state="completed", payload_metadata={"pr": 7})
             store.record_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="i1", work_key="w1", action_type="comment")
             store.settle_action_intent_fenced("repo/a", "owner-a", la.fencing_token, idempotency_key="i1", status="succeeded", outcome_metadata={"remote_id": "r1"})
-            dirty = {"pr": 7, "diff": "@@ secret @@", "source_code": "x=1", "my_api_key": "k", secret_key: "v", "note": f"Bearer {secret_tok}", "home": "/Users/alice/repo/a.py", "win": r"C:\Users\bob\k.txt"}
+            mac_home = "/" + "Users/example"
+            dirty = {"pr": 7, "diff": "@@ secret @@", "source_code": "x=1", "my_api_key": "k", secret_key: "v", "note": f"Bearer {secret_tok}", "home": f"{mac_home}/repo/a.py", "linux": "/home/example/a.py", "win": r"C:\Users\bob\k.txt"}
             conn = store._conn_or_raise()
             conn.execute("UPDATE work_items SET payload_metadata_json=? WHERE work_key='w1'", (json.dumps(dirty),))
             conn.execute("UPDATE action_intents SET outcome_metadata_json=? WHERE idempotency_key='i1'", (json.dumps({"remote_id": "r1", "raw_output": secret_tok}),))
@@ -135,11 +136,11 @@ class OperatorStoreOpsTests(unittest.TestCase):
             self.assertEqual({str(c.args[0]) for c in m_open.call_args_list} & live_paths, set())
             self.assertEqual(events, ["fsync_file", "replace", ("fsync_dir", self.root / "exports" / "nested"), ("fsync_dir", self.root / "exports"), ("fsync_dir", self.root)])
             raw_text = out.read_text(encoding="utf-8")
-            for leaked in (secret_tok, secret_key, "@@ secret @@", "source_code", "my_api_key", "raw_output", "/Users/alice", r"C:\Users\bob"):
+            for leaked in (secret_tok, secret_key, "@@ secret @@", "source_code", "my_api_key", "raw_output", mac_home, "/home/example", r"C:\Users\bob"):
                 self.assertNotIn(leaked, raw_text)
             parsed = json.loads(raw_text)
             self.assertEqual((parsed["schema"], parsed["projection"]["schema"]), (EXPORT_SCHEMA, PROJECTION_SCHEMA))
-            self.assertEqual(parsed["work_items"][0]["payload_metadata"], {"home": "[REDACTED]", "note": "[REDACTED]", "pr": 7, "win": "[REDACTED]"})
+            self.assertEqual(parsed["work_items"][0]["payload_metadata"], {"home": "[REDACTED]", "linux": "[REDACTED]", "note": "[REDACTED]", "pr": 7, "win": "[REDACTED]"})
             self.assertEqual(parsed["action_intents"][0]["outcome_metadata"], {"remote_id": "r1"})
             self.assertEqual(redact_metadata({"prompt": "x", "nested": [{"token": "y", "ok": 1}]}), {"nested": [{"ok": 1}]})
             for bad_dest in (self.db_path, *(Path(f"{self.db_path}{s}") for s in ("-wal", "-shm", "-journal"))):
@@ -183,7 +184,16 @@ class OperatorStoreOpsTests(unittest.TestCase):
             r2 = rehearse_snapshot_rollback(store, self.root / "backups" / "snap2.db", mutate_fn=custom_mut, restore_path=restored_target, trusted_root=self.root)
             self.assertEqual((r2.restore_path, r2.schema_version, r2.integrity_ok, r2.state_matches_pre_mutation), (restored_target, SCHEMA_VERSION, True, True))
             self.assertEqual(stat.S_IMODE(os.lstat(restored_target).st_mode), 0o600)
-        # Forward schema upgrade failure + rollback restores pre-upgrade state & uncertain intent recovery.
+            # Baseline captured directly from completed snapshot (no TOCTOU if store changes before backup_snapshot completes).
+            orig_backup = store.backup_snapshot
+            def racing_backup(dest, *, trusted_root=None):
+                now[0] += 1.0
+                store.upsert_work_item_fenced("repo/a", "owner-a", la.fencing_token, work_key="w-raced", state="observed", payload_metadata={"r": 1})
+                return orig_backup(dest, trusted_root=trusted_root)
+            with mock.patch.object(store, "backup_snapshot", side_effect=racing_backup):
+                r3 = rehearse_snapshot_rollback(store, self.root / "backups" / "snap3.db", trusted_root=self.root)
+            self.assertTrue(r3.integrity_ok and r3.state_matches_pre_mutation)
+        # Forward schema upgrade failure + staged validation preserves existing valid destination DB on corrupt/empty/incompatible restore.
         upgraded, rolled_back = self.root / "upgraded" / "operator.db", self.root / "rolled-back" / "operator.db"
         restore_snapshot(self.root / "backups" / "snap2.db", upgraded, trusted_root=self.root)
         raw = sqlite3.connect(str(upgraded))
@@ -193,6 +203,14 @@ class OperatorStoreOpsTests(unittest.TestCase):
         with self.assertRaises(StoreSchemaError):
             OperatorStore(upgraded, trusted_root=self.root)
         restore_snapshot(self.root / "backups" / "snap2.db", rolled_back, trusted_root=self.root)
+        corrupt_snap, empty_snap = self.root / "backups" / "corrupt.db", self.root / "backups" / "empty.db"
+        for p, data in ((corrupt_snap, b"not a sqlite database"), (empty_snap, b"")):
+            p.write_bytes(data)
+            os.chmod(p, 0o600)
+        for bad_snap in (corrupt_snap, empty_snap, upgraded):
+            with self.assertRaises(StoreSchemaError):
+                restore_snapshot(bad_snap, rolled_back, trusted_root=self.root)
+        self.assertFalse(any(p.name.endswith(".tmp") for p in rolled_back.parent.iterdir()))
         with OperatorStore(rolled_back, clock=lambda: now[0], trusted_root=self.root) as recovered:
             self.assertTrue(recovered.verify_integrity())
             self.assertEqual(recovered.get_work_item("w1").state, "executing")
