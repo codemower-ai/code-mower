@@ -34,6 +34,8 @@ _FORBIDDEN_AUTH_KEYS = frozenset({"authority_granted", "review_authority", "merg
 _SLUG_RE, _PLAT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z"), re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 _VER_RE, _WILD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z"), re.compile(r"(?:^|\.)[xX*](?:\.|[-+]|\Z)")
 _NPM_PKG_RE, _PY_PKG_RE = re.compile(r"^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9][A-Za-z0-9._-]*\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?\Z")
+_NPM_SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z")
+_PEP440_RE = re.compile(r"^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?\Z")
 _MOVING_SUF_RE, _SHA256_RE = re.compile(r"(?:^|[._+-])(?:latest|canary|nightly|next|head|main|master)\Z"), re.compile(r"^[0-9a-f]{64}\Z")
 _SHELL_META = frozenset(";&|`$<>()")
 _SECRET_RE = re.compile(r"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|\bxox[baprs]-[A-Za-z0-9-]{10,}|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})")
@@ -104,6 +106,8 @@ def _is_pinned_pkg(spec: str, expected_ver: str | None, *, npm: bool = False, al
         return False
     pkg, ver = spec.rsplit(sep, 1)
     if not (_NPM_PKG_RE if npm else _PY_PKG_RE).fullmatch(pkg):
+        return False
+    if not (_NPM_SEMVER_RE if npm else _PEP440_RE).fullmatch(ver):
         return False
     try:
         _req_ver(ver, "package_version")
@@ -358,29 +362,42 @@ def _open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
             raise AcpRegistryError(f"refusing unsafe cache path: {path.name}") from exc
         raise
 def _validate_ancestors(parent: Path, trusted_root: Path | None = None) -> None:
-    def _walk(base: Path, parts: tuple[str, ...], darwin_ok: bool) -> None:
+    def _walk(base: Path, parts: tuple[str, ...], darwin_ok: bool, strict_below: bool) -> None:
         cur = base
+        uid = os.getuid() if hasattr(os, "getuid") else None
         for part in parts:
             cur = cur / part
             try:
                 st = os.lstat(cur)
             except FileNotFoundError:
                 return
-            if stat.S_ISLNK(st.st_mode) and not (darwin_ok and sys.platform == "darwin" and len(cur.parts) == 2 and cur.parts[0] == "/" and cur.parts[1] in {"var", "tmp", "etc"} and os.readlink(cur) == f"private/{cur.parts[1]}"):
+            if stat.S_ISLNK(st.st_mode):
+                if darwin_ok and sys.platform == "darwin" and len(cur.parts) == 2 and cur.parts[0] == "/" and cur.parts[1] in {"var", "tmp", "etc"} and os.readlink(cur) == f"private/{cur.parts[1]}":
+                    continue
                 raise AcpRegistryError(f"cache path traverses symlinked ancestor: {cur.name}")
-            if not stat.S_ISLNK(st.st_mode) and not stat.S_ISDIR(st.st_mode):
+            if not stat.S_ISDIR(st.st_mode):
                 raise AcpRegistryError(f"cache path traverses non-directory ancestor: {cur.name}")
+            if uid is not None:
+                mode = stat.S_IMODE(st.st_mode)
+                if strict_below:
+                    if st.st_uid != uid or (mode & 0o077):
+                        raise AcpRegistryError(f"cache ancestor below trusted_root must be user-owned 0700: {cur.name}")
+                else:
+                    if st.st_uid not in (0, uid):
+                        raise AcpRegistryError(f"cache ancestor has untrusted owner: {cur.name}")
+                    if (mode & 0o022) and not (st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)):
+                        raise AcpRegistryError(f"cache ancestor must not be group/world-writable: {cur.name}")
     if trusted_root is None:
-        return _walk(Path(parent.anchor), parent.parts[1:], True)
+        return _walk(Path(parent.anchor), parent.parts[1:], True, False)
     root = _anchor_path(trusted_root, "trusted_root")
-    _walk(Path(root.anchor), root.parts[1:], True)
+    _walk(Path(root.anchor), root.parts[1:], True, False)
     try:
         st_r, rel = os.lstat(root), parent.relative_to(root)
     except (FileNotFoundError, ValueError) as exc:
         raise AcpRegistryError("trusted_root missing or cache path escapes trusted_root") from exc
     if stat.S_ISLNK(st_r.st_mode) or not stat.S_ISDIR(st_r.st_mode):
         raise AcpRegistryError("trusted_root must be a real directory")
-    _walk(root, rel.parts, False)
+    _walk(root, rel.parts, False, True)
 def _ensure_secure_parent(parent: Path, trusted_root: Path | None = None) -> tuple[Path, ...]:
     _validate_ancestors(parent, trusted_root)
     missing, cur = [], parent
@@ -411,12 +428,15 @@ def _check_dest(dest: Path) -> None:
         _assert_private(os.lstat(dest), dest)
 
 def save_cached_registry(cache_path: str | Path, raw_bytes: bytes | bytearray, *, trusted_root: str | Path | None = None, max_bytes: int = DEFAULT_MAX_REGISTRY_BYTES) -> Path:
-    """Validate and atomically persist a bounded 0o600 local ACP registry cache."""
+    """Validate and atomically persist canonical bounded 0o600 local ACP registry JSON."""
     cap = _req_max_bytes(max_bytes)
     if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes or len(raw_bytes) > cap:
         raise AcpRegistryError(f"registry payload must be non-empty bytes <= {cap} bytes")
-    payload = bytes(raw_bytes)
-    parse_registry_index(payload, max_bytes=cap)
+    index = parse_registry_index(bytes(raw_bytes), max_bytes=cap)
+    canonical_doc = {"schema_version": index.schema_version, "entries": [e.to_dict() for e in index.entries]}
+    payload = json.dumps(canonical_doc, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(payload) > cap:
+        raise AcpRegistryError(f"canonical registry payload exceeds max_bytes limit ({cap})")
     dest = _anchor_path(cache_path, "cache_path")
     created = _ensure_secure_parent(dest.parent, None if trusted_root is None else _anchor_path(trusted_root, "trusted_root"))
     _check_dest(dest)
@@ -453,8 +473,8 @@ def load_cached_registry(cache_path: str | Path, *, trusted_root: str | Path | N
     try:
         st_p = os.lstat(path.parent)
         _assert_private(st_p, path.parent, directory=True)
-        if stat.S_IMODE(st_p.st_mode) & 0o022:
-            raise AcpRegistryError("cache parent directory must not be group/world-writable")
+        if stat.S_IMODE(st_p.st_mode) & 0o077:
+            raise AcpRegistryError("cache parent directory must be private (0700)")
         fd = _open_nofollow(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return RegistryLoadResult(status="unavailable_offline", error="registry cache not found", cache_path=path)

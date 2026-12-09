@@ -75,6 +75,11 @@ class AcpRegistryTests(unittest.TestCase):
             ("pip", ["pip", "install", "demo-acp==1.2.3", "unpinned"]), ("pip", ["pip", "install", "-r", "reqs.txt"]),
         ):
             bad.append((f"pin:{kind}:{argv!r}", _index_bytes(_entry(distribution_kind=kind, platforms={"darwin-arm64": {"argv": argv}}))))
+        for kind, ver, argv in (
+            ("npx", "1.2", ["npx", "@scope/foo@1.2"]), ("npx", "v1.2.3", ["npx", "@scope/foo@v1.2.3"]),
+            ("uvx", "1.2.3-rc.1", ["uvx", "demo-acp==1.2.3-rc.1"]), ("pip", "v1.2.3", ["pip", "install", "demo-acp==v1.2.3"]),
+        ):
+            bad.append((f"semver:{kind}:{ver}", _index_bytes(_entry(distribution_kind=kind, version=ver, platforms={"darwin-arm64": {"argv": argv}}))))
         for name, raw in bad:
             with self.subTest(name=name), self.assertRaises(AcpRegistryError):
                 parse_registry_index(raw)  # type: ignore[arg-type]
@@ -87,7 +92,12 @@ class AcpRegistryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root, cache = Path(tmp), Path(tmp) / "nested" / "registry.json"
             self.assertEqual(load_cached_registry(cache, trusted_root=root).status, "unavailable_offline")
-            saved = save_cached_registry(cache, bytearray(_index_bytes()), trusted_root=root)
+            raw_extra = json.dumps({"schema_version": 1, "extra_top": "ghp_" + "B" * 36, "entries": [{**_entry(), "extra_unrecognized": "ghp_" + "C" * 36}]}).encode("utf-8")
+            saved = save_cached_registry(cache, bytearray(raw_extra), trusted_root=root)
+            written_text = saved.read_text(encoding="utf-8")
+            self.assertNotIn("extra_unrecognized", written_text)
+            self.assertNotIn("extra_top", written_text)
+            self.assertNotIn("ghp_", written_text)
             self.assertEqual((stat.S_IMODE(os.lstat(saved).st_mode), stat.S_IMODE(os.lstat(cache.parent).st_mode)), (0o600, 0o700))
             loaded = load_cached_registry(cache, trusted_root=root)
             self.assertTrue(loaded.status == "loaded" and loaded.index is not None and loaded.index.get_entry("demo-acp") is not None)
@@ -117,6 +127,15 @@ class AcpRegistryTests(unittest.TestCase):
             for bad in (sym_t, dangling, sym_d / "ok.json", hard, subdir, root / ".." / "escape.json", world / "ok.json"):
                 with self.subTest(load_bad=bad.name), self.assertRaises(AcpRegistryError):
                     load_cached_registry(bad, trusted_root=root)
+            nested_priv = world / "private_0700"
+            nested_priv.mkdir(mode=0o700)
+            os.chmod(nested_priv, 0o700)
+            for use_root in (None, root):
+                with self.assertRaises(AcpRegistryError):
+                    save_cached_registry(nested_priv / "registry.json", _index_bytes(), trusted_root=use_root)
+                with self.assertRaises(AcpRegistryError):
+                    load_cached_registry(nested_priv / "registry.json", trusted_root=use_root)
+            self.assertEqual(stat.S_IMODE(os.lstat(world).st_mode), 0o777)
 
     def test_lock_materialization_and_drift_detection(self) -> None:
         idx = parse_registry_index(_index_bytes(_entry(), _entry(agent_id="nodig", sha256=None)))
