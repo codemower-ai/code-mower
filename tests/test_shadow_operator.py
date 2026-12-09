@@ -332,6 +332,48 @@ class ShadowOperatorTests(unittest.TestCase):
                 op.tick_observe((snap_new,))
             self.assertIsNone(store.get_work_item(snap_new.work_key))
 
+    def test_reconcile_verifies_persisted_observation_before_settling(self) -> None:
+        now = [100.0]
+        with OperatorStore(self.db_path, clock=lambda: now[0]) as store:
+            op = ShadowOperator(store, lease_key="org/repo", owner_id="op-1", ttl_seconds=120.0, renewal_seconds=60.0)
+            op.tick_observe(())
+            lease = op.current_lease
+            assert lease is not None
+            # 1. Missing work item -> empty tick settles pending shadow_observe intent as 'failed'.
+            s_missing = _snap(10, repo="owner/repo", gate_state="waiting", observed_at=100.0)
+            ikey_miss = _observation_idempotency_key("org/repo", s_missing.work_key, s_missing.to_intent_payload())
+            store.record_action_intent_fenced(
+                lease.lease_key, lease.owner_id, lease.fencing_token,
+                idempotency_key=ikey_miss, work_key=s_missing.work_key, action_type="shadow_observe", request_payload=s_missing.to_intent_payload(),
+            )
+            r1 = op.tick_observe(())
+            settled_miss = store.get_action_intent(ikey_miss)
+            self.assertEqual((r1.intents_reconciled, settled_miss.status, settled_miss.outcome_metadata["reason"]), (1, "failed", "observation_not_persisted"))
+
+            # 2. Matching persisted work item -> empty tick settles pending shadow_observe intent as 'succeeded'.
+            s_persisted = _snap(11, repo="owner/repo", gate_state="ready", observed_at=100.0, pending_lanes=(), action_needed="none")
+            store.upsert_work_item_fenced(
+                lease.lease_key, lease.owner_id, lease.fencing_token,
+                work_key=s_persisted.work_key, state=s_persisted.gate_state, payload_metadata=s_persisted.to_metadata(),
+            )
+            ikey_ok = _observation_idempotency_key("org/repo", s_persisted.work_key, s_persisted.to_intent_payload())
+            store.record_action_intent_fenced(
+                lease.lease_key, lease.owner_id, lease.fencing_token,
+                idempotency_key=ikey_ok, work_key=s_persisted.work_key, action_type="shadow_observe", request_payload=s_persisted.to_intent_payload(),
+            )
+            r2 = op.tick_observe(())
+            self.assertEqual((r2.intents_reconciled, store.get_action_intent(ikey_ok).status), (1, "succeeded"))
+
+            # 3. Missing work item + replay of matching snapshot -> persists work item and settles intent as 'succeeded'.
+            s_replay = _snap(12, repo="owner/repo", gate_state="needs_fix", observed_at=100.0, blocked_lanes=("codex",), action_needed="fix_findings")
+            ikey_rep = _observation_idempotency_key("org/repo", s_replay.work_key, s_replay.to_intent_payload())
+            store.record_action_intent_fenced(
+                lease.lease_key, lease.owner_id, lease.fencing_token,
+                idempotency_key=ikey_rep, work_key=s_replay.work_key, action_type="shadow_observe", request_payload=s_replay.to_intent_payload(),
+            )
+            r3 = op.tick_observe((s_replay,))
+            self.assertEqual((r3.items_recorded, r3.intents_reconciled, store.get_work_item(s_replay.work_key).state, store.get_action_intent(ikey_rep).status), (1, 1, "needs_fix", "succeeded"))
+
 
 if __name__ == "__main__":
     unittest.main()
