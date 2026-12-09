@@ -21,6 +21,7 @@ PACKAGE_FILES = (
     ("src/code_mower/acp/errors.py", "src/code_mower/acp/errors.py", "core"),
     ("src/code_mower/acp/models.py", "src/code_mower/acp/models.py", "core"),
     ("src/code_mower/acp/policy.py", "src/code_mower/acp/policy.py", "core"),
+    ("src/code_mower/acp/registry.py", "src/code_mower/acp/registry.py", "core"),
     ("src/code_mower/acp/sdk.py", "src/code_mower/acp/sdk.py", "core"),
     ("src/code_mower/acp/telemetry.py", "src/code_mower/acp/telemetry.py", "core"),
     ("src/code_mower/acp/transport.py", "src/code_mower/acp/transport.py", "core"),
