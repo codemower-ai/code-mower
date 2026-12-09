@@ -1,0 +1,811 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest import mock
+
+from code_mower import audit_publication, cli, preflight
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+def _init_repo(base_dir: Path, *, commit_trailer: str = "", add_feature_commit: bool = True) -> Path:
+    repo = base_dir / "repo"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "dev@example.invalid")
+    _git(repo, "config", "user.name", "Test Dev")
+    (repo / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "init")
+    if add_feature_commit:
+        _git(repo, "checkout", "-b", "feat/demo")
+        (repo / "app.py").write_text("def greet(name='world'):\n    return f'hi {name}'\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        msg = "feat: greet by name"
+        if commit_trailer:
+            msg = f"{msg}\n\n{commit_trailer}"
+        _git(repo, "commit", "-m", msg)
+    return repo
+
+
+def _run_main(argv: list[str], *, runner=None, env=None) -> tuple[int, str, str]:
+    out, err = StringIO(), StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = preflight.main(argv, runner=runner, env=env if env is not None else {})
+    return rc, out.getvalue(), err.getvalue()
+
+
+class PreflightTests(unittest.TestCase):
+    def test_author_exclusion_refuses_same_vendor_and_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            called: list[str] = []
+
+            def runner(req: preflight.PreflightLaneRequest) -> dict:
+                called.append(req.lane)
+                return {"verdict": "pass", "findings": []}
+
+            for builder_alias, lane in (
+                ("codex", "codex"),
+                ("openai", "codex"),
+                ("CODEX_AUDIT", "codex"),
+                ("claude", "claude"),
+                ("claude-code", "claude"),
+                ("anthropic", "claude"),
+            ):
+                rc, out, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", builder_alias, "--lane", lane, "--json"],
+                    runner=runner,
+                )
+                self.assertEqual(rc, 2)
+                payload = json.loads(out)
+                self.assertEqual(payload["error_code"], "AUTHOR_EXCLUSION_VIOLATION")
+                self.assertIs(payload["merge_authority"], False)
+                self.assertEqual(payload["notice"], preflight.PREFLIGHT_BANNER)
+
+            rc_unknown, out_unknown, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "mystery-vendor", "--json"],
+                runner=runner,
+            )
+            self.assertEqual(rc_unknown, 2)
+            self.assertEqual(json.loads(out_unknown)["error_code"], "UNKNOWN_BUILDER")
+
+            rc_missing, out_missing, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--json"],
+                runner=runner,
+            )
+            self.assertEqual(rc_missing, 2)
+            self.assertEqual(json.loads(out_missing)["error_code"], "MISSING_BUILDER")
+            self.assertEqual(called, [])
+
+    def test_cross_vendor_auto_selection_and_builder_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = _init_repo(tmp_path, commit_trailer="CODE_MOWER_BUILDER:claude")
+            seen: list[str] = []
+
+            def runner(req: preflight.PreflightLaneRequest) -> dict:
+                seen.append(req.lane)
+                return {"verdict": "pass", "findings": []}
+
+            # Flag overrides env and trailer; antigravity selects codex + claude.
+            rc, out, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "antigravity", "--lane", "auto", "--json"],
+                runner=runner,
+                env={"CODE_MOWER_BUILDER": "codex"},
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, ["codex", "claude"])
+            data = json.loads(out)
+            self.assertEqual(data["builder"], "antigravity")
+            self.assertEqual(data["builder_source"], "flag")
+            self.assertEqual([item["lane"] for item in data["lanes"]], ["codex", "claude"])
+
+            # Env overrides trailer; codex selects claude only.
+            seen.clear()
+            rc, out, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--lane", "auto", "--json"],
+                runner=runner,
+                env={"CODE_MOWER_BUILDER": "openai-codex"},
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, ["claude"])
+            self.assertEqual(json.loads(out)["builder_source"], "env")
+
+            # Tip commit trailer fallback; claude selects codex only and pins to exact diff.head_sha.
+            seen.clear()
+            expected_head_sha = _git(repo, "rev-parse", "HEAD")
+            log_calls: list[tuple[str, ...]] = []
+            real_run_git = preflight._run_git
+
+            def spy_log_git(repo_root: Path, args, **kwargs):
+                if args and args[0] == "log":
+                    log_calls.append(tuple(args))
+                return real_run_git(repo_root, args, **kwargs)
+
+            with mock.patch.object(preflight, "_run_git", side_effect=spy_log_git):
+                rc, out, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--lane", "auto", "--json"],
+                    runner=runner,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, ["codex"])
+            self.assertEqual(json.loads(out)["builder_source"], "trailer")
+            self.assertEqual(log_calls, [("log", "-1", "--format=%B", expected_head_sha)])
+
+            # Multi-builder commit covering both reviewer families fails closed.
+            multi = _init_repo(tmp_path / "multi", commit_trailer="CODE_MOWER_BUILDER:codex\nCODE_MOWER_BUILDER:claude")
+            rc, out, _ = _run_main(
+                ["--repo-root", str(multi), "--base", "main", "--lane", "auto", "--json"],
+                runner=runner,
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(out)["error_code"], "AUTHOR_EXCLUSION_VIOLATION")
+
+    def test_banner_structured_json_exit_codes_and_fail_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+
+            def p2_and_p3_runner(_req: preflight.PreflightLaneRequest) -> dict:
+                return {
+                    "verdict": "blocked",
+                    "findings": [
+                        {"severity": "P2", "title": "Missing input bounds check", "file": "app.py", "line": 2, "detail": "raw"},
+                        {"severity": "P3", "title": "Minor naming nit", "file": "app.py", "line": 1, "detail": "raw"},
+                    ],
+                }
+
+            # Default --fail-on p2 blocks (exit 1).
+            rc, out, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"],
+                runner=p2_and_p3_runner,
+            )
+            self.assertEqual(rc, 1)
+            payload = json.loads(out)
+            self.assertIs(payload["preflight_only"], True)
+            self.assertIs(payload["merge_authority"], False)
+            self.assertEqual(payload["notice"], preflight.PREFLIGHT_BANNER)
+            self.assertEqual(payload["findings_total"], 2)
+            self.assertEqual(len(payload["findings"]), 2)
+            self.assertEqual(payload["diff_summary"]["files"], 1)
+            self.assertEqual(payload["diff_summary"]["insertions"], 2)
+            self.assertEqual(payload["diff_summary"]["deletions"], 2)
+            self.assertGreater(payload["diff_summary"]["diff_bytes"], 0)
+
+            # Raising --fail-on p1 lets P2+P3 pass (exit 0).
+            rc_p1, out_p1, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--fail-on", "p1", "--json"],
+                runner=p2_and_p3_runner,
+            )
+            self.assertEqual(rc_p1, 0)
+            self.assertEqual(json.loads(out_p1)["verdict"], "pass")
+
+            # Unstructured blocked verdict with zero findings fails closed (exit 1).
+            rc_empty_block, _, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"],
+                runner=lambda _req: {"verdict": "blocked", "findings": []},
+            )
+            self.assertEqual(rc_empty_block, 1)
+
+            # Human text mode prints unmistakable non-merge-authority banner + diff summary.
+            rc_txt, text_out, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc_txt, 0)
+            self.assertIn(preflight.PREFLIGHT_BANNER, text_out)
+            self.assertIn("Diff summary (advisory): 1 file(s)", text_out)
+
+    def test_empty_diff_and_missing_base_ref_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_repo = _init_repo(Path(tmp), add_feature_commit=False)
+
+            rc_empty, out_empty, _ = _run_main(
+                ["--repo-root", str(empty_repo), "--base", "main", "--builder", "codex", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc_empty, 2)
+            self.assertEqual(json.loads(out_empty)["error_code"], "EMPTY_DIFF")
+
+            rc_allow, out_allow, _ = _run_main(
+                ["--repo-root", str(empty_repo), "--base", "main", "--builder", "codex", "--allow-empty", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc_allow, 0)
+            self.assertEqual(json.loads(out_allow)["verdict"], "pass")
+
+            rc_missing, out_missing, _ = _run_main(
+                ["--repo-root", str(empty_repo), "--base", "origin/no-such-branch", "--builder", "codex", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc_missing, 2)
+            self.assertEqual(json.loads(out_missing)["error_code"], "MISSING_BASE_REF")
+
+            rc_inject, out_inject, _ = _run_main(
+                ["--repo-root", str(empty_repo), "--base=--exec=evil", "--builder", "codex", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc_inject, 2)
+            self.assertEqual(json.loads(out_inject)["error_code"], "INVALID_BASE_REF")
+
+    def test_privacy_redaction_strips_host_paths_secrets_and_raw_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            secret_tok = "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3"
+            host_path = "/home/dev/private-checkout/app.py"
+
+            def leaky_runner(_req: preflight.PreflightLaneRequest) -> dict:
+                return {
+                    "verdict": "blocked",
+                    "summary": f"raw summary mentioning {host_path} and {secret_tok}",
+                    "stdout": f"raw stdout {secret_tok}",
+                    "findings": [
+                        {
+                            "severity": "P1",
+                            "title": f"Leaked {secret_tok} near {host_path} with @@ -1,2 +1,2 @@",
+                            "file": host_path,
+                            "line": 7,
+                            "detail": f"diff --git a/app.py b/app.py {secret_tok}",
+                        }
+                    ],
+                }
+
+            rc, out, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"],
+                runner=leaky_runner,
+            )
+            self.assertEqual(rc, 1)
+            self.assertNotIn(secret_tok, out)
+            self.assertNotIn(host_path, out)
+            self.assertNotIn(str(repo), out)
+            self.assertNotIn("diff --git", out)
+            payload = json.loads(out)
+            self.assertEqual(payload["findings"][0]["file"], audit_publication.REDACTED_PATH)
+            self.assertEqual(set(payload["findings"][0]), set(audit_publication.FINDING_FIELDS))
+            audit_publication.validate_findings(payload["findings"])
+
+    def test_cli_dispatch_and_runner_errors_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            with self.assertRaises(SystemExit) as exc_ctx:
+                with redirect_stdout(StringIO()):
+                    cli.main(["preflight", "--help"])
+            self.assertEqual(exc_ctx.exception.code, 0)
+
+            rc_err, out_err, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"],
+                runner=lambda _req: (_ for _ in ()).throw(RuntimeError(f"boom at {repo}")),
+            )
+            self.assertEqual(rc_err, 2)
+            self.assertNotIn(str(repo), out_err)
+            self.assertEqual(json.loads(out_err)["error_code"], "RUNNER_FAILED")
+
+            rc_bad, out_bad, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"],
+                runner=lambda _req: {"verdict": "maybe", "findings": []},
+            )
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(json.loads(out_bad)["error_code"], "INVALID_RUNNER_OUTPUT")
+
+            rc_sev, out_sev, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"],
+                runner=lambda _req: {"verdict": "blocked", "findings": [{"severity": "CRITICAL", "title": "bad", "file": "app.py", "line": 1}]},
+            )
+            self.assertEqual(rc_sev, 2)
+            self.assertEqual(json.loads(out_sev)["error_code"], "INVALID_RUNNER_OUTPUT")
+
+            # Missing or null `findings` must fail closed (exit 2).
+            for bad_payload in ({"verdict": "pass"}, {"verdict": "pass", "findings": None}):
+                rc_nf, out_nf, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"],
+                    runner=lambda _req, p=bad_payload: p,
+                )
+                self.assertEqual(rc_nf, 2)
+                self.assertEqual(json.loads(out_nf)["error_code"], "INVALID_RUNNER_OUTPUT")
+
+            # Unexpected internal exceptions in main() map to exit 2 (never exit 1 BLOCKED).
+            with mock.patch.object(preflight, "run_preflight", side_effect=RuntimeError("unexpected crash")):
+                rc_int, out_int, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"],
+                )
+            self.assertEqual(rc_int, 2)
+            self.assertEqual(json.loads(out_int)["error_code"], "INTERNAL_ERROR")
+            self.assertNotIn("unexpected crash", out_int)
+
+    def test_oversized_diff_fails_closed_without_truncating(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), add_feature_commit=False)
+            _git(repo, "checkout", "-b", "feat/huge")
+            # Create a ~1.5 MiB diff (far above MAX_PROMPT_DIFF_BYTES = 200 KiB).
+            (repo / "large.txt").write_text(("x" * 100 + "\n") * 15000, encoding="utf-8")
+            _git(repo, "add", "large.txt")
+            _git(repo, "commit", "-m", "feat: oversized diff")
+
+            called: list[str] = []
+            bounded_results: list[preflight._BoundedSubprocessResult] = []
+            real_bounded = preflight._run_bounded_subprocess
+
+            def spy_bounded(cmd, **kwargs):
+                res = real_bounded(cmd, **kwargs)
+                if len(cmd) >= 2 and cmd[0] == "git" and cmd[1] == "diff" and "--numstat" not in cmd:
+                    bounded_results.append(res)
+                return res
+
+            with mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=spy_bounded):
+                rc, out, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"],
+                    runner=lambda req: called.append(req.lane) or {"verdict": "pass", "findings": []},
+                )
+            self.assertEqual(rc, 2)
+            payload = json.loads(out)
+            self.assertEqual(payload["error_code"], "DIFF_TOO_LARGE")
+            self.assertIn(str(preflight.MAX_PROMPT_DIFF_BYTES), payload["message"])
+            self.assertEqual(called, [])
+            self.assertEqual(len(bounded_results), 1)
+            self.assertTrue(bounded_results[0].stdout_exceeded)
+            self.assertLessEqual(len(bounded_results[0].stdout), preflight.MAX_PROMPT_DIFF_BYTES)
+            # Portable implementation must not rely on selectors (unsupported for Windows pipes).
+            self.assertNotIn("import selectors", Path(preflight.__file__).read_text(encoding="utf-8"))
+
+    def test_bounded_reviewer_subprocess_terminates_on_stdout_and_stderr_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            real_bounded = preflight._run_bounded_subprocess
+            for stream_name in ("stdout", "stderr"):
+                script = (
+                    f"import sys\n"
+                    f"chunk = b'A' * 4096\n"
+                    f"for _ in range(256):\n"
+                    f"    sys.{stream_name}.buffer.write(chunk)\n"
+                    f"    sys.{stream_name}.buffer.flush()\n"
+                )
+                observed: list[preflight._BoundedSubprocessResult] = []
+
+                def spy_bounded(cmd, _obs=observed, **kwargs):
+                    res = real_bounded(cmd, **kwargs)
+                    _obs.append(res)
+                    return res
+
+                with (
+                    mock.patch.object(preflight, "MAX_RUNNER_OUTPUT_BYTES", 8192),
+                    mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=spy_bounded),
+                ):
+                    with self.assertRaises(preflight.PreflightError) as err_ctx:
+                        preflight._exec_lane_subprocess(
+                            "claude",
+                            [sys.executable, "-c", script],
+                            cwd=tmp_path,
+                            prompt="review",
+                            timeout=10,
+                            env=os.environ,
+                        )
+                self.assertEqual(err_ctx.exception.code, "INVALID_RUNNER_OUTPUT")
+                self.assertEqual(len(observed), 1)
+                if stream_name == "stdout":
+                    self.assertTrue(observed[0].stdout_exceeded)
+                    self.assertLessEqual(len(observed[0].stdout), 8192)
+                else:
+                    self.assertTrue(observed[0].stderr_exceeded)
+                    self.assertLessEqual(len(observed[0].stderr), 8192)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group termination test")
+    def test_timeout_terminates_parent_and_grandchild_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pid_file = tmp_path / "pids.json"
+            # Parent exits immediately on SIGTERM while grandchild ignores SIGTERM and holds stdout open.
+            grandchild_code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+            parent_script = (
+                "import json, os, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                f"child = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}])\n"
+                f"Path({str(pid_file)!r}).write_text(json.dumps({{'parent': os.getpid(), 'child': child.pid}}), encoding='utf-8')\n"
+                "time.sleep(60)\n"
+            )
+            with self.assertRaises(preflight.PreflightError) as err_ctx:
+                preflight._exec_lane_subprocess(
+                    "claude",
+                    [sys.executable, "-c", parent_script],
+                    cwd=tmp_path,
+                    prompt="review",
+                    timeout=1,
+                    env=os.environ,
+                )
+            self.assertEqual(err_ctx.exception.code, "RUNNER_TIMEOUT")
+            self.assertTrue(pid_file.is_file())
+            pids = json.loads(pid_file.read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 3.0
+            for pid in (pids["parent"], pids["child"]):
+                alive = True
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(alive, f"process {pid} survived process-group termination")
+
+    def test_non_utf8_git_output_fails_closed_as_git_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), add_feature_commit=False)
+            _git(repo, "checkout", "-b", "feat/latin1")
+            (repo / "latin1.txt").write_bytes(b"line1\ncaf\xe9\n")
+            _git(repo, "add", "latin1.txt")
+            _git(repo, "commit", "-m", "feat: non-utf8 content")
+
+            rc, out, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(out)["error_code"], "GIT_ERROR")
+
+    def test_relative_cli_paths_resolve_to_absolute_before_temp_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = _init_repo(tmp_path)
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            base_sha = _git(repo, "rev-parse", "main")
+            bin_dir = tmp_path / "relbin"
+            bin_dir.mkdir()
+            fake_claude = bin_dir / "fake-claude"
+            fake_claude.write_text(
+                f"#!{sys.executable}\nimport json\n"
+                "print(json.dumps({'structured_output': {'verdict': 'pass', 'findings': []}}))\n",
+                encoding="utf-8",
+            )
+            fake_claude.chmod(fake_claude.stat().st_mode | stat.S_IXUSR)
+
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(tmp_path)
+                rel_path = os.path.join("relbin", "fake-claude")
+                with mock.patch.dict(os.environ, {"CLAUDE_CLI_PATH": rel_path}, clear=False):
+                    resolved = preflight._resolve_cli("CLAUDE_CLI_PATH", "claude")
+                    self.assertTrue(Path(resolved).is_absolute())
+                    self.assertEqual(Path(resolved), fake_claude.resolve())
+
+                    req = preflight.PreflightLaneRequest(
+                        lane="claude", base_ref="main", base_sha=base_sha, head_sha=head_sha,
+                        diff_text="+ok\n", diff_summary={"files": 1, "insertions": 1, "deletions": 0, "diff_bytes": 4},
+                        prompt="review", repo_root=repo, timeout_seconds=30,
+                    )
+                    result = preflight.default_lane_runner(req)
+                    self.assertEqual(result, {"verdict": "pass", "findings": []})
+            finally:
+                os.chdir(old_cwd)
+
+    def test_git_diff_passes_no_textconv_and_no_ext_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            diff_calls: list[tuple[str, ...]] = []
+            real_run_git = preflight._run_git
+
+            def spy_run_git(repo_root: Path, args, **kwargs):
+                if args and args[0] == "diff":
+                    diff_calls.append(tuple(args))
+                return real_run_git(repo_root, args, **kwargs)
+
+            with mock.patch.object(preflight, "_run_git", side_effect=spy_run_git):
+                preflight.collect_local_diff(repo, "main")
+
+            self.assertEqual(len(diff_calls), 2)
+            for call_args in diff_calls:
+                self.assertIn("--no-ext-diff", call_args)
+                self.assertIn("--no-textconv", call_args)
+                self.assertIn("--no-relative", call_args)
+                self.assertIn("--ignore-submodules=none", call_args)
+
+    def test_commit_trailer_parser_ignores_body_prose_mentions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Body prose mentions CODE_MOWER_BUILDER:claude, while the actual final trailer is codex.
+            repo = _init_repo(
+                Path(tmp) / "prose",
+                commit_trailer="Body mentions example:\nCODE_MOWER_BUILDER:claude\n\nCODE_MOWER_BUILDER:codex",
+            )
+            seen: list[str] = []
+            rc, out, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--lane", "auto", "--json"],
+                runner=lambda req: seen.append(req.lane) or {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, ["claude"])
+            payload = json.loads(out)
+            self.assertEqual(payload["builder"], "codex")
+            self.assertEqual(payload["builder_source"], "trailer")
+
+            # Body prose only (no real trailer block) fails closed with MISSING_BUILDER.
+            prose_only = _init_repo(
+                Path(tmp) / "prose-only",
+                commit_trailer="This paragraph is prose:\nCODE_MOWER_BUILDER:claude",
+            )
+            rc_miss, out_miss, _ = _run_main(
+                ["--repo-root", str(prose_only), "--base", "main", "--lane", "auto", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc_miss, 2)
+            self.assertEqual(json.loads(out_miss)["error_code"], "MISSING_BUILDER")
+
+            # RFC-822 folded continuation lines preserve all builder tokens for author-exclusion.
+            folded_multi = _init_repo(
+                Path(tmp) / "folded-multi",
+                commit_trailer="CODE_MOWER_BUILDER: codex,\n  claude",
+            )
+            rc_fm, out_fm, _ = _run_main(
+                ["--repo-root", str(folded_multi), "--base", "main", "--lane", "auto", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc_fm, 2)
+            self.assertEqual(json.loads(out_fm)["error_code"], "AUTHOR_EXCLUSION_VIOLATION")
+
+            folded_nextline = _init_repo(
+                Path(tmp) / "folded-nextline",
+                commit_trailer="CODE_MOWER_BUILDER:\n  claude",
+            )
+            seen_fn: list[str] = []
+            rc_fn, out_fn, _ = _run_main(
+                ["--repo-root", str(folded_nextline), "--base", "main", "--lane", "auto", "--json"],
+                runner=lambda req: seen_fn.append(req.lane) or {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc_fn, 0)
+            self.assertEqual(seen_fn, ["codex"])
+            self.assertEqual(json.loads(out_fn)["builder"], "claude")
+
+    def test_subdirectory_with_diff_relative_reviews_complete_branch_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            subdir = repo / "nested" / "pkg"
+            subdir.mkdir(parents=True)
+            _git(repo, "config", "diff.relative", "true")
+
+            captured: list[preflight.PreflightLaneRequest] = []
+
+            def runner(req: preflight.PreflightLaneRequest) -> dict:
+                captured.append(req)
+                return {"verdict": "pass", "findings": []}
+
+            rc, out, _ = _run_main(
+                ["--repo-root", str(subdir), "--base", "main", "--builder", "codex", "--json"],
+                runner=runner,
+            )
+            self.assertEqual(rc, 0)
+            payload = json.loads(out)
+            self.assertEqual(payload["diff_summary"]["files"], 1)
+            self.assertEqual(payload["diff_summary"]["insertions"], 2)
+            self.assertEqual(payload["diff_summary"]["deletions"], 2)
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0].repo_root, repo.resolve())
+            self.assertIn("app.py", captured[0].diff_text)
+
+    def test_canonical_provider_alias_map_author_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+
+            # claude_review alias (from PROVIDER_ALIAS_MAP) must be refused on claude lane.
+            rc, out, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "claude_review", "--lane", "claude", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(out)["error_code"], "AUTHOR_EXCLUSION_VIOLATION")
+
+            # agy and cursor_cloud_agent aliases (from PROVIDER_ALIAS_MAP) select codex + claude.
+            for alias, expected_builder in (("agy", "antigravity"), ("cursor_cloud_agent", "cursor")):
+                seen: list[str] = []
+                rc, out, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", alias, "--lane", "auto", "--json"],
+                    runner=lambda req, s=seen: s.append(req.lane) or {"verdict": "pass", "findings": []},
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(seen, ["codex", "claude"])
+                self.assertEqual(json.loads(out)["builder"], expected_builder)
+
+    def test_invalid_cli_arguments_emit_structured_error_and_exit_2(self) -> None:
+        rc_json, out_json, _ = _run_main(["--lane", "unsupported", "--json"])
+        self.assertEqual(rc_json, 2)
+        payload = json.loads(out_json)
+        self.assertEqual(payload["schema"], preflight.PREFLIGHT_ERROR_SCHEMA)
+        self.assertEqual(payload["error_code"], "INVALID_ARGS")
+        self.assertIs(payload["merge_authority"], False)
+        self.assertEqual(payload["notice"], preflight.PREFLIGHT_BANNER)
+        self.assertNotIn("unsupported", payload["message"])
+
+        rc_txt, _, err_txt = _run_main(["--lane", "unsupported"])
+        self.assertEqual(rc_txt, 2)
+        self.assertIn(preflight.PREFLIGHT_BANNER, err_txt)
+        self.assertIn("INVALID_ARGS", err_txt)
+
+    def test_default_runners_use_detached_head_worktree_isolated_from_dirty_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = _init_repo(tmp_path)
+            committed_app = (repo / "app.py").read_text(encoding="utf-8")
+            # Dirty the live working tree with uncommitted + untracked edits.
+            (repo / "app.py").write_text("# UNCOMMITTED DIRTY EDIT\n", encoding="utf-8")
+            (repo / "untracked_dirty.txt").write_text("dirty\n", encoding="utf-8")
+
+            records_dir = tmp_path / "records"
+            records_dir.mkdir()
+            codex_record = records_dir / "codex.json"
+            claude_record = records_dir / "claude.json"
+
+            fake_codex = tmp_path / "fake-codex"
+            fake_codex.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, stat, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "out_path = Path(args[args.index('--output-last-message') + 1])\n"
+                "tmpdir = Path(os.environ['TMPDIR'])\n"
+                "rec = {\n"
+                "    'cwd': str(Path.cwd().resolve()),\n"
+                "    'args': args,\n"
+                "    'out_path': str(out_path.resolve()),\n"
+                "    'tmpdir': str(tmpdir.resolve()),\n"
+                "    'tmpdir_mode': stat.S_IMODE(tmpdir.stat().st_mode),\n"
+                "    'app_text': (Path.cwd() / 'app.py').read_text(encoding='utf-8'),\n"
+                "    'has_untracked': (Path.cwd() / 'untracked_dirty.txt').exists(),\n"
+                "}\n"
+                f"Path({str(codex_record)!r}).write_text(json.dumps(rec), encoding='utf-8')\n"
+                "out_path.write_text(json.dumps({'schema': 'codeMower.codexAudit.v1', 'verdict': 'pass', 'summary': 'ok', 'findings': []}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+
+            fake_claude = tmp_path / "fake-claude"
+            fake_claude.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, stat, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "tmpdir = Path(os.environ['TMPDIR'])\n"
+                "rec = {\n"
+                "    'cwd': str(Path.cwd().resolve()),\n"
+                "    'args': args,\n"
+                "    'tmpdir': str(tmpdir.resolve()),\n"
+                "    'tmpdir_mode': stat.S_IMODE(tmpdir.stat().st_mode),\n"
+                "    'app_text': (Path.cwd() / 'app.py').read_text(encoding='utf-8'),\n"
+                "    'has_untracked': (Path.cwd() / 'untracked_dirty.txt').exists(),\n"
+                "}\n"
+                f"Path({str(claude_record)!r}).write_text(json.dumps(rec), encoding='utf-8')\n"
+                "print(json.dumps({'structured_output': {'verdict': 'pass', 'findings': []}}))\n",
+                encoding="utf-8",
+            )
+            fake_claude.chmod(fake_claude.stat().st_mode | stat.S_IXUSR)
+
+            env_patch = {"CODEX_CLI_PATH": str(fake_codex), "CLAUDE_CLI_PATH": str(fake_claude)}
+            worktree_git_calls: list[tuple[str, ...]] = []
+            real_run_git = preflight._run_git
+
+            def spy_wt_git(repo_root: Path, args, **kwargs):
+                if "worktree" in args:
+                    worktree_git_calls.append(tuple(args))
+                return real_run_git(repo_root, args, **kwargs)
+
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(preflight, "_run_git", side_effect=spy_wt_git),
+            ):
+                rc, out, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "antigravity", "--lane", "auto", "--json"],
+                    runner=None,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["verdict"], "pass")
+            self.assertFalse(any("prune" in call for call in worktree_git_calls))
+            add_calls = [call for call in worktree_git_calls if "add" in call]
+            self.assertEqual(len(add_calls), 2)
+            for call in add_calls:
+                self.assertEqual(call[:2], ("-c", f"core.hooksPath={os.devnull}"))
+            self.assertEqual(sum(1 for call in worktree_git_calls if call[:2] == ("worktree", "remove")), 2)
+
+            # Non-zero `git worktree remove` fails closed with GIT_ERROR when no prior exception is active,
+            # and logs a sanitized stderr warning when an exception is already propagating.
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            def fail_remove_git(repo_root: Path, args, **kwargs):
+                if args[:2] == ("worktree", "remove"):
+                    real_run_git(repo_root, args, **kwargs)
+                    return subprocess.CompletedProcess(["git", *args], 1, "", "remove failed")
+                return real_run_git(repo_root, args, **kwargs)
+
+            (tmp_path / "wt-err-1").mkdir()
+            (tmp_path / "wt-err-2").mkdir()
+            with mock.patch.object(preflight, "_run_git", side_effect=fail_remove_git):
+                with self.assertRaises(preflight.PreflightError) as err_ctx:
+                    with preflight._detached_head_worktree(repo, head_sha, tmp_path / "wt-err-1"):
+                        pass
+                self.assertEqual(err_ctx.exception.code, "GIT_ERROR")
+
+                err_buf = StringIO()
+                with redirect_stderr(err_buf):
+                    with self.assertRaises(RuntimeError):
+                        with preflight._detached_head_worktree(repo, head_sha, tmp_path / "wt-err-2"):
+                            raise RuntimeError("inner failure")
+                self.assertIn("failed to remove detached preflight worktree", err_buf.getvalue())
+
+            # Partial worktree left behind when `git worktree add` fails is still cleaned up by finally.
+            partial_base = tmp_path / "wt-partial"
+            partial_base.mkdir()
+            remove_calls: list[tuple[str, ...]] = []
+
+            def partial_add_git(repo_root: Path, args, **kwargs):
+                if "worktree" in args and "add" in args:
+                    real_run_git(repo_root, args, **kwargs)
+                    return subprocess.CompletedProcess(["git", *args], 1, "", "simulated partial add failure")
+                if args[:2] == ("worktree", "remove"):
+                    remove_calls.append(tuple(args))
+                return real_run_git(repo_root, args, **kwargs)
+
+            with mock.patch.object(preflight, "_run_git", side_effect=partial_add_git):
+                with self.assertRaises(preflight.PreflightError) as partial_ctx:
+                    with preflight._detached_head_worktree(repo, head_sha, partial_base):
+                        pass
+            self.assertEqual(partial_ctx.exception.code, "GIT_ERROR")
+            self.assertEqual(len(remove_calls), 1)
+            self.assertFalse((partial_base / "worktree").exists())
+
+            # Claude envelope with truthy `is_error` must fail closed as RUNNER_FAILED even if structured_output is present.
+            err_claude = tmp_path / "fake-claude-err"
+            err_claude.write_text(
+                f"#!{sys.executable}\nimport json\n"
+                "print(json.dumps({'is_error': True, 'structured_output': {'verdict': 'pass', 'findings': []}}))\n",
+                encoding="utf-8",
+            )
+            err_claude.chmod(err_claude.stat().st_mode | stat.S_IXUSR)
+            with mock.patch.dict(os.environ, {"CLAUDE_CLI_PATH": str(err_claude)}, clear=False):
+                rc_ce, out_ce, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                    runner=None,
+                )
+            self.assertEqual(rc_ce, 2)
+            self.assertEqual(json.loads(out_ce)["error_code"], "RUNNER_FAILED")
+
+            repo_resolved = repo.resolve()
+            codex_data = json.loads(codex_record.read_text(encoding="utf-8"))
+            self.assertNotEqual(Path(codex_data["cwd"]), repo_resolved)
+            self.assertFalse(Path(codex_data["cwd"]).is_relative_to(repo_resolved))
+            self.assertFalse(Path(codex_data["cwd"]).exists())
+            self.assertEqual(codex_data["app_text"], committed_app)
+            self.assertFalse(codex_data["has_untracked"])
+            self.assertEqual(codex_data["args"][codex_data["args"].index("--sandbox") + 1], "read-only")
+            self.assertFalse(Path(codex_data["out_path"]).is_relative_to(repo_resolved))
+            self.assertFalse(Path(codex_data["tmpdir"]).is_relative_to(repo_resolved))
+            self.assertEqual(codex_data["tmpdir_mode"], 0o700)
+            self.assertFalse(Path(codex_data["tmpdir"]).exists())
+
+            claude_data = json.loads(claude_record.read_text(encoding="utf-8"))
+            self.assertNotEqual(Path(claude_data["cwd"]), repo_resolved)
+            self.assertFalse(Path(claude_data["cwd"]).is_relative_to(repo_resolved))
+            self.assertFalse(Path(claude_data["cwd"]).exists())
+            self.assertEqual(claude_data["app_text"], committed_app)
+            self.assertFalse(claude_data["has_untracked"])
+            self.assertEqual(claude_data["args"][claude_data["args"].index("--permission-mode") + 1], "plan")
+            self.assertEqual(claude_data["args"][claude_data["args"].index("--tools") + 1], "Read,Grep,Glob")
+            self.assertEqual(claude_data["args"][claude_data["args"].index("--allowedTools") + 1], "Read,Grep,Glob")
+            self.assertEqual(claude_data["args"][claude_data["args"].index("--setting-sources") + 1], "")
+            self.assertFalse(Path(claude_data["tmpdir"]).is_relative_to(repo_resolved))
+            self.assertEqual(claude_data["tmpdir_mode"], 0o700)
+            self.assertFalse(Path(claude_data["tmpdir"]).exists())
+            # No leaked detached worktrees registered in git metadata, and live dirty tree untouched.
+            worktrees = [line for line in _git(repo, "worktree", "list", "--porcelain").splitlines() if line.startswith("worktree ")]
+            self.assertEqual(len(worktrees), 1)
+            self.assertIn("UNCOMMITTED DIRTY EDIT", (repo / "app.py").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

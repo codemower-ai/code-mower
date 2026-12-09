@@ -1,0 +1,939 @@
+#!/usr/bin/env python3
+"""Local pre-flight adversarial audit (`code-mower preflight`).
+
+Runs cross-vendor local reviewer lane(s) against the local branch diff with
+strict author-exclusion and emits bounded, sanitized findings matching the
+`auditFindings.v1` / `auditVerdictArtifact.v1` redaction contract.
+
+PRE-FLIGHT ONLY — NOT MERGE AUTHORITY (does not satisfy code-mower/gate).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, NoReturn
+
+from . import audit_publication
+from . import prompts as review_prompts
+from .claude_cli_environment import clean_claude_cli_env
+from .decisions import AUDIT_FINDINGS_SCHEMA, stable_finding_id
+from .provider_runners.verdict_artifacts import VERDICT_ARTIFACT_SCHEMA
+from .release_campaigns import PROVIDER_ALIAS_MAP
+
+PREFLIGHT_SCHEMA = "code_mower.preflightAudit.v1"
+PREFLIGHT_ERROR_SCHEMA = "code_mower.preflightError.v1"
+PREFLIGHT_BANNER = "PRE-FLIGHT ONLY — NOT MERGE AUTHORITY (does not satisfy code-mower/gate)"
+VERDICT_SCHEMA_PATH = Path(__file__).resolve().with_name("codex_audit_verdict.schema.json")
+DEFAULT_BASE_REF = "origin/main"
+DEFAULT_TIMEOUT_SECONDS = 180
+MAX_TIMEOUT_SECONDS = 1800
+MAX_PROMPT_DIFF_BYTES = 200 * 1024
+MAX_RUNNER_OUTPUT_BYTES = 2 * 1024 * 1024
+
+EXIT_PASS, EXIT_BLOCKED, EXIT_ERROR = 0, 1, 2
+SUPPORTED_LANES = ("codex", "claude")
+LANE_VENDOR_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic"}
+FAIL_ON_RANKS: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
+SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_~.-]{0,199}$")
+HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+TRAILER_KEY_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\s*:.*$")
+TRAILER_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\s*:\s*\S.*$")
+BUILDER_TRAILER_RE = re.compile(r"^CODE_MOWER_BUILDER\s*:\s*(.+?)\s*$", re.IGNORECASE)
+SCRUBBED_ENV_KEYS = ("GITHUB_TOKEN", "GH_TOKEN", "DISPATCH_TOKEN", "CODE_MOWER_CLOUD_TOKEN")
+
+def _canonical_token(raw: str) -> str:
+    return raw.strip().lower().replace("_", "-").replace(" ", "-")
+
+
+_CANONICAL_LANE_FAMILIES: dict[str, tuple[str, str]] = {
+    "codex": ("codex", "openai"),
+    "claude-audit": ("claude", "anthropic"),
+    "claude-review": ("claude", "anthropic"),
+    "antigravity-cli": ("antigravity", "google"),
+    "muse-cli": ("muse", "muse"),
+    "cursor-cloud-agent": ("cursor", "cursor"),
+    "cursor-bugbot": ("cursor", "cursor"),
+    "grok-build": ("grok-bot", "xai"),
+    "devin": ("devin", "cognition"),
+    "devin-cli": ("devin", "cognition"),
+}
+_EXTRA_PROVIDER_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("codex", "openai", ("codex-cli", "codex-audit", "openai", "openai-codex", "gpt", "chatgpt")),
+    ("claude", "anthropic", ("claude-cli", "anthropic")),
+    ("antigravity", "google", ("antigravity-audit", "google")),
+    ("gemini", "google", ("gemini", "gemini-cli", "gemini-audit", "google-gemini")),
+    ("cursor", "cursor", ("cursor-agent",)),
+    ("devin", "cognition", ("devin-audit", "cognition")),
+    ("grok-bot", "xai", ("xai",)),
+    ("muse", "muse", ("muse-audit",)),
+    ("hermes", "hermes", ("hermes", "hermes-cli", "hermes-audit")),
+    ("human", "human", ("human", "operator")),
+)
+PROVIDER_ALIASES: dict[str, tuple[str, str]] = {
+    **{
+        _canonical_token(alias): _CANONICAL_LANE_FAMILIES[_canonical_token(target)]
+        for alias, target in PROVIDER_ALIAS_MAP.items()
+        if _canonical_token(target) in _CANONICAL_LANE_FAMILIES
+    },
+    **{
+        alias: (provider, family)
+        for provider, family, aliases in _EXTRA_PROVIDER_GROUPS
+        for alias in aliases
+    },
+}
+LANE_ALIASES: dict[str, str] = {
+    "auto": "auto",
+    "codex": "codex", "codex-audit": "codex", "codex-cli": "codex",
+    "claude": "claude", "claude-audit": "claude", "claude-code": "claude", "claude-cli": "claude", "claude-review": "claude",
+}
+
+
+class PreflightError(ValueError):
+    """Expected preflight configuration, exclusion, git, or invocation error."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class LocalDiff:
+    base_ref: str
+    base_sha: str
+    head_sha: str
+    diff_text: str
+    files: int
+    insertions: int
+    deletions: int
+    diff_bytes: int
+
+    def summary_dict(self) -> dict[str, int]:
+        return {"files": self.files, "insertions": self.insertions, "deletions": self.deletions, "diff_bytes": self.diff_bytes}
+
+
+@dataclass(frozen=True)
+class PreflightLaneRequest:
+    lane: str
+    base_ref: str
+    base_sha: str
+    head_sha: str
+    diff_text: str
+    diff_summary: Mapping[str, int]
+    prompt: str
+    repo_root: Path
+    timeout_seconds: int
+
+
+RunnerCallable = Callable[[PreflightLaneRequest], Mapping[str, Any]]
+
+
+def normalize_builder_vendor(raw: str) -> tuple[str, str]:
+    """Normalize a builder vendor alias to `(canonical_provider, vendor_family)`."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise PreflightError("UNKNOWN_BUILDER", "builder vendor must be a non-empty canonical provider name")
+    resolved = PROVIDER_ALIASES.get(_canonical_token(raw))
+    if resolved is None:
+        raise PreflightError(
+            "UNKNOWN_BUILDER",
+            "unrecognized builder vendor; pass a canonical provider (e.g. antigravity, codex, claude, cursor, devin, human)",
+        )
+    return resolved
+
+
+def _parse_builder_list(raw: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(not part for part in parts):
+        raise PreflightError("UNKNOWN_BUILDER", "builder vendor list contains an empty entry")
+    providers: list[str] = []
+    families: list[str] = []
+    for part in parts:
+        provider, family = normalize_builder_vendor(part)
+        if provider not in providers:
+            providers.append(provider)
+        if family not in families:
+            families.append(family)
+    return tuple(providers), tuple(families)
+
+
+@dataclass(frozen=True)
+class _BoundedSubprocessResult:
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    stdout_exceeded: bool
+    stderr_exceeded: bool
+    timed_out: bool
+
+
+def _terminate_process(proc: subprocess.Popen[bytes], lock: threading.Lock | None = None) -> None:
+    if lock is not None:
+        with lock:
+            _terminate_process(proc, None)
+        return
+    if os.name == "posix":
+        pgid = proc.pid
+
+        def _group_alive() -> bool:
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+
+        if proc.poll() is None or _group_alive():
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                if proc.poll() is not None and not _group_alive():
+                    break
+                time.sleep(0.02)
+            if proc.poll() is None or _group_alive():
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        return
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def _run_bounded_subprocess(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    timeout: int,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+    env: Mapping[str, str] | None = None,
+    stdin_bytes: bytes | None = None,
+) -> _BoundedSubprocessResult:
+    """Run a subprocess with portable thread-drained bounded stdout/stderr pipes."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "env": None if env is None else dict(env),
+        "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE if max_stderr_bytes > 0 else subprocess.DEVNULL,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    popen = subprocess.Popen(list(cmd), **popen_kwargs)
+    terminate_lock = threading.Lock()
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_exceeded = [False]
+    stderr_exceeded = [False]
+
+    def _drain(stream: Any, limit: int, chunks: list[bytes], exceeded_flag: list[bool]) -> None:
+        total = 0
+        read_fn = getattr(stream, "read1", stream.read)
+        try:
+            while True:
+                chunk = read_fn(min(65536, limit - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    exceeded_flag[0] = True
+                    _terminate_process(popen, terminate_lock)
+                    break
+                chunks.append(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def _feed_stdin(stream: Any, payload: bytes) -> None:
+        try:
+            stream.write(payload)
+            stream.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    threads: list[threading.Thread] = []
+    assert popen.stdout is not None
+    t_out = threading.Thread(target=_drain, args=(popen.stdout, max_stdout_bytes, stdout_chunks, stdout_exceeded), daemon=True)
+    t_out.start()
+    threads.append(t_out)
+    if popen.stderr is not None:
+        t_err = threading.Thread(target=_drain, args=(popen.stderr, max_stderr_bytes, stderr_chunks, stderr_exceeded), daemon=True)
+        t_err.start()
+        threads.append(t_err)
+    if stdin_bytes is not None and popen.stdin is not None:
+        t_in = threading.Thread(target=_feed_stdin, args=(popen.stdin, stdin_bytes), daemon=True)
+        t_in.start()
+        threads.append(t_in)
+
+    timed_out = False
+    try:
+        try:
+            popen.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate_process(popen, terminate_lock)
+    finally:
+        if timed_out or stdout_exceeded[0] or stderr_exceeded[0] or popen.poll() is None:
+            _terminate_process(popen, terminate_lock)
+        for thread in threads:
+            thread.join(timeout=2)
+        if any(thread.is_alive() for thread in threads):
+            _terminate_process(popen, terminate_lock)
+            for thread in threads:
+                thread.join(timeout=2)
+
+    return _BoundedSubprocessResult(
+        returncode=popen.returncode if popen.returncode is not None else -1,
+        stdout=b"".join(stdout_chunks),
+        stderr=b"".join(stderr_chunks),
+        stdout_exceeded=stdout_exceeded[0],
+        stderr_exceeded=stderr_exceeded[0],
+        timed_out=timed_out,
+    )
+
+
+def _run_git(
+    repo_root: Path, args: Sequence[str], *, timeout: int = 30, max_stdout_bytes: int | None = None
+) -> subprocess.CompletedProcess[str]:
+    stdout_limit = MAX_RUNNER_OUTPUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
+    try:
+        result = _run_bounded_subprocess(
+            ["git", *args],
+            cwd=repo_root,
+            timeout=timeout,
+            max_stdout_bytes=stdout_limit,
+            max_stderr_bytes=64 * 1024,
+        )
+    except OSError as exc:
+        raise PreflightError("GIT_ERROR", "failed to execute git command") from exc
+    if result.timed_out:
+        raise PreflightError("GIT_ERROR", "git command timed out")
+    if result.stdout_exceeded:
+        if max_stdout_bytes is not None:
+            raise PreflightError(
+                "DIFF_TOO_LARGE",
+                f"local diff exceeds preflight budget ({max_stdout_bytes} bytes); split into smaller slices before running preflight",
+            )
+        raise PreflightError("GIT_ERROR", "git command output exceeded size limit")
+    if result.stderr_exceeded:
+        raise PreflightError("GIT_ERROR", "git stderr output exceeded size limit")
+    try:
+        stdout = result.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PreflightError(
+            "GIT_ERROR",
+            "git output contained invalid UTF-8 bytes; preflight requires UTF-8 diff and commit metadata",
+        ) from exc
+    stderr = result.stderr.decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(["git", *args], result.returncode, stdout, stderr)
+
+
+def validate_base_ref(base_ref: str) -> str:
+    """Validate `--base` ref against option injection and invalid ref syntax."""
+    if not isinstance(base_ref, str):
+        raise PreflightError("INVALID_BASE_REF", "base ref must be a non-empty string")
+    cleaned = base_ref.strip()
+    if (
+        not cleaned or SAFE_GIT_REF_RE.fullmatch(cleaned) is None
+        or ".." in cleaned or "//" in cleaned or cleaned.endswith("/")
+        or any(seg.startswith(".") or seg.endswith((".", ".lock")) for seg in cleaned.split("/"))
+    ):
+        raise PreflightError("INVALID_BASE_REF", "invalid git base ref")
+    return cleaned
+
+
+def _extract_commit_builder_trailers(commit_message: str) -> list[str]:
+    """Extract `CODE_MOWER_BUILDER:` values strictly from the commit's final trailer block."""
+    paragraphs: list[list[str]] = []
+    current: list[str] = []
+    for raw_line in commit_message.replace("\r\n", "\n").splitlines():
+        if raw_line.strip():
+            current.append(raw_line)
+        elif current:
+            paragraphs.append(current)
+            current = []
+    if current:
+        paragraphs.append(current)
+    if len(paragraphs) < 2:
+        return []
+    unfolded: list[str] = []
+    for line in paragraphs[-1]:
+        if line[:1] in {" ", "\t"} and line.strip():
+            if not unfolded:
+                return []
+            unfolded[-1] = f"{unfolded[-1]} {line.strip()}"
+        elif TRAILER_KEY_LINE_RE.match(line):
+            unfolded.append(line.strip())
+        else:
+            return []
+    if not unfolded or not all(TRAILER_LINE_RE.match(entry) for entry in unfolded):
+        return []
+    return [m.group(1) for entry in unfolded if (m := BUILDER_TRAILER_RE.match(entry))]
+
+
+def resolve_builder_identities(
+    *, repo_root: Path, builder: str | None = None, env: Mapping[str, str] | None = None, head_sha: str | None = None
+) -> tuple[tuple[str, ...], tuple[str, ...], str]:
+    """Resolve active builder provider(s) and vendor family(ies) for author-exclusion."""
+    if builder is not None:
+        return (*_parse_builder_list(builder), "flag")
+    env_builder = (os.environ if env is None else env).get("CODE_MOWER_BUILDER")
+    if env_builder is not None and env_builder.strip():
+        return (*_parse_builder_list(env_builder), "env")
+    commit_ref = "HEAD"
+    if head_sha is not None:
+        if HEX_SHA_RE.fullmatch(head_sha) is None:
+            raise PreflightError("GIT_ERROR", "invalid head commit SHA for builder trailer lookup")
+        commit_ref = head_sha
+    log_proc = _run_git(repo_root, ("log", "-1", "--format=%B", commit_ref))
+    if log_proc.returncode == 0:
+        trailers = _extract_commit_builder_trailers(log_proc.stdout)
+        if trailers:
+            return (*_parse_builder_list(",".join(trailers)), "trailer")
+    raise PreflightError(
+        "MISSING_BUILDER",
+        "active builder vendor is required for author-exclusion; pass --builder, set CODE_MOWER_BUILDER, or add a CODE_MOWER_BUILDER:<vendor> trailer on HEAD",
+    )
+
+
+def select_preflight_lanes(lane: str, builder_families: Sequence[str]) -> tuple[str, ...]:
+    """Select eligible cross-vendor reviewer lane(s), refusing same-vendor self-review."""
+    if not isinstance(lane, str) or not lane.strip():
+        raise PreflightError("INVALID_LANE", "lane must be codex, claude, or auto")
+    normalized = LANE_ALIASES.get(_canonical_token(lane))
+    if normalized is None:
+        raise PreflightError("INVALID_LANE", "unsupported preflight lane; choose codex, claude, or auto")
+    excluded = frozenset(builder_families)
+    if normalized == "auto":
+        selected = tuple(name for name in SUPPORTED_LANES if LANE_VENDOR_FAMILY[name] not in excluded)
+        if not selected:
+            raise PreflightError("AUTHOR_EXCLUSION_VIOLATION", "no eligible cross-vendor preflight lane remains after author-exclusion")
+        return selected
+    if LANE_VENDOR_FAMILY[normalized] in excluded:
+        raise PreflightError(
+            "AUTHOR_EXCLUSION_VIOLATION",
+            f"author-exclusion refused: reviewer lane {normalized!r} shares vendor family with active builder",
+        )
+    return (normalized,)
+
+
+def _resolve_git_toplevel(repo_root: Path) -> Path:
+    proc = _run_git(repo_root, ("rev-parse", "--show-toplevel"))
+    toplevel = proc.stdout.strip()
+    if proc.returncode != 0 or not toplevel:
+        raise PreflightError("GIT_ERROR", "current directory is not a git repository")
+    return Path(toplevel).resolve()
+
+
+def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
+    """Compute local three-dot diff and advisory size summary against `base_ref`."""
+    safe_base = validate_base_ref(base_ref)
+    toplevel = _resolve_git_toplevel(repo_root)
+    head_proc = _run_git(toplevel, ("rev-parse", "--verify", "HEAD^{commit}"))
+    head_sha = head_proc.stdout.strip().lower()
+    if head_proc.returncode != 0 or HEX_SHA_RE.fullmatch(head_sha) is None:
+        raise PreflightError("GIT_ERROR", "current directory is not a git repository with a valid HEAD commit")
+    base_proc = _run_git(toplevel, ("rev-parse", "--verify", "--end-of-options", f"{safe_base}^{{commit}}"))
+    base_sha = base_proc.stdout.strip().lower()
+    if base_proc.returncode != 0 or HEX_SHA_RE.fullmatch(base_sha) is None:
+        raise PreflightError("MISSING_BASE_REF", "base ref not found in local git repository")
+
+    diff_range = f"{base_sha}...{head_sha}"
+    numstat_proc = _run_git(
+        toplevel,
+        ("diff", "--numstat", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
+        max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+    )
+    if numstat_proc.returncode != 0:
+        raise PreflightError("GIT_ERROR", "failed to compute git diff summary")
+    files = insertions = deletions = 0
+    for line in numstat_proc.stdout.splitlines():
+        parts = line.split("\t", 2)
+        if not line.strip() or len(parts) < 3:
+            continue
+        files += 1
+        if parts[0].isdigit():
+            insertions += int(parts[0])
+        if parts[1].isdigit():
+            deletions += int(parts[1])
+
+    diff_proc = _run_git(
+        toplevel,
+        ("diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
+        max_stdout_bytes=MAX_PROMPT_DIFF_BYTES,
+    )
+    if diff_proc.returncode != 0:
+        raise PreflightError("GIT_ERROR", "failed to compute git diff")
+    diff_text = diff_proc.stdout
+    return LocalDiff(
+        base_ref=safe_base, base_sha=base_sha, head_sha=head_sha, diff_text=diff_text,
+        files=files, insertions=insertions, deletions=deletions, diff_bytes=len(diff_text.encode("utf-8")),
+    )
+
+
+def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path) -> str:
+    """Build a read-only local preflight adversarial audit prompt using trusted base doctrine."""
+    if diff.diff_bytes > MAX_PROMPT_DIFF_BYTES:
+        raise PreflightError(
+            "DIFF_TOO_LARGE",
+            f"local diff ({diff.diff_bytes} bytes) exceeds preflight budget ({MAX_PROMPT_DIFF_BYTES} bytes); split into smaller slices before running preflight",
+        )
+    try:
+        doctrine = review_prompts.load_review_prompt(
+            ("base-audit",), trusted_git_ref=diff.base_sha, repo_root=repo_root, missing_ok=True
+        ).strip()
+    except (OSError, ValueError):
+        doctrine = ""
+    header = (
+        f"You are running a local {lane} pre-flight adversarial audit ({PREFLIGHT_BANNER}).\n"
+        f"Review git diff {diff.base_ref} ({diff.base_sha[:12]}...{diff.head_sha[:12]}). "
+        "You may inspect repository files read-only for surrounding context; do not edit files or run mutating commands.\n"
+        "Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', "
+        "concise summary, and findings[] (severity P0|P1|P2|P3, concise plain-English title, repo-relative file, integer line, detail).\n"
+    )
+    return f"{header}\n{doctrine}\n\n```diff\n{diff.diff_text}\n```\n" if doctrine else f"{header}\n```diff\n{diff.diff_text}\n```\n"
+
+
+def _parse_json_object(raw_text: str, *, lane: str) -> dict[str, Any]:
+    if len(raw_text.encode("utf-8")) > MAX_RUNNER_OUTPUT_BYTES:
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} output exceeded size limit")
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError as exc:
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} returned invalid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} returned non-object JSON")
+    return parsed
+
+
+def _resolve_cli(env_var: str, binary_name: str) -> str:
+    configured = os.environ.get(env_var, "").strip()
+    if configured:
+        candidate = Path(configured).expanduser()
+        if candidate.is_file():
+            return str(candidate.resolve())
+        found = shutil.which(configured)
+        if found:
+            return str(Path(found).resolve())
+        raise PreflightError("RUNNER_UNAVAILABLE", f"{binary_name} CLI configured via {env_var} was not found")
+    found = shutil.which(binary_name)
+    if not found:
+        raise PreflightError("RUNNER_UNAVAILABLE", f"{binary_name} CLI not found in PATH or {env_var}")
+    return str(Path(found).resolve())
+
+
+def _exec_lane_subprocess(
+    lane: str, cmd: Sequence[str], *, cwd: Path, prompt: str, timeout: int, env: Mapping[str, str]
+) -> subprocess.CompletedProcess[str]:
+    try:
+        result = _run_bounded_subprocess(
+            cmd,
+            cwd=cwd,
+            timeout=timeout,
+            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+            max_stderr_bytes=MAX_RUNNER_OUTPUT_BYTES,
+            env=env,
+            stdin_bytes=prompt.encode("utf-8"),
+        )
+    except OSError as exc:
+        raise PreflightError("RUNNER_FAILED", f"{lane} preflight invocation failed") from exc
+    if result.timed_out:
+        raise PreflightError("RUNNER_TIMEOUT", f"{lane} preflight lane timed out")
+    if result.stdout_exceeded or result.stderr_exceeded:
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} output exceeded size limit")
+    if result.returncode != 0:
+        raise PreflightError("RUNNER_FAILED", f"{lane} preflight lane exited {result.returncode}")
+    try:
+        stdout = result.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} emitted invalid UTF-8 output") from exc
+    stderr = result.stderr.decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(list(cmd), result.returncode, stdout, stderr)
+
+
+def _wire_scratch_tmpdir(env: dict[str, str], base_tmp: Path) -> Path:
+    scratch_tmp = base_tmp / "tmp"
+    scratch_tmp.mkdir(mode=0o700)
+    os.chmod(scratch_tmp, 0o700)
+    temp_str = str(scratch_tmp.resolve())
+    env["TMPDIR"] = temp_str
+    env["TEMP"] = temp_str
+    env["TMP"] = temp_str
+    env["PYTEST_DEBUG_TEMPROOT"] = temp_str
+    return scratch_tmp
+
+
+@contextmanager
+def _detached_head_worktree(repo_root: Path, head_sha: str, base_tmp: Path) -> Iterator[Path]:
+    """Check out exact `head_sha` into an isolated detached worktree and always clean it up."""
+    if HEX_SHA_RE.fullmatch(head_sha) is None:
+        raise PreflightError("GIT_ERROR", "invalid head commit SHA for detached preflight worktree")
+    worktree_path = base_tmp / "worktree"
+    worktree_resolved = worktree_path.resolve()
+    active_exc = False
+    add_succeeded = False
+    try:
+        add_proc = _run_git(
+            repo_root,
+            ("-c", f"core.hooksPath={os.devnull}", "worktree", "add", "--detach", str(worktree_path), head_sha),
+        )
+        if add_proc.returncode != 0 or not worktree_path.is_dir():
+            raise PreflightError("GIT_ERROR", "failed to create detached preflight worktree for head commit")
+        add_succeeded = True
+        yield worktree_resolved
+    except BaseException:
+        active_exc = True
+        raise
+    finally:
+        should_cleanup = add_succeeded or worktree_path.exists()
+        if not should_cleanup:
+            try:
+                list_proc = _run_git(repo_root, ("worktree", "list", "--porcelain"))
+                if list_proc.returncode == 0:
+                    should_cleanup = any(
+                        line.startswith("worktree ") and Path(line[9:].strip()).resolve() == worktree_resolved
+                        for line in list_proc.stdout.splitlines()
+                    )
+            except PreflightError:
+                should_cleanup = True
+        if should_cleanup:
+            cleanup_failed = False
+            try:
+                remove_proc = _run_git(repo_root, ("worktree", "remove", "--force", str(worktree_path)))
+                cleanup_failed = remove_proc.returncode != 0
+            except PreflightError:
+                cleanup_failed = True
+            if cleanup_failed:
+                if active_exc:
+                    print("preflight warning [GIT_ERROR]: failed to remove detached preflight worktree", file=sys.stderr)
+                else:
+                    raise PreflightError("GIT_ERROR", "failed to remove detached preflight worktree")
+
+
+def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
+    """Invoke the default local read-only reviewer CLI for `request.lane`."""
+    if not VERDICT_SCHEMA_PATH.is_file():
+        raise PreflightError("RUNNER_FAILED", "preflight verdict schema file is unavailable")
+    repo_cwd = Path(request.repo_root).expanduser().resolve()
+    if not repo_cwd.is_dir():
+        raise PreflightError("GIT_ERROR", "repository root directory is unavailable")
+    if request.lane == "codex":
+        cli = _resolve_cli("CODEX_CLI_PATH", "codex")
+        env = {k: v for k, v in os.environ.items() if k not in SCRUBBED_ENV_KEYS}
+        with tempfile.TemporaryDirectory(prefix="cm-preflight-codex-") as tmp:
+            tmp_path = Path(tmp)
+            _wire_scratch_tmpdir(env, tmp_path)
+            out_path = tmp_path / "verdict.json"
+            cmd = [
+                cli, "exec", "--ignore-user-config", "--sandbox", "read-only", "--skip-git-repo-check",
+                "--output-schema", str(VERDICT_SCHEMA_PATH), "--output-last-message", str(out_path), "-",
+            ]
+            with _detached_head_worktree(repo_cwd, request.head_sha, tmp_path) as worktree_cwd:
+                _exec_lane_subprocess("codex", cmd, cwd=worktree_cwd, prompt=request.prompt, timeout=request.timeout_seconds, env=env)
+            if out_path.is_symlink() or not out_path.is_file():
+                raise PreflightError("RUNNER_FAILED", "codex preflight lane produced no regular output file")
+            if out_path.stat().st_size > MAX_RUNNER_OUTPUT_BYTES:
+                raise PreflightError("INVALID_RUNNER_OUTPUT", "preflight lane codex output exceeded size limit")
+            try:
+                raw_codex_text = out_path.read_bytes().decode("utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise PreflightError("INVALID_RUNNER_OUTPUT", "preflight lane codex emitted unreadable or non-UTF-8 output") from exc
+            return _parse_json_object(raw_codex_text, lane="codex")
+    if request.lane == "claude":
+        cli = _resolve_cli("CLAUDE_CLI_PATH", "claude")
+        env, _ = clean_claude_cli_env(os.environ, unset_github_tokens=True, scrub_auth_overrides=True)
+        for key in SCRUBBED_ENV_KEYS:
+            env.pop(key, None)
+        try:
+            compact_schema = json.dumps(json.loads(VERDICT_SCHEMA_PATH.read_text(encoding="utf-8")), separators=(",", ":"))
+        except (OSError, ValueError) as exc:
+            raise PreflightError("RUNNER_FAILED", "preflight verdict schema could not be loaded") from exc
+        cmd = [
+            cli, "--print", "--output-format", "json", "--no-session-persistence",
+            "--setting-sources", "",
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            "--disable-slash-commands",
+            "--permission-mode", "plan",
+            "--tools", "Read,Grep,Glob",
+            "--allowedTools", "Read,Grep,Glob",
+            "--json-schema", compact_schema,
+        ]
+        with tempfile.TemporaryDirectory(prefix="cm-preflight-claude-") as tmp:
+            tmp_path = Path(tmp)
+            _wire_scratch_tmpdir(env, tmp_path)
+            with _detached_head_worktree(repo_cwd, request.head_sha, tmp_path) as worktree_cwd:
+                proc = _exec_lane_subprocess("claude", cmd, cwd=worktree_cwd, prompt=request.prompt, timeout=request.timeout_seconds, env=env)
+        envelope = _parse_json_object(proc.stdout, lane="claude")
+        if envelope.get("is_error"):
+            raise PreflightError("RUNNER_FAILED", "claude preflight lane reported an error envelope")
+        if isinstance(envelope.get("structured_output"), dict):
+            return envelope["structured_output"]
+        if isinstance(envelope.get("result"), dict):
+            return envelope["result"]
+        return _parse_json_object(envelope["result"], lane="claude") if isinstance(envelope.get("result"), str) else envelope
+    raise PreflightError("INVALID_LANE", "unsupported preflight lane")
+
+
+def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Validate and sanitize a single lane verdict using #1165's findings schema."""
+    if not isinstance(raw_result, Mapping):
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} returned non-mapping result")
+    raw_verdict = str(raw_result.get("verdict") or "").strip().lower()
+    if raw_verdict not in {"pass", "blocked"}:
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} returned invalid verdict")
+    if "findings" not in raw_result or not isinstance(raw_result.get("findings"), list):
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} findings must be an explicit JSON list")
+    raw_findings = raw_result["findings"]
+
+    prepared: list[dict[str, Any]] = []
+    blocking_count = 0
+    threshold = FAIL_ON_RANKS[fail_on]
+    for item in raw_findings or ():
+        if not isinstance(item, Mapping):
+            raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} returned non-object finding entry")
+        severity = str(item.get("severity") or "").strip().upper()
+        if severity not in audit_publication.FINDING_SEVERITIES:
+            raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} returned unsupported finding severity")
+        if audit_publication.FINDING_SEVERITY_RANK[severity] <= threshold:
+            blocking_count += 1
+        safe_file = audit_publication.sanitize_finding_file(item.get("file"))
+        safe_title = audit_publication.sanitize_finding_title(item.get("title"))
+        raw_id = item.get("finding_id")
+        finding_id = (
+            raw_id.strip()
+            if isinstance(raw_id, str) and raw_id.strip() and audit_publication.FINDING_ID_RE.fullmatch(raw_id.strip())
+            else stable_finding_id(lane, safe_title, safe_file)
+        )
+        raw_line = item.get("line", 0)
+        line = raw_line if type(raw_line) is int and 0 <= raw_line <= audit_publication.MAX_FINDING_LINE else 0
+        prepared.append({"finding_id": finding_id, "severity": severity, "file": safe_file, "line": line, "title": safe_title})
+
+    sanitized, findings_total, findings_truncated = audit_publication.extract_sanitized_findings_with_metadata(
+        {"verdict": raw_verdict.upper(), "findings": prepared}
+    )
+    try:
+        audit_publication.validate_findings(sanitized)
+    except audit_publication.Refused as exc:
+        raise PreflightError("UNSAFE_FINDING_PAYLOAD", "sanitized finding failed schema validation") from exc
+
+    effective_verdict = "blocked" if (blocking_count > 0 or (findings_total == 0 and raw_verdict == "blocked")) else "pass"
+    return {
+        "lane": lane, "vendor_family": LANE_VENDOR_FAMILY[lane], "verdict": effective_verdict,
+        "blocking_count": blocking_count, "findings_total": findings_total,
+        "findings_truncated": findings_truncated, "findings": sanitized,
+    }, prepared
+
+
+def run_preflight(
+    *, repo_root: Path | str = ".", base_ref: str = DEFAULT_BASE_REF, builder: str | None = None,
+    lane: str = "auto", fail_on: str = "P2", allow_empty: bool = False,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS, env: Mapping[str, str] | None = None,
+    runner: RunnerCallable | None = None,
+) -> dict[str, Any]:
+    """Run local cross-vendor preflight audit and return a sanitized structured report."""
+    fail_on_upper = str(fail_on or "").strip().upper()
+    if fail_on_upper not in FAIL_ON_RANKS:
+        raise PreflightError("INVALID_FAIL_ON", "fail-on severity must be p0, p1, or p2")
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS):
+        raise PreflightError("INVALID_TIMEOUT", f"timeout must be an integer between 1 and {MAX_TIMEOUT_SECONDS}")
+
+    root = _resolve_git_toplevel(Path(repo_root).expanduser().resolve())
+    diff = collect_local_diff(root, base_ref)
+    builder_providers, builder_families, builder_source = resolve_builder_identities(
+        repo_root=root, builder=builder, env=env, head_sha=diff.head_sha
+    )
+    selected_lanes = select_preflight_lanes(lane, builder_families)
+    if not diff.diff_text.strip() and not allow_empty:
+        raise PreflightError("EMPTY_DIFF", "local diff against base ref is empty; commit changes or pass --allow-empty")
+    if diff.diff_bytes > MAX_PROMPT_DIFF_BYTES:
+        raise PreflightError(
+            "DIFF_TOO_LARGE",
+            f"local diff ({diff.diff_bytes} bytes) exceeds preflight budget ({MAX_PROMPT_DIFF_BYTES} bytes); split into smaller slices before running preflight",
+        )
+
+    invoke = default_lane_runner if runner is None else runner
+    lane_results: list[dict[str, Any]] = []
+    combined_prepared: list[dict[str, Any]] = []
+    for selected_lane in selected_lanes:
+        request = PreflightLaneRequest(
+            lane=selected_lane, base_ref=diff.base_ref, base_sha=diff.base_sha, head_sha=diff.head_sha,
+            diff_text=diff.diff_text, diff_summary=diff.summary_dict(),
+            prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root),
+            repo_root=root, timeout_seconds=timeout_seconds,
+        )
+        try:
+            raw_result = invoke(request)
+        except PreflightError:
+            raise
+        except Exception as exc:
+            raise PreflightError("RUNNER_FAILED", f"preflight lane {selected_lane} raised an unexpected error") from exc
+        lane_payload, prepared = normalize_lane_result(selected_lane, raw_result, fail_on=fail_on_upper)
+        lane_results.append(lane_payload)
+        combined_prepared.extend(prepared)
+
+    top_findings, _, top_truncated = audit_publication.extract_sanitized_findings_with_metadata(
+        {"verdict": "PASS", "findings": combined_prepared}
+    )
+    try:
+        audit_publication.validate_findings(top_findings)
+    except audit_publication.Refused as exc:
+        raise PreflightError("UNSAFE_FINDING_PAYLOAD", "aggregated findings failed schema validation") from exc
+
+    total_findings = sum(item["findings_total"] for item in lane_results)
+    overall_verdict = "blocked" if any(item["verdict"] == "blocked" for item in lane_results) else "pass"
+    exit_code = EXIT_BLOCKED if overall_verdict == "blocked" else EXIT_PASS
+    return {
+        "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
+        "preflight_only": True, "merge_authority": False, "notice": PREFLIGHT_BANNER,
+        "base_ref": diff.base_ref, "base_sha": diff.base_sha, "head_sha": diff.head_sha,
+        "builder": builder_providers[0] if len(builder_providers) == 1 else ",".join(builder_providers),
+        "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
+        "fail_on": fail_on_upper, "diff_summary": diff.summary_dict(),
+        "verdict": overall_verdict, "exit_code": exit_code, "lanes": lane_results,
+        "findings_total": total_findings,
+        "findings_truncated": top_truncated or any(item["findings_truncated"] for item in lane_results) or (len(top_findings) < total_findings),
+        "findings": top_findings,
+    }
+
+
+def render_preflight_text(report: Mapping[str, Any]) -> str:
+    """Render a human-readable preflight report with mandatory non-merge-authority banner."""
+    s = report["diff_summary"]
+    border = "=" * len(PREFLIGHT_BANNER)
+    lines = [
+        border, PREFLIGHT_BANNER, border,
+        f"Base: {report['base_ref']} ({report['base_sha'][:12]}...{report['head_sha'][:12]})",
+        f"Builder: {report['builder']} (family: {', '.join(report['builder_families'])}; source: {report['builder_source']})",
+        f"Diff summary (advisory): {s['files']} file(s), +{s['insertions']} -{s['deletions']}, {s['diff_bytes']} bytes",
+        f"Fail-on threshold: {report['fail_on']}", "",
+    ]
+    for lane_item in report["lanes"]:
+        lines.append(
+            f"Lane {lane_item['lane']} ({lane_item['vendor_family']}): {lane_item['verdict'].upper()} "
+            f"(blocking={lane_item['blocking_count']}, findings_total={lane_item['findings_total']})"
+        )
+        for finding in lane_item["findings"]:
+            loc = f"{finding['file']}:{finding['line']}" if finding["line"] else finding["file"]
+            lines.append(f"  - [{finding['severity']}] {finding['title']} -- {loc} ({finding['finding_id']})")
+    lines.extend(["", f"Preflight verdict: {report['verdict'].upper()} (exit {report['exit_code']})"])
+    return "\n".join(lines) + "\n"
+
+
+class _PreflightArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that raises structured PreflightError instead of printing raw usage and exiting."""
+
+    def error(self, message: str) -> NoReturn:
+        raise PreflightError("INVALID_ARGS", "invalid preflight CLI arguments; run 'code-mower preflight --help' for usage")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = _PreflightArgumentParser(
+        prog="code-mower preflight",
+        description="Run local cross-vendor pre-flight adversarial audit (non-merge-authority).",
+    )
+    parser.add_argument("--base", default=DEFAULT_BASE_REF, help="Base git ref (default: origin/main).")
+    parser.add_argument("--builder", default=None, help="Active builder vendor for author-exclusion.")
+    parser.add_argument("--lane", default="auto", choices=("auto", "codex", "claude"), help="Reviewer lane (default: auto).")
+    parser.add_argument("--fail-on", default="p2", choices=("p2", "p1", "p0", "P2", "P1", "P0"), help="Blocking severity threshold.")
+    parser.add_argument("--allow-empty", action="store_true", help="Allow running on an empty diff.")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Per-lane timeout in seconds.")
+    parser.add_argument("--repo-root", default=".", help="Path to local git repository (default: current directory).")
+    parser.add_argument("--json", action="store_true", help="Emit sanitized structured JSON output.")
+    return parser
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    runner: RunnerCallable | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    want_json = "--json" in raw_argv
+    try:
+        args = _build_parser().parse_args(raw_argv)
+        want_json = bool(args.json)
+        report = run_preflight(
+            repo_root=args.repo_root, base_ref=args.base, builder=args.builder, lane=args.lane,
+            fail_on=args.fail_on, allow_empty=args.allow_empty, timeout_seconds=args.timeout,
+            env=env, runner=runner,
+        )
+    except PreflightError as exc:
+        if want_json:
+            print(json.dumps({
+                "schema": PREFLIGHT_ERROR_SCHEMA, "preflight_only": True, "merge_authority": False,
+                "notice": PREFLIGHT_BANNER, "error_code": exc.code, "message": exc.message, "exit_code": EXIT_ERROR,
+            }, indent=2, sort_keys=True))
+        else:
+            print(PREFLIGHT_BANNER, file=sys.stderr)
+            print(f"preflight error [{exc.code}]: {exc.message}", file=sys.stderr)
+        return EXIT_ERROR
+    except Exception:
+        if want_json:
+            print(json.dumps({
+                "schema": PREFLIGHT_ERROR_SCHEMA, "preflight_only": True, "merge_authority": False,
+                "notice": PREFLIGHT_BANNER, "error_code": "INTERNAL_ERROR",
+                "message": "unexpected internal error during preflight execution", "exit_code": EXIT_ERROR,
+            }, indent=2, sort_keys=True))
+        else:
+            print(PREFLIGHT_BANNER, file=sys.stderr)
+            print("preflight error [INTERNAL_ERROR]: unexpected internal error during preflight execution", file=sys.stderr)
+        return EXIT_ERROR
+
+    print(json.dumps(report, indent=2, sort_keys=True) if want_json else render_preflight_text(report), end="" if not want_json else "\n")
+    return int(report["exit_code"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

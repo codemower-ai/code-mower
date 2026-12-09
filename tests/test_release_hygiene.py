@@ -545,6 +545,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "next-steps",
                 "package",
                 "plan",
+                "preflight",
                 "project-context",
                 "prompts",
                 "productivity",

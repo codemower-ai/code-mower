@@ -1704,6 +1704,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/preflight.py",
+      "target": "src/code_mower/preflight.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/productivity_report.py",
       "target": "src/code_mower/productivity_report.py"
     },
