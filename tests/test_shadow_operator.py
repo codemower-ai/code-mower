@@ -227,17 +227,15 @@ class ShadowOperatorTests(unittest.TestCase):
             now[0] = 110.0
             op.tick_observe((_snap(1, repo="owner/repo", gate_state="ready", observed_at=110.0, pending_lanes=(), action_needed="none"),))
             self.assertEqual((store.get_work_item("pr:owner/repo#1").state, build_operator_lifecycle_view(store, lease_key="org/repo")["queue"]["total_active"]), ("ready", 1))
-            # 4. Valid current observation supersedes a preexisting corrupted future timestamp in the DB.
-            store._conn_or_raise().execute(
-                "UPDATE work_items SET payload_metadata_json=? WHERE work_key='pr:owner/repo#1'",
-                (json.dumps({**_snap(1, repo="owner/repo", gate_state="ready", observed_at=999.0, pending_lanes=(), action_needed="none").to_metadata()}),),
-            )
+            # 4. Clock rollback preserves newer observations against stale replays while flagging skew honestly.
+            now[0] = 200.0
+            op.tick_observe((_snap(1, repo="owner/repo", gate_state="ready", observed_at=200.0, pending_lanes=(), action_needed="none"),))
+            now[0] = 180.0
             skewed = build_operator_lifecycle_view(store, lease_key="org/repo")
             self.assertEqual((skewed["freshness"]["freshness_state"], skewed["freshness"]["clock_skew"]), ("stale", True))
-            now[0] = 120.0
-            res = op.tick_observe((_snap(1, repo="owner/repo", gate_state="needs_fix", observed_at=120.0, blocked_lanes=("codex",), action_needed="fix_findings"),))
-            recovered = build_operator_lifecycle_view(store, lease_key="org/repo")
-            self.assertEqual((res.items_recorded, store.get_work_item("pr:owner/repo#1").state, recovered["freshness"]["last_observed_at"], recovered["freshness"]["freshness_state"], recovered["freshness"]["clock_skew"]), (1, "needs_fix", 120.0, "fresh", False))
+            res = op.tick_observe((_snap(1, repo="owner/repo", gate_state="needs_fix", observed_at=150.0, blocked_lanes=("codex",), action_needed="fix_findings"),))
+            kept = store.get_work_item("pr:owner/repo#1")
+            self.assertEqual((res.items_recorded, res.items_unchanged, kept.state, kept.payload_metadata["observed_at"]), (0, 1, "ready", 200.0))
 
     def test_retire_pr_excludes_from_active_queue_allows_prune_and_reopen(self) -> None:
         now = [100.0]
@@ -264,12 +262,12 @@ class ShadowOperatorTests(unittest.TestCase):
             self.assertEqual([i["work_key"] for i in view["queue"]["active_items"]], ["pr:owner/repo#2"])
             retired_item = store.get_work_item("pr:owner/repo#1")
             self.assertEqual((retired_item.state, retired_item.payload_metadata["retired"], retired_item.payload_metadata["retired_outcome"], retired_item.payload_metadata["retired_at"]), ("completed", True, "completed", 110.0))
-            # Retire PR #2 at t=200; stale replays (observed_at <= 200) must NOT reopen it; fresh observed_at=210 reopens cleanly.
+            # Retire PR #2 at t=200; stale replays (including across clock rollback to t=180) must NOT reopen it; fresh t=210 reopens cleanly.
             now[0] = 200.0
             self.assertTrue(op.retire_pr("owner/repo", 2, outcome="cancelled"))
             self.assertEqual(store.get_work_item("pr:owner/repo#2").payload_metadata["retired_at"], 200.0)
-            for stale_obs in (150.0, 200.0):
-                now[0] = 205.0
+            for tick_now, stale_obs in ((180.0, 150.0), (205.0, 150.0), (205.0, 200.0)):
+                now[0] = tick_now
                 res_stale = op.tick_observe((_snap(2, repo="owner/repo", gate_state="waiting", observed_at=stale_obs, pending_lanes=("codex",), action_needed="wait_for_reviews"),))
                 self.assertEqual((res_stale.items_recorded, res_stale.items_unchanged), (0, 1))
                 v_stale = build_operator_lifecycle_view(store, lease_key="org/repo")

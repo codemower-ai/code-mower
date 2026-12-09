@@ -287,13 +287,13 @@ class ShadowOperator:
                         ret_at = existing.payload_metadata.get("retired_at")
                         if not (isinstance(ret_at, (int, float)) and not isinstance(ret_at, bool)):
                             ret_at = existing.updated_at
-                        if ret_at <= lease.acquired_at and snap.observed_at <= ret_at:
+                        if isinstance(ret_at, (int, float)) and not isinstance(ret_at, bool) and math.isfinite(ret_at) and snap.observed_at <= ret_at:
                             with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
                                 pass
                             unchanged += 1
                             continue
                     prev_obs = existing.payload_metadata.get("observed_at")
-                    if isinstance(prev_obs, (int, float)) and not isinstance(prev_obs, bool) and prev_obs <= lease.acquired_at and prev_obs > snap.observed_at:
+                    if isinstance(prev_obs, (int, float)) and not isinstance(prev_obs, bool) and math.isfinite(prev_obs) and prev_obs > snap.observed_at:
                         with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token):
                             pass
                         unchanged += 1
