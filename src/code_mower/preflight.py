@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import audit_publication
+from . import policy_profiles
 from . import pr_budget
 from . import prompts as review_prompts
 from .claude_cli_environment import clean_claude_cli_env
@@ -778,13 +779,26 @@ def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: 
 
 def run_preflight(
     *, repo_root: Path | str = ".", base_ref: str = DEFAULT_BASE_REF, builder: str | None = None,
-    lane: str = "auto", fail_on: str = "P2", allow_empty: bool = False,
+    lane: str = "auto", fail_on: str | None = None, policy_profile: str | None = None,
+    allow_empty: bool = False,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS, env: Mapping[str, str] | None = None,
     runner: RunnerCallable | None = None,
     budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
 ) -> dict[str, Any]:
     """Run local cross-vendor preflight audit and return a sanitized structured report."""
-    fail_on_upper = str(fail_on or "").strip().upper()
+    try:
+        resolved_profile = policy_profiles.resolve_policy_profile(policy_profile)
+    except ValueError as exc:
+        raise PreflightError(
+            "INVALID_POLICY_PROFILE",
+            f"policy profile must be one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}",
+        ) from exc
+    if fail_on is None:
+        fail_on_upper = resolved_profile.default_fail_on
+    elif isinstance(fail_on, str):
+        fail_on_upper = fail_on.strip().upper()
+    else:
+        fail_on_upper = ""
     if fail_on_upper not in FAIL_ON_RANKS:
         raise PreflightError("INVALID_FAIL_ON", "fail-on severity must be p0, p1, or p2")
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS):
@@ -850,6 +864,7 @@ def run_preflight(
         "base_ref": diff.base_ref, "base_sha": diff.base_sha, "head_sha": diff.head_sha,
         "builder": builder_providers[0] if len(builder_providers) == 1 else ",".join(builder_providers),
         "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
+        "policy_profile": resolved_profile.name,
         "fail_on": fail_on_upper, "diff_summary": diff.summary_dict(), "pr_budget": budget_report.to_dict(),
         "verdict": overall_verdict, "exit_code": exit_code, "lanes": lane_results,
         "findings_total": total_findings,
@@ -871,6 +886,8 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
     raw_budget = report.get("pr_budget")
     if isinstance(raw_budget, Mapping):
         lines.extend(pr_budget.format_pr_budget_summary(pr_budget.PrBudgetReport.from_dict(raw_budget)).splitlines())
+    if isinstance(report.get("policy_profile"), str):
+        lines.append(f"Policy profile: {report['policy_profile']}")
     lines.extend([f"Fail-on threshold: {report['fail_on']}", ""])
     for lane_item in report["lanes"]:
         lines.append(
@@ -899,7 +916,19 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base", default=DEFAULT_BASE_REF, help="Base git ref (default: origin/main).")
     parser.add_argument("--builder", default=None, help="Active builder vendor for author-exclusion.")
     parser.add_argument("--lane", default="auto", choices=("auto", "codex", "claude"), help="Reviewer lane (default: auto).")
-    parser.add_argument("--fail-on", default="p2", choices=("p2", "p1", "p0", "P2", "P1", "P0"), help="Blocking severity threshold.")
+    parser.add_argument(
+        "--policy-profile",
+        default=None,
+        type=lambda raw: raw.strip().lower(),
+        choices=policy_profiles.POLICY_PROFILE_NAMES,
+        help="Blocker policy profile (solo, team, regulated; default: team). Derives default --fail-on unless --fail-on is explicitly passed.",
+    )
+    parser.add_argument(
+        "--fail-on",
+        default=None,
+        choices=("p2", "p1", "p0", "P2", "P1", "P0"),
+        help="Blocking severity threshold (overrides --policy-profile default when explicitly set).",
+    )
     parser.add_argument("--allow-empty", action="store_true", help="Allow running on an empty diff.")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Per-lane timeout in seconds.")
     parser.add_argument("--max-loc", type=int, default=pr_budget.DEFAULT_MAX_LOC, help=f"Advisory PR budget max changed LOC (default: {pr_budget.DEFAULT_MAX_LOC}).")
@@ -929,8 +958,8 @@ def main(
             raise PreflightError("INVALID_BUDGET", str(exc)) from exc
         report = run_preflight(
             repo_root=args.repo_root, base_ref=args.base, builder=args.builder, lane=args.lane,
-            fail_on=args.fail_on, allow_empty=args.allow_empty, timeout_seconds=args.timeout,
-            env=env, runner=runner, budget_thresholds=budget_thresholds,
+            fail_on=args.fail_on, policy_profile=args.policy_profile, allow_empty=args.allow_empty,
+            timeout_seconds=args.timeout, env=env, runner=runner, budget_thresholds=budget_thresholds,
         )
     except PreflightError as exc:
         if want_json:

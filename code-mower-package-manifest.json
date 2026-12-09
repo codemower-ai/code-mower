@@ -1754,6 +1754,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/policy_profiles.py",
+      "target": "src/code_mower/policy_profiles.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/pr_budget.py",
       "target": "src/code_mower/pr_budget.py"
     },

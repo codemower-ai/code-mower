@@ -21,11 +21,13 @@ if __package__ in {None, "", "tools"}:
         from tools import audit_limits
     except ImportError:  # pragma: no cover - direct script execution fallback.
         import audit_limits  # type: ignore
+    import policy_profiles  # type: ignore
     import tracker_contract  # type: ignore
     import context_contract  # type: ignore
     import branch_policy  # type: ignore
 else:  # pragma: no cover - exercised after package extraction.
     from . import audit_limits
+    from . import policy_profiles
     from . import tracker_contract
     from . import context_contract
     from . import branch_policy
@@ -35,7 +37,7 @@ ALLOWED_LANE_TYPES = {"audit", "review"}
 ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"}
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
-ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes"}
+ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "policy_profile"}
 ALLOWED_PUBLICATION_KEYS = {"include_structured_findings"}
 BUILDER_IDENTITY_SECTIONS = {
     "labels",
@@ -795,9 +797,23 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 issues.append(
                     ConfigIssue(
                         f"audit.{key}",
-                        "must be budget_usd, max_diff_bytes, or max_diff_hard_limit_bytes",
+                        "must be budget_usd, max_diff_bytes, max_diff_hard_limit_bytes, or policy_profile",
                     )
                 )
+        if "policy_profile" in audit_map:
+            raw_profile = audit_map.get("policy_profile")
+            if not isinstance(raw_profile, str):
+                issues.append(
+                    ConfigIssue(
+                        "audit.policy_profile",
+                        f"must be a string naming one of {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}",
+                    )
+                )
+            else:
+                try:
+                    policy_profiles.resolve_policy_profile(raw_profile)
+                except ValueError as exc:
+                    issues.append(ConfigIssue("audit.policy_profile", str(exc)))
         if "budget_usd" in audit_map:
             try:
                 audit_limits.parse_budget_usd(
