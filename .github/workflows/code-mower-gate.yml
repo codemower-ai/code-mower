@@ -623,6 +623,10 @@ jobs:
                   or override_event_key > head_move_event_key
               )
           )
+          has_history_rewrite_event = any(
+              str(event.get("event") or "") in {"head_ref_force_pushed", "head_ref_restored"}
+              for event in events
+          )
           print(
               "history_warning_heads="
               + shlex.quote(
@@ -633,6 +637,8 @@ jobs:
                           head_sha=head_sha,
                           trusted_comment_author=trusted_comment_author,
                       )
+                      if has_history_rewrite_event
+                      else []
                   )
               )
           )
@@ -737,6 +743,61 @@ jobs:
               }
           fi
 
+          # CODE_MOWER_GATE_AUTOMERGE_REVOKE_BEGIN
+          automerge_revoke_attempted=false
+          automerge_token="${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}"
+          if [ "${CODE_MOWER_GATE_ENABLE_AUTO_MERGE}" = "true" ] && [ -s "${pr_file}" ] && python3 - "${pr_file}" <<'PY'
+          import json
+          import sys
+
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          raise SystemExit(0 if isinstance(data, dict) and data.get("auto_merge") else 1)
+          PY
+          then
+            revoke_labels_file="$(mktemp)"
+            if gh api --paginate --slurp \
+              "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" \
+              > "${revoke_labels_file}"; then
+              if ! python3 - "${revoke_labels_file}" "${CODE_MOWER_GATE_AUTO_MERGE_LABEL}" <<'PY'
+          import json
+          import sys
+
+          pages = json.load(open(sys.argv[1], encoding="utf-8"))
+          labels = (
+              [item for page in pages for item in page]
+              if pages and isinstance(pages[0], list)
+              else pages
+          )
+          expected = sys.argv[2]
+          raise SystemExit(0 if any(item.get("name") == expected for item in labels) else 1)
+          PY
+              then
+                automerge_revoke_attempted=true
+                disable_stderr_file="$(mktemp)"
+                if GH_TOKEN="${automerge_token}" gh pr merge "${PR_NUMBER}" \
+                  --repo "${GITHUB_REPOSITORY}" \
+                  --disable-auto >/dev/null 2>"${disable_stderr_file}"; then
+                  rm -f "${disable_stderr_file}"
+                  echo "::notice::Disabled queued auto-merge because label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent."
+                else
+                  disable_error="$(head -n 1 "${disable_stderr_file}")"
+                  rm -f "${disable_stderr_file}"
+                  gate_state="failure"
+                  gate_description="Failed to revoke queued auto-merge after authorization label was removed"
+                  gate_log_description="${gate_description}: ${disable_error:-unknown error}"
+                  echo "::warning::Label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent, and queued auto-merge could not be disabled: $(printf '%.200s' "${disable_error:-unknown error}"); failing gate closed."
+                fi
+              fi
+            else
+              gate_state="failure"
+              gate_description="Could not verify auto-merge authorization label while auto-merge is queued"
+              gate_log_description="${gate_description}"
+              echo "::warning::${gate_description}; failing gate closed."
+            fi
+            rm -f "${revoke_labels_file}"
+          fi
+          # CODE_MOWER_GATE_AUTOMERGE_REVOKE_END
+
           target_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
             -f state="${gate_state}" \
@@ -766,6 +827,7 @@ jobs:
             echo "::notice::Code Mower gate is green, but current auto-merge authorization could not be read."
             exit 0
           fi
+          automerge_token="${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}"
           if ! python3 - "${automerge_labels_file}" "${CODE_MOWER_GATE_AUTO_MERGE_LABEL}" <<'PY'
           import json
           import sys
@@ -781,12 +843,38 @@ jobs:
           PY
           then
             rm -f "${automerge_labels_file}"
+            if [ "${automerge_revoke_attempted:-false}" != "true" ] && [ -n "${pr_file:-}" ] && [ -s "${pr_file}" ] && python3 - "${pr_file}" <<'PY'
+          import json
+          import sys
+
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          raise SystemExit(0 if isinstance(data, dict) and data.get("auto_merge") else 1)
+          PY
+            then
+              disable_stderr_file="$(mktemp)"
+              if GH_TOKEN="${automerge_token}" gh pr merge "${PR_NUMBER}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --disable-auto >/dev/null 2>"${disable_stderr_file}"; then
+                rm -f "${disable_stderr_file}"
+                echo "::notice::Disabled queued auto-merge because label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent."
+              else
+                disable_error="$(head -n 1 "${disable_stderr_file}")"
+                rm -f "${disable_stderr_file}"
+                fail_description="Failed to revoke queued auto-merge after authorization label was removed"
+                echo "::warning::Label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent, and queued auto-merge could not be disabled: $(printf '%.200s' "${disable_error:-unknown error}"); republishing gate failure."
+                gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+                  -f state="failure" \
+                  -f context="${CODE_MOWER_GATE_CONTEXT:-code-mower/gate}" \
+                  -f description="${fail_description}" \
+                  -f target_url="${target_url:-https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-0}}" >/dev/null
+                exit 0
+              fi
+            fi
             echo "::notice::Code Mower gate is green. Auto-merge remains off until label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is added."
             exit 0
           fi
           rm -f "${automerge_labels_file}"
 
-          automerge_token="${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}"
           automerge_attempt=1
           automerge_max_attempts="${CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS:-5}"
           automerge_delay="${CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY:-5}"

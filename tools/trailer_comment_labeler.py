@@ -577,29 +577,6 @@ def resolve_label_decision(
 
     if author.lower() not in config.comment_authors():
         return None, f"ignored comment author: {author}"
-    reviewed_sha = extract_reviewed_sha(body)
-    event_attested_head_sha = (
-        reviewed_sha
-        if reviewed_sha
-        and current_head_sha
-        and not sha_matches_reviewed_head(reviewed_sha, current_head_sha)
-        else (current_head_sha or "")
-    )
-    if author.lower() == "github-actions[bot]" and not github_actions_comment_attested(
-        repo=repo,
-        body=body,
-        comment_id=comment.get("id"),
-        issue_number=issue_number,
-        head_sha=event_attested_head_sha,
-        workflow_paths=github_actions_workflows,
-        tokens=tokens,
-        actions_run_lookup=actions_run_lookup,
-        commit_pull_requests_lookup=commit_pull_requests_lookup,
-        repository_lookup=repository_lookup,
-        jobs_lookup=jobs_lookup,
-    ):
-        return None, "github-actions[bot] audit comment is not run-attested"
-
     if (
         config.is_configured_comment_author(author)
         and not config.is_default_comment_author(author)
@@ -623,6 +600,32 @@ def resolve_label_decision(
     if status is None:
         return None, f"comment is not a final {config.display_name} audit result"
 
+    reviewed_sha = extract_reviewed_sha(body)
+    if status != "needs" and not reviewed_sha:
+        return None, "audit result is missing Head SHA"
+
+    event_attested_head_sha = (
+        reviewed_sha
+        if reviewed_sha
+        and current_head_sha
+        and not sha_matches_reviewed_head(reviewed_sha, current_head_sha)
+        else (current_head_sha or "")
+    )
+    if author.lower() == "github-actions[bot]" and not github_actions_comment_attested(
+        repo=repo,
+        body=body,
+        comment_id=comment.get("id"),
+        issue_number=issue_number,
+        head_sha=event_attested_head_sha,
+        workflow_paths=github_actions_workflows,
+        tokens=tokens,
+        actions_run_lookup=actions_run_lookup,
+        commit_pull_requests_lookup=commit_pull_requests_lookup,
+        repository_lookup=repository_lookup,
+        jobs_lookup=jobs_lookup,
+    ):
+        return None, "github-actions[bot] audit comment is not run-attested"
+
     issue_labels = [
         str(label.get("name") or "")
         for label in issue.get("labels") or []
@@ -637,9 +640,6 @@ def resolve_label_decision(
     )
     if exclusion:
         return None, exclusion
-
-    if status != "needs" and not reviewed_sha:
-        return None, "audit result is missing Head SHA"
     if reviewed_sha and current_head_sha and not sha_matches_reviewed_head(reviewed_sha, current_head_sha):
         if not _is_latest_current_terminal_comment(
             event_comment={**comment, "issue_number": issue_number},
@@ -705,6 +705,50 @@ def resolve_label_decision(
         reviewed_sha=reviewed_sha,
         reason="audit blocked or incomplete",
     ), "label blocked"
+
+
+def _label_write_tokens(read_tokens: Sequence[GitHubToken]) -> tuple[GitHubToken, ...]:
+    """Prefer CODE_MOWER_LABEL_WRITE_TOKEN (e.g. github.token) for quiet label writes.
+
+    Using github.token for label removals and ``done`` additions avoids recursive
+    pull_request_target labeled/unlabeled storms when workflows run with a GitHub
+    App token, while falling back to read_tokens if absent or unauthorized.
+    """
+    write_value = (os.environ.get("CODE_MOWER_LABEL_WRITE_TOKEN") or "").strip()
+    if not write_value:
+        return tuple(read_tokens)
+    ordered = [GitHubToken("CODE_MOWER_LABEL_WRITE_TOKEN", write_value)]
+    for token in read_tokens:
+        if token.value != write_value:
+            ordered.append(token)
+    return tuple(ordered)
+
+
+def _label_mutation_tokens(
+    decision: LabelDecision,
+    config: LaneConfig,
+    read_tokens: Sequence[GitHubToken],
+) -> tuple[tuple[GitHubToken, ...], tuple[GitHubToken, ...]]:
+    """Select ``(add_tokens, remove_tokens)`` for a label decision.
+
+    Removals and adding the lane's ``done`` label prefer quiet ``github.token``
+    writes (the labeler's explicit ``workflow_dispatch`` recomputes the gate
+    once). Adding ``blocked`` or ``needs`` (or any non-``done`` label) uses the
+    event-generating ``read_tokens`` so downstream fix-round dispatch and
+    local-audit-request workflows continue to trigger.
+    """
+    quiet_tokens = _label_write_tokens(read_tokens)
+    add_tokens = quiet_tokens if decision.add_label == config.done_label else tuple(read_tokens)
+    return add_tokens, quiet_tokens
+
+
+def _record_labels_mutated() -> None:
+    """Emit labels_mutated=true to GITHUB_OUTPUT so the workflow still recomputes the gate."""
+    output_path = (os.environ.get("GITHUB_OUTPUT") or "").strip()
+    if not output_path:
+        return
+    with Path(output_path).open("a", encoding="utf-8") as handle:
+        handle.write("labels_mutated=true\n")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -890,7 +934,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ):
             print("skip: decision history changed before applying reconciled audit label")
             return 0
-    apply_label_decision(repo, decision, tokens=tokens)
+    add_tokens, remove_tokens = _label_mutation_tokens(decision, config, tokens)
+    apply_kwargs: dict[str, Any] = {"tokens": add_tokens}
+    if remove_tokens != add_tokens:
+        apply_kwargs["remove_tokens"] = remove_tokens
+    if (os.environ.get("GITHUB_OUTPUT") or "").strip():
+        apply_kwargs["on_mutated"] = _record_labels_mutated
+    apply_label_decision(repo, decision, **apply_kwargs)
     print(
         f"applied: add {decision.add_label}; remove {', '.join(decision.remove_labels)} "
         f"on {repo}#{decision.issue_number} ({decision.reason})"

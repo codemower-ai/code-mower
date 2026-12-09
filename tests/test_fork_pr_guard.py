@@ -205,6 +205,9 @@ class ForkPrGuardTests(unittest.TestCase):
         self.assertTrue(_guard_allows(job['if'], event_name='issue_comment', repository='owner/repo',
             head_repo=None, is_pr_comment=True, comment_body='<!-- CODE_MOWER_DECISION: {} -->',
             association='NONE', login='ext-authority', decision_authorities_var='ext-authority'))
+        # Gate must not broadly suppress [bot] label events (independent third-party Apps
+        # rely on pull_request_target labeled/unlabeled for gate reconciliation).
+        self.assertNotIn("endsWith(github.actor, '[bot]')", job['if'])
 
 
 if __name__ == "__main__":

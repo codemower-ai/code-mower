@@ -773,7 +773,6 @@ def latest_current_audit_verdict_detail(
     decision_authorities: Sequence[str] = (),
     context_required: bool = False,
 ) -> AuditVerdict | None:
-    verdicts: list[AuditVerdict] = []
     try:
         context_input = code_mower_context_review.latest_input(comments, authorities=decision_authorities)
     except (ValueError, TypeError, RecursionError):
@@ -785,6 +784,7 @@ def latest_current_audit_verdict_detail(
         comments,
         authorities=decision_authorities,
     )
+    candidates: list[tuple[AuditVerdict, str, str, object]] = []
     for index, comment in enumerate(comments):
         author = str(((comment.get("user") or {}).get("login")) or "")
         body = str(comment.get("body") or "")
@@ -808,26 +808,26 @@ def latest_current_audit_verdict_detail(
             unbound_failure = failed_context_check and code_mower_context_review.REVIEW_MARKER not in body
             if not matches and not unbound_failure:
                 continue
-        if not trusted_comment_author(lane, author, body, comment.get("id"), None):
-            continue
         if context_input is not None and failed_context_check:
             # A later failed authorization/input check must supersede an older
             # PASS even when both the code head and selected revision match.
             verdict = "unknown"
-        if verdict:
-            try:
-                comment_id = int(comment.get("id") or 0)
-            except (TypeError, ValueError):
-                comment_id = 0
-            updated = str(
-                comment.get("updated_at")
-                or comment.get("updatedAt")
-                or comment.get("created_at")
-                or comment.get("createdAt")
-                or ""
-            )
-            created = str(comment.get("created_at") or comment.get("createdAt") or "")
-            verdicts.append(
+        if not verdict:
+            continue
+        try:
+            comment_id = int(comment.get("id") or 0)
+        except (TypeError, ValueError):
+            comment_id = 0
+        updated = str(
+            comment.get("updated_at")
+            or comment.get("updatedAt")
+            or comment.get("created_at")
+            or comment.get("createdAt")
+            or ""
+        )
+        created = str(comment.get("created_at") or comment.get("createdAt") or "")
+        candidates.append(
+            (
                 AuditVerdict(
                     verdict=verdict,
                     updated_at=updated,
@@ -835,10 +835,17 @@ def latest_current_audit_verdict_detail(
                     comment_id=comment_id,
                     comment_index=index,
                     run_id=parse_audit_run_id(body),
-                )
+                ),
+                author,
+                body,
+                comment.get("id"),
             )
-    if verdicts:
-        return max(verdicts, key=lambda item: item.sort_key())
+        )
+    for candidate, author, body, raw_comment_id in sorted(
+        candidates, key=lambda item: item[0].sort_key(), reverse=True
+    ):
+        if trusted_comment_author(lane, author, body, raw_comment_id, None):
+            return candidate
     return None
 
 
@@ -881,11 +888,15 @@ def attested_non_current_audit_heads(
 ) -> list[str]:
     heads: list[str] = []
     seen_heads: set[str] = set()
-    for comment in comments:
+    comment_bodies = [str(comment.get("body") or "") for comment in comments]
+    for comment, body in zip(comments, comment_bodies, strict=True):
         author = str(((comment.get("user") or {}).get("login")) or "")
-        body = str(comment.get("body") or "")
         reviewed = audit_comment_head_sha(body)
         if not reviewed or reviewed in seen_heads or sha_matches(reviewed, head_sha):
+            continue
+        warning_marker = f"<!-- CODE_MOWER_HISTORY_REWRITE_WARNING previous={reviewed} current={head_sha} -->"
+        if any(warning_marker in existing for existing in comment_bodies):
+            seen_heads.add(reviewed)
             continue
         for lane in lanes:
             if not terminal_audit_trailer_verdict(lane, body):
@@ -1408,24 +1419,35 @@ def apply_label_decision(
     *,
     token: Optional[str] = None,
     tokens: Optional[Sequence[GitHubToken]] = None,
+    remove_tokens: Optional[Sequence[GitHubToken]] = None,
+    on_mutated: Optional[Callable[[], None]] = None,
 ) -> None:
     if tokens is None:
         if token is None:
             raise ValueError("token or tokens is required")
         tokens = (GitHubToken("GITHUB_TOKEN", token),)
-    github_request_with_fallback(
-        "POST",
-        f"/repos/{repo}/issues/{decision.issue_number}/labels",
-        tokens=tokens,
-        body={"labels": [decision.add_label]},
-    )
-    for label in decision.remove_labels:
+    delete_tokens = tokens if remove_tokens is None else remove_tokens
+    mutated = False
+    try:
         github_request_with_fallback(
-            "DELETE",
-            f"/repos/{repo}/issues/{decision.issue_number}/labels/{quote(label, safe='')}",
+            "POST",
+            f"/repos/{repo}/issues/{decision.issue_number}/labels",
             tokens=tokens,
-            allow_missing=True,
+            body={"labels": [decision.add_label]},
         )
+        mutated = True
+        for label in decision.remove_labels:
+            removed = github_request_with_fallback(
+                "DELETE",
+                f"/repos/{repo}/issues/{decision.issue_number}/labels/{quote(label, safe='')}",
+                tokens=delete_tokens,
+                allow_missing=True,
+            )
+            if removed is not None:
+                mutated = True
+    finally:
+        if mutated and on_mutated is not None:
+            on_mutated()
 
 
 def apply_or_log(repo: str, decision: LabelDecision, *, token: str, lane_name: str) -> None:

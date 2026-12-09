@@ -1790,17 +1790,45 @@ def response(req,**kwargs):
     return io.BytesIO(json.dumps(data).encode())
 urllib.request.urlopen=response
 """ + textwrap.dedent(block)
-            paths = []
-            for name, payload in [
-                ("labels", api_cur_codex.pr["labels"]),
-                ("comments", [all_comments]),
-                ("events", []),
-                ("pr", api_cur_codex.pr),
-                ("runs", []),
-            ]:
-                path = root / (name + ".json")
-                path.write_text(json.dumps(payload))
-                paths.append(str(path))
+            def run_gate(comments_list, events_list):
+                log_path.unlink(missing_ok=True)
+                paths = []
+                for name, payload in [
+                    ("labels", api_cur_codex.pr["labels"]),
+                    ("comments", [comments_list]),
+                    ("events", [events_list]),
+                    ("pr", api_cur_codex.pr),
+                    ("runs", []),
+                ]:
+                    path = root / (name + ".json")
+                    path.write_text(json.dumps(payload))
+                    paths.append(str(path))
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        "-c",
+                        program,
+                        str(fixture_path),
+                        str(log_path),
+                        *paths,
+                    ],
+                    cwd=dest,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                states = {
+                    line.split("=", 1)[0]: shlex.split(line.split("=", 1)[1])[0]
+                    for line in result.stdout.splitlines()
+                    if "=" in line
+                }
+                called_urls = json.loads(log_path.read_text())
+                return states, called_urls
+
             lanes = [
                 {
                     "id": x,
@@ -1824,43 +1852,52 @@ urllib.request.urlopen=response
                 "CODE_MOWER_OWNER_LOGIN": "",
                 "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "",
             }
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    "-S",
-                    "-c",
-                    program,
-                    str(fixture_path),
-                    str(log_path),
-                    *paths,
-                ],
-                cwd=dest,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            states = {
-                line.split("=", 1)[0]: shlex.split(line.split("=", 1)[1])[0]
-                for line in result.stdout.splitlines()
-                if "=" in line
-            }
-            self.assertEqual(states["gate_state"], "success", result.stdout)
-            self.assertEqual(json.loads(states["history_warning_heads"]), stale_heads)
-            called_urls = json.loads(log_path.read_text())
+            # 1. Linear PR (no force-push/restore event): ZERO /actions/runs or /jobs
+            #    lookups for the 3 stale rounds; only the 2 current-head runs are fetched.
+            states, called_urls = run_gate(all_comments, [])
+            self.assertEqual(states["gate_state"], "success")
+            self.assertEqual(json.loads(states["history_warning_heads"]), [])
             repo_calls = [u for u in called_urls if u.endswith("/repos/owner/repo")]
             run_calls = [u for u in called_urls if "/actions/runs/" in u and "/jobs?" not in u]
             job_calls = [u for u in called_urls if "/jobs?" in u]
-            # Repository metadata is fetched once per gate run, never per comment/lane.
             self.assertEqual(len(repo_calls), 1, called_urls)
-            # 2 current-head runs (codex + claude) + 3 unique stale heads (deduped across lanes) = 5 runs,
-            # each fetched once despite blocked + in_flight + missing + history_warning passes.
-            self.assertEqual(len(run_calls), 5, called_urls)
-            self.assertEqual(len(set(run_calls)), 5, called_urls)
-            self.assertEqual(len(job_calls), 5, called_urls)
-            self.assertEqual(len(set(job_calls)), 5, called_urls)
+            self.assertEqual(len(run_calls), 2, called_urls)
+            self.assertEqual(len(set(run_calls)), 2, called_urls)
+            self.assertEqual(len(job_calls), 2, called_urls)
+            self.assertEqual(len(set(job_calls)), 2, called_urls)
+
+            # 2. Force-pushed PR: attests the 3 unique stale heads (deduped across lanes)
+            #    plus 2 current-head runs = 5 runs total, each fetched once.
+            force_push_events = [{"event": "head_ref_force_pushed", "after_commit": {"sha": HEAD}}]
+            fp_states, fp_urls = run_gate(all_comments, force_push_events)
+            self.assertEqual(fp_states["gate_state"], "success")
+            self.assertEqual(json.loads(fp_states["history_warning_heads"]), stale_heads)
+            fp_run_calls = [u for u in fp_urls if "/actions/runs/" in u and "/jobs?" not in u]
+            fp_job_calls = [u for u in fp_urls if "/jobs?" in u]
+            self.assertEqual(len(fp_run_calls), 5, fp_urls)
+            self.assertEqual(len(set(fp_run_calls)), 5, fp_urls)
+            self.assertEqual(len(fp_job_calls), 5, fp_urls)
+            self.assertEqual(len(set(fp_job_calls)), 5, fp_urls)
+
+            # 3. Once history-rewrite warnings are already posted for stale heads,
+            #    subsequent gate runs skip stale run/job lookups completely (back to 2).
+            warned_comments = list(all_comments) + [
+                {
+                    "id": 900 + idx,
+                    "user": {"login": "github-actions[bot]"},
+                    "body": f"<!-- CODE_MOWER_HISTORY_REWRITE_WARNING previous={sha} current={HEAD} -->\nNotice",
+                    "created_at": "2026-12-07T00:11:00Z",
+                    "updated_at": "2026-12-07T00:11:00Z",
+                }
+                for idx, sha in enumerate(stale_heads)
+            ]
+            w_states, w_urls = run_gate(warned_comments, force_push_events)
+            self.assertEqual(w_states["gate_state"], "success")
+            self.assertEqual(json.loads(w_states["history_warning_heads"]), [])
+            w_run_calls = [u for u in w_urls if "/actions/runs/" in u and "/jobs?" not in u]
+            w_job_calls = [u for u in w_urls if "/jobs?" in u]
+            self.assertEqual(len(w_run_calls), 2, w_urls)
+            self.assertEqual(len(w_job_calls), 2, w_urls)
 
     def test_gate_workflow_has_per_pr_job_concurrency_group(self):
         import yaml
@@ -2257,6 +2294,8 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
         )
         self.assertIn("findings", projected)
         self.assertEqual(len(projected["findings"]), pub.MAX_FINDINGS)
+        self.assertEqual(projected["findings_total"], len(raw_findings))
+        self.assertTrue(projected["findings_truncated"])
         self.assertEqual(projected["findings"][0]["file"], "src/webhook.py")
         self.assertEqual(projected["findings"][1]["file"], pub.REDACTED_PATH)
         self.assertLessEqual(len(projected["findings"][1]["title"]), pub.MAX_FINDING_TITLE_CHARS)
@@ -2276,6 +2315,10 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
         self.assertIn("| ID | Severity | File | Line | Title |", body)
         self.assertIn("| F1 | P1 | `src/webhook.py` | 42 |", body)
         self.assertIn(f"| F2 | P2 | `{pub.REDACTED_PATH}` | 9 |", body)
+        self.assertIn(
+            f"Showing {pub.MAX_FINDINGS} of {len(raw_findings)} findings (truncated).",
+            body,
+        )
         self.assertNotIn("F11", body)
         for forbidden in (
             secret_tok,
@@ -3409,6 +3452,422 @@ class SealPropagationRetryTests(unittest.TestCase):
             self.assertEqual(prepare_mint["uses"], pinned, label)
             self.assertEqual(prepare_mint["with"].get("permission-contents"), "read", label)
             self.assertEqual(prepare_mint["with"].get("permission-pull-requests"), "read", label)
+
+    def test_latest_current_audit_verdict_short_circuits_newest_first_and_stays_fail_closed(self):
+        lane = {
+            "id": "codex",
+            "done": "codex-audit-done",
+            "blocked": "codex-audit-blocked",
+        }
+        old_same_head = {
+            "id": 101,
+            "created_at": "2026-12-08T01:00:00Z",
+            "updated_at": "2026-12-08T01:00:00Z",
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                f"Head SHA: `{HEAD}`\n"
+                "<!-- CODE_MOWER_AUDIT_RUN: run_id=501 -->\n"
+                "<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n"
+            ),
+        }
+        new_same_head = {
+            "id": 102,
+            "created_at": "2026-12-08T02:00:00Z",
+            "updated_at": "2026-12-08T02:00:00Z",
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                f"Head SHA: `{HEAD}`\n"
+                "<!-- CODE_MOWER_AUDIT_RUN: run_id=502 -->\n"
+                "<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n"
+            ),
+        }
+        # Newest comment attested -> short-circuits without checking superseded earlier comment.
+        checked_ids: list[object] = []
+
+        def _trust_all(_lane, _author, _body, cid, _sha):
+            checked_ids.append(cid)
+            return True
+
+        detail = lib.latest_current_audit_verdict_detail(
+            lane,
+            [old_same_head, new_same_head],
+            head_sha=HEAD,
+            trusted_comment_author=_trust_all,
+        )
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail.verdict, "done")
+        self.assertEqual(checked_ids, [102])
+
+        # Spoofed/unattested newest comment -> fails closed and falls back to attested older verdict.
+        checked_ids.clear()
+
+        def _trust_only_101(_lane, _author, _body, cid, _sha):
+            checked_ids.append(cid)
+            return cid == 101
+
+        fallback = lib.latest_current_audit_verdict_detail(
+            lane,
+            [old_same_head, new_same_head],
+            head_sha=HEAD,
+            trusted_comment_author=_trust_only_101,
+        )
+        self.assertIsNotNone(fallback)
+        self.assertEqual(fallback.verdict, "blocked")
+        self.assertEqual(checked_ids, [102, 101])
+
+    def test_publication_lane_routing_hint_filters_labelers_and_fails_closed(self):
+        import yaml
+
+        for rel_path in (
+            ".github/workflows/local-audit-publication.yml",
+            "src/code_mower/templates/workflows/local-audit-publication.yml.j2",
+        ):
+            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            parsed = yaml.safe_load(text)
+            self.assertEqual(
+                parsed["jobs"]["publish"]["outputs"].get("lane"),
+                "${{ steps.publish.outputs.lane }}",
+                rel_path,
+            )
+            self.assertEqual(parsed["jobs"]["reconcile"]["needs"], ["publish", "receipt"], rel_path)
+            self.assertIn('client_payload[lane]=${PUBLICATION_LANE}', text, rel_path)
+
+        for rel_path, expected_lane in (
+            (".github/workflows/codex-audit-labeler.yml", "codex"),
+            (".github/workflows/claude-audit-labeler.yml", "claude"),
+            ("src/code_mower/templates/workflows/trailer-comment-labeler.yml.j2", "__TRAILER_LANE__"),
+        ):
+            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIn(
+                f"(!github.event.client_payload.lane || github.event.client_payload.lane == '{expected_lane}')",
+                text,
+                rel_path,
+            )
+
+        # prepare_label_event accepts optional valid lane hint, rejects bogus lane/extra keys,
+        # and NEVER trusts a forged lane hint over the cryptographically attested comment lane.
+        _, api, _, _, _ = ConsumerTests().setup_case("codex", "PASS")
+        prepared = pub.prepare_label_event(
+            {
+                "action": pub.LABEL_EVENT,
+                "client_payload": {"publication_run_id": 800, "lane": "codex"},
+            },
+            {"TRAILER_LANE": "codex"},
+            api,
+        )
+        self.assertIsNotNone(prepared)
+        self.assertEqual(prepared["issue"]["number"], 42)
+
+        forged_hint = pub.prepare_label_event(
+            {
+                "action": pub.LABEL_EVENT,
+                "client_payload": {"publication_run_id": 800, "lane": "claude"},
+            },
+            {"TRAILER_LANE": "claude"},
+            api,
+        )
+        self.assertIsNone(forged_hint)
+
+        with self.assertRaises(pub.Refused):
+            pub.prepare_label_event(
+                {
+                    "action": pub.LABEL_EVENT,
+                    "client_payload": {"publication_run_id": 800, "lane": "bogus"},
+                },
+                {"TRAILER_LANE": "codex"},
+                api,
+            )
+
+    def test_trailer_labeler_skips_attestation_for_other_lane_or_non_verdict_comments(self):
+        from code_mower.lane_configs import load_lane_config
+
+        codex_cfg = load_lane_config("codex")
+        other_lane_event = {
+            "action": "created",
+            "issue": {"number": 42, "pull_request": {}, "labels": [], "user": {"login": "owner"}},
+            "comment": {
+                "id": 999,
+                "user": {"login": "github-actions[bot]"},
+                "body": (
+                    f"## Claude audit\nHead SHA: `{HEAD}`\n"
+                    "<!-- CODE_MOWER_AUDIT_RUN: run_id=12345 comment_id=999 -->\n"
+                    "<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->\n"
+                ),
+            },
+        }
+        api_calls: list[str] = []
+        decision, reason = labeler.resolve_label_decision(
+            other_lane_event,
+            current_head_sha=HEAD,
+            config=codex_cfg,
+            repo=REPO,
+            tokens=(lib.GitHubToken("TEST", "tok"),),
+            github_actions_workflows=(pub.WORKFLOW,),
+            actions_run_lookup=lambda rid: (api_calls.append(rid) or {}),
+        )
+        self.assertIsNone(decision)
+        self.assertIn("not a final Codex audit result", reason)
+        self.assertEqual(api_calls, [])
+
+    def test_project_local_preserves_findings_truncation_metadata_and_renders_notice(self):
+        public_repo = {**REPOSITORY, "private": False}
+        two_findings = [
+            {"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 1, "title": "First"},
+            {"finding_id": "F2", "severity": "P2", "file": "src/b.py", "line": 2, "title": "Second"},
+        ]
+        twelve_findings = [
+            {"finding_id": f"F{i}", "severity": "P2", "file": f"src/f{i}.py", "line": i, "title": f"Issue {i}"}
+            for i in range(1, 13)
+        ]
+        base_local = {
+            "schema": "code_mower.auditVerdictArtifact.v1",
+            "repo": REPO,
+            "lane_id": "codex-audit",
+            "pr_number": 42,
+            "head_sha_start": HEAD,
+            "head_sha_end": HEAD,
+            "verdict": "BLOCKED",
+            "created_at": "2026-12-08T00:00:00Z",
+            "source_run_id": 700,
+            "source_run_attempt": 1,
+            "source_job_id": 701,
+            "trailer": "<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->",
+            "comment_body": "## Codex audit (merge-authority lane)\n\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n",
+        }
+        now_ts = 1796688060
+        run = {"id": 800, "head_sha": "d" * 40}
+
+        full = pub.project_local(
+            {**base_local, "findings": two_findings},
+            public_repo,
+            lane="codex",
+            now=now_ts,
+            include_structured_findings=True,
+        )
+        self.assertEqual(full["findings_total"], 2)
+        self.assertFalse(full["findings_truncated"])
+        full_body = pub.render(full, run, 91)
+        self.assertNotIn("(truncated)", full_body)
+        self.assertNotIn("Showing ", full_body)
+
+        trunc = pub.project_local(
+            {**base_local, "findings": twelve_findings},
+            public_repo,
+            lane="codex",
+            now=now_ts,
+            include_structured_findings=True,
+        )
+        self.assertEqual(len(trunc["findings"]), pub.MAX_FINDINGS)
+        self.assertEqual(trunc["findings_total"], 12)
+        self.assertTrue(trunc["findings_truncated"])
+        trunc_body = pub.render(trunc, run, 92)
+        self.assertIn(f"Showing {pub.MAX_FINDINGS} of 12 findings (truncated).", trunc_body)
+
+        # Empty findings with unknown total must NOT report "Showing 0 of 0 findings (truncated)".
+        empty_unknown_body = pub._render_findings_section(
+            [], findings_total=0, findings_truncated=True
+        )
+        self.assertIn("Additional findings were truncated", empty_unknown_body)
+        self.assertNotIn("Showing 0 of 0", empty_unknown_body)
+
+        empty_none_body = pub._render_findings_section(
+            [], findings_total=None, findings_truncated=True
+        )
+        self.assertIn("Additional findings were truncated", empty_none_body)
+        self.assertNotIn("Showing 0 of 0", empty_none_body)
+
+        empty_known_body = pub._render_findings_section(
+            [], findings_total=5, findings_truncated=True
+        )
+        self.assertIn("Showing 0 of 5 findings (truncated", empty_known_body)
+
+    def test_labeler_uses_github_token_for_writes_and_app_token_for_gate_recompute(self):
+        import yaml
+
+        for rel_path in (
+            ".github/workflows/codex-audit-labeler.yml",
+            ".github/workflows/claude-audit-labeler.yml",
+            "src/code_mower/templates/workflows/trailer-comment-labeler.yml.j2",
+        ):
+            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIn("CODE_MOWER_LABEL_WRITE_TOKEN:", text, rel_path)
+            self.assertIn("github.token", text, rel_path)
+            self.assertIn("gh workflow run code-mower-gate.yml", text, rel_path)
+            if rel_path.endswith(".yml"):
+                parsed = yaml.safe_load(text)
+                steps = parsed["jobs"]["label"]["steps"]
+                apply_step = next(s for s in steps if "audit labels" in s.get("name", ""))
+                recompute_step = next(s for s in steps if s.get("name") == "Recompute Code Mower gate")
+                self.assertEqual(apply_step.get("id"), "apply_labels", rel_path)
+                self.assertIn("always()", str(recompute_step.get("if") or ""), rel_path)
+                self.assertIn(
+                    "steps.apply_labels.outputs.labels_mutated == 'true'",
+                    str(recompute_step.get("if") or ""),
+                    rel_path,
+                )
+                self.assertEqual(
+                    apply_step["env"].get("CODE_MOWER_LABEL_WRITE_TOKEN"),
+                    "${{ github.token }}",
+                    rel_path,
+                )
+                self.assertEqual(
+                    apply_step["env"].get("GITHUB_TOKEN"),
+                    "${{ steps.app-token.outputs.token || github.token }}",
+                    rel_path,
+                )
+                self.assertEqual(
+                    recompute_step["env"].get("GH_TOKEN"),
+                    "${{ steps.app-token.outputs.token || github.token }}",
+                    rel_path,
+                )
+
+        read_tokens = (
+            lib.GitHubToken("DISPATCH_TOKEN", "pat-tok"),
+            lib.GitHubToken("GITHUB_TOKEN", "app-tok"),
+        )
+        with patch.dict(os.environ, {"CODE_MOWER_LABEL_WRITE_TOKEN": "gh-actions-tok"}, clear=False):
+            write_tokens = labeler._label_write_tokens(read_tokens)
+        self.assertEqual(
+            write_tokens,
+            (
+                lib.GitHubToken("CODE_MOWER_LABEL_WRITE_TOKEN", "gh-actions-tok"),
+                lib.GitHubToken("DISPATCH_TOKEN", "pat-tok"),
+                lib.GitHubToken("GITHUB_TOKEN", "app-tok"),
+            ),
+        )
+        with patch.dict(os.environ, {"CODE_MOWER_LABEL_WRITE_TOKEN": ""}, clear=False):
+            self.assertEqual(labeler._label_write_tokens(read_tokens), read_tokens)
+
+        from code_mower.lane_configs import load_lane_config
+
+        codex_cfg = load_lane_config("codex")
+        quiet_first = (
+            lib.GitHubToken("CODE_MOWER_LABEL_WRITE_TOKEN", "gh-write-token"),
+            *read_tokens,
+        )
+        with patch.dict(os.environ, {"CODE_MOWER_LABEL_WRITE_TOKEN": "gh-write-token"}, clear=False):
+            # Adding done + removals both use quiet CODE_MOWER_LABEL_WRITE_TOKEN.
+            done_dec = lib.LabelDecision(42, "codex-audit-done", ("needs-codex-audit", "codex-audit-blocked"))
+            self.assertEqual(
+                labeler._label_mutation_tokens(done_dec, codex_cfg, read_tokens),
+                (quiet_first, quiet_first),
+            )
+            # Adding blocked or needs uses event-generating read_tokens so fix-round dispatch
+            # and local-audit-request still trigger, while DELETE removals stay quiet.
+            for event_label, removals in (
+                ("codex-audit-blocked", ("needs-codex-audit", "codex-audit-done")),
+                ("needs-codex-audit", ("codex-audit-done", "codex-audit-blocked")),
+            ):
+                dec = lib.LabelDecision(42, event_label, removals)
+                add_toks, rm_toks = labeler._label_mutation_tokens(dec, codex_cfg, read_tokens)
+                self.assertEqual(add_toks, read_tokens, event_label)
+                self.assertEqual(rm_toks, quiet_first, event_label)
+
+                calls: list[tuple[str, str, str]] = []
+                with patch.object(
+                    lib,
+                    "github_request_with_fallback",
+                    side_effect=lambda method, path, *, tokens, _calls=calls, **_kw: _calls.append(
+                        (method, path, tokens[0].name)
+                    ),
+                ):
+                    lib.apply_label_decision(REPO, dec, tokens=add_toks, remove_tokens=rm_toks)
+                self.assertEqual(calls[0][0], "POST")
+                self.assertEqual(calls[0][2], "DISPATCH_TOKEN")
+                self.assertTrue(
+                    all(m == "DELETE" and tok == "CODE_MOWER_LABEL_WRITE_TOKEN" for m, _, tok in calls[1:]),
+                    calls,
+                )
+
+        # Verify labeler.main() uses quiet write token for PASS (done) and event-generating
+        # token for BLOCKED add + quiet write token for BLOCKED removals.
+        for verdict, expect_add_tok, expect_rm_kw in (
+            ("PASS", "CODE_MOWER_LABEL_WRITE_TOKEN", False),
+            ("BLOCKED", "GITHUB_TOKEN", True),
+        ):
+            _, api, comment, lineage, identity = ConsumerTests().setup_case("codex", verdict)
+            event = pub.prepare_label_event(
+                {"action": pub.LABEL_EVENT, "client_payload": {"publication_run_id": 800, "lane": "codex"}},
+                {"TRAILER_LANE": "codex"},
+                api,
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "event.json"
+                path.write_text(json.dumps(event))
+                env = {
+                    "GITHUB_EVENT_PATH": str(path),
+                    "GITHUB_REPOSITORY": REPO,
+                    "GITHUB_TOKEN": "app-read-token",
+                    "CODE_MOWER_LABEL_WRITE_TOKEN": "gh-write-token",
+                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps(identity),
+                    "CODE_MOWER_DECISION_AUTHORITIES": "same-owner",
+                    "CODE_MOWER_GITHUB_ACTIONS_WORKFLOWS": pub.WORKFLOW,
+                    "CODEX_BOT_AUTHORS": "same-owner",
+                }
+                with (
+                    patch.dict(os.environ, env, clear=True),
+                    patch.object(labeler, "fetch_pull_request", return_value=api.pr),
+                    patch.object(labeler, "fetch_issue_comments", return_value=[lineage, comment]),
+                    patch.object(
+                        lib, "github_request_with_fallback", side_effect=ConsumerTests().lookup(api)
+                    ),
+                    patch.object(labeler, "apply_label_decision") as apply,
+                ):
+                    self.assertEqual(labeler.main(["--lane", "codex"]), 0)
+                apply.assert_called_once()
+                passed_tokens = apply.call_args.kwargs["tokens"]
+                self.assertEqual(passed_tokens[0].name, expect_add_tok, verdict)
+                if expect_rm_kw:
+                    rm_tokens = apply.call_args.kwargs["remove_tokens"]
+                    self.assertEqual(rm_tokens[0].name, "CODE_MOWER_LABEL_WRITE_TOKEN", verdict)
+                else:
+                    self.assertNotIn("remove_tokens", apply.call_args.kwargs, verdict)
+
+        # Partial quiet label write (POST succeeds, DELETE fails) still emits
+        # labels_mutated=true to GITHUB_OUTPUT so Recompute Code Mower gate runs,
+        # while the exception still propagates to fail the job visibly.
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_output = Path(tmp) / "github_output"
+            gh_output.write_text("", encoding="utf-8")
+            dec = lib.LabelDecision(42, "codex-audit-done", ("needs-codex-audit",))
+
+            def _partial_fail(method, path, **_kw):
+                if method == "POST":
+                    return [{"name": "codex-audit-done"}]
+                raise lib.GitHubRequestError(method, path, 502, "bad gateway")
+
+            with (
+                patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_output)}, clear=False),
+                patch.object(lib, "github_request_with_fallback", side_effect=_partial_fail),
+                self.assertRaises(lib.GitHubRequestError),
+            ):
+                lib.apply_label_decision(
+                    REPO,
+                    dec,
+                    tokens=quiet_first,
+                    on_mutated=labeler._record_labels_mutated,
+                )
+            self.assertIn("labels_mutated=true", gh_output.read_text(encoding="utf-8"))
+
+            # If POST itself fails (no mutation happened), labels_mutated is NOT emitted.
+            gh_output_fail = Path(tmp) / "github_output_fail"
+            gh_output_fail.write_text("", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_output_fail)}, clear=False),
+                patch.object(
+                    lib,
+                    "github_request_with_fallback",
+                    side_effect=lib.GitHubRequestError("POST", "/labels", 500, "err"),
+                ),
+                self.assertRaises(lib.GitHubRequestError),
+            ):
+                lib.apply_label_decision(
+                    REPO,
+                    dec,
+                    tokens=quiet_first,
+                    on_mutated=labeler._record_labels_mutated,
+                )
+            self.assertEqual(gh_output_fail.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":
