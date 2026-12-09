@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Run unittest modules concurrently across isolated worker subprocesses."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+RAN_TESTS_RE = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
+STATUS_LINE_RE = re.compile(r"^(OK|NO TESTS RAN|FAILED)(?: \(([^)]+)\))?$", re.MULTILINE)
+DETAIL_KEYS = ("skipped", "expected failures", "unexpected successes")
+DETAIL_ITEM_RE = re.compile(r"\b(skipped|expected failures|unexpected successes)=(\d+)\b")
+MODULE_RUNNER = """\
+import importlib, pathlib, sys, unittest
+sys.path.insert(0, sys.argv[1])
+try:
+    mod = importlib.import_module(sys.argv[2])
+except unittest.SkipTest as exc:
+    reason = str(exc)
+    class _SkippedModule(unittest.TestCase):
+        def test_module_skipped(self):
+            self.skipTest(reason)
+    suite = unittest.TestSuite([_SkippedModule("test_module_skipped")])
+else:
+    expected = pathlib.Path(sys.argv[4]).resolve()
+    actual = getattr(mod, "__file__", None)
+    if not actual or pathlib.Path(actual).resolve() != expected:
+        raise ImportError(
+            f"imported {sys.argv[2]!r} from {actual!r}, expected {str(expected)!r}"
+        )
+    suite = unittest.defaultTestLoader.loadTestsFromModule(mod, pattern=sys.argv[3])
+res = unittest.TextTestRunner(verbosity=1).run(suite)
+raise SystemExit(0 if res.wasSuccessful() else 1)
+"""
+# Modules that mutate repo-root build/temp paths or recursively walk ROOT run
+# sequentially after the parallel pool completes to prevent filesystem races.
+SERIAL_MODULES = frozenset({
+    "test_documentation.py",
+    "test_lineage_producer_artifacts.py",
+    "test_minimal_lineage_packaging.py",
+    "test_release_v142.py",
+})
+
+
+@dataclass(frozen=True)
+class ModuleResult:
+    label: str
+    elapsed: float
+    tests_run: int
+    failure_reason: str
+    stdout: str
+    stderr: str
+    details: dict[str, int]
+
+
+def _is_discoverable(path: Path, root: Path) -> bool:
+    parent = path.parent
+    while parent != root:
+        if not (parent / "__init__.py").is_file():
+            return False
+        parent = parent.parent
+    return True
+
+
+def _has_executable_code(path: Path) -> bool:
+    try:
+        body = ast.parse(path.read_text(encoding="utf-8"), filename=str(path)).body
+    except SyntaxError:
+        return True
+    if not body:
+        return False
+    return not (
+        len(body) == 1
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    )
+
+
+def find_unsupported_package_inits(start_dir: Path) -> list[str]:
+    root = start_dir.resolve()
+    unsupported: list[str] = []
+    for init_py in sorted(root.rglob("__init__.py")):
+        rel = init_py.relative_to(root)
+        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+            continue
+        if _is_discoverable(init_py, root) and _has_executable_code(init_py):
+            unsupported.append(rel.as_posix())
+    return unsupported
+
+
+def discover_test_files(start_dir: Path, pattern: str = "test*.py") -> list[Path]:
+    root = start_dir.resolve()
+    files = [
+        p for p in root.rglob(pattern)
+        if p.is_file() and _is_discoverable(p, root)
+        and not any(part.startswith(".") or part == "__pycache__" for part in p.relative_to(root).parts)
+    ]
+    return sorted(files, key=lambda p: (-p.stat().st_size, p.relative_to(root).as_posix()))
+
+
+def _worker_tempdir_parent() -> str | None:
+    if (
+        os.name == "posix"
+        and len(tempfile.gettempdir()) > 20
+        and os.path.isdir("/tmp")
+        and os.access("/tmp", os.W_OK | os.X_OK)
+    ):
+        return "/tmp"
+    return None
+
+
+def run_module(
+    path: Path,
+    start_dir: Path,
+    *,
+    pattern: str = "test*.py",
+    python: str = sys.executable,
+) -> ModuleResult:
+    rel = path.relative_to(start_dir)
+    label = rel.as_posix()
+    module_name = ".".join(rel.with_suffix("").parts)
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="u", dir=_worker_tempdir_parent()) as tmpdir:
+        env = {
+            **os.environ,
+            "TMPDIR": tmpdir,
+            "TEMP": tmpdir,
+            "TMP": tmpdir,
+            "PYTHON_COLORS": "0",
+            "NO_COLOR": "1",
+        }
+        env.setdefault("GIT_TERMINAL_PROMPT", "0")
+        cmd = [python, "-c", MODULE_RUNNER, str(start_dir), module_name, pattern, str(path.resolve())]
+        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    elapsed = time.monotonic() - started
+    matches = list(RAN_TESTS_RE.finditer(proc.stderr))
+    tests_run = int(matches[-1].group(1)) if matches else 0
+    status_kind = ""
+    details: dict[str, int] = {}
+    if matches:
+        status_match = STATUS_LINE_RE.search(proc.stderr[matches[-1].end() :])
+        if status_match:
+            status_kind = status_match.group(1)
+            if status_match.group(2):
+                for key, raw_count in DETAIL_ITEM_RE.findall(status_match.group(2)):
+                    details[key] = details.get(key, 0) + int(raw_count)
+    if proc.returncode != 0:
+        reason = f"exit code {proc.returncode}"
+    elif not matches or status_kind not in ("OK", "NO TESTS RAN"):
+        reason = "missing OK unittest summary"
+    elif status_kind == "NO TESTS RAN" and tests_run != 0:
+        reason = "inconsistent unittest summary"
+    else:
+        reason = ""
+    return ModuleResult(label, elapsed, tests_run, reason, proc.stdout, proc.stderr, details)
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-s", "--start-dir", default="tests")
+    parser.add_argument("-p", "--pattern", default="test*.py")
+    parser.add_argument("-j", "--workers", type=_positive_int, default=min(os.cpu_count() or 4, 8))
+    parser.add_argument("--top", type=int, default=10)
+    args = parser.parse_args(argv)
+
+    start_dir = Path(args.start_dir).resolve()
+    unsupported_inits = find_unsupported_package_inits(start_dir)
+    if unsupported_inits:
+        joined = ", ".join(unsupported_inits)
+        print(f"ERROR: unsupported non-empty package __init__.py (may define TestCase/load_tests): {joined}", file=sys.stderr)
+        return 1
+
+    files = discover_test_files(start_dir, args.pattern)
+    if not files:
+        print(f"ERROR: no test modules matched {args.pattern!r} under {start_dir}", file=sys.stderr)
+        return 1
+
+    parallel_files = [p for p in files if p.relative_to(start_dir).as_posix() not in SERIAL_MODULES]
+    serial_files = [p for p in files if p.relative_to(start_dir).as_posix() in SERIAL_MODULES]
+    workers = min(args.workers, len(parallel_files)) if parallel_files else 1
+    results: list[ModuleResult] = []
+    started = time.monotonic()
+    if parallel_files:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results.extend(
+                f.result()
+                for f in as_completed(
+                    pool.submit(run_module, p, start_dir, pattern=args.pattern)
+                    for p in parallel_files
+                )
+            )
+    for path in serial_files:
+        results.append(run_module(path, start_dir, pattern=args.pattern))
+    wall = time.monotonic() - started
+
+    failures = sorted((r for r in results if r.failure_reason), key=lambda r: r.label)
+    for failed in failures:
+        print(f"FAIL: {failed.label} ({failed.failure_reason})", file=sys.stderr)
+        output = "\n".join(s for s in (failed.stdout.rstrip(), failed.stderr.rstrip()) if s)
+        if output:
+            print(output, file=sys.stderr)
+
+    if args.top > 0:
+        slowest = sorted(results, key=lambda r: (-r.elapsed, r.label))[: args.top]
+        print(f"Slowest {len(slowest)} test modules:")
+        for item in slowest:
+            print(f"  {item.elapsed:6.2f}s  {item.tests_run:4d} tests  {item.label}")
+
+    total_tests = sum(r.tests_run for r in results)
+    cpu_sum = sum(r.elapsed for r in results)
+    if not failures and total_tests == 0:
+        print("ERROR: 0 unittest cases executed across all discovered modules", file=sys.stderr)
+        return 1
+    detail_parts = [
+        f"{key}={total}"
+        for key in DETAIL_KEYS
+        if (total := sum(r.details.get(key, 0) for r in results))
+    ]
+    if failures:
+        status = f"FAILED ({', '.join([f'{len(failures)} module(s) failed', *detail_parts])})"
+    else:
+        status = f"OK ({', '.join(detail_parts)})" if detail_parts else "OK"
+    print(f"Ran {total_tests} tests across {len(results)} modules in {wall:.2f}s (sum {cpu_sum:.1f}s, {workers} workers): {status}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

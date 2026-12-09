@@ -3,6 +3,7 @@ name: Code Mower CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -12,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13", "3.14"]
+        python-version: ${{ fromJson((github.event_name == 'pull_request' && !(startsWith(github.head_ref, 'release/') || startsWith(github.head_ref, 'release-'))) && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -45,7 +46,7 @@ jobs:
         run: python scripts/render_release.py --check
 
       - name: Unit tests
-        run: python -m unittest discover -s tests
+        run: python scripts/run_unittest_parallel.py
 
       - name: Compile sources
         run: python -m compileall src scripts

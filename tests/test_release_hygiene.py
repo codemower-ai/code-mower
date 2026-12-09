@@ -210,7 +210,13 @@ class ReleaseHygieneTests(unittest.TestCase):
     def test_ci_workflow_tests_supported_python_minors(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
-        self.assertIn('python-version: ["3.12", "3.13", "3.14"]', workflow)
+        self.assertIn('tags: ["v*"]', workflow)
+        self.assertIn(
+            "python-version: ${{ fromJson((github.event_name == 'pull_request' && "
+            "!(startsWith(github.head_ref, 'release/') || startsWith(github.head_ref, 'release-'))) "
+            '&& \'["3.12"]\' || \'["3.12", "3.13", "3.14"]\') }}',
+            workflow,
+        )
         self.assertIn("python-version: ${{ matrix.python-version }}", workflow)
         self.assertIn("if: matrix.python-version == '3.12'", workflow)
         self.assertIn("  package:\n    name: package\n", workflow)
@@ -228,7 +234,7 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertEqual(qualification["steps"][0]["with"]["ref"],
                          "${{ github.event.pull_request.head.sha || github.sha }}")
         self.assertNotIn("continue-on-error", qualification)
-        self.assertIn("      - name: Unit tests\n", workflow)
+        self.assertIn("      - name: Unit tests\n        run: python scripts/run_unittest_parallel.py\n", workflow)
         self.assertIn("      - name: Compile sources\n", workflow)
         self.assertIn('          --package-spec "$GITHUB_WORKSPACE"\n', workflow)
         self.assertNotIn("--allow-package-index", workflow)
