@@ -37,12 +37,45 @@ FAKE_GH = textwrap.dedent("""\
             echo "${GH_TOKEN:-} :: $*" >> "${FAKE_GH_LOG}"
             exit 0
             ;;
+          *pulls/*)
+            echo "${GH_TOKEN:-} :: $*" >> "${FAKE_GH_LOG}"
+            if [ "${FAKE_LIVE_PR_JSON:-}" = "__ERROR__" ]; then
+              echo "HTTP 502 Bad gateway" >&2
+              exit 1
+            fi
+            if [ -n "${FAKE_LIVE_PR_JSON:-}" ]; then
+              printf '%s\n' "${FAKE_LIVE_PR_JSON}"
+            else
+              printf '{"number":466,"auto_merge":null}\n'
+            fi
+            exit 0
+            ;;
         esac
       done
+      if [ -n "${FAKE_LABELS_DIR:-}" ]; then
+        lbl_count="$(cat "${FAKE_LABELS_COUNT}" 2>/dev/null || echo 0)"
+        lbl_count="$((lbl_count + 1))"
+        echo "${lbl_count}" > "${FAKE_LABELS_COUNT}"
+        if [ -f "${FAKE_LABELS_DIR}/${lbl_count}" ]; then
+          resp="$(cat "${FAKE_LABELS_DIR}/${lbl_count}")"
+          if [ "${resp}" = "__ERROR__" ]; then
+            echo "HTTP 500" >&2
+            exit 1
+          fi
+          printf '%s\n' "${resp}"
+          exit 0
+        fi
+      fi
       printf '%s\n' "${FAKE_LABELS_JSON:-[]}"
       exit 0
     fi
     echo "${GH_TOKEN:-} :: $*" >> "${FAKE_GH_LOG}"
+    is_disable_auto=0
+    for arg in "$@"; do
+      if [ "${arg}" = "--disable-auto" ]; then
+        is_disable_auto=1
+      fi
+    done
     count="$(cat "${FAKE_GH_COUNT}" 2>/dev/null || echo 0)"
     count="$((count + 1))"
     echo "${count}" > "${FAKE_GH_COUNT}"
@@ -57,6 +90,29 @@ FAKE_GH = textwrap.dedent("""\
         ;;
       unstable-then-success)
         if [ "${count}" -lt 3 ]; then
+          echo "GraphQL: Pull request is in unstable status (enablePullRequestAutoMerge)" >&2
+          exit 1
+        fi
+        echo "Merged pull request #466 (squashed commit ...)"
+        exit 0
+        ;;
+      unstable-then-revoke-ok)
+        if [ "${is_disable_auto}" -eq 1 ]; then
+          exit 0
+        fi
+        if [ "${count}" -lt 2 ]; then
+          echo "GraphQL: Pull request is in unstable status (enablePullRequestAutoMerge)" >&2
+          exit 1
+        fi
+        echo "Merged pull request #466 (squashed commit ...)"
+        exit 0
+        ;;
+      unstable-then-revoke-fail)
+        if [ "${is_disable_auto}" -eq 1 ]; then
+          echo "GraphQL: Resource not accessible by integration (HTTP 403)" >&2
+          exit 1
+        fi
+        if [ "${count}" -lt 2 ]; then
           echo "GraphQL: Pull request is in unstable status (enablePullRequestAutoMerge)" >&2
           exit 1
         fi
@@ -96,6 +152,8 @@ def _run_block(
     opt_in: bool = True,
     pr_payload: dict | None = None,
     gate_state: str = "success",
+    label_responses: list[str] | None = None,
+    live_pr_payload: dict | str | None = None,
 ) -> tuple[int, str, list[str]]:
     """Run the extracted gate block against a fake ``gh``; return exit/output/calls."""
     block = _automerge_block(TEMPLATE)
@@ -139,6 +197,23 @@ def _run_block(
         env["FAKE_LABELS_JSON"] = (
             '[{"name":"code-mower:auto-merge"}]' if opt_in else "[]"
         )
+        if live_pr_payload is not None:
+            import json
+            env["FAKE_LIVE_PR_JSON"] = (
+                live_pr_payload
+                if isinstance(live_pr_payload, str)
+                else json.dumps(live_pr_payload)
+            )
+        elif pr_payload is not None:
+            import json
+            env["FAKE_LIVE_PR_JSON"] = json.dumps(pr_payload)
+        if label_responses is not None:
+            labels_dir = Path(tmp) / "labels"
+            labels_dir.mkdir()
+            for idx, payload in enumerate(label_responses, start=1):
+                (labels_dir / str(idx)).write_text(payload, encoding="utf-8")
+            env["FAKE_LABELS_DIR"] = str(labels_dir)
+            env["FAKE_LABELS_COUNT"] = str(Path(tmp) / "labels_count")
         completed = subprocess.run(
             ["bash", "-c", script],
             check=False,
@@ -367,6 +442,123 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertEqual(len(calls), 3, output)
         self.assertIn("merge request accepted", output)
+
+    def test_label_removed_before_retry_aborts_without_merging(self) -> None:
+        opt_in_json = '[{"name":"code-mower:auto-merge"}]'
+        stale_un_queued_pr = {"number": 466, "auto_merge": None}
+        queued_pr = {
+            "number": 466,
+            "auto_merge": {"enabled_by": {"login": "owner"}, "merge_method": "squash"},
+        }
+
+        with self.subTest("label removed before retry #2 with live PR confirming auto_merge null"):
+            code, output, calls = _run_block(
+                "unstable-then-success",
+                pr_payload=stale_un_queued_pr,
+                live_pr_payload=stale_un_queued_pr,
+                label_responses=[opt_in_json, "[]"],
+            )
+            self.assertEqual(code, 0, output)
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn("--auto", calls[0])
+            self.assertIn("pulls/466", calls[1])
+            self.assertIn("Auto-merge remains off", output)
+            self.assertNotIn("merge request accepted", output)
+
+        with self.subTest("stale pr_file null but live PR refresh sees auto_merge enabled -> revokes"):
+            code, output, calls = _run_block(
+                "unstable-then-revoke-ok",
+                pr_payload=stale_un_queued_pr,
+                live_pr_payload=queued_pr,
+                label_responses=[opt_in_json, "[]"],
+            )
+            self.assertEqual(code, 0, output)
+            self.assertEqual(len(calls), 3, calls)
+            self.assertIn("--auto", calls[0])
+            self.assertIn("pulls/466", calls[1])
+            self.assertIn("--disable-auto", calls[2])
+            self.assertIn("Disabled queued auto-merge", output)
+            self.assertNotIn("merge request accepted", output)
+
+        with self.subTest("stale pr_file null, live PR refresh sees auto_merge enabled, revoke fails -> fails closed"):
+            code, output, calls = _run_block(
+                "unstable-then-revoke-fail",
+                pr_payload=stale_un_queued_pr,
+                live_pr_payload=queued_pr,
+                label_responses=[opt_in_json, "[]"],
+            )
+            self.assertEqual(code, 0, output)
+            self.assertEqual(len(calls), 4, calls)
+            self.assertIn("--auto", calls[0])
+            self.assertIn("pulls/466", calls[1])
+            self.assertIn("--disable-auto", calls[2])
+            self.assertIn(f"statuses/{HEAD_SHA}", calls[3])
+            self.assertIn("state=failure", calls[3])
+            self.assertIn("republishing gate failure", output)
+            self.assertNotIn("merge request accepted", output)
+
+        with self.subTest("live PR refresh failure before retry #2 attempts revoke and fails closed if unconfirmed"):
+            code, output, calls = _run_block(
+                "unstable-then-revoke-fail",
+                pr_payload=stale_un_queued_pr,
+                live_pr_payload="__ERROR__",
+                label_responses=[opt_in_json, "[]"],
+            )
+            self.assertEqual(code, 0, output)
+            self.assertEqual(len(calls), 4, calls)
+            self.assertIn("--auto", calls[0])
+            self.assertIn("pulls/466", calls[1])
+            self.assertIn("--disable-auto", calls[2])
+            self.assertIn(f"statuses/{HEAD_SHA}", calls[3])
+            self.assertIn("state=failure", calls[3])
+            self.assertIn("republishing gate failure", output)
+            self.assertNotIn("merge request accepted", output)
+
+        with self.subTest("live label lookup failure before retry #2 with live PR auto_merge null aborts cleanly"):
+            code, output, calls = _run_block(
+                "unstable-then-success",
+                pr_payload=stale_un_queued_pr,
+                live_pr_payload=stale_un_queued_pr,
+                label_responses=[opt_in_json, "__ERROR__"],
+            )
+            self.assertEqual(code, 0, output)
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn("--auto", calls[0])
+            self.assertIn("pulls/466", calls[1])
+            self.assertIn("authorization could not be read", output)
+            self.assertNotIn("merge request accepted", output)
+
+        with self.subTest("live label lookup failure before retry #2 with stale pr_file null and live PR auto_merge enabled revokes"):
+            code, output, calls = _run_block(
+                "unstable-then-revoke-ok",
+                pr_payload=stale_un_queued_pr,
+                live_pr_payload=queued_pr,
+                label_responses=[opt_in_json, "__ERROR__"],
+            )
+            self.assertEqual(code, 0, output)
+            self.assertEqual(len(calls), 3, calls)
+            self.assertIn("--auto", calls[0])
+            self.assertIn("pulls/466", calls[1])
+            self.assertIn("--disable-auto", calls[2])
+            self.assertIn("Disabled queued auto-merge", output)
+            self.assertNotIn("merge request accepted", output)
+
+        with self.subTest("live label lookup failure and live PR refresh failure before retry #2 fails closed"):
+            code, output, calls = _run_block(
+                "unstable-then-revoke-fail",
+                pr_payload=stale_un_queued_pr,
+                live_pr_payload="__ERROR__",
+                label_responses=[opt_in_json, "__ERROR__"],
+            )
+            self.assertEqual(code, 0, output)
+            self.assertEqual(len(calls), 4, calls)
+            self.assertIn("--auto", calls[0])
+            self.assertIn("pulls/466", calls[1])
+            self.assertIn("--disable-auto", calls[2])
+            self.assertIn(f"statuses/{HEAD_SHA}", calls[3])
+            self.assertIn("state=failure", calls[3])
+            self.assertIn("republishing gate failure", output)
+            self.assertNotIn("merge request accepted", output)
 
     def test_persistent_transient_stays_bounded_and_green(self) -> None:
         code, output, calls = _run_block("always-unstable", max_attempts="3")
