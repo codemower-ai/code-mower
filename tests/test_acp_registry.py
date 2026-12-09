@@ -75,7 +75,7 @@ class AcpRegistryTests(unittest.TestCase):
             ("npx", ["npx", "--unknown-flag", "demo-acp@1.2.3"]), ("npx", ["npx", "--registry", "https://evil.test", "demo-acp@1.2.3"]),
             ("npx", ["npx", "-p", "@scope/foo@1.2.3", "-c", "id"]), ("npx", ["npx", "-p", "@scope/foo@2.0.0", "foo"]),
             ("pip", ["pip", "install", "demo-acp"]), ("pip", ["pip", "install", "demo-acp==2.0.0"]), ("pip", ["pip", "install", "demo-acp>=1.2.3"]),
-            ("pip", ["pip", "install", "demo-acp==1.2.3", "unpinned"]), ("pip", ["pip", "install", "-r", "reqs.txt"]), ("pip", ["pip", "install", "--pre", "demo-acp==1.2.3"]),
+            ("pip", ["pip", "install", "demo-acp==1.2.3", "unpinned"]), ("pip", ["pip", "install", "-r", "reqs.txt"]), ("pip", ["pip", "install", "--pre", "demo-acp==1.2.3"]), ("pip", ["pip", "install", "--require-hashes", "demo-acp==1.2.3"]),
         ):
             bad.append((f"pin:{kind}:{argv!r}", _index_bytes(_entry(distribution_kind=kind, platforms={"darwin-arm64": {"argv": argv}}))))
         for kind, ver, argv in (
@@ -91,7 +91,7 @@ class AcpRegistryTests(unittest.TestCase):
             parse_registry_index(_index_bytes(_entry(display_name=fake_secret)))
         self.assertNotIn(fake_secret, str(ctx.exception))
 
-    def test_offline_cache_roundtrip_corrupt_oversized_and_security(self) -> None:
+    def test_offline_cache_roundtrip_corrupt_oversized_and_containment(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root, cache = Path(tmp), Path(tmp) / "nested" / "registry.json"
             self.assertEqual(load_cached_registry(cache, trusted_root=root).status, "unavailable_offline")
@@ -101,7 +101,6 @@ class AcpRegistryTests(unittest.TestCase):
             self.assertNotIn("extra_unrecognized", written_text)
             self.assertNotIn("extra_top", written_text)
             self.assertNotIn("ghp_", written_text)
-            self.assertEqual((stat.S_IMODE(os.lstat(saved).st_mode), stat.S_IMODE(os.lstat(cache.parent).st_mode)), (0o600, 0o700))
             loaded = load_cached_registry(cache, trusted_root=root)
             self.assertTrue(loaded.status == "loaded" and loaded.index is not None and loaded.index.get_entry("demo-acp") is not None)
             self.assertEqual(load_cached_registry(cache, trusted_root=root, max_bytes=16).status, "corrupt_cache")
@@ -113,21 +112,35 @@ class AcpRegistryTests(unittest.TestCase):
             with self.assertRaises(AcpRegistryError):
                 save_cached_registry(root / "bad.json", b"{broken", trusted_root=root)
             self.assertFalse((root / "bad.json").exists())
+            subdir = root / "subdir"
+            subdir.mkdir()
+            for bad in (subdir, root / ".." / "escape.json"):
+                with self.assertRaises(AcpRegistryError):
+                    save_cached_registry(bad, _index_bytes(), trusted_root=root)
+                with self.assertRaises(AcpRegistryError):
+                    load_cached_registry(bad, trusted_root=root)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions only")
+    def test_posix_cache_permissions_symlinks_hardlinks_and_win_mode_sim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, cache = Path(tmp), Path(tmp) / "nested" / "registry.json"
+            saved = save_cached_registry(cache, _index_bytes(), trusted_root=root)
+            self.assertEqual((stat.S_IMODE(os.lstat(saved).st_mode), stat.S_IMODE(os.lstat(cache.parent).st_mode)), (0o600, 0o700))
             real = save_cached_registry(root / "ok.json", _index_bytes(), trusted_root=root)
             sym_t, dangling, sym_d, hard = root / "sym.json", root / "dangling.json", root / "symdir", root / "hard.json"
             os.symlink(real, sym_t)
             os.symlink(root / "missing.json", dangling)
             os.symlink(root, sym_d)
             os.link(real, hard)
-            subdir, shared, world = root / "subdir", root / "shared", root / "world"
-            for d, mode in ((subdir, 0o700), (shared, 0o755), (world, 0o777)):
+            shared, world = root / "shared", root / "world"
+            for d, mode in ((shared, 0o755), (world, 0o777)):
                 d.mkdir(mode=mode)
                 os.chmod(d, mode)
-            for bad in (sym_t, dangling, sym_d / "x.json", hard, subdir, root / ".." / "escape.json", shared / "x.json", world / "x.json"):
+            for bad in (sym_t, dangling, sym_d / "x.json", hard, shared / "x.json", world / "x.json"):
                 with self.subTest(save_bad=bad.name), self.assertRaises(AcpRegistryError):
                     save_cached_registry(bad, _index_bytes(), trusted_root=root)
             self.assertEqual((stat.S_IMODE(os.lstat(shared).st_mode), stat.S_IMODE(os.lstat(world).st_mode)), (0o755, 0o777))
-            for bad in (sym_t, dangling, sym_d / "ok.json", hard, subdir, root / ".." / "escape.json", world / "ok.json"):
+            for bad in (sym_t, dangling, sym_d / "ok.json", hard, world / "ok.json"):
                 with self.subTest(load_bad=bad.name), self.assertRaises(AcpRegistryError):
                     load_cached_registry(bad, trusted_root=root)
             nested_priv = world / "private_0700"
