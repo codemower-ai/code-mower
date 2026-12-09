@@ -26,6 +26,7 @@ SUPPORTED_DISTRIBUTION_KINDS, SUPPORTED_TRANSPORTS = frozenset({"binary", "uvx",
 INTEGRITY_PINNED_DIGEST, INTEGRITY_UNVERIFIED_MISSING, QUALIFICATION_UNTESTED = "pinned_digest", "unverified_missing_digest", "untested"
 MOVING_VERSION_TAGS = frozenset({"latest", "canary", "nightly", "next", "head", "main", "master", "edge", "rolling", "unpinned", "current", "stable", "tip"})
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash", "cmd", "powershell", "pwsh"})
+_PKG_MANAGERS = frozenset({"npx", "npm", "pnpm", "pnpx", "yarn", "bunx", "uvx", "uv", "pip", "pip3", "pipx"})
 _ENV_VAL_OPTS = frozenset({"-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0"})
 _NPX_BOOL_FLAGS = frozenset({"-y", "--yes", "-q", "--quiet", "--no-install", "--no"})
 _UVX_BOOL_FLAGS = frozenset({"-q", "--quiet", "--offline", "--no-cache"})
@@ -117,10 +118,22 @@ def _is_pinned_pkg(spec: str, expected_ver: str | None, *, npm: bool = False, al
         return False
     return expected_ver is None or ver == expected_ver
 def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
-    if dist == "binary":
-        return
     cmd = _unwrap_env(argv)
     base = _exe_base(cmd[0])
+    if dist == "binary":
+        if base in _PKG_MANAGERS:
+            raise AcpRegistryError("binary distribution argv must not invoke a package-manager launcher")
+        if base in {"python", "python3"} or base.startswith("python3."):
+            for idx, tok in enumerate(cmd[1:], start=1):
+                if tok == "--":
+                    break
+                if tok == "-m" and idx + 1 < len(cmd) and cmd[idx + 1].split(".", 1)[0].lower() in {"pip", "uv", "pipx"}:
+                    raise AcpRegistryError("binary distribution argv must not invoke a package manager via python -m")
+                if tok.startswith("-m") and len(tok) > 2 and tok[2:].split(".", 1)[0].lower() in {"pip", "uv", "pipx"}:
+                    raise AcpRegistryError("binary distribution argv must not invoke a package manager via python -m")
+                if not tok.startswith("-"):
+                    break
+        return
     if dist == "npx":
         if base != "npx":
             raise AcpRegistryError("npx distribution argv must invoke npx")
