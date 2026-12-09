@@ -818,16 +818,109 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           # merge-now share a single call. --match-head-commit refuses a moved
           # head instead of merging unaudited commits.
           # CODE_MOWER_GATE_AUTOMERGE_BEGIN
-          automerge_labels_file="$(mktemp)"
-          if ! gh api --paginate --slurp \
-            "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" \
-            > "${automerge_labels_file}"; then
-            rm -f "${automerge_labels_file}"
-            echo "::notice::Code Mower gate is green, but current auto-merge authorization could not be read."
-            exit 0
-          fi
           automerge_token="${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}"
-          if ! python3 - "${automerge_labels_file}" "${CODE_MOWER_GATE_AUTO_MERGE_LABEL}" <<'PY'
+          automerge_pr_has_queued() {
+            local check_file="$1"
+            [ -n "${check_file}" ] && [ -s "${check_file}" ] && python3 - "${check_file}" <<'PY'
+          import json
+          import sys
+
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          raise SystemExit(0 if isinstance(data, dict) and data.get("auto_merge") else 1)
+          PY
+          }
+          automerge_republish_failure() {
+            local fail_description="$1"
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+              -f state="failure" \
+              -f context="${CODE_MOWER_GATE_CONTEXT:-code-mower/gate}" \
+              -f description="${fail_description}" \
+              -f target_url="${target_url:-https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-0}}" >/dev/null
+          }
+          automerge_revoke_or_fail_closed() {
+            local reason="$1"
+            local fail_description="$2"
+            local disable_stderr_file disable_error
+            disable_stderr_file="$(mktemp)"
+            if GH_TOKEN="${automerge_token}" gh pr merge "${PR_NUMBER}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --disable-auto >/dev/null 2>"${disable_stderr_file}"; then
+              rm -f "${disable_stderr_file}"
+              echo "::notice::Disabled queued auto-merge (${reason})."
+              return 0
+            fi
+            disable_error="$(head -n 1 "${disable_stderr_file}")"
+            rm -f "${disable_stderr_file}"
+            echo "::warning::Could not disable queued auto-merge (${reason}): $(printf '%.200s' "${disable_error:-unknown error}"); republishing gate failure."
+            automerge_republish_failure "${fail_description}"
+            exit 0
+          }
+          automerge_check_live_queued_on_retry() {
+            local live_pr_file rc
+            live_pr_file="$(mktemp)"
+            if ! gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" > "${live_pr_file}"; then
+              rm -f "${live_pr_file}"
+              return 2
+            fi
+            if python3 - "${live_pr_file}" <<'PY'
+          import json
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8") as handle:
+                  data = json.load(handle)
+          except Exception:
+              raise SystemExit(2)
+          if not isinstance(data, dict) or "auto_merge" not in data:
+              raise SystemExit(2)
+          raise SystemExit(0 if data.get("auto_merge") else 1)
+          PY
+            then
+              rm -f "${live_pr_file}"
+              return 0
+            else
+              rc=$?
+              rm -f "${live_pr_file}"
+              return "${rc}"
+            fi
+          }
+          automerge_attempt=1
+          automerge_max_attempts="${CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS:-5}"
+          automerge_delay="${CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY:-5}"
+          case "${automerge_max_attempts}" in
+            ''|*[!0-9]*) automerge_max_attempts=5 ;;
+          esac
+          case "${automerge_delay}" in
+            ''|*[!0-9]*) automerge_delay=5 ;;
+          esac
+          while true; do
+            automerge_labels_file="$(mktemp)"
+            if ! gh api --paginate --slurp \
+              "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" \
+              > "${automerge_labels_file}"; then
+              rm -f "${automerge_labels_file}"
+              if [ "${automerge_attempt}" -gt 1 ]; then
+                live_rc=0
+                automerge_check_live_queued_on_retry || live_rc=$?
+                if [ "${live_rc}" -eq 0 ]; then
+                  automerge_revoke_or_fail_closed \
+                    "authorization label could not be verified on retry" \
+                    "Failed to revoke queued auto-merge after retry label check failed"
+                elif [ "${live_rc}" -ne 1 ]; then
+                  automerge_revoke_or_fail_closed \
+                    "PR auto-merge state could not be verified on retry" \
+                    "Failed to verify or revoke auto-merge state on retry"
+                fi
+              elif [ "${automerge_revoke_attempted:-false}" != "true" ] && automerge_pr_has_queued "${pr_file:-}"; then
+                fail_description="Could not verify auto-merge authorization label while auto-merge is queued"
+                echo "::warning::${fail_description}; republishing gate failure."
+                automerge_republish_failure "${fail_description}"
+                exit 0
+              fi
+              echo "::notice::Code Mower gate is green, but current auto-merge authorization could not be read."
+              exit 0
+            fi
+            if ! python3 - "${automerge_labels_file}" "${CODE_MOWER_GATE_AUTO_MERGE_LABEL}" <<'PY'
           import json
           import sys
 
@@ -840,50 +933,30 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           expected = sys.argv[2]
           raise SystemExit(0 if any(item.get("name") == expected for item in labels) else 1)
           PY
-          then
-            rm -f "${automerge_labels_file}"
-            if [ "${automerge_revoke_attempted:-false}" != "true" ] && [ -n "${pr_file:-}" ] && [ -s "${pr_file}" ] && python3 - "${pr_file}" <<'PY'
-          import json
-          import sys
-
-          data = json.load(open(sys.argv[1], encoding="utf-8"))
-          raise SystemExit(0 if isinstance(data, dict) and data.get("auto_merge") else 1)
-          PY
             then
-              disable_stderr_file="$(mktemp)"
-              if GH_TOKEN="${automerge_token}" gh pr merge "${PR_NUMBER}" \
-                --repo "${GITHUB_REPOSITORY}" \
-                --disable-auto >/dev/null 2>"${disable_stderr_file}"; then
-                rm -f "${disable_stderr_file}"
-                echo "::notice::Disabled queued auto-merge because label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent."
-              else
-                disable_error="$(head -n 1 "${disable_stderr_file}")"
-                rm -f "${disable_stderr_file}"
-                fail_description="Failed to revoke queued auto-merge after authorization label was removed"
-                echo "::warning::Label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent, and queued auto-merge could not be disabled: $(printf '%.200s' "${disable_error:-unknown error}"); republishing gate failure."
-                gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
-                  -f state="failure" \
-                  -f context="${CODE_MOWER_GATE_CONTEXT:-code-mower/gate}" \
-                  -f description="${fail_description}" \
-                  -f target_url="${target_url:-https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-0}}" >/dev/null
-                exit 0
+              rm -f "${automerge_labels_file}"
+              if [ "${automerge_attempt}" -gt 1 ]; then
+                live_rc=0
+                automerge_check_live_queued_on_retry || live_rc=$?
+                if [ "${live_rc}" -eq 0 ]; then
+                  automerge_revoke_or_fail_closed \
+                    "label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent" \
+                    "Failed to revoke queued auto-merge after authorization label was removed"
+                elif [ "${live_rc}" -ne 1 ]; then
+                  automerge_revoke_or_fail_closed \
+                    "PR auto-merge state could not be verified after label removal" \
+                    "Failed to verify or revoke auto-merge state on retry"
+                fi
+              elif [ "${automerge_revoke_attempted:-false}" != "true" ] && automerge_pr_has_queued "${pr_file:-}"; then
+                automerge_revoke_or_fail_closed \
+                  "label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent" \
+                  "Failed to revoke queued auto-merge after authorization label was removed"
               fi
+              echo "::notice::Code Mower gate is green. Auto-merge remains off until label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is added."
+              exit 0
             fi
-            echo "::notice::Code Mower gate is green. Auto-merge remains off until label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is added."
-            exit 0
-          fi
-          rm -f "${automerge_labels_file}"
+            rm -f "${automerge_labels_file}"
 
-          automerge_attempt=1
-          automerge_max_attempts="${CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS:-5}"
-          automerge_delay="${CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY:-5}"
-          case "${automerge_max_attempts}" in
-            ''|*[!0-9]*) automerge_max_attempts=5 ;;
-          esac
-          case "${automerge_delay}" in
-            ''|*[!0-9]*) automerge_delay=5 ;;
-          esac
-          while true; do
             automerge_stdout_file="$(mktemp)"
             automerge_stderr_file="$(mktemp)"
             if GH_TOKEN="${automerge_token}" gh pr merge "${PR_NUMBER}" \
