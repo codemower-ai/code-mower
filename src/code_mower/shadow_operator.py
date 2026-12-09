@@ -237,7 +237,7 @@ class ShadowOperator:
             self._lease = None
             return None
 
-    def _reconcile_uncertain_intent(self, lease: LeaseRecord, intent: ActionIntent) -> bool:
+    def _reconcile_uncertain_intent(self, lease: LeaseRecord, intent: ActionIntent, *, settle_unmatched: bool = True) -> bool:
         with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token) as (conn, lkey, token, ts):
             ai = conn.execute("SELECT status, lease_key, work_key, action_type, request_digest FROM action_intents WHERE idempotency_key=?", (intent.idempotency_key,)).fetchone()
             if ai is None or ai["lease_key"] != lkey or ai["action_type"] != "shadow_observe" or ai["status"] not in ("pending", "reconciling"):
@@ -255,6 +255,8 @@ class ShadowOperator:
                         matched = self._store._compute_request_digest(str(ai["work_key"]), "shadow_observe", persisted, None) == str(ai["request_digest"])
                     except StoreValidationError:
                         matched = False
+            if not matched and not settle_unmatched:
+                return False
             status = "succeeded" if matched else "failed"
             outcome: dict[str, Any] = {"reconciled": True, "observe_only": True, "side_effects_executed": 0}
             if not matched:
@@ -270,7 +272,7 @@ class ShadowOperator:
         payload: Mapping[str, Any], intent_payload: Mapping[str, Any],
     ) -> tuple[bool, bool, bool]:
         encoded_payload = _serialize_metadata(payload)
-        ikey = _observation_idempotency_key(lease.lease_key, work_key, intent_payload)
+        base_key = _observation_idempotency_key(lease.lease_key, work_key, intent_payload)
         digest = self._store._compute_request_digest(work_key, "shadow_observe", intent_payload, None)
         outcome_json = _serialize_metadata({"observe_only": True, "side_effects_executed": 0, "gate_state": snap.gate_state})
         with self._store._fenced_tx(lease.lease_key, lease.owner_id, lease.fencing_token) as (conn, lkey, token, ts):
@@ -297,26 +299,33 @@ class ShadowOperator:
                 )
                 if cur.rowcount != 1:
                     raise StaleFencingTokenError(f"work_key {work_key!r} is owned by a different lease scope than {lkey!r}")
-            existing_ai = conn.execute("SELECT * FROM action_intents WHERE idempotency_key=?", (ikey,)).fetchone()
-            if existing_ai is not None:
+            retry_idx = 0
+            while True:
+                ikey = base_key if retry_idx == 0 else f"{base_key}:r{retry_idx}"
+                if len(ikey) > 256:
+                    raise StoreValidationError("observation retry idempotency_key exceeds 256 characters")
+                existing_ai = conn.execute("SELECT * FROM action_intents WHERE idempotency_key=?", (ikey,)).fetchone()
+                if existing_ai is None:
+                    conn.execute(
+                        "INSERT INTO action_intents (idempotency_key, lease_key, work_key, action_type, request_digest, status, fencing_token, settled_fencing_token, outcome_metadata_json, created_at, updated_at) "
+                        "VALUES (?,?,?,?,?,'succeeded',?,?,?,?,?)",
+                        (ikey, lkey, work_key, "shadow_observe", digest, token, token, outcome_json, ts, ts),
+                    )
+                    return (not is_exact), True, False
                 if existing_ai["lease_key"] != lkey:
                     raise StaleFencingTokenError(f"idempotency_key {ikey!r} belongs to lease {existing_ai['lease_key']!r}, not {lkey!r}")
                 if existing_ai["work_key"] != work_key or existing_ai["action_type"] != "shadow_observe" or existing_ai["request_digest"] != digest:
                     raise IdempotencyConflictError(f"idempotency_key {ikey!r} already bound to different work/action/request_digest")
-                reconciled_ai = existing_ai["status"] in ("pending", "reconciling")
-                if reconciled_ai:
+                if existing_ai["status"] == "succeeded":
+                    return (not is_exact), False, False
+                if existing_ai["status"] in ("pending", "reconciling"):
                     reconciled_json = _serialize_metadata({"reconciled": True, "observe_only": True, "side_effects_executed": 0, "gate_state": snap.gate_state})
                     conn.execute(
                         "UPDATE action_intents SET status='succeeded', settled_fencing_token=?, outcome_metadata_json=?, updated_at=? WHERE idempotency_key=? AND lease_key=?",
                         (token, reconciled_json, ts, ikey, lkey),
                     )
-                return (not is_exact), False, reconciled_ai
-            conn.execute(
-                "INSERT INTO action_intents (idempotency_key, lease_key, work_key, action_type, request_digest, status, fencing_token, settled_fencing_token, outcome_metadata_json, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,'succeeded',?,?,?,?,?)",
-                (ikey, lkey, work_key, "shadow_observe", digest, token, token, outcome_json, ts, ts),
-            )
-            return (not is_exact), True, False
+                    return (not is_exact), False, True
+                retry_idx += 1
 
     def tick_observe(self, observations: Sequence[ObservedPrSnapshot]) -> ShadowTickResult:
         """Persist validated PR snapshots under singleton lease with zero external side effects."""
@@ -348,6 +357,9 @@ class ShadowOperator:
             )
         recorded = unchanged = intents_created = reconciled = 0
         try:
+            for intent in self._store.list_uncertain_intents(lease_key=lease.lease_key):
+                if intent.action_type == "shadow_observe":
+                    reconciled += int(self._reconcile_uncertain_intent(lease, intent, settle_unmatched=False))
             for snap, work_key, payload, intent_payload in prepared:
                 did_record, did_create, did_reconcile = self._apply_observation_atomic(lease, snap, work_key, payload, intent_payload)
                 recorded += int(did_record)
@@ -356,7 +368,7 @@ class ShadowOperator:
                 reconciled += int(did_reconcile)
             for intent in self._store.list_uncertain_intents(lease_key=lease.lease_key):
                 if intent.action_type == "shadow_observe":
-                    reconciled += int(self._reconcile_uncertain_intent(lease, intent))
+                    reconciled += int(self._reconcile_uncertain_intent(lease, intent, settle_unmatched=True))
         except StaleFencingTokenError:
             self._lease = None
             raise

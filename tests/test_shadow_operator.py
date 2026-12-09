@@ -374,6 +374,37 @@ class ShadowOperatorTests(unittest.TestCase):
             r3 = op.tick_observe((s_replay,))
             self.assertEqual((r3.items_recorded, r3.intents_reconciled, store.get_work_item(s_replay.work_key).state, store.get_action_intent(ikey_rep).status), (1, 1, "needs_fix", "succeeded"))
 
+            # 4. Persisted work item matching uncertain intent + newer snapshot in same tick -> prior settles 'succeeded', new persists with its own 'succeeded' intent.
+            s_prev = _snap(13, repo="owner/repo", head_sha=SHA40, gate_state="waiting", observed_at=100.0)
+            store.upsert_work_item_fenced(
+                lease.lease_key, lease.owner_id, lease.fencing_token,
+                work_key=s_prev.work_key, state=s_prev.gate_state, payload_metadata=s_prev.to_metadata(),
+            )
+            ikey_prev = _observation_idempotency_key("org/repo", s_prev.work_key, s_prev.to_intent_payload())
+            store.record_action_intent_fenced(
+                lease.lease_key, lease.owner_id, lease.fencing_token,
+                idempotency_key=ikey_prev, work_key=s_prev.work_key, action_type="shadow_observe", request_payload=s_prev.to_intent_payload(),
+            )
+            now[0] = 110.0
+            s_next = _snap(13, repo="owner/repo", head_sha=SHA64, gate_state="ready", observed_at=110.0, pending_lanes=(), action_needed="none")
+            r4 = op.tick_observe((s_next,))
+            ikey_next = _observation_idempotency_key("org/repo", s_next.work_key, s_next.to_intent_payload())
+            self.assertEqual(
+                (r4.items_recorded, r4.intents_reconciled, r4.intents_recorded, store.get_action_intent(ikey_prev).status, store.get_action_intent(ikey_next).status, store.get_work_item(s_next.work_key).state),
+                (1, 1, 1, "succeeded", "succeeded", "ready"),
+            )
+
+            # 5. Failed intent (from missing work item) -> subsequent matching tick persists work item + records ':r1' succeeded retry while keeping base 'failed' immutable; 3rd tick reuses ':r1'.
+            s_retry = _snap(10, repo="owner/repo", gate_state="waiting", observed_at=110.0)
+            r5 = op.tick_observe((s_retry,))
+            self.assertEqual(
+                (r5.items_recorded, r5.intents_recorded, store.get_action_intent(ikey_miss).status, store.get_action_intent(f"{ikey_miss}:r1").status, store.get_work_item(s_retry.work_key).state),
+                (1, 1, "failed", "succeeded", "waiting"),
+            )
+            now[0] = 115.0
+            r6 = op.tick_observe((_snap(10, repo="owner/repo", gate_state="waiting", observed_at=115.0),))
+            self.assertEqual((r6.items_recorded, r6.intents_recorded, store.get_action_intent(f"{ikey_miss}:r2")), (1, 0, None))
+
 
 if __name__ == "__main__":
     unittest.main()
