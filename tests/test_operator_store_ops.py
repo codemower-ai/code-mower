@@ -218,6 +218,17 @@ class OperatorStoreOpsTests(unittest.TestCase):
             self.assertEqual(restored_target.read_bytes(), before_bytes)
             with OperatorStore(restored_target, clock=lambda: now[0], trusted_root=self.root) as intact:
                 self.assertEqual(intact.get_work_item("w1").state, "executing")
+            # Mutating only schema_meta.updated_at is detected and rolled back to the exact original timestamp.
+            orig_meta_ts = store._conn_or_raise().execute("SELECT updated_at FROM schema_meta WHERE id=1").fetchone()[0]
+            meta_target = self.root / "restored" / "meta-rollback.db"
+            r_meta = rehearse_snapshot_rollback(
+                store, self.root / "backups" / "snap-meta.db",
+                mutate_fn=lambda iso: iso._conn_or_raise().execute("UPDATE schema_meta SET updated_at=? WHERE id=1", (orig_meta_ts + 999.0,)),
+                restore_path=meta_target, trusted_root=self.root,
+            )
+            self.assertEqual((r_meta.integrity_ok, r_meta.mutation_observed, r_meta.state_matches_pre_mutation), (True, True, True))
+            with OperatorStore(meta_target, clock=lambda: now[0], trusted_root=self.root) as meta_restored:
+                self.assertEqual(meta_restored._conn_or_raise().execute("SELECT updated_at FROM schema_meta WHERE id=1").fetchone()[0], orig_meta_ts)
             # Baseline captured directly from completed snapshot (no TOCTOU if store changes before backup_snapshot completes).
             orig_backup = store.backup_snapshot
             def racing_backup(dest, *, trusted_root=None):

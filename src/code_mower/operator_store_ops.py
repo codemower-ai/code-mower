@@ -321,11 +321,13 @@ def restore_snapshot(backup_path: str | Path, dest_path: str | Path, *, active_s
         os.close(src_fd)
 
 def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
-    ver_row = conn.execute("SELECT schema_version FROM schema_meta WHERE id=1").fetchone()
-    if ver_row is None or not isinstance(ver_row[0], int):
+    meta_rows = [tuple(r) for r in conn.execute("SELECT id, schema_version, updated_at FROM schema_meta ORDER BY id ASC")]
+    ver_row = next((r for r in meta_rows if r[0] == 1), None)
+    if ver_row is None or not isinstance(ver_row[1], int):
         raise StoreSchemaError("missing schema_version")
     return {
-        "schema_version": int(ver_row[0]),
+        "schema_version": int(ver_row[1]),
+        "schema_meta": meta_rows,
         "leases": [tuple(r) for r in conn.execute("SELECT lease_key, owner_id, fencing_token, acquired_at, renew_by, expires_at FROM operator_leases ORDER BY lease_key ASC")],
         "work_items": [tuple(r) for r in conn.execute("SELECT work_key, lease_key, state, payload_metadata_json, fencing_token, updated_at FROM work_items ORDER BY work_key ASC")],
         "action_intents": [tuple(r) for r in conn.execute("SELECT idempotency_key, lease_key, work_key, action_type, request_digest, status, fencing_token, settled_fencing_token, outcome_metadata_json, created_at, updated_at FROM action_intents ORDER BY idempotency_key ASC")],
