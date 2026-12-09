@@ -104,6 +104,27 @@ class PrBudgetTests(unittest.TestCase):
         )
         self.assertEqual(pr_budget.compute_diff_budget_metrics(ws_files)[:3], (2, 2, 2))
 
+    def test_c_quoted_escapes_and_no_prefix_diffs_stay_distinct(self) -> None:
+        escaped_files = (
+            'diff --git "a/a\\tb.py" "b/a\\tb.py"\n--- "a/a\\tb.py"\n+++ "b/a\\tb.py"\n@@ -1 +1 @@\n-1\n+1b\n'
+            'diff --git "a/a\\\\tb.py" "b/a\\\\tb.py"\n--- "a/a\\\\tb.py"\n+++ "b/a\\\\tb.py"\n@@ -1 +1 @@\n-2\n+2b\n'
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(escaped_files)[:3], (2, 2, 2))
+
+        no_prefix_git = (
+            "diff --git config.py config.py\n--- config.py\n+++ config.py\n@@ -1 +1 @@\n-x=1\n+x=2\n"
+            "diff --git b/config.py b/config.py\n--- b/config.py\n+++ b/config.py\n@@ -1 +1 @@\n-y=1\n+y=2\n"
+            "diff --git b/new.py b/new.py\n--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+z=1\n"
+            "diff --git new.py new.py\n--- /dev/null\n+++ new.py\n@@ -0,0 +1 @@\n+w=1\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(no_prefix_git)[:3], (4, 2, 4))
+
+        no_prefix_plain = (
+            "--- config.py\n+++ config.py\n@@ -1 +1 @@\n-1\n+2\n"
+            "--- b/config.py\n+++ b/config.py\n@@ -1 +1 @@\n-3\n+4\n"
+        )
+        self.assertEqual(pr_budget.compute_diff_budget_metrics(no_prefix_plain)[:3], (2, 2, 2))
+
     def test_threshold_and_input_validation_rejects_invalid_values(self) -> None:
         for bad in (0, -1, True, False, 1.5, "600", None):
             for field_name in ("max_loc", "max_files", "max_diff_bytes"):

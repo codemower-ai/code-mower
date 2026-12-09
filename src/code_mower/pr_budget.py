@@ -14,6 +14,9 @@ _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _BINARY_GIT_RE = re.compile(r'^Binary files (.+?) and (b/.+|/dev/null|"b/.+") differ$')
 _BINARY_GENERIC_RE = re.compile(r"^Binary files (.+) and (.+) differ$")
 _TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|\S+')
+_GIT_ESCAPES: dict[str, int] = {
+    "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A, "r": 0x0D, "t": 0x09, "v": 0x0B, '"': 0x22, "\\": 0x5C,
+}
 
 
 def _validate_int(value: object, name: str, *, minimum: int) -> int:
@@ -93,39 +96,67 @@ class PrBudgetReport:
         )
 
 
+def _unquote_git_path(text: str) -> str:
+    if len(text) < 2 or text[0] != '"' or text[-1] != '"':
+        return text
+    inner, out, i = text[1:-1], bytearray(), 0
+    while i < len(inner):
+        if inner[i] == "\\" and i + 1 < len(inner):
+            nxt = inner[i + 1]
+            if nxt in _GIT_ESCAPES:
+                out.append(_GIT_ESCAPES[nxt])
+                i += 2
+            elif i + 3 < len(inner) and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                out.append(int(inner[i + 1 : i + 4], 8) & 0xFF)
+                i += 4
+            else:
+                out.extend(nxt.encode("utf-8", errors="surrogateescape"))
+                i += 2
+        else:
+            out.extend(inner[i].encode("utf-8", errors="surrogateescape"))
+            i += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
 def _norm_path(raw: str, *, prefix: str = "", strip_tab: bool = True) -> str | None:
     cleaned = raw.rstrip("\r\n")
     if strip_tab:
         cleaned = cleaned.split("\t", 1)[0]
     if not cleaned or cleaned == "/dev/null":
         return None
-    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
-        cleaned = cleaned[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    cleaned = _unquote_git_path(cleaned)
     if prefix and cleaned.startswith(prefix):
         cleaned = cleaned[len(prefix) :]
     return cleaned or None
 
 
-def _git_header_path(line: str) -> str | None:
+def _parse_git_header(line: str) -> tuple[str | None, bool]:
     rest = line[11:].rstrip("\r\n")
     if not rest:
-        return None
+        return None, False
     half = (len(rest) - 1) // 2
     if rest.startswith("a/") and half > 2 and rest[half : half + 3] == " b/" and rest[2:half] == rest[half + 3 :]:
-        return rest[2:half]
+        return rest[2:half], True
+    mid = len(rest) // 2
+    if len(rest) >= 3 and len(rest) % 2 == 1 and rest[mid] == " " and rest[:mid] == rest[mid + 1 :]:
+        return _norm_path(rest[:mid], strip_tab=False), False
     if '"' in rest:
         tokens = _TOKEN_RE.findall(rest)
-        return _norm_path(tokens[-1], prefix="b/", strip_tab=False) if tokens else None
-    if " b/" in rest:
-        return _norm_path("b/" + rest.rsplit(" b/", 1)[1], prefix="b/", strip_tab=False)
+        if len(tokens) >= 2:
+            p_old, p_new = _unquote_git_path(tokens[0]), _unquote_git_path(tokens[-1])
+            prefixed = p_old.startswith("a/") and p_new.startswith("b/")
+            return (p_new[2:] if prefixed else p_new) or None, prefixed
+        return (_norm_path(tokens[-1], strip_tab=False) if tokens else None), False
+    if rest.startswith("a/") and " b/" in rest:
+        return _norm_path("b/" + rest.rsplit(" b/", 1)[1], prefix="b/", strip_tab=False), True
     parts = rest.split(" ")
-    return _norm_path(parts[-1], prefix="b/", strip_tab=False) if parts else None
+    return (_norm_path(parts[-1], strip_tab=False) if parts else None), False
 
 
 def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | None = None) -> tuple[int, int, int, int]:
     """Parse a unified diff into `(added_lines, deleted_lines, changed_files, diff_bytes)`."""
     if isinstance(diff_text, bytes):
-        measured, text = len(diff_text), diff_text.decode("utf-8", errors="replace")
+        measured, text = len(diff_text), diff_text.decode("utf-8", errors="surrogateescape")
     elif isinstance(diff_text, str):
         measured, text = len(diff_text.encode("utf-8")), diff_text
     else:
@@ -136,14 +167,14 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
     lines = (norm[:-1] if norm.endswith("\n") else norm).split("\n") if norm else []
     added = deleted = old_rem = new_rem = 0
     files: set[str] = set()
-    in_git = in_hunk = in_binary = False
+    in_git = in_hunk = in_binary = git_prefixed = False
     git_new = git_old = git_fb = plain_old = None
 
     def _flush() -> None:
-        nonlocal in_git, git_new, git_old, git_fb
+        nonlocal in_git, git_prefixed, git_new, git_old, git_fb
         if in_git and (chosen := git_new or git_old or git_fb):
             files.add(chosen)
-        in_git, git_new, git_old, git_fb = False, None, None, None
+        in_git, git_prefixed, git_new, git_old, git_fb = False, False, None, None, None
 
     for line in lines:
         if in_binary:
@@ -173,13 +204,17 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
                 in_hunk = False
         if line.startswith("diff --git "):
             _flush()
-            in_git, in_hunk, plain_old, git_fb = True, False, None, _git_header_path(line)
+            git_fb, git_prefixed = _parse_git_header(line)
+            in_git, in_hunk, plain_old = True, False, None
         elif line == "GIT binary patch":
             in_binary, in_hunk = True, False
-        elif (bm := _BINARY_GIT_RE.match(line) or _BINARY_GENERIC_RE.match(line)) is not None:
+        elif (bm := (_BINARY_GIT_RE.match(line) if (not in_git or git_prefixed) else None) or _BINARY_GENERIC_RE.match(line)) is not None:
             in_hunk = False
-            p_old = _norm_path(bm.group(1), prefix="a/", strip_tab=False)
-            p_new = _norm_path(bm.group(2), prefix="b/", strip_tab=False)
+            raw_old = _norm_path(bm.group(1), strip_tab=False)
+            raw_new = _norm_path(bm.group(2), strip_tab=False)
+            prefixed = git_prefixed if in_git else bool(raw_old and raw_new and raw_old.startswith("a/") and raw_new.startswith("b/"))
+            p_old = raw_old[2:] if prefixed and raw_old and raw_old.startswith("a/") else raw_old
+            p_new = raw_new[2:] if prefixed and raw_new and raw_new.startswith("b/") else raw_new
             if in_git:
                 git_new, git_old = p_new or git_new, git_old or p_old
             elif chosen := (p_new or p_old):
@@ -191,14 +226,18 @@ def compute_diff_budget_metrics(diff_text: str | bytes, *, diff_bytes: int | Non
         elif in_git:
             if line.startswith(("rename to ", "copy to ")):
                 git_new = _norm_path(line.split(" to ", 1)[1], strip_tab=False) or git_new
-            elif line.startswith("+++ "):
-                git_new = _norm_path(line[4:], prefix="b/") or git_new
+            elif line.startswith("+++ ") and git_new is None:
+                git_new = _norm_path(line[4:], prefix="b/" if git_prefixed else "") or git_new
             elif line.startswith("--- ") and git_old is None:
-                git_old = _norm_path(line[4:], prefix="a/")
+                git_old = _norm_path(line[4:], prefix="a/" if git_prefixed else "")
         elif line.startswith("--- "):
-            plain_old = _norm_path(line[4:], prefix="a/")
+            plain_old = _norm_path(line[4:])
         elif line.startswith("+++ "):
-            if chosen := (_norm_path(line[4:], prefix="b/") or plain_old):
+            plain_new = _norm_path(line[4:])
+            prefixed = bool(plain_old and plain_new and plain_old.startswith("a/") and plain_new.startswith("b/"))
+            p_new = plain_new[2:] if prefixed and plain_new else plain_new
+            p_old = plain_old[2:] if prefixed and plain_old else plain_old
+            if chosen := (p_new or p_old):
                 files.add(chosen)
             plain_old = None
     _flush()
