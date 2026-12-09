@@ -125,32 +125,52 @@ def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
         pkgs, i, pos = [], 1, None
         while i < len(cmd):
             t = cmd[i]
-            if t in {"-c", "--call"} or t.startswith("--call=") or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
+            if t == "--call" or t.startswith("--call="):
                 raise AcpRegistryError("npx argv must not use shell -c/--call")
-            if t in {"-p", "--package"}:
+            if t == "--package":
                 if i + 1 >= len(cmd):
                     raise AcpRegistryError("npx -p/--package requires a pinned package spec")
                 pkgs.append(cmd[i + 1])
                 i += 2
-            elif t.startswith("--package=") or (t.startswith("-p") and len(t) > 2):
-                pkgs.append(t.split("=", 1)[1] if t.startswith("--package=") else t[2:])
+            elif t.startswith("--package="):
+                pkgs.append(t.split("=", 1)[1])
                 i += 1
             elif t == "--":
                 pos = cmd[i + 1] if i + 1 < len(cmd) else None
                 break
             elif t in _NPX_VAL_OPTS:
                 i += 2
+            elif t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                flags = t[1:]
+                matched_p = False
+                for j, ch in enumerate(flags):
+                    if ch == "c":
+                        raise AcpRegistryError("npx argv must not use shell -c/--call")
+                    if ch == "p":
+                        rest = flags[j + 1 :]
+                        if rest:
+                            pkgs.append(rest)
+                            i += 1
+                        else:
+                            if i + 1 >= len(cmd):
+                                raise AcpRegistryError("npx -p/--package requires a pinned package spec")
+                            pkgs.append(cmd[i + 1])
+                            i += 2
+                        matched_p = True
+                        break
+                if not matched_p:
+                    i += 1
             elif t.startswith("-"):
                 i += 1
             else:
                 pos = t
                 break
-        if pos is not None and _exe_base(pos) in _SHELLS:
-            raise AcpRegistryError("npx argv must not invoke a shell executable")
+        if pos is None or any(c.isspace() or c in _SHELL_META for c in pos) or _exe_base(pos) in _SHELLS:
+            raise AcpRegistryError("npx argv must specify a valid non-shell launch target")
         if pkgs:
             if not all(_is_pinned_pkg(p, None, npm=True) for p in pkgs) or not any(_is_pinned_pkg(p, version, npm=True) for p in pkgs):
                 raise AcpRegistryError("npx -p/--package specs must be pinned and match entry version")
-        elif pos is None or not _is_pinned_pkg(pos, version, npm=True):
+        elif not _is_pinned_pkg(pos, version, npm=True):
             raise AcpRegistryError("npx argv package spec must be explicitly pinned to entry version")
     elif dist == "uvx":
         if base == "uvx":
@@ -183,12 +203,12 @@ def _val_dist_argv(dist: str, argv: tuple[str, ...], version: str) -> None:
             else:
                 pos = t
                 break
-        if pos is not None and _exe_base(pos) in _SHELLS:
-            raise AcpRegistryError("uvx argv must not invoke a shell executable")
+        if pos is None or any(c.isspace() or c in _SHELL_META for c in pos) or _exe_base(pos) in _SHELLS:
+            raise AcpRegistryError("uvx argv must specify a valid non-shell launch target")
         if any(not _is_pinned_pkg(w, None, allow_at=True) for w in with_specs):
             raise AcpRegistryError("uvx --with specs must be explicitly pinned")
         target = from_spec if from_spec is not None else pos
-        if target is None or not _is_pinned_pkg(target, version, allow_at=True):
+        if not _is_pinned_pkg(target, version, allow_at=True):
             raise AcpRegistryError("uvx argv package spec must be explicitly pinned to entry version")
     elif dist == "pip":
         if base in {"pip", "pip3"}:

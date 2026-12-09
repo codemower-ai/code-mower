@@ -35,7 +35,7 @@ class AcpRegistryTests(unittest.TestCase):
     def test_valid_parse_pinned_missing_digest_and_exports(self) -> None:
         self.assertIs(acp.parse_registry_index, parse_registry_index)
         self.assertTrue(issubclass(AcpRegistryError, (AcpError, ValueError)))
-        idx = parse_registry_index(_index_bytes(_entry(), _entry(agent_id="no-digest", sha256=None), _entry(agent_id="npx-agent", distribution_kind="npx", platforms={"darwin-arm64": {"argv": ["npx", "-y", "@scope/foo@1.2.3", "--acp"]}, "linux-x86_64": {"argv": ["npx", "--package=@scope/foo@1.2.3", "foo-bin"]}}), _entry(agent_id="pip-agent", distribution_kind="pip", platforms={"darwin-arm64": {"argv": ["python3", "-m", "pip", "install", "demo-acp==1.2.3"]}}), _entry(agent_id="bin-agent", distribution_kind="binary", platforms={"darwin-arm64": {"argv": ["/usr/bin/env", "node", "demo.js", "--acp"]}}), schema_version="code_mower.acpRegistryIndex.v1"))
+        idx = parse_registry_index(_index_bytes(_entry(), _entry(agent_id="no-digest", sha256=None), _entry(agent_id="npx-agent", distribution_kind="npx", platforms={"darwin-arm64": {"argv": ["npx", "-y", "@scope/foo@1.2.3", "--acp"]}, "linux-x86_64": {"argv": ["npx", "--package=@scope/foo@1.2.3", "foo-bin"]}, "win32-x86_64": {"argv": ["npx", "-pdemo-acp@1.2.3", "demo-acp"]}}), _entry(agent_id="npx-bundled", distribution_kind="npx", platforms={"darwin-arm64": {"argv": ["npx", "-ypdemo-acp@1.2.3", "agent-cli"]}}), _entry(agent_id="pip-agent", distribution_kind="pip", platforms={"darwin-arm64": {"argv": ["python3", "-m", "pip", "install", "demo-acp==1.2.3"]}}), _entry(agent_id="bin-agent", distribution_kind="binary", platforms={"darwin-arm64": {"argv": ["/usr/bin/env", "node", "demo.js", "--acp"]}}), schema_version="code_mower.acpRegistryIndex.v1"))
         e1, e2 = idx.get_entry("demo-acp"), idx.get_entry("no-digest")
         assert e1 is not None and e2 is not None
         self.assertEqual((e1.integrity_status, e1.qualification_state, e2.integrity_status, e2.sha256), ("pinned_digest", "untested", "unverified_missing_digest", None))
@@ -68,8 +68,9 @@ class AcpRegistryTests(unittest.TestCase):
             bad.append((f"argv:{argv!r}", _index_bytes(_entry(distribution_kind="binary", platforms={"darwin-arm64": {"argv": argv}}))))
         for kind, argv in (
             ("uvx", ["uvx", "demo-acp"]), ("uvx", ["uvx", "demo-acp==2.0.0"]), ("uvx", ["uvx", "--from", "demo-acp", "demo-acp"]),
-            ("uvx", ["uvx", "-w", "unpinned", "demo-acp==1.2.3"]), ("uvx", ["node", "demo.js"]),
+            ("uvx", ["uvx", "--from", "demo-acp==1.2.3"]), ("uvx", ["uvx", "-w", "unpinned", "demo-acp==1.2.3"]), ("uvx", ["node", "demo.js"]),
             ("npx", ["npx", "@scope/foo"]), ("npx", ["npx", "-y", "@scope/foo@2.0.0"]), ("npx", ["npx", "-y", "@scope/foo@latest"]),
+            ("npx", ["npx", "-p", "demo-acp@1.2.3"]), ("npx", ["npx", "-yc", "demo-acp@1.2.3"]),
             ("npx", ["npx", "-p", "@scope/foo@1.2.3", "-c", "id"]), ("npx", ["npx", "-p", "@scope/foo@2.0.0", "foo"]),
             ("pip", ["pip", "install", "demo-acp"]), ("pip", ["pip", "install", "demo-acp==2.0.0"]), ("pip", ["pip", "install", "demo-acp>=1.2.3"]),
             ("pip", ["pip", "install", "demo-acp==1.2.3", "unpinned"]), ("pip", ["pip", "install", "-r", "reqs.txt"]),
