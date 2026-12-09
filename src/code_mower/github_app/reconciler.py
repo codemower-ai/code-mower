@@ -463,6 +463,7 @@ class ChangedFileMetadata:
     additions: int = 0
     deletions: int = 0
     previous_filename: str | None = None
+    has_line_counts: bool = True
 
 
 def _normalize_changed_file_entry(
@@ -473,13 +474,14 @@ def _normalize_changed_file_entry(
         return entry if cleaned else None
     if isinstance(entry, str):
         cleaned = entry.strip()
-        return ChangedFileMetadata(filename=cleaned) if cleaned else None
+        return ChangedFileMetadata(filename=cleaned, has_line_counts=False) if cleaned else None
     if isinstance(entry, Mapping):
         filename = str(entry.get("filename") or "").strip()
         if not filename:
             return None
         additions = entry.get("additions")
         deletions = entry.get("deletions")
+        has_counts = type(additions) is int and additions >= 0 and type(deletions) is int and deletions >= 0
         raw_prev = entry.get("previous_filename")
         previous_filename = (
             raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
@@ -490,14 +492,16 @@ def _normalize_changed_file_entry(
             additions=additions if type(additions) is int and additions >= 0 else 0,
             deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
             previous_filename=previous_filename,
+            has_line_counts=has_counts,
         )
     if isinstance(entry, tuple) and len(entry) >= 1:
         filename = str(entry[0] or "").strip()
         if not filename:
             return None
         status = str(entry[1] or "modified").strip().lower() if len(entry) > 1 else "modified"
-        raw_add = entry[2] if len(entry) > 2 else 0
-        raw_del = entry[3] if len(entry) > 3 else 0
+        raw_add = entry[2] if len(entry) > 2 else None
+        raw_del = entry[3] if len(entry) > 3 else None
+        has_counts = len(entry) >= 4 and type(raw_add) is int and raw_add >= 0 and type(raw_del) is int and raw_del >= 0
         raw_prev = entry[4] if len(entry) > 4 else None
         previous_filename = (
             raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
@@ -508,6 +512,7 @@ def _normalize_changed_file_entry(
             additions=raw_add if type(raw_add) is int and raw_add >= 0 else 0,
             deletions=raw_del if type(raw_del) is int and raw_del >= 0 else 0,
             previous_filename=previous_filename,
+            has_line_counts=has_counts,
         )
     return None
 
@@ -644,7 +649,11 @@ def _as_non_negative_int(value: Any) -> int | None:
 
 def _has_explicit_file_line_counts(entry: Any) -> bool:
     if isinstance(entry, ChangedFileMetadata):
-        return _as_non_negative_int(entry.additions) is not None and _as_non_negative_int(entry.deletions) is not None
+        return (
+            entry.has_line_counts is True
+            and _as_non_negative_int(entry.additions) is not None
+            and _as_non_negative_int(entry.deletions) is not None
+        )
     if isinstance(entry, Mapping):
         return _as_non_negative_int(entry.get("additions")) is not None and _as_non_negative_int(entry.get("deletions")) is not None
     if isinstance(entry, tuple) and len(entry) >= 4:
@@ -2469,6 +2478,7 @@ class Reconciler:
                     continue
                 additions = item.get("additions")
                 deletions = item.get("deletions")
+                has_counts = _as_non_negative_int(additions) is not None and _as_non_negative_int(deletions) is not None
                 raw_prev = item.get("previous_filename")
                 previous_filename = (
                     raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
@@ -2480,6 +2490,7 @@ class Reconciler:
                         additions=additions if type(additions) is int and additions >= 0 else 0,
                         deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
                         previous_filename=previous_filename,
+                        has_line_counts=has_counts,
                     )
                 )
             # Fail closed when PR changed_files count is missing/invalid, exceeds GitHub's

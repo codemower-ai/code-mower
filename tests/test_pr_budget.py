@@ -394,6 +394,37 @@ class PrBudgetTests(unittest.TestCase):
         self.assertEqual(partial_agg.pr_budget["unevaluated_prs"], [99])
         self.assertIn("incomplete (PR #99 unevaluated)", partial_agg.pr_budget_summary or "")
 
+        # _build_snapshot() must preserve missing per-file counts via has_line_counts=False so budget is omitted.
+        class _StubClient:
+            actions_read_enabled = False
+            def list_check_runs(self, _slug: str, _sha: str):
+                return list(base_snap.check_runs)
+            def list_commit_statuses(self, _slug: str, _sha: str):
+                return []
+            def list_pull_files_metadata(self, _slug: str, _pr: int):
+                return [{"filename": "src/a.py", "status": "modified"}]
+            def list_issue_comments(self, _slug: str, _pr: int):
+                return []
+
+        reconciler = gate_reconciler.Reconciler(client=_StubClient())  # type: ignore[arg-type]
+        built = reconciler._build_snapshot(
+            "owner/repo",
+            {
+                "number": 101, "state": "open", "draft": False, "user": {"login": "dev"},
+                "labels": [{"name": "builder:antigravity"}], "changed_files": 1,
+                "head": {"sha": head_sha, "ref": "feat/x"},
+                "base": {"ref": "main", "repo": {"id": 1, "default_branch": "main", "private": False}},
+            },
+        )
+        self.assertIsNotNone(built.changed_files)
+        assert built.changed_files is not None
+        self.assertIs(built.changed_files[0].has_line_counts, False)  # type: ignore[union-attr]
+        built_verdict = gate_reconciler.default_metadata_gate_evaluator(
+            built, trusted_audit_app_slugs=("code-mower-app",),
+        )
+        self.assertEqual(built_verdict.state, "success")
+        self.assertIsNone(built_verdict.pr_budget)
+
 
 if __name__ == "__main__":
     unittest.main()
