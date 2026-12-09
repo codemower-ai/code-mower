@@ -356,9 +356,9 @@ def _capture_state_conn(conn: sqlite3.Connection) -> dict[str, Any]:
     if ver_row is None or not isinstance(ver_row[0], int):
         raise StoreSchemaError("missing schema_version")
     uv_row, app_row = conn.execute("PRAGMA user_version").fetchone(), conn.execute("PRAGMA application_id").fetchone()
-    ddl = [tuple(r) for r in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC")]
+    ddl = [tuple(r) for r in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type ASC, name ASC")]
     tables: dict[str, dict[str, Any]] = {}
-    for (tbl,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND (name NOT LIKE 'sqlite_%' OR name='sqlite_sequence') ORDER BY name ASC"):
+    for (tbl,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name ASC"):
         q = str(tbl).replace('"', '""')
         cols = [str(r[1]) for r in conn.execute(f'PRAGMA table_info("{q}")')]
         col_lowers = {c.lower() for c in cols}

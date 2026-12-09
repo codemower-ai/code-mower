@@ -254,6 +254,9 @@ class OperatorStoreOpsTests(unittest.TestCase):
                 self.assertIsNone(c.execute("SELECT name FROM sqlite_master WHERE name='temp_extra'").fetchone())
             r_app = rehearse_snapshot_rollback(store, self.root / "backups" / "snap-app.db", mutate_fn=lambda iso: iso._conn_or_raise().execute("PRAGMA application_id = 12345"), trusted_root=self.root)
             self.assertEqual((r_app.integrity_ok, r_app.mutation_observed, r_app.state_matches_pre_mutation), (True, True, True))
+            # ANALYZE populates sqlite_stat1; full sqlite_master capture detects it and verifies rollback removes it.
+            r_stat = rehearse_snapshot_rollback(store, self.root / "backups" / "snap-stat.db", mutate_fn=lambda iso: iso._conn_or_raise().execute("ANALYZE"), trusted_root=self.root)
+            self.assertEqual((r_stat.integrity_ok, r_stat.mutation_observed, r_stat.state_matches_pre_mutation), (True, True, True))
             # Dynamic full-table capture preserves SQLite storage classes (int 1 vs float 1.0) and rolls back cleanly.
             ext_db, ext_target = self.root / "state" / "ext.db", self.root / "restored" / "ext-rollback.db"
             with OperatorStore(ext_db, clock=lambda: now[0]) as ext_store:
