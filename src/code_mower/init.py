@@ -3219,7 +3219,15 @@ def render_init_plan(
     effective_use_app_token = (
         bool(use_github_app_token)
         if use_github_app_token is not None
-        else (bool(detected_gate["use_github_app_token"]) if detected_gate is not None else False)
+        else (
+            bool(detected_gate["use_github_app_token"])
+            if detected_gate is not None
+            else (
+                code_mower_agent_rules.existing_gate_uses_github_app_token(repo_root)
+                if effective_reusable_ref is not None
+                else False
+            )
+        )
     )
 
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:

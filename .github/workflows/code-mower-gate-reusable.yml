@@ -145,7 +145,7 @@ jobs:
           python3 - <<'PY'
           import json, os, re, subprocess, sys, time
           from pathlib import Path
-          from code_mower import audit_labeler_lib as lib, config as cm_config, context_review, decisions, init as cm_init, lane_configs, policy_profiles
+          from code_mower import audit_labeler_lib as lib, config as cm_config, context_review, decisions, init as cm_init, lane_configs, policy_profiles, provider_capabilities
 
           repo, ctx = os.environ["GITHUB_REPOSITORY"], os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate")
           target_url = f"https://github.com/{repo}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
@@ -219,6 +219,7 @@ jobs:
           if cfg is None or cfg_path.is_symlink() or not cfg_path.is_file(): publish(head_sha, "failure", "code-mower.yml missing or invalid on default branch")
           try:
               if cm_config.validate_config(cfg): raise ValueError("code-mower.yml failed validation")
+              cfg = provider_capabilities.normalize_config(cfg)
               author_overrides = {}
               raw_override_json = os.environ.get("INPUT_AUDIT_BOT_AUTHORS_JSON", "").strip()
               if raw_override_json:
@@ -234,13 +235,16 @@ jobs:
               prof_obj = profiles_cfg.get(lane_profile)
               if not isinstance(prof_obj, dict) or not isinstance(prof_obj.get("lanes"), list): raise ValueError(f"unknown lane_profile {lane_profile!r} in code-mower.yml")
               lanes_cfg = cfg.get("lanes") if isinstance(cfg.get("lanes"), dict) else {}
-              exclusion = lib.lineage_identity(cfg)
-              override_auth = [a.strip() for a in os.environ.get("DECISION_AUTHORITIES_OVERRIDE", "").split(",") if a.strip()]
-              authorities = set(override_auth or decisions.decision_authorities_from_config(cfg))
-              gate_lanes = []
+              selected_lanes = {}
               for lid in prof_obj["lanes"]:
                   lane = lanes_cfg.get(lid)
                   if not isinstance(lane, dict): raise ValueError(f"profile {lane_profile!r} references missing lane {lid!r}")
+                  selected_lanes[lid] = lane
+              exclusion = lib.lineage_core.Identity.from_text(cm_init._author_exclusion_json(cfg, selected_lanes))
+              override_auth = [a.strip() for a in os.environ.get("DECISION_AUTHORITIES_OVERRIDE", "").split(",") if a.strip()]
+              authorities = set(override_auth or decisions.decision_authorities_from_config(cfg))
+              gate_lanes = []
+              for lid, lane in selected_lanes.items():
                   if not lane.get("merge_authority"): continue
                   lbls, t_lane = cm_config._labels_for(lane), str(lane.get("trailer_lane") or lane.get("lane_config") or lid)
                   if lane.get("driver") == "saas_event":

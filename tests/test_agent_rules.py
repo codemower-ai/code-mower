@@ -138,14 +138,24 @@ class AgentRulesTests(unittest.TestCase):
                     author_env_vars=("CODEX_BOT_AUTHORS", "CLAUDE_AUDIT_BOT_AUTHORS"),
                 ),
             )
-            # Dynamic lane author vars: a 3rd merge-authority lane's *_BOT_AUTHORS var is forwarded automatically
+            # Dynamic lane author vars + standalone-gate App token preservation during migration
             cfg_3lane = {**cfg, "lanes": {**cfg["lanes"], "greptile": {**cfg["lanes"]["greptile"], "merge_authority": True, "informational": False}}}
-            plan_3lane = code_mower_init.render_init_plan(
+            plan_3lane_migrated = code_mower_init.render_init_plan(
                 cfg_3lane, profile_id="deep_review", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0"
             )
-            self.assertNotIn("CODE_MOWER_APP_ID", plan_3lane.data["required_secrets"])
-            gate_3lane = next(e for e in plan_3lane.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
-            self.assertIn("toJSON(vars.GREPTILE_BOT_AUTHORS || '')", gate_3lane["rendered_text"])
+            self.assertIn("CODE_MOWER_APP_ID", plan_3lane_migrated.data["required_secrets"])
+            gate_3lane_migrated = next(e for e in plan_3lane_migrated.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("use_github_app_token: true", gate_3lane_migrated["rendered_text"])
+            self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}", gate_3lane_migrated["rendered_text"])
+            self.assertIn("toJSON(vars.GREPTILE_BOT_AUTHORS || '')", gate_3lane_migrated["rendered_text"])
+            plan_3lane_optout = code_mower_init.render_init_plan(
+                cfg_3lane, profile_id="deep_review", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0", use_github_app_token=False
+            )
+            self.assertNotIn("CODE_MOWER_APP_ID", plan_3lane_optout.data["required_secrets"])
+            plan_3lane_fresh = code_mower_init.render_init_plan(
+                cfg_3lane, profile_id="deep_review", package_mode=True, repo_root=None, reusable_gate_ref="v1.8.0"
+            )
+            self.assertNotIn("CODE_MOWER_APP_ID", plan_3lane_fresh.data["required_secrets"])
             # CLI regression: --reusable-gate-ref value must not be mistaken for a positional config path
             (out / "code-mower.yml").write_text((ROOT / "code-mower.yml").read_text(encoding="utf-8"), encoding="utf-8")
             prev_cwd, buf = Path.cwd(), io.StringIO()
@@ -328,7 +338,7 @@ class AgentRulesTests(unittest.TestCase):
                 f"  cs = [{{'id':101,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}}]\n"
                 f"  if os.environ.get('MOCK_HISTORY_REWRITE'): cs.insert(0, {{'id':100,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{prev_sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}})\n"
                 f"  print(json.dumps(cs))\n"
-                f"elif '/commits?' in ep: print(json.dumps([{{'sha':{sha!r},'commit':{{'message':'feat: x\\n\\nCODE_MOWER_BUILDER:codex'}}}}]))\n"
+                f"elif '/commits?' in ep: print(json.dumps([{{'sha':{sha!r},'commit':{{'message':'feat: x' if os.environ.get('MOCK_NO_TRAILER') == '1' else 'feat: x\\n\\nCODE_MOWER_BUILDER:codex'}}}}]))\n"
                 f"elif '/actions/runs?' in ep and 'status=in_progress' in ep and os.environ.get('MOCK_INFLIGHT') == '1': print(json.dumps([{{'workflow_runs':[{{'id':77,'status':'in_progress','path':'.github/workflows/local-cli-audit.yml','head_sha':{sha!r},'created_at':'2026-01-01T00:05:00Z','pull_requests':[{{'number':42,'head':{{'sha':{sha!r}}}}}]}}]}}]))\n"
                 f"elif '/actions/runs/77/jobs' in ep: print(json.dumps({{'jobs':[{{'name':'Claude audit','status':'in_progress','created_at':'2026-01-01T00:05:00Z'}}]}}))\n"
                 f"else: print('[]')\n",
@@ -408,6 +418,16 @@ class AgentRulesTests(unittest.TestCase):
             hw_div = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_HISTORY_REWRITE": "diverged"}, text=True, capture_output=True, check=False)
             self.assertEqual(hw_div.returncode, 0, hw_div.stderr)
             self.assertIn(f"CODE_MOWER_HISTORY_REWRITE_WARNING previous={prev_sha} current={sha}", comment_post.read_text(encoding="utf-8"))
+            # 9) Builder identity projection parity: audit-lane builder labels match _author_exclusion_payload
+            proj_cfg_path = td / "proj-cfg.yml"
+            proj_cfg_path.write_text(base_cfg_txt.replace("    builder:codex: codex\n", "", 1), encoding="utf-8")
+            proj_run = subprocess.run(
+                [sys.executable, "-c", py_src],
+                env={**base_env, "CALLER_CONFIG_PATH": str(proj_cfg_path), "MOCK_NO_TRAILER": "1", "MOCK_LABELS": "builder:codex,claude-audit-done"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(proj_run.returncode, 0, proj_run.stderr)
+            self.assertIn("state=success", posted.read_text(encoding="utf-8"))
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:

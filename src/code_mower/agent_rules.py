@@ -253,3 +253,21 @@ def detect_thin_gate_caller_in_repo(repo_root: str | Path | None) -> dict[str, A
         return detect_thin_gate_caller(gate_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool:
+    """Return True when an existing gate workflow in `repo_root` uses GitHub App token secrets."""
+    if repo_root is None:
+        return False
+    gate_path = Path(repo_root) / GATE_WORKFLOW_RELPATH
+    try:
+        if gate_path.is_symlink() or not gate_path.is_file():
+            return False
+        text = gate_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    detected = detect_thin_gate_caller(text)
+    if detected is not None:
+        return bool(detected["use_github_app_token"])
+    active = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    return "secrets.CODE_MOWER_APP_ID" in active and "secrets.CODE_MOWER_APP_PRIVATE_KEY" in active
