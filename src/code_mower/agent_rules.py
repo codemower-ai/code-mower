@@ -22,6 +22,8 @@ _LANE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}\Z")
 _AUTHORITY_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38})(?:\[bot\])?\Z")
 _GHA_EXPR_RE = re.compile(r"^\$\{\{[^\r\n]+\}\}\Z")
+_BOOL_EXPR_OP_RE = re.compile(r"==|!=|<=|>=|<|>")
+_BOOL_EXPR_FN_RE = re.compile(r"^(?:contains|startsWith|endsWith|always|success|failure|cancelled)\s*\(")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SEMVER_TAG_RE = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 
@@ -295,8 +297,27 @@ def detect_thin_gate_caller_in_repo(repo_root: str | Path | None) -> dict[str, A
         return None
 
 
+def _is_disabled_gha_if(raw_if: Any) -> bool:
+    if raw_if is False:
+        return True
+    if isinstance(raw_if, str):
+        stripped = raw_if.strip()
+        if stripped.lower() == "false":
+            return True
+        if stripped.startswith("${{") and stripped.endswith("}}") and stripped[3:-2].strip().lower() == "false":
+            return True
+    return False
+
+
+def _standalone_expr_to_bool_expr(expr: str) -> str:
+    inner = expr[3:-2].strip()
+    if _BOOL_EXPR_OP_RE.search(inner) or inner.startswith("!") or _BOOL_EXPR_FN_RE.match(inner):
+        return expr
+    return f"${{{{ ({inner}) == 'true' }}}}"
+
+
 def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | str:
-    """Return True/expression when an existing gate workflow in `repo_root` uses GitHub App token secrets."""
+    """Return True/expression when an existing gate workflow actively mints a GitHub App token."""
     if repo_root is None:
         return False
     gate_path = Path(repo_root) / GATE_WORKFLOW_RELPATH
@@ -309,8 +330,41 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | 
     detected = detect_thin_gate_caller(text)
     if detected is not None:
         return detected["use_github_app_token"]
-    active = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    return "secrets.CODE_MOWER_APP_ID" in active and "secrets.CODE_MOWER_APP_PRIVATE_KEY" in active
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return False
+    if not isinstance(parsed, Mapping):
+        return False
+    jobs = parsed.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return False
+    for job in jobs.values():
+        if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
+            continue
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        disabled_ids = {
+            str(s["id"])
+            for s in steps
+            if isinstance(s, Mapping) and s.get("id") and _is_disabled_gha_if(s.get("if"))
+        }
+        for step in steps:
+            if not isinstance(step, Mapping) or _is_disabled_gha_if(step.get("if")):
+                continue
+            step_if = str(step.get("if") or "")
+            if any(f"steps.{sid}.outputs." in step_if for sid in disabled_ids):
+                continue
+            with_map = step.get("with")
+            if not isinstance(with_map, Mapping):
+                continue
+            vals = " ".join(str(v) for v in with_map.values())
+            if "secrets.CODE_MOWER_APP_ID" in vals and "secrets.CODE_MOWER_APP_PRIVATE_KEY" in vals:
+                return True
+    return False
 
 
 def _parse_auto_merge_env(env_map: Any) -> bool | str | None:
@@ -326,7 +380,8 @@ def _parse_auto_merge_env(env_map: Any) -> bool | str | None:
         if stripped.lower() == "false":
             return False
         try:
-            return _validate_bool_or_expr(stripped, field="enable_auto_merge")
+            validated = _validate_bool_or_expr(stripped, field="enable_auto_merge")
+            return _standalone_expr_to_bool_expr(validated) if isinstance(validated, str) else validated
         except ValueError:
             return False
     return False

@@ -554,6 +554,32 @@ class AgentRulesTests(unittest.TestCase):
                     agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", enable_auto_merge=bad_am)  # type: ignore[arg-type]
                 with self.subTest(use_github_app_token=bad_am), self.assertRaises(ValueError):
                     agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", use_github_app_token=bad_am)  # type: ignore[arg-type]
+            # Standalone migration: string-valued auto-merge expression converts to boolean & disabled App step stays False
+            str_expr_dir = td / "standalone-str-expr-disabled-app"
+            (str_expr_dir / ".github/workflows").mkdir(parents=True)
+            (str_expr_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Code Mower gate\n"
+                "env:\n"
+                "  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ vars.ENABLE_AUTO_MERGE }}\n"
+                "jobs:\n"
+                "  gate:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - name: Mint optional GitHub App installation token\n"
+                "        id: app-token\n"
+                "        if: false\n"
+                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        with:\n"
+                "          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n"
+                "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+                encoding="utf-8",
+            )
+            mig_str_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=str_expr_dir, reusable_gate_ref="v1.8.0")
+            mig_str_gate = next(e for e in mig_str_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(mig_str_gate["enable_auto_merge"], "${{ (vars.ENABLE_AUTO_MERGE) == 'true' }}")
+            self.assertIn("enable_auto_merge: ${{ (vars.ENABLE_AUTO_MERGE) == 'true' }}", mig_str_gate["rendered_text"])
+            self.assertIs(mig_str_gate["use_github_app_token"], False)
+            self.assertNotIn("CODE_MOWER_APP_ID", mig_str_gate["rendered_text"])
             # .gitignore keeps .code-mower/AGENT_RULES.md trackable while ignoring runtime state
             ign_rules = subprocess.run(["git", "check-ignore", agent_rules.AGENT_RULES_PATH], cwd=ROOT, capture_output=True, text=True, check=False)
             ign_state = subprocess.run(["git", "check-ignore", ".code-mower/runtime-state.json"], cwd=ROOT, capture_output=True, text=True, check=False)
@@ -562,11 +588,12 @@ class AgentRulesTests(unittest.TestCase):
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:
-                c1, c2, c3 = td / "caller-no-app.yml", td / "caller-with-app.yml", td / "caller-am-expr.yml"
+                c1, c2, c3, c4 = td / "caller-no-app.yml", td / "caller-with-app.yml", td / "caller-am-expr.yml", td / "caller-str-expr.yml"
                 c1.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0"), encoding="utf-8")
                 c2.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref=VALID_SHA, use_github_app_token=True), encoding="utf-8")
                 c3.write_text(expr_gate["rendered_text"], encoding="utf-8")
-                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3)], text=True, capture_output=True, check=False)
+                c4.write_text(mig_str_gate["rendered_text"], encoding="utf-8")
+                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4)], text=True, capture_output=True, check=False)
                 self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
 
 
