@@ -267,6 +267,54 @@ def _read_pyvenv_cfg(cfg_path: Path) -> tuple[str | None, list[str]]:
         return None, ["unreadable pyvenv.cfg"]
 
 
+def _is_real_stdlib_dir(path: Path) -> bool:
+    return (
+        (os_st := _stat_result(path / "os.py", follow=True)) is not None and stat.S_ISREG(os_st.st_mode)
+        and (site_st := _stat_result(path / "site.py", follow=True)) is not None and stat.S_ISREG(site_st.st_mode)
+    )
+
+
+def _derive_base_prefixes(parsed: Mapping[str, Path], venv_root: Path, *, euid: int) -> tuple[set[Path], list[str]]:
+    prefixes = {parsed[k] for k in ("base-prefix", "base-exec-prefix") if k in parsed}
+    if (home_dir := parsed.get("home")) is not None:
+        base_dir = home_dir.parent if home_dir.name in ("bin", "Scripts") else home_dir
+        prefixes.add(base_dir)
+        if home_dir.name in ("bin", "Scripts") and base_dir.name == "libexec":
+            prefixes.add(base_dir.parent)
+    exe_candidates = [parsed["executable"]] if "executable" in parsed else []
+    try:
+        _, venv_py = _locate_venv_python(venv_root)
+        if (resolved_py := _resolve_strict(venv_py)) is not None and not resolved_py.is_relative_to(venv_root):
+            exe_candidates.append(resolved_py)
+    except ExecutionSandboxError:
+        pass
+    for exe in exe_candidates:
+        for parent in exe.parents:
+            if parent.name in ("bin", "Scripts"):
+                prefixes.add(parent.parent)
+            if parent.parent.name == "Versions" and parent.parent.parent.name.endswith(".framework"):
+                prefixes.add(parent)
+                break
+    expanded, issues = set(prefixes), []
+    for prefix in sorted(prefixes):
+        versions_dir = prefix / "Frameworks" / "Python.framework" / "Versions"
+        if _stat_result(versions_dir) is None:
+            continue
+        issues.extend(_check_external_entry(versions_dir, euid=euid, label="base python framework"))
+        if (r_versions := _resolve_strict(versions_dir)) is not None and not _is_readonly_mount(r_versions):
+            issues.extend(_check_ancestor_dirs(r_versions, euid=euid))
+        try:
+            for entry in os.scandir(versions_dir):
+                epath = Path(entry.path)
+                if (resolved_ver := _resolve_strict(epath)) is None:
+                    issues.append(f"unreadable base python framework: {epath}")
+                elif resolved_ver.is_dir():
+                    expanded.add(resolved_ver)
+        except OSError as exc:
+            issues.append(f"unreadable base python framework: {exc.filename or versions_dir}")
+    return expanded, issues
+
+
 def _scan_dir_prefixed(
     directory: Path, prefixes: tuple[str, ...], *, euid: int, label: str, walk_dirs: bool = False,
     seen: set[Path] | None = None, visited_dirs: set[tuple[int, int]] | None = None,
@@ -279,7 +327,7 @@ def _scan_dir_prefixed(
         return [], 0, 0
     visited.add(resolved_dir)
     issues = _check_external_entry(directory, euid=euid, label=label)
-    matched_files = walked_count = 0
+    matched_files = real_stdlib_count = 0
     try:
         entries = list(os.scandir(resolved_dir))
     except OSError as exc:
@@ -291,15 +339,16 @@ def _scan_dir_prefixed(
         issues.extend(_check_external_entry(epath, euid=euid, label=label, expected_dev=None if epath.is_symlink() else dir_st.st_dev))
         r_epath = _resolve_strict(epath)
         if walk_dirs and r_epath is not None and r_epath.is_dir():
-            walked_count += 1
+            if _is_real_stdlib_dir(r_epath):
+                real_stdlib_count += 1
             if r_epath not in visited:
                 visited.add(r_epath)
                 issues.extend(_walk_external_readonly(r_epath, euid=euid, label=label, visited_dirs=walked))
         elif r_epath is not None and r_epath.is_file():
             matched_files += 1
         if len(issues) >= 20:
-            return issues[:20], matched_files, walked_count
-    return issues, matched_files, walked_count
+            return issues[:20], matched_files, real_stdlib_count
+    return issues, matched_files, real_stdlib_count
 
 
 def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
@@ -340,10 +389,9 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
         h_issues, h_files, _ = _scan_dir_prefixed(home_dir, ("python",), euid=euid, label="base python binary", seen=seen_dirs, visited_dirs=walked_dirs)
         issues.extend(h_issues)
         verified_exec = verified_exec or h_files > 0
-    prefixes = {parsed[k] for k in ("base-prefix", "base-exec-prefix") if k in parsed}
-    if not prefixes and home_dir is not None:
-        prefixes.add(home_dir.parent if home_dir.name in ("bin", "Scripts") else home_dir)
-    for prefix in sorted(prefixes):
+    derived_prefixes, fw_issues = _derive_base_prefixes(parsed, venv_root, euid=euid)
+    issues.extend(fw_issues)
+    for prefix in sorted(derived_prefixes):
         if prefix != home_dir:
             issues.extend(_check_external_entry(prefix, euid=euid, label="base python prefix"))
             if not _is_readonly_mount(prefix):
@@ -356,7 +404,8 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
         if _stat_result(win_lib := prefix / "Lib") is not None:
             issues.extend(_check_external_entry(win_lib, euid=euid, label="base python stdlib"))
             if (r_win := _resolve_strict(win_lib)) is not None and r_win.is_dir():
-                verified_stdlib = True
+                if _is_real_stdlib_dir(r_win):
+                    verified_stdlib = True
                 if r_win not in seen_dirs:
                     seen_dirs.add(r_win)
                     issues.extend(_walk_external_readonly(r_win, euid=euid, label="base python stdlib", visited_dirs=walked_dirs))
