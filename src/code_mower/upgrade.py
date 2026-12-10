@@ -230,10 +230,10 @@ def _validate_standalone_repo_url(raw_url: str) -> str:
             or SCP_REPO_URL_RE.fullmatch(raw_url)
         )
     ):
-        raise UpgradeError(f"unsupported or invalid {STANDALONE_REPO_URL_KEY}: {raw_url!r}", config_valid=True)
+        raise UpgradeError("unsupported or malformed standalone repository URL in pin file", config_valid=True)
     path_part = raw_url.split("://", 1)[1].split("/", 1)[1] if "://" in raw_url else raw_url.split(":", 1)[1]
     if any(seg in {"", ".", ".."} for seg in path_part.split("/")):
-        raise UpgradeError(f"unsupported or invalid {STANDALONE_REPO_URL_KEY}: {raw_url!r}", config_valid=True)
+        raise UpgradeError("unsupported or malformed standalone repository URL in pin file", config_valid=True)
     return raw_url
 
 
@@ -904,7 +904,7 @@ def _preserve_workflow_permissions(existing: str, generated: str, rel_path: str)
 
 
 def _is_wrapper_path(rel_path: str, entry: Mapping[str, Any]) -> bool:
-    return rel_path.startswith("tools/") and rel_path != cm_migration.STANDALONE_PIN_RELATIVE_PATH and (entry.get("source") == "product-support-wrapper" or rel_path.endswith(".sh") or rel_path.startswith("tools/lanes/"))
+    return rel_path.startswith("tools/") and rel_path != cm_migration.STANDALONE_PIN_RELATIVE_PATH and (entry.get("source") == "product-support-wrapper" or rel_path.endswith((".sh", ".py")) or rel_path.startswith("tools/lanes/"))
 
 
 def _is_lane_doc_path(rel_path: str) -> bool:
@@ -978,6 +978,11 @@ def run_upgrade(
         except (OSError, KeyError, ValueError) as exc:
             raise UpgradeError(f"failed to materialize managed file {rel_path}: {exc}", config_valid=True) from exc
         if mat.placeholder:
+            if existing is not None:
+                counts["preserved"] += 1
+                preserved.add(rel_path)
+                planned_files.append({"path": rel_path, "status": "preserved", "added_lines": 0, "removed_lines": 0})
+                continue
             raise UpgradeError(f"refusing to materialize placeholder content for {rel_path} (missing packaged template)", config_valid=True)
         rendered, target_mode = mat.text, (0o755 if entry.get("mode") == "0755" else 0o644)
         if rel_path == cm_migration.STANDALONE_PIN_RELATIVE_PATH:

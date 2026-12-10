@@ -137,6 +137,18 @@ class UpgradeTests(unittest.TestCase):
             after_by_path = {f["path"]: f["status"] for f in after_chk["files"]}
             self.assertEqual((after_chk_code, after_by_path["tools/run_codex_audit_pr.sh"]), (0, "preserved_custom"))
 
+            # Python support wrappers under tools/ (e.g. tools/safe_gh_comment.py) are also preserved by default.
+            py_helper = repo / "tools/safe_gh_comment.py"
+            custom_py_helper = py_helper.read_text(encoding="utf-8") + "\n# local python wrapper edit\n"
+            py_helper.write_text(custom_py_helper, encoding="utf-8")
+            py_r, py_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            py_by_path = {f["path"]: f["status"] for f in py_r["files"]}
+            self.assertEqual((py_c, py_by_path["tools/safe_gh_comment.py"]), (0, "preserved_custom"))
+            self.assertEqual(py_helper.read_text(encoding="utf-8"), custom_py_helper)
+            py_rep_r, py_rep_c = upgrade.run_upgrade(repo=repo, profile="recommended", replace_wrappers=True, no_actionlint=True)
+            self.assertEqual(py_rep_c, 0)
+            self.assertNotIn("# local python wrapper edit", py_helper.read_text(encoding="utf-8"))
+
     def test_preserves_github_app_step_boundaries_pin_and_fails_closed_on_complex_step(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp), builders=("codex",))
@@ -422,6 +434,20 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             self.assertEqual(pin_file.read_text(encoding="utf-8"), bad_src)
 
+            # Rejected URLs containing credentials must never leak raw secrets into stderr or JSON output.
+            cred_url = "https://user:secret_tok@example.com/repo.git;bad"
+            pin_file.write_text(
+                f'CODE_MOWER_STANDALONE_REPO_URL="{cred_url}"\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n',
+                encoding="utf-8",
+            )
+            err_buf, json_buf = io.StringIO(), io.StringIO()
+            with redirect_stderr(err_buf):
+                self.assertEqual(cli.main(["upgrade", "--repo", str(repo), "--profile", "recommended", "--no-actionlint"]), 2)
+            self.assertNotIn("secret_tok", err_buf.getvalue())
+            with redirect_stdout(json_buf):
+                self.assertEqual(cli.main(["upgrade", "--repo", str(repo), "--profile", "recommended", "--json", "--no-actionlint"]), 2)
+            self.assertNotIn("secret_tok", json_buf.getvalue())
+
     def test_workflow_permissions_preserved_and_unmatched_or_malformed_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
@@ -668,7 +694,8 @@ class UpgradeTests(unittest.TestCase):
             dr, dc = upgrade.run_upgrade(repo=dist_repo, check=True, no_actionlint=True)
             self.assertEqual((dc, dr["profile"], dr["builders"]), (0, "codex_only", ["claude"]))
 
-            # Placeholder materialization fails closed without overwriting existing files.
+            # Placeholder materialization preserves existing files without blocking upgrade,
+            # and fails closed with UpgradeError when the target file does not exist.
             gate = single_repo / ".github/workflows/code-mower-gate.yml"
             orig_gate = gate.read_text(encoding="utf-8")
             real_mat = init._materialize_generated_file
@@ -679,9 +706,17 @@ class UpgradeTests(unittest.TestCase):
                 return real_mat(entry, path, dest, source_root=source_root)
 
             with patch.object(init, "_materialize_generated_file", side_effect=fake_mat):
+                pr_ex, pc_ex = upgrade.run_upgrade(repo=single_repo, no_actionlint=True)
+            by_path_ex = {f["path"]: f["status"] for f in pr_ex["files"]}
+            self.assertEqual((pc_ex, by_path_ex[".github/workflows/code-mower-gate.yml"]), (0, "preserved"))
+            self.assertIn(".github/workflows/code-mower-gate.yml", pr_ex["preserved_customizations"])
+            self.assertEqual(gate.read_text(encoding="utf-8"), orig_gate)
+
+            gate.unlink()
+            with patch.object(init, "_materialize_generated_file", side_effect=fake_mat):
                 with self.assertRaises(upgrade.UpgradeError):
                     upgrade.run_upgrade(repo=single_repo, no_actionlint=True)
-            self.assertEqual(gate.read_text(encoding="utf-8"), orig_gate)
+            self.assertFalse(gate.exists())
 
     def test_security_actionlint_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
