@@ -852,17 +852,42 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(upgrade.UpgradeError):
                     upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
 
-            # Recover reviewed pin ref, CODE_MOWER_STANDALONE_REPO_URL, and CODE_MOWER_STANDALONE_SOURCE_DIR
-            # from workflow YAML `env:` when the pin file is missing or contains placeholders, without PyYAML.
+            # A workflow-local CODE_MOWER_STANDALONE_SOURCE_DIR is NEVER silently promoted into a
+            # newly created shared pin file when the pin file is absent (both with PyYAML and under
+            # pure-stdlib fallback).
             pin_file.unlink()
             shadow_wf = repo / ".github/workflows/standalone-shadow.yml"
-            shadow_wf.write_text(
+            shadow_with_src = (
                 "name: Shadow\n"
                 "on: workflow_dispatch\n"
                 "env:\n"
                 '  CODE_MOWER_STANDALONE_REPO_URL: "ssh://git@github.com/org/code-mower-mirror.git"\n'
                 '  CODE_MOWER_STANDALONE_REF: "v1.9.0+build.2"\n'
                 '  CODE_MOWER_STANDALONE_SOURCE_DIR: "/opt/recovered-src"\n'
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            )
+            shadow_wf.write_text(shadow_with_src, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as absent_src_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("CODE_MOWER_STANDALONE_SOURCE_DIR", str(absent_src_ctx.exception))
+            self.assertIn("cannot be promoted", str(absent_src_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}), self.assertRaises(upgrade.UpgradeError) as absent_src_ny_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("CODE_MOWER_STANDALONE_SOURCE_DIR", str(absent_src_ny_ctx.exception))
+            self.assertFalse(pin_file.exists())
+
+            # Recover reviewed pin ref and CODE_MOWER_STANDALONE_REPO_URL from workflow YAML `env:`
+            # when the pin file is missing, without PyYAML.
+            shadow_wf.write_text(
+                "name: Shadow\n"
+                "on: workflow_dispatch\n"
+                "env:\n"
+                '  CODE_MOWER_STANDALONE_REPO_URL: "ssh://git@github.com/org/code-mower-mirror.git"\n'
+                '  CODE_MOWER_STANDALONE_REF: "v1.9.0+build.2"\n'
                 "jobs:\n"
                 "  run:\n"
                 "    runs-on: ubuntu-latest\n"
@@ -877,7 +902,10 @@ class UpgradeTests(unittest.TestCase):
             recovered_pin = pin_file.read_text(encoding="utf-8")
             self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/org/code-mower-mirror.git"', recovered_pin)
             self.assertIn('CODE_MOWER_STANDALONE_REF="v1.9.0+build.2"', recovered_pin)
-            self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"', recovered_pin)
+
+            # Restore shadow_wf with CODE_MOWER_STANDALONE_SOURCE_DIR to verify conflict checks and
+            # preservation when pin_file ALREADY declares CODE_MOWER_STANDALONE_SOURCE_DIR.
+            shadow_wf.write_text(shadow_with_src, encoding="utf-8")
 
             # Conflicting workflow vs pin-file settings (REPO_URL, REF, SOURCE_DIR) fail closed
             # even when pin_file has concrete values or --pin is supplied.
