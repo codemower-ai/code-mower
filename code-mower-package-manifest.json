@@ -114,6 +114,11 @@
     },
     {
       "kind": "doc",
+      "source": "docs/calibration-results.md",
+      "target": "docs/calibration-results.md"
+    },
+    {
+      "kind": "doc",
       "source": "docs/cloud-benchmarking.md",
       "target": "docs/cloud-benchmarking.md"
     },
@@ -1936,6 +1941,11 @@
       "kind": "core",
       "source": "src/code_mower/remote_session_cli.py",
       "target": "src/code_mower/remote_session_cli.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/replay.py",
+      "target": "src/code_mower/replay.py"
     },
     {
       "kind": "core",

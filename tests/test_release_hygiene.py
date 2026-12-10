@@ -557,6 +557,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "productivity",
                 "providers",
                 "release",
+                "replay",
                 "reviewer-metrics",
                 "saas-reviewer-labeler",
                 "session",

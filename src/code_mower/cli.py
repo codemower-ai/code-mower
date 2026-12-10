@@ -84,6 +84,7 @@ from . import preflight as code_mower_preflight
 from . import productivity_report as code_mower_productivity_report
 from . import prompts as code_mower_prompts
 from . import release_qualify as code_mower_release_qualify
+from . import replay as code_mower_replay
 from . import reviewer_metrics
 from . import session as code_mower_session
 from . import slack_setup as code_mower_slack
@@ -492,6 +493,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "productivity": "Report local throughput, reviewer quality, spend, and merge outcomes.",
     "providers": "List or inspect provider template definitions.",
     "release": "Run release qualification with adoption-result output.",
+    "replay": "Run read-only local retroactive PR replay on recent commits.",
     "reviewer-metrics": "Compute reviewer metrics and value reports.",
     "saas-reviewer-labeler": "Apply labels from hosted reviewer comments.",
     "telemetry": "Inspect benchmark telemetry/event helpers.",
@@ -649,6 +651,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "productivity": code_mower_productivity_report.main,
     "providers": _providers_main,
     "release": code_mower_release_qualify.main,
+    "replay": code_mower_replay.main,
     "reviewer-metrics": reviewer_metrics.main,
     "saas-reviewer-labeler": saas_reviewer_labeler.main,
     "session": code_mower_session.main,

@@ -53,6 +53,8 @@ documents:
   status: supporting
 - path: docs/calibration-pilot.md
   status: supporting
+- path: docs/calibration-results.md
+  status: supporting
 - path: docs/cloud-benchmarking.md
   status: supporting
 - path: docs/cloud-contributor-runbook.md
