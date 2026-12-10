@@ -1192,14 +1192,13 @@ def _parse_auto_merge_env(env_map: Any) -> bool | None:
 
 
 def _combine_auto_merge_values(values: Sequence[bool | str]) -> bool | str:
-    if any(v is False for v in values):
-        return False
-    exprs = list(dict.fromkeys(v for v in values if isinstance(v, str)))
-    if len(exprs) == 1:
-        return exprs[0]
-    if len(exprs) > 1:
-        return False
-    return True
+    unique = list(dict.fromkeys(values))
+    if len(unique) > 1:
+        raise ValueError(
+            "existing standalone gate has conflicting CODE_MOWER_GATE_ENABLE_AUTO_MERGE settings "
+            "across active jobs or steps; reconcile manually"
+        )
+    return unique[0]
 
 
 def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool | str:
@@ -1232,7 +1231,8 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool | str
             if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
                 continue
             job_val = _parse_auto_merge_env(job.get("env"))
-            effective = job_val if job_val is not None else wf_val
+            inherited = job_val if job_val is not None else wf_val
+            effective = inherited
             steps = job.get("steps")
             if isinstance(steps, list):
                 step_by_id = {str(s["id"]): s for s in steps if isinstance(s, Mapping) and s.get("id")}
@@ -1244,16 +1244,16 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool | str
                     step_if = str(step.get("if") or "")
                     if any(f"steps.{sid}.outputs." in step_if for sid in disabled_ids):
                         continue
-                    step_val = _parse_auto_merge_env(step.get("env"))
-                    if step_val is None:
-                        continue
                     run_text = str(step.get("run") or "")
                     if (
                         "CODE_MOWER_GATE_ENABLE_AUTO_MERGE" in run_text
                         or "code-mower/gate" in run_text
                         or "gh pr merge" in run_text
                     ):
-                        gate_step_vals.append(step_val)
+                        step_val = _parse_auto_merge_env(step.get("env"))
+                        gate_step_vals.append(
+                            step_val if step_val is not None else (True if inherited is None else inherited)
+                        )
                 if gate_step_vals:
                     effective = _combine_auto_merge_values(gate_step_vals)
             if effective is not None:

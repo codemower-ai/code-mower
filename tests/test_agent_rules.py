@@ -912,6 +912,16 @@ class AgentRulesTests(unittest.TestCase):
             disabled_am_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=disabled_am_dir, reusable_gate_ref="v1.8.0")
             disabled_am_gate = next(e for e in disabled_am_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertIn("enable_auto_merge: true", disabled_am_gate["rendered_text"])
+            # Conflicting effective auto-merge values across separate active merge steps fail closed
+            (disabled_am_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\njobs:\n'
+                '  gate:\n    runs-on: ubuntu-latest\n    steps:\n'
+                '      - name: Step explicit true\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: gh pr merge 1 --auto\n'
+                '      - name: Step inherited false\n        run: gh pr merge 1 --auto\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=disabled_am_dir, reusable_gate_ref="v1.8.0")
             # Standalone gate with both custom Claude AND extra lane override retains ALL discovered overrides even if Claude is omitted from author_env_vars
             mixed_custom_dir = td / "mixed-custom-authors-standalone"
             (mixed_custom_dir / ".github/workflows").mkdir(parents=True)
