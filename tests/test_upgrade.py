@@ -1031,6 +1031,27 @@ class UpgradeTests(unittest.TestCase):
             mig_chk, mig_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((mig_chk_c, mig_chk["summary"]["updated"]), (0, 0))
 
+            # Explicit --pin supersedes a managed workflow's shell `CODE_MOWER_STANDALONE_REF="v1.7.0"`
+            # cleanly and leaves zero drift on the next --check.
+            pin_file.unlink()
+            wf_a_old_sh = wf_a_clean.replace("        run: |\n", '        run: |\n          CODE_MOWER_STANDALONE_REF="v1.7.0"\n', 1)
+            wf_a.write_text(wf_a_old_sh, encoding="utf-8")
+            sup_pin_r, sup_pin_c = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.8.0", no_actionlint=True)
+            self.assertEqual((sup_pin_c, sup_pin_r["pin_ref"]), (0, "v1.8.0"))
+            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.8.0"', pin_file.read_text(encoding="utf-8"))
+            sup_pin_chk, sup_pin_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((sup_pin_chk_c, sup_pin_chk["summary"]["updated"]), (0, 0))
+
+            # Unquoted numeric YAML scalar (`CODE_MOWER_STANDALONE_REF: 12345`) is preserved
+            # cleanly as `"12345"` instead of silently skipped when parsed by PyYAML.
+            pin_file.unlink()
+            wf_a.write_text(wf_a_clean.replace("jobs:\n", "env:\n  CODE_MOWER_STANDALONE_REF: 12345\njobs:\n", 1), encoding="utf-8")
+            num_r, num_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((num_c, num_r["pin_ref"]), (0, "12345"))
+            self.assertIn('CODE_MOWER_STANDALONE_REF="12345"', pin_file.read_text(encoding="utf-8"))
+            num_chk, num_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((num_chk_c, num_chk["summary"]["updated"]), (0, 0))
+
             # Shell-level standalone assignments inside `run:` blocks (e.g. export
             # CODE_MOWER_STANDALONE_REPO_URL=..., CODE_MOWER_STANDALONE_SOURCE_DIR=...,
             # CODE_MOWER_STANDALONE_VENV=...) in managed workflows fail closed.

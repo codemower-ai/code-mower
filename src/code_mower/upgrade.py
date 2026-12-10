@@ -383,8 +383,12 @@ def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expression
                 raw = env_map.get(env_key)
                 if isinstance(raw, str):
                     val = raw.strip()
-                    if val and (include_expressions or "${{" not in val):
-                        found.append(val)
+                elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    val = str(raw).strip()
+                else:
+                    continue
+                if val and (include_expressions or "${{" not in val):
+                    found.append(val)
         return found
     key_re = re.compile(rf"^\s+{re.escape(env_key)}\s*:\s*(.+)$")
     in_env, env_ind = False, -1
@@ -2152,6 +2156,8 @@ def run_upgrade(
                 if not diff_vals:
                     continue
                 if k in migrated_pin_vals and all(_unquote_yaml_value(v).strip() == migrated_pin_vals[k] for v in diff_vals):
+                    continue
+                if k == STANDALONE_REF_KEY and pin is not None and all("$" not in _unquote_yaml_value(v) for v in diff_vals):
                     continue
                 custom_sa_keys.add(k)
             if custom_sa_keys:
