@@ -1419,12 +1419,14 @@ class UpgradeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # (a) Existing generated setup summary files are checked for drift and refreshed on apply,
-            # preserving repo-specific labels in labels.txt and keeping smoke-tests.sh config paths portable.
+            # preserving repo-specific labels/secrets/vars and keeping smoke-tests.sh portable.
             repo = _make_repo(root, "summaries")
             summary_names = ("labels.txt", "required-secrets.txt", "required-variables.txt", "smoke-tests.sh")
             for name in summary_names:
                 (repo / name).write_text("# stale summary\n", encoding="utf-8")
             (repo / "labels.txt").write_text("# stale summary\nteam:platform\npriority:p0\nteam:platform\n", encoding="utf-8")
+            (repo / "required-secrets.txt").write_text("# stale summary\nCUSTOM_REPO_SECRET\n", encoding="utf-8")
+            (repo / "required-variables.txt").write_text("# stale summary\nCUSTOM_REPO_VAR\n", encoding="utf-8")
             os.chmod(repo / "smoke-tests.sh", 0o644)
 
             chk_r, chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
@@ -1433,18 +1435,26 @@ class UpgradeTests(unittest.TestCase):
             for name in summary_names:
                 self.assertEqual(chk_by_path[name], "update")
 
-            app_r, app_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            with patch.object(sys, "argv", ["/opt/custom-venv/bin/code-mower", "upgrade"]):
+                app_r, app_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             self.assertEqual((app_c, app_r["summary"]["updated"]), (0, 4))
             self.assertIn("labels.txt", app_r["preserved_customizations"])
+            self.assertIn("required-secrets.txt", app_r["preserved_customizations"])
+            self.assertIn("required-variables.txt", app_r["preserved_customizations"])
             labels_lines = (repo / "labels.txt").read_text(encoding="utf-8").splitlines()
             self.assertIn("builder:codex", labels_lines)
             self.assertEqual(labels_lines.count("team:platform"), 1)
             self.assertEqual(labels_lines[-2:], ["priority:p0", "team:platform"])
-            self.assertIn("DISPATCH_TOKEN", (repo / "required-secrets.txt").read_text(encoding="utf-8"))
-            self.assertNotIn("# stale summary", (repo / "required-variables.txt").read_text(encoding="utf-8"))
+            sec_lines = (repo / "required-secrets.txt").read_text(encoding="utf-8").splitlines()
+            self.assertIn("DISPATCH_TOKEN", sec_lines)
+            self.assertIn("CUSTOM_REPO_SECRET", sec_lines)
+            var_lines = (repo / "required-variables.txt").read_text(encoding="utf-8").splitlines()
+            self.assertIn("CUSTOM_REPO_VAR", var_lines)
+            self.assertNotIn("# stale summary", "\n".join(var_lines))
             smoke_text = (repo / "smoke-tests.sh").read_text(encoding="utf-8")
             self.assertTrue(smoke_text.startswith("#!/usr/bin/env bash\n"))
-            self.assertIn("code-mower.yml", smoke_text)
+            self.assertIn("code-mower config validate code-mower.yml", smoke_text)
+            self.assertNotIn("/opt/custom-venv/bin/code-mower", smoke_text)
             self.assertNotIn(str(repo), smoke_text)
             self.assertNotIn(str(repo.resolve()), smoke_text)
             self.assertNotEqual(stat.S_IMODE((repo / "smoke-tests.sh").stat().st_mode) & stat.S_IXUSR, 0)
@@ -1455,8 +1465,9 @@ class UpgradeTests(unittest.TestCase):
             for name in summary_names:
                 self.assertEqual(clean_by_path[name], "unchanged")
 
-            # (b) Preserved workflow permissions, token bindings, and custom App token steps are
-            # surfaced explicitly in both JSON and text output even when bytes are unchanged.
+            # (b) Preserved workflow permissions, token bindings, and custom App token steps sync
+            # custom secrets/vars into required-secrets.txt & required-variables.txt and are surfaced
+            # explicitly in both JSON and text output even when bytes are unchanged.
             notify = repo / ".github/workflows/needs-owner-notify.yml"
             notify.write_text(
                 notify.read_text(encoding="utf-8")
@@ -1468,11 +1479,20 @@ class UpgradeTests(unittest.TestCase):
             gate.write_text(
                 gate.read_text(encoding="utf-8").replace(
                     "          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n",
-                    "          app-id: ${{ secrets.CUSTOM_GATE_APP_ID }}\n",
+                    "          app-id: ${{ secrets.CUSTOM_GATE_APP_ID }}\n          owner: ${{ vars.CUSTOM_GATE_OWNER_VAR }}\n",
                     1,
                 ),
                 encoding="utf-8",
             )
+            sync_r, sync_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((sync_c, sync_r["summary"]["updated"]), (0, 2))
+            synced_secrets = (repo / "required-secrets.txt").read_text(encoding="utf-8").splitlines()
+            synced_vars = (repo / "required-variables.txt").read_text(encoding="utf-8").splitlines()
+            self.assertIn("CUSTOM_REPO_SECRET", synced_secrets)
+            self.assertIn("CUSTOM_NOTIFY_PAT", synced_secrets)
+            self.assertIn("CUSTOM_GATE_APP_ID", synced_secrets)
+            self.assertIn("CUSTOM_REPO_VAR", synced_vars)
+            self.assertIn("CUSTOM_GATE_OWNER_VAR", synced_vars)
             ov_r, ov_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((ov_c, ov_r["summary"]["updated"], ov_r["summary"]["created"]), (0, 0, 0))
             overrides = ov_r["preserved_overrides"]

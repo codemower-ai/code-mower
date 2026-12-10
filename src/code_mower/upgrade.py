@@ -76,6 +76,8 @@ LANE_README_ROW_RE = re.compile(
 WORKFLOW_SUPPORT_PATH_RE = re.compile(
     r"""(?:(?<![A-Za-z0-9_./-])(?:\./)?|(?<=\}/))((?:tools|scripts)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)(?![A-Za-z0-9_./-])"""
 )
+GHA_SECRET_REF_RE = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b")
+GHA_VAR_REF_RE = re.compile(r"\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b")
 
 
 def _load_yaml_module() -> Any | None:
@@ -1628,14 +1630,21 @@ def _extract_workflow_support_paths(text: str) -> set[str]:
     return paths
 
 
-def _merge_labels_summary(existing: str, generated_labels: Sequence[str]) -> tuple[str, bool]:
-    gen_list = [str(lbl).strip() for lbl in generated_labels if str(lbl).strip()]
+def _merge_summary_lines(
+    existing: str,
+    generated_items: Sequence[str],
+    *,
+    extra_items: Sequence[str] = (),
+) -> tuple[str, bool]:
+    gen_list = [str(item).strip() for item in generated_items if str(item).strip()]
     gen_set = set(gen_list)
-    extra = sorted({
+    existing_extra = {
         stripped
         for line in existing.splitlines()
         if (stripped := line.strip()) and not stripped.startswith("#") and stripped not in gen_set
-    })
+    }
+    override_extra = {str(item).strip() for item in extra_items if str(item).strip() and str(item).strip() not in gen_set}
+    extra = sorted(existing_extra | override_extra)
     return "\n".join([*gen_list, *extra]) + "\n", bool(extra)
 
 
@@ -1661,7 +1670,15 @@ def run_upgrade(
     pin_ref, existing_url, extra_pin_settings, pin_preserved = _detect_standalone_pin(repo_root, pin)
     portable_config_path = config_rel or init_mod.ADOPTION_CONFIG_PATH
     try:
-        plan = init_mod.render_init_plan(loaded_cfg, profile_id=profile_id, config_path=portable_config_path, builders=builder_lanes, repo_root=repo_root, source_kind="explicit_repository_config")
+        plan = init_mod.render_init_plan(
+            loaded_cfg,
+            profile_id=profile_id,
+            config_path=portable_config_path,
+            package_command="code-mower",
+            builders=builder_lanes,
+            repo_root=repo_root,
+            source_kind="explicit_repository_config",
+        )
     except cm_config.ConfigError as exc:
         raise UpgradeError(str(exc), config_valid=True) from exc
 
@@ -1671,6 +1688,8 @@ def run_upgrade(
     skip_paths = {init_mod.ADOPTION_CONFIG_PATH, *([config_rel] if config_rel else [])}
     preserved = {config_rel or init_mod.ADOPTION_CONFIG_PATH, *(["standalone_pin"] if pin_preserved else [])}
     preserved_overrides: list[dict[str, str]] = []
+    override_secrets: set[str] = set()
+    override_vars: set[str] = set()
     planned_files, workflows, writes, chmods, counts = [], [], [], [], {"created": 0, "updated": 0, "unchanged": 0, "preserved": 0}
     for rel_path in sorted(p for p in entries if p not in skip_paths):
         entry = entries[rel_path]
@@ -1707,12 +1726,16 @@ def run_upgrade(
                         rendered += "\n"
                     rendered += f'{extra_k}="{extra_v}"\n'
         if existing is not None and _is_github_workflow_path(rel_path):
+            base_secrets = set(GHA_SECRET_REF_RE.findall(rendered))
+            base_vars = set(GHA_VAR_REF_RE.findall(rendered))
             rendered, perm_ok = _preserve_workflow_permissions(existing, rendered, rel_path, overrides=preserved_overrides)
             if perm_ok:
                 preserved.add("workflow_permissions")
             rendered, app_ok = _preserve_github_app_token_step(existing, rendered, rel_path, overrides=preserved_overrides)
             if app_ok:
                 preserved.add("github_app_token_step")
+            override_secrets.update((set(GHA_SECRET_REF_RE.findall(rendered)) - base_secrets) - {"GITHUB_TOKEN"})
+            override_vars.update(set(GHA_VAR_REF_RE.findall(rendered)) - base_vars)
             custom_support_paths = sorted(_extract_workflow_support_paths(existing) - _extract_workflow_support_paths(rendered))
             if custom_support_paths:
                 raise UpgradeError(
@@ -1778,8 +1801,24 @@ def run_upgrade(
         rendered, target_mode = summary_files[rel_path]
         existing = _read_utf8(target, rel_path)
         if rel_path == "labels.txt":
-            rendered, has_extra_labels = _merge_labels_summary(existing, plan.data["labels"])
-            if has_extra_labels:
+            rendered, has_extra_summary = _merge_summary_lines(existing, plan.data["labels"])
+            if has_extra_summary:
+                preserved.add(rel_path)
+        elif rel_path == "required-secrets.txt":
+            rendered, has_extra_summary = _merge_summary_lines(
+                existing,
+                plan.data["required_secrets"],
+                extra_items=sorted(override_secrets),
+            )
+            if has_extra_summary:
+                preserved.add(rel_path)
+        elif rel_path == "required-variables.txt":
+            rendered, has_extra_summary = _merge_summary_lines(
+                existing,
+                plan.data["required_variables"],
+                extra_items=sorted(override_vars),
+            )
+            if has_extra_summary:
                 preserved.add(rel_path)
         mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
         if existing == rendered and not mode_drifted:
