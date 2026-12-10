@@ -1234,7 +1234,9 @@ def _do_audit_pr(config: AuditConfig) -> AuditResult:
     )
     from .provider_runners.github_pr import fetch_issue_comments
     from .provider_runners.lineage import acquire
+    from .provider_runners.pr_worktree import ensure_pr_base_commit
     from .audit_labeler_lib import lineage_snapshot
+    ensure_pr_base_commit(repo_path, pr_meta)
     admission_target = None
 
     def fetch_lineage_history():

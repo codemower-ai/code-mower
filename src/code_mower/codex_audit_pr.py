@@ -2299,6 +2299,8 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         MissingCommitObjectError,
         acquire as acquire_lineage,
     )
+    from code_mower.provider_runners.pr_worktree import ensure_pr_base_commit
+    ensure_pr_base_commit(local_repo, pr_meta)
     try:
         acquire_lineage(repo, pr_number, pr_meta, checkout=local_repo,
             base_sha=config.base_ref,

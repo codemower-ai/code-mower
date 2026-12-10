@@ -1617,6 +1617,8 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         else tuple(s.strip() for s in os.environ.get("CLAUDE_AUDIT_BOT_AUTHORS", "claude-audit-bot,claude-audit-bot[bot]").split(",") if s.strip())
     )
     from code_mower.provider_runners.lineage import acquire as acquire_lineage
+    from code_mower.provider_runners.pr_worktree import ensure_pr_base_commit
+    ensure_pr_base_commit(local_repo, pr_meta)
     acquire_lineage(repo, pr_number, pr_meta, checkout=local_repo,
         base_sha=config.base_ref,
         fetch_comments=lambda: fetch_issue_comments(repo, pr_number, token=config.github_token),

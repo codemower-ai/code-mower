@@ -65,10 +65,16 @@ def _git_commit_messages(
             ["git", "-C", str(checkout), "cat-file", "-e", f"{head_sha}^{{commit}}"],
             check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
         )
+        base_check = subprocess.run(
+            ["git", "-C", str(checkout), "cat-file", "-e", f"{base_sha}^{{commit}}"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+        )
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
         raise ContractError("PR commit history unreadable from trusted checkout") from exc
     if head_check.returncode != 0:
         raise MissingCommitObjectError("PR head commit object is missing from trusted checkout")
+    if base_check.returncode != 0:
+        raise ContractError("PR base commit object is missing from trusted checkout")
     try:
         proc = subprocess.run(
             ["git", "-C", str(checkout), "log", "-z", "--format=%B",

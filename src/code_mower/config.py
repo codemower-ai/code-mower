@@ -622,7 +622,8 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                             token = normalized
                     valid_lane = _require_identifier(lane_name, item_path, issues)
                     if token is not None and valid_lane is not None:
-                        target_lane = _BUILDER_TRAILER_LANE_ALIASES.get(valid_lane, valid_lane)
+                        normalized_lane = valid_lane.strip().lower()
+                        target_lane = _BUILDER_TRAILER_LANE_ALIASES.get(normalized_lane, normalized_lane)
                         previous = seen_trailers.get(token)
                         if previous is not None and previous != target_lane:
                             issues.append(

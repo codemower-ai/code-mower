@@ -113,7 +113,11 @@ def lineage_identity(config):
         if not isinstance(raw_key, str) or (match := lineage_core._BUILDER_TRAILER_RE.match(raw_key.strip())) is None or not match.group(1):
             raise lineage_core.ContractError("Malformed builder trailer mapping")
         token = re.sub(r"[\s_]+", "-", match.group(1).strip().lower())
-        target_lane = aliases.get(lane, lane) if isinstance(lane, str) else lane
+        if isinstance(lane, str):
+            normalized_lane = lane.strip().lower()
+            target_lane = aliases.get(normalized_lane, normalized_lane)
+        else:
+            target_lane = lane
         previous = parsed_trailers.get(token)
         if previous is not None and previous != target_lane:
             raise lineage_core.ContractError("Conflicting normalized trailers aliases")

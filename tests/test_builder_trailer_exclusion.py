@@ -578,13 +578,16 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
         base_cfg = policy()
         self.assertEqual(cm_config.validate_config(base_cfg), [])
 
-        # Valid custom trailer token and equivalent alias mapping pass.
+        # Valid custom trailer token and equivalent alias/case-variant mappings pass.
         valid_cfg = deepcopy(base_cfg)
         valid_cfg["builder_identity"]["trailers"] = {
             "CODE_MOWER_BUILDER:my_bot": "claude_audit",
             "CODE_MOWER_BUILDER:my-bot": "claude",
+            "CODE_MOWER_BUILDER:foo_bar": "Codex",
+            "CODE_MOWER_BUILDER:foo-bar": "codex",
         }
         self.assertEqual(cm_config.validate_config(valid_cfg), [])
+        self.assertEqual(dict(lineage_identity(valid_cfg).trailers)["foo-bar"], "codex")
 
         # Non-CODE_MOWER_BUILDER keys, empty tokens, and invalid token characters fail upfront.
         for bad_key in ("my-bot", "CODE_MOWER_BUILDER:", "CODE_MOWER_BUILDER:!!!", "CODE_MOWER_BUILDER:a:b"):
@@ -643,6 +646,58 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
                     REPO, 42, pr, checkout=repo, base_sha=policy_base,
                     fetch_comments=lambda: [], reviewer="claude",
                 )
+
+    def test_ensure_pr_base_commit_fetches_unfetched_remote_base_for_acquire(self) -> None:
+        from code_mower.provider_runners.lineage import MissingCommitObjectError
+        from code_mower.provider_runners.pr_worktree import ensure_pr_base_commit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin = root / "origin"
+            policy_base = pinned_repo(origin, policy())
+            # Create a PR branch off policy_base with a claude trailer commit.
+            git(origin, "checkout", "-qb", "iter/release-3-fix")
+            (origin / "fix.txt").write_text("fix\n", encoding="utf-8")
+            git(origin, "add", "fix.txt")
+            git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "PR fix\n\nCODE_MOWER_BUILDER:claude")
+            pr_head = git(origin, "rev-parse", "HEAD")
+
+            # Advance release/3.0 independently of pr_head (so fetching pr_head does NOT fetch release_base).
+            git(origin, "checkout", "-qb", "release/3.0", policy_base)
+            (origin / "release.txt").write_text("release commit\n", encoding="utf-8")
+            git(origin, "add", "release.txt")
+            git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Release advance\n\nCODE_MOWER_BUILDER:codex")
+            release_base = git(origin, "rev-parse", "HEAD")
+
+            # Clone only main into local and fetch only the PR branch (release_base is absent locally).
+            local = root / "local"
+            subprocess.run(
+                ["git", "clone", "-q", "--single-branch", "--branch", "main", f"file://{origin}", str(local)],
+                check=True,
+            )
+            git(local, "fetch", "-q", "origin", "refs/heads/iter/release-3-fix:refs/remotes/origin/iter/release-3-fix")
+
+            pr = complete_pr(
+                {"base": {"repo": {"full_name": REPO}, "ref": "release/3.0", "sha": release_base}},
+                branch="iter/release-3-fix", head=pr_head, labels=[],
+            ) | {"commits": 1}
+
+            # Before fetching the PR base, acquire fails closed with plain ContractError (not MissingCommitObjectError).
+            with self.assertRaisesRegex(ContractError, "PR base commit object is missing") as ctx:
+                acquire(REPO, 42, pr, checkout=local, base_sha=policy_base,
+                        fetch_comments=lambda: [], reviewer="codex")
+            self.assertNotIsInstance(ctx.exception, MissingCommitObjectError)
+
+            # After ensure_pr_base_commit fetches release/3.0, acquire succeeds and enforces claude exclusion.
+            ensure_pr_base_commit(local, pr)
+            _, decision = acquire(REPO, 42, pr, checkout=local, base_sha=policy_base,
+                                  fetch_comments=lambda: [], reviewer="codex")
+            self.assertEqual((decision.status, decision.contributors), ("ready", ("claude",)))
+            with self.assertRaises(ContractError):
+                acquire(REPO, 42, pr, checkout=local, base_sha=policy_base,
+                        fetch_comments=lambda: [], reviewer="claude")
 
 
 if __name__ == "__main__":
