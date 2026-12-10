@@ -292,7 +292,21 @@ def _extract_workflow_run_workflows(parsed: Mapping[str, Any]) -> tuple[str, ...
     if not isinstance(on_block, Mapping) or "workflow_run" not in on_block:
         return None
     wr = on_block["workflow_run"]
-    if not isinstance(wr, Mapping) or "workflows" not in wr:
+    if not isinstance(wr, Mapping):
+        raise ValueError("existing gate workflow has unsupported workflow_run trigger; reconcile manually")
+    extra_keys = set(wr) - {"workflows", "types"}
+    if extra_keys:
+        raise ValueError(
+            f"existing gate workflow has custom workflow_run filters ({', '.join(sorted(map(str, extra_keys)))}); reconcile manually"
+        )
+    if "types" in wr:
+        raw_types = wr["types"]
+        valid_types = (raw_types == "completed") or (
+            isinstance(raw_types, list) and [str(t) for t in raw_types] == ["completed"]
+        )
+        if not valid_types:
+            raise ValueError("existing gate workflow has custom workflow_run.types; reconcile manually")
+    if "workflows" not in wr:
         return None
     return _validate_workflow_run_workflows(wr["workflows"])
 
@@ -339,8 +353,15 @@ def render_thin_gate_caller_workflow(
         if "audit_bot_authors_json" in preserved_authors and not _is_standard_generated_authors_expr(
             preserved_authors["audit_bot_authors_json"]
         ):
+            custom_json = preserved_authors["audit_bot_authors_json"]
+            missing_envs = [name for name in remaining_env_vars if name not in custom_json]
+            if missing_envs:
+                raise ValueError(
+                    "custom audit_bot_authors_json does not include selected lane author variables "
+                    f"({', '.join(missing_envs)}); reconcile audit_bot_authors_json manually"
+                )
             rendered_author_lines.append(
-                f"      audit_bot_authors_json: {_format_author_input_yaml(preserved_authors['audit_bot_authors_json'])}\n"
+                f"      audit_bot_authors_json: {_format_author_input_yaml(custom_json)}\n"
             )
         elif remaining_env_vars:
             rendered_author_lines.append(

@@ -821,6 +821,27 @@ class AgentRulesTests(unittest.TestCase):
             wf_run_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.1")
             wf_run_bump_gate = next(e for e in wf_run_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertIn('workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]', wf_run_bump_gate["rendered_text"])
+            # Custom workflow_run filters (branches) or non-completed types fail closed
+            for bad_wr_yaml in (
+                'name: Gate\non:\n  workflow_run:\n    workflows: ["Code Mower Local CLI Audits"]\n    types: [completed]\n    branches: [main]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  workflow_run:\n    workflows: ["Code Mower Local CLI Audits"]\n    types: [requested, completed]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+            ):
+                (wf_run_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_wr_yaml, encoding="utf-8")
+                with self.assertRaises(ConfigError):
+                    code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.0")
+            # Switching profiles on a custom audit_bot_authors_json missing newly selected lanes fails closed
+            custom_json_dir = td / "custom-json-profile-switch"
+            (custom_json_dir / ".github/workflows").mkdir(parents=True)
+            (custom_json_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                agent_rules.render_thin_gate_caller_workflow(
+                    reusable_ref="v1.8.0",
+                    lane_profile="recommended",
+                    author_inputs={"audit_bot_authors_json": '{"CODEX_BOT_AUTHORS":"my-codex","CLAUDE_AUDIT_BOT_AUTHORS":"my-claude"}'},
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_3m, profile_id="deep_review", package_mode=True, repo_root=custom_json_dir, reusable_gate_ref="v1.8.1")
             # Unportable standalone author override expression fails closed
             (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
