@@ -21,6 +21,7 @@ import yaml
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from code_mower import agent_rules as code_mower_agent_rules
 from code_mower import branch_policy
 from code_mower import package as code_mower_package
 from code_mower import participants as code_mower_participants
@@ -327,6 +328,7 @@ OWNER_SURFACE_WORKFLOW_FILES = (
     ),
 )
 
+AGENT_RULES_PATH = code_mower_agent_rules.AGENT_RULES_PATH
 GATE_WORKFLOW_PATH = ".github/workflows/code-mower-gate.yml"
 GATE_WORKFLOW_TEMPLATE = "templates/workflows/code-mower-gate.yml.j2"
 DEFAULT_OWNER_LABEL = "needs-owner"
@@ -2364,6 +2366,8 @@ def _materialize_generated_file(
             entry=entry, path=path, destination=destination,
             text=_render_provider_catalog(entry["config_data"]), placeholder=False,
         )
+    if entry.get("source") in {"agent-rules-canonical", "thin-reusable-gate-caller"} and isinstance(entry.get("rendered_text"), str):
+        return MaterializedGeneratedFile(entry=entry, path=path, destination=destination, text=entry["rendered_text"], placeholder=False)
     source = next(
         (candidate for candidate in _copy_source_candidates(source_root, entry, path) if candidate.is_file()),
         None,
@@ -2554,6 +2558,7 @@ def apply_init_plan(
         "output_dir": str(output_dir),
         "written_files": written_files,
         "placeholder_files": placeholder_files,
+        "warnings": list(plan.data.get("warnings") or ()),
     }
     if actionlint_result is not None:
         result["actionlint"] = actionlint_result
@@ -2777,9 +2782,40 @@ def implicit_starter_apply_error(*, profile_id: str, output_dir: str) -> str:
     )
 
 
+def _detect_existing_reusable_gate(repo_root: str | Path | None) -> dict[str, Any] | None:
+    try:
+        return code_mower_agent_rules.detect_thin_gate_caller_in_repo(repo_root)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+
+
+def _resolve_effective_profile_id(
+    config: Mapping[str, Any],
+    profile_id: str | None,
+    detected_gate: Mapping[str, Any] | None,
+) -> str:
+    if profile_id is not None:
+        return profile_id
+    if detected_gate is not None and detected_gate.get("invalid_lane_profile"):
+        raise ConfigError(
+            "existing thin gate workflow has an invalid lane_profile input; "
+            "pass --profile explicitly or reconcile manually"
+        )
+    detected_profile = detected_gate.get("lane_profile") if detected_gate is not None else None
+    raw_profiles = config.get("profiles")
+    if isinstance(detected_profile, str):
+        if isinstance(raw_profiles, Mapping) and detected_profile in raw_profiles:
+            return detected_profile
+        raise ConfigError(
+            f"existing thin gate workflow references lane_profile {detected_profile!r}, "
+            "which is not defined in code-mower.yml; pass --profile explicitly or restore the profile"
+        )
+    return "recommended"
+
+
 def render_init_plan(
     config: Mapping[str, Any],
-    profile_id: str = "recommended",
+    profile_id: str | None = None,
     config_path: str = "code-mower.example.yml",
     *,
     package_mode: bool | None = None,
@@ -2795,7 +2831,19 @@ def render_init_plan(
     context_required: bool | None = None,
     without_context: bool = False,
     graphify: bool = False,
+    include_agent_rules: bool = True,
+    reusable_gate_ref: str | None = None,
+    use_github_app_token: bool | str | None = None,
 ) -> RenderedPlan:
+    detected_gate = _detect_existing_reusable_gate(repo_root)
+    profile_id = _resolve_effective_profile_id(config, profile_id, detected_gate)
+    if use_github_app_token not in (None, False) and reusable_gate_ref is None and detected_gate is None:
+        raise ConfigError("--use-github-app-token requires --reusable-gate-ref")
+    if reusable_gate_ref is not None:
+        try:
+            code_mower_agent_rules.validate_reusable_ref(reusable_gate_ref)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
     if not builders:
         owner = config.get("owner_surface")
         if isinstance(owner, Mapping) and "lane_runner_builders" in owner:
@@ -3164,6 +3212,41 @@ def render_init_plan(
         generated_paths.add(target)
         generated_files.append(_lane_standing_file_entry(entry, owner_surface))
 
+    from .policy_profiles import policy_profile_from_config
+    try:
+        policy_profile_name = policy_profile_from_config(config).name
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+
+    if (reusable_gate_ref is not None or use_github_app_token not in (None, False)) and not merge_authority_lanes:
+        raise ConfigError(
+            f"--reusable-gate-ref requires a profile with at least one merge-authority lane; profile {profile.profile_id!r} has none"
+        )
+
+    effective_reusable_ref = reusable_gate_ref
+    if effective_reusable_ref is None and merge_authority_lanes and detected_gate is not None:
+        effective_reusable_ref = str(detected_gate["reusable_gate_ref"])
+    if use_github_app_token is not None:
+        effective_use_app_token: bool | str = use_github_app_token
+    elif detected_gate is not None:
+        effective_use_app_token = detected_gate["use_github_app_token"]
+    elif effective_reusable_ref is not None:
+        try:
+            effective_use_app_token = code_mower_agent_rules.existing_gate_uses_github_app_token(repo_root)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+    else:
+        effective_use_app_token = False
+    if detected_gate is not None:
+        effective_enable_auto_merge: bool | str = detected_gate["enable_auto_merge"]
+    elif effective_reusable_ref is not None:
+        try:
+            effective_enable_auto_merge = code_mower_agent_rules.existing_gate_enables_auto_merge(repo_root)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+    else:
+        effective_enable_auto_merge = True
+
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:
         workflow_targets.add(GATE_WORKFLOW_PATH)
         workflows.append(
@@ -3174,8 +3257,118 @@ def render_init_plan(
             }
         )
         generated_paths.add(GATE_WORKFLOW_PATH)
-        generated_files.append(
-            _gate_workflow_entry(
+        if effective_reusable_ref is not None:
+            if detected_gate is not None and detected_gate.get("invalid_secrets"):
+                raise ConfigError(
+                    "existing thin gate workflow has unsupported secrets configuration; reconcile manually"
+                )
+            if detected_gate is not None and detected_gate.get("invalid_author_inputs"):
+                raise ConfigError(
+                    "existing thin gate workflow has unsupported audit author inputs; reconcile manually"
+                )
+            if detected_gate is not None and detected_gate.get("invalid_workflow_run_workflows"):
+                raise ConfigError(
+                    "existing thin gate workflow has unsupported on: trigger configuration; reconcile manually"
+                )
+            if detected_gate is not None and detected_gate.get("invalid_job_if"):
+                raise ConfigError(
+                    "existing thin gate workflow has a custom job if: condition; reconcile manually"
+                )
+            if detected_gate is not None and detected_gate.get("invalid_permissions"):
+                raise ConfigError(
+                    "existing thin gate workflow has custom permissions; reconcile manually"
+                )
+            if detected_gate is not None and detected_gate.get("invalid_policy_profile"):
+                raise ConfigError(
+                    "existing thin gate workflow has an invalid policy_profile input; reconcile manually"
+                )
+            detected_policy_profile = (
+                detected_gate.get("policy_profile") if detected_gate is not None else None
+            )
+            if (
+                isinstance(detected_policy_profile, str)
+                and detected_policy_profile != policy_profile_name
+            ):
+                raise ConfigError(
+                    f"existing thin gate workflow specifies policy_profile {detected_policy_profile!r}, "
+                    f"which differs from code-mower.yml ({policy_profile_name!r}); "
+                    "update audit.policy_profile in code-mower.yml or reconcile the gate workflow manually"
+                )
+            gate_author_vars = tuple(dict.fromkeys(
+                _authors_env_for_lane(lid, lane) for lid, lane in selected_lanes.items()
+                if lane.get("merge_authority") and _authors_env_for_lane(lid, lane)
+            ))
+            from .context_contract import normalize_policy as _normalize_context_policy
+            _ctx_pol = _normalize_context_policy(config.get("context"))
+            gate_lanes_json = json.dumps(
+                [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            expected_standalone_env = {
+                "CODE_MOWER_CONTEXT_REQUIRED": "true" if (_ctx_pol and _ctx_pol.get("required")) else "false",
+                "CODE_MOWER_GATE_AUTO_MERGE_LABEL": owner_surface["auto_merge_label"],
+                "CODE_MOWER_GATE_OVERRIDE_LABEL": owner_surface["gate_override_label"],
+                "CODE_MOWER_OWNER_LABEL": owner_surface["needs_owner_label"],
+                "CODE_MOWER_OWNER_SITTING_LABEL": owner_surface["owner_sitting_label"],
+                "CODE_MOWER_OWNER_LOGIN": (
+                    ""
+                    if owner_surface["owner_login"].strip().lower() == "todo_owner_login"
+                    else owner_surface["owner_login"].strip()
+                ),
+                "CODE_MOWER_DECISION_AUTHORITIES": decision_authorities,
+                "CODE_MOWER_AUTHOR_EXCLUSION_JSON": author_exclusion_json,
+                "CODE_MOWER_GATE_LANES_JSON": gate_lanes_json,
+            }
+            try:
+                preserved_secrets = (
+                    detected_gate.get("secrets")
+                    if detected_gate is not None
+                    else code_mower_agent_rules.existing_gate_secret_mappings(
+                        repo_root,
+                        expected_env=expected_standalone_env,
+                    )
+                )
+                preserved_authors = (
+                    detected_gate.get("author_inputs")
+                    if detected_gate is not None
+                    else code_mower_agent_rules.existing_gate_author_inputs(
+                        repo_root, author_env_vars=gate_author_vars
+                    )
+                )
+                preserved_wf_runs = (
+                    detected_gate.get("workflow_run_workflows")
+                    if detected_gate is not None
+                    else code_mower_agent_rules.existing_gate_workflow_run_workflows(repo_root)
+                )
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from None
+            explicit_enable_app = use_github_app_token not in (None, False)
+            try:
+                thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
+                    reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
+                    enable_auto_merge=effective_enable_auto_merge,
+                    policy_profile=policy_profile_name, lane_profile=profile.profile_id,
+                    author_env_vars=gate_author_vars, decision_authorities=decision_authority_list,
+                    secrets_map=preserved_secrets, fill_default_app_secrets=explicit_enable_app,
+                    author_inputs=preserved_authors,
+                    workflow_run_workflows=preserved_wf_runs or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS,
+                )
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from None
+            if effective_use_app_token is not False:
+                required_secrets.update(
+                    code_mower_agent_rules.app_secret_names_from_mappings(
+                        preserved_secrets, fill_defaults=explicit_enable_app
+                    )
+                )
+            gate_entry: dict[str, Any] = {
+                "path": GATE_WORKFLOW_PATH, "source": "thin-reusable-gate-caller",
+                "reusable_ref": effective_reusable_ref, "use_github_app_token": effective_use_app_token,
+                "enable_auto_merge": effective_enable_auto_merge, "rendered_text": thin_text,
+            }
+        else:
+            gate_entry = _gate_workflow_entry(
                 config,
                 selected_lanes,
                 author_exclusion_json=author_exclusion_json,
@@ -3186,7 +3379,24 @@ def render_init_plan(
                 auto_merge_label=owner_surface["auto_merge_label"],
                 decision_authorities=decision_authorities,
             )
-        )
+        generated_files.append(gate_entry)
+
+    if include_agent_rules and AGENT_RULES_PATH not in generated_paths:
+        try:
+            rules_text = code_mower_agent_rules.render_agent_rules_markdown(builders=builders, policy_profile=policy_profile_name)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        generated_paths.add(AGENT_RULES_PATH)
+        generated_files.append({
+            "path": AGENT_RULES_PATH, "source": "agent-rules-canonical",
+            "pointer_snippet": code_mower_agent_rules.render_agent_pointer_snippet(), "rendered_text": rules_text,
+        })
+        if code_mower_agent_rules.agent_rules_ignored_by_gitignore(repo_root):
+            warnings.append(
+                f"{AGENT_RULES_PATH}: currently ignored by .gitignore; replace '.code-mower/' with "
+                "'**/.code-mower/', '!/.code-mower/', '/.code-mower/*', and '!/.code-mower/AGENT_RULES.md' "
+                "so generated agent rules can be committed while nested runtime state stays ignored"
+            )
 
     has_audit_lanes = any(lane.get("type") == "audit" for lane in selected_lanes.values())
     if has_audit_lanes and GATE_HEALTH_WORKFLOW_PATH not in generated_paths:
@@ -3650,7 +3860,7 @@ def main(argv: list[str] | None = None) -> int:
     # Defaulted after parsing so that an explicit positional selection stays
     # distinguishable from the default even when it names the same file.
     parser.add_argument("config", nargs="?", default=None)
-    parser.add_argument("--profile", default="recommended")
+    parser.add_argument("--profile", default=None)
     parser.add_argument(
         "--with", dest="participants", metavar="PARTICIPANTS",
         help="select participants, for example claude,codex,devin; saves session defaults",
@@ -3693,8 +3903,9 @@ def main(argv: list[str] | None = None) -> int:
         "--easy",
         action="store_true",
         help=(
-            "safe first-run alias for --profile recommended --dry-run; combine "
-            "with --apply to write generated output instead"
+            "safe first-run and upgrade alias defaulting to --dry-run (uses --profile "
+            "recommended on fresh installs while preserving an explicit --profile or "
+            "detected thin-caller profile); combine with --apply to write generated output"
         ),
     )
     parser.add_argument(
@@ -3764,6 +3975,11 @@ def main(argv: list[str] | None = None) -> int:
             "defaults to the current checkout's origin remote"
         ),
     )
+    parser.add_argument("--no-agent-rules", action="store_true", help="skip generating canonical .code-mower/AGENT_RULES.md")
+    parser.add_argument("--reusable-gate-ref", default=None, metavar="REF", help="emit thin reusable workflow_call gate pinned to a 40-hex SHA or SemVer tag vX.Y.Z")
+    app_token_group = parser.add_mutually_exclusive_group()
+    app_token_group.add_argument("--use-github-app-token", dest="use_github_app_token", action="store_true", default=None, help="forward CODE_MOWER_APP_ID/CODE_MOWER_APP_PRIVATE_KEY to the thin reusable gate")
+    app_token_group.add_argument("--no-use-github-app-token", dest="use_github_app_token", action="store_false", help="disable CODE_MOWER_APP_ID/CODE_MOWER_APP_PRIVATE_KEY forwarding in the thin reusable gate")
     parser.add_argument("--json", action="store_true", help="emit dry-run plan as JSON")
     args = parser.parse_args(argv)
 
@@ -3780,7 +3996,6 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.easy:
-        args.profile = "recommended"
         if not args.dry_run and not args.apply:
             args.dry_run = True
     if args.packaged_starter and explicit_config:
@@ -3830,7 +4045,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 "error: "
                 + implicit_starter_apply_error(
-                    profile_id=args.profile, output_dir=args.output_dir
+                    profile_id=args.profile or "recommended", output_dir=args.output_dir
                 ),
                 file=sys.stderr,
             )
@@ -3850,10 +4065,15 @@ def main(argv: list[str] | None = None) -> int:
             code_mower_participants.selected_transports(tuple(args.participants.split(",")))
             if args.participants is not None else {}
         )
+        effective_profile = _resolve_effective_profile_id(
+            config,
+            args.profile,
+            _detect_existing_reusable_gate(Path.cwd()),
+        )
         if args.interactive:
             selected_participants = code_mower_participants.pick_participants(
                 selected_participants or code_mower_participants.picker_initial_participants(
-                    config, profile=args.profile,
+                    config, profile=effective_profile,
                 ),
             )
         if selected_participants is not None:
@@ -3867,7 +4087,7 @@ def main(argv: list[str] | None = None) -> int:
         tracker_choice = "jira_cloud" if args.jira else args.tracker
         plan = render_init_plan(
             config,
-            profile_id=args.profile,
+            profile_id=effective_profile,
             config_path=rendered_config_path,
             add_repositories=added_repos,
             builders=builder_lanes,
@@ -3880,6 +4100,9 @@ def main(argv: list[str] | None = None) -> int:
             context_required=args.context_required,
             without_context=args.without_context,
             graphify=args.graphify,
+            include_agent_rules=not args.no_agent_rules,
+            reusable_gate_ref=args.reusable_gate_ref,
+            use_github_app_token=args.use_github_app_token,
         )
         label_repo = ""
         should_ensure_github_labels = bool(
@@ -3932,6 +4155,10 @@ def main(argv: list[str] | None = None) -> int:
             print("Placeholders:")
             for path in apply_result["placeholder_files"]:
                 print(f"- {path}")
+        if apply_result.get("warnings"):
+            print("Warnings:")
+            for warning in apply_result["warnings"]:
+                print(f"- {warning}")
         if args.builders:
             print("Builder loop next steps:")
             token = plan.data["human_automation_token"]

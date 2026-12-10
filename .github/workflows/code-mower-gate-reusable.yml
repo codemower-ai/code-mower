@@ -1,0 +1,437 @@
+# Code Mower reusable merge-gate workflow (workflow_call).
+name: Code Mower reusable gate
+on:
+  workflow_call:
+    inputs:
+      runtime_ref:
+        description: "Pinned 40-hex SHA or SemVer tag vX.Y.Z for codemower-ai/code-mower checkout"
+        required: true
+        type: string
+      pr_number:
+        description: "Pull request number (defaults to triggering PR/issue/workflow_run)"
+        required: false
+        type: string
+        default: ""
+      head_sha:
+        description: "Optional expected pull request head SHA"
+        required: false
+        type: string
+        default: ""
+      lane_profile:
+        description: "Lane profile name in caller code-mower.yml"
+        required: false
+        type: string
+        default: "recommended"
+      policy_profile:
+        description: "Policy profile name (solo, team, or regulated)"
+        required: false
+        type: string
+        default: "team"
+      use_github_app_token:
+        description: "Mint a scoped GitHub App token using forwarded App secrets"
+        required: false
+        type: boolean
+        default: false
+      enable_auto_merge:
+        description: "Enable head-pinned auto-merge queue and revocation when the auto-merge label is used"
+        required: false
+        type: boolean
+        default: true
+      claude_audit_bot_authors:
+        description: "Optional comma-separated extra Claude audit bot logins"
+        required: false
+        type: string
+        default: ""
+      codex_audit_bot_authors:
+        description: "Optional comma-separated extra Codex audit bot logins"
+        required: false
+        type: string
+        default: ""
+      audit_bot_authors_json:
+        description: "Optional JSON object mapping *_BOT_AUTHORS env names to comma-separated logins"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      CODE_MOWER_APP_ID:
+        description: "Optional GitHub App ID for status attribution"
+        required: false
+      CODE_MOWER_APP_PRIVATE_KEY:
+        description: "Optional GitHub App private key for status attribution"
+        required: false
+      CODE_MOWER_GATE_AUTOMERGE_TOKEN:
+        description: "Optional token for head-pinned auto-merge queue/revocation"
+        required: false
+      DISPATCH_TOKEN:
+        description: "Optional fallback human automation token for auto-merge"
+        required: false
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: write
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CODE_MOWER_GATE_CONTEXT: code-mower/gate
+jobs:
+  gate:
+    name: publish Code Mower gate status
+    if: (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'issue_comment' || github.event.issue.pull_request)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: code-mower-gate-${{ ((github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && github.event.action == 'synchronize' && format('sync-{0}-{1}', inputs.pr_number || github.event.pull_request.number, inputs.head_sha || github.event.pull_request.head.sha)) || ((github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && format('pr-{0}-{1}', inputs.pr_number || github.event.pull_request.number, inputs.head_sha || github.event.pull_request.head.sha)) || (github.event_name == 'workflow_dispatch' && format('dispatch-{0}-{1}', inputs.pr_number || github.event.inputs.pr_number, inputs.head_sha || github.event.inputs.head_sha || 'live')) || ((inputs.pr_number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number) && format('live-pr-{0}', inputs.pr_number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number)) || (github.event.workflow_run.head_branch && github.event.workflow_run.head_branch != github.event.repository.default_branch && format('live-branch-{0}-{1}', github.event.workflow_run.head_repository.full_name || github.repository, github.event.workflow_run.head_branch)) || format('live-run-{0}', github.run_id) }}
+      cancel-in-progress: false
+    steps:
+      - name: Validate pinned Code Mower runtime ref
+        env:
+          RUNTIME_REF: ${{ inputs.runtime_ref }}
+        run: |
+          python3 -c 'import os, re, sys; ref = os.environ.get("RUNTIME_REF", ""); sys.exit(0 if re.fullmatch(r"(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\Z", ref) else "::error::Invalid runtime_ref; expected pinned 40-hex SHA or SemVer tag vX.Y.Z.")'
+      - name: Check out caller repository default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: caller
+          persist-credentials: false
+      - name: Check out Code Mower gate runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: codemower-ai/code-mower
+          ref: ${{ inputs.runtime_ref }}
+          path: runtime
+          persist-credentials: false
+      - name: Set up Python for Code Mower gate runtime
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install Code Mower gate runtime dependencies
+        run: |
+          python3 -m pip install --disable-pip-version-check --no-cache-dir "${{ github.workspace }}/runtime"
+      - name: Check optional GitHub App token configuration
+        id: app-token-check
+        if: inputs.use_github_app_token
+        env:
+          HAS_APP_ID: ${{ secrets.CODE_MOWER_APP_ID != '' }}
+          HAS_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ "${HAS_APP_ID}" = "true" ] && [ "${HAS_APP_PRIVATE_KEY}" = "true" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Mint optional GitHub App installation token
+        id: app-token
+        if: steps.app-token-check.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.CODE_MOWER_APP_ID }}
+          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}
+          permission-actions: read
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: write
+      - name: Evaluate and publish revision-bound Code Mower gate status
+        env:
+          PYTHONPATH: ${{ github.workspace }}/runtime/src
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ inputs.enable_auto_merge && 'true' || 'false' }}
+          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          INPUT_LANE_PROFILE: ${{ inputs.lane_profile }}
+          INPUT_POLICY_PROFILE: ${{ inputs.policy_profile }}
+          INPUT_CLAUDE_AUDIT_BOT_AUTHORS: ${{ inputs.claude_audit_bot_authors }}
+          INPUT_CODEX_AUDIT_BOT_AUTHORS: ${{ inputs.codex_audit_bot_authors }}
+          INPUT_AUDIT_BOT_AUTHORS_JSON: ${{ inputs.audit_bot_authors_json }}
+          OWNER_LOGIN_OVERRIDE: ${{ vars.CODE_MOWER_OWNER_LOGIN || '' }}
+          DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action || '' }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '' }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha || '' }}
+          WORKFLOW_RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch || '' }}
+          WORKFLOW_RUN_HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name || '' }}
+          CALLER_CONFIG_PATH: ${{ github.workspace }}/caller/code-mower.yml
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, time
+          from pathlib import Path
+          from code_mower import audit_labeler_lib as lib, config as cm_config, context_review, decisions, init as cm_init, policy_profiles, provider_capabilities
+
+          repo, ctx = os.environ["GITHUB_REPOSITORY"], os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate")
+          target_url = f"https://github.com/{repo}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+          automerge_token = os.environ.get("CODE_MOWER_GATE_AUTOMERGE_TOKEN") or os.environ.get("GH_TOKEN") or ""
+          am_env = {**os.environ, "GH_TOKEN": automerge_token}
+
+          def gh_raw(*args, paginate=False):
+              proc = subprocess.run(["gh", "api", *(["--paginate", "--slurp"] if paginate else []), *args], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+              if proc.returncode != 0: raise RuntimeError(f"gh api failed for {args[0]}")
+              return proc.stdout
+
+          def gh_json(*args, paginate=False):
+              return lib.decode_github_response(gh_raw(*args, paginate=paginate), maximum_bytes=lib.GITHUB_COMMENT_RESPONSE_BYTES)
+
+          def post_status(head_sha, state, desc):
+              short = str(desc).replace("\n", " ")[:140]
+              if head_sha and re.fullmatch(r"[0-9a-f]{40}", head_sha):
+                  proc = subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{head_sha}", "-f", f"state={state}", "-f", f"context={ctx}", "-f", f"description={short}", "-f", f"target_url={target_url}"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                  if proc.returncode != 0: print(f"::error::Failed to publish gate status: {proc.stderr.strip()}", file=sys.stderr); raise SystemExit(1)
+              print(f"Code Mower gate: {state} - {short}")
+
+          pr_payload, auto_merge_label, automerge_revoke_attempted = None, "code-mower:auto-merge", False
+          enable_auto_merge = os.environ.get("CODE_MOWER_GATE_ENABLE_AUTO_MERGE", "true").strip().lower() == "true"
+
+          def check_and_revoke_automerge(cur_state, cur_desc):
+              global automerge_revoke_attempted
+              if enable_auto_merge and isinstance(pr_payload, dict) and pr_payload.get("auto_merge"):
+                  try: cur_labels = live_label_names(pr_num)
+                  except Exception: return "failure", "Could not verify auto-merge authorization label while auto-merge is queued"
+                  if not auto_merge_label or auto_merge_label not in cur_labels:
+                      automerge_revoke_attempted = True
+                      dis = subprocess.run(["gh", "pr", "merge", str(pr_num), "--repo", repo, "--disable-auto"], env=am_env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                      if dis.returncode != 0: return "failure", "Failed to revoke queued auto-merge after authorization label was removed"
+              return cur_state, cur_desc
+
+          def publish(head_sha, state, desc, code=0):
+              state, desc = check_and_revoke_automerge(state, desc)
+              post_status(head_sha, state, desc); raise SystemExit(code)
+
+          def live_label_names(pr_num):
+              raw_lbls = gh_json(f"repos/{repo}/issues/{pr_num}/labels?per_page=100", paginate=True)
+              if not isinstance(raw_lbls, list): raise ValueError("malformed PR labels response")
+              return {str(i.get("name") or "") for i in lib.flatten_paginated_items(raw_lbls) if isinstance(i, dict)}
+
+          raw_pr = (os.environ.get("INPUT_PR_NUMBER") or os.environ.get("EVENT_PR_NUMBER") or "").strip()
+          run_sha = os.environ.get("WORKFLOW_RUN_HEAD_SHA", "").strip()
+          if not raw_pr and re.fullmatch(r"[0-9a-f]{40}", run_sha):
+              try:
+                  pulls = gh_json(f"repos/{repo}/commits/{run_sha}/pulls?per_page=100")
+                  open_prs = [p for p in pulls if isinstance(p, dict) and p.get("state") == "open"] if isinstance(pulls, list) else []
+                  raw_pr = str(open_prs[0].get("number") or "") if open_prs else ""
+              except Exception: raw_pr = ""
+          run_branch = os.environ.get("WORKFLOW_RUN_HEAD_BRANCH", "").strip()
+          if not raw_pr and run_branch and not any(ord(c) < 32 or ord(c) == 127 for c in run_branch):
+              run_head_repo = os.environ.get("WORKFLOW_RUN_HEAD_REPOSITORY", "").strip()
+              head_owner = (run_head_repo.split("/", 1)[0] if "/" in run_head_repo else "") or repo.split("/", 1)[0]
+              try:
+                  pulls = gh_json(f"repos/{repo}/pulls", "--method", "GET", "-f", "state=open", "-f", f"head={head_owner}:{run_branch}", "-F", "per_page=10")
+                  raw_pr = str(pulls[0].get("number") or "") if isinstance(pulls, list) and pulls and isinstance(pulls[0], dict) else ""
+              except Exception: raw_pr = ""
+          if not raw_pr: print("::notice::No PR number available for Code Mower reusable gate."); raise SystemExit(0)
+          if not re.fullmatch(r"[1-9][0-9]*", raw_pr): print("::error::Invalid pr_number input; expected a positive integer.", file=sys.stderr); raise SystemExit(1)
+          pr_num = int(raw_pr)
+
+          cfg_path = Path(os.environ["CALLER_CONFIG_PATH"])
+          cfg, owner_surface, override_clear_failed = None, {}, False
+          if not cfg_path.is_symlink() and cfg_path.is_file():
+              try:
+                  cfg = cm_config.load_config(cfg_path)
+                  owner_surface = cm_init._owner_surface_config(cfg)
+              except Exception: cfg = None
+          gate_override_label = owner_surface.get("gate_override_label", "gate:override")
+          auto_merge_label = owner_surface.get("auto_merge_label", "code-mower:auto-merge")
+          if os.environ.get("EVENT_NAME") == "pull_request_target" and os.environ.get("EVENT_ACTION") == "synchronize" and gate_override_label:
+              rm = subprocess.run(["gh", "issue", "edit", str(pr_num), "--repo", repo, "--remove-label", gate_override_label], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              if rm.returncode != 0:
+                  try: override_clear_failed = gate_override_label in live_label_names(pr_num)
+                  except Exception: override_clear_failed = True
+
+          pr_payload = gh_json(f"repos/{repo}/pulls/{pr_num}")
+          head_sha = str(((pr_payload.get("head") or {}).get("sha")) or "") if isinstance(pr_payload, dict) else ""
+          expected_sha = (os.environ.get("INPUT_HEAD_SHA") or os.environ.get("EVENT_HEAD_SHA") or "").strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", head_sha): print("::error::PR head SHA unavailable.", file=sys.stderr); raise SystemExit(1)
+          if expected_sha:
+              if not re.fullmatch(r"[0-9a-f]{40}", expected_sha): print("::error::Invalid head_sha input; expected 40-hex SHA.", file=sys.stderr); raise SystemExit(1)
+              if expected_sha != head_sha: publish(expected_sha, "failure", "workflow head_sha does not match PR head")
+          try: profile = policy_profiles.resolve_policy_profile(os.environ.get("INPUT_POLICY_PROFILE") or None)
+          except ValueError as exc: publish(head_sha, "failure", f"invalid policy_profile: {exc}", code=1)
+          if cfg is None or cfg_path.is_symlink() or not cfg_path.is_file(): publish(head_sha, "failure", "code-mower.yml missing or invalid on default branch")
+          try:
+              if cm_config.validate_config(cfg): raise ValueError("code-mower.yml failed validation")
+              cfg = provider_capabilities.normalize_config(cfg)
+              author_overrides = {}
+              raw_override_json = os.environ.get("INPUT_AUDIT_BOT_AUTHORS_JSON", "").strip()
+              if raw_override_json:
+                  parsed_overrides = json.loads(raw_override_json)
+                  if not isinstance(parsed_overrides, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in parsed_overrides.items()):
+                      raise ValueError("audit_bot_authors_json must be a JSON object of strings")
+                  author_overrides.update(parsed_overrides)
+              for env_name, in_key in (("CLAUDE_AUDIT_BOT_AUTHORS", "INPUT_CLAUDE_AUDIT_BOT_AUTHORS"), ("CODEX_BOT_AUTHORS", "INPUT_CODEX_AUDIT_BOT_AUTHORS")):
+                  extra = os.environ.get(in_key, "").strip()
+                  if extra: author_overrides[env_name] = ",".join(part for part in (author_overrides.get(env_name, ""), extra) if part)
+              lane_profile = (os.environ.get("INPUT_LANE_PROFILE") or "recommended").strip()
+              profiles_cfg = cfg.get("profiles") if isinstance(cfg.get("profiles"), dict) else {}
+              prof_obj = profiles_cfg.get(lane_profile)
+              if not isinstance(prof_obj, dict) or not isinstance(prof_obj.get("lanes"), list): raise ValueError(f"unknown lane_profile {lane_profile!r} in code-mower.yml")
+              lanes_cfg = cfg.get("lanes") if isinstance(cfg.get("lanes"), dict) else {}
+              selected_lanes = {}
+              for lid in prof_obj["lanes"]:
+                  lane = lanes_cfg.get(lid)
+                  if not isinstance(lane, dict): raise ValueError(f"profile {lane_profile!r} references missing lane {lid!r}")
+                  selected_lanes[lid] = lane
+              exclusion = lib.lineage_core.Identity.from_text(cm_init._author_exclusion_json(cfg, selected_lanes))
+              override_auth = [a.strip() for a in os.environ.get("DECISION_AUTHORITIES_OVERRIDE", "").split(",") if a.strip()]
+              authorities = set(override_auth or decisions.decision_authorities_from_config(cfg))
+              gate_lanes = [cm_init._gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")]
+              labels = live_label_names(pr_num)
+              def fetch_comments(page, size):
+                  raw = gh_raw(f"repos/{repo}/issues/{pr_num}/comments?per_page={size}&page={page}")
+                  return lib.GitHubCommentPage(lib.decode_github_response(raw, maximum_bytes=lib.GITHUB_COMMENT_RESPONSE_BYTES), len(raw))
+              comments = lib.lineage_history(fetch_comments, return_raw=True)
+              commit_msgs = list(lib.lineage_commit_messages(lambda p, s: gh_json(f"repos/{repo}/pulls/{pr_num}/commits?per_page={s}&page={p}"), expected_count=pr_payload.get("commits"), expected_head_sha=head_sha)) if exclusion.enabled else []
+              target, obs_author, obs_labels = lib.lineage_snapshot(repo, pr_num, pr_payload)
+              if set(obs_labels) != labels: raise lib.lineage_core.ContractError("Fetched label snapshots differ")
+              _, lineage = lib.lineage_decision(target, exclusion, lib.lineage_core.Authorities(authorities), lib.lineage_core.History.from_pages([comments]), author=obs_author, labels=obs_labels, commit_messages=commit_msgs)
+          except Exception as exc: publish(head_sha, "failure", f"Code Mower gate evaluation error: {exc}")
+
+          try:
+              raw_events = gh_json(f"repos/{repo}/issues/{pr_num}/timeline?per_page=100", paginate=True)
+              if not isinstance(raw_events, list): raise ValueError("malformed PR timeline response")
+              events = lib.flatten_paginated_items(raw_events)
+          except Exception as exc: publish(head_sha, "failure", f"Code Mower gate timeline error: {exc}", code=1)
+          tokens = (lib.GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")),)
+          cache = lib.GitHubActionsAttestationCache(repo=repo, tokens=tokens)
+          def trusted_author(lane, author, body, cid, expected_head_sha=None):
+              merged = str(lane.get("bot_authors") or "") + "," + str(author_overrides.get(str(lane.get("authors_env") or ""), ""))
+              login = author.strip().lower()
+              if login not in {a.strip().lower() for a in merged.split(",") if a.strip()}: return False
+              if login != "github-actions[bot]": return True
+              wfs = {w.strip() for w in str(lane.get("github_actions_workflows") or "").split(",") if w.strip()}
+              return lib.github_actions_comment_attested(repo=repo, body=body, comment_id=cid, issue_number=pr_num, head_sha=expected_head_sha or head_sha, workflow_paths=wfs, tokens=tokens, **cache.lookup_kwargs())
+
+          gate_state, gate_desc = "", ""
+          if lineage.status != "ready":
+              gate_state, gate_desc = ("failure" if lineage.status == "conflict" else "pending"), "lineage " + lineage.reason
+          for hold_lbl in (owner_surface["needs_owner_label"], owner_surface["owner_sitting_label"]):
+              if not gate_state and hold_lbl and hold_lbl in labels: gate_state, gate_desc = "pending", f"{hold_lbl}: waiting on owner"
+          if not gate_state and gate_override_label and gate_override_label in labels:
+              owner_login = os.environ.get("OWNER_LOGIN_OVERRIDE", "").strip() or owner_surface["owner_login"]
+              override_owner = (owner_login if owner_login and owner_login.lower() != "todo_owner_login" else repo.split("/", 1)[0]).lower()
+              override_actor, override_key, head_move_key = "", None, None
+              for idx, ev in enumerate(events):
+                  if not isinstance(ev, dict): continue
+                  ev_name, key = str(ev.get("event") or ""), (str(ev.get("created_at") or ""), idx)
+                  after = ev.get("after_commit")
+                  after_sha = str(after.get("sha") or after.get("id") or "") if isinstance(after, dict) else str(after or "")
+                  if (ev_name == "committed" and str(ev.get("sha") or "") == head_sha) or (ev_name == "head_ref_force_pushed" and (after_sha == head_sha or str(ev.get("commit_id") or "") == head_sha)) or (ev_name == "head_ref_restored" and str(ev.get("commit_id") or "") == head_sha):
+                      head_move_key = key
+                  if ev_name == "labeled" and str(((ev.get("label") or {}).get("name")) or "") == gate_override_label:
+                      override_actor, override_key = str(((ev.get("actor") or {}).get("login")) or "").lower(), key
+              override_current = override_key is not None and (head_move_key is None or override_key > head_move_key)
+              if override_actor != override_owner: gate_state, gate_desc = "failure", f"{gate_override_label} was not owner-applied"
+              elif override_clear_failed: gate_state, gate_desc = "failure", f"{gate_override_label} could not be cleared after head change"
+              elif not override_current: gate_state, gate_desc = "failure", f"{gate_override_label} is stale for current head"
+              else: gate_state, gate_desc = "success", "owner gate override"
+          if not gate_state:
+              audit_runs, audit_runs_failed = [], False
+              trusted_wfs = {w.strip() for ln in gate_lanes for w in str(ln.get("github_actions_workflows") or "").split(",") if w.strip()}
+              if trusted_wfs:
+                  try:
+                      max_pages = 10
+                      for st in sorted(lib.AUDIT_RUN_NON_TERMINAL_STATUSES):
+                          for page in range(1, max_pages + 1):
+                              pl = json.loads(gh_raw(f"repos/{repo}/actions/runs?event=pull_request_target&status={st}&per_page=100&page={page}").decode("utf-8"))
+                              if not isinstance(pl, dict) or not isinstance(pl.get("workflow_runs"), list):
+                                  raise ValueError(f"malformed actions runs response for status={st} page={page}")
+                              runs_page = pl["workflow_runs"]
+                              for run in runs_page:
+                                  if not isinstance(run, dict): continue
+                                  if str(run.get("status") or "") not in lib.AUDIT_RUN_NON_TERMINAL_STATUSES or not lib.workflow_path_matches(lib.audit_run_workflow_path(run), trusted_wfs) or not lib.audit_run_matches_pr_head(run, head_sha=head_sha, pr_number=str(pr_num)): continue
+                                  rid, jobs, j_fail = str(run.get("id") or ""), [], False
+                                  if rid:
+                                      try:
+                                          jp = json.loads(gh_raw(f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100").decode("utf-8"))
+                                          if not isinstance(jp, dict) or not isinstance(jp.get("jobs"), list): raise ValueError("malformed run jobs response")
+                                          jobs = [j for j in jp["jobs"] if isinstance(j, dict)]
+                                      except Exception: j_fail = True
+                                  audit_runs.append({"run": run, "jobs": jobs, "jobs_fetch_failed": j_fail})
+                              total_count = pl.get("total_count")
+                              if len(runs_page) < 100 or (isinstance(total_count, int) and page * 100 >= total_count):
+                                  break
+                              if page == max_pages:
+                                  audit_runs_failed = True
+                  except Exception: audit_runs_failed = True
+              ctx_req = context_review.required_for_checkout(str(cfg_path), fallback=False)
+              v_details = {ln["id"]: lib.latest_current_audit_verdict_detail(ln, comments, head_sha=head_sha, trusted_comment_author=trusted_author, decision_authorities=tuple(authorities), context_required=ctx_req) for ln in gate_lanes}
+              verdicts = {lid: (d.verdict if d else "") for lid, d in v_details.items()}
+              blocked = [ln["display_name"] for ln in gate_lanes if verdicts[ln["id"]] == "blocked"]
+              required = [ln for ln in gate_lanes if lib.lineage_core.admit(lineage, ln["author_lane"])]
+              in_flight = []
+              for ln in required:
+                  for entry in audit_runs:
+                      det = lib.audit_run_in_flight_detail_for_lane(entry, ln, head_sha=head_sha, pr_number=str(pr_num))
+                      if det is not None and not lib.audit_verdict_newer_than_in_flight(v_details[ln["id"]], det):
+                          in_flight.append(f"{ln['display_name']} ({det.description()})"); break
+              missing = [ln["display_name"] for ln in required if ln["done"] not in labels or verdicts[ln["id"]] != "done"]
+              if blocked: gate_state, gate_desc = "failure", "blocked audit: " + ", ".join(blocked)
+              elif not required: gate_state, gate_desc = "failure", "no independent Code Mower audit lane remains"
+              elif in_flight: gate_state, gate_desc = "pending", "audit in flight: " + ", ".join(in_flight)
+              elif audit_runs_failed: gate_state, gate_desc = "pending", "unable to verify in-flight audit runs"
+              elif missing: gate_state, gate_desc = "pending", "waiting for audit: " + ", ".join(missing)
+              else: gate_state, gate_desc = "success", f"Code Mower merge gate passed ({profile.name})"
+
+          if any(isinstance(ev, dict) and str(ev.get("event") or "") in {"head_ref_force_pushed", "head_ref_restored"} for ev in events):
+              for prev_head in lib.attested_non_current_audit_heads(gate_lanes, comments, head_sha=head_sha, trusted_comment_author=trusted_author):
+                  marker = f"<!-- CODE_MOWER_HISTORY_REWRITE_WARNING previous={prev_head} current={head_sha} -->"
+                  if any(marker in str(c.get("body") or "") for c in comments): continue
+                  cmp_res = subprocess.run(["gh", "api", f"repos/{repo}/compare/{prev_head}...{head_sha}", "--jq", ".status"], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                  if cmp_res.returncode != 0 or cmp_res.stdout.strip() in {"ahead", "identical"}: continue
+                  warn_body = f"{marker}\nCode Mower notice: previously audited head `{prev_head[:12]}` is no longer an ancestor of current head `{head_sha[:12]}`; commits may have been dropped. Only current-head audit verdicts count."
+                  warn_post = subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/issues/{pr_num}/comments", "--input", "-"], input=json.dumps({"body": warn_body}), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+                  if warn_post.returncode != 0: print("::notice::Could not post Code Mower history-rewrite warning.")
+                  break
+
+          gate_state, gate_desc = check_and_revoke_automerge(gate_state, gate_desc)
+          post_status(head_sha, gate_state, gate_desc)
+          if enable_auto_merge and gate_state == "success" and auto_merge_label:
+              def revoke_or_fail(reason, fail_desc):
+                  dis = subprocess.run(["gh", "pr", "merge", str(pr_num), "--repo", repo, "--disable-auto"], env=am_env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                  if dis.returncode == 0: print(f"::notice::Disabled queued auto-merge ({reason})."); return
+                  err = ((dis.stderr or "").splitlines() or ["unknown error"])[0][:200]
+                  print(f"::warning::Could not disable queued auto-merge ({reason}): {err}; republishing gate failure.")
+                  post_status(head_sha, "failure", fail_desc); raise SystemExit(0)
+              def live_queued_state():
+                  try: live_pr = gh_json(f"repos/{repo}/pulls/{pr_num}")
+                  except Exception: return 2
+                  if not isinstance(live_pr, dict) or "auto_merge" not in live_pr: return 2
+                  return 0 if live_pr.get("auto_merge") else 1
+              transient_re = re.compile(r"unstable|rate limit|try again|timed out|timeout|deadline exceeded|http 50[234]|bad gateway|service unavailable", re.I)
+              raw_max = os.environ.get("CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS", "5").strip()
+              raw_delay = os.environ.get("CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY", "5").strip()
+              max_attempts = int(raw_max) if raw_max.isdigit() and int(raw_max) >= 1 else 5
+              delay = int(raw_delay) if raw_delay.isdigit() else 5
+              had_queued = isinstance(pr_payload, dict) and bool(pr_payload.get("auto_merge"))
+              for attempt in range(1, max_attempts + 1):
+                  try: final_labels = live_label_names(pr_num)
+                  except Exception:
+                      if attempt > 1:
+                          lv = live_queued_state()
+                          if lv == 0: revoke_or_fail("authorization label could not be verified on retry", "Failed to revoke queued auto-merge after retry label check failed")
+                          elif lv != 1: revoke_or_fail("PR auto-merge state could not be verified on retry", "Failed to verify or revoke auto-merge state on retry")
+                      elif not automerge_revoke_attempted and had_queued:
+                          post_status(head_sha, "failure", "Could not verify auto-merge authorization label while auto-merge is queued"); raise SystemExit(0)
+                      print("::notice::Code Mower gate is green, but current auto-merge authorization could not be read."); break
+                  if auto_merge_label not in final_labels:
+                      if attempt > 1:
+                          lv = live_queued_state()
+                          if lv == 0: revoke_or_fail(f"label {auto_merge_label} is absent", "Failed to revoke queued auto-merge after authorization label was removed")
+                          elif lv != 1: revoke_or_fail("PR auto-merge state could not be verified after label removal", "Failed to verify or revoke auto-merge state on retry")
+                      elif not automerge_revoke_attempted and had_queued:
+                          revoke_or_fail(f"label {auto_merge_label} is absent", "Failed to revoke queued auto-merge after authorization label was removed")
+                      print(f"::notice::Code Mower gate is green. Auto-merge remains off until label {auto_merge_label} is added."); break
+                  res = subprocess.run(["gh", "pr", "merge", str(pr_num), "--repo", repo, "--auto", "--squash", "--match-head-commit", head_sha], env=am_env, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                  if res.returncode == 0:
+                      out = ((res.stdout or "").splitlines() or ["merged or queued"])[0]
+                      print(f"::notice::Code Mower gate merge request accepted for head {head_sha}: {out}"); break
+                  err = ((res.stderr or "").splitlines() or ["unknown error"])[0]
+                  if not transient_re.search(err):
+                      print(f"::notice::Code Mower gate is green, but auto-merge was refused: {err[:200]}"); break
+                  if attempt >= max_attempts:
+                      print(f"::notice::Code Mower gate is green, but auto-merge stayed transiently unavailable after {attempt} attempts: {err[:200]}"); break
+                  time.sleep(delay); delay *= 2
+          PY

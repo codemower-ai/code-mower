@@ -7,6 +7,9 @@ dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-.code-mower/
+**/.code-mower/
+!/.code-mower/
+/.code-mower/*
+!/.code-mower/AGENT_RULES.md
 .code-mower.generated/
 .code-mower.generated.*/

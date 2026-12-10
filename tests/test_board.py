@@ -2350,9 +2350,9 @@ class BoardPresentationTruthTests(TestCase):
         # that merely contains "gate" belongs to somebody else.
         self.assertEqual(
             _eval_board_truth(
-                "['  code mower GATE ', 'Publish  Code Mower Gate Status'].map(isGatePublisher)"
+                "['  code mower GATE ', 'Publish  Code Mower Gate Status', 'gate / publish Code Mower gate status', 'Reusable Caller / Publish  Code Mower Gate Status'].map(isGatePublisher)"
             ),
-            [True, True],
+            [True, True, True, True],
         )
         unrelated = [
             "security-gate",

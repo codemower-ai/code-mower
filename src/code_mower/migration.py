@@ -913,9 +913,10 @@ def render_setup_drift_report(
     *,
     repo_path: Path,
     config: str | None = None,
-    profile: str = "recommended",
+    profile: str | None = None,
     builders: str = "",
     add_repositories: Sequence[str] = (),
+    include_agent_rules: bool = True,
 ) -> dict[str, Any]:
     repo_path = repo_path.expanduser().resolve()
     if not repo_path.is_dir():
@@ -932,14 +933,40 @@ def render_setup_drift_report(
         code_mower_init.load_config(config_path),
         tuple(add_repositories),
     )
+    reusable_gate_ref: str | None = None
+    from code_mower.agent_rules import detect_thin_gate_caller_in_repo
+
+    try:
+        detected = detect_thin_gate_caller_in_repo(repo_path)
+    except ValueError as exc:
+        raise code_mower_init.ConfigError(str(exc)) from None
+    effective_profile = code_mower_init._resolve_effective_profile_id(loaded_config, profile, detected)
+    if detected is not None:
+        profiles_map = loaded_config.get("profiles") if isinstance(loaded_config, Mapping) else None
+        lanes_map = loaded_config.get("lanes") if isinstance(loaded_config, Mapping) else None
+        selected_prof = profiles_map.get(effective_profile) if isinstance(profiles_map, Mapping) else None
+        selected_lane_ids = selected_prof.get("lanes", []) if isinstance(selected_prof, Mapping) else []
+        has_merge_authority = isinstance(lanes_map, Mapping) and any(
+            isinstance(lanes_map.get(lid), Mapping) and lanes_map[lid].get("merge_authority")
+            for lid in selected_lane_ids
+        )
+        if has_merge_authority:
+            reusable_gate_ref = str(detected["reusable_gate_ref"])
+    extra_plan_kwargs: dict[str, Any] = (
+        {"reusable_gate_ref": reusable_gate_ref}
+        if reusable_gate_ref is not None
+        else {}
+    )
     plan = code_mower_init.render_init_plan(
         loaded_config,
-        profile_id=profile,
+        profile_id=effective_profile,
         config_path=str(config_path),
         add_repositories=added_repos,
         builders=builder_lanes,
         repo_root=repo_path,
         source_kind=source_kind,
+        include_agent_rules=include_agent_rules,
+        **extra_plan_kwargs,
     )
     generated = _generated_setup_files_from_plan(
         plan,
@@ -991,10 +1018,10 @@ def render_setup_drift_report(
             repo_path=repo_path,
             config=str(config_path),
             config_source=source_kind,
-            profile=profile,
+            profile=effective_profile,
             tracked_available=tracked_available,
         ),
-        "profile": profile,
+        "profile": effective_profile,
         "builders": list(builder_lanes),
         "additional_repositories": list(added_repos),
         "tracked_source": "git" if tracked_available else "unavailable",
@@ -1254,7 +1281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Code Mower config to render; defaults to repo code-mower.yml or packaged starter config",
     )
     setup_drift.add_argument("--repo-path", type=Path, default=Path.cwd())
-    setup_drift.add_argument("--profile", default="recommended")
+    setup_drift.add_argument("--profile", default=None)
     setup_drift.add_argument(
         "--builders",
         metavar="LANES",
@@ -1267,6 +1294,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[],
         metavar="OWNER/REPO",
         help="append a sibling repository target while rendering the setup plan",
+    )
+    setup_drift.add_argument(
+        "--no-agent-rules",
+        action="store_true",
+        help="omit .code-mower/AGENT_RULES.md from the expected setup plan",
     )
     setup_drift.add_argument("--limit", type=int, default=50, help="changed paths to show in text output")
     setup_drift.add_argument("--json", action="store_true")
@@ -1429,6 +1461,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile=args.profile,
                 builders=args.builders,
                 add_repositories=tuple(args.add_repo),
+                include_agent_rules=not args.no_agent_rules,
             )
         except (OSError, ValueError) as exc:
             payload = {
