@@ -2792,14 +2792,20 @@ def _resolve_effective_profile_id(
 ) -> str:
     if profile_id is not None:
         return profile_id
+    if detected_gate is not None and detected_gate.get("invalid_lane_profile"):
+        raise ConfigError(
+            "existing thin gate workflow has an invalid lane_profile input; "
+            "pass --profile explicitly or reconcile manually"
+        )
     detected_profile = detected_gate.get("lane_profile") if detected_gate is not None else None
     raw_profiles = config.get("profiles")
-    if (
-        isinstance(detected_profile, str)
-        and isinstance(raw_profiles, Mapping)
-        and detected_profile in raw_profiles
-    ):
-        return detected_profile
+    if isinstance(detected_profile, str):
+        if isinstance(raw_profiles, Mapping) and detected_profile in raw_profiles:
+            return detected_profile
+        raise ConfigError(
+            f"existing thin gate workflow references lane_profile {detected_profile!r}, "
+            "which is not defined in code-mower.yml; pass --profile explicitly or restore the profile"
+        )
     return "recommended"
 
 

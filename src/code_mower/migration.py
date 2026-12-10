@@ -934,20 +934,12 @@ def render_setup_drift_report(
     )
     reusable_gate_ref: str | None = None
     use_github_app_token: bool | str = False
-    effective_profile = profile or "recommended"
     from code_mower.agent_rules import detect_thin_gate_caller_in_repo
 
     detected = detect_thin_gate_caller_in_repo(repo_path)
+    effective_profile = code_mower_init._resolve_effective_profile_id(loaded_config, profile, detected)
     if detected is not None:
         profiles_map = loaded_config.get("profiles") if isinstance(loaded_config, Mapping) else None
-        detected_profile = detected.get("lane_profile")
-        if (
-            profile is None
-            and isinstance(detected_profile, str)
-            and isinstance(profiles_map, Mapping)
-            and detected_profile in profiles_map
-        ):
-            effective_profile = detected_profile
         lanes_map = loaded_config.get("lanes") if isinstance(loaded_config, Mapping) else None
         selected_prof = profiles_map.get(effective_profile) if isinstance(profiles_map, Mapping) else None
         selected_lane_ids = selected_prof.get("lanes", []) if isinstance(selected_prof, Mapping) else []

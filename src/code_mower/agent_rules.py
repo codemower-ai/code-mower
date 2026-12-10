@@ -323,6 +323,11 @@ def _extract_workflow_run_workflows(
         raise ValueError(
             f"existing gate workflow has custom trigger events ({', '.join(sorted(map(str, extra_events)))}); reconcile manually"
         )
+    missing_events = _STANDARD_GATE_TRIGGER_EVENTS - set(on_block)
+    if missing_events:
+        raise ValueError(
+            f"existing gate workflow omits standard trigger events ({', '.join(sorted(missing_events))}); reconcile manually"
+        )
     if "pull_request_target" in on_block:
         prt = on_block["pull_request_target"]
         if not isinstance(prt, Mapping):
@@ -563,11 +568,15 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             detected_enable_am = True
         raw_profile = with_block.get("lane_profile")
         lane_profile: str | None = None
-        if isinstance(raw_profile, str):
-            try:
-                lane_profile = _validate_lane_profile(raw_profile)
-            except ValueError:
-                lane_profile = None
+        invalid_lane_profile = False
+        if "lane_profile" in with_block and raw_profile is not None:
+            if isinstance(raw_profile, str):
+                try:
+                    lane_profile = _validate_lane_profile(raw_profile)
+                except ValueError:
+                    invalid_lane_profile = True
+            else:
+                invalid_lane_profile = True
         detected_secrets: dict[str, str] = {}
         invalid_secrets = False
         if "secrets" in job and job["secrets"] is not None:
@@ -597,6 +606,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "use_github_app_token": detected_app,
             "enable_auto_merge": detected_enable_am,
             "lane_profile": lane_profile,
+            "invalid_lane_profile": invalid_lane_profile,
             "secrets": detected_secrets,
             "invalid_secrets": invalid_secrets,
             "author_inputs": detected_author_inputs or None,

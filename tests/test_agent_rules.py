@@ -157,7 +157,7 @@ class AgentRulesTests(unittest.TestCase):
             )
             self.assertNotIn("CODE_MOWER_APP_ID", plan_3lane_fresh.data["required_secrets"])
             # CLI regression: --reusable-gate-ref value must not be mistaken for a positional config path
-            (out / "code-mower.yml").write_text((ROOT / "code-mower.yml").read_text(encoding="utf-8"), encoding="utf-8")
+            (out / "code-mower.yml").write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
             prev_cwd, buf = Path.cwd(), io.StringIO()
             try:
                 os.chdir(out)
@@ -233,10 +233,12 @@ class AgentRulesTests(unittest.TestCase):
             self.assertNotIn("CODE_MOWER_APP_ID", override_gate)
             self.assertNotIn("CODE_MOWER_APP_ID", (override_dir / "required-secrets.txt").read_text(encoding="utf-8"))
 
-            # --easy preserves detected lane_profile on upgrades; fresh install falls back to recommended
+            # --easy preserves detected lane_profile on upgrades; fresh install falls back to recommended; unknown detected profile fails closed
             self.assertEqual(code_mower_init._resolve_effective_profile_id(cfg, "recommended", {"lane_profile": "deep_review"}), "recommended")
             self.assertEqual(code_mower_init._resolve_effective_profile_id(cfg, None, {"lane_profile": "deep_review"}), "deep_review")
-            self.assertEqual(code_mower_init._resolve_effective_profile_id(cfg, None, {"lane_profile": "unknown"}), "recommended")
+            self.assertEqual(code_mower_init._resolve_effective_profile_id(cfg, None, None), "recommended")
+            with self.assertRaises(ConfigError):
+                code_mower_init._resolve_effective_profile_id(cfg, None, {"lane_profile": "unknown"})
             easy_buf, fresh_buf, interactive_buf = io.StringIO(), io.StringIO(), io.StringIO()
             fresh_dir = Path(tmp) / "fresh"
             fresh_dir.mkdir()
@@ -831,10 +833,19 @@ class AgentRulesTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=custom_gh_tok_dir, reusable_gate_ref="v1.8.0")
             # Custom on.workflow_run.workflows subscriptions preserved across migration & ref bumps (+ actionlint)
+            std_prt_ic = (
+                "  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n"
+                "  issue_comment:\n    types: [created, edited, deleted]\n"
+            )
+            std_wd = (
+                "  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\n        type: string\n"
+                "      head_sha:\n        required: false\n        type: string\n"
+            )
+            std_wr = '  workflow_run:\n    workflows: ["Code Mower Local CLI Audits"]\n    types: [completed]\n'
             wf_run_dir = td / "custom-wf-run-standalone"
             (wf_run_dir / ".github/workflows").mkdir(parents=True)
             (wf_run_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                'name: Code Mower gate\non:\n  workflow_run:\n    workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]\n    types: [completed]\n'
+                f'name: Code Mower gate\non:\n{std_prt_ic}  workflow_run:\n    workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]\n    types: [completed]\n{std_wd}'
                 "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
                 encoding="utf-8",
             )
@@ -845,28 +856,47 @@ class AgentRulesTests(unittest.TestCase):
             wf_run_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.1")
             wf_run_bump_gate = next(e for e in wf_run_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertIn('workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]', wf_run_bump_gate["rendered_text"])
-            # Custom on: triggers/filters (pull_request, pull_request_target branches/types, issue_comment types, workflow_dispatch inputs, workflow_run) fail closed
+            # Custom or omitted on: triggers/filters fail closed
             for bad_wr_yaml in (
-                'name: Gate\non:\n  workflow_run:\n    workflows: ["Code Mower Local CLI Audits"]\n    types: [completed]\n    branches: [main]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  workflow_run:\n    workflows: ["Code Mower Local CLI Audits"]\n    types: [requested, completed]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n    branches: [main]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  pull_request_target:\n    types: [opened, synchronize]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  pull_request:\n    types: [opened]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  issue_comment:\n    types: [created]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      custom_arg:\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\n        default: "42"\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: false\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\n        type: number\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      head_sha:\n        required: false\n        default: "deadbeef"\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      head_sha:\n        required: true\n        type: string\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n',
+                f'name: Gate\non:\n{std_prt_ic}  workflow_run:\n    workflows: ["Code Mower Local CLI Audits"]\n    types: [completed]\n    branches: [main]\n{std_wd}jobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n{std_prt_ic}  workflow_run:\n    workflows: ["Code Mower Local CLI Audits"]\n    types: [requested, completed]\n{std_wd}jobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n    branches: [main]\n  issue_comment:\n    types: [created, edited, deleted]\n{std_wr}{std_wd}jobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n  pull_request_target:\n    types: [opened, synchronize]\n  issue_comment:\n    types: [created, edited, deleted]\n{std_wr}{std_wd}jobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n{std_prt_ic}{std_wr}{std_wd}  pull_request:\n    types: [opened]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n  issue_comment:\n    types: [created]\n{std_wr}{std_wd}jobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n{std_prt_ic}{std_wr}  workflow_dispatch:\n    inputs:\n      custom_arg:\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n{std_prt_ic}{std_wr}  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\n        default: "42"\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n{std_prt_ic}{std_wr}  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: false\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n{std_prt_ic}{std_wr}  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\n        type: number\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n{std_prt_ic}{std_wr}  workflow_dispatch:\n    inputs:\n      head_sha:\n        required: false\n        default: "deadbeef"\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n{std_prt_ic}{std_wr}  workflow_dispatch:\n    inputs:\n      head_sha:\n        required: true\n        type: string\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n',
+                f'name: Gate\non:\n{std_wd}jobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Gate\non:\n{std_wd}jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n',
                 'name: Gate\non: pull_request\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
-                'name: Gate\non:\n  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n    branches: [release/*]\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n',
+                f'name: Gate\non:\n  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n    branches: [release/*]\n  issue_comment:\n    types: [created, edited, deleted]\n{std_wr}{std_wd}jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n',
                 'name: Gate\njobs:\n  gate:\n    if: false\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n',
                 "name: Gate\njobs:\n  gate:\n    if: vars.ENABLE_GATE == 'true'\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
             ):
                 (wf_run_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_wr_yaml, encoding="utf-8")
                 with self.subTest(bad_wr_yaml=bad_wr_yaml[:60]), self.assertRaises(ConfigError):
                     code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.0")
+            # Existing thin caller referencing an unavailable lane_profile fails closed in init and setup-drift unless --profile is explicit
+            retired_dir = td / "retired-profile-thin"
+            (retired_dir / ".github/workflows").mkdir(parents=True)
+            (retired_dir / "code-mower.yml").write_text((ROOT / "code-mower.yml").read_text(encoding="utf-8"), encoding="utf-8")
+            (retired_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", lane_profile="custom_retired"),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=retired_dir, reusable_gate_ref="v1.8.1")
+            from code_mower import migration as cm_migration
+            with self.assertRaises(ConfigError):
+                cm_migration.render_setup_drift_report(repo_path=retired_dir)
+            explicit_retired = code_mower_init.render_init_plan(
+                cfg_obj, profile_id="recommended", package_mode=True, repo_root=retired_dir, reusable_gate_ref="v1.8.1"
+            )
+            self.assertEqual(explicit_retired.data["profile"]["id"], "recommended")
             # Statically disabled jobs and steps do not override active auto-merge settings during standalone migration
             disabled_am_dir = td / "disabled-am-standalone"
             (disabled_am_dir / ".github/workflows").mkdir(parents=True)
