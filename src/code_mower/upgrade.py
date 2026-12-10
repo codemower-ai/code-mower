@@ -272,16 +272,35 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
 
 
 def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str | None, init_mod: Any) -> tuple[str, ...]:
-    if builders_arg is not None:
-        try:
-            return tuple(init_mod._parse_builder_lanes(builders_arg))
-        except cm_config.ConfigError as exc:
-            raise UpgradeError(str(exc), config_valid=True) from exc
     owner = cfg.get("owner_surface")
+    configured_builders: tuple[str, ...] | None = None
     if isinstance(owner, Mapping) and "lane_runner_builders" in owner:
         if not isinstance(owner["lane_runner_builders"], list):
             raise UpgradeError("owner_surface.lane_runner_builders must be a list", config_valid=True)
-        return tuple(dict.fromkeys(str(i).strip() for i in owner["lane_runner_builders"] if str(i).strip()))
+        configured_lanes: list[str] = []
+        for raw_item in owner["lane_runner_builders"]:
+            item_s = str(raw_item).strip()
+            if not item_s:
+                continue
+            try:
+                configured_lanes.append(init_mod._canonical_builder_lane(item_s))
+            except cm_config.ConfigError as exc:
+                raise UpgradeError(f"invalid owner_surface.lane_runner_builders entry: {exc}", config_valid=True) from exc
+        configured_builders = tuple(dict.fromkeys(configured_lanes))
+    if builders_arg is not None:
+        try:
+            requested = tuple(init_mod._parse_builder_lanes(builders_arg))
+        except cm_config.ConfigError as exc:
+            raise UpgradeError(str(exc), config_valid=True) from exc
+        if configured_builders is not None and set(requested) != set(configured_builders):
+            raise UpgradeError(
+                f"--builders ({', '.join(requested)}) conflicts with owner_surface.lane_runner_builders "
+                f"({', '.join(configured_builders) or 'none'}) in code-mower.yml; update code-mower.yml first",
+                config_valid=True,
+            )
+        return configured_builders if configured_builders is not None else requested
+    if configured_builders is not None:
+        return configured_builders
 
     detected: list[str] = []
 
@@ -716,11 +735,8 @@ def _preserve_existing_app_job_token_bindings(
     rel_path: str,
     job_id: str,
 ) -> list[tuple[int, int, list[str]]]:
-    """Preserve per-step github.token, custom secret, and explicit App-token expressions when both jobs mint an App token."""
-    if not app_ids:
-        return []
-    app_pat = "|".join(re.escape(aid) for aid in app_ids)
-    app_ref_re = re.compile(rf"steps\.({app_pat})\.outputs\.token\b")
+    """Preserve per-step github.token, custom secret, automerge/dispatch, and App-token expressions."""
+    app_ref_re = re.compile(rf"steps\.({'|'.join(re.escape(aid) for aid in app_ids)})\.outputs\.token\b") if app_ids else None
 
     def _extra_binds(blk: Sequence[str]) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -737,9 +753,9 @@ def _preserve_existing_app_job_token_bindings(
         if not matches:
             return ("extra" if extras else ""), "", extras
         vals = [m.group(2).strip() for m in matches]
-        app_vals = [v for v in vals if app_ref_re.search(v)]
+        app_vals = [v for v in vals if app_ref_re is not None and app_ref_re.search(v)]
         gh_vals = [v for v in vals if GITHUB_TOKEN_ONLY_RE.fullmatch(v)]
-        other_vals = [v for v in vals if not app_ref_re.search(v) and not GITHUB_TOKEN_ONLY_RE.fullmatch(v)]
+        other_vals = [v for v in vals if (app_ref_re is None or not app_ref_re.search(v)) and not GITHUB_TOKEN_ONLY_RE.fullmatch(v)]
         modes_present = bool(app_vals) + bool(gh_vals) + bool(other_vals)
         if modes_present > 1 or len(set(vals)) > 1:
             return "mixed", "", extras
@@ -768,11 +784,14 @@ def _preserve_existing_app_job_token_bindings(
         if mode:
             gen_items.append((s, e, _step_id(blk), _step_name(blk), mode, expr, extras))
 
-    ex_sigs = {(m, expr) for _, _, m, expr, _ in ex_items if m != "extra"}
-    gen_sigs = {(m, expr) for _, _, _, _, m, expr, _ in gen_items if m != "extra"}
-    ex_extra_sigs = {tuple(sorted(ex.items())) for _, _, _, _, ex in ex_items if ex}
-    gen_extra_sigs = {tuple(sorted(ex.items())) for _, _, _, _, _, _, ex in gen_items if ex}
-    if not ex_items or not gen_items or (len(ex_sigs) <= 1 and ex_sigs == gen_sigs and ex_extra_sigs == gen_extra_sigs):
+    if not ex_items:
+        return []
+    if not gen_items:
+        raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+    if len(ex_items) == len(gen_items) and all(
+        (ex_sid, ex_sname, ex_m, ex_e, ex_x) == (g_sid, g_sname, g_m, g_e, g_x)
+        for (ex_sid, ex_sname, ex_m, ex_e, ex_x), (_, _, g_sid, g_sname, g_m, g_e, g_x) in zip(ex_items, gen_items, strict=True)
+    ):
         return []
 
     ex_by_id: dict[str, tuple[int, str, str, dict[str, str]]] = {}
@@ -832,24 +851,104 @@ def _preserve_existing_app_job_token_bindings(
     return rewrites
 
 
+def _job_header_token_bindings(lines: Sequence[str], start: int, end: int, rel_path: str, job_id: str) -> dict[str, str]:
+    """Extract job-level env token bindings (`GH_TOKEN`, `GITHUB_TOKEN`, `CODE_MOWER_GATE_AUTOMERGE_TOKEN`, `DISPATCH_TOKEN`) before `steps:`."""
+    bindings: dict[str, str] = {}
+    all_re = re.compile(r"^\s+(GH_TOKEN|GITHUB_TOKEN|CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN):\s*([^\n#]+)")
+    for idx in range(start, end):
+        ln = lines[idx]
+        if m := all_re.match(ln):
+            var, val = m.group(1), m.group(2).strip()
+            if var in bindings and bindings[var] != val:
+                raise UpgradeError(f"conflicting job-level {var} bindings in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            bindings[var] = val
+    return bindings
+
+
+def _preserve_job_header_token_bindings(
+    ex_lines: Sequence[str],
+    gen_lines: list[str],
+    ex_bounds: Mapping[str, tuple[int, int]],
+    ex_jobs: Mapping[str, list[tuple[int, int, int, int]]],
+    gen_bounds: Mapping[str, tuple[int, int]],
+    gen_jobs: Mapping[str, list[tuple[int, int, int, int]]],
+    ex_ambiguous: set[str],
+    gen_ambiguous: set[str],
+    rel_path: str,
+) -> bool:
+    changed = False
+    for job_id, (ex_js, ex_je) in ex_bounds.items():
+        ex_hdr_end = ex_jobs[job_id][0][2] if ex_jobs.get(job_id) else ex_je
+        ex_binds = _job_header_token_bindings(ex_lines, ex_js, ex_hdr_end, rel_path, job_id)
+        if not ex_binds:
+            continue
+        if job_id in ex_ambiguous or job_id in gen_ambiguous or job_id not in gen_bounds:
+            raise UpgradeError(f"cannot preserve job-level token bindings for missing or ambiguous job {job_id!r} in {rel_path}; review manually", config_valid=True)
+        gen_js, gen_je = gen_bounds[job_id]
+        gen_hdr_end = gen_jobs[job_id][0][2] if gen_jobs.get(job_id) else gen_je
+        gen_binds = _job_header_token_bindings(gen_lines, gen_js, gen_hdr_end, rel_path, job_id)
+        if ex_binds == gen_binds:
+            continue
+        for var, ex_val in ex_binds.items():
+            if var not in gen_binds:
+                raise UpgradeError(f"unmatched job-level {var} binding in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            if ex_val != gen_binds[var]:
+                var_sub_re = re.compile(rf"(?m)^(\s+{re.escape(var)}:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))")
+                for i in range(gen_js, gen_hdr_end):
+                    new_ln = var_sub_re.sub(lambda m_b, expr=ex_val: f"{m_b.group(1)} {expr}", gen_lines[i])
+                    if new_ln != gen_lines[i]:
+                        gen_lines[i] = new_ln
+                        changed = True
+    return changed
+
+
 def _is_app_token_step(lines: Sequence[str]) -> bool:
     text = "\n".join(lines)
     return _step_id(lines) == "app-token-check" or any(m in text for m in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION))
 
 
 def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str) -> tuple[str, bool]:
-    if APP_TOKEN_ACTION not in existing and not any(m in existing for m in APP_TOKEN_MARKERS):
+    has_app = APP_TOKEN_ACTION in existing or any(m in existing for m in APP_TOKEN_MARKERS)
+    has_token_bind = bool(TOKEN_BIND_RE.search(existing) or EXTRA_TOKEN_BIND_RE.search(existing))
+    if not has_app and not has_token_bind:
         return generated, False
     ex_lines = existing.splitlines()
     gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
-    ex_jobs, _, ex_ambiguous, ex_jobs_count, ex_unparsed = _parse_job_steps(ex_lines)
+    ex_jobs, ex_bounds, ex_ambiguous, ex_jobs_count, ex_unparsed = _parse_job_steps(ex_lines)
     gen_jobs, gen_bounds, gen_ambiguous, gen_jobs_count, gen_unparsed = _parse_job_steps(gen_lines)
     ex_token_jobs: dict[str, list[tuple[int, list[str]]]] = {}
     for job_id, spans in ex_jobs.items():
         if matched := [(ind, ex_lines[s:e]) for _, ind, s, e in spans if _is_app_token_step(ex_lines[s:e])]:
             ex_token_jobs[job_id] = matched
-    if ex_jobs_count != 1 or gen_jobs_count != 1 or ex_unparsed or gen_unparsed or not ex_token_jobs:
+    if has_app and (ex_jobs_count != 1 or gen_jobs_count != 1 or ex_unparsed or gen_unparsed or not ex_token_jobs):
         raise UpgradeError(f"cannot cleanly preserve custom GitHub App token config in {rel_path}; review manually", config_valid=True)
+
+    changed = False
+    if ex_jobs_count == 1 and gen_jobs_count == 1 and not ex_unparsed and not gen_unparsed:
+        changed = _preserve_job_header_token_bindings(
+            ex_lines, gen_lines, ex_bounds, ex_jobs, gen_bounds, gen_jobs, ex_ambiguous, gen_ambiguous, rel_path
+        )
+        non_app_jobs = [jid for jid in ex_jobs if jid not in ex_token_jobs]
+        for job_id in sorted(non_app_jobs, key=lambda j: gen_bounds[j][0] if j in gen_bounds else -1, reverse=True):
+            ex_non_token = [ex_lines[s:e] for _, _, s, e in ex_jobs[job_id]]
+            if not any(TOKEN_BIND_RE.search("\n".join(b)) or EXTRA_TOKEN_BIND_RE.search("\n".join(b)) for b in ex_non_token):
+                continue
+            if job_id in ex_ambiguous or job_id in gen_ambiguous or job_id not in gen_jobs:
+                raise UpgradeError(f"cannot preserve token bindings for missing or ambiguous job {job_id!r} in {rel_path}; review manually", config_valid=True)
+            rewrites = _preserve_existing_app_job_token_bindings(ex_non_token, gen_jobs[job_id], gen_lines, (), rel_path, job_id)
+            if rewrites:
+                changed = True
+                for s, e, new_blk in sorted(rewrites, key=lambda item: item[0], reverse=True):
+                    gen_lines[s:e] = new_blk
+    elif has_token_bind:
+        raise UpgradeError(f"cannot cleanly preserve custom token bindings in {rel_path}; review manually", config_valid=True)
+
+    if not has_app:
+        return ("\n".join(gen_lines) + nl, True) if changed else (generated, False)
+
+    # Re-parse generated spans if non-App jobs shifted line offsets above.
+    if changed:
+        gen_jobs, gen_bounds, gen_ambiguous, gen_jobs_count, gen_unparsed = _parse_job_steps(gen_lines)
 
     for job_id in ex_token_jobs:
         if job_id in ex_ambiguous or job_id in gen_ambiguous or job_id not in gen_jobs:

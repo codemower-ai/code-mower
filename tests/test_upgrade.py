@@ -465,6 +465,81 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(parsed_am["jobs"]["gate"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
         merged_am_again, _ = upgrade._preserve_github_app_token_step(merged_am, gen_automerge, ".github/workflows/dual.yml")
         self.assertEqual(merged_am_again, merged_am)
+
+        # Swapping custom DISPATCH_TOKEN bindings between two steps is preserved per step
+        # (never lost by comparing unordered value sets).
+        gen_swap = (
+            "name: Swap\n"
+            "on: push\n"
+            "jobs:\n"
+            "  gate:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            + token_step
+            + "      - id: alpha\n"
+            "        name: Step Alpha\n"
+            "        env:\n"
+            "          DISPATCH_TOKEN: ${{ secrets.TOKEN_A }}\n"
+            "        run: echo a\n"
+            "      - id: beta\n"
+            "        name: Step Beta\n"
+            "        env:\n"
+            "          DISPATCH_TOKEN: ${{ secrets.TOKEN_B }}\n"
+            "        run: echo b\n"
+        )
+        ex_swap = (
+            "name: Swap\n"
+            "on: push\n"
+            "jobs:\n"
+            "  gate:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            + token_step
+            + "      - id: alpha\n"
+            "        name: Step Alpha\n"
+            "        env:\n"
+            "          DISPATCH_TOKEN: ${{ secrets.TOKEN_B }}\n"
+            "        run: echo a\n"
+            "      - id: beta\n"
+            "        name: Step Beta\n"
+            "        env:\n"
+            "          DISPATCH_TOKEN: ${{ secrets.TOKEN_A }}\n"
+            "        run: echo b\n"
+        )
+        merged_sw, ok_sw = upgrade._preserve_github_app_token_step(ex_swap, gen_swap, ".github/workflows/swap.yml")
+        self.assertTrue(ok_sw)
+        parsed_sw = yaml.safe_load(merged_sw)
+        self.assertEqual(parsed_sw["jobs"]["gate"]["steps"][1]["env"]["DISPATCH_TOKEN"], "${{ secrets.TOKEN_B }}")
+        self.assertEqual(parsed_sw["jobs"]["gate"]["steps"][2]["env"]["DISPATCH_TOKEN"], "${{ secrets.TOKEN_A }}")
+        merged_sw_again, _ = upgrade._preserve_github_app_token_step(merged_sw, gen_swap, ".github/workflows/swap.yml")
+        self.assertEqual(merged_sw_again, merged_sw)
+
+        # Non-App workflows (both job-level like dispatch-lanes.yml and step-level) preserve
+        # custom GH_TOKEN / DISPATCH_TOKEN bindings verbatim.
+        with tempfile.TemporaryDirectory() as tmp:
+            non_app_repo = _make_repo(Path(tmp), "non_app", builders=("codex",))
+            disp = non_app_repo / ".github/workflows/dispatch-lanes.yml"
+            disp_custom = disp.read_text(encoding="utf-8").replace(
+                "GH_TOKEN: ${{ secrets.DISPATCH_TOKEN || '' }}",
+                "GH_TOKEN: ${{ secrets.CUSTOM_ORG_DISPATCH_TOKEN }}",
+                1,
+            ) + "\n# drifted\n"
+            disp.write_text(disp_custom, encoding="utf-8")
+            notify = non_app_repo / ".github/workflows/needs-owner-notify.yml"
+            notify_custom = notify.read_text(encoding="utf-8").replace(
+                "GH_TOKEN: ${{ github.token }}",
+                "GH_TOKEN: ${{ secrets.CUSTOM_NOTIFY_TOKEN }}",
+                1,
+            ) + "\n# drifted\n"
+            notify.write_text(notify_custom, encoding="utf-8")
+            na_r, na_c = upgrade.run_upgrade(repo=non_app_repo, profile="recommended", no_actionlint=True)
+            self.assertEqual(na_c, 0)
+            self.assertIn("GH_TOKEN: ${{ secrets.CUSTOM_ORG_DISPATCH_TOKEN }}", disp.read_text(encoding="utf-8"))
+            self.assertNotIn("# drifted", disp.read_text(encoding="utf-8"))
+            self.assertIn("GH_TOKEN: ${{ secrets.CUSTOM_NOTIFY_TOKEN }}", notify.read_text(encoding="utf-8"))
+            self.assertNotIn("# drifted", notify.read_text(encoding="utf-8"))
+            na_r2, na_c2 = upgrade.run_upgrade(repo=non_app_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((na_c2, na_r2["summary"]["updated"]), (0, 0))
         with self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_github_app_token_step(
                 ex_both_app,
@@ -966,6 +1041,12 @@ class UpgradeTests(unittest.TestCase):
             (dist_repo / "docs/lanes/codex.md").write_text("# leftover\n", encoding="utf-8")
             dr, dc = upgrade.run_upgrade(repo=dist_repo, check=True, no_actionlint=True)
             self.assertEqual((dc, dr["profile"], dr["builders"]), (0, "codex_only", ["claude"]))
+            # Conflicting --builders override against saved owner_surface.lane_runner_builders fails closed.
+            with self.assertRaises(upgrade.UpgradeError) as conf_b_ctx:
+                upgrade.run_upgrade(repo=dist_repo, builders="codex", check=True, no_actionlint=True)
+            self.assertIn("owner_surface.lane_runner_builders", str(conf_b_ctx.exception))
+            match_r, match_c = upgrade.run_upgrade(repo=dist_repo, builders="claude", check=True, no_actionlint=True)
+            self.assertEqual((match_c, match_r["builders"]), (0, ["claude"]))
 
             # Placeholder materialization preserves existing files without blocking upgrade,
             # and fails closed with UpgradeError when the target file does not exist.
