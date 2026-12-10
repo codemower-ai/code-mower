@@ -1005,10 +1005,11 @@ def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
     )
 
 
-def _extract_workflow_path_env_map(text: str) -> dict[tuple[str, str, str, str], str]:
-    def _is_path_key(k: str) -> bool:
-        return not k.startswith("CODE_MOWER_STANDALONE_") and bool(WORKFLOW_PATH_ENV_KEY_RE.fullmatch(k))
-
+def _extract_workflow_scoped_env_map(
+    text: str,
+    *,
+    key_predicate: Callable[[str], bool] | None = None,
+) -> dict[tuple[str, str, str, str], str]:
     yaml_mod = _load_yaml_module()
     found: dict[tuple[str, str, str, str], str] = {}
     if yaml_mod is not None:
@@ -1022,7 +1023,7 @@ def _extract_workflow_path_env_map(text: str) -> dict[tuple[str, str, str, str],
                     return
                 for raw_k, raw_v in env_map.items():
                     k = str(raw_k)
-                    if _is_path_key(k):
+                    if key_predicate is None or key_predicate(k):
                         found[(scope, jid, sid, k)] = _normalize_yaml_scalar_value(raw_v)
 
             _record("workflow", "", "", wf.get("env"))
@@ -1036,7 +1037,12 @@ def _extract_workflow_path_env_map(text: str) -> dict[tuple[str, str, str, str],
                         for idx, st in enumerate(job["steps"]):
                             if not isinstance(st, Mapping):
                                 continue
-                            sid = str(st.get("id") or st.get("name") or f"#{idx}")
+                            raw_id = str(st.get("id") or "").strip()
+                            raw_name = str(st.get("name") or "").strip()
+                            step_blob = f"{raw_id}\n{raw_name}\n{st.get('uses') or ''}\n{st.get('run') or ''}\n{st.get('env') or ''}"
+                            if raw_id == "app-token-check" or any(mk in step_blob for mk in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION)):
+                                continue
+                            sid = raw_id or raw_name or f"#{idx}"
                             _record("step", jkey, sid, st.get("env"))
         return found
     lines = text.splitlines()
@@ -1046,22 +1052,384 @@ def _extract_workflow_path_env_map(text: str) -> dict[tuple[str, str, str, str],
         for idx, (_, _, s, e) in enumerate(spans):
             covered_steps.update(range(s, e))
             blk = lines[s:e]
+            if _is_app_token_step(blk):
+                continue
             sid = _step_scalar_prop_stdlib(blk, "id") or _step_scalar_prop_stdlib(blk, "name") or f"#{idx}"
             for k, v in _iter_workflow_env_entries_stdlib("\n".join(blk)):
-                if _is_path_key(k):
+                if key_predicate is None or key_predicate(k):
                     found[("step", jid, sid, k)] = v
     covered_jobs: set[int] = set()
     for jid, (js, je) in bounds.items():
         covered_jobs.update(range(js, je))
         job_only = "\n".join(lines[i] for i in range(js, je) if i not in covered_steps)
         for k, v in _iter_workflow_env_entries_stdlib(job_only):
-            if _is_path_key(k):
+            if key_predicate is None or key_predicate(k):
                 found[("job", jid, "", k)] = v
     wf_only = "\n".join(ln for i, ln in enumerate(lines) if i not in covered_jobs)
     for k, v in _iter_workflow_env_entries_stdlib(wf_only):
-        if _is_path_key(k):
+        if key_predicate is None or key_predicate(k):
             found[("workflow", "", "", k)] = v
     return found
+
+
+def _extract_workflow_path_env_map(text: str) -> dict[tuple[str, str, str, str], str]:
+    return _extract_workflow_scoped_env_map(
+        text,
+        key_predicate=lambda k: not k.startswith("CODE_MOWER_STANDALONE_") and bool(WORKFLOW_PATH_ENV_KEY_RE.fullmatch(k)),
+    )
+
+
+def _extract_workflow_all_env_map(text: str) -> dict[tuple[str, str, str, str], str]:
+    return _extract_workflow_scoped_env_map(text)
+
+
+def _default_owner_surface_env_values(init_mod: Any) -> dict[str, str]:
+    d = getattr(init_mod, "OWNER_SURFACE_DEFAULTS", {})
+    if not isinstance(d, Mapping):
+        return {}
+    return {
+        "READY_LABEL": str(d.get("ready_label", "")),
+        "CODE_MOWER_READY_LABEL": str(d.get("ready_label", "")),
+        "NEEDS_OWNER_LABEL": str(d.get("needs_owner_label", "")),
+        "CODE_MOWER_OWNER_LABEL": str(d.get("needs_owner_label", "")),
+        "OWNER_DECISION_LABEL": str(d.get("owner_decision_label", "")),
+        "OWNER_SITTING_LABEL": str(d.get("owner_sitting_label", "")),
+        "CODE_MOWER_OWNER_SITTING_LABEL": str(d.get("owner_sitting_label", "")),
+        "OWNER_LOGIN": str(d.get("owner_login", "")),
+        "CODE_MOWER_OWNER_LOGIN": str(d.get("owner_login", "")),
+        "STATUS_ISSUE": str(d.get("status_issue", "")),
+        "PHASE_LABELS": str(d.get("phase_labels", "")),
+        "REVIEWER_SPEND_PATH": str(d.get("reviewer_spend_path", "")),
+        "REVIEWER_VALUE_REPORT_PATH": str(d.get("reviewer_value_report_path", "")),
+        "CODE_MOWER_GATE_AUTO_MERGE_LABEL": str(d.get("auto_merge_label", "")),
+        "CODE_MOWER_GATE_OVERRIDE_LABEL": str(d.get("gate_override_label", "")),
+        "CODE_MOWER_LOCAL_AUDIT_RUNNER_LABEL": str(d.get("local_audit_runner_label", "")),
+        "CODE_MOWER_LOCAL_AUDIT_RUNNER_LABELS": str(d.get("local_audit_runner_labels", "")),
+        "CODE_MOWER_DISPATCH_TOKEN_ENV": str(d.get("dispatch_token_env", "")),
+    }
+
+
+def _default_owner_surface_crons(init_mod: Any) -> set[str]:
+    d = getattr(init_mod, "OWNER_SURFACE_DEFAULTS", {})
+    if not isinstance(d, Mapping):
+        return set()
+    return {
+        str(d.get(k, "")).strip()
+        for k in ("weekly_cron", "builder_dispatch_cron", "gate_health_cron", "lane_runner_cron")
+        if str(d.get(k, "")).strip()
+    }
+
+
+def _normalize_yaml_obj(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return {("on" if k is True else str(k)): _normalize_yaml_obj(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_normalize_yaml_obj(x) for x in val]
+    if isinstance(val, str):
+        return val.strip()
+    return val
+
+
+def _normalize_on_value(raw: Any, *, builders_explicit: bool) -> Any:
+    if isinstance(raw, str):
+        return {raw.strip(): None}
+    if isinstance(raw, list):
+        return {str(x).strip(): None for x in raw}
+    if isinstance(raw, Mapping):
+        norm = _normalize_yaml_obj(raw)
+        if builders_explicit and isinstance(norm, dict):
+            wd = norm.get("workflow_dispatch")
+            if isinstance(wd, dict) and isinstance(wd.get("inputs"), dict):
+                lane_inp = wd["inputs"].get("lane")
+                if isinstance(lane_inp, dict) and isinstance(lane_inp.get("description"), str) and lane_inp["description"].startswith("Lane to run ("):
+                    lane_inp = dict(lane_inp)
+                    lane_inp["description"] = "Lane to run (<lanes>)"
+                    wd_inputs = dict(wd["inputs"])
+                    wd_inputs["lane"] = lane_inp
+                    wd_copy = dict(wd)
+                    wd_copy["inputs"] = wd_inputs
+                    norm["workflow_dispatch"] = wd_copy
+        return norm
+    return raw
+
+
+def _normalize_cond_str(val: Any) -> Any:
+    return " ".join(val.split()) if isinstance(val, str) else val
+
+
+def _normalize_yaml_block_stdlib(lines: Sequence[str], *, collapse_ws: bool = False) -> str:
+    cleaned_lines: list[str] = []
+    for ln in lines:
+        c = _strip_yaml_comment(ln).rstrip()
+        if c.strip():
+            cleaned_lines.append(c)
+    text = textwrap.dedent("\n".join(cleaned_lines)).strip()
+    return " ".join(text.split()) if collapse_ws else text
+
+
+def _extract_top_level_blocks_stdlib(text: str) -> dict[str, str]:
+    lines = text.splitlines()
+    key_re = re.compile(r"""^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(.*)$""")
+    blocks: dict[str, str] = {}
+    idx = 0
+    while idx < len(lines):
+        ln = lines[idx]
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+            idx += 1
+            continue
+        if len(ln) - len(ln.lstrip(" ")) == 0 and (m := key_re.match(ln)):
+            k = m.group(1) or m.group(2) or m.group(3)
+            rhs = _strip_yaml_comment(m.group(4)).strip()
+            end, next_idx = _capture_yaml_block(lines, idx, 0)
+            body = _normalize_yaml_block_stdlib([rhs, *lines[idx + 1 : end]]) if rhs else _normalize_yaml_block_stdlib(lines[idx + 1 : end])
+            blocks[k] = body
+            idx = next_idx
+            continue
+        idx += 1
+    return blocks
+
+
+def _extract_job_struct_stdlib(text: str) -> dict[str, dict[str, str]]:
+    lines = text.splitlines()
+    _, bounds, _, _, _ = _parse_job_steps(lines)
+    key_re = re.compile(r"""^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(.*)$""")
+    skip_keys = {"name", "runs-on", "permissions", "env", "steps", "uses"}
+    out: dict[str, dict[str, str]] = {}
+    for jid, (js, je) in bounds.items():
+        jmap: dict[str, str] = {}
+        child_ind, idx = -1, js + 1
+        while idx < je:
+            ln = lines[idx]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+                continue
+            cur_ind = len(ln) - len(ln.lstrip(" "))
+            if child_ind < 0:
+                child_ind = cur_ind
+            if cur_ind == child_ind and (m := key_re.match(stripped)):
+                k = m.group(1) or m.group(2) or m.group(3)
+                end, next_idx = _capture_yaml_block(lines, idx, cur_ind)
+                if k not in skip_keys:
+                    rhs = _strip_yaml_comment(m.group(4)).strip()
+                    raw_lines = [rhs, *lines[idx + 1 : end]] if rhs else list(lines[idx + 1 : end])
+                    if k == "if":
+                        raw_lines = [x for x in raw_lines if not re.fullmatch(r"[|>][0-9]*[+-]?", x.strip())]
+                        jmap[k] = _normalize_yaml_block_stdlib(raw_lines, collapse_ws=True)
+                    else:
+                        jmap[k] = _normalize_yaml_block_stdlib(raw_lines)
+                idx = next_idx
+                continue
+            idx += 1
+        out[jid] = jmap
+    return out
+
+
+def _extract_step_struct_stdlib(text: str) -> dict[tuple[str, str, int], dict[str, str]]:
+    lines = text.splitlines()
+    jobs, _, _, _, _ = _parse_job_steps(lines)
+    key_re = re.compile(r"""^(?:-\s+)?(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(.*)$""")
+    skip_keys = {"id", "name", "uses", "with", "run", "env", "working-directory"}
+    out: dict[tuple[str, str, int], dict[str, str]] = {}
+    for jid, spans in jobs.items():
+        occ: dict[str, int] = {}
+        for _, _, s, e in spans:
+            blk = lines[s:e]
+            if not blk or _is_app_token_step(blk):
+                continue
+            raw_id = _step_scalar_prop_stdlib(blk, "id")
+            raw_name = _step_scalar_prop_stdlib(blk, "name")
+            raw_uses = _normalize_step_uses(_step_scalar_prop_stdlib(blk, "uses"))
+            sid = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else (f"uses:{raw_uses}" if raw_uses else "<unnamed>"))
+            o = occ.get(sid, 0)
+            occ[sid] = o + 1
+            smap: dict[str, str] = {}
+            first_raw = blk[0]
+            first_clean = _strip_yaml_comment(first_raw)
+            if first_clean.strip().startswith("- {") or first_clean.strip().startswith("{"):
+                for fk, fv in _parse_flow_env_entries(first_clean[first_clean.find("{") :]):
+                    if fk not in skip_keys:
+                        smap[fk] = _normalize_cond_str(fv) if fk == "if" else fv
+                out[(jid, sid, o)] = smap
+                continue
+            m_dash = re.match(r"^(\s*-\s+)", first_raw)
+            key_ind = len(m_dash.group(1)) if m_dash else -1
+            idx = 0
+            while idx < len(blk):
+                ln = blk[idx]
+                stripped = ln.strip()
+                if not stripped or stripped.startswith("#"):
+                    idx += 1
+                    continue
+                ln_ind = len(ln) - len(ln.lstrip(" "))
+                is_first = idx == 0 and bool(m_dash)
+                if not is_first and key_ind < 0:
+                    key_ind = ln_ind
+                if is_first or ln_ind == key_ind:
+                    if m := key_re.match(stripped):
+                        k = m.group(1) or m.group(2) or m.group(3)
+                        cap_ind = (key_ind - 1) if is_first else ln_ind
+                        end, next_idx = _capture_yaml_block(blk, idx, cap_ind) if not is_first else (idx + 1, idx + 1)
+                        if is_first and not _strip_yaml_comment(m.group(4)).strip():
+                            end, next_idx = _capture_yaml_block(blk, idx, ln_ind)
+                        if k not in skip_keys:
+                            rhs = _strip_yaml_comment(m.group(4)).strip()
+                            raw_lines = [rhs, *blk[idx + 1 : end]] if rhs else list(blk[idx + 1 : end])
+                            if k == "if":
+                                raw_lines = [x for x in raw_lines if not re.fullmatch(r"[|>][0-9]*[+-]?", x.strip())]
+                                smap[k] = _normalize_yaml_block_stdlib(raw_lines, collapse_ws=True)
+                            else:
+                                smap[k] = _normalize_yaml_block_stdlib(raw_lines)
+                        idx = next_idx
+                        continue
+                idx += 1
+            out[(jid, sid, o)] = smap
+    return out
+
+
+def _find_workflow_structural_diffs(
+    existing: str,
+    rendered: str,
+    *,
+    builders_explicit: bool,
+    default_crons: set[str],
+) -> list[str]:
+    diffs: list[str] = []
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is not None:
+        try:
+            ex_wf = yaml_mod.safe_load(existing)
+            gen_wf = yaml_mod.safe_load(rendered)
+        except yaml_mod.YAMLError:
+            return diffs
+        if not isinstance(ex_wf, Mapping) or not isinstance(gen_wf, Mapping):
+            return diffs
+        ex_top = {("on" if k is True else str(k)): v for k, v in ex_wf.items()}
+        gen_top = {("on" if k is True else str(k)): v for k, v in gen_wf.items()}
+        ex_on = _normalize_on_value(ex_top.get("on"), builders_explicit=builders_explicit)
+        gen_on = _normalize_on_value(gen_top.get("on"), builders_explicit=builders_explicit)
+        if (
+            isinstance(ex_on, dict)
+            and isinstance(gen_on, dict)
+            and isinstance(ex_on.get("schedule"), list)
+            and isinstance(gen_on.get("schedule"), list)
+            and len(ex_on["schedule"]) == 1
+            and len(gen_on["schedule"]) == 1
+            and isinstance(ex_on["schedule"][0], dict)
+            and isinstance(gen_on["schedule"][0], dict)
+        ):
+            ex_cron = str(ex_on["schedule"][0].get("cron") or "").strip()
+            gen_cron = str(gen_on["schedule"][0].get("cron") or "").strip()
+            if ex_cron in default_crons and gen_cron and gen_cron not in default_crons:
+                ex_on = dict(ex_on)
+                ex_on["schedule"] = [{**ex_on["schedule"][0], "cron": gen_cron}]
+        if ex_on != gen_on:
+            diffs.append("on: trigger/schedule")
+        for tk in sorted((set(ex_top) | set(gen_top)) - {"name", "on", "permissions", "env", "jobs"}):
+            if _normalize_yaml_obj(ex_top.get(tk)) != _normalize_yaml_obj(gen_top.get(tk)):
+                diffs.append(f"top-level {tk}")
+        ex_jobs = ex_top.get("jobs") if isinstance(ex_top.get("jobs"), Mapping) else {}
+        gen_jobs = gen_top.get("jobs") if isinstance(gen_top.get("jobs"), Mapping) else {}
+        for jid_raw in sorted(set(ex_jobs) & set(gen_jobs), key=str):
+            jid = str(jid_raw)
+            ej = ex_jobs[jid_raw]
+            gj = gen_jobs[jid_raw]
+            if not isinstance(ej, Mapping) or not isinstance(gj, Mapping):
+                continue
+            for jk in sorted((set(ej) | set(gj)) - {"name", "runs-on", "permissions", "env", "steps", "uses"}):
+                ev = _normalize_yaml_obj(ej.get(jk))
+                gv = _normalize_yaml_obj(gj.get(jk))
+                if jk == "if":
+                    if _normalize_cond_str(ev) != _normalize_cond_str(gv):
+                        diffs.append(f"job '{jid}' if: condition")
+                elif jk == "strategy" and builders_explicit and isinstance(ev, dict) and isinstance(gv, dict):
+                    ev_c = dict(ev)
+                    gv_c = dict(gv)
+                    if isinstance(ev_c.get("matrix"), dict) and isinstance(gv_c.get("matrix"), dict) and "lane" in ev_c["matrix"] and "lane" in gv_c["matrix"]:
+                        ev_m = {mk: mv for mk, mv in ev_c["matrix"].items() if mk != "lane"}
+                        gv_m = {mk: mv for mk, mv in gv_c["matrix"].items() if mk != "lane"}
+                        ev_c["matrix"], gv_c["matrix"] = ev_m, gv_m
+                    if ev_c != gv_c:
+                        diffs.append(f"job '{jid}' {jk}")
+                elif ev != gv:
+                    diffs.append(f"job '{jid}' {jk}")
+            if isinstance(ej.get("steps"), list) and isinstance(gj.get("steps"), list):
+                def _index_steps(steps_list: list[Any]) -> dict[tuple[str, int], Mapping[str, Any]]:
+                    indexed: dict[tuple[str, int], Mapping[str, Any]] = {}
+                    occ: dict[str, int] = {}
+                    for st in steps_list:
+                        if not isinstance(st, Mapping):
+                            continue
+                        raw_id = str(st.get("id") or "").strip()
+                        raw_name = str(st.get("name") or "").strip()
+                        step_blob = f"{raw_id}\n{raw_name}\n{st.get('uses') or ''}\n{st.get('run') or ''}\n{st.get('env') or ''}"
+                        if raw_id == "app-token-check" or any(mk in step_blob for mk in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION)):
+                            continue
+                        raw_uses = _normalize_step_uses(str(st.get("uses") or ""))
+                        sid = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else (f"uses:{raw_uses}" if raw_uses else "<unnamed>"))
+                        o = occ.get(sid, 0)
+                        occ[sid] = o + 1
+                        indexed[(sid, o)] = st
+                    return indexed
+
+                ex_st_map = _index_steps(ej["steps"])
+                gen_st_map = _index_steps(gj["steps"])
+                for (sid, o), est in sorted(ex_st_map.items()):
+                    gst = gen_st_map.get((sid, o))
+                    if gst is None:
+                        continue
+                    for stk in sorted((set(est) | set(gst)) - {"id", "name", "uses", "with", "run", "env", "working-directory"}):
+                        ev = _normalize_yaml_obj(est.get(stk))
+                        gv = _normalize_yaml_obj(gst.get(stk))
+                        if stk == "if":
+                            if _normalize_cond_str(ev) != _normalize_cond_str(gv):
+                                diffs.append(f"step '{jid}:{sid}' if: condition")
+                        elif ev != gv:
+                            diffs.append(f"step '{jid}:{sid}' {stk}")
+        return diffs
+
+    ex_top_s = _extract_top_level_blocks_stdlib(existing)
+    gen_top_s = _extract_top_level_blocks_stdlib(rendered)
+    ex_on_s = ex_top_s.get("on", "")
+    gen_on_s = gen_top_s.get("on", "")
+    if builders_explicit:
+        ex_on_s = re.sub(r"Lane to run \([^)\n]*\)", "Lane to run (<lanes>)", ex_on_s)
+        gen_on_s = re.sub(r"Lane to run \([^)\n]*\)", "Lane to run (<lanes>)", gen_on_s)
+    if ex_on_s != gen_on_s:
+        m_ex_c = re.findall(r"""(?m)^\s*-\s*cron\s*:\s*(.+)$""", ex_on_s)
+        m_gn_c = re.findall(r"""(?m)^\s*-\s*cron\s*:\s*(.+)$""", gen_on_s)
+        if len(m_ex_c) == 1 and len(m_gn_c) == 1:
+            ex_c = _unquote_yaml_value(m_ex_c[0]).strip()
+            gn_c = _unquote_yaml_value(m_gn_c[0]).strip()
+            if ex_c in default_crons and gn_c and gn_c not in default_crons:
+                ex_on_s = ex_on_s.replace(m_ex_c[0], m_gn_c[0], 1)
+    if ex_on_s != gen_on_s:
+        diffs.append("on: trigger/schedule")
+    for tk in sorted((set(ex_top_s) | set(gen_top_s)) - {"name", "on", "permissions", "env", "jobs"}):
+        if ex_top_s.get(tk) != gen_top_s.get(tk):
+            diffs.append(f"top-level {tk}")
+    ex_js = _extract_job_struct_stdlib(existing)
+    gen_js = _extract_job_struct_stdlib(rendered)
+    for jid in sorted(set(ex_js) & set(gen_js)):
+        for jk in sorted(set(ex_js[jid]) | set(gen_js[jid])):
+            ev = ex_js[jid].get(jk, "")
+            gv = gen_js[jid].get(jk, "")
+            if jk == "strategy" and builders_explicit:
+                ev = re.sub(r"(?m)^\s*lane\s*:.*$", "lane: <lanes>", ev)
+                gv = re.sub(r"(?m)^\s*lane\s*:.*$", "lane: <lanes>", gv)
+            if ev != gv:
+                diffs.append(f"job '{jid}' if: condition" if jk == "if" else f"job '{jid}' {jk}")
+    ex_ss = _extract_step_struct_stdlib(existing)
+    gen_ss = _extract_step_struct_stdlib(rendered)
+    for (jid, sid, o), esm in sorted(ex_ss.items()):
+        gsm = gen_ss.get((jid, sid, o))
+        if gsm is None:
+            continue
+        for stk in sorted(set(esm) | set(gsm)):
+            if esm.get(stk, "") != gsm.get(stk, ""):
+                diffs.append(f"step '{jid}:{sid}' if: condition" if stk == "if" else f"step '{jid}:{sid}' {stk}")
+    return diffs
 
 
 def _sanitize_lint_error_message(msg: str, workflows: Sequence[tuple[str, str]]) -> str:
@@ -2851,6 +3219,8 @@ def run_upgrade(
         migrated_pin_vals[STANDALONE_REPO_URL_KEY] = existing_url
     if (pin_src := dict(extra_pin_settings).get("CODE_MOWER_STANDALONE_SOURCE_DIR")) is not None:
         migrated_pin_vals["CODE_MOWER_STANDALONE_SOURCE_DIR"] = pin_src
+    default_env_vals = _default_owner_surface_env_values(init_mod)
+    default_crons = _default_owner_surface_crons(init_mod)
     starter_paths = {item[0] for item in init_mod.STARTER_DATA_FILES}
     skip_paths = {init_mod.ADOPTION_CONFIG_PATH, *([config_rel] if config_rel else [])}
     preserved = {config_rel or init_mod.ADOPTION_CONFIG_PATH, *(["standalone_pin"] if pin_preserved else [])}
@@ -2961,19 +3331,30 @@ def run_upgrade(
                     f"cannot overwrite repository-specific workflow support path(s) ({', '.join(custom_support_paths)}) in {rel_path}; review manually",
                     config_valid=True,
                 )
-            ex_path_env = _extract_workflow_path_env_map(existing)
-            gen_path_env = _extract_workflow_path_env_map(rendered)
-            ex_path_keys = {sk[3] for sk in ex_path_env}
-            if custom_path_env := sorted(
-                {
-                    *(sk[3] for sk, ex_val in ex_path_env.items() if gen_path_env.get(sk) != ex_val),
-                    *(sk[3] for sk in gen_path_env if sk not in ex_path_env and sk[3] in ex_path_keys),
-                }
-            ):
-                raise UpgradeError(
-                    f"cannot overwrite workflow-specific path/report env override(s) ({', '.join(custom_path_env)}) in {rel_path}; reconcile manually",
-                    config_valid=True,
-                )
+            if not replace_workflows:
+                ex_path_env = _extract_workflow_path_env_map(existing)
+                gen_path_env = _extract_workflow_path_env_map(rendered)
+                ex_path_keys = {sk[3] for sk in ex_path_env}
+                if custom_path_env := sorted(
+                    {
+                        *(
+                            sk[3]
+                            for sk, ex_val in ex_path_env.items()
+                            if gen_path_env.get(sk) != ex_val
+                            and not (
+                                gen_path_env.get(sk) is not None
+                                and sk[3] in default_env_vals
+                                and ex_val == default_env_vals[sk[3]]
+                                and gen_path_env[sk] != default_env_vals[sk[3]]
+                            )
+                        ),
+                        *(sk[3] for sk in gen_path_env if sk not in ex_path_env and sk[3] in ex_path_keys),
+                    }
+                ):
+                    raise UpgradeError(
+                        f"cannot overwrite workflow-specific path/report env override(s) ({', '.join(custom_path_env)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                        config_valid=True,
+                    )
             ex_wds = _extract_workflow_working_directories(existing)
             gen_wds = _extract_workflow_working_directories(rendered)
             if any(gen_wds.get(k) != v for k, v in ex_wds.items()):
@@ -3010,6 +3391,43 @@ def run_upgrade(
                     config_valid=True,
                 )
             if not replace_workflows:
+                ex_all_env = _extract_workflow_all_env_map(existing)
+                gen_all_env = _extract_workflow_all_env_map(rendered)
+                ex_all_keys = {sk[3] for sk in ex_all_env}
+                custom_env_keys: set[str] = set()
+                for sk, ex_val in ex_all_env.items():
+                    k = sk[3]
+                    if k in HANDLED_STANDALONE_ENV_KEYS or EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
+                        continue
+                    if k == "CODE_MOWER_BUILDER_LANES_JSON" and builders is not None:
+                        continue
+                    gen_val = gen_all_env.get(sk)
+                    if gen_val == ex_val:
+                        continue
+                    if gen_val is not None and k in default_env_vals and ex_val == default_env_vals[k] and gen_val != default_env_vals[k]:
+                        continue
+                    custom_env_keys.add(k)
+                for sk in gen_all_env:
+                    k = sk[3]
+                    if sk not in ex_all_env and k in ex_all_keys:
+                        if k not in HANDLED_STANDALONE_ENV_KEYS and not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
+                            custom_env_keys.add(k)
+                if custom_env_keys:
+                    raise UpgradeError(
+                        f"cannot overwrite workflow env override(s) ({', '.join(sorted(custom_env_keys))}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                        config_valid=True,
+                    )
+                structural_diffs = _find_workflow_structural_diffs(
+                    existing,
+                    rendered,
+                    builders_explicit=builders is not None,
+                    default_crons=default_crons,
+                )
+                if structural_diffs:
+                    raise UpgradeError(
+                        f"cannot overwrite customized workflow configuration ({', '.join(structural_diffs)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                        config_valid=True,
+                    )
                 ex_run_steps = _extract_workflow_run_steps(existing, migrated_pin_vals=migrated_pin_vals, pin=pin)
                 gen_run_steps = _extract_workflow_run_steps(rendered, migrated_pin_vals=migrated_pin_vals, pin=pin)
                 tmpl_run_steps: dict[tuple[str, str, int], str] | None = None

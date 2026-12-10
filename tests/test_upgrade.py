@@ -1583,7 +1583,7 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as ambig_ctx:
                 upgrade.run_upgrade(repo=ambig_b, profile="recommended", check=True, no_actionlint=True)
             self.assertIn("--builders", str(ambig_ctx.exception))
-            exp_r, exp_c = upgrade.run_upgrade(repo=ambig_b, profile="recommended", builders="codex", replace_wrappers=True, no_actionlint=True)
+            exp_r, exp_c = upgrade.run_upgrade(repo=ambig_b, profile="recommended", builders="codex", replace_wrappers=True, replace_workflows=True, no_actionlint=True)
             self.assertEqual((exp_c, exp_r["builders"]), (0, ["codex"]))
 
             # Malformed or invalid CODE_MOWER_BUILDER_LANES_JSON in dispatch-lanes.yml fails closed
@@ -2301,6 +2301,65 @@ class UpgradeTests(unittest.TestCase):
             )
             self.assertEqual(mb_rep_c, 0)
             self.assertNotIn("custom pre-report hook", weekly_orig.read_text(encoding="utf-8"))
+
+            # Customized `on:` schedule/trigger, job/step `if:` conditions, job `environment`,
+            # and non-path env overrides (`NEEDS_OWNER_LABEL: custom-owner`) fail closed by default
+            # (both with PyYAML and under pure-stdlib fallback) and succeed with `--replace-workflows`.
+            for mod_text, expected_msg in (
+                (
+                    re.sub(r"(?m)^(\s*-\s*cron:\s*).*$", r'\1"0 6 * * 5"', weekly_base, count=1),
+                    "on: trigger/schedule",
+                ),
+                (
+                    weekly_base.replace(
+                        "  report:\n",
+                        "  report:\n    if: github.event_name == 'workflow_dispatch'\n",
+                        1,
+                    ),
+                    "if: condition",
+                ),
+                (
+                    weekly_base.replace(
+                        "      - name: Generate and post\n",
+                        "      - name: Generate and post\n        if: always()\n",
+                        1,
+                    ),
+                    "if: condition",
+                ),
+                (
+                    weekly_base.replace(
+                        "  report:\n",
+                        "  report:\n    environment: production\n",
+                        1,
+                    ),
+                    "environment",
+                ),
+                (
+                    re.sub(
+                        r"(?m)^([ \t]+NEEDS_OWNER_LABEL:\s*).*$",
+                        r"\1custom-owner",
+                        weekly_base,
+                        count=1,
+                    ),
+                    "NEEDS_OWNER_LABEL",
+                ),
+            ):
+                self.assertNotEqual(mod_text, weekly_base, msg=expected_msg)
+                weekly_orig.write_text(mod_text, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=expected_msg) as st_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn(expected_msg, str(st_ctx.exception))
+                self.assertIn("--replace-workflows", str(st_ctx.exception))
+                with patch.dict(sys.modules, {"yaml": None}):
+                    with self.assertRaises(upgrade.UpgradeError, msg=f"{expected_msg}-noyaml") as st_ny_ctx:
+                        upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                    self.assertIn(expected_msg, str(st_ny_ctx.exception))
+                    self.assertIn("--replace-workflows", str(st_ny_ctx.exception))
+                st_rep_r, st_rep_c = upgrade.run_upgrade(
+                    repo=sup_repo, profile="recommended", replace_workflows=True, no_actionlint=True,
+                )
+                self.assertEqual(st_rep_c, 0)
+            self.assertEqual(weekly_orig.read_text(encoding="utf-8"), weekly_base)
 
             # Upgrading an older unmodified workflow that lacks a brand-new path/report env var
             # introduced only in the newer upstream template succeeds cleanly (both with PyYAML
