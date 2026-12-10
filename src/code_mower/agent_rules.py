@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -652,24 +653,16 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
                 raise ValueError(
                     f"existing thin gate workflow has mismatched with.runtime_ref ({rt_ref!r}) vs uses ref ({reusable_ref!r}); reconcile manually"
                 )
-        if "use_github_app_token" in with_block:
-            try:
-                detected_app: bool | str = _validate_bool_or_expr(
-                    with_block["use_github_app_token"], field="use_github_app_token"
-                )
-            except ValueError:
-                detected_app = False
-        else:
-            detected_app = False
-        if "enable_auto_merge" in with_block:
-            try:
-                detected_enable_am: bool | str = _validate_bool_or_expr(
-                    with_block["enable_auto_merge"], field="enable_auto_merge"
-                )
-            except ValueError:
-                detected_enable_am = False
-        else:
-            detected_enable_am = True
+        detected_app: bool | str = (
+            _validate_bool_or_expr(with_block["use_github_app_token"], field="use_github_app_token")
+            if "use_github_app_token" in with_block
+            else False
+        )
+        detected_enable_am: bool | str = (
+            _validate_bool_or_expr(with_block["enable_auto_merge"], field="enable_auto_merge")
+            if "enable_auto_merge" in with_block
+            else True
+        )
         raw_profile = with_block.get("lane_profile")
         lane_profile: str | None = None
         invalid_lane_profile = False
@@ -726,6 +719,50 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "invalid_permissions": invalid_permissions,
         }
     return None
+
+
+def agent_rules_ignored_by_gitignore(repo_root: str | Path | None) -> bool:
+    """Return True when `.code-mower/AGENT_RULES.md` would be ignored by `repo_root`'s `.gitignore`."""
+    if repo_root is None:
+        return False
+    root = Path(repo_root)
+    if (root / ".git").exists():
+        try:
+            res = subprocess.run(
+                ["git", "check-ignore", "-q", AGENT_RULES_PATH],
+                cwd=root,
+                capture_output=True,
+                check=False,
+            )
+            if res.returncode in (0, 1):
+                return res.returncode == 0
+        except OSError:
+            pass
+    gitignore = root / ".gitignore"
+    try:
+        if gitignore.is_symlink() or not gitignore.is_file():
+            return False
+        lines = gitignore.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    dir_ignored = False
+    file_ignored = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line in {".code-mower", ".code-mower/", "/.code-mower", "/.code-mower/"}:
+            dir_ignored = True
+            file_ignored = True
+        elif line in {"!.code-mower", "!.code-mower/", "!/.code-mower", "!/.code-mower/"}:
+            dir_ignored = False
+            file_ignored = False
+        elif line in {".code-mower/*", "/.code-mower/*", AGENT_RULES_PATH, f"/{AGENT_RULES_PATH}"}:
+            file_ignored = True
+        elif line in {f"!{AGENT_RULES_PATH}", f"!/{AGENT_RULES_PATH}"}:
+            if not dir_ignored:
+                file_ignored = False
+    return dir_ignored or file_ignored
 
 
 def detect_thin_gate_caller_in_repo(repo_root: str | Path | None) -> dict[str, Any] | None:

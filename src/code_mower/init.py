@@ -3363,6 +3363,11 @@ def render_init_plan(
             "path": AGENT_RULES_PATH, "source": "agent-rules-canonical",
             "pointer_snippet": code_mower_agent_rules.render_agent_pointer_snippet(), "rendered_text": rules_text,
         })
+        if code_mower_agent_rules.agent_rules_ignored_by_gitignore(repo_root):
+            warnings.append(
+                f"{AGENT_RULES_PATH}: currently ignored by .gitignore; replace '.code-mower/' with "
+                "'.code-mower/*' and '!.code-mower/AGENT_RULES.md' so generated agent rules can be committed"
+            )
 
     has_audit_lanes = any(lane.get("type") == "audit" for lane in selected_lanes.values())
     if has_audit_lanes and GATE_HEALTH_WORKFLOW_PATH not in generated_paths:

@@ -580,8 +580,14 @@ class AgentRulesTests(unittest.TestCase):
             self.assertIn(f"enable_auto_merge: {am_expr}", expr_gate["rendered_text"])
             self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}", expr_gate["rendered_text"])
             self.assertIn("CODE_MOWER_APP_ID", expr_bump.data["required_secrets"])
-            bad_expr_text = expr_thin_text.replace(f"enable_auto_merge: {am_expr}", 'enable_auto_merge: "not-a-bool"', 1)
-            self.assertIs(agent_rules.detect_thin_gate_caller(bad_expr_text)["enable_auto_merge"], False)
+            bad_am_thin = expr_thin_text.replace(f"enable_auto_merge: {am_expr}", 'enable_auto_merge: "not-a-bool"', 1)
+            bad_app_thin = expr_thin_text.replace(f"use_github_app_token: {app_expr}", 'use_github_app_token: "not-a-bool"', 1)
+            for bad_thin_text in (bad_am_thin, bad_app_thin):
+                with self.assertRaises(ValueError):
+                    agent_rules.detect_thin_gate_caller(bad_thin_text)
+                (expr_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_thin_text, encoding="utf-8")
+                with self.assertRaises(ConfigError):
+                    code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=expr_dir, reusable_gate_ref="v1.8.1")
             for bad_am in ("true", "not-an-expr", "${{ a }}\nrun: pwn", 1, None):
                 with self.subTest(enable_auto_merge=bad_am), self.assertRaises(ValueError):
                     agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", enable_auto_merge=bad_am)  # type: ignore[arg-type]
@@ -1111,6 +1117,19 @@ class AgentRulesTests(unittest.TestCase):
             ign_state = subprocess.run(["git", "check-ignore", ".code-mower/runtime-state.json"], cwd=ROOT, capture_output=True, text=True, check=False)
             self.assertNotEqual(ign_rules.returncode, 0, msg=f"AGENT_RULES.md should not be gitignored: {ign_rules.stdout}")
             self.assertEqual(ign_state.returncode, 0, msg="runtime state under .code-mower/ should stay gitignored")
+            # Target repo ignoring .code-mower/ triggers a clear warning in init plan; un-ignoring AGENT_RULES.md clears it
+            ign_repo = td / "ignored-agent-rules-repo"
+            ign_repo.mkdir()
+            (ign_repo / ".gitignore").write_text(".code-mower/\n", encoding="utf-8")
+            ign_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=ign_repo)
+            self.assertTrue(
+                any(agent_rules.AGENT_RULES_PATH in w and "!.code-mower/AGENT_RULES.md" in w for w in ign_plan.data["warnings"]),
+                msg=ign_plan.data["warnings"],
+            )
+            self.assertIn("!.code-mower/AGENT_RULES.md", ign_plan.text)
+            (ign_repo / ".gitignore").write_text(".code-mower/*\n!.code-mower/AGENT_RULES.md\n", encoding="utf-8")
+            unign_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=ign_repo)
+            self.assertFalse(any(agent_rules.AGENT_RULES_PATH in w for w in unign_plan.data["warnings"]))
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:
