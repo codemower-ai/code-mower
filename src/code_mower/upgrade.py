@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,7 @@ from . import config as cm_config
 from . import migration as cm_migration
 
 UPGRADE_REPORT_SCHEMA = "code_mower.upgradeReport.v1"
+WORKFLOW_BASELINES_REL_PATH = Path("templates") / "upgrade_workflow_baselines.json"
 EXIT_OK, EXIT_DRIFT, EXIT_ERROR = 0, 1, 2
 PIN_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,127}")
 HTTPS_REPO_URL_RE = re.compile(
@@ -792,6 +794,34 @@ def _template_text_matches(template_text: str, candidate: str) -> bool:
     return bool(re.fullmatch(pattern, candidate))
 
 
+def _resolve_workflow_template_path(
+    source_root: Path,
+    pkg_root: Path,
+    entry: Mapping[str, Any],
+) -> Path | None:
+    candidates: list[Path] = []
+    for key in ("package_copy_from", "copy_from"):
+        rel = str(entry.get(key) or "").strip()
+        if rel:
+            candidates.append(pkg_root / rel)
+            candidates.append(source_root / "src" / "code_mower" / rel)
+            candidates.append(source_root / rel)
+    return next((p for p in candidates if p.is_file()), None)
+
+
+def _extract_template_run_steps_from_text(
+    raw_text: str,
+    *,
+    migrated_pin_vals: Mapping[str, str] | None = None,
+    pin: str | None = None,
+) -> dict[tuple[str, str, int], str]:
+    cleaned = raw_text.replace("{% raw %}", "").replace("{% endraw %}", "")
+    parsed = _extract_workflow_run_steps(cleaned, migrated_pin_vals=migrated_pin_vals, pin=pin)
+    if not parsed:
+        parsed = _extract_workflow_run_steps_stdlib(cleaned, migrated_pin_vals=migrated_pin_vals, pin=pin)
+    return parsed
+
+
 def _load_template_run_steps(
     source_root: Path,
     pkg_root: Path,
@@ -800,23 +830,18 @@ def _load_template_run_steps(
     migrated_pin_vals: Mapping[str, str] | None = None,
     pin: str | None = None,
 ) -> dict[tuple[str, str, int], str]:
-    candidates: list[Path] = []
-    for key in ("package_copy_from", "copy_from"):
-        rel = str(entry.get(key) or "").strip()
-        if rel:
-            candidates.append(pkg_root / rel)
-            candidates.append(source_root / rel)
-    tmpl_path = next((p for p in candidates if p.is_file()), None)
+    tmpl_path = _resolve_workflow_template_path(source_root, pkg_root, entry)
     if tmpl_path is None:
         return {}
     try:
-        raw_text = tmpl_path.read_text(encoding="utf-8").replace("{% raw %}", "").replace("{% endraw %}", "")
+        raw_text = tmpl_path.read_text(encoding="utf-8")
     except OSError:
         return {}
-    parsed = _extract_workflow_run_steps(raw_text, migrated_pin_vals=migrated_pin_vals, pin=pin)
-    if not parsed:
-        parsed = _extract_workflow_run_steps_stdlib(raw_text, migrated_pin_vals=migrated_pin_vals, pin=pin)
-    return parsed
+    return _extract_template_run_steps_from_text(
+        raw_text,
+        migrated_pin_vals=migrated_pin_vals,
+        pin=pin,
+    )
 
 
 def _normalize_step_uses(raw: str) -> str:
@@ -3467,6 +3492,365 @@ def _detect_obsolete_managed_workflows(
     return obsolete
 
 
+def _load_workflow_baselines(source_root: Path, pkg_root: Path) -> dict[str, Any]:
+    for cand in (
+        pkg_root / WORKFLOW_BASELINES_REL_PATH,
+        source_root / "src" / "code_mower" / WORKFLOW_BASELINES_REL_PATH,
+        source_root / WORKFLOW_BASELINES_REL_PATH,
+    ):
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def _apply_reverse_line_hunks(base_text: str, hunks: Sequence[Any]) -> str | None:
+    lines = base_text.splitlines(keepends=True)
+    out: list[str] = []
+    cursor = 0
+    for hunk in hunks:
+        if not isinstance(hunk, list) or len(hunk) != 3:
+            return None
+        start, end, repl = hunk
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+            or not isinstance(repl, list)
+        ):
+            return None
+        if start < cursor or end < start or end > len(lines):
+            return None
+        if not all(isinstance(item, str) for item in repl):
+            return None
+        out.extend(lines[cursor:start])
+        out.extend(repl)
+        cursor = end
+    out.extend(lines[cursor:])
+    return "".join(out)
+
+
+def _reconstruct_prior_workflow_templates(
+    tmpl_name: str,
+    current_raw_text: str,
+    baselines: Mapping[str, Any],
+) -> list[tuple[str, str]]:
+    templates_map = baselines.get("templates") if isinstance(baselines, Mapping) else None
+    chain = templates_map.get(tmpl_name) if isinstance(templates_map, Mapping) else None
+    if not isinstance(chain, list):
+        return []
+    reconstructed: list[tuple[str, str]] = []
+    cur_text = current_raw_text
+    cur_sha = hashlib.sha256(cur_text.encode("utf-8")).hexdigest()
+    for step in chain:
+        if not isinstance(step, Mapping):
+            break
+        version = str(step.get("version") or "").strip()
+        base_sha = str(step.get("base_sha256") or "")
+        target_sha = str(step.get("target_sha256") or "")
+        hunks = step.get("hunks")
+        if not version or cur_sha != base_sha or not isinstance(hunks, list):
+            break
+        next_text = _apply_reverse_line_hunks(cur_text, hunks)
+        if next_text is None:
+            break
+        next_sha = hashlib.sha256(next_text.encode("utf-8")).hexdigest()
+        if next_sha != target_sha:
+            break
+        reconstructed.append((version, next_text))
+        cur_text = next_text
+        cur_sha = next_sha
+    return reconstructed
+
+
+def _render_workflow_template_text(init_mod: Any, raw_text: str, entry: Mapping[str, Any]) -> str:
+    src = str(entry.get("source") or "")
+    if src == "shared-stale-label-template":
+        return init_mod._render_stale_workflow_template(
+            raw_text,
+            lane=str(entry.get("stale_lane") or "devin"),
+            local_audit_runner_enabled_var=str(
+                entry.get("local_audit_runner_enabled_var")
+                or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
+            ),
+            local_review_dispatch=bool(entry.get("local_review_dispatch")),
+        )
+    if init_mod._workflow_template_needs_render(src):
+        rendered = init_mod._render_workflow_template(raw_text, entry)
+        return rendered.replace(
+            "__LOCAL_AUDIT_RUNNER_LABEL__",
+            str(entry.get("local_audit_runner_label") or ""),
+        )
+    return raw_text
+
+
+def _validate_existing_workflow_against_target(
+    existing: str,
+    target_rendered: str,
+    *,
+    rel_path: str,
+    entry: Mapping[str, Any],
+    source_root: Path,
+    pkg_root: Path,
+    replace_workflows: bool,
+    builders_explicit: bool,
+    default_env_vals: Mapping[str, str],
+    default_crons: Mapping[str, str],
+    migrated_pin_vals: Mapping[str, str],
+    pin: str | None,
+    template_raw_text: str | None = None,
+) -> None:
+    ex_jobs = _extract_workflow_jobs_and_uses(existing)
+    gen_jobs = _extract_workflow_jobs_and_uses(target_rendered)
+    if extra_jobs := sorted(jid for jid in ex_jobs if jid not in gen_jobs):
+        raise UpgradeError(
+            f"cannot overwrite custom workflow job(s) ({', '.join(extra_jobs)}) in {rel_path}; reconcile manually",
+            config_valid=True,
+        )
+    if custom_job_uses := sorted(jid for jid, u in ex_jobs.items() if jid in gen_jobs and u != gen_jobs[jid]):
+        raise UpgradeError(
+            f"cannot overwrite custom job-level uses workflow in job(s) ({', '.join(custom_job_uses)}) of {rel_path}; reconcile manually",
+            config_valid=True,
+        )
+    custom_uses = sorted(_extract_workflow_step_uses(existing) - _extract_workflow_step_uses(target_rendered))
+    if custom_uses:
+        raise UpgradeError(
+            f"cannot overwrite custom workflow step uses action(s) ({', '.join(custom_uses)}) in {rel_path}; reconcile manually",
+            config_valid=True,
+        )
+    if not replace_workflows:
+        ex_step_with = _extract_workflow_step_with_maps(existing)
+        gen_step_with = _extract_workflow_step_with_maps(target_rendered)
+        custom_with_diffs: list[str] = []
+        for (jid, uses_name, occ_idx), ex_w in sorted(ex_step_with.items()):
+            if (jid, uses_name, occ_idx) not in gen_step_with:
+                custom_with_diffs.append(f"{jid}:{uses_name}")
+                continue
+            gen_w = gen_step_with[(jid, uses_name, occ_idx)]
+            bad_keys = sorted(k for k, v in ex_w.items() if k not in gen_w or gen_w[k] != v)
+            if bad_keys:
+                custom_with_diffs.append(f"{jid}:{uses_name}({', '.join(bad_keys)})")
+        if custom_with_diffs:
+            raise UpgradeError(
+                f"cannot overwrite custom step with: input(s) ({', '.join(custom_with_diffs)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+    custom_support_paths = sorted(_extract_workflow_support_paths(existing) - _extract_workflow_support_paths(target_rendered))
+    if custom_support_paths:
+        raise UpgradeError(
+            f"cannot overwrite repository-specific workflow support path(s) ({', '.join(custom_support_paths)}) in {rel_path}; review manually",
+            config_valid=True,
+        )
+    if not replace_workflows:
+        ex_path_env = _extract_workflow_path_env_map(existing)
+        gen_path_env = _extract_workflow_path_env_map(target_rendered)
+        ex_path_keys = {sk[3] for sk in ex_path_env}
+        if custom_path_env := sorted(
+            {
+                *(
+                    sk[3]
+                    for sk, ex_val in ex_path_env.items()
+                    if gen_path_env.get(sk) != ex_val
+                    and not (
+                        gen_path_env.get(sk) is not None
+                        and sk[3] in default_env_vals
+                        and ex_val == default_env_vals[sk[3]]
+                        and gen_path_env[sk] != default_env_vals[sk[3]]
+                    )
+                ),
+                *(sk[3] for sk in gen_path_env if sk not in ex_path_env and sk[3] in ex_path_keys),
+            }
+        ):
+            raise UpgradeError(
+                f"cannot overwrite workflow-specific path/report env override(s) ({', '.join(custom_path_env)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+    ex_wds = _extract_workflow_working_directories(existing)
+    gen_wds = _extract_workflow_working_directories(target_rendered)
+    if any(gen_wds.get(k) != v for k, v in ex_wds.items()):
+        raise UpgradeError(
+            f"cannot overwrite custom working-directory override(s) in {rel_path}; review manually",
+            config_valid=True,
+        )
+    ex_runs_on = _extract_workflow_runs_on(existing)
+    gen_runs_on = _extract_workflow_runs_on(target_rendered)
+    if custom_runners := sorted(jid for jid, val in ex_runs_on.items() if gen_runs_on.get(jid) != val):
+        raise UpgradeError(
+            f"cannot overwrite custom runs-on runner selection in job(s) ({', '.join(custom_runners)}) of {rel_path}; reconcile manually",
+            config_valid=True,
+        )
+    ex_extra_sa = _extract_workflow_standalone_env_map(existing)
+    gen_extra_sa = _extract_workflow_standalone_env_map(target_rendered)
+    custom_sa_keys = {
+        k for k, vals in ex_extra_sa.items() if vals - gen_extra_sa.get(k, set())
+    }
+    ex_shell_sa = _extract_workflow_shell_standalone_assignments(existing)
+    gen_shell_sa = _extract_workflow_shell_standalone_assignments(target_rendered)
+    for k, vals in ex_shell_sa.items():
+        diff_vals = vals - gen_shell_sa.get(k, set())
+        if not diff_vals:
+            continue
+        if k in migrated_pin_vals and all(_unquote_yaml_value(v).strip() == migrated_pin_vals[k] for v in diff_vals):
+            continue
+        if k == STANDALONE_REF_KEY and pin is not None and all("$" not in _unquote_yaml_value(v) for v in diff_vals):
+            continue
+        custom_sa_keys.add(k)
+    if custom_sa_keys:
+        raise UpgradeError(
+            f"cannot preserve workflow-local standalone setting(s) ({', '.join(sorted(custom_sa_keys))}) in {rel_path}; reconcile manually",
+            config_valid=True,
+        )
+    if not replace_workflows:
+        ex_all_env = _extract_workflow_all_env_map(existing)
+        gen_all_env = _extract_workflow_all_env_map(target_rendered)
+        ex_all_keys = {sk[3] for sk in ex_all_env}
+        custom_env_keys: set[str] = set()
+        for sk, ex_val in ex_all_env.items():
+            k = sk[3]
+            if k in HANDLED_STANDALONE_ENV_KEYS or EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
+                continue
+            if k == "CODE_MOWER_BUILDER_LANES_JSON" and builders_explicit:
+                continue
+            gen_val = gen_all_env.get(sk)
+            if gen_val == ex_val:
+                continue
+            if gen_val is not None and k in default_env_vals and ex_val == default_env_vals[k] and gen_val != default_env_vals[k]:
+                continue
+            custom_env_keys.add(k)
+        for sk in gen_all_env:
+            k = sk[3]
+            if sk not in ex_all_env and k in ex_all_keys:
+                if k not in HANDLED_STANDALONE_ENV_KEYS and not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
+                    custom_env_keys.add(k)
+        if custom_env_keys:
+            raise UpgradeError(
+                f"cannot overwrite workflow env override(s) ({', '.join(sorted(custom_env_keys))}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+        structural_diffs = _find_workflow_structural_diffs(
+            existing,
+            target_rendered,
+            builders_explicit=builders_explicit,
+            default_cron=default_crons.get(Path(rel_path).name),
+        )
+        if structural_diffs:
+            raise UpgradeError(
+                f"cannot overwrite customized workflow configuration ({', '.join(structural_diffs)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+        ex_run_steps = _extract_workflow_run_steps(existing, migrated_pin_vals=migrated_pin_vals, pin=pin)
+        gen_run_steps = _extract_workflow_run_steps(target_rendered, migrated_pin_vals=migrated_pin_vals, pin=pin)
+        tmpl_run_steps: dict[tuple[str, str, int], str] | None = None
+        modified_run_steps: list[str] = []
+        for (jid, ident, occ), ex_body in sorted(ex_run_steps.items()):
+            if (jid, ident, occ) in gen_run_steps and gen_run_steps[(jid, ident, occ)] == ex_body:
+                continue
+            if (jid, ident, occ) in gen_run_steps:
+                if tmpl_run_steps is None:
+                    if template_raw_text is not None:
+                        tmpl_run_steps = _extract_template_run_steps_from_text(
+                            template_raw_text,
+                            migrated_pin_vals=migrated_pin_vals,
+                            pin=pin,
+                        )
+                    else:
+                        tmpl_run_steps = _load_template_run_steps(
+                            source_root,
+                            pkg_root,
+                            entry,
+                            migrated_pin_vals=migrated_pin_vals,
+                            pin=pin,
+                        )
+                tmpl_body = tmpl_run_steps.get((jid, ident, occ))
+                if tmpl_body is None:
+                    for (tj, tid, tocc), tb in tmpl_run_steps.items():
+                        if tj == jid and tocc == occ and _template_text_matches(tid, ident):
+                            tmpl_body = tb
+                            break
+                if tmpl_body is not None and _template_text_matches(tmpl_body, ex_body):
+                    continue
+            modified_run_steps.append(f"{jid}:{ident}")
+        if modified_run_steps := sorted(set(modified_run_steps)):
+            raise UpgradeError(
+                f"cannot overwrite custom or modified run step(s) ({', '.join(modified_run_steps)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+
+
+def _match_prior_workflow_baseline(
+    existing: str,
+    *,
+    rel_path: str,
+    entry: Mapping[str, Any],
+    init_mod: Any,
+    source_root: Path,
+    pkg_root: Path,
+    baselines: Mapping[str, Any],
+    replace_workflows: bool,
+    builders_explicit: bool,
+    default_env_vals: Mapping[str, str],
+    default_crons: Mapping[str, str],
+    migrated_pin_vals: Mapping[str, str],
+    pin: str | None,
+) -> tuple[str, bool, bool] | None:
+    tmpl_path = _resolve_workflow_template_path(source_root, pkg_root, entry)
+    if tmpl_path is None:
+        return None
+    try:
+        current_raw_text = tmpl_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    priors = _reconstruct_prior_workflow_templates(tmpl_path.name, current_raw_text, baselines)
+    for prior_version, prior_raw in priors:
+        try:
+            prior_base = _render_workflow_template_text(init_mod, prior_raw, entry)
+        except (OSError, KeyError, ValueError):
+            continue
+        prior_overrides: list[dict[str, str]] = []
+        try:
+            candidate, _ = _preserve_workflow_permissions(
+                existing,
+                prior_base,
+                rel_path,
+                overrides=prior_overrides,
+            )
+            candidate, _ = _preserve_github_app_token_step(
+                existing,
+                candidate,
+                rel_path,
+                overrides=prior_overrides,
+            )
+            _validate_existing_workflow_against_target(
+                existing,
+                candidate,
+                rel_path=rel_path,
+                entry=entry,
+                source_root=source_root,
+                pkg_root=pkg_root,
+                replace_workflows=replace_workflows,
+                builders_explicit=builders_explicit,
+                default_env_vals=default_env_vals,
+                default_crons=default_crons,
+                migrated_pin_vals=migrated_pin_vals,
+                pin=pin,
+                template_raw_text=prior_raw,
+            )
+        except UpgradeError:
+            continue
+        has_custom_perms = any(ov.get("kind") == "workflow_permissions" for ov in prior_overrides)
+        has_custom_tokens = any(
+            ov.get("kind") in {"github_app_token_step", "token_binding"}
+            for ov in prior_overrides
+        )
+        return prior_version, has_custom_perms, has_custom_tokens
+    return None
+
+
 def run_upgrade(
     *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
     builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
@@ -3506,6 +3890,8 @@ def run_upgrade(
         raise UpgradeError(str(exc), config_valid=True) from exc
 
     source_root = _resolve_template_source_root(init_mod, repo_root)
+    pkg_root = Path(init_mod.__file__).resolve().parent
+    workflow_baselines = _load_workflow_baselines(source_root, pkg_root)
     entries = {str(e["path"]): e for e in plan.data["generated_files"]}
     managed_workflow_names = {Path(p).name for p in entries if _is_github_workflow_path(p)}
     pin_ref, existing_url, extra_pin_settings, pin_preserved = _detect_standalone_pin(
@@ -3582,184 +3968,123 @@ def run_upgrade(
                     rendered += "\n"
                 rendered += f"export {exp_k}\n"
         if existing is not None and _is_github_workflow_path(rel_path):
-            base_secrets = set(GHA_SECRET_REF_RE.findall(rendered))
-            base_vars = set(GHA_VAR_REF_RE.findall(rendered))
-            rendered, perm_ok = _preserve_workflow_permissions(existing, rendered, rel_path, overrides=preserved_overrides)
+            raw_rendered = rendered
+            base_secrets = set(GHA_SECRET_REF_RE.findall(raw_rendered))
+            base_vars = set(GHA_VAR_REF_RE.findall(raw_rendered))
+            head_overrides: list[dict[str, str]] = []
+            head_exc: UpgradeError | None = None
+            head_rendered = raw_rendered
+            perm_ok = False
+            app_ok = False
+            try:
+                head_rendered, perm_ok = _preserve_workflow_permissions(
+                    existing,
+                    head_rendered,
+                    rel_path,
+                    overrides=head_overrides,
+                )
+                head_rendered, app_ok = _preserve_github_app_token_step(
+                    existing,
+                    head_rendered,
+                    rel_path,
+                    overrides=head_overrides,
+                )
+                _validate_existing_workflow_against_target(
+                    existing,
+                    head_rendered,
+                    rel_path=rel_path,
+                    entry=entry,
+                    source_root=source_root,
+                    pkg_root=pkg_root,
+                    replace_workflows=replace_workflows,
+                    builders_explicit=builders is not None,
+                    default_env_vals=default_env_vals,
+                    default_crons=default_crons,
+                    migrated_pin_vals=migrated_pin_vals,
+                    pin=pin,
+                )
+            except UpgradeError as exc:
+                head_exc = exc
+
+            use_prior_recompute = False
+            prior_has_perms = False
+            prior_has_tokens = False
+            if head_exc is not None:
+                prior_match = _match_prior_workflow_baseline(
+                    existing,
+                    rel_path=rel_path,
+                    entry=entry,
+                    init_mod=init_mod,
+                    source_root=source_root,
+                    pkg_root=pkg_root,
+                    baselines=workflow_baselines,
+                    replace_workflows=replace_workflows,
+                    builders_explicit=builders is not None,
+                    default_env_vals=default_env_vals,
+                    default_crons=default_crons,
+                    migrated_pin_vals=migrated_pin_vals,
+                    pin=pin,
+                )
+                if prior_match is None:
+                    raise head_exc
+                _, prior_has_perms, prior_has_tokens = prior_match
+                use_prior_recompute = True
+            elif head_overrides:
+                prior_match = _match_prior_workflow_baseline(
+                    existing,
+                    rel_path=rel_path,
+                    entry=entry,
+                    init_mod=init_mod,
+                    source_root=source_root,
+                    pkg_root=pkg_root,
+                    baselines=workflow_baselines,
+                    replace_workflows=False,
+                    builders_explicit=builders is not None,
+                    default_env_vals=default_env_vals,
+                    default_crons=default_crons,
+                    migrated_pin_vals=migrated_pin_vals,
+                    pin=pin,
+                )
+                if prior_match is not None:
+                    _, prior_has_perms, prior_has_tokens = prior_match
+                    head_has_perms = any(ov.get("kind") == "workflow_permissions" for ov in head_overrides)
+                    head_has_tokens = any(
+                        ov.get("kind") in {"github_app_token_step", "token_binding"}
+                        for ov in head_overrides
+                    )
+                    if (prior_has_perms, prior_has_tokens) != (head_has_perms, head_has_tokens):
+                        use_prior_recompute = True
+
+            if use_prior_recompute:
+                rendered = raw_rendered
+                final_overrides: list[dict[str, str]] = []
+                perm_ok = False
+                app_ok = False
+                if prior_has_perms:
+                    rendered, perm_ok = _preserve_workflow_permissions(
+                        existing,
+                        rendered,
+                        rel_path,
+                        overrides=final_overrides,
+                    )
+                if prior_has_tokens:
+                    rendered, app_ok = _preserve_github_app_token_step(
+                        existing,
+                        rendered,
+                        rel_path,
+                        overrides=final_overrides,
+                    )
+                preserved_overrides.extend(final_overrides)
+            else:
+                rendered = head_rendered
+                preserved_overrides.extend(head_overrides)
+
             if perm_ok:
                 preserved.add("workflow_permissions")
-            rendered, app_ok = _preserve_github_app_token_step(existing, rendered, rel_path, overrides=preserved_overrides)
             if app_ok:
                 preserved.add("github_app_token_step")
             override_secrets.update((set(GHA_SECRET_REF_RE.findall(rendered)) - base_secrets) - {"GITHUB_TOKEN"})
             override_vars.update(set(GHA_VAR_REF_RE.findall(rendered)) - base_vars)
-            ex_jobs = _extract_workflow_jobs_and_uses(existing)
-            gen_jobs = _extract_workflow_jobs_and_uses(rendered)
-            if extra_jobs := sorted(jid for jid in ex_jobs if jid not in gen_jobs):
-                raise UpgradeError(
-                    f"cannot overwrite custom workflow job(s) ({', '.join(extra_jobs)}) in {rel_path}; reconcile manually",
-                    config_valid=True,
-                )
-            if custom_job_uses := sorted(jid for jid, u in ex_jobs.items() if jid in gen_jobs and u != gen_jobs[jid]):
-                raise UpgradeError(
-                    f"cannot overwrite custom job-level uses workflow in job(s) ({', '.join(custom_job_uses)}) of {rel_path}; reconcile manually",
-                    config_valid=True,
-                )
-            custom_uses = sorted(_extract_workflow_step_uses(existing) - _extract_workflow_step_uses(rendered))
-            if custom_uses:
-                raise UpgradeError(
-                    f"cannot overwrite custom workflow step uses action(s) ({', '.join(custom_uses)}) in {rel_path}; reconcile manually",
-                    config_valid=True,
-                )
-            if not replace_workflows:
-                ex_step_with = _extract_workflow_step_with_maps(existing)
-                gen_step_with = _extract_workflow_step_with_maps(rendered)
-                custom_with_diffs: list[str] = []
-                for (jid, uses_name, occ_idx), ex_w in sorted(ex_step_with.items()):
-                    if (jid, uses_name, occ_idx) not in gen_step_with:
-                        custom_with_diffs.append(f"{jid}:{uses_name}")
-                        continue
-                    gen_w = gen_step_with[(jid, uses_name, occ_idx)]
-                    bad_keys = sorted(k for k, v in ex_w.items() if k not in gen_w or gen_w[k] != v)
-                    if bad_keys:
-                        custom_with_diffs.append(f"{jid}:{uses_name}({', '.join(bad_keys)})")
-                if custom_with_diffs:
-                    raise UpgradeError(
-                        f"cannot overwrite custom step with: input(s) ({', '.join(custom_with_diffs)}) in {rel_path}; reconcile manually or pass --replace-workflows",
-                        config_valid=True,
-                    )
-            custom_support_paths = sorted(_extract_workflow_support_paths(existing) - _extract_workflow_support_paths(rendered))
-            if custom_support_paths:
-                raise UpgradeError(
-                    f"cannot overwrite repository-specific workflow support path(s) ({', '.join(custom_support_paths)}) in {rel_path}; review manually",
-                    config_valid=True,
-                )
-            if not replace_workflows:
-                ex_path_env = _extract_workflow_path_env_map(existing)
-                gen_path_env = _extract_workflow_path_env_map(rendered)
-                ex_path_keys = {sk[3] for sk in ex_path_env}
-                if custom_path_env := sorted(
-                    {
-                        *(
-                            sk[3]
-                            for sk, ex_val in ex_path_env.items()
-                            if gen_path_env.get(sk) != ex_val
-                            and not (
-                                gen_path_env.get(sk) is not None
-                                and sk[3] in default_env_vals
-                                and ex_val == default_env_vals[sk[3]]
-                                and gen_path_env[sk] != default_env_vals[sk[3]]
-                            )
-                        ),
-                        *(sk[3] for sk in gen_path_env if sk not in ex_path_env and sk[3] in ex_path_keys),
-                    }
-                ):
-                    raise UpgradeError(
-                        f"cannot overwrite workflow-specific path/report env override(s) ({', '.join(custom_path_env)}) in {rel_path}; reconcile manually or pass --replace-workflows",
-                        config_valid=True,
-                    )
-            ex_wds = _extract_workflow_working_directories(existing)
-            gen_wds = _extract_workflow_working_directories(rendered)
-            if any(gen_wds.get(k) != v for k, v in ex_wds.items()):
-                raise UpgradeError(
-                    f"cannot overwrite custom working-directory override(s) in {rel_path}; review manually",
-                    config_valid=True,
-                )
-            ex_runs_on = _extract_workflow_runs_on(existing)
-            gen_runs_on = _extract_workflow_runs_on(rendered)
-            if custom_runners := sorted(jid for jid, val in ex_runs_on.items() if gen_runs_on.get(jid) != val):
-                raise UpgradeError(
-                    f"cannot overwrite custom runs-on runner selection in job(s) ({', '.join(custom_runners)}) of {rel_path}; reconcile manually",
-                    config_valid=True,
-                )
-            ex_extra_sa = _extract_workflow_standalone_env_map(existing)
-            gen_extra_sa = _extract_workflow_standalone_env_map(rendered)
-            custom_sa_keys = {
-                k for k, vals in ex_extra_sa.items() if vals - gen_extra_sa.get(k, set())
-            }
-            ex_shell_sa = _extract_workflow_shell_standalone_assignments(existing)
-            gen_shell_sa = _extract_workflow_shell_standalone_assignments(rendered)
-            for k, vals in ex_shell_sa.items():
-                diff_vals = vals - gen_shell_sa.get(k, set())
-                if not diff_vals:
-                    continue
-                if k in migrated_pin_vals and all(_unquote_yaml_value(v).strip() == migrated_pin_vals[k] for v in diff_vals):
-                    continue
-                if k == STANDALONE_REF_KEY and pin is not None and all("$" not in _unquote_yaml_value(v) for v in diff_vals):
-                    continue
-                custom_sa_keys.add(k)
-            if custom_sa_keys:
-                raise UpgradeError(
-                    f"cannot preserve workflow-local standalone setting(s) ({', '.join(sorted(custom_sa_keys))}) in {rel_path}; reconcile manually",
-                    config_valid=True,
-                )
-            if not replace_workflows:
-                ex_all_env = _extract_workflow_all_env_map(existing)
-                gen_all_env = _extract_workflow_all_env_map(rendered)
-                ex_all_keys = {sk[3] for sk in ex_all_env}
-                custom_env_keys: set[str] = set()
-                for sk, ex_val in ex_all_env.items():
-                    k = sk[3]
-                    if k in HANDLED_STANDALONE_ENV_KEYS or EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
-                        continue
-                    if k == "CODE_MOWER_BUILDER_LANES_JSON" and builders is not None:
-                        continue
-                    gen_val = gen_all_env.get(sk)
-                    if gen_val == ex_val:
-                        continue
-                    if gen_val is not None and k in default_env_vals and ex_val == default_env_vals[k] and gen_val != default_env_vals[k]:
-                        continue
-                    custom_env_keys.add(k)
-                for sk in gen_all_env:
-                    k = sk[3]
-                    if sk not in ex_all_env and k in ex_all_keys:
-                        if k not in HANDLED_STANDALONE_ENV_KEYS and not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
-                            custom_env_keys.add(k)
-                if custom_env_keys:
-                    raise UpgradeError(
-                        f"cannot overwrite workflow env override(s) ({', '.join(sorted(custom_env_keys))}) in {rel_path}; reconcile manually or pass --replace-workflows",
-                        config_valid=True,
-                    )
-                structural_diffs = _find_workflow_structural_diffs(
-                    existing,
-                    rendered,
-                    builders_explicit=builders is not None,
-                    default_cron=default_crons.get(Path(rel_path).name),
-                )
-                if structural_diffs:
-                    raise UpgradeError(
-                        f"cannot overwrite customized workflow configuration ({', '.join(structural_diffs)}) in {rel_path}; reconcile manually or pass --replace-workflows",
-                        config_valid=True,
-                    )
-                ex_run_steps = _extract_workflow_run_steps(existing, migrated_pin_vals=migrated_pin_vals, pin=pin)
-                gen_run_steps = _extract_workflow_run_steps(rendered, migrated_pin_vals=migrated_pin_vals, pin=pin)
-                tmpl_run_steps: dict[tuple[str, str, int], str] | None = None
-                modified_run_steps: list[str] = []
-                for (jid, ident, occ), ex_body in sorted(ex_run_steps.items()):
-                    if (jid, ident, occ) in gen_run_steps and gen_run_steps[(jid, ident, occ)] == ex_body:
-                        continue
-                    if (jid, ident, occ) in gen_run_steps:
-                        if tmpl_run_steps is None:
-                            tmpl_run_steps = _load_template_run_steps(
-                                source_root,
-                                Path(init_mod.__file__).resolve().parent,
-                                entry,
-                                migrated_pin_vals=migrated_pin_vals,
-                                pin=pin,
-                            )
-                        tmpl_body = tmpl_run_steps.get((jid, ident, occ))
-                        if tmpl_body is None:
-                            for (tj, tid, tocc), tb in tmpl_run_steps.items():
-                                if tj == jid and tocc == occ and _template_text_matches(tid, ident):
-                                    tmpl_body = tb
-                                    break
-                        if tmpl_body is not None and _template_text_matches(tmpl_body, ex_body):
-                            continue
-                    modified_run_steps.append(f"{jid}:{ident}")
-                if modified_run_steps := sorted(set(modified_run_steps)):
-                    raise UpgradeError(
-                        f"cannot overwrite custom or modified run step(s) ({', '.join(modified_run_steps)}) in {rel_path}; reconcile manually or pass --replace-workflows",
-                        config_valid=True,
-                    )
         if _is_github_workflow_path(rel_path):
             workflows.append((rel_path, rendered))
         file_extra: dict[str, Any] = {}

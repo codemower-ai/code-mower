@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import os
@@ -2913,6 +2914,200 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as unk_prof_ctx:
                 upgrade.run_upgrade(repo=thin_repo, check=True, no_actionlint=True)
             self.assertIn("nonexistent-profile", str(unk_prof_ctx.exception))
+
+    def test_workflow_baselines_manifest_integrity_and_safe_mismatch(self) -> None:
+        pkg_root = Path(upgrade.__file__).resolve().parent
+        baselines = upgrade._load_workflow_baselines(ROOT, pkg_root)
+        self.assertEqual(baselines.get("schema_version"), 1)
+        templates = baselines.get("templates")
+        self.assertIsInstance(templates, dict)
+        self.assertIn("local-audit-publication.yml.j2", templates)
+        self.assertIn("code-mower-gate.yml.j2", templates)
+
+        wf_dir = ROOT / "src" / "code_mower" / "templates" / "workflows"
+        for tmpl_name, chain in sorted(templates.items()):
+            tmpl_path = wf_dir / tmpl_name
+            self.assertTrue(tmpl_path.is_file(), f"missing template {tmpl_name}")
+            current_raw = tmpl_path.read_text(encoding="utf-8")
+            reconstructed = upgrade._reconstruct_prior_workflow_templates(tmpl_name, current_raw, baselines)
+            self.assertEqual(
+                len(reconstructed),
+                len(chain),
+                f"expected all {len(chain)} baseline versions for {tmpl_name} to reconstruct cleanly",
+            )
+            for (ver, text), step in zip(reconstructed, chain, strict=True):
+                self.assertEqual(ver, step["version"])
+                self.assertEqual(
+                    hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    step["target_sha256"],
+                    f"SHA-256 mismatch for {tmpl_name}@{ver}",
+                )
+
+        # If a future release modifies a template without updating the baseline manifest,
+        # reconstruction fails safely (returns empty list) without raising.
+        self.assertEqual(
+            upgrade._reconstruct_prior_workflow_templates(
+                "local-audit-publication.yml.j2",
+                "# drifted future template\n",
+                baselines,
+            ),
+            [],
+        )
+
+    def test_upgrade_distinguishes_previous_release_workflows_from_local_customizations(self) -> None:
+        pkg_root = Path(upgrade.__file__).resolve().parent
+        baselines = upgrade._load_workflow_baselines(ROOT, pkg_root)
+        wf_dir = ROOT / "src" / "code_mower" / "templates" / "workflows"
+
+        pub_priors = dict(
+            upgrade._reconstruct_prior_workflow_templates(
+                "local-audit-publication.yml.j2",
+                (wf_dir / "local-audit-publication.yml.j2").read_text(encoding="utf-8"),
+                baselines,
+            )
+        )
+        gate_priors = dict(
+            upgrade._reconstruct_prior_workflow_templates(
+                "code-mower-gate.yml.j2",
+                (wf_dir / "code-mower-gate.yml.j2").read_text(encoding="utf-8"),
+                baselines,
+            )
+        )
+        req_priors = dict(
+            upgrade._reconstruct_prior_workflow_templates(
+                "local-audit-request.yml.j2",
+                (wf_dir / "local-audit-request.yml.j2").read_text(encoding="utf-8"),
+                baselines,
+            )
+        )
+        self.assertIn("v1.6.2", pub_priors)
+        self.assertIn("needs: receipt", pub_priors["v1.6.2"])
+        self.assertIn("v1.7.0", gate_priors)
+        self.assertIn("v1.6.2", req_priors)
+
+        for mode_label, extra_ctx in (
+            ("pyyaml", None),
+            ("stdlib_no_yaml", patch.dict(sys.modules, {"yaml": None})),
+        ):
+            with self.subTest(mode=mode_label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo = _make_repo(root, f"prev_release_{mode_label}")
+                cfg = config.load_config(repo / "code-mower.yml")
+                plan = init.render_init_plan(
+                    cfg,
+                    profile_id="recommended",
+                    config_path="code-mower.yml",
+                    package_command="code-mower",
+                    repo_root=repo,
+                    source_kind="explicit_repository_config",
+                )
+                entries = {str(e["path"]): e for e in plan.data["generated_files"]}
+
+                pub_path = repo / ".github/workflows/local-audit-publication.yml"
+                gate_path = repo / ".github/workflows/code-mower-gate.yml"
+                req_path = repo / ".github/workflows/local-audit-request.yml"
+                head_pub = pub_path.read_text(encoding="utf-8")
+                head_gate = gate_path.read_text(encoding="utf-8")
+                head_req = req_path.read_text(encoding="utf-8")
+                self.assertIn("needs: [publish, receipt]", head_pub)
+
+                v162_pub = upgrade._render_workflow_template_text(
+                    init, pub_priors["v1.6.2"], entries[".github/workflows/local-audit-publication.yml"]
+                )
+                v170_gate = upgrade._render_workflow_template_text(
+                    init, gate_priors["v1.7.0"], entries[".github/workflows/code-mower-gate.yml"]
+                )
+                v162_req = upgrade._render_workflow_template_text(
+                    init, req_priors["v1.6.2"], entries[".github/workflows/local-audit-request.yml"]
+                )
+
+                # (1) Unmodified v1.6.2 local-audit-publication.yml, v1.7.0 code-mower-gate.yml,
+                # and v1.6.2 local-audit-request.yml all upgrade cleanly WITHOUT --replace-workflows
+                # and without mistaking old upstream GH_TOKEN defaults for local overrides.
+                pub_path.write_text(v162_pub, encoding="utf-8")
+                gate_path.write_text(v170_gate, encoding="utf-8")
+                req_path.write_text(v162_req, encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        res, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    res, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertEqual(code, 0)
+                self.assertEqual(res.get("preserved_overrides"), [])
+                self.assertEqual(pub_path.read_text(encoding="utf-8"), head_pub)
+                self.assertEqual(gate_path.read_text(encoding="utf-8"), head_gate)
+                self.assertEqual(req_path.read_text(encoding="utf-8"), head_req)
+
+                # (2) A v1.6.2 workflow with a supported custom permissions block upgrades cleanly
+                # to HEAD while preserving the custom permissions override.
+                v162_pub_custom_perm = v162_pub.replace(
+                    "    permissions:\n      contents: write\n",
+                    "    permissions:\n      contents: write\n      issues: write\n",
+                    1,
+                )
+                self.assertNotEqual(v162_pub_custom_perm, v162_pub)
+                pub_path.write_text(v162_pub_custom_perm, encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        perm_res, perm_code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    perm_res, perm_code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertEqual(perm_code, 0)
+                upgraded_pub = pub_path.read_text(encoding="utf-8")
+                self.assertIn("needs: [publish, receipt]", upgraded_pub)
+                self.assertIn("issues: write", upgraded_pub)
+                self.assertTrue(
+                    any(ov.get("kind") == "workflow_permissions" for ov in perm_res.get("preserved_overrides") or [])
+                )
+
+                # (3) Real local customizations inside a v1.6.2 workflow STILL fail closed unless
+                # --replace-workflows is passed.
+                mutations = (
+                    ("custom_needs", v162_pub.replace("needs: receipt", "needs: custom", 1)),
+                    (
+                        "custom_env",
+                        v162_pub.replace(
+                            "GH_TOKEN: ${{ github.token }}\n",
+                            "GH_TOKEN: ${{ github.token }}\n          CUSTOM_FLAG: '1'\n",
+                            1,
+                        ),
+                    ),
+                    (
+                        "custom_run",
+                        v162_pub.replace(
+                            "run: python3 tools/audit_publication.py publish",
+                            "run: |\n          echo custom-step\n          python3 tools/audit_publication.py publish",
+                            1,
+                        ),
+                    ),
+                )
+                for mut_name, mut_body in mutations:
+                    self.assertNotEqual(mut_body, v162_pub, mut_name)
+                    pub_path.write_text(mut_body, encoding="utf-8")
+                    if extra_ctx is not None:
+                        with extra_ctx, self.assertRaises(upgrade.UpgradeError, msg=mut_name):
+                            upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                    else:
+                        with self.assertRaises(upgrade.UpgradeError, msg=mut_name):
+                            upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                    # Passing --replace-workflows explicitly allows overwriting the customized workflow.
+                    if extra_ctx is not None:
+                        with extra_ctx:
+                            _, rep_code = upgrade.run_upgrade(
+                                repo=repo,
+                                profile="recommended",
+                                replace_workflows=True,
+                                no_actionlint=True,
+                            )
+                    else:
+                        _, rep_code = upgrade.run_upgrade(
+                            repo=repo,
+                            profile="recommended",
+                            replace_workflows=True,
+                            no_actionlint=True,
+                        )
+                    self.assertEqual(rep_code, 0, mut_name)
+                    self.assertEqual(pub_path.read_text(encoding="utf-8"), head_pub, mut_name)
 
 
 if __name__ == "__main__":
