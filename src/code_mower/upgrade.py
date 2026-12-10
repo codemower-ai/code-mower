@@ -2479,6 +2479,8 @@ def _verify_yaml_token_bindings_preserved(
     ex_yaml_tokens: tuple[dict[str, str], dict[str, dict[str, str]], dict[str, list[tuple[str, str, dict[str, str]]]]] | None,
     merged_text: str,
     rel_path: str,
+    *,
+    allowed_token_bindings: set[tuple[str, str]] | None = None,
 ) -> None:
     if ex_yaml_tokens is None:
         return
@@ -2492,12 +2494,29 @@ def _verify_yaml_token_bindings_preserved(
     if any(m_wf.get(var) != val for var, val in ex_wf.items()):
         raise UpgradeError(f"cannot cleanly preserve custom workflow-level token bindings in {rel_path}; review manually", config_valid=True)
     for jkey, jbinds in ex_jobs.items():
-        if any(m_jobs.get(jkey, {}).get(var) != val for var, val in jbinds.items()):
+        req_jbinds = (
+            jbinds
+            if allowed_token_bindings is None
+            else {var: val for var, val in jbinds.items() if (f"job:{jkey}", var) in allowed_token_bindings}
+        )
+        if any(m_jobs.get(jkey, {}).get(var) != val for var, val in req_jbinds.items()):
             raise UpgradeError(f"cannot cleanly preserve custom job-level token bindings in job {jkey!r} of {rel_path}; review manually", config_valid=True)
     for jkey, slist in ex_steps.items():
         m_slist = m_steps.get(jkey, [])
         used: set[int] = set()
         for ex_sid, ex_sname, ex_binds in slist:
+            step_label = ex_sid or ex_sname
+            req_binds = (
+                ex_binds
+                if allowed_token_bindings is None
+                else {
+                    var: val
+                    for var, val in ex_binds.items()
+                    if (f"job:{jkey}/step:{step_label}", var) in allowed_token_bindings
+                }
+            )
+            if not req_binds:
+                continue
             matched_idx: int | None = None
             for idx, (m_sid, m_sname, m_binds) in enumerate(m_slist):
                 if idx in used:
@@ -2507,7 +2526,7 @@ def _verify_yaml_token_bindings_preserved(
                     or (not ex_sid and bool(ex_sname) and ex_sname == m_sname)
                     or (not ex_sid and not ex_sname and not m_sid and not m_sname)
                 )
-                if same_step and all(m_binds.get(var) == val for var, val in ex_binds.items()):
+                if same_step and all(m_binds.get(var) == val for var, val in req_binds.items()):
                     matched_idx = idx
                     break
             if matched_idx is None:
@@ -2541,6 +2560,8 @@ def _preserve_job_step_token_bindings(
     rel_path: str,
     job_id: str,
     overrides: list[dict[str, str]] | None = None,
+    *,
+    allowed_token_bindings: set[tuple[str, str]] | None = None,
 ) -> list[tuple[int, int, list[str]]]:
     """Uniformly preserve per-step token bindings across GH_TOKEN, GITHUB_TOKEN, CODE_MOWER_GATE_AUTOMERGE_TOKEN, and DISPATCH_TOKEN."""
     ex_items: list[tuple[str, str, dict[str, str]]] = []
@@ -2612,13 +2633,17 @@ def _preserve_job_step_token_bindings(
             continue
         blk = list(gen_lines[s:e])
         step_label = sid or sname
+        step_scope = f"job:{job_id}/step:{step_label}"
+        step_modified = False
         for var, ex_v in ex_binds.items():
+            if allowed_token_bindings is not None and (step_scope, var) not in allowed_token_bindings:
+                continue
             if ex_v != gen_binds.get(var):
                 if overrides is not None:
                     overrides.append({
                         "path": rel_path,
                         "kind": "token_binding",
-                        "scope": f"job:{job_id}/step:{step_label}",
+                        "scope": step_scope,
                         "field": var,
                         "preserved": _sanitize_token_binding_for_report(ex_v),
                         "displaced": _sanitize_token_binding_for_report(gen_binds[var]),
@@ -2627,7 +2652,9 @@ def _preserve_job_step_token_bindings(
                     rf"""(?m)^(\s+(?:"{re.escape(var)}"|'{re.escape(var)}'|{re.escape(var)})\s*:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))"""
                 )
                 blk = [var_sub_re.sub(lambda m_b, expr=ex_v: f"{m_b.group(1)} {expr}", ln) for ln in blk]
-        rewrites.append((s, e, blk))
+                step_modified = True
+        if step_modified:
+            rewrites.append((s, e, blk))
     if len(matched_ex) != len(ex_items):
         raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
     return rewrites
@@ -2656,6 +2683,8 @@ def _preserve_job_header_token_bindings(
     gen_ambiguous: set[str],
     rel_path: str,
     overrides: list[dict[str, str]] | None = None,
+    *,
+    allowed_token_bindings: set[tuple[str, str]] | None = None,
 ) -> bool:
     changed = False
     for job_id, (ex_js, ex_je) in ex_bounds.items():
@@ -2671,6 +2700,8 @@ def _preserve_job_header_token_bindings(
         if ex_binds == gen_binds:
             continue
         for var, ex_val in ex_binds.items():
+            if allowed_token_bindings is not None and (f"job:{job_id}", var) not in allowed_token_bindings:
+                continue
             if var not in gen_binds:
                 raise UpgradeError(f"unmatched job-level {var} binding in job {job_id!r} of {rel_path}; review manually", config_valid=True)
             if ex_val != gen_binds[var]:
@@ -2710,6 +2741,9 @@ def _preserve_github_app_token_step(
     generated: str,
     rel_path: str,
     overrides: list[dict[str, str]] | None = None,
+    *,
+    allowed_token_bindings: set[tuple[str, str]] | None = None,
+    allowed_app_step_scopes: set[str] | None = None,
 ) -> tuple[str, bool]:
     if _has_flow_token_binding(existing):
         raise UpgradeError(f"cannot cleanly preserve flow-style token bindings in {rel_path}; review manually", config_valid=True)
@@ -2719,7 +2753,12 @@ def _preserve_github_app_token_step(
     has_yaml_tokens = bool(ex_yaml_tokens and any(ex_yaml_tokens))
     if not has_app and not has_token_bind:
         if has_yaml_tokens:
-            _verify_yaml_token_bindings_preserved(ex_yaml_tokens, generated, rel_path)
+            _verify_yaml_token_bindings_preserved(
+                ex_yaml_tokens,
+                generated,
+                rel_path,
+                allowed_token_bindings=allowed_token_bindings,
+            )
         _check_workflow_with_tokens(existing, generated, rel_path)
         return generated, False
     ex_lines = existing.splitlines()
@@ -2744,7 +2783,17 @@ def _preserve_github_app_token_step(
     changed = False
     if ex_jobs_count == 1 and gen_jobs_count == 1 and not ex_unparsed and not gen_unparsed:
         changed = _preserve_job_header_token_bindings(
-            ex_lines, gen_lines, ex_bounds, ex_jobs, gen_bounds, gen_jobs, ex_ambiguous, gen_ambiguous, rel_path, overrides=overrides
+            ex_lines,
+            gen_lines,
+            ex_bounds,
+            ex_jobs,
+            gen_bounds,
+            gen_jobs,
+            ex_ambiguous,
+            gen_ambiguous,
+            rel_path,
+            overrides=overrides,
+            allowed_token_bindings=allowed_token_bindings,
         )
         non_app_jobs = [jid for jid in ex_jobs if jid not in ex_token_jobs]
         for job_id in sorted(non_app_jobs, key=lambda j: gen_bounds[j][0] if j in gen_bounds else -1, reverse=True):
@@ -2753,7 +2802,15 @@ def _preserve_github_app_token_step(
                 continue
             if job_id in ex_ambiguous or job_id in gen_ambiguous or job_id not in gen_jobs:
                 raise UpgradeError(f"cannot preserve token bindings for missing or ambiguous job {job_id!r} in {rel_path}; review manually", config_valid=True)
-            rewrites = _preserve_job_step_token_bindings(ex_non_token, gen_jobs[job_id], gen_lines, rel_path, job_id, overrides=overrides)
+            rewrites = _preserve_job_step_token_bindings(
+                ex_non_token,
+                gen_jobs[job_id],
+                gen_lines,
+                rel_path,
+                job_id,
+                overrides=overrides,
+                allowed_token_bindings=allowed_token_bindings,
+            )
             if rewrites:
                 changed = True
                 for s, e, new_blk in sorted(rewrites, key=lambda item: item[0], reverse=True):
@@ -2763,7 +2820,12 @@ def _preserve_github_app_token_step(
 
     if not has_app:
         result = ("\n".join(gen_lines) + nl) if changed else generated
-        _verify_yaml_token_bindings_preserved(ex_yaml_tokens, result, rel_path)
+        _verify_yaml_token_bindings_preserved(
+            ex_yaml_tokens,
+            result,
+            rel_path,
+            allowed_token_bindings=allowed_token_bindings,
+        )
         _check_workflow_with_tokens(existing, result, rel_path)
         return (result, True) if changed else (generated, False)
 
@@ -2795,6 +2857,10 @@ def _preserve_github_app_token_step(
                 ex_w, ex_end, _ = _with_span(ex_blk)
                 if ex_w < 0 or ex_w + 1 >= ex_end or _step_id(ex_blk) != _step_id(gen_blk):
                     raise UpgradeError(f"cannot cleanly preserve GitHub App token step boundaries in {rel_path}; review manually", config_valid=True)
+                step_label = _step_id(gen_blk) or _step_name(gen_blk) or APP_TOKEN_ACTION
+                step_scope = f"job:{job_id}/step:{step_label}"
+                if allowed_app_step_scopes is not None and step_scope not in allowed_app_step_scopes:
+                    continue
                 gen_uses_ref = ""
                 for ln in gen_blk:
                     if m_uses := re.search(rf"\buses:\s*([^\s#]*{re.escape(APP_TOKEN_ACTION)}[^\s#]*)", ln):
@@ -2812,11 +2878,10 @@ def _preserve_github_app_token_step(
                         for ln in preserved_blk
                     ]
                 if overrides is not None and preserved_blk != gen_blk:
-                    step_label = _step_id(gen_blk) or _step_name(gen_blk) or APP_TOKEN_ACTION
                     overrides.append({
                         "path": rel_path,
                         "kind": "github_app_token_step",
-                        "scope": f"job:{job_id}/step:{step_label}",
+                        "scope": step_scope,
                         "field": "step",
                         "preserved": "custom_app_token_step",
                         "displaced": "template_app_token_step",
@@ -2824,13 +2889,16 @@ def _preserve_github_app_token_step(
                 replacements.append((s, e, preserved_blk))
             if len(ex_checks) == len(gen_checks):
                 for (ex_ind, ex_blk), (gen_ind, s, e) in zip(ex_checks, gen_checks, strict=True):
+                    step_label = _step_id(gen_lines[s:e]) or _step_name(gen_lines[s:e]) or "app-token-check"
+                    step_scope = f"job:{job_id}/step:{step_label}"
+                    if allowed_app_step_scopes is not None and step_scope not in allowed_app_step_scopes:
+                        continue
                     reind_chk = _reindent(ex_blk, gen_ind - ex_ind)
                     if overrides is not None and reind_chk != gen_lines[s:e]:
-                        step_label = _step_id(gen_lines[s:e]) or _step_name(gen_lines[s:e]) or "app-token-check"
                         overrides.append({
                             "path": rel_path,
                             "kind": "github_app_token_step",
-                            "scope": f"job:{job_id}/step:{step_label}",
+                            "scope": step_scope,
                             "field": "step",
                             "preserved": "custom_app_token_check_step",
                             "displaced": "template_app_token_check_step",
@@ -2839,7 +2907,17 @@ def _preserve_github_app_token_step(
             elif ex_checks:
                 raise UpgradeError(f"cannot cleanly preserve GitHub App token check step in {rel_path}; review manually", config_valid=True)
             gen_non_token = [sp for sp in gen_spans if not _is_app_token_step(gen_lines[sp[2]:sp[3]])]
-            replacements.extend(_preserve_job_step_token_bindings(ex_non_token, gen_non_token, gen_lines, rel_path, job_id, overrides=overrides))
+            replacements.extend(
+                _preserve_job_step_token_bindings(
+                    ex_non_token,
+                    gen_non_token,
+                    gen_lines,
+                    rel_path,
+                    job_id,
+                    overrides=overrides,
+                    allowed_token_bindings=allowed_token_bindings,
+                )
+            )
             for s, e, new_blk in sorted(replacements, key=lambda item: item[0], reverse=True):
                 gen_lines[s:e] = new_blk
             continue
@@ -2875,7 +2953,13 @@ def _preserve_github_app_token_step(
                 )
         ins = first_e if after_checkout else first_s
         injected: list[str] = []
-        for idx_b, (s_ind, blk) in enumerate(blocks):
+        selected_blocks = [
+            (s_ind, blk)
+            for s_ind, blk in blocks
+            if allowed_app_step_scopes is None
+            or f"job:{job_id}/step:{_step_id(blk) or _step_name(blk) or APP_TOKEN_ACTION}" in allowed_app_step_scopes
+        ]
+        for idx_b, (s_ind, blk) in enumerate(selected_blocks):
             if overrides is not None:
                 step_label = _step_id(blk) or _step_name(blk) or APP_TOKEN_ACTION
                 overrides.append({
@@ -2891,15 +2975,29 @@ def _preserve_github_app_token_step(
             elif idx_b > 0:
                 injected.append("")
             injected.extend(_reindent(blk, t_ind - s_ind))
-        if not after_checkout:
+        if selected_blocks and not after_checkout:
             injected.append("")
         post_spans = gen_spans[1:] if after_checkout else gen_spans
-        step_rewrites = _preserve_job_step_token_bindings(ex_non_token, post_spans, gen_lines, rel_path, job_id, overrides=overrides)
+        step_rewrites = _preserve_job_step_token_bindings(
+            ex_non_token,
+            post_spans,
+            gen_lines,
+            rel_path,
+            job_id,
+            overrides=overrides,
+            allowed_token_bindings=allowed_token_bindings,
+        )
         for s, e, new_blk in sorted(step_rewrites, key=lambda item: item[0], reverse=True):
             gen_lines[s:e] = new_blk
-        gen_lines[ins:ins] = injected
+        if injected:
+            gen_lines[ins:ins] = injected
     result = "\n".join(gen_lines) + nl
-    _verify_yaml_token_bindings_preserved(ex_yaml_tokens, result, rel_path)
+    _verify_yaml_token_bindings_preserved(
+        ex_yaml_tokens,
+        result,
+        rel_path,
+        allowed_token_bindings=allowed_token_bindings,
+    )
     _check_workflow_with_tokens(existing, result, rel_path)
     return result, True
 
@@ -3072,6 +3170,8 @@ def _preserve_workflow_permissions(
     generated: str,
     rel_path: str,
     overrides: list[dict[str, str]] | None = None,
+    *,
+    allowed_scopes: set[str] | None = None,
 ) -> tuple[str, bool]:
     ex_lines = existing.splitlines()
     gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
@@ -3103,7 +3203,7 @@ def _preserve_workflow_permissions(
         raise UpgradeError(f"cannot cleanly parse generated jobs mapping in {rel_path}; review manually", config_valid=True)
 
     edits: list[tuple[int, int, list[str]]] = []
-    if ex_top is not None:
+    if ex_top is not None and (allowed_scopes is None or "top-level" in allowed_scopes):
         ex_ind, ex_s, ex_e = ex_top
         ex_blk = ex_lines[ex_s:ex_e]
         ex_val = _parse_permissions_value(ex_blk, rel_path, "top-level")
@@ -3140,6 +3240,8 @@ def _preserve_workflow_permissions(
         if ex_jcnt != 1 or gen_jcnt != 1:
             raise UpgradeError(f"ambiguous jobs block while preserving job permissions in {rel_path}; review manually", config_valid=True)
         for job_id, (ex_ind, ex_s, ex_e) in ex_jperms.items():
+            if allowed_scopes is not None and f"job:{job_id}" not in allowed_scopes:
+                continue
             ex_blk = ex_lines[ex_s:ex_e]
             ex_val = _parse_permissions_value(ex_blk, rel_path, f"job {job_id!r}")
             if job_id in ex_ambig or job_id in gen_ambig or job_id not in gen_jbounds:
@@ -3801,6 +3903,19 @@ def _validate_existing_workflow_against_target(
             )
 
 
+def _override_scope_keys(
+    overrides: Sequence[Mapping[str, str]],
+) -> tuple[set[str], set[tuple[str, str]], set[str]]:
+    perm_scopes = {str(ov["scope"]) for ov in overrides if ov.get("kind") == "workflow_permissions"}
+    token_bindings = {
+        (str(ov["scope"]), str(ov["field"]))
+        for ov in overrides
+        if ov.get("kind") == "token_binding"
+    }
+    app_scopes = {str(ov["scope"]) for ov in overrides if ov.get("kind") == "github_app_token_step"}
+    return perm_scopes, token_bindings, app_scopes
+
+
 def _match_prior_workflow_baseline(
     existing: str,
     *,
@@ -3816,7 +3931,7 @@ def _match_prior_workflow_baseline(
     default_crons: Mapping[str, str],
     migrated_pin_vals: Mapping[str, str],
     pin: str | None,
-) -> tuple[str, bool, bool] | None:
+) -> tuple[str, list[dict[str, str]]] | None:
     tmpl_path = _resolve_workflow_template_path(source_root, pkg_root, entry)
     if tmpl_path is None:
         return None
@@ -3861,12 +3976,7 @@ def _match_prior_workflow_baseline(
             )
         except UpgradeError:
             continue
-        has_custom_perms = any(ov.get("kind") == "workflow_permissions" for ov in prior_overrides)
-        has_custom_tokens = any(
-            ov.get("kind") in {"github_app_token_step", "token_binding"}
-            for ov in prior_overrides
-        )
-        return prior_version, has_custom_perms, has_custom_tokens
+        return prior_version, prior_overrides
     return None
 
 
@@ -4026,8 +4136,9 @@ def run_upgrade(
                 head_exc = exc
 
             use_prior_recompute = False
-            prior_has_perms = False
-            prior_has_tokens = False
+            prior_perm_scopes: set[str] = set()
+            prior_token_bindings: set[tuple[str, str]] = set()
+            prior_app_scopes: set[str] = set()
             if head_exc is not None:
                 prior_match = _match_prior_workflow_baseline(
                     existing,
@@ -4046,7 +4157,8 @@ def run_upgrade(
                 )
                 if prior_match is None:
                     raise head_exc
-                _, prior_has_perms, prior_has_tokens = prior_match
+                _, prior_ov = prior_match
+                prior_perm_scopes, prior_token_bindings, prior_app_scopes = _override_scope_keys(prior_ov)
                 use_prior_recompute = True
             elif head_overrides:
                 prior_match = _match_prior_workflow_baseline(
@@ -4065,13 +4177,11 @@ def run_upgrade(
                     pin=pin,
                 )
                 if prior_match is not None:
-                    _, prior_has_perms, prior_has_tokens = prior_match
-                    head_has_perms = any(ov.get("kind") == "workflow_permissions" for ov in head_overrides)
-                    head_has_tokens = any(
-                        ov.get("kind") in {"github_app_token_step", "token_binding"}
-                        for ov in head_overrides
-                    )
-                    if (prior_has_perms, prior_has_tokens) != (head_has_perms, head_has_tokens):
+                    _, prior_ov = prior_match
+                    prior_keys = _override_scope_keys(prior_ov)
+                    head_keys = _override_scope_keys(head_overrides)
+                    if prior_keys != head_keys:
+                        prior_perm_scopes, prior_token_bindings, prior_app_scopes = prior_keys
                         use_prior_recompute = True
 
             if use_prior_recompute:
@@ -4079,19 +4189,22 @@ def run_upgrade(
                 final_overrides: list[dict[str, str]] = []
                 perm_ok = False
                 app_ok = False
-                if prior_has_perms:
+                if prior_perm_scopes:
                     rendered, perm_ok = _preserve_workflow_permissions(
                         existing,
                         rendered,
                         rel_path,
                         overrides=final_overrides,
+                        allowed_scopes=prior_perm_scopes,
                     )
-                if prior_has_tokens:
+                if prior_token_bindings or prior_app_scopes:
                     rendered, app_ok = _preserve_github_app_token_step(
                         existing,
                         rendered,
                         rel_path,
                         overrides=final_overrides,
+                        allowed_token_bindings=prior_token_bindings,
+                        allowed_app_step_scopes=prior_app_scopes,
                     )
                 preserved_overrides.extend(final_overrides)
             else:

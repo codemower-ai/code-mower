@@ -3064,6 +3064,40 @@ class UpgradeTests(unittest.TestCase):
                 self.assertTrue(
                     any(ov.get("kind") == "workflow_permissions" for ov in perm_res.get("preserved_overrides") or [])
                 )
+                pub_path.write_text(head_pub, encoding="utf-8")
+
+                # (2b) Upgrading a v1.6.2 code-mower-gate.yml with BOTH unchanged upstream
+                # GH_TOKEN: ${{ github.token }} AND a locally customized
+                # CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CUSTOM_MERGE_PAT }} preserves ONLY
+                # CUSTOM_MERGE_PAT while upgrading GH_TOKEN to the new App-token default.
+                self.assertIn("v1.6.2", gate_priors)
+                v162_gate = upgrade._render_workflow_template_text(
+                    init, gate_priors["v1.6.2"], entries[".github/workflows/code-mower-gate.yml"]
+                )
+                v162_gate_custom_merge = v162_gate.replace(
+                    "CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}",
+                    "CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CUSTOM_MERGE_PAT }}",
+                    1,
+                )
+                self.assertNotEqual(v162_gate_custom_merge, v162_gate)
+                gate_path.write_text(v162_gate_custom_merge, encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        tok_res, tok_code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    tok_res, tok_code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertEqual(tok_code, 0)
+                upgraded_gate = gate_path.read_text(encoding="utf-8")
+                self.assertIn("CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CUSTOM_MERGE_PAT }}", upgraded_gate)
+                self.assertEqual(
+                    upgraded_gate.count("GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}"),
+                    2,
+                )
+                self.assertNotIn("GH_TOKEN: ${{ github.token }}", upgraded_gate)
+                tok_ovs = [ov for ov in tok_res.get("preserved_overrides") or [] if ov.get("path") == ".github/workflows/code-mower-gate.yml"]
+                self.assertEqual(len(tok_ovs), 1, tok_ovs)
+                self.assertEqual(tok_ovs[0]["field"], "CODE_MOWER_GATE_AUTOMERGE_TOKEN")
+                gate_path.write_text(head_gate, encoding="utf-8")
 
                 # (3) Real local customizations inside a v1.6.2 workflow STILL fail closed unless
                 # --replace-workflows is passed.
