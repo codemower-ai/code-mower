@@ -246,6 +246,61 @@ class UpgradeTests(unittest.TestCase):
         with self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_github_app_token_step(ex_job2, gen_dup, ".github/workflows/multi.yml")
 
+        # (d) Mixed-token job: rewrites ONLY steps that used the App token and preserves
+        # steps intentionally keeping github.token; fails closed if a step cannot match.
+        gen_mixed = (
+            "name: Mixed\n"
+            "on: push\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - name: Post with app\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ github.token }}\n"
+            "        run: echo app\n"
+            "      - name: Read default\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ github.token }}\n"
+            "        run: echo default\n"
+        )
+        ex_mixed = (
+            "name: Mixed\n"
+            "on: push\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            + token_step
+            + "      - name: Post with app\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n"
+            "        run: echo app\n"
+            "      - name: Read default\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ github.token }}\n"
+            "        run: echo default\n"
+        )
+        merged_mixed, ok_mixed = upgrade._preserve_github_app_token_step(ex_mixed, gen_mixed, ".github/workflows/mixed.yml")
+        self.assertTrue(ok_mixed)
+        parsed_mixed = yaml.safe_load(merged_mixed)
+        self.assertEqual(parsed_mixed["jobs"]["deploy"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
+        self.assertEqual(parsed_mixed["jobs"]["deploy"]["steps"][3]["env"]["GH_TOKEN"], "${{ github.token }}")
+        merged_mixed_again, _ = upgrade._preserve_github_app_token_step(merged_mixed, gen_mixed, ".github/workflows/mixed.yml")
+        self.assertEqual(merged_mixed_again, merged_mixed)
+
+        # Unmatched renamed step in mixed-token job fails closed.
+        gen_mixed_renamed = gen_mixed.replace("name: Post with app", "name: Post renamed", 1)
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(ex_mixed, gen_mixed_renamed, ".github/workflows/mixed.yml")
+
+        # Unnamed step in mixed-token job fails closed.
+        gen_mixed_unnamed = gen_mixed.replace("      - name: Read default\n        env:", "      - env:", 1)
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(ex_mixed, gen_mixed_unnamed, ".github/workflows/mixed.yml")
+
     def test_standalone_repo_url_ssh_and_scp_preserved_and_invalid_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
@@ -366,6 +421,27 @@ class UpgradeTests(unittest.TestCase):
         with self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_workflow_permissions(ex_dup_top, gen_wf, ".github/workflows/perms.yml")
 
+        # Quoted YAML permissions keys ("permissions": / 'permissions':) are preserved verbatim.
+        ex_quoted = gen_wf.replace(
+            "permissions:\n  contents: read\n",
+            '"permissions":\n  contents: read\n  checks: write\n',
+            1,
+        ).replace(
+            "    permissions:\n      contents: read\n",
+            "    'permissions':\n      contents: write\n",
+            1,
+        )
+        merged_q, ok_q = upgrade._preserve_workflow_permissions(ex_quoted, gen_wf, ".github/workflows/perms.yml")
+        self.assertTrue(ok_q)
+        self.assertIn('"permissions":', merged_q)
+        self.assertIn("    'permissions':", merged_q)
+        parsed_q = yaml.safe_load(merged_q)
+        self.assertEqual(parsed_q["permissions"], {"contents": "read", "checks": "write"})
+        self.assertEqual(parsed_q["jobs"]["two"]["permissions"], {"contents": "write"})
+        merged_q_again, ok_q_again = upgrade._preserve_workflow_permissions(merged_q, gen_wf, ".github/workflows/perms.yml")
+        self.assertTrue(ok_q_again)
+        self.assertEqual(merged_q_again, merged_q)
+
     def test_custom_builder_lane_autodetected_and_lane_docs_preserved_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -411,6 +487,12 @@ class UpgradeTests(unittest.TestCase):
             rep_r, rep_c = upgrade.run_upgrade(repo=repo, profile="recommended", replace_docs=True, no_actionlint=True)
             self.assertEqual((rep_c, rep_r["summary"]["updated"]), (0, 1))
             self.assertNotIn("# local standing instructions", codex_doc.read_text(encoding="utf-8"))
+
+            # Strict precedence: dispatch-lanes.yml (codex only) is NOT unioned with stale docs/lanes/claude.md.
+            prec_repo = _make_repo(root, "prec", builders=("codex",))
+            (prec_repo / "docs/lanes/claude.md").write_text("# stale claude lane doc\n", encoding="utf-8")
+            pr, pc = upgrade.run_upgrade(repo=prec_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((pc, pr["builders"]), (0, ["codex"]))
 
     def test_profile_resolution_builders_precedence_and_placeholder_rejection(self) -> None:
         base_cfg = config.load_config(EXAMPLE_CONFIG)

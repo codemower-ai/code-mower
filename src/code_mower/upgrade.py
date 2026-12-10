@@ -42,7 +42,9 @@ APP_TOKEN_ACTION = "create-github-app-token"
 VALID_PERMISSION_LEVELS = frozenset({"read", "write", "none"})
 VALID_PERMISSION_SCALARS = frozenset({"read-all", "write-all"})
 PERMISSION_SCOPE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
-PERMISSIONS_KEY_RE = re.compile(r"^permissions\s*:(.*)$")
+PERMISSIONS_KEY_RE = re.compile(r"""^(?:permissions|"permissions"|'permissions')\s*:(.*)$""")
+TOKEN_BIND_RE = re.compile(r"(GH_TOKEN|GITHUB_TOKEN):\s*([^\n#]+)")
+GITHUB_TOKEN_ONLY_RE = re.compile(r"^\s*\$\{\{\s*github\.token\s*\}\}\s*$")
 
 
 class UpgradeError(RuntimeError):
@@ -180,6 +182,8 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
             if isinstance(wf.get("jobs"), Mapping):
                 env_maps.extend(j["env"] for j in wf["jobs"].values() if isinstance(j, Mapping) and isinstance(j.get("env"), Mapping))
             for env_map in env_maps:
+                if "CODE_MOWER_BUILDER_LANES_JSON" not in env_map:
+                    continue
                 raw_lanes = env_map.get("CODE_MOWER_BUILDER_LANES_JSON")
                 if isinstance(raw_lanes, str):
                     try:
@@ -194,6 +198,7 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
                     for item in parsed:
                         if isinstance(item, Mapping) and isinstance(item.get("lane"), str) and item["lane"].strip():
                             _add_lane(item["lane"])
+                    return tuple(dict.fromkeys(detected))
 
     docs_dir, lanes_dir = repo_root / "docs", repo_root / "docs" / "lanes"
     if not docs_dir.is_symlink() and not lanes_dir.is_symlink() and lanes_dir.is_dir():
@@ -384,6 +389,98 @@ def _step_id(lines: Sequence[str]) -> str:
     return m.group(1) if m else ""
 
 
+def _step_name(lines: Sequence[str]) -> str:
+    m = re.search(r"""^\s*(?:-\s+)?name:\s*(?:'([^']*)'|"([^"]*)"|([^#\n]+?))\s*(?:#.*)?$""", "\n".join(lines), re.M)
+    if not m:
+        return ""
+    if m.group(1) is not None:
+        return m.group(1)
+    if m.group(2) is not None:
+        return m.group(2)
+    return m.group(3).strip()
+
+
+def _select_mixed_token_spans(
+    ex_blks: Sequence[list[str]],
+    gen_spans: Sequence[tuple[int, int, int, int]],
+    gen_lines: Sequence[str],
+    app_id: str,
+    rel_path: str,
+    job_id: str,
+) -> list[tuple[int, int]] | None:
+    """Return exact (start, end) spans to rewrite in mixed-token jobs, or None to rewrite all."""
+    app_ref_re = re.compile(rf"steps\.{re.escape(app_id)}\.outputs\.token\b")
+    ex_classified: list[tuple[str, str, bool]] = []
+    has_app, has_gh_only = False, False
+    for blk in ex_blks:
+        matches = list(TOKEN_BIND_RE.finditer("\n".join(blk)))
+        if not matches:
+            continue
+        uses_app = any(app_ref_re.search(m.group(2)) for m in matches)
+        uses_gh_only = any(GITHUB_TOKEN_ONLY_RE.fullmatch(m.group(2).strip()) for m in matches)
+        if uses_app and uses_gh_only:
+            raise UpgradeError(f"cannot cleanly preserve mixed GH_TOKEN/GITHUB_TOKEN bindings in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if uses_app or uses_gh_only:
+            has_app = has_app or uses_app
+            has_gh_only = has_gh_only or uses_gh_only
+            ex_classified.append((_step_id(blk), _step_name(blk), uses_app))
+    if not (has_app and has_gh_only):
+        return None
+
+    ex_by_id: dict[str, tuple[int, bool]] = {}
+    ex_by_name: dict[str, tuple[int, str, bool]] = {}
+    dup_names: set[str] = set()
+    ex_app_indices: set[int] = set()
+    for idx_ex, (sid, sname, uses_app) in enumerate(ex_classified):
+        if not sid and not sname:
+            raise UpgradeError(f"cannot unambiguously match mixed-token steps in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if sid:
+            if sid in ex_by_id:
+                raise UpgradeError(f"ambiguous duplicate step id {sid!r} in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            ex_by_id[sid] = (idx_ex, uses_app)
+        if sname:
+            if sname in ex_by_name:
+                dup_names.add(sname)
+            else:
+                ex_by_name[sname] = (idx_ex, sid, uses_app)
+        if uses_app:
+            ex_app_indices.add(idx_ex)
+
+    rewrite_spans: list[tuple[int, int]] = []
+    matched_ex_indices: set[int] = set()
+    seen_gen_ids: set[str] = set()
+    seen_gen_names: set[str] = set()
+    for _, _, s, e in gen_spans:
+        blk = gen_lines[s:e]
+        if not TOKEN_BIND_RE.search("\n".join(blk)):
+            continue
+        sid, sname = _step_id(blk), _step_name(blk)
+        if not sid and not sname:
+            raise UpgradeError(f"cannot unambiguously match mixed-token step in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if sid and sid in seen_gen_ids:
+            raise UpgradeError(f"ambiguous duplicate step id {sid!r} in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if sid:
+            seen_gen_ids.add(sid)
+        if not sid:
+            if sname in seen_gen_names:
+                raise UpgradeError(f"ambiguous duplicate step name {sname!r} in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            seen_gen_names.add(sname)
+        if sid and sid in ex_by_id:
+            idx_ex, use_app = ex_by_id[sid]
+        elif sname and sname in ex_by_name and sname not in dup_names and (not sid or not ex_by_name[sname][1]):
+            idx_ex, _, use_app = ex_by_name[sname]
+        else:
+            raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if idx_ex in matched_ex_indices:
+            raise UpgradeError(f"ambiguous step match in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        matched_ex_indices.add(idx_ex)
+        if use_app:
+            rewrite_spans.append((s, e))
+    if not ex_app_indices.issubset(matched_ex_indices):
+        raise UpgradeError(f"unmatched App-token step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+    return rewrite_spans
+
+
 def _is_app_token_step(lines: Sequence[str]) -> bool:
     text = "\n".join(lines)
     return _step_id(lines) == "app-token-check" or any(m in text for m in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION))
@@ -459,11 +556,18 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
             injected.extend(_reindent(blk, t_ind - s_ind))
         if not after_checkout:
             injected.append("")
-        gen_lines[ins:ins] = injected
-        steps_end = gen_spans[-1][3] + len(injected)
+        post_spans = gen_spans[1:] if after_checkout else gen_spans
+        mixed_spans: list[tuple[int, int]] | None = None
         if app_id:
-            for i in range(ins + len(injected), steps_end):
-                gen_lines[i] = re.sub(r"(GH_TOKEN|GITHUB_TOKEN):\s*\$\{\{\s*github\.token\s*\}\}", rf"\1: ${{{{ steps.{app_id}.outputs.token || github.token }}}}", gen_lines[i])
+            ex_non_token = [ex_lines[s:e] for _, _, s, e in ex_jobs[job_id] if not _is_app_token_step(ex_lines[s:e])]
+            mixed_spans = _select_mixed_token_spans(ex_non_token, post_spans, gen_lines, app_id, rel_path, job_id)
+        gen_lines[ins:ins] = injected
+        shift = len(injected)
+        if app_id:
+            target_ranges = [(s + shift, e + shift) for s, e in mixed_spans] if mixed_spans is not None else [(ins + shift, gen_spans[-1][3] + shift)]
+            for r_start, r_end in target_ranges:
+                for i in range(r_start, r_end):
+                    gen_lines[i] = re.sub(r"(GH_TOKEN|GITHUB_TOKEN):\s*\$\{\{\s*github\.token\s*\}\}", rf"\1: ${{{{ steps.{app_id}.outputs.token || github.token }}}}", gen_lines[i])
     return "\n".join(gen_lines) + nl, True
 
 
