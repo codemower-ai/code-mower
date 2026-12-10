@@ -790,6 +790,15 @@ class AgentRulesTests(unittest.TestCase):
                 'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_LOGIN: "custom-owner-login"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
                 'name: Code Mower gate\nenv:\n  CODE_MOWER_CONTEXT_REQUIRED: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
                 'name: Code Mower gate\nenv:\n  CODE_MOWER_CUSTOM_FLAG: "1"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - id: app-token\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+                "      - name: Eval\n        env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token }}\n        run: echo code-mower/gate\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Eval\n        if: vars.ENABLE_MERGE == 'true'\n        run: gh pr merge 1 --auto\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Checkout\n        if: github.ref == 'refs/heads/main'\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "      - run: echo code-mower/gate\n",
             ):
                 (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_std_extra, encoding="utf-8")
                 with self.subTest(bad_std_extra=bad_std_extra[:70]), self.assertRaises(ConfigError):

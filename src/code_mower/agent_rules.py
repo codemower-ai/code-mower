@@ -122,6 +122,11 @@ _STD_GATE_JOB_IF_PREFIX = (
     "contains(vars.CODE_MOWER_DECISION_AUTHORITIES || '', github.event.comment.user.login) || contains(',"
 )
 _STD_GATE_JOB_IF_SUFFIX = ",', format(',{0},', github.event.comment.user.login)))))))"
+_STD_CLEAR_OVERRIDE_STEP_IF = (
+    "github.event_name == 'pull_request_target' && "
+    "github.event.action == 'synchronize' && "
+    "env.CODE_MOWER_GATE_OVERRIDE_LABEL != ''"
+)
 _SINGLE_QUOTED_LITERAL_RE = re.compile(r"^(?:'(?:''|[^'])*'|\"[^\"\\]*\")\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SEMVER_TAG_RE = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
@@ -890,7 +895,6 @@ def _is_standard_gh_token_expr(raw: Any, app_step_ids: set[str]) -> bool:
             (
                 f"${{{{ steps.{sid}.outputs.token || github.token }}}}",
                 f"${{{{ steps.{sid}.outputs.token || secrets.GITHUB_TOKEN }}}}",
-                f"${{{{ steps.{sid}.outputs.token }}}}",
             )
         )
     return norm in allowed
@@ -1002,6 +1006,27 @@ def _is_standard_standalone_gate_step(step: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_standard_standalone_step_if(step: Mapping[str, Any]) -> bool:
+    if _is_standalone_app_token_step(step):
+        return True
+    raw_if = step.get("if")
+    if raw_if is None or raw_if is True:
+        return True
+    if not isinstance(raw_if, str):
+        return False
+    norm = " ".join(raw_if.split())
+    if norm.startswith("${{") and norm.endswith("}}"):
+        norm = norm[3:-2].strip()
+    if not norm or norm.lower() == "true":
+        return True
+    run_text = str(step.get("run") or "")
+    if (
+        "CODE_MOWER_GATE_OVERRIDE_LABEL" in run_text or "CODE_MOWER_GATE_OVERRIDE_CLEAR_FAILED" in run_text
+    ) and norm == _STD_CLEAR_OVERRIDE_STEP_IF:
+        return True
+    return False
+
+
 def _validate_standalone_app_token_with(with_map: Mapping[str, Any]) -> None:
     extra_keys = set(with_map) - {"app-id", "private-key", *_STANDARD_APP_TOKEN_PERMISSIONS}
     if extra_keys:
@@ -1101,6 +1126,11 @@ def existing_gate_secret_mappings(
                 step_label = str(step.get("name") or step.get("uses") or step.get("id") or "custom step")
                 raise ValueError(
                     f"existing standalone gate contains custom step ({step_label!r}) that cannot be preserved in a thin caller; reconcile manually"
+                )
+            if not _is_standard_standalone_step_if(step):
+                step_label = str(step.get("name") or step.get("uses") or step.get("id") or "gate step")
+                raise ValueError(
+                    f"existing standalone gate step ({step_label!r}) uses a custom if: condition that cannot be preserved in a thin caller; reconcile manually"
                 )
             if _is_standalone_app_token_step(step):
                 with_map = step["with"]
@@ -1450,6 +1480,11 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool | str
                         or "code-mower/gate" in run_text
                         or "gh pr merge" in run_text
                     ):
+                        if not _is_standard_standalone_step_if(step):
+                            step_label = str(step.get("name") or step.get("id") or "gate step")
+                            raise ValueError(
+                                f"existing standalone gate step ({step_label!r}) uses a custom if: condition that cannot be preserved in a thin caller; reconcile manually"
+                            )
                         step_val = _parse_auto_merge_env(step.get("env"))
                         gate_step_vals.append(
                             step_val if step_val is not None else (True if inherited is None else inherited)
