@@ -362,6 +362,8 @@ class AgentRulesTests(unittest.TestCase):
                 f"elif ep.endswith('/pulls') and 'head=owner:feat/x' in args: print(json.dumps([{{'number':42}}]))\n"
                 f"elif '/labels' in ep: print(json.dumps([[{{'name':n}} for n in lbls]]))\n"
                 f"elif '/timeline' in ep:\n"
+                f"  if os.environ.get('MOCK_TIMELINE_FAIL') == '1': sys.exit(1)\n"
+                f"  if os.environ.get('MOCK_TIMELINE_FAIL') == 'malformed': print('{{not-json'); sys.exit(0)\n"
                 f"  mode = os.environ.get('MOCK_OVERRIDE', '')\n"
                 f"  if os.environ.get('MOCK_HISTORY_REWRITE'): print(json.dumps([[{{'event':'head_ref_force_pushed','commit_id':{sha!r},'created_at':'2026-01-01T00:02:00Z'}}]]))\n"
                 f"  elif mode == 'owner': print(json.dumps([[{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:00:00Z'}},{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}}]]))\n"
@@ -501,6 +503,20 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(eval_fail.returncode, 0, eval_fail.stderr)
             self.assertIn("state=failure", posted.read_text(encoding="utf-8"))
             self.assertIn("--disable-auto", merges.read_text(encoding="utf-8"))
+            # 11b) Timeline API failure or malformed JSON fails closed (publishes failure, revokes auto-merge, exits non-zero)
+            for tl_mode in ("1", "malformed"):
+                merges.unlink(missing_ok=True)
+                posted.unlink(missing_ok=True)
+                tl_fail = subprocess.run(
+                    [sys.executable, "-c", py_src],
+                    env={**base_env, "MOCK_TIMELINE_FAIL": tl_mode, "MOCK_AUTOMERGE": "1"},
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(tl_fail.returncode, 1, msg=tl_mode)
+                self.assertIn("state=failure", posted.read_text(encoding="utf-8"), msg=tl_mode)
+                self.assertIn("--disable-auto", merges.read_text(encoding="utf-8"), msg=tl_mode)
             # 12) enable_auto_merge=false publishes gate status without invoking gh pr merge (--auto or --disable-auto)
             merges.unlink(missing_ok=True)
             no_am = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "CODE_MOWER_GATE_ENABLE_AUTO_MERGE": "false", "MOCK_LABELS": "claude-audit-done,code-mower:auto-merge", "MOCK_AUTOMERGE": "1"}, text=True, capture_output=True, check=False)

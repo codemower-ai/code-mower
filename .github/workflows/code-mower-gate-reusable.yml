@@ -202,7 +202,9 @@ jobs:
               post_status(head_sha, state, desc); raise SystemExit(code)
 
           def live_label_names(pr_num):
-              return {str(i.get("name") or "") for i in lib.flatten_paginated_items(gh_json(f"repos/{repo}/issues/{pr_num}/labels?per_page=100", paginate=True)) if isinstance(i, dict)}
+              raw_lbls = gh_json(f"repos/{repo}/issues/{pr_num}/labels?per_page=100", paginate=True)
+              if not isinstance(raw_lbls, list): raise ValueError("malformed PR labels response")
+              return {str(i.get("name") or "") for i in lib.flatten_paginated_items(raw_lbls) if isinstance(i, dict)}
 
           raw_pr = (os.environ.get("INPUT_PR_NUMBER") or os.environ.get("EVENT_PR_NUMBER") or "").strip()
           run_sha = os.environ.get("WORKFLOW_RUN_HEAD_SHA", "").strip()
@@ -287,8 +289,11 @@ jobs:
               _, lineage = lib.lineage_decision(target, exclusion, lib.lineage_core.Authorities(authorities), lib.lineage_core.History.from_pages([comments]), author=obs_author, labels=obs_labels, commit_messages=commit_msgs)
           except Exception as exc: publish(head_sha, "failure", f"Code Mower gate evaluation error: {exc}")
 
-          try: events = lib.flatten_paginated_items(gh_json(f"repos/{repo}/issues/{pr_num}/timeline?per_page=100", paginate=True))
-          except Exception: events = []
+          try:
+              raw_events = gh_json(f"repos/{repo}/issues/{pr_num}/timeline?per_page=100", paginate=True)
+              if not isinstance(raw_events, list): raise ValueError("malformed PR timeline response")
+              events = lib.flatten_paginated_items(raw_events)
+          except Exception as exc: publish(head_sha, "failure", f"Code Mower gate timeline error: {exc}", code=1)
           tokens = (lib.GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")),)
           cache = lib.GitHubActionsAttestationCache(repo=repo, tokens=tokens)
           def trusted_author(lane, author, body, cid, expected_head_sha=None):
@@ -341,7 +346,8 @@ jobs:
                                   if rid:
                                       try:
                                           jp = json.loads(gh_raw(f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100").decode("utf-8"))
-                                          jobs = [j for j in (jp.get("jobs") or []) if isinstance(j, dict)] if isinstance(jp, dict) else []
+                                          if not isinstance(jp, dict) or not isinstance(jp.get("jobs"), list): raise ValueError("malformed run jobs response")
+                                          jobs = [j for j in jp["jobs"] if isinstance(j, dict)]
                                       except Exception: j_fail = True
                                   audit_runs.append({"run": run, "jobs": jobs, "jobs_fetch_failed": j_fail})
                               total_count = pl.get("total_count")
