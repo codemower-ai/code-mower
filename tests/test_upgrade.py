@@ -3526,6 +3526,82 @@ class UpgradeTests(unittest.TestCase):
                         upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
                 self.assertIn("CUSTOM_NON_BUILDER_ENV", str(nb_ctx.exception))
 
+    def test_obsolete_stale_label_workflow_detected_when_profile_excludes_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config.load_config(EXAMPLE_CONFIG)
+            cfg["profiles"]["claude_only"] = {
+                "description": "Claude audit only",
+                "lanes": ["claude_audit"],
+            }
+            cfg["lanes"]["codex"]["review_hygiene"]["workflow"] = ".github/workflows/codex-clear-stale.yml"
+            # Also verify a custom-named review_hygiene.workflow on an inactive lane is discovered
+            # from config, while an unrelated user *-clear-stale.yml without Code Mower markers is ignored.
+            extra_lane = copy.deepcopy(cfg["lanes"]["codex"])
+            extra_lane["labels"] = {
+                "needs": "retired-extra-audit",
+                "done": "retired-extra-audited",
+                "blocked": "retired-extra-blocked",
+            }
+            extra_lane["review_hygiene"]["workflow"] = ".github/workflows/custom-stale-sweep.yml"
+            cfg["lanes"]["retired_extra"] = extra_lane
+
+            rec_repo = _make_repo(Path(tmp), "obs_stale_src", profile_id="recommended", cfg_override=cfg)
+            repo = _make_repo(Path(tmp), "obs_stale_profile", profile_id="claude_only", cfg_override=cfg)
+            codex_stale = repo / ".github/workflows/codex-clear-stale.yml"
+            codex_labeler = repo / ".github/workflows/codex-audit-labeler.yml"
+            shutil.copy2(rec_repo / ".github/workflows/codex-clear-stale.yml", codex_stale)
+            shutil.copy2(rec_repo / ".github/workflows/codex-audit-labeler.yml", codex_labeler)
+
+            custom_stale = repo / ".github/workflows/custom-stale-sweep.yml"
+            custom_stale.write_text(codex_stale.read_text(encoding="utf-8"), encoding="utf-8")
+            user_stale = repo / ".github/workflows/my-clear-stale.yml"
+            user_stale.write_text(
+                "name: User Clear Stale\non: workflow_dispatch\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+
+            sw_res, sw_code = upgrade.run_upgrade(
+                repo=repo,
+                profile="claude_only",
+                no_actionlint=True,
+            )
+            self.assertEqual(sw_code, 0)
+            expected_obsolete = [
+                ".github/workflows/codex-audit-labeler.yml",
+                ".github/workflows/codex-clear-stale.yml",
+                ".github/workflows/custom-stale-sweep.yml",
+            ]
+            self.assertEqual(sw_res["obsolete_managed_workflows"], expected_obsolete)
+            # Never auto-deleted.
+            self.assertTrue(codex_stale.is_file())
+            self.assertTrue(codex_labeler.is_file())
+            self.assertTrue(custom_stale.is_file())
+            self.assertTrue(user_stale.is_file())
+
+            chk_res, chk_code = upgrade.run_upgrade(
+                repo=repo,
+                profile="claude_only",
+                check=True,
+                no_actionlint=True,
+            )
+            self.assertEqual(
+                (chk_code, chk_res["status"], chk_res["obsolete_managed_workflows"]),
+                (upgrade.EXIT_DRIFT, "drift", expected_obsolete),
+            )
+
+            for p in (codex_stale, codex_labeler, custom_stale):
+                p.unlink()
+            clean_res, clean_code = upgrade.run_upgrade(
+                repo=repo,
+                profile="claude_only",
+                check=True,
+                no_actionlint=True,
+            )
+            self.assertEqual(
+                (clean_code, clean_res["status"], clean_res["obsolete_managed_workflows"]),
+                (0, "ok", []),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

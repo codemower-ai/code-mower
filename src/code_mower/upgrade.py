@@ -107,7 +107,9 @@ STEP_USES_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"uses"|'uses'|uses)\s*:\s*(.+)
 FLOW_STEP_USES_RE = re.compile(r"""\{[^}\n]*(?:["']?uses["']?)\s*:\s*([^,}]+)""")
 JOB_USES_KEY_RE = re.compile(r"""^(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
 STEP_WITH_KEY_RE = re.compile(r"""^(?:-\s+)?(?:"with"|'with'|with)\s*:(.*)$""")
-KNOWN_LANE_WORKFLOW_STEM_RE = re.compile(r"^[a-z0-9][a-z0-9-]*-(?:audit|reviewer)(?:-(?:labeler|bridge))?$")
+KNOWN_LANE_WORKFLOW_STEM_RE = re.compile(
+    r"^[a-z0-9][a-z0-9-]*(?:-(?:audit|reviewer)(?:-(?:labeler|bridge))?|-clear-stale)$"
+)
 STEP_DEP_REF_RE = re.compile(r"\bsteps\.([A-Za-z0-9_-]+)\.(?:outputs|outcome|conclusion)\b")
 CODE_MOWER_WORKFLOW_MARKERS = (
     "code-mower",
@@ -3594,11 +3596,27 @@ def _detect_obsolete_managed_workflows(
         for p in extra_paths or ():
             if isinstance(p, str) and _is_github_workflow_path(p):
                 known_stems.add(Path(p).stem)
+    def _collect_cfg_workflow_stems(node: Any) -> None:
+        if isinstance(node, str):
+            cand = node.strip()
+            if _is_github_workflow_path(cand):
+                known_stems.add(Path(cand).stem)
+        elif isinstance(node, Mapping):
+            for val in node.values():
+                _collect_cfg_workflow_stems(val)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _collect_cfg_workflow_stems(item)
+
+    _collect_cfg_workflow_stems(loaded_cfg)
     if isinstance(loaded_cfg.get("lanes"), Mapping):
         for lane_id in loaded_cfg["lanes"]:
             stem = str(lane_id).strip().replace("_", "-")
             if stem:
-                known_stems.update({stem, f"{stem}-labeler", f"{stem}-bridge"})
+                known_stems.update({stem, f"{stem}-labeler", f"{stem}-bridge", f"{stem}-clear-stale"})
+                for suffix in ("-audit", "-reviewer"):
+                    if stem.endswith(suffix) and len(stem) > len(suffix):
+                        known_stems.add(f"{stem[: -len(suffix)]}-clear-stale")
     def _has_cm_evidence(wf_path: Path) -> bool:
         try:
             body = wf_path.read_text(encoding="utf-8")
