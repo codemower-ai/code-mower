@@ -333,6 +333,47 @@ class UpgradeTests(unittest.TestCase):
         merged_aux_again, _ = upgrade._preserve_github_app_token_step(merged_aux, gen_aux, ".github/workflows/aux.yml")
         self.assertEqual(merged_aux_again, merged_aux)
 
+        # Newly introduced generated step with token bindings keeps its template default while
+        # existing steps preserve their custom bindings.
+        gen_with_new = gen_aux + (
+            "      - name: New audit step\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ github.token }}\n"
+            "        run: echo new\n"
+        )
+        merged_new, ok_new = upgrade._preserve_github_app_token_step(ex_aux, gen_with_new, ".github/workflows/aux.yml")
+        self.assertTrue(ok_new)
+        parsed_new = yaml.safe_load(merged_new)
+        self.assertEqual(parsed_new["jobs"]["deploy"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token }}")
+        self.assertEqual(parsed_new["jobs"]["deploy"]["steps"][3]["env"]["GH_TOKEN"], "${{ github.token }}")
+
+        # Custom workflow-level (top-level `env:`) token bindings fail closed for manual review.
+        ex_top_env = (
+            "name: TopEnv\n"
+            "on: push\n"
+            "env:\n"
+            "  GH_TOKEN: ${{ secrets.CUSTOM_TOP_TOKEN }}\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - name: Publish\n"
+            "        run: echo ok\n"
+        )
+        gen_top_env = (
+            "name: TopEnv\n"
+            "on: push\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - name: Publish\n"
+            "        run: echo ok\n"
+        )
+        with self.assertRaises(upgrade.UpgradeError) as top_ctx:
+            upgrade._preserve_github_app_token_step(ex_top_env, gen_top_env, ".github/workflows/top.yml")
+        self.assertIn("workflow-level", str(top_ctx.exception))
+
         # (b) Custom App token in an unmatched job fails closed rather than relocating credentials.
         ex_unmatched = (
             "name: Multi\n"
@@ -1154,6 +1195,14 @@ class UpgradeTests(unittest.TestCase):
             os.symlink(out_dir, r2 / ".github/workflows")
             with self.assertRaises(upgrade.UpgradeError):
                 upgrade.run_upgrade(repo=r2, profile="recommended", no_actionlint=True)
+
+            # Non-directory parent component (regular file occupying `.github/workflows`) fails during planning.
+            r2_file = _make_repo(root, "r2_file")
+            shutil.rmtree(r2_file / ".github/workflows")
+            (r2_file / ".github/workflows").write_text("not a dir\n", encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as pdir_ctx:
+                upgrade.run_upgrade(repo=r2_file, profile="recommended", dry_run=True, no_actionlint=True)
+            self.assertIn("not a directory", str(pdir_ctx.exception))
 
             r3 = _make_repo(root, "r3")
             for bad_pin in ("../bad", "v1.0; rm -rf /", "<pin-a-reviewed-code-mower-commit-or-tag>", "v1.0\n", "a//b", "v1/"):

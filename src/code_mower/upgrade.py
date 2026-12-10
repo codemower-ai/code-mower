@@ -198,10 +198,12 @@ def _validate_managed_path(repo_root: Path, rel_path: str) -> Path:
             or path_obj.is_absolute() or not path_obj.parts or any(p in {"", ".", ".."} for p in path_obj.parts)):
         raise UpgradeError(f"unsafe managed path: {rel_path!r}")
     cur = repo_root
-    for part in path_obj.parts:
+    for idx_part, part in enumerate(path_obj.parts):
         cur = cur / part
         if cur.is_symlink():
             raise UpgradeError(f"refusing symlink at managed path: {rel_path}")
+        if idx_part < len(path_obj.parts) - 1 and cur.exists() and not cur.is_dir():
+            raise UpgradeError(f"managed path parent is not a directory: {rel_path}")
     if cur.exists() and cur.is_dir():
         raise UpgradeError(f"managed path is a directory, expected file: {rel_path}")
     try:
@@ -711,7 +713,7 @@ def _preserve_job_step_token_bindings(
         elif sname and sname in ex_by_name and sname not in dup_names and (not sid or not ex_by_name[sname][1]):
             idx_ex, _, ex_binds = ex_by_name[sname]
         else:
-            raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            continue
         if idx_ex in matched_ex:
             raise UpgradeError(f"ambiguous step match in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         matched_ex.add(idx_ex)
@@ -778,6 +780,12 @@ def _preserve_job_header_token_bindings(
     return changed
 
 
+def _workflow_level_token_bindings(lines: Sequence[str], job_bounds: Mapping[str, tuple[int, int]]) -> dict[str, str]:
+    covered = {i for js, je in job_bounds.values() for i in range(js, je)}
+    outside = "\n".join(ln for i, ln in enumerate(lines) if i not in covered)
+    return {m.group(1): m.group(2).strip() for m in ALL_TOKEN_BIND_RE.finditer(outside)}
+
+
 def _is_app_token_step(lines: Sequence[str]) -> bool:
     text = "\n".join(lines)
     return _step_id(lines) == "app-token-check" or any(m in text for m in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION))
@@ -798,6 +806,14 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
             ex_token_jobs[job_id] = matched
     if has_app and (ex_jobs_count != 1 or gen_jobs_count != 1 or ex_unparsed or gen_unparsed or not ex_token_jobs):
         raise UpgradeError(f"cannot cleanly preserve custom GitHub App token config in {rel_path}; review manually", config_valid=True)
+
+    ex_top_tokens = _workflow_level_token_bindings(ex_lines, ex_bounds)
+    gen_top_tokens = _workflow_level_token_bindings(gen_lines, gen_bounds)
+    if ex_top_tokens and ex_top_tokens != gen_top_tokens:
+        raise UpgradeError(
+            f"cannot cleanly preserve custom workflow-level token binding(s) ({', '.join(sorted(ex_top_tokens))}) in {rel_path}; review manually",
+            config_valid=True,
+        )
 
     changed = False
     if ex_jobs_count == 1 and gen_jobs_count == 1 and not ex_unparsed and not gen_unparsed:
