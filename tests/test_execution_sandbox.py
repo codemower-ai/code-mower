@@ -260,14 +260,14 @@ class ExecutionSandboxTests(unittest.TestCase):
                 ("user-owned stdlib file", _stat_with_base(site_mode=0o644, site_uid=1000), "base python stdlib owned by current user"),
             ):
                 with self.subTest(case=sub_label):
-                    with mock.patch.object(execution_sandbox, "_stat_result", stat_fn), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as copied_mock:
+                    with mock.patch.object(execution_sandbox, "_stat_result", stat_fn), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as copied_mock:
                         copied_report = verify_readonly_sandbox(copied_venv)
                     copied_mock.assert_not_called()
                     self.assertFalse(copied_report.healthy or copied_report.readonly_permissions_ok)
                     self.assertTrue(any(expected_issue in issue for issue in copied_report.issues), copied_report.issues)
 
             ok_probe = subprocess.CompletedProcess(["python"], 0, stdout=json.dumps({"version": [3, 12, 10], "pytest": True, "unittest": True}), stderr="")
-            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base()), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
+            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base()), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
                 copied_ok = verify_readonly_sandbox(copied_venv)
             self.assertTrue(copied_ok.healthy and copied_ok.readonly_permissions_ok, copied_ok.issues)
 
