@@ -1019,6 +1019,22 @@ class UpgradeTests(unittest.TestCase):
                         upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             wf_a.write_text(wf_a_clean, encoding="utf-8")
 
+            # Shell-level standalone assignments inside `run:` blocks (e.g. export
+            # CODE_MOWER_STANDALONE_REPO_URL=..., CODE_MOWER_STANDALONE_SOURCE_DIR=...,
+            # CODE_MOWER_STANDALONE_VENV=...) in managed workflows fail closed.
+            for shell_line, shell_key in (
+                ('          export CODE_MOWER_STANDALONE_REPO_URL="https://github.com/custom/code-mower.git"\n', "CODE_MOWER_STANDALONE_REPO_URL"),
+                ('          CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/shell-src"\n', "CODE_MOWER_STANDALONE_SOURCE_DIR"),
+                ('          env CODE_MOWER_STANDALONE_VENV="/opt/shell-venv" echo ok\n', "CODE_MOWER_STANDALONE_VENV"),
+            ):
+                wf_a_shell = wf_a_clean.replace("        run: |\n", f"        run: |\n{shell_line}", 1)
+                self.assertNotEqual(wf_a_shell, wf_a_clean)
+                wf_a.write_text(wf_a_shell, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=shell_key) as sh_sa_ctx:
+                    upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn(shell_key, str(sh_sa_ctx.exception))
+            wf_a.write_text(wf_a_clean, encoding="utf-8")
+
             # Shell `export KEY=value` syntax and non-STANDALONE_* settings (e.g.
             # CODE_MOWER_BOOTSTRAP_PYTHON) in tools/code_mower_standalone_pin.env emit plain
             # `KEY="value"` assignments PLUS separate `export KEY` lines; arbitrary shell statements
@@ -1764,6 +1780,26 @@ class UpgradeTests(unittest.TestCase):
             self.assertNotIn(lit_secret, lint_json_buf.getvalue())
             self.assertNotIn(fake_prefixed, lint_json_buf.getvalue())
             self.assertIn("[REDACTED_LITERAL]", lint_json_buf.getvalue())
+
+            # Malformed existing workflow YAML containing a literal credential must NOT leak
+            # the raw source snippet or secret into UpgradeError or CLI JSON/stderr output.
+            bad_yaml_wf = (
+                "name: Broken\n"
+                "on: push\n"
+                "jobs:\n"
+                "  run:\n"
+                "    env:\n"
+                f"      GH_TOKEN: {lit_secret} : [unclosed\n"
+            )
+            lit_notify.write_text(bad_yaml_wf, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as bad_yaml_ctx:
+                upgrade.run_upgrade(repo=lit_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertNotIn(lit_secret, str(bad_yaml_ctx.exception))
+            self.assertIn("line", str(bad_yaml_ctx.exception))
+            bad_yaml_json = io.StringIO()
+            with redirect_stdout(bad_yaml_json):
+                self.assertEqual(cli.main(["upgrade", "--repo", str(lit_repo), "--profile", "recommended", "--check", "--json", "--no-actionlint"]), 2)
+            self.assertNotIn(lit_secret, bad_yaml_json.getvalue())
 
             # (c) Partial-apply failure names all already-updated paths in UpgradeError.
             part_repo = _make_repo(root, "partial")

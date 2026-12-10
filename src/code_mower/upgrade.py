@@ -91,6 +91,9 @@ GHA_VAR_REF_RE = re.compile(r"\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b")
 KNOWN_TOKEN_PREFIX_RE = re.compile(r"\b(?:github_pat|gh[pousr])_[A-Za-z0-9_]+\b")
 EXTRA_WORKFLOW_STANDALONE_KEY_RE = re.compile(r"^(?:CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)$")
 HANDLED_STANDALONE_ENV_KEYS = frozenset({STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY, "CODE_MOWER_STANDALONE_SOURCE_DIR"})
+WORKFLOW_SHELL_STANDALONE_ASSIGN_RE = re.compile(
+    r"""(?:^|[;&|]\s*|\brun:\s*|\bexport[ \t]+|\benv[ \t]+)(CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)=([^\s#;|&]+|"[^"\n]*"|'[^'\n]*')"""
+)
 
 
 def _load_yaml_module() -> Any | None:
@@ -169,6 +172,35 @@ def _extract_workflow_env_json(text: str, env_key: str) -> tuple[bool, Any]:
             except json.JSONDecodeError:
                 return True, None
     return False, None
+
+
+def _format_yaml_error_safe(exc: Exception) -> str:
+    """Format a PyYAML error without echoing source snippets that may contain credentials."""
+    problem = getattr(exc, "problem", None)
+    mark = getattr(exc, "problem_mark", None)
+    loc = (
+        f" at line {mark.line + 1}, column {mark.column + 1}"
+        if (mark is not None and hasattr(mark, "line") and hasattr(mark, "column"))
+        else ""
+    )
+    if isinstance(problem, str) and problem.strip():
+        return f"{type(exc).__name__}: {problem.strip()}{loc}"
+    return f"{type(exc).__name__}{loc}"
+
+
+def _extract_workflow_shell_standalone_assignments(text: str) -> dict[str, set[str]]:
+    found: dict[str, set[str]] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cleaned = _strip_yaml_comment(stripped)
+        for m in WORKFLOW_SHELL_STANDALONE_ASSIGN_RE.finditer(cleaned):
+            k = m.group(1)
+            raw_v = m.group(2).strip()
+            if raw_v:
+                found.setdefault(k, set()).add(raw_v)
+    return found
 
 
 def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
@@ -1506,7 +1538,7 @@ def _parse_permissions_value(blk: Sequence[str], rel_path: str, label: str) -> A
         try:
             parsed = yaml_mod.safe_load("\n".join(dedented))
         except yaml_mod.YAMLError as exc:
-            raise UpgradeError(f"malformed {label} permissions block in {rel_path}: {exc}", config_valid=True) from exc
+            raise UpgradeError(f"malformed {label} permissions block in {rel_path}: {_format_yaml_error_safe(exc)}", config_valid=True) from exc
         if not isinstance(parsed, Mapping) or set(parsed.keys()) != {"permissions"}:
             raise UpgradeError(f"malformed {label} permissions block in {rel_path}", config_valid=True)
         val = parsed["permissions"]
@@ -1640,7 +1672,7 @@ def _preserve_workflow_permissions(
             try:
                 ex_yaml = yaml_mod.safe_load(existing)
             except yaml_mod.YAMLError as exc:
-                raise UpgradeError(f"cannot parse existing workflow YAML in {rel_path}: {exc}", config_valid=True) from exc
+                raise UpgradeError(f"cannot parse existing workflow YAML in {rel_path}: {_format_yaml_error_safe(exc)}", config_valid=True) from exc
             if not isinstance(ex_yaml, Mapping):
                 raise UpgradeError(f"cannot parse existing workflow mapping in {rel_path}; review manually", config_valid=True)
             if "permissions" in ex_yaml and ex_top is None:
@@ -1881,7 +1913,12 @@ def run_upgrade(
     try:
         loaded_cfg = cm_config.load_config(config_path)
     except cm_config.ConfigError as exc:
-        raise UpgradeError(f"invalid config: {exc}") from exc
+        detail = (
+            _format_yaml_error_safe(exc.__cause__)
+            if (exc.__cause__ is not None and getattr(exc.__cause__, "problem_mark", None) is not None)
+            else _sanitize_lint_error_message(str(exc), ())
+        )
+        raise UpgradeError(f"invalid config: {detail}") from exc
     if issues := cm_config.validate_config(loaded_cfg):
         raise UpgradeError(f"invalid config:\n{cm_config._format_issues(issues)}")
     init_mod = cm_migration._load_init_module()
@@ -1987,12 +2024,17 @@ def run_upgrade(
                 )
             ex_extra_sa = _extract_workflow_standalone_env_map(existing)
             gen_extra_sa = _extract_workflow_standalone_env_map(rendered)
-            custom_sa_keys = sorted(
+            custom_sa_keys = {
                 k for k, vals in ex_extra_sa.items() if vals - gen_extra_sa.get(k, set())
+            }
+            ex_shell_sa = _extract_workflow_shell_standalone_assignments(existing)
+            gen_shell_sa = _extract_workflow_shell_standalone_assignments(rendered)
+            custom_sa_keys.update(
+                k for k, vals in ex_shell_sa.items() if vals - gen_shell_sa.get(k, set())
             )
             if custom_sa_keys:
                 raise UpgradeError(
-                    f"cannot preserve workflow-local standalone setting(s) ({', '.join(custom_sa_keys)}) in {rel_path}; reconcile manually",
+                    f"cannot preserve workflow-local standalone setting(s) ({', '.join(sorted(custom_sa_keys))}) in {rel_path}; reconcile manually",
                     config_valid=True,
                 )
         if _is_github_workflow_path(rel_path):
