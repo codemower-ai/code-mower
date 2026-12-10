@@ -1118,15 +1118,17 @@ def _default_owner_surface_env_values(init_mod: Any) -> dict[str, str]:
     }
 
 
-def _default_owner_surface_crons(init_mod: Any) -> set[str]:
+def _default_owner_surface_crons(init_mod: Any) -> dict[str, str]:
     d = getattr(init_mod, "OWNER_SURFACE_DEFAULTS", {})
     if not isinstance(d, Mapping):
-        return set()
-    return {
-        str(d.get(k, "")).strip()
-        for k in ("weekly_cron", "builder_dispatch_cron", "gate_health_cron", "lane_runner_cron")
-        if str(d.get(k, "")).strip()
+        return {}
+    mapping = {
+        "weekly-status.yml": "weekly_cron",
+        Path(getattr(init_mod, "BUILDER_DISPATCH_WORKFLOW_PATH", "dispatch-lanes.yml")).name: "builder_dispatch_cron",
+        Path(getattr(init_mod, "GATE_HEALTH_WORKFLOW_PATH", "code-mower-gate-health.yml")).name: "gate_health_cron",
+        Path(getattr(init_mod, "LANE_MAC_RUNNER_WORKFLOW_PATH", "lane-mac-runner.yml")).name: "lane_runner_cron",
     }
+    return {wf: str(d.get(k, "")).strip() for wf, k in mapping.items() if str(d.get(k, "")).strip()}
 
 
 def _normalize_yaml_obj(val: Any) -> Any:
@@ -1163,7 +1165,47 @@ def _normalize_on_value(raw: Any, *, builders_explicit: bool) -> Any:
 
 
 def _normalize_cond_str(val: Any) -> Any:
-    return " ".join(val.split()) if isinstance(val, str) else val
+    if not isinstance(val, str):
+        return val
+    out: list[str] = []
+    in_s, in_d, pending_ws = False, False, False
+    i, n = 0, len(val)
+    while i < n:
+        ch = val[i]
+        if in_s:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and val[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_s = False
+            i += 1
+            continue
+        if in_d:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(val[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_d = False
+            i += 1
+            continue
+        if ch.isspace():
+            pending_ws = bool(out)
+            i += 1
+            continue
+        if pending_ws:
+            out.append(" ")
+            pending_ws = False
+        if ch == "'":
+            in_s = True
+        elif ch == '"':
+            in_d = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _normalize_yaml_block_stdlib(lines: Sequence[str], *, collapse_ws: bool = False) -> str:
@@ -1173,7 +1215,7 @@ def _normalize_yaml_block_stdlib(lines: Sequence[str], *, collapse_ws: bool = Fa
         if c.strip():
             cleaned_lines.append(c)
     text = textwrap.dedent("\n".join(cleaned_lines)).strip()
-    return " ".join(text.split()) if collapse_ws else text
+    return str(_normalize_cond_str(text)) if collapse_ws else text
 
 
 def _extract_top_level_blocks_stdlib(text: str) -> dict[str, str]:
@@ -1306,7 +1348,7 @@ def _find_workflow_structural_diffs(
     rendered: str,
     *,
     builders_explicit: bool,
-    default_crons: set[str],
+    default_cron: str | None = None,
 ) -> list[str]:
     diffs: list[str] = []
     yaml_mod = _load_yaml_module()
@@ -1334,7 +1376,7 @@ def _find_workflow_structural_diffs(
         ):
             ex_cron = str(ex_on["schedule"][0].get("cron") or "").strip()
             gen_cron = str(gen_on["schedule"][0].get("cron") or "").strip()
-            if ex_cron in default_crons and gen_cron and gen_cron not in default_crons:
+            if default_cron and ex_cron == default_cron and gen_cron and gen_cron != default_cron:
                 ex_on = dict(ex_on)
                 ex_on["schedule"] = [{**ex_on["schedule"][0], "cron": gen_cron}]
         if ex_on != gen_on:
@@ -1418,7 +1460,7 @@ def _find_workflow_structural_diffs(
         if len(m_ex_c) == 1 and len(m_gn_c) == 1:
             ex_c = _unquote_yaml_value(m_ex_c[0]).strip()
             gn_c = _unquote_yaml_value(m_gn_c[0]).strip()
-            if ex_c in default_crons and gn_c and gn_c not in default_crons:
+            if default_cron and ex_c == default_cron and gn_c and gn_c != default_cron:
                 ex_on_s = ex_on_s.replace(m_ex_c[0], m_gn_c[0], 1)
     if ex_on_s != gen_on_s:
         diffs.append("on: trigger/schedule")
@@ -3531,7 +3573,7 @@ def run_upgrade(
                     existing,
                     rendered,
                     builders_explicit=builders is not None,
-                    default_crons=default_crons,
+                    default_cron=default_crons.get(Path(rel_path).name),
                 )
                 if structural_diffs:
                     raise UpgradeError(

@@ -2395,6 +2395,59 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(st_rep_c, 0)
             self.assertEqual(weekly_orig.read_text(encoding="utf-8"), weekly_base)
 
+            # Workflow-specific default cron: customizing weekly-status.yml's cron to match ANOTHER
+            # workflow's default cron (builder_dispatch_cron = "*/30 * * * *") while code-mower.yml
+            # configures a different weekly_cron still fails closed unless --replace-workflows is passed.
+            cron_repo = _make_repo(root, "cron_specific")
+            cron_cfg_path = cron_repo / "code-mower.yml"
+            cron_cfg = config.load_config(cron_cfg_path)
+            cron_cfg.setdefault("owner_surface", {})["weekly_cron"] = "0 9 * * 2"
+            cron_cfg_path.write_text(_render_provider_catalog(cron_cfg), encoding="utf-8")
+            cron_weekly = cron_repo / ".github/workflows/weekly-status.yml"
+            cron_weekly.write_text(
+                re.sub(
+                    r"(?m)^(\s*-\s*cron:\s*).*$",
+                    lambda m: f'{m.group(1)}"{init.OWNER_SURFACE_DEFAULTS["builder_dispatch_cron"]}"',
+                    cron_weekly.read_text(encoding="utf-8"),
+                    count=1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as cr_ctx:
+                upgrade.run_upgrade(repo=cron_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("on: trigger/schedule", str(cr_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as cr_ny_ctx:
+                    upgrade.run_upgrade(repo=cron_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("on: trigger/schedule", str(cr_ny_ctx.exception))
+            cr_ok_r, cr_ok_c = upgrade.run_upgrade(
+                repo=cron_repo, profile="recommended", replace_workflows=True, no_actionlint=True,
+            )
+            self.assertEqual(cr_ok_c, 0)
+            self.assertIn("0 9 * * 2", cron_weekly.read_text(encoding="utf-8"))
+
+            # Condition normalization preserves exact whitespace inside quoted string literals
+            # (e.g. 'release  candidate' vs 'release candidate') both with PyYAML and without PyYAML.
+            self.assertNotEqual(
+                upgrade._normalize_cond_str("github.ref_name == 'release  candidate'"),
+                upgrade._normalize_cond_str("github.ref_name == 'release candidate'"),
+            )
+            self.assertEqual(
+                upgrade._normalize_cond_str("github.ref_name  ==\n  'release  candidate'"),
+                "github.ref_name == 'release  candidate'",
+            )
+            cond_ex = (
+                "name: C\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+                "    if: github.ref_name == 'release  candidate'\n    steps:\n      - run: echo ok\n"
+            )
+            cond_gen = (
+                "name: C\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+                "    if: github.ref_name == 'release candidate'\n    steps:\n      - run: echo ok\n"
+            )
+            self.assertTrue(upgrade._find_workflow_structural_diffs(cond_ex, cond_gen, builders_explicit=False))
+            with patch.dict(sys.modules, {"yaml": None}):
+                self.assertTrue(upgrade._find_workflow_structural_diffs(cond_ex, cond_gen, builders_explicit=False))
+
             # Upgrading an older unmodified workflow that lacks a brand-new path/report env var
             # introduced only in the newer upstream template succeeds cleanly (both with PyYAML
             # and under pure-stdlib fallback).
