@@ -40,6 +40,16 @@ _STANDARD_GATE_PERMISSIONS: dict[str, str] = {
     "pull-requests": "write",
     "statuses": "write",
 }
+_STANDARD_STANDALONE_GATE_ENV_KEYS = frozenset(
+    {
+        "CODE_MOWER_GATE_CONTEXT",
+        "CODE_MOWER_GATE_ENABLE_AUTO_MERGE",
+        "CODE_MOWER_GATE_AUTO_MERGE_LABEL",
+        "CODE_MOWER_GATE_OVERRIDE_LABEL",
+        "CODE_MOWER_GATE_LANES_JSON",
+        "CODE_MOWER_GATE_AUTOMERGE_TOKEN",
+    }
+)
 ALLOWED_AUTHOR_INPUT_KEYS: tuple[str, ...] = (
     "claude_audit_bot_authors",
     "codex_audit_bot_authors",
@@ -866,6 +876,55 @@ def existing_gate_workflow_run_workflows(repo_root: str | Path | None) -> tuple[
     return _extract_workflow_run_workflows(parsed, is_thin_caller=is_thin)
 
 
+def _validate_standalone_gate_env(env_map: Mapping[str, Any]) -> None:
+    for key, val in env_map.items():
+        if not isinstance(key, str) or not key.startswith("CODE_MOWER_GATE_"):
+            continue
+        if key not in _STANDARD_STANDALONE_GATE_ENV_KEYS:
+            raise ValueError(
+                f"existing standalone gate defines custom {key} override that cannot be preserved in a thin caller; reconcile manually"
+            )
+        if key == "CODE_MOWER_GATE_CONTEXT" and str(val).strip() != "code-mower/gate":
+            raise ValueError(
+                f"existing standalone gate customizes CODE_MOWER_GATE_CONTEXT ({val!r}); reconcile manually"
+            )
+
+
+def _is_standard_standalone_gate_step(step: Mapping[str, Any]) -> bool:
+    uses = step.get("uses")
+    has_run = "run" in step and step["run"] is not None
+    if uses is not None:
+        if has_run or not isinstance(uses, str):
+            return False
+        stripped = uses.strip()
+        return (
+            stripped.startswith("actions/checkout@")
+            or stripped.startswith("actions/setup-python@")
+            or _is_standalone_app_token_step(step)
+        )
+    if not has_run:
+        return False
+    run_text = str(step.get("run") or "")
+    step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
+    if str(step.get("id") or "") == "app-token-check" or (
+        "HAS_APP_ID" in step_env and "HAS_APP_PRIVATE_KEY" in step_env and "GITHUB_OUTPUT" in run_text
+    ):
+        return True
+    if "CODE_MOWER_GATE_OVERRIDE_LABEL" in run_text or "CODE_MOWER_GATE_OVERRIDE_CLEAR_FAILED" in run_text:
+        return True
+    return any(
+        marker in run_text
+        for marker in (
+            "code-mower/gate",
+            "audit_labeler_lib",
+            "CODE_MOWER_GATE_ENABLE_AUTO_MERGE",
+            "CODE_MOWER_GATE_CONTEXT",
+            "CODE_MOWER_GATE_LANES_JSON",
+            "gh pr merge",
+        )
+    )
+
+
 def _validate_standalone_app_token_with(with_map: Mapping[str, Any]) -> None:
     extra_keys = set(with_map) - {"app-id", "private-key", *_STANDARD_APP_TOKEN_PERMISSIONS}
     if extra_keys:
@@ -913,6 +972,7 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
             f"existing standalone gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"
         )
     wf_env = parsed.get("env") if isinstance(parsed.get("env"), Mapping) else {}
+    _validate_standalone_gate_env(wf_env)
     for tok_var in ("GH_TOKEN", "GITHUB_TOKEN"):
         if tok_var in wf_env and not _is_standard_gh_token_expr(wf_env[tok_var], set()):
             raise ValueError(
@@ -930,6 +990,7 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
                 "existing standalone gate job uses a custom if: condition that cannot be preserved in a thin caller; reconcile manually"
             )
         job_env = job.get("env") if isinstance(job.get("env"), Mapping) else {}
+        _validate_standalone_gate_env(job_env)
         steps = job.get("steps")
         if not isinstance(steps, list):
             steps = []
@@ -955,6 +1016,11 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
             step_if = str(step.get("if") or "")
             if any(f"steps.{sid}.outputs." in step_if for sid in disabled_ids):
                 continue
+            if not _is_standard_standalone_gate_step(step):
+                step_label = str(step.get("name") or step.get("uses") or step.get("id") or "custom step")
+                raise ValueError(
+                    f"existing standalone gate contains custom step ({step_label!r}) that cannot be preserved in a thin caller; reconcile manually"
+                )
             if _is_standalone_app_token_step(step):
                 with_map = step["with"]
                 _validate_standalone_app_token_with(with_map)
@@ -967,6 +1033,7 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
                         raise ValueError(f"conflicting {sec_key} bindings in standalone gate; reconcile manually")
                     app_secrets[sec_key] = expr
             step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
+            _validate_standalone_gate_env(step_env)
             for tok_var in ("GH_TOKEN", "GITHUB_TOKEN"):
                 if tok_var in step_env and not _is_standard_gh_token_expr(step_env[tok_var], app_step_ids):
                     raise ValueError(
@@ -1087,6 +1154,7 @@ def existing_gate_author_inputs(
         if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
             continue
         job_env = job.get("env") if isinstance(job.get("env"), Mapping) else {}
+        _validate_standalone_gate_env(job_env)
         steps = job.get("steps")
         if not isinstance(steps, list):
             continue

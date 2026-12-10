@@ -540,11 +540,6 @@ class AgentRulesTests(unittest.TestCase):
                     'name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n',
                     True,
                 ),
-                (
-                    "unrelated_step_does_not_override_job_disable",
-                    'name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n    steps:\n      - name: Helper\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: echo "helper only"\n      - name: Eval\n        run: gh pr merge 1 --auto\n',
-                    False,
-                ),
             ):
                 case_dir = td / f"am-{case_name}"
                 (case_dir / ".github/workflows").mkdir(parents=True)
@@ -553,6 +548,18 @@ class AgentRulesTests(unittest.TestCase):
                 case_gate = next(e for e in case_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
                 self.assertEqual(case_gate["enable_auto_merge"], expected_am, msg=case_name)
                 self.assertIn(f"enable_auto_merge: {'true' if expected_am else 'false'}", case_gate["rendered_text"], msg=case_name)
+            # Unrelated helper step does not override job-level disable in auto-merge helper, and fails closed during migration
+            helper_step_dir = td / "am-unrelated-helper-step"
+            (helper_step_dir / ".github/workflows").mkdir(parents=True)
+            (helper_step_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                'name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n    steps:\n'
+                '      - name: Helper\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: echo "helper only"\n'
+                "      - name: Eval\n        run: gh pr merge 1 --auto\n",
+                encoding="utf-8",
+            )
+            self.assertIs(agent_rules.existing_gate_enables_auto_merge(helper_step_dir), False)
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=helper_step_dir, reusable_gate_ref="v1.8.0")
             # Expression-based enable_auto_merge & use_github_app_token preserved verbatim across ref bumps
             am_expr = "${{ vars.ENABLE_AUTO_MERGE == 'true' }}"
             app_expr = "${{ vars.USE_APP_TOKEN == 'true' }}"
@@ -682,6 +689,7 @@ class AgentRulesTests(unittest.TestCase):
             (cond_app_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ false }}\njobs:\n  gate:\n    runs-on: ubuntu-latest\n"
                 "    steps:\n      - name: Mint\n        if: steps.custom.outputs.ok == 'true'\n"
+                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
                 encoding="utf-8",
             )
@@ -695,6 +703,7 @@ class AgentRulesTests(unittest.TestCase):
                 "name: Gate\n"
                 "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Mint\n        if: ${{ 'false' }}\n"
+                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
                 encoding="utf-8",
             )
@@ -757,7 +766,7 @@ class AgentRulesTests(unittest.TestCase):
             no_sec_std_dir = td / "no-secrets-standalone"
             (no_sec_std_dir / ".github/workflows").mkdir(parents=True)
             (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n",
                 encoding="utf-8",
             )
             self.assertEqual(agent_rules.existing_gate_secret_mappings(no_sec_std_dir), {})
@@ -766,6 +775,17 @@ class AgentRulesTests(unittest.TestCase):
             self.assertNotIn("secrets:", no_sec_std_gate["rendered_text"])
             self.assertNotIn("CODE_MOWER_GATE_AUTOMERGE_TOKEN", no_sec_std_gate["rendered_text"])
             self.assertNotIn("DISPATCH_TOKEN", no_sec_std_gate["rendered_text"])
+            # Custom standalone steps (run:/uses:) and custom CODE_MOWER_GATE_* env overrides fail closed during migration
+            for bad_std_extra in (
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n      - name: Notify\n        run: ./scripts/notify.sh\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: slackapi/slack-github-action@v1\n      - run: echo code-mower/gate\n",
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS: "10"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                'name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY: "30"\n    steps:\n      - run: echo code-mower/gate\n',
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: custom/gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+            ):
+                (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_std_extra, encoding="utf-8")
+                with self.subTest(bad_std_extra=bad_std_extra[:70]), self.assertRaises(ConfigError):
+                    code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_sec_std_dir, reusable_gate_ref="v1.8.0")
             # Custom workflow- or job-level permissions: fail closed on both standalone migration and thin-caller upgrade
             for bad_perm_yaml in (
                 "name: Gate\npermissions:\n  actions: read\n  contents: write\n  issues: write\n  pull-requests: write\n  statuses: write\njobs:\n  gate:\n    runs-on: ubuntu-latest\n",
@@ -895,7 +915,7 @@ class AgentRulesTests(unittest.TestCase):
             (wf_run_dir / ".github/workflows").mkdir(parents=True)
             (wf_run_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 f'name: Code Mower gate\non:\n{std_prt_ic}  workflow_run:\n    workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]\n    types: [completed]\n{std_wd}'
-                "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n",
                 encoding="utf-8",
             )
             wf_run_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.0")
