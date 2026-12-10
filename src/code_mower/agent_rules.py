@@ -574,6 +574,10 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
                     f"expected {REUSABLE_GATE_WORKFLOW}@<vX.Y.Z|40-hex-sha>; reconcile manually"
                 )
             continue
+        if len(jobs) > 1:
+            raise ValueError(
+                f"existing thin gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"
+            )
         reusable_ref = validate_reusable_ref(stripped_uses[len(prefix) :].strip())
         with_block = job.get("with") if isinstance(job.get("with"), Mapping) else {}
         if "runtime_ref" in with_block and with_block["runtime_ref"] is not None:
@@ -904,6 +908,10 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
     jobs = parsed.get("jobs")
     if not isinstance(jobs, Mapping):
         return None
+    if len(jobs) > 1:
+        raise ValueError(
+            f"existing standalone gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"
+        )
     wf_env = parsed.get("env") if isinstance(parsed.get("env"), Mapping) else {}
     for tok_var in ("GH_TOKEN", "GITHUB_TOKEN"):
         if tok_var in wf_env and not _is_standard_gh_token_expr(wf_env[tok_var], set()):
@@ -1061,6 +1069,10 @@ def existing_gate_author_inputs(
     jobs = parsed.get("jobs")
     if not isinstance(jobs, Mapping):
         return None
+    if len(jobs) > 1:
+        raise ValueError(
+            f"existing standalone gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"
+        )
     wf_env = parsed.get("env") if isinstance(parsed.get("env"), Mapping) else {}
     known_map = {
         "CLAUDE_AUDIT_BOT_AUTHORS": "claude_audit_bot_authors",
@@ -1166,6 +1178,10 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | 
     jobs = parsed.get("jobs")
     if not isinstance(jobs, Mapping):
         return False
+    if len(jobs) > 1:
+        raise ValueError(
+            f"existing standalone gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"
+        )
     active_jobs = 0
     for job in jobs.values():
         if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):

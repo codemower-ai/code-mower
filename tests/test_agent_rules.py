@@ -952,6 +952,7 @@ class AgentRulesTests(unittest.TestCase):
                 "name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@main\n",
                 "name: Gate\njobs:\n  gate:\n    uses: other-org/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
                 'name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      runtime_ref: "v1.7.0"\n',
+                "name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n  custom-check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo custom\n",
             ):
                 (retired_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_reusable_yaml, encoding="utf-8")
                 with self.subTest(bad_reusable_yaml=bad_reusable_yaml.strip()), self.assertRaises(ConfigError):
@@ -970,9 +971,28 @@ class AgentRulesTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertIs(agent_rules.existing_gate_enables_auto_merge(disabled_am_dir), True)
+            # Multi-job standalone gate fails closed rather than discarding additional jobs (active or disabled)
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=disabled_am_dir, reusable_gate_ref="v1.8.0")
+            # Single-job standalone gate with disabled legacy step migrates cleanly without overriding active merge step
+            (disabled_am_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n'
+                '  gate:\n    runs-on: ubuntu-latest\n    steps:\n'
+                '      - name: Disabled legacy merge\n        if: false\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n        run: gh pr merge 1 --auto\n'
+                '      - name: Active merge\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: gh pr merge 1 --auto\n',
+                encoding="utf-8",
+            )
             disabled_am_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=disabled_am_dir, reusable_gate_ref="v1.8.0")
             disabled_am_gate = next(e for e in disabled_am_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertIn("enable_auto_merge: true", disabled_am_gate["rendered_text"])
+            # Standalone gate with extra active custom-check job fails closed
+            (disabled_am_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+                "  custom-check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo custom\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=disabled_am_dir, reusable_gate_ref="v1.8.0")
             # Conflicting effective auto-merge values across separate active merge steps fail closed
             (disabled_am_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\njobs:\n'
