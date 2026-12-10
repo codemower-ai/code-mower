@@ -3266,9 +3266,13 @@ def render_init_plan(
                     if detected_gate is not None
                     else code_mower_agent_rules.existing_gate_secret_mappings(repo_root)
                 )
+                preserved_authors = (
+                    detected_gate.get("author_inputs")
+                    if detected_gate is not None
+                    else code_mower_agent_rules.existing_gate_author_inputs(repo_root)
+                )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
-            preserved_authors = detected_gate.get("author_inputs") if detected_gate is not None else None
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
                     reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,

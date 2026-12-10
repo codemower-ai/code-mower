@@ -554,13 +554,24 @@ class AgentRulesTests(unittest.TestCase):
                     agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", enable_auto_merge=bad_am)  # type: ignore[arg-type]
                 with self.subTest(use_github_app_token=bad_am), self.assertRaises(ValueError):
                     agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", use_github_app_token=bad_am)  # type: ignore[arg-type]
-            # Standalone migration: string-valued auto-merge expression converts to boolean & disabled App step stays False
+            # Standalone migration: dynamic auto-merge expressions fail closed; disabled App step stays False
             str_expr_dir = td / "standalone-str-expr-disabled-app"
             (str_expr_dir / ".github/workflows").mkdir(parents=True)
+            for dyn_am in (
+                "${{ vars.ENABLE_AUTO_MERGE }}",
+                "${{ vars.MODE == 'enabled' && 'true' || 'false' }}",
+                "${{ 'a' || 'b' }}",
+            ):
+                (str_expr_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                    f"name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: {dyn_am}\njobs:\n  gate:\n    runs-on: ubuntu-latest\n",
+                    encoding="utf-8",
+                )
+                with self.subTest(dyn_am=dyn_am), self.assertRaises(ConfigError):
+                    code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=str_expr_dir, reusable_gate_ref="v1.8.0")
             (str_expr_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Code Mower gate\n"
                 "env:\n"
-                "  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ vars.ENABLE_AUTO_MERGE }}\n"
+                "  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ 'true' }}\n"
                 "jobs:\n"
                 "  gate:\n"
                 "    runs-on: ubuntu-latest\n"
@@ -576,11 +587,10 @@ class AgentRulesTests(unittest.TestCase):
             )
             mig_str_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=str_expr_dir, reusable_gate_ref="v1.8.0")
             mig_str_gate = next(e for e in mig_str_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
-            self.assertEqual(mig_str_gate["enable_auto_merge"], "${{ format('{0}', vars.ENABLE_AUTO_MERGE) == 'true' }}")
-            self.assertIn("enable_auto_merge: ${{ format('{0}', vars.ENABLE_AUTO_MERGE) == 'true' }}", mig_str_gate["rendered_text"])
+            self.assertIs(mig_str_gate["enable_auto_merge"], True)
             self.assertIs(mig_str_gate["use_github_app_token"], False)
             self.assertNotIn("CODE_MOWER_APP_ID", mig_str_gate["rendered_text"])
-            # Standalone migration: boolean literals, ternary string expressions, and quoted truthy if: ${{ 'false' }}
+            # Standalone migration: boolean literals, quoted truthy if: ${{ 'false' }}, and custom job-level if fail closed
             cond_app_dir = td / "standalone-cond-app"
             (cond_app_dir / ".github/workflows").mkdir(parents=True)
             (cond_app_dir / ".github/workflows/code-mower-gate.yml").write_text(
@@ -606,6 +616,19 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(cond_gate["use_github_app_token"], "${{ !!(vars.USE_APP_TOKEN == 'true') }}")
             self.assertIn("use_github_app_token: ${{ !!(vars.USE_APP_TOKEN == 'true') }}", cond_gate["rendered_text"])
             self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}", cond_gate["rendered_text"])
+            # Custom job-level if on App-token job fails closed unless explicit flag is passed
+            job_if_dir = td / "standalone-job-if-app"
+            (job_if_dir / ".github/workflows").mkdir(parents=True)
+            (job_if_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Gate\njobs:\n  gate:\n    if: vars.ENABLE_APP_JOB == 'true'\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Mint\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=job_if_dir, reusable_gate_ref="v1.8.0")
+            explicit_job_if = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=job_if_dir, reusable_gate_ref="v1.8.0", use_github_app_token=False)
+            self.assertIs(next(e for e in explicit_job_if.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")["use_github_app_token"], False)
             (cond_app_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ false }}\njobs:\n  gate:\n    runs-on: ubuntu-latest\n"
                 "    steps:\n      - name: Mint\n        if: steps.custom.outputs.ok == 'true'\n"
@@ -615,13 +638,11 @@ class AgentRulesTests(unittest.TestCase):
             self.assertIs(agent_rules.existing_gate_enables_auto_merge(cond_app_dir), False)
             with self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=cond_app_dir, reusable_gate_ref="v1.8.0")
-            # Standalone migration: ternary string env expr + quoted truthy if: ${{ 'false' }} + truthy if: vars.APP_ENABLED
+            # Standalone migration: quoted truthy if: ${{ 'false' }} stays truthy via !!('false')
             truthy_dir = td / "standalone-truthy-app"
             (truthy_dir / ".github/workflows").mkdir(parents=True)
             (truthy_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\n"
-                "env:\n"
-                "  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ vars.MODE == 'enabled' && 'true' || 'false' }}\n"
                 "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Mint\n        if: ${{ 'false' }}\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
@@ -629,7 +650,6 @@ class AgentRulesTests(unittest.TestCase):
             )
             truthy_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=truthy_dir, reusable_gate_ref="v1.8.0")
             truthy_gate = next(e for e in truthy_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
-            self.assertEqual(truthy_gate["enable_auto_merge"], "${{ format('{0}', vars.MODE == 'enabled' && 'true' || 'false') == 'true' }}")
             self.assertEqual(truthy_gate["use_github_app_token"], "${{ !!('false') }}")
             self.assertIn("use_github_app_token: ${{ !!('false') }}", truthy_gate["rendered_text"])
             # Exact standalone auto-merge semantics: "TRUE" and " true " must evaluate to False
@@ -717,6 +737,8 @@ class AgentRulesTests(unittest.TestCase):
                 "      - name: Evaluate gate\n"
                 "        env:\n"
                 "          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CUSTOM_AUTOMERGE || '' }}\n"
+                "          CLAUDE_AUDIT_BOT_AUTHORS: my-org-claude-bot\n"
+                "          CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}\n"
                 "        run: gh pr merge 1 --auto\n",
                 encoding="utf-8",
             )
@@ -726,6 +748,16 @@ class AgentRulesTests(unittest.TestCase):
             self.assertIn("CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.ORG_APP_KEY }}", mig_custom_gate["rendered_text"])
             self.assertIn("CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CUSTOM_AUTOMERGE }}", mig_custom_gate["rendered_text"])
             self.assertNotIn("DISPATCH_TOKEN:", mig_custom_gate["rendered_text"])
+            self.assertIn('claude_audit_bot_authors: "my-org-claude-bot"', mig_custom_gate["rendered_text"])
+            self.assertIn("codex_audit_bot_authors: ${{ vars.CODEX_BOT_AUTHORS || '' }}", mig_custom_gate["rendered_text"])
+            # Unportable standalone author override expression fails closed
+            (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Eval\n        env:\n          CLAUDE_AUDIT_BOT_AUTHORS: ${{ steps.x.outputs.bots }}\n        run: echo ok\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=custom_std_dir, reusable_gate_ref="v1.8.0")
             (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Eval\n        env:\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ steps.mint.outputs.token }}\n        run: gh pr merge 1 --auto\n",

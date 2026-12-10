@@ -48,6 +48,22 @@ _STD_APP_SECRETS_IF_RE = re.compile(
     r"|secrets\.CODE_MOWER_APP_PRIVATE_KEY\s*!=\s*['\"]{2}\s*&&\s*secrets\.CODE_MOWER_APP_ID\s*!=\s*['\"]{2}"
     r")\Z"
 )
+_STD_GATE_JOB_IF_SIMPLE = (
+    "(github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) && "
+    "(github.event_name != 'issue_comment' || github.event.issue.pull_request)"
+)
+_STD_GATE_JOB_IF_PREFIX = (
+    "(github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) && "
+    "(github.event_name != 'issue_comment' || (github.event.issue.pull_request && "
+    "((startsWith(github.event.comment.body, 'Code Mower context input') && "
+    "contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association)) || "
+    "((contains(github.event.comment.body, 'CODE_MOWER_DECISION') || "
+    "contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')) && "
+    "(contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association) || "
+    "contains(vars.CODE_MOWER_DECISION_AUTHORITIES || '', github.event.comment.user.login) || contains(',"
+)
+_STD_GATE_JOB_IF_SUFFIX = ",', format(',{0},', github.event.comment.user.login)))))))"
+_SINGLE_QUOTED_LITERAL_RE = re.compile(r"^(?:'(?:''|[^'])*'|\"[^\"\\]*\")\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SEMVER_TAG_RE = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 
@@ -441,15 +457,35 @@ def _is_disabled_gha_if(raw_if: Any) -> bool:
     return False
 
 
-def _standalone_expr_to_bool_expr(expr: str) -> bool | str:
+def _is_standard_gate_job_if(raw_if: Any) -> bool:
+    if raw_if is None or raw_if is True:
+        return True
+    if not isinstance(raw_if, str):
+        return False
+    norm = " ".join(raw_if.split())
+    if norm.startswith("${{") and norm.endswith("}}"):
+        norm = norm[3:-2].strip()
+    if not norm or norm.lower() == "true" or norm == _STD_GATE_JOB_IF_SIMPLE:
+        return True
+    return (
+        norm.startswith(_STD_GATE_JOB_IF_PREFIX)
+        and norm.endswith(_STD_GATE_JOB_IF_SUFFIX)
+        and "'" not in norm[len(_STD_GATE_JOB_IF_PREFIX) : len(norm) - len(_STD_GATE_JOB_IF_SUFFIX)]
+    )
+
+
+def _parse_standalone_auto_merge_literal(expr: str) -> bool:
     inner = expr[3:-2].strip()
     if inner.lower() == "true" or inner in {"'true'", '"true"'}:
         return True
     if inner.lower() == "false" or inner in {"'false'", '"false"'}:
         return False
-    if (inner.startswith("'") and inner.endswith("'")) or (inner.startswith('"') and inner.endswith('"')):
+    if _SINGLE_QUOTED_LITERAL_RE.fullmatch(inner):
         return False
-    return f"${{{{ format('{{0}}', {inner}) == 'true' }}}}"
+    raise ValueError(
+        "existing standalone gate uses a dynamic CODE_MOWER_GATE_ENABLE_AUTO_MERGE expression "
+        "whose exact case-sensitive shell semantics cannot be losslessly migrated; reconcile manually"
+    )
 
 
 def _if_expr_to_bool_expr(expr: str) -> bool | str:
@@ -634,6 +670,93 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
     return result
 
 
+def _is_default_standalone_author_expr(env_name: str, value: str) -> bool:
+    norm = " ".join(value.split())
+    return norm in {
+        f"${{{{ vars.{env_name} || '' }}}}",
+        f"${{{{ vars.{env_name} }}}}",
+        f'${{{{ vars.{env_name} || "" }}}}',
+    }
+
+
+def existing_gate_author_inputs(repo_root: str | Path | None) -> dict[str, str] | None:
+    """Return preserved audit author `with:` inputs for an existing thin or standalone gate workflow."""
+    if repo_root is None:
+        return None
+    gate_path = Path(repo_root) / GATE_WORKFLOW_RELPATH
+    try:
+        if gate_path.is_symlink() or not gate_path.is_file():
+            return None
+        text = gate_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    detected = detect_thin_gate_caller(text)
+    if detected is not None:
+        if detected.get("invalid_author_inputs"):
+            raise ValueError("existing thin gate workflow has unsupported audit author inputs; reconcile manually")
+        return detected.get("author_inputs")
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    jobs = parsed.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return None
+    wf_env = parsed.get("env") if isinstance(parsed.get("env"), Mapping) else {}
+    env_to_input = (
+        ("CLAUDE_AUDIT_BOT_AUTHORS", "claude_audit_bot_authors"),
+        ("CODEX_BOT_AUTHORS", "codex_audit_bot_authors"),
+        ("CODEX_AUDIT_BOT_AUTHORS", "codex_audit_bot_authors"),
+        ("AUDIT_BOT_AUTHORS_JSON", "audit_bot_authors_json"),
+    )
+    resolved: dict[str, str] = {}
+    custom_seen = False
+    for job in jobs.values():
+        if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
+            continue
+        job_env = job.get("env") if isinstance(job.get("env"), Mapping) else {}
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        for step in steps:
+            if not isinstance(step, Mapping) or _is_disabled_gha_if(step.get("if")):
+                continue
+            step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
+            run_text = str(step.get("run") or "")
+            has_author_env = any(name in step_env for name, _ in env_to_input)
+            is_gate_step = has_author_env or "code-mower/gate" in run_text or "audit_labeler_lib" in run_text
+            if not is_gate_step:
+                continue
+            for env_name, target_key in env_to_input:
+                raw = step_env.get(env_name, job_env.get(env_name, wf_env.get(env_name)))
+                if raw is None:
+                    continue
+                if not isinstance(raw, str) or _has_control_chars(raw):
+                    raise ValueError(f"existing standalone gate has invalid {env_name} value; reconcile manually")
+                if "${{" in raw:
+                    expr = _validate_gha_expr(raw, field=env_name)
+                    if _NON_CALLER_CTX_RE.search(expr[3:-2]):
+                        raise ValueError(
+                            f"existing standalone gate uses an unportable {env_name} expression; reconcile manually"
+                        )
+                    val = expr
+                else:
+                    val = raw
+                is_default = _is_default_standalone_author_expr(env_name, val)
+                if not is_default:
+                    custom_seen = True
+                if target_key in resolved and resolved[target_key] != val:
+                    raise ValueError(f"conflicting {target_key} bindings in standalone gate; reconcile manually")
+                resolved[target_key] = val
+    if not custom_seen:
+        return None
+    return resolved
+
+
 def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | str:
     """Return True/expression when an existing gate workflow actively mints a GitHub App token."""
     if repo_root is None:
@@ -678,11 +801,16 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | 
             if any(f"steps.{sid}.outputs." in step_if for sid in disabled_ids):
                 continue
             if _is_standalone_app_token_step(step):
+                if not _is_standard_gate_job_if(job.get("if")):
+                    raise ValueError(
+                        "existing standalone gate job uses a custom if condition on GitHub App token minting; "
+                        "pass --use-github-app-token or --no-use-github-app-token explicitly"
+                    )
                 return _resolve_standalone_app_step_if(step.get("if"), step_by_id=step_by_id)
     return False
 
 
-def _parse_auto_merge_env(env_map: Any) -> bool | str | None:
+def _parse_auto_merge_env(env_map: Any) -> bool | None:
     if not isinstance(env_map, Mapping) or "CODE_MOWER_GATE_ENABLE_AUTO_MERGE" not in env_map:
         return None
     raw = env_map["CODE_MOWER_GATE_ENABLE_AUTO_MERGE"]
@@ -693,21 +821,20 @@ def _parse_auto_merge_env(env_map: Any) -> bool | str | None:
             return True
         if raw == "false":
             return False
-        if not (raw.startswith("${{") and raw.endswith("}}")):
-            return False
-        try:
-            validated = _validate_bool_or_expr(raw, field="enable_auto_merge")
-        except ValueError:
-            return False
-        if isinstance(validated, str):
-            inner = validated[3:-2].strip()
-            if _NON_CALLER_CTX_RE.search(inner):
+        if "${{" in raw:
+            if not (raw.startswith("${{") and raw.endswith("}}")):
+                raise ValueError(
+                    "existing standalone gate uses an interpolated CODE_MOWER_GATE_ENABLE_AUTO_MERGE "
+                    "expression that cannot be losslessly migrated; reconcile manually"
+                )
+            validated = _validate_gha_expr(raw, field="CODE_MOWER_GATE_ENABLE_AUTO_MERGE")
+            if _NON_CALLER_CTX_RE.search(validated[3:-2]):
                 raise ValueError(
                     "existing gate workflow uses a job- or step-scoped CODE_MOWER_GATE_ENABLE_AUTO_MERGE "
                     "expression that is unavailable in a reusable workflow caller"
                 )
-            return _standalone_expr_to_bool_expr(validated)
-        return validated
+            return _parse_standalone_auto_merge_literal(validated)
+        return False
     return False
 
 
