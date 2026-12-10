@@ -2268,6 +2268,11 @@
       "target": "src/code_mower/templates/slack/hosted-app-manifest.json"
     },
     {
+      "kind": "template",
+      "source": "src/code_mower/templates/upgrade_workflow_baselines.json",
+      "target": "src/code_mower/templates/upgrade_workflow_baselines.json"
+    },
+    {
       "kind": "workflow",
       "source": "generated",
       "target": "src/code_mower/templates/workflows/audit-label-cleanup.yml.j2"
@@ -2381,6 +2386,11 @@
       "kind": "labeler",
       "source": "tools/trailer_comment_labeler.py",
       "target": "src/code_mower/trailer_comment_labeler.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/upgrade.py",
+      "target": "src/code_mower/upgrade.py"
     },
     {
       "kind": "core",

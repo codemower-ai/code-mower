@@ -90,6 +90,7 @@ from . import session as code_mower_session
 from . import slack_setup as code_mower_slack
 from . import saas_reviewer_labeler
 from . import trailer_comment_labeler
+from . import upgrade as code_mower_upgrade
 from . import work_orders as code_mower_work_orders
 from .provider_registry import REFERENCE_PROVIDERS
 from .providers import build_provider_model_env_report
@@ -499,12 +500,14 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "telemetry": "Inspect benchmark telemetry/event helpers.",
     "trailer-comment-labeler": "Apply labels from structured audit trailers.",
     "tracker": "Plan or apply guarded, idempotent Jira Cloud work-tracker mutations.",
+    "upgrade": "Upgrade managed workflows in place while preserving custom repo config.",
     "work-order": "Draft implementation work orders and builder experiment seeds.",
 }
 
 
 FIRST_USER_COMMANDS = (
     "init",
+    "upgrade",
     "session",
     "doctor",
     "checks",
@@ -659,6 +662,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "telemetry": code_mower_telemetry.main,
     "trailer-comment-labeler": trailer_comment_labeler.main,
     "tracker": code_mower_jira_mutations.main,
+    "upgrade": code_mower_upgrade.main,
     "work-order": code_mower_work_orders.work_order_main,
 }
 

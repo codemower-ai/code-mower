@@ -1,0 +1,594 @@
+{
+  "schema_version": 1,
+  "fragments": {
+    "v1.6.2": {
+      "local_audit_recompute_gate_job": "\n  recompute_gate:\n    name: recompute Code Mower gate\n    needs: [prepare, audit]\n    if: >-\n      always() &&\n      needs.audit.result != 'success' &&\n      needs.prepare.outputs.ready == 'true' &&\n      needs.prepare.outputs.pr_number != '' &&\n      needs.prepare.outputs.head_sha != ''\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    permissions:\n      actions: write\n    steps:\n      - name: Dispatch Code Mower gate recomputation\n        env:\n          GH_TOKEN: ${{ github.token }}\n          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}\n          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}\n        run: |\n          set -euo pipefail\n          gh workflow run code-mower-gate.yml \\\n            --repo \"${GITHUB_REPOSITORY}\" \\\n            --ref \"${{ github.event.repository.default_branch }}\" \\\n            -f \"pr_number=${PR_NUMBER}\" \\\n            -f \"head_sha=${HEAD_SHA}\""
+    }
+  },
+  "templates": {
+    "blind-review-artifacts-dry-run.yml.j2": [
+      {
+        "version": "v1.6.2",
+        "base_sha256": "4b4d86dd07dd08c4d8a26c2fa895f404bd37d243219c8a22103f28a5cbc0ecc3",
+        "target_sha256": "8c39ec06d494c49752d16708cf8380647438537c31febe4e9d9076d590c9b4eb",
+        "hunks": [
+          [
+            46,
+            47,
+            [
+              "        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a\n"
+            ]
+          ],
+          [
+            53,
+            54,
+            [
+              "        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c\n"
+            ]
+          ]
+        ]
+      }
+    ],
+    "builder-provenance.yml.j2": [
+      {
+        "version": "v1.6.2",
+        "base_sha256": "ec1bb15397037ff685e40eb79c968066edba5bb9c164d75315baebdc7fde8d04",
+        "target_sha256": "8e45602a7c493722d09c65922336718b2934e2d32da3a4a9862b0cdf6bc93c88",
+        "hunks": [
+          [
+            32,
+            33,
+            [
+              "        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a\n"
+            ]
+          ]
+        ]
+      }
+    ],
+    "code-mower-gate-health.yml.j2": [
+      {
+        "version": "v1.6.2",
+        "base_sha256": "f917b09e7bcef003c134306f3615bac109ebf1d1956bcbf4338da6052f0768fb",
+        "target_sha256": "8bde2a81b66a54d60674702a3f4a845cbc917fb756514e051840e38616c37cc1",
+        "hunks": [
+          [
+            32,
+            33,
+            []
+          ],
+          [
+            50,
+            76,
+            []
+          ],
+          [
+            78,
+            79,
+            [
+              "          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}\n"
+            ]
+          ],
+          [
+            93,
+            94,
+            []
+          ]
+        ]
+      }
+    ],
+    "code-mower-gate.yml.j2": [
+      {
+        "version": "v1.7.0",
+        "base_sha256": "bda909033e7d46f5f973395586f887a5c0eaa9e60d30d9b659bf9fcd38e769c9",
+        "target_sha256": "6725a0a875a72374525ed954ca8794967ec07f5c00a86da1280d1bc9d70bd15b",
+        "hunks": [
+          [
+            159,
+            160,
+            []
+          ],
+          [
+            210,
+            241,
+            []
+          ],
+          [
+            567,
+            582,
+            []
+          ],
+          [
+            588,
+            591,
+            [
+              "                  author=observed_author, labels=observed_labels)\n",
+              "          except (ValueError, KeyError, TypeError):\n"
+            ]
+          ]
+        ]
+      },
+      {
+        "version": "v1.6.2",
+        "base_sha256": "6725a0a875a72374525ed954ca8794967ec07f5c00a86da1280d1bc9d70bd15b",
+        "target_sha256": "2b4436e11071896640bf2138b33d6dbc7aec6823c594a0721c457e267813d9bf",
+        "hunks": [
+          [
+            61,
+            87,
+            []
+          ],
+          [
+            93,
+            94,
+            [
+              "          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}\n"
+            ]
+          ],
+          [
+            117,
+            118,
+            [
+              "          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}\n"
+            ]
+          ],
+          [
+            624,
+            628,
+            []
+          ],
+          [
+            638,
+            640,
+            []
+          ],
+          [
+            744,
+            799,
+            []
+          ],
+          [
+            820,
+            855,
+            [
+              "          automerge_labels_file=\"$(mktemp)\"\n",
+              "          if ! gh api --paginate --slurp \\\n",
+              "            \"repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100\" \\\n",
+              "            > \"${automerge_labels_file}\"; then\n",
+              "            rm -f \"${automerge_labels_file}\"\n",
+              "            echo \"::notice::Code Mower gate is green, but current auto-merge authorization could not be read.\"\n"
+            ]
+          ],
+          [
+            856,
+            923,
+            [
+              "          fi\n",
+              "          if ! python3 - \"${automerge_labels_file}\" \"${CODE_MOWER_GATE_AUTO_MERGE_LABEL}\" <<'PY'\n"
+            ]
+          ],
+          [
+            935,
+            957,
+            [
+              "          then\n"
+            ]
+          ],
+          [
+            958,
+            958,
+            [
+              "            echo \"::notice::Code Mower gate is green. Auto-merge remains off until label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is added.\"\n",
+              "            exit 0\n",
+              "          fi\n",
+              "          rm -f \"${automerge_labels_file}\"\n"
+            ]
+          ],
+          [
+            959,
+            959,
+            [
+              "          automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"\n",
+              "          automerge_attempt=1\n",
+              "          automerge_max_attempts=\"${CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS:-5}\"\n",
+              "          automerge_delay=\"${CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY:-5}\"\n",
+              "          case \"${automerge_max_attempts}\" in\n",
+              "            ''|*[!0-9]*) automerge_max_attempts=5 ;;\n",
+              "          esac\n",
+              "          case \"${automerge_delay}\" in\n",
+              "            ''|*[!0-9]*) automerge_delay=5 ;;\n",
+              "          esac\n",
+              "          while true; do\n"
+            ]
+          ]
+        ]
+      },
+      {
+        "version": "v1.6.1",
+        "base_sha256": "2b4436e11071896640bf2138b33d6dbc7aec6823c594a0721c457e267813d9bf",
+        "target_sha256": "70c876a0f90574ca58089edccd4c940b2853daaab4e29e53957eee72d2cdc8a5",
+        "hunks": [
+          [
+            48,
+            49,
+            [
+              "      (github.event_name != 'issue_comment' || (github.event.issue.pull_request && startsWith(github.event.comment.body, 'Code Mower context input') && contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association)))\n"
+            ]
+          ],
+          [
+            51,
+            54,
+            []
+          ],
+          [
+            74,
+            83,
+            [
+              "          if gh api \"repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels\" \\\n",
+              "            --jq '.[].name' | grep -Fxq -- \"${CODE_MOWER_GATE_OVERRIDE_LABEL}\"; then\n"
+            ]
+          ],
+          [
+            137,
+            138,
+            [
+              "          gh api \"repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels\" > \"${labels_file}\"\n"
+            ]
+          ],
+          [
+            336,
+            337,
+            []
+          ],
+          [
+            346,
+            346,
+            [
+              "                  latest_current_audit_verdict,\n"
+            ]
+          ],
+          [
+            351,
+            352,
+            []
+          ],
+          [
+            361,
+            361,
+            [
+              "                  latest_current_audit_verdict,\n"
+            ]
+          ],
+          [
+            398,
+            399,
+            [
+              "              for item in labels_payload\n"
+            ]
+          ],
+          [
+            444,
+            448,
+            []
+          ],
+          [
+            479,
+            480,
+            []
+          ],
+          [
+            485,
+            486,
+            [
+              "\n",
+              "          def latest_current_verdict(lane):\n",
+              "              return latest_current_audit_verdict(\n",
+              "                  lane,\n",
+              "                  comments,\n",
+              "                  head_sha=head_sha,\n",
+              "                  trusted_comment_author=trusted_comment_author,\n",
+              "                  decision_authorities=tuple(decision_authorities),\n",
+              "                  context_required=context_required,\n",
+              "              )\n"
+            ]
+          ],
+          [
+            488,
+            492,
+            [
+              "              return latest_current_audit_verdict_detail(\n",
+              "                  lane,\n",
+              "                  comments,\n",
+              "                  head_sha=head_sha,\n",
+              "                  trusted_comment_author=trusted_comment_author,\n",
+              "                  decision_authorities=tuple(decision_authorities),\n",
+              "                  context_required=context_required,\n"
+            ]
+          ],
+          [
+            493,
+            507,
+            []
+          ]
+        ]
+      },
+      {
+        "version": "v1.6.0",
+        "base_sha256": "70c876a0f90574ca58089edccd4c940b2853daaab4e29e53957eee72d2cdc8a5",
+        "target_sha256": "ddb94ea847a18a419dff910aec63a970e82761cd64df54130a745aca4d790bc9",
+        "hunks": [
+          [
+            32,
+            33,
+            []
+          ],
+          [
+            716,
+            744,
+            []
+          ]
+        ]
+      }
+    ],
+    "local-audit-publication.yml.j2": [
+      {
+        "version": "v1.6.2",
+        "base_sha256": "03bfaeea78f5a34ea12d576f2ffada2ff6f4ed7fbcf5cc419905e91be45be887",
+        "target_sha256": "473d5d0c43a5f4fc6494583ba910d3c611852aa5cfd86d244908c6de289ac717",
+        "hunks": [
+          [
+            20,
+            21,
+            []
+          ],
+          [
+            34,
+            35,
+            []
+          ],
+          [
+            49,
+            50,
+            [
+              "    needs: receipt\n"
+            ]
+          ],
+          [
+            57,
+            58,
+            []
+          ],
+          [
+            63,
+            65,
+            [
+              "              -F \"client_payload[publication_run_id]=${GITHUB_RUN_ID}\"; then\n"
+            ]
+          ]
+        ]
+      },
+      {
+        "version": "v1.6.1",
+        "base_sha256": "473d5d0c43a5f4fc6494583ba910d3c611852aa5cfd86d244908c6de289ac717",
+        "target_sha256": "5671928e548dcd12df81487a0aed37d74ea4254365c2dac73e3f169482859f66",
+        "hunks": [
+          [
+            12,
+            13,
+            [
+              "  group: code-mower-local-audit-publication\n"
+            ]
+          ]
+        ]
+      }
+    ],
+    "local-audit-request.yml.j2": [
+      {
+        "version": "v1.6.2",
+        "base_sha256": "6c6b988785637201e2500d394987abda19d049b4ceba8e66ccae1d0319373bb6",
+        "target_sha256": "8b06dd9301e35a13efcbfffb31b55005cc4ccdfbbb3347667f0ef33f66a81561",
+        "hunks": [
+          [
+            17,
+            37,
+            []
+          ],
+          [
+            39,
+            40,
+            [
+              "          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}\n"
+            ]
+          ]
+        ]
+      }
+    ],
+    "private-standalone-shadow.yml.j2": [
+      {
+        "version": "v1.6.2",
+        "base_sha256": "d5bb5c1d6d868661df9ff40db9a94f29b79347e1a7416601a72d83a17e695379",
+        "target_sha256": "dae08c9caa1d1d24a67914888b686fdaf013770f2c0c45e80c881349937914b9",
+        "hunks": [
+          [
+            97,
+            98,
+            [
+              "        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a\n"
+            ]
+          ]
+        ]
+      }
+    ],
+    "review-clear-stale.yml.j2": [
+      {
+        "version": "v1.6.1",
+        "base_sha256": "1832ed5185da87ae6867c3b26c34f24733dc81c855af0275d52f6bce7895021e",
+        "target_sha256": "9db8b94ba5ef43c971e2638d98bab8d2218d3011f32f7af5205891104efb5ff2",
+        "hunks": [
+          [
+            40,
+            42,
+            []
+          ],
+          [
+            67,
+            69,
+            []
+          ]
+        ]
+      }
+    ],
+    "self-hosted-local-audit.yml.j2": [
+      {
+        "version": "v1.6.2",
+        "base_sha256": "576a859d777feced0ac04fbf325df2ac25eff310dd4ee83711d6633bc071cc83",
+        "target_sha256": "671736c0d58c9529e7e5342655e2f0bb61963c62c037743b0f628d725c9dd820",
+        "hunks": [
+          [
+            40,
+            61,
+            []
+          ],
+          [
+            64,
+            65,
+            [
+              "          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}\n"
+            ]
+          ],
+          [
+            73,
+            74,
+            [
+              "    runs-on: [self-hosted, macOS, __LOCAL_AUDIT_RUNNER_LABEL__]\n"
+            ]
+          ],
+          [
+            87,
+            88,
+            []
+          ],
+          [
+            92,
+            94,
+            []
+          ],
+          [
+            106,
+            107,
+            [
+              "          echo \"Using Code Mower runner label __LOCAL_AUDIT_RUNNER_LABEL__\"\n"
+            ]
+          ]
+        ]
+      },
+      {
+        "version": "v1.6.1",
+        "base_sha256": "671736c0d58c9529e7e5342655e2f0bb61963c62c037743b0f628d725c9dd820",
+        "target_sha256": "c09d2f5872251e5732fd28ea0baa4e38cd299b182f2372bda0439afebbec25b2",
+        "hunks": [
+          [
+            60,
+            61,
+            [
+              "      cancel-in-progress: true\n"
+            ]
+          ],
+          [
+            292,
+            293,
+            []
+          ]
+        ]
+      }
+    ],
+    "trailer-comment-labeler.yml.j2": [
+      {
+        "version": "v1.6.2",
+        "base_sha256": "6c18c8e5184c15bb62ab501c9ad0377bbbffc3b8e0ec566f993bad9683179b70",
+        "target_sha256": "c2d4255b6262c108ebda801d051ba2eda156885f8aef0b85d37bde9997dff5a6",
+        "hunks": [
+          [
+            24,
+            25,
+            [
+              "      (github.event_name == 'repository_dispatch' && github.event.action == 'code-mower-local-audit-published') ||\n"
+            ]
+          ],
+          [
+            70,
+            95,
+            []
+          ],
+          [
+            99,
+            100,
+            [
+              "          GH_TOKEN: ${{ github.token }}\n"
+            ]
+          ],
+          [
+            104,
+            105,
+            []
+          ],
+          [
+            107,
+            109,
+            [
+              "          GITHUB_TOKEN: {% raw %}${{ github.token }}{% endraw %}\n"
+            ]
+          ],
+          [
+            122,
+            126,
+            [
+              "        if: github.event_name != 'repository_dispatch' || steps.publication.outputs.ready == 'true'\n"
+            ]
+          ],
+          [
+            127,
+            128,
+            [
+              "          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}\n"
+            ]
+          ]
+        ]
+      },
+      {
+        "version": "v1.6.1",
+        "base_sha256": "c2d4255b6262c108ebda801d051ba2eda156885f8aef0b85d37bde9997dff5a6",
+        "target_sha256": "dcf26a31483766f0d77f9f1da425aaac6979f3293ca4d695f8264b1c18955596",
+        "hunks": [
+          [
+            7,
+            8,
+            [
+              "    types: [created, edited]\n"
+            ]
+          ],
+          [
+            47,
+            58,
+            []
+          ]
+        ]
+      }
+    ],
+    "weekly-status.yml.j2": [
+      {
+        "version": "v1.6.2",
+        "base_sha256": "68f25c233d2b5384a6b56bd378ef94d545097677cbffba1cb8d03d3df1611afb",
+        "target_sha256": "1b4dbdf8b520e107ae3eefdcd2b49e5a9812c8ed2da76230410fdc4d5f730526",
+        "hunks": [
+          [
+            36,
+            37,
+            [
+              "      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405\n"
+            ]
+          ]
+        ]
+      }
+    ]
+  }
+}

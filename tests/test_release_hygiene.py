@@ -565,6 +565,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "telemetry",
                 "trailer-comment-labeler",
                 "tracker",
+                "upgrade",
                 "work-order",
             ),
         )

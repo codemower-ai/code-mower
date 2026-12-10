@@ -1,0 +1,4575 @@
+#!/usr/bin/env python3
+"""Single-command repository workflow upgrade preserving repo customizations."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import difflib
+import hashlib
+import json
+import os
+import re
+import shlex
+import stat
+import sys
+import tempfile
+import textwrap
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from . import config as cm_config
+from . import migration as cm_migration
+
+UPGRADE_REPORT_SCHEMA = "code_mower.upgradeReport.v1"
+WORKFLOW_BASELINES_REL_PATH = Path("templates") / "upgrade_workflow_baselines.json"
+EXIT_OK, EXIT_DRIFT, EXIT_ERROR = 0, 1, 2
+PIN_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,127}")
+HTTPS_REPO_URL_RE = re.compile(
+    r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*"
+)
+SSH_REPO_URL_RE = re.compile(
+    r"ssh://(?:[A-Za-z0-9][A-Za-z0-9._-]*@)?[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*"
+)
+SCP_REPO_URL_RE = re.compile(
+    r"git@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?:[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)+"
+)
+STANDALONE_REPO_URL_PLACEHOLDER = "https://github.com/OWNER/code-mower.git"
+JOB_KEY_RE = re.compile(r"^(\s+)(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_][A-Za-z0-9_.-]*))\s*:\s*(?:#.*)?$")
+JOBS_KEY_RE = re.compile(r"""^(?:jobs|"jobs"|'jobs')\s*:\s*(?:#.*)?$""")
+STEPS_KEY_RE = re.compile(r"""^(?:steps|"steps"|'steps')\s*:\s*(?:#.*)?$""")
+STANDALONE_REPO_URL_KEY = "CODE_MOWER_STANDALONE_REPO_URL"
+STANDALONE_REF_KEY = cm_migration.STANDALONE_PIN_REF_KEY
+STANDALONE_EXTRA_KEY_RE = re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]+$")
+PIN_ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+EXPORT_KEY_PREFIX_RE = re.compile(r"^export[ \t]+([A-Za-z_][A-Za-z0-9_]*)$")
+STANDALONE_UNSAFE_VAL_CHARS = frozenset({'"', "'", "`", "$", "\\", ";", "|", "&"})
+UNQUOTED_PIN_METACHARS = frozenset({";", "&", "|", "<", ">", "`", "$", "(", ")", "'", '"', "\\"})
+APP_TOKEN_MARKERS = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
+APP_TOKEN_ACTION = "create-github-app-token"
+VALID_PERMISSION_LEVELS = frozenset({"read", "write", "none"})
+VALID_PERMISSION_SCALARS = frozenset({"read-all", "write-all"})
+PERMISSION_SCOPE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+PERMISSIONS_KEY_RE = re.compile(r"""^(?:permissions|"permissions"|'permissions')\s*:(.*)$""")
+TRACKED_TOKEN_VARS = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "CODE_MOWER_GATE_AUTOMERGE_TOKEN", "DISPATCH_TOKEN"})
+ALL_TOKEN_BIND_RE = re.compile(
+    r"""(?m)^\s+(?:(["'])(GH_TOKEN|GITHUB_TOKEN|CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN)\1|(GH_TOKEN|GITHUB_TOKEN|CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN))\s*:\s*([^\n#]+)"""
+)
+PURE_GHA_EXPR_RE = re.compile(r"""^\s*\$\{\{[^}]+\}\}\s*$""")
+BLOCK_SCALAR_INDICATORS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
+MAC_RUNNER_ALLOWED_CASE_RE = re.compile(r"""(?m)^\s*case\s+["']?\$\{?LANE\}?["']?\s+in\s+([^)\n]+)\)""")
+MAC_RUNNER_POLICY_VARS = (
+    "builder_labels_json",
+    "branch_prefixes_json",
+    "branch_policy_json",
+    "provenance_labels_json",
+    "builder_authors_json",
+    "configured_trusted_authors",
+    "audit_labels_json",
+    "audit_block_filter",
+    "ready_label",
+    "owner_label",
+    "owner_labels_json",
+)
+STEP_WITH_TOKEN_KEY_RE = re.compile(r"""^\s+(?:"token"|'token'|token)\s*:\s*(.*)$""")
+STEP_FLOW_WITH_TOKEN_RE = re.compile(
+    r"""(?m)^\s*(?:-\s+)?(?:with|"with"|'with')\s*:\s*\{[^}\n]*(?:["']?token["']?)\s*:"""
+)
+LANE_README_ROW_RE = re.compile(
+    r"""(?m)^\|\s*[^|\n]+\|\s*`lanes/([A-Za-z0-9][A-Za-z0-9_-]*)\.md`\s*\|\s*`builder:[^`\n]+`\s*\|\s*`dispatched:([A-Za-z0-9][A-Za-z0-9_-]*)`\s*\|"""
+)
+LANE_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?$")
+WORKFLOW_SUPPORT_PATH_RE = re.compile(
+    r"""(?:(?<![A-Za-z0-9_./:-])(?:\./)?|(?<=\}/))((?:tools|scripts)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)(?![A-Za-z0-9_./-])"""
+)
+WORKFLOW_REPO_SCRIPT_PATH_RE = re.compile(
+    r"""(?:(?<![A-Za-z0-9_./:-])(?:\./)?|(?<=\}/))((?:\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|sh|bash|zsh|rb|pl|js|mjs|cjs|ts))(?![A-Za-z0-9_./-])"""
+)
+WORKFLOW_INVOKED_REL_PATH_RE = re.compile(
+    r"""(?:(?:^|[;&|]\s*|\b(?:python3?|bash|sh|zsh|env|exec)\s+(?:-o\s+[A-Za-z]+\s+|-(?!c\b|m\b|o\b)[A-Za-z0-9]+\s+)*)["']?(?:\./)?|(?<=\s)["']?\./)((?:\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)["']?(?![A-Za-z0-9_./-])"""
+)
+WORKFLOW_INVOKED_ROOT_SCRIPT_RE = re.compile(
+    r"""(?:\b(?:python3?|bash|sh|zsh|exec)\s+(?:-o\s+[A-Za-z]+\s+|-(?!c\b|m\b|o\b)[A-Za-z0-9]+\s+)*["']?(?:\./)?|(?<=\s)["']?\./)([A-Za-z0-9_][A-Za-z0-9_.-]*)["']?(?![A-Za-z0-9_./-])"""
+)
+GHA_SECRET_REF_RE = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b")
+GHA_VAR_REF_RE = re.compile(r"\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b")
+KNOWN_TOKEN_PREFIX_RE = re.compile(r"\b(?:github_pat|gh[pousr])_[A-Za-z0-9_]+\b")
+EXTRA_WORKFLOW_STANDALONE_KEY_RE = re.compile(r"^(?:CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)$")
+WORKFLOW_PATH_ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]*_(?:PATH|FILE|DIR|LOG|REPORT)$")
+HANDLED_STANDALONE_ENV_KEYS = frozenset({STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY, "CODE_MOWER_STANDALONE_SOURCE_DIR"})
+WORKFLOW_SHELL_STANDALONE_ASSIGN_RE = re.compile(
+    r"""(?:^|[;&|]\s*|\brun:\s*|\bexport[ \t]+|\benv[ \t]+)(CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)=(?!=)("[^"\n]*"|'[^'\n]*'|[^\s#;|&]*)"""
+)
+WORKING_DIR_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"working-directory"|'working-directory'|working-directory)\s*:\s*(.+)$""")
+FLOW_WORKING_DIR_RE = re.compile(r"""\{[^}\n]*(?:["']?working-directory["']?)\s*:""")
+RUNS_ON_KEY_RE = re.compile(r"""^(?:"runs-on"|'runs-on'|runs-on)\s*:(.*)$""")
+STEP_USES_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
+FLOW_STEP_USES_RE = re.compile(r"""\{[^}\n]*(?:["']?uses["']?)\s*:\s*([^,}]+)""")
+JOB_USES_KEY_RE = re.compile(r"""^(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
+STEP_WITH_KEY_RE = re.compile(r"""^(?:-\s+)?(?:"with"|'with'|with)\s*:(.*)$""")
+KNOWN_LANE_WORKFLOW_STEM_RE = re.compile(
+    r"^[a-z0-9][a-z0-9-]*(?:-(?:audit|reviewer)(?:-(?:labeler|bridge))?|-clear-stale)$"
+)
+STEP_DEP_REF_RE = re.compile(r"\bsteps\.([A-Za-z0-9_-]+)\.(?:outputs|outcome|conclusion)\b")
+CODE_MOWER_WORKFLOW_MARKERS = (
+    "code-mower",
+    "code_mower",
+    "CODE_MOWER_",
+    "audit_labeler_lib",
+    "local_cli_audit",
+    "Code Mower",
+)
+
+
+_NO_DATE_YAML_LOADERS: dict[int, type[Any]] = {}
+
+
+def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
+    key = id(yaml_mod)
+    loader_cls = _NO_DATE_YAML_LOADERS.get(key)
+    if loader_cls is None:
+        class _NoDateSafeLoader(yaml_mod.SafeLoader):
+            pass
+
+        _NoDateSafeLoader.yaml_implicit_resolvers = {
+            ch: [(tag, rx) for tag, rx in entries if tag != "tag:yaml.org,2002:timestamp"]
+            for ch, entries in yaml_mod.SafeLoader.yaml_implicit_resolvers.items()
+        }
+        _NO_DATE_YAML_LOADERS[key] = _NoDateSafeLoader
+        loader_cls = _NoDateSafeLoader
+    return yaml_mod.load(text, Loader=loader_cls)
+
+
+def _load_yaml_module() -> Any | None:
+    try:
+        import yaml as yaml_mod
+    except ImportError:
+        return None
+    return yaml_mod
+
+
+def _is_github_workflow_path(path: str) -> bool:
+    normalized = path.replace("\\", "/")
+    return normalized.startswith(".github/workflows/") and normalized.endswith((".yml", ".yaml"))
+
+
+def _strip_yaml_comment(raw: str) -> str:
+    in_single, in_double = False, False
+    for idx, ch in enumerate(raw):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single and (idx == 0 or raw[idx - 1] != "\\"):
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or raw[idx - 1].isspace()):
+            return raw[:idx].rstrip()
+    return raw.rstrip()
+
+
+def _unquote_yaml_value(raw: str) -> str:
+    val = _strip_yaml_comment(raw).strip()
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            decoded = json.loads(val)
+            if isinstance(decoded, str):
+                return decoded
+        except json.JSONDecodeError:
+            pass
+        return val[1:-1]
+    return val
+
+
+def _extract_workflow_env_json(text: str, env_key: str) -> tuple[bool, Any]:
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is not None:
+        try:
+            wf = _safe_load_yaml(yaml_mod, text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping):
+            env_maps: list[Mapping[str, Any]] = []
+            if isinstance(wf.get("env"), Mapping):
+                env_maps.append(wf["env"])
+            if isinstance(wf.get("jobs"), Mapping):
+                env_maps.extend(j["env"] for j in wf["jobs"].values() if isinstance(j, Mapping) and isinstance(j.get("env"), Mapping))
+            for env_map in env_maps:
+                if env_key not in env_map:
+                    continue
+                raw = env_map.get(env_key)
+                if isinstance(raw, str):
+                    try:
+                        return True, json.loads(raw)
+                    except json.JSONDecodeError:
+                        return True, None
+                return True, raw
+        return False, None
+    key_re = re.compile(rf"^\s*{re.escape(env_key)}\s*:\s*(.+)$")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if m := key_re.match(line):
+            raw_val = _unquote_yaml_value(m.group(1))
+            try:
+                return True, json.loads(raw_val)
+            except json.JSONDecodeError:
+                return True, None
+    return False, None
+
+
+def _format_yaml_error_safe(exc: Exception) -> str:
+    """Format a PyYAML error without echoing source snippets that may contain credentials."""
+    problem = getattr(exc, "problem", None)
+    mark = getattr(exc, "problem_mark", None)
+    loc = (
+        f" at line {mark.line + 1}, column {mark.column + 1}"
+        if (mark is not None and hasattr(mark, "line") and hasattr(mark, "column"))
+        else ""
+    )
+    if isinstance(problem, str) and problem.strip():
+        return f"{type(exc).__name__}: {problem.strip()}{loc}"
+    return f"{type(exc).__name__}{loc}"
+
+
+def _extract_workflow_runs_on(text: str) -> dict[str, Any]:
+    yaml_mod = _load_yaml_module()
+    out: dict[str, Any] = {}
+    if yaml_mod is not None:
+        try:
+            wf = _safe_load_yaml(yaml_mod, text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                if not isinstance(job, Mapping) or "runs-on" not in job:
+                    continue
+                raw = job["runs-on"]
+                if isinstance(raw, str):
+                    out[str(jid)] = raw.strip()
+                elif isinstance(raw, list):
+                    out[str(jid)] = [str(item).strip() for item in raw]
+                elif isinstance(raw, Mapping):
+                    out[str(jid)] = json.dumps(raw, sort_keys=True)
+                else:
+                    out[str(jid)] = str(raw).strip()
+        return out
+    lines = text.splitlines()
+    jobs, bounds, _, _, _ = _parse_job_steps(lines)
+    for jid, (js, je) in bounds.items():
+        hdr_end = jobs[jid][0][2] if jobs.get(jid) else je
+        idx = js + 1
+        while idx < hdr_end:
+            ln = lines[idx]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+                continue
+            cur_ind = len(ln) - len(ln.lstrip(" "))
+            if m := RUNS_ON_KEY_RE.match(stripped):
+                end, next_idx = _capture_yaml_block(lines, idx, cur_ind)
+                rhs = _strip_yaml_comment(m.group(1)).strip()
+                if rhs:
+                    if rhs.startswith("[") and rhs.endswith("]"):
+                        out[jid] = [_unquote_yaml_value(p).strip() for p in rhs[1:-1].split(",") if p.strip()]
+                    else:
+                        out[jid] = _unquote_yaml_value(rhs).strip()
+                else:
+                    children = [
+                        _strip_yaml_comment(c).strip()
+                        for c in lines[idx + 1 : end]
+                        if c.strip() and not c.strip().startswith("#")
+                    ]
+                    if children and all(c.startswith("-") for c in children):
+                        out[jid] = [_unquote_yaml_value(re.sub(r"^-\s*", "", c)).strip() for c in children]
+                    else:
+                        out[jid] = "\n".join(children)
+                idx = next_idx
+                continue
+            idx += 1
+    return out
+
+
+def _extract_workflow_working_directories(text: str) -> dict[tuple[str, ...], str]:
+    yaml_mod = _load_yaml_module()
+    out: dict[tuple[str, ...], str] = {}
+    if yaml_mod is not None:
+        try:
+            wf = _safe_load_yaml(yaml_mod, text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping):
+            wf_def = wf.get("defaults")
+            if isinstance(wf_def, Mapping) and isinstance(wf_def.get("run"), Mapping):
+                wd = wf_def["run"].get("working-directory")
+                if wd is not None and str(wd).strip():
+                    out[("workflow",)] = str(wd).strip()
+            if isinstance(wf.get("jobs"), Mapping):
+                for jid, job in wf["jobs"].items():
+                    if not isinstance(job, Mapping):
+                        continue
+                    jkey = str(jid)
+                    j_def = job.get("defaults")
+                    if isinstance(j_def, Mapping) and isinstance(j_def.get("run"), Mapping):
+                        wd = j_def["run"].get("working-directory")
+                        if wd is not None and str(wd).strip():
+                            out[("job", jkey)] = str(wd).strip()
+                    if isinstance(job.get("steps"), list):
+                        for idx, st in enumerate(job["steps"]):
+                            if not isinstance(st, Mapping):
+                                continue
+                            wd = st.get("working-directory")
+                            if wd is not None and str(wd).strip():
+                                ident = str(st.get("id") or st.get("name") or f"#{idx}")
+                                out[("step", jkey, ident)] = str(wd).strip()
+        return out
+    lines = text.splitlines()
+    jobs, bounds, _, _, _ = _parse_job_steps(lines)
+    covered_steps: set[int] = set()
+    for jid, spans in jobs.items():
+        for idx, (_, _, s, e) in enumerate(spans):
+            covered_steps.update(range(s, e))
+            blk = lines[s:e]
+            ident = _step_id(blk) or _step_name(blk) or f"#{idx}"
+            for ln in blk:
+                cleaned = _strip_yaml_comment(ln)
+                if FLOW_WORKING_DIR_RE.search(cleaned):
+                    out[("step", jid, ident)] = "<flow>"
+                elif m := WORKING_DIR_KEY_RE.match(cleaned):
+                    if val := _unquote_yaml_value(m.group(1)).strip():
+                        out[("step", jid, ident)] = val
+    covered_jobs: set[int] = set()
+    for jid, (js, je) in bounds.items():
+        covered_jobs.update(range(js, je))
+        for i in range(js, je):
+            if i in covered_steps:
+                continue
+            cleaned = _strip_yaml_comment(lines[i])
+            if FLOW_WORKING_DIR_RE.search(cleaned):
+                out[("job", jid)] = "<flow>"
+            elif m := WORKING_DIR_KEY_RE.match(cleaned):
+                if val := _unquote_yaml_value(m.group(1)).strip():
+                    out[("job", jid)] = val
+    for i, ln in enumerate(lines):
+        if i in covered_jobs:
+            continue
+        cleaned = _strip_yaml_comment(ln)
+        if FLOW_WORKING_DIR_RE.search(cleaned):
+            out[("workflow",)] = "<flow>"
+        elif m := WORKING_DIR_KEY_RE.match(cleaned):
+            if val := _unquote_yaml_value(m.group(1)).strip():
+                out[("workflow",)] = val
+    return out
+
+
+def _extract_workflow_shell_standalone_assignments(text: str) -> dict[str, set[str]]:
+    found: dict[str, set[str]] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cleaned = _strip_yaml_comment(stripped)
+        for m in WORKFLOW_SHELL_STANDALONE_ASSIGN_RE.finditer(cleaned):
+            k = m.group(1)
+            raw_v = m.group(2).strip()
+            found.setdefault(k, set()).add(raw_v)
+    return found
+
+
+def _normalize_yaml_scalar_value(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bool):
+        return "true" if raw else "false"
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, (int, float)):
+        return str(raw)
+    if isinstance(raw, (datetime.date, datetime.datetime)):
+        return raw.isoformat()
+    return json.dumps(raw, sort_keys=True, default=str)
+
+
+def _extract_workflow_jobs_and_uses(text: str) -> dict[str, str | None]:
+    yaml_mod = _load_yaml_module()
+    out: dict[str, str | None] = {}
+    if yaml_mod is not None:
+        try:
+            wf = _safe_load_yaml(yaml_mod, text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                jkey = str(jid)
+                raw_uses = job.get("uses") if isinstance(job, Mapping) else None
+                out[jkey] = _normalize_step_uses(raw_uses) if isinstance(raw_uses, str) and raw_uses.strip() else None
+        return out
+    lines = text.splitlines()
+    _, bounds, _, jobs_count, unparsed_job = _parse_job_steps(lines)
+    if unparsed_job or (jobs_count == 0 and re.search(r"(?m)^jobs\s*:\s*\{", text)):
+        raise UpgradeError(
+            "cannot parse flow-style or complex workflow jobs mapping without PyYAML; reconcile manually",
+            config_valid=True,
+        )
+    for jid, (js, je) in bounds.items():
+        out[jid] = None
+        child_ind = -1
+        for i in range(js + 1, je):
+            ln = lines[i]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            cur_ind = len(ln) - len(ln.lstrip(" "))
+            if child_ind < 0:
+                child_ind = cur_ind
+            if cur_ind == child_ind:
+                cleaned = _strip_yaml_comment(stripped)
+                if m := JOB_USES_KEY_RE.match(cleaned):
+                    out[jid] = _normalize_step_uses(_unquote_yaml_value(m.group(1))) or None
+                    break
+    return out
+
+
+def _extract_step_with_map_stdlib(step_lines: Sequence[str]) -> dict[str, str]:
+    if not step_lines:
+        return {}
+    first_raw = step_lines[0]
+    first_clean = _strip_yaml_comment(first_raw)
+    if re.search(r"""\{[^}\n]*(?:["']?with["']?)\s*:""", first_clean):
+        raise UpgradeError(
+            "cannot parse flow-style step with: mapping without PyYAML; reconcile manually",
+            config_valid=True,
+        )
+    m_dash = re.match(r"^(\s*-\s+)", first_raw)
+    key_ind = len(m_dash.group(1)) if m_dash else -1
+    with_idx, with_ind, with_rhs = -1, -1, ""
+    if m0 := STEP_WITH_KEY_RE.match(first_clean.strip()):
+        with_idx, with_ind, with_rhs = 0, len(first_raw) - len(first_raw.lstrip(" ")), m0.group(1).strip()
+    else:
+        for idx in range(1, len(step_lines)):
+            ln = step_lines[idx]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            ln_ind = len(ln) - len(ln.lstrip(" "))
+            if key_ind < 0:
+                key_ind = ln_ind
+            if ln_ind == key_ind:
+                cleaned = _strip_yaml_comment(stripped)
+                if mw := STEP_WITH_KEY_RE.match(cleaned):
+                    with_idx, with_ind, with_rhs = idx, ln_ind, mw.group(1).strip()
+                    break
+    if with_idx < 0:
+        return {}
+    if with_rhs.startswith("{"):
+        return {k: v for k, v in _parse_flow_env_entries(with_rhs)}
+    if with_rhs:
+        raise UpgradeError(
+            "cannot parse scalar or malformed step with: value without PyYAML; reconcile manually",
+            config_valid=True,
+        )
+    end_idx, _ = _capture_yaml_block(step_lines, with_idx, with_ind)
+    entry_re = re.compile(r"""^\s+(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:\s*(.*)$""")
+    out: dict[str, str] = {}
+    child_ind, idx = -1, with_idx + 1
+    while idx < end_idx:
+        ln = step_lines[idx]
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        cur_ind = len(ln) - len(ln.lstrip(" "))
+        if child_ind < 0:
+            child_ind = cur_ind
+        if cur_ind == child_ind and (m := entry_re.match(ln)):
+            k = m.group(1) or m.group(2) or m.group(3)
+            raw_v = _strip_yaml_comment(m.group(4)).strip()
+            if raw_v in ("|", "|-", "|+", ">", ">-", ">+"):
+                b_end, next_idx = _capture_yaml_block(step_lines, idx, cur_ind)
+                out[k] = "\n".join(c.strip() for c in step_lines[idx + 1 : b_end] if c.strip())
+                idx = next_idx
+                continue
+            if not raw_v:
+                b_end, next_idx = _capture_yaml_block(step_lines, idx, cur_ind)
+                nested = [c.strip() for c in step_lines[idx + 1 : b_end] if c.strip() and not c.strip().startswith("#")]
+                out[k] = "\n".join(nested) if nested else ""
+                idx = next_idx
+                continue
+            if raw_v in ("~", "null", "Null", "NULL"):
+                val = ""
+            elif raw_v in ("True", "TRUE"):
+                val = "true"
+            elif raw_v in ("False", "FALSE"):
+                val = "false"
+            else:
+                val = _unquote_yaml_value(raw_v)
+            out[k] = val
+        idx += 1
+    return out
+
+
+def _extract_workflow_step_with_maps(text: str) -> dict[tuple[str, str, int], dict[str, str]]:
+    yaml_mod = _load_yaml_module()
+    out: dict[tuple[str, str, int], dict[str, str]] = {}
+    if yaml_mod is not None:
+        try:
+            wf = _safe_load_yaml(yaml_mod, text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                if not isinstance(job, Mapping) or not isinstance(job.get("steps"), list):
+                    continue
+                jkey = str(jid)
+                occ: dict[str, int] = {}
+                for st in job["steps"]:
+                    if not isinstance(st, Mapping):
+                        continue
+                    raw_uses = st.get("uses")
+                    if not isinstance(raw_uses, str):
+                        continue
+                    norm = _normalize_step_uses(raw_uses)
+                    if not norm or norm == "actions/create-github-app-token":
+                        continue
+                    idx = occ.get(norm, 0)
+                    occ[norm] = idx + 1
+                    raw_with = st.get("with")
+                    w_map: dict[str, str] = {}
+                    if isinstance(raw_with, Mapping):
+                        for wk, wv in raw_with.items():
+                            w_map[str(wk)] = _normalize_yaml_scalar_value(wv)
+                    out[(jkey, norm, idx)] = w_map
+        return out
+    lines = text.splitlines()
+    jobs, _, _, _, _ = _parse_job_steps(lines)
+    for jid, spans in jobs.items():
+        occ = {}
+        for _, _, s, e in spans:
+            step_lines = lines[s:e]
+            step_uses = ""
+            first_raw = step_lines[0]
+            first_clean = _strip_yaml_comment(first_raw)
+            if fm := FLOW_STEP_USES_RE.search(first_clean):
+                step_uses = _normalize_step_uses(_unquote_yaml_value(fm.group(1)))
+            elif m := STEP_USES_KEY_RE.match(first_clean):
+                step_uses = _normalize_step_uses(_unquote_yaml_value(m.group(1)))
+            else:
+                m_dash = re.match(r"^(\s*-\s+)", first_raw)
+                key_ind = len(m_dash.group(1)) if m_dash else -1
+                for ln in step_lines[1:]:
+                    if not ln.strip() or ln.strip().startswith("#"):
+                        continue
+                    ln_ind = len(ln) - len(ln.lstrip(" "))
+                    if key_ind < 0:
+                        key_ind = ln_ind
+                    if ln_ind == key_ind:
+                        cleaned = _strip_yaml_comment(ln)
+                        if m := STEP_USES_KEY_RE.match(cleaned):
+                            step_uses = _normalize_step_uses(_unquote_yaml_value(m.group(1)))
+                            break
+            if not step_uses or step_uses == "actions/create-github-app-token":
+                continue
+            idx = occ.get(step_uses, 0)
+            occ[step_uses] = idx + 1
+            out[(jid, step_uses, idx)] = _extract_step_with_map_stdlib(step_lines)
+    return out
+
+
+def _step_scalar_prop_stdlib(step_lines: Sequence[str], prop: str) -> str:
+    if not step_lines:
+        return ""
+    first_raw = step_lines[0]
+    first_clean = _strip_yaml_comment(first_raw)
+    flow_re = re.compile(rf"""\{{[^}}\n]*(?:["']?{re.escape(prop)}["']?)\s*:\s*([^,}}]+)""")
+    if fm := flow_re.search(first_clean):
+        return _unquote_yaml_value(fm.group(1)).strip()
+    prop_re = re.compile(rf"""^(?:-\s+)?(?:"{re.escape(prop)}"|'{re.escape(prop)}'|{re.escape(prop)})\s*:\s*(.+)$""")
+    if m0 := prop_re.match(first_clean.strip()):
+        return _unquote_yaml_value(m0.group(1)).strip()
+    m_dash = re.match(r"^(\s*-\s+)", first_raw)
+    key_ind = len(m_dash.group(1)) if m_dash else -1
+    for ln in step_lines[1:]:
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        ln_ind = len(ln) - len(ln.lstrip(" "))
+        if key_ind < 0:
+            key_ind = ln_ind
+        if ln_ind == key_ind:
+            cleaned = _strip_yaml_comment(stripped)
+            if m := prop_re.match(cleaned):
+                return _unquote_yaml_value(m.group(1)).strip()
+    return ""
+
+
+def _normalize_run_script_body(
+    body: str,
+    *,
+    migrated_pin_vals: Mapping[str, str] | None = None,
+    pin: str | None = None,
+) -> str:
+    dedented = textwrap.dedent(body.replace("\r\n", "\n"))
+    out_lines: list[str] = []
+    for ln in dedented.splitlines():
+        if (migrated_pin_vals or pin is not None) and (
+            m := re.fullmatch(
+                r"""\s*(?:export[ \t]+)?(CODE_MOWER_STANDALONE_(?:REF|REPO_URL|SOURCE_DIR))=(?!=)("[^"\n]*"|'[^'\n]*'|[^\s#;|&]*)\s*""",
+                ln,
+            )
+        ):
+            k, raw_v = m.group(1), m.group(2).strip()
+            unq_v = _unquote_yaml_value(raw_v).strip()
+            if migrated_pin_vals and k in migrated_pin_vals and unq_v == migrated_pin_vals[k]:
+                continue
+            if k == STANDALONE_REF_KEY and pin is not None and "$" not in unq_v:
+                continue
+        out_lines.append(ln)
+    while out_lines and out_lines[0] == "":
+        out_lines.pop(0)
+    while out_lines and out_lines[-1] == "":
+        out_lines.pop()
+    return "\n".join(out_lines)
+
+
+def _fold_yaml_block_lines(dedented: str) -> str:
+    lines = dedented.splitlines()
+    out: list[str] = []
+    prev_kind: str | None = None
+    blank_count = 0
+    for ln in lines:
+        if ln == "":
+            blank_count += 1
+            prev_kind = "blank"
+            continue
+        cur_kind = "indented" if ln[0] in (" ", "\t") else "plain"
+        if not out:
+            out.append("\n" * blank_count + ln)
+        elif prev_kind == "blank":
+            sep = "\n" * blank_count if (cur_kind == "plain" and not out[-1].startswith((" ", "\t"))) else "\n" * (blank_count + 1)
+            out.append(sep + ln)
+        elif prev_kind == "plain" and cur_kind == "plain":
+            out[-1] = f"{out[-1]} {ln}"
+        else:
+            out.append("\n" + ln)
+        blank_count = 0
+        prev_kind = cur_kind
+    return "".join(out)
+
+
+def _extract_step_run_body_stdlib(blk: Sequence[str]) -> tuple[bool, str]:
+    if not blk:
+        return False, ""
+    first_raw = blk[0]
+    first_clean = _strip_yaml_comment(first_raw)
+    if fm := re.search(r"""\{[^}\n]*(?:["']?run["']?)\s*:\s*([^,}]+)""", first_clean):
+        return True, _unquote_yaml_value(fm.group(1))
+    run_line_re = re.compile(r"""^(?:-\s+)?(?:"run"|'run'|run)\s*:(.*)$""")
+    run_idx, run_ind, run_rhs = -1, -1, ""
+    if m0 := run_line_re.match(first_raw.strip()):
+        run_idx = 0
+        run_ind = len(first_raw) - len(first_raw.lstrip(" "))
+        run_rhs = m0.group(1).strip()
+    else:
+        m_dash = re.match(r"^(\s*-\s+)", first_raw)
+        key_ind = len(m_dash.group(1)) if m_dash else -1
+        for idx, ln in enumerate(blk[1:], start=1):
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            ln_ind = len(ln) - len(ln.lstrip(" "))
+            if key_ind < 0:
+                key_ind = ln_ind
+            if ln_ind == key_ind:
+                if mr := run_line_re.match(stripped):
+                    run_idx, run_ind, run_rhs = idx, ln_ind, mr.group(1).strip()
+                    break
+    if run_idx < 0:
+        return False, ""
+    rhs_clean = _strip_yaml_comment(run_rhs).strip()
+    if re.fullmatch(r"[|>][0-9]*[+-]?", rhs_clean):
+        body_lines: list[str] = []
+        for ln in blk[run_idx + 1 :]:
+            if not ln.strip():
+                body_lines.append("")
+                continue
+            ln_ind = len(ln) - len(ln.lstrip(" "))
+            if ln_ind <= run_ind:
+                break
+            body_lines.append(ln)
+        dedented = textwrap.dedent("\n".join(body_lines))
+        return True, (_fold_yaml_block_lines(dedented) if rhs_clean.startswith(">") else dedented)
+    return True, _unquote_yaml_value(run_rhs)
+
+
+def _extract_workflow_run_steps_stdlib(
+    text: str,
+    *,
+    migrated_pin_vals: Mapping[str, str] | None = None,
+    pin: str | None = None,
+) -> dict[tuple[str, str, int], str]:
+    out: dict[tuple[str, str, int], str] = {}
+    lines = text.splitlines()
+    jobs, _, _, _, _ = _parse_job_steps(lines)
+    for jid, spans in jobs.items():
+        occ: dict[str, int] = {}
+        for _, _, s, e in spans:
+            blk = lines[s:e]
+            if not blk or _is_app_token_step(blk):
+                continue
+            first_raw = blk[0]
+            first_clean = _strip_yaml_comment(first_raw)
+            has_uses = bool(FLOW_STEP_USES_RE.search(first_clean) or STEP_USES_KEY_RE.match(first_clean))
+            m_dash = re.match(r"^(\s*-\s+)", first_raw)
+            key_ind = len(m_dash.group(1)) if m_dash else -1
+            for ln in blk[1:]:
+                stripped = ln.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                ln_ind = len(ln) - len(ln.lstrip(" "))
+                if key_ind < 0:
+                    key_ind = ln_ind
+                if ln_ind == key_ind and STEP_USES_KEY_RE.match(_strip_yaml_comment(stripped)):
+                    has_uses = True
+            has_run, raw_run = _extract_step_run_body_stdlib(blk)
+            if not has_run or has_uses:
+                continue
+            raw_id = _step_scalar_prop_stdlib(blk, "id")
+            raw_name = _step_scalar_prop_stdlib(blk, "name")
+            ident = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else "<unnamed>")
+            idx = occ.get(ident, 0)
+            occ[ident] = idx + 1
+            out[(jid, ident, idx)] = _normalize_run_script_body(
+                raw_run,
+                migrated_pin_vals=migrated_pin_vals,
+                pin=pin,
+            )
+    return out
+
+
+def _extract_workflow_run_steps(
+    text: str,
+    *,
+    migrated_pin_vals: Mapping[str, str] | None = None,
+    pin: str | None = None,
+) -> dict[tuple[str, str, int], str]:
+    yaml_mod = _load_yaml_module()
+    out: dict[tuple[str, str, int], str] = {}
+    if yaml_mod is not None:
+        try:
+            wf = _safe_load_yaml(yaml_mod, text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                if not isinstance(job, Mapping) or not isinstance(job.get("steps"), list):
+                    continue
+                jkey = str(jid)
+                occ: dict[str, int] = {}
+                for st in job["steps"]:
+                    if not isinstance(st, Mapping) or "run" not in st or "uses" in st:
+                        continue
+                    raw_id = str(st.get("id") or "").strip()
+                    raw_name = str(st.get("name") or "").strip()
+                    raw_run = "" if st.get("run") is None else str(st.get("run"))
+                    step_blob = f"{raw_id}\n{raw_name}\n{raw_run}\n{st.get('env') or ''}"
+                    if raw_id == "app-token-check" or any(mk in step_blob for mk in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION)):
+                        continue
+                    ident = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else "<unnamed>")
+                    idx = occ.get(ident, 0)
+                    occ[ident] = idx + 1
+                    out[(jkey, ident, idx)] = _normalize_run_script_body(
+                        raw_run,
+                        migrated_pin_vals=migrated_pin_vals,
+                        pin=pin,
+                    )
+        return out
+    return _extract_workflow_run_steps_stdlib(text, migrated_pin_vals=migrated_pin_vals, pin=pin)
+
+
+def _template_text_matches(template_text: str, candidate: str) -> bool:
+    if "__" not in template_text:
+        return template_text == candidate
+    parts = re.split(r"__[A-Z][A-Z0-9_]*__", template_text)
+    if len(parts) == 1:
+        return template_text == candidate
+    pattern = r"[^\n]*".join(re.escape(p) for p in parts)
+    return bool(re.fullmatch(pattern, candidate))
+
+
+def _resolve_workflow_template_path(
+    source_root: Path,
+    pkg_root: Path,
+    entry: Mapping[str, Any],
+) -> Path | None:
+    candidates: list[Path] = []
+    for key in ("package_copy_from", "copy_from"):
+        rel = str(entry.get(key) or "").strip()
+        if rel:
+            candidates.append(pkg_root / rel)
+            candidates.append(source_root / "src" / "code_mower" / rel)
+            candidates.append(source_root / rel)
+    return next((p for p in candidates if p.is_file()), None)
+
+
+def _extract_template_run_steps_from_text(
+    raw_text: str,
+    *,
+    migrated_pin_vals: Mapping[str, str] | None = None,
+    pin: str | None = None,
+) -> dict[tuple[str, str, int], str]:
+    cleaned = raw_text.replace("{% raw %}", "").replace("{% endraw %}", "")
+    parsed = _extract_workflow_run_steps(cleaned, migrated_pin_vals=migrated_pin_vals, pin=pin)
+    if not parsed:
+        parsed = _extract_workflow_run_steps_stdlib(cleaned, migrated_pin_vals=migrated_pin_vals, pin=pin)
+    return parsed
+
+
+def _load_template_run_steps(
+    source_root: Path,
+    pkg_root: Path,
+    entry: Mapping[str, Any],
+    *,
+    migrated_pin_vals: Mapping[str, str] | None = None,
+    pin: str | None = None,
+) -> dict[tuple[str, str, int], str]:
+    tmpl_path = _resolve_workflow_template_path(source_root, pkg_root, entry)
+    if tmpl_path is None:
+        return {}
+    try:
+        raw_text = tmpl_path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    return _extract_template_run_steps_from_text(
+        raw_text,
+        migrated_pin_vals=migrated_pin_vals,
+        pin=pin,
+    )
+
+
+def _normalize_step_uses(raw: str) -> str:
+    val = raw.strip()
+    if not val:
+        return ""
+    if val.startswith(("./", "../")):
+        return val.rstrip("/")
+    if val.startswith("docker://"):
+        return val
+    return val.split("@", 1)[0].strip()
+
+
+def _extract_workflow_step_uses(text: str) -> set[str]:
+    yaml_mod = _load_yaml_module()
+    found: set[str] = set()
+    if yaml_mod is not None:
+        try:
+            wf = _safe_load_yaml(yaml_mod, text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for job in wf["jobs"].values():
+                if isinstance(job, Mapping) and isinstance(job.get("steps"), list):
+                    for st in job["steps"]:
+                        if isinstance(st, Mapping):
+                            raw = st.get("uses")
+                            if isinstance(raw, str) and (norm := _normalize_step_uses(raw)):
+                                found.add(norm)
+        return found
+    lines = text.splitlines()
+    jobs, _, _, _, _ = _parse_job_steps(lines)
+    for spans in jobs.values():
+        for _, _, s, e in spans:
+            first_raw = lines[s]
+            first_clean = _strip_yaml_comment(first_raw)
+            if fm := FLOW_STEP_USES_RE.search(first_clean):
+                if norm := _normalize_step_uses(_unquote_yaml_value(fm.group(1))):
+                    found.add(norm)
+                continue
+            if m := STEP_USES_KEY_RE.match(first_clean):
+                if norm := _normalize_step_uses(_unquote_yaml_value(m.group(1))):
+                    found.add(norm)
+                continue
+            m_dash = re.match(r"^(\s*-\s+)", first_raw)
+            key_ind = len(m_dash.group(1)) if m_dash else -1
+            for ln in lines[s + 1 : e]:
+                if not ln.strip() or ln.strip().startswith("#"):
+                    continue
+                ln_ind = len(ln) - len(ln.lstrip(" "))
+                if key_ind < 0:
+                    key_ind = ln_ind
+                if ln_ind == key_ind:
+                    cleaned = _strip_yaml_comment(ln)
+                    if m := STEP_USES_KEY_RE.match(cleaned):
+                        if norm := _normalize_step_uses(_unquote_yaml_value(m.group(1))):
+                            found.add(norm)
+                        break
+    return found
+
+
+def _parse_flow_env_entries(raw_rhs: str) -> list[tuple[str, str]]:
+    rhs = _strip_yaml_comment(raw_rhs).strip()
+    if not (rhs.startswith("{") and rhs.endswith("}")):
+        raise UpgradeError(
+            "cannot parse multiline or malformed flow YAML env mapping without PyYAML; reconcile manually",
+            config_valid=True,
+        )
+    inner = rhs[1:-1].strip()
+    if not inner:
+        return []
+    parts: list[str] = []
+    buf: list[str] = []
+    in_s, in_d, i, n = False, False, 0, len(inner)
+    while i < n:
+        ch = inner[i]
+        if in_s:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_s = False
+            i += 1
+            continue
+        if in_d:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_d = False
+            i += 1
+            continue
+        if inner[i : i + 3] == "${{":
+            end_expr = inner.find("}}", i + 3)
+            if end_expr < 0:
+                raise UpgradeError(
+                    "cannot parse unclosed expression in flow YAML env mapping without PyYAML; reconcile manually",
+                    config_valid=True,
+                )
+            buf.append(inner[i : end_expr + 2])
+            i = end_expr + 2
+            continue
+        if ch == "'":
+            in_s = True
+            buf.append(ch)
+        elif ch == '"':
+            in_d = True
+            buf.append(ch)
+        elif ch in "{}[]":
+            raise UpgradeError(
+                "cannot parse nested flow YAML env mapping without PyYAML; reconcile manually",
+                config_valid=True,
+            )
+        elif ch == ",":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if in_s or in_d:
+        raise UpgradeError(
+            "cannot parse unclosed quote in flow YAML env mapping without PyYAML; reconcile manually",
+            config_valid=True,
+        )
+    parts.append("".join(buf))
+    entries: list[tuple[str, str]] = []
+    for raw_part in parts:
+        seg = raw_part.strip()
+        if not seg:
+            continue
+        colon_idx = -1
+        q_s, q_d, j = False, False, 0
+        while j < len(seg):
+            c = seg[j]
+            if q_s:
+                if c == "'" and j + 1 < len(seg) and seg[j + 1] == "'":
+                    j += 2
+                    continue
+                if c == "'":
+                    q_s = False
+            elif q_d:
+                if c == "\\" and j + 1 < len(seg):
+                    j += 2
+                    continue
+                if c == '"':
+                    q_d = False
+            elif c == "'":
+                q_s = True
+            elif c == '"':
+                q_d = True
+            elif c == ":":
+                colon_idx = j
+                break
+            j += 1
+        if colon_idx < 0:
+            raise UpgradeError(
+                "cannot parse malformed entry in flow YAML env mapping without PyYAML; reconcile manually",
+                config_valid=True,
+            )
+        raw_k = seg[:colon_idx].strip()
+        raw_v = seg[colon_idx + 1 :].strip()
+        k = _unquote_yaml_value(raw_k).strip()
+        if not k or (raw_k[:1] not in ("'", '"') and any(ch.isspace() for ch in k)):
+            raise UpgradeError(
+                "cannot parse malformed key in flow YAML env mapping without PyYAML; reconcile manually",
+                config_valid=True,
+            )
+        v = "" if raw_v in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_v)
+        entries.append((k, v))
+    return entries
+
+
+def _iter_workflow_env_entries_stdlib(text: str) -> list[tuple[str, str]]:
+    entry_re = re.compile(r"""^\s+(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_-]*))\s*:\s*(.*)$""")
+    env_key_re = re.compile(r"""^(?:-\s+)?(?:env|"env"|'env')\s*:(.*)$""")
+    in_env, env_ind = False, -1
+    entries: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cur_ind = len(line) - len(line.lstrip(" "))
+        if in_env and cur_ind <= env_ind:
+            in_env = False
+        if em := env_key_re.match(stripped):
+            rhs = _strip_yaml_comment(em.group(1)).strip()
+            if not rhs:
+                in_env, env_ind = True, cur_ind
+            elif rhs.startswith("{"):
+                entries.extend(_parse_flow_env_entries(rhs))
+            continue
+        if in_env and (m := entry_re.match(line)):
+            k = m.group(1) or m.group(2) or m.group(3)
+            raw_val = _strip_yaml_comment(m.group(4)).strip()
+            v = "" if raw_val in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_val)
+            entries.append((k, v))
+    return entries
+
+
+def _extract_workflow_env_map_matching(text: str, key_predicate: Callable[[str], bool]) -> dict[str, set[str]]:
+    yaml_mod = _load_yaml_module()
+    found: dict[str, set[str]] = {}
+    if yaml_mod is not None:
+        try:
+            wf = _safe_load_yaml(yaml_mod, text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping):
+            env_maps: list[Mapping[str, Any]] = []
+            if isinstance(wf.get("env"), Mapping):
+                env_maps.append(wf["env"])
+            if isinstance(wf.get("jobs"), Mapping):
+                for job in wf["jobs"].values():
+                    if isinstance(job, Mapping):
+                        if isinstance(job.get("env"), Mapping):
+                            env_maps.append(job["env"])
+                        if isinstance(job.get("steps"), list):
+                            env_maps.extend(
+                                st["env"]
+                                for st in job["steps"]
+                                if isinstance(st, Mapping) and isinstance(st.get("env"), Mapping)
+                            )
+            for env_map in env_maps:
+                for raw_k, raw_v in env_map.items():
+                    k = str(raw_k)
+                    if not key_predicate(k):
+                        continue
+                    v = "" if raw_v is None else str(raw_v).strip()
+                    found.setdefault(k, set()).add(v)
+        return found
+    for k, v in _iter_workflow_env_entries_stdlib(text):
+        if key_predicate(k):
+            found.setdefault(k, set()).add(v)
+    return found
+
+
+def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
+    return _extract_workflow_env_map_matching(
+        text,
+        lambda k: k not in HANDLED_STANDALONE_ENV_KEYS and bool(EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k)),
+    )
+
+
+def _extract_workflow_scoped_env_map(
+    text: str,
+    *,
+    key_predicate: Callable[[str], bool] | None = None,
+) -> dict[tuple[str, str, str, str], str]:
+    yaml_mod = _load_yaml_module()
+    found: dict[tuple[str, str, str, str], str] = {}
+    if yaml_mod is not None:
+        try:
+            wf = _safe_load_yaml(yaml_mod, text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping):
+            def _record(scope: str, jid: str, sid: str, env_map: Any) -> None:
+                if not isinstance(env_map, Mapping):
+                    return
+                for raw_k, raw_v in env_map.items():
+                    k = str(raw_k)
+                    if key_predicate is None or key_predicate(k):
+                        found[(scope, jid, sid, k)] = _normalize_yaml_scalar_value(raw_v)
+
+            _record("workflow", "", "", wf.get("env"))
+            if isinstance(wf.get("jobs"), Mapping):
+                for jid, job in wf["jobs"].items():
+                    if not isinstance(job, Mapping):
+                        continue
+                    jkey = str(jid)
+                    _record("job", jkey, "", job.get("env"))
+                    if isinstance(job.get("steps"), list):
+                        for idx, st in enumerate(job["steps"]):
+                            if not isinstance(st, Mapping):
+                                continue
+                            raw_id = str(st.get("id") or "").strip()
+                            raw_name = str(st.get("name") or "").strip()
+                            step_blob = f"{raw_id}\n{raw_name}\n{st.get('uses') or ''}\n{st.get('run') or ''}\n{st.get('env') or ''}"
+                            if raw_id == "app-token-check" or any(mk in step_blob for mk in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION)):
+                                continue
+                            sid = raw_id or raw_name or f"#{idx}"
+                            _record("step", jkey, sid, st.get("env"))
+        return found
+    lines = text.splitlines()
+    jobs, bounds, _, _, _ = _parse_job_steps(lines)
+    covered_steps: set[int] = set()
+    for jid, spans in jobs.items():
+        for idx, (_, _, s, e) in enumerate(spans):
+            covered_steps.update(range(s, e))
+            blk = lines[s:e]
+            if _is_app_token_step(blk):
+                continue
+            sid = _step_scalar_prop_stdlib(blk, "id") or _step_scalar_prop_stdlib(blk, "name") or f"#{idx}"
+            for k, v in _iter_workflow_env_entries_stdlib("\n".join(blk)):
+                if key_predicate is None or key_predicate(k):
+                    found[("step", jid, sid, k)] = v
+    covered_jobs: set[int] = set()
+    for jid, (js, je) in bounds.items():
+        covered_jobs.update(range(js, je))
+        job_only = "\n".join(lines[i] for i in range(js, je) if i not in covered_steps)
+        for k, v in _iter_workflow_env_entries_stdlib(job_only):
+            if key_predicate is None or key_predicate(k):
+                found[("job", jid, "", k)] = v
+    wf_only = "\n".join(ln for i, ln in enumerate(lines) if i not in covered_jobs)
+    for k, v in _iter_workflow_env_entries_stdlib(wf_only):
+        if key_predicate is None or key_predicate(k):
+            found[("workflow", "", "", k)] = v
+    return found
+
+
+def _extract_workflow_path_env_map(text: str) -> dict[tuple[str, str, str, str], str]:
+    return _extract_workflow_scoped_env_map(
+        text,
+        key_predicate=lambda k: not k.startswith("CODE_MOWER_STANDALONE_") and bool(WORKFLOW_PATH_ENV_KEY_RE.fullmatch(k)),
+    )
+
+
+def _extract_workflow_all_env_map(text: str) -> dict[tuple[str, str, str, str], str]:
+    return _extract_workflow_scoped_env_map(text)
+
+
+def _default_owner_surface_env_values(init_mod: Any) -> dict[str, str]:
+    d = getattr(init_mod, "OWNER_SURFACE_DEFAULTS", {})
+    if not isinstance(d, Mapping):
+        return {}
+    return {
+        "READY_LABEL": str(d.get("ready_label", "")),
+        "CODE_MOWER_READY_LABEL": str(d.get("ready_label", "")),
+        "NEEDS_OWNER_LABEL": str(d.get("needs_owner_label", "")),
+        "CODE_MOWER_OWNER_LABEL": str(d.get("needs_owner_label", "")),
+        "OWNER_DECISION_LABEL": str(d.get("owner_decision_label", "")),
+        "OWNER_SITTING_LABEL": str(d.get("owner_sitting_label", "")),
+        "CODE_MOWER_OWNER_SITTING_LABEL": str(d.get("owner_sitting_label", "")),
+        "OWNER_LOGIN": str(d.get("owner_login", "")),
+        "CODE_MOWER_OWNER_LOGIN": str(d.get("owner_login", "")),
+        "STATUS_ISSUE": str(d.get("status_issue", "")),
+        "PHASE_LABELS": str(d.get("phase_labels", "")),
+        "REVIEWER_SPEND_PATH": str(d.get("reviewer_spend_path", "")),
+        "REVIEWER_VALUE_REPORT_PATH": str(d.get("reviewer_value_report_path", "")),
+        "CODE_MOWER_GATE_AUTO_MERGE_LABEL": str(d.get("auto_merge_label", "")),
+        "CODE_MOWER_GATE_OVERRIDE_LABEL": str(d.get("gate_override_label", "")),
+        "CODE_MOWER_LOCAL_AUDIT_RUNNER_LABEL": str(d.get("local_audit_runner_label", "")),
+        "CODE_MOWER_LOCAL_AUDIT_RUNNER_LABELS": str(d.get("local_audit_runner_labels", "")),
+        "CODE_MOWER_DISPATCH_TOKEN_ENV": str(d.get("dispatch_token_env", "")),
+    }
+
+
+def _default_owner_surface_crons(init_mod: Any) -> dict[str, str]:
+    d = getattr(init_mod, "OWNER_SURFACE_DEFAULTS", {})
+    if not isinstance(d, Mapping):
+        return {}
+    mapping = {
+        "weekly-status.yml": "weekly_cron",
+        Path(getattr(init_mod, "BUILDER_DISPATCH_WORKFLOW_PATH", "dispatch-lanes.yml")).name: "builder_dispatch_cron",
+        Path(getattr(init_mod, "GATE_HEALTH_WORKFLOW_PATH", "code-mower-gate-health.yml")).name: "gate_health_cron",
+        Path(getattr(init_mod, "LANE_MAC_RUNNER_WORKFLOW_PATH", "lane-mac-runner.yml")).name: "lane_runner_cron",
+    }
+    return {wf: str(d.get(k, "")).strip() for wf, k in mapping.items() if str(d.get(k, "")).strip()}
+
+
+def _normalize_yaml_obj(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return {("on" if k is True else str(k)): _normalize_yaml_obj(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_normalize_yaml_obj(x) for x in val]
+    if isinstance(val, (datetime.date, datetime.datetime)):
+        return val.isoformat()
+    if isinstance(val, str):
+        return val
+    return val
+
+
+def _normalize_on_value(raw: Any, *, builders_explicit: bool) -> Any:
+    if isinstance(raw, str):
+        return {raw.strip(): None}
+    if isinstance(raw, list):
+        return {str(x).strip(): None for x in raw}
+    if isinstance(raw, Mapping):
+        norm = _normalize_yaml_obj(raw)
+        if builders_explicit and isinstance(norm, dict):
+            wd = norm.get("workflow_dispatch")
+            if isinstance(wd, dict) and isinstance(wd.get("inputs"), dict):
+                lane_inp = wd["inputs"].get("lane")
+                if isinstance(lane_inp, dict) and isinstance(lane_inp.get("description"), str) and lane_inp["description"].startswith("Lane to run ("):
+                    lane_inp = dict(lane_inp)
+                    lane_inp["description"] = "Lane to run (<lanes>)"
+                    wd_inputs = dict(wd["inputs"])
+                    wd_inputs["lane"] = lane_inp
+                    wd_copy = dict(wd)
+                    wd_copy["inputs"] = wd_inputs
+                    norm["workflow_dispatch"] = wd_copy
+        return norm
+    return raw
+
+
+def _normalize_cond_str(val: Any) -> Any:
+    if not isinstance(val, str):
+        return val
+    out: list[str] = []
+    in_s, in_d, pending_ws = False, False, False
+    i, n = 0, len(val)
+    while i < n:
+        ch = val[i]
+        if in_s:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and val[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_s = False
+            i += 1
+            continue
+        if in_d:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(val[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_d = False
+            i += 1
+            continue
+        if ch.isspace():
+            pending_ws = bool(out)
+            i += 1
+            continue
+        if pending_ws:
+            out.append(" ")
+            pending_ws = False
+        if ch == "'":
+            in_s = True
+        elif ch == '"':
+            in_d = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _normalize_yaml_block_stdlib(lines: Sequence[str], *, collapse_ws: bool = False) -> str:
+    cleaned_lines: list[str] = []
+    for ln in lines:
+        c = _strip_yaml_comment(ln).rstrip()
+        if c.strip():
+            cleaned_lines.append(c)
+    text = textwrap.dedent("\n".join(cleaned_lines)).strip()
+    return str(_normalize_cond_str(text)) if collapse_ws else text
+
+
+def _extract_top_level_blocks_stdlib(text: str) -> dict[str, str]:
+    lines = text.splitlines()
+    key_re = re.compile(r"""^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(.*)$""")
+    blocks: dict[str, str] = {}
+    idx = 0
+    while idx < len(lines):
+        ln = lines[idx]
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+            idx += 1
+            continue
+        if len(ln) - len(ln.lstrip(" ")) == 0 and (m := key_re.match(ln)):
+            k = m.group(1) or m.group(2) or m.group(3)
+            rhs = _strip_yaml_comment(m.group(4)).strip()
+            end, next_idx = _capture_yaml_block(lines, idx, 0)
+            body = _normalize_yaml_block_stdlib([rhs, *lines[idx + 1 : end]]) if rhs else _normalize_yaml_block_stdlib(lines[idx + 1 : end])
+            blocks[k] = body
+            idx = next_idx
+            continue
+        idx += 1
+    return blocks
+
+
+def _extract_job_struct_stdlib(text: str) -> dict[str, dict[str, str]]:
+    lines = text.splitlines()
+    _, bounds, _, _, _ = _parse_job_steps(lines)
+    key_re = re.compile(r"""^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(.*)$""")
+    skip_keys = {"runs-on", "permissions", "env", "steps", "uses"}
+    out: dict[str, dict[str, str]] = {}
+    for jid, (js, je) in bounds.items():
+        jmap: dict[str, str] = {}
+        child_ind, idx = -1, js + 1
+        while idx < je:
+            ln = lines[idx]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+                continue
+            cur_ind = len(ln) - len(ln.lstrip(" "))
+            if child_ind < 0:
+                child_ind = cur_ind
+            if cur_ind == child_ind and (m := key_re.match(stripped)):
+                k = m.group(1) or m.group(2) or m.group(3)
+                end, next_idx = _capture_yaml_block(lines, idx, cur_ind)
+                if k not in skip_keys:
+                    rhs = _strip_yaml_comment(m.group(4)).strip()
+                    raw_lines = [rhs, *lines[idx + 1 : end]] if rhs else list(lines[idx + 1 : end])
+                    if k == "if":
+                        raw_lines = [x for x in raw_lines if not re.fullmatch(r"[|>][0-9]*[+-]?", x.strip())]
+                        jmap[k] = _normalize_yaml_block_stdlib(raw_lines, collapse_ws=True)
+                    elif k == "name" and len(raw_lines) == 1:
+                        jmap[k] = _unquote_yaml_value(raw_lines[0]).strip()
+                    else:
+                        jmap[k] = _normalize_yaml_block_stdlib(raw_lines)
+                idx = next_idx
+                continue
+            idx += 1
+        out[jid] = jmap
+    return out
+
+
+def _extract_step_struct_stdlib(text: str) -> tuple[dict[tuple[str, str, int], dict[str, str]], dict[tuple[str, str, int], dict[str, str]]]:
+    lines = text.splitlines()
+    jobs, _, _, _, _ = _parse_job_steps(lines)
+    key_re = re.compile(r"""^(?:-\s+)?(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(.*)$""")
+    skip_keys = {"id", "uses", "with", "run", "env", "working-directory"}
+    out: dict[tuple[str, str, int], dict[str, str]] = {}
+    with_out: dict[tuple[str, str, int], dict[str, str]] = {}
+    for jid, spans in jobs.items():
+        occ: dict[str, int] = {}
+        for _, _, s, e in spans:
+            blk = lines[s:e]
+            if not blk or _is_app_token_step(blk):
+                continue
+            raw_id = _step_scalar_prop_stdlib(blk, "id")
+            raw_name = _step_scalar_prop_stdlib(blk, "name")
+            raw_uses = _normalize_step_uses(_step_scalar_prop_stdlib(blk, "uses"))
+            sid = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else (f"uses:{raw_uses}" if raw_uses else "<unnamed>"))
+            o = occ.get(sid, 0)
+            occ[sid] = o + 1
+            smap: dict[str, str] = {}
+            if raw_uses:
+                smap["uses"] = raw_uses
+            with_out[(jid, sid, o)] = _extract_step_with_map_stdlib(blk)
+            first_raw = blk[0]
+            first_clean = _strip_yaml_comment(first_raw)
+            if first_clean.strip().startswith("- {") or first_clean.strip().startswith("{"):
+                for fk, fv in _parse_flow_env_entries(first_clean[first_clean.find("{") :]):
+                    if fk not in skip_keys:
+                        smap[fk] = _normalize_cond_str(fv) if fk == "if" else fv
+                out[(jid, sid, o)] = smap
+                continue
+            m_dash = re.match(r"^(\s*-\s+)", first_raw)
+            key_ind = len(m_dash.group(1)) if m_dash else -1
+            idx = 0
+            while idx < len(blk):
+                ln = blk[idx]
+                stripped = ln.strip()
+                if not stripped or stripped.startswith("#"):
+                    idx += 1
+                    continue
+                ln_ind = len(ln) - len(ln.lstrip(" "))
+                is_first = idx == 0 and bool(m_dash)
+                if not is_first and key_ind < 0:
+                    key_ind = ln_ind
+                if is_first or ln_ind == key_ind:
+                    if m := key_re.match(stripped):
+                        k = m.group(1) or m.group(2) or m.group(3)
+                        cap_ind = (key_ind - 1) if is_first else ln_ind
+                        end, next_idx = _capture_yaml_block(blk, idx, cap_ind) if not is_first else (idx + 1, idx + 1)
+                        if is_first and not _strip_yaml_comment(m.group(4)).strip():
+                            end, next_idx = _capture_yaml_block(blk, idx, ln_ind)
+                        if k not in skip_keys:
+                            rhs = _strip_yaml_comment(m.group(4)).strip()
+                            raw_lines = [rhs, *blk[idx + 1 : end]] if rhs else list(blk[idx + 1 : end])
+                            if k == "if":
+                                raw_lines = [x for x in raw_lines if not re.fullmatch(r"[|>][0-9]*[+-]?", x.strip())]
+                                smap[k] = _normalize_yaml_block_stdlib(raw_lines, collapse_ws=True)
+                            elif k == "name" and len(raw_lines) == 1:
+                                smap[k] = _unquote_yaml_value(raw_lines[0]).strip()
+                            else:
+                                smap[k] = _normalize_yaml_block_stdlib(raw_lines)
+                        idx = next_idx
+                        continue
+                idx += 1
+            out[(jid, sid, o)] = smap
+    return out, with_out
+
+
+def _find_workflow_structural_diffs(
+    existing: str,
+    rendered: str,
+    *,
+    builders_explicit: bool,
+    default_cron: str | None = None,
+) -> list[str]:
+    diffs: list[str] = []
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is not None:
+        try:
+            ex_wf = _safe_load_yaml(yaml_mod, existing)
+            gen_wf = _safe_load_yaml(yaml_mod, rendered)
+        except yaml_mod.YAMLError:
+            return diffs
+        if not isinstance(ex_wf, Mapping) or not isinstance(gen_wf, Mapping):
+            return diffs
+        ex_top = {("on" if k is True else str(k)): v for k, v in ex_wf.items()}
+        gen_top = {("on" if k is True else str(k)): v for k, v in gen_wf.items()}
+        ex_on = _normalize_on_value(ex_top.get("on"), builders_explicit=builders_explicit)
+        gen_on = _normalize_on_value(gen_top.get("on"), builders_explicit=builders_explicit)
+        if (
+            isinstance(ex_on, dict)
+            and isinstance(gen_on, dict)
+            and isinstance(ex_on.get("schedule"), list)
+            and isinstance(gen_on.get("schedule"), list)
+            and len(ex_on["schedule"]) == 1
+            and len(gen_on["schedule"]) == 1
+            and isinstance(ex_on["schedule"][0], dict)
+            and isinstance(gen_on["schedule"][0], dict)
+        ):
+            ex_cron = str(ex_on["schedule"][0].get("cron") or "").strip()
+            gen_cron = str(gen_on["schedule"][0].get("cron") or "").strip()
+            if default_cron and ex_cron == default_cron and gen_cron and gen_cron != default_cron:
+                ex_on = dict(ex_on)
+                ex_on["schedule"] = [{**ex_on["schedule"][0], "cron": gen_cron}]
+        if ex_on != gen_on:
+            diffs.append("on: trigger/schedule")
+        for tk in sorted((set(ex_top) | set(gen_top)) - {"on", "permissions", "env", "jobs"}):
+            if _normalize_yaml_obj(ex_top.get(tk)) != _normalize_yaml_obj(gen_top.get(tk)):
+                diffs.append(f"top-level {tk}")
+        ex_jobs = ex_top.get("jobs") if isinstance(ex_top.get("jobs"), Mapping) else {}
+        gen_jobs = gen_top.get("jobs") if isinstance(gen_top.get("jobs"), Mapping) else {}
+        for jid_raw in sorted(set(gen_jobs) - set(ex_jobs), key=str):
+            diffs.append(f"job '{jid_raw}' (removed)")
+        for jid_raw in sorted(set(ex_jobs) & set(gen_jobs), key=str):
+            jid = str(jid_raw)
+            ej = ex_jobs[jid_raw]
+            gj = gen_jobs[jid_raw]
+            if not isinstance(ej, Mapping) or not isinstance(gj, Mapping):
+                continue
+            for jk in sorted((set(ej) | set(gj)) - {"runs-on", "permissions", "env", "steps", "uses"}):
+                ev = _normalize_yaml_obj(ej.get(jk))
+                gv = _normalize_yaml_obj(gj.get(jk))
+                if jk == "if":
+                    if _normalize_cond_str(ev) != _normalize_cond_str(gv):
+                        diffs.append(f"job '{jid}' if: condition")
+                elif jk == "strategy" and builders_explicit and isinstance(ev, dict) and isinstance(gv, dict):
+                    ev_c = dict(ev)
+                    gv_c = dict(gv)
+                    if isinstance(ev_c.get("matrix"), dict) and isinstance(gv_c.get("matrix"), dict) and "lane" in ev_c["matrix"] and "lane" in gv_c["matrix"]:
+                        ev_m = {mk: mv for mk, mv in ev_c["matrix"].items() if mk != "lane"}
+                        gv_m = {mk: mv for mk, mv in gv_c["matrix"].items() if mk != "lane"}
+                        ev_c["matrix"], gv_c["matrix"] = ev_m, gv_m
+                    if ev_c != gv_c:
+                        diffs.append(f"job '{jid}' {jk}")
+                elif ev != gv:
+                    diffs.append(f"job '{jid}' {jk}")
+            ex_steps_raw = ej.get("steps") if isinstance(ej.get("steps"), list) else []
+            gen_steps_raw = gj.get("steps") if isinstance(gj.get("steps"), list) else []
+            if ex_steps_raw or gen_steps_raw:
+                def _index_steps(steps_list: list[Any]) -> dict[tuple[str, int], Mapping[str, Any]]:
+                    indexed: dict[tuple[str, int], Mapping[str, Any]] = {}
+                    occ: dict[str, int] = {}
+                    for st in steps_list:
+                        if not isinstance(st, Mapping):
+                            continue
+                        raw_id = str(st.get("id") or "").strip()
+                        raw_name = str(st.get("name") or "").strip()
+                        step_blob = f"{raw_id}\n{raw_name}\n{st.get('uses') or ''}\n{st.get('run') or ''}\n{st.get('env') or ''}"
+                        if raw_id == "app-token-check" or any(mk in step_blob for mk in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION)):
+                            continue
+                        raw_uses = _normalize_step_uses(str(st.get("uses") or ""))
+                        sid = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else (f"uses:{raw_uses}" if raw_uses else "<unnamed>"))
+                        o = occ.get(sid, 0)
+                        occ[sid] = o + 1
+                        indexed[(sid, o)] = st
+                    return indexed
+
+                ex_st_map = _index_steps(ex_steps_raw)
+                gen_st_map = _index_steps(gen_steps_raw)
+                if [k for k in ex_st_map if k in gen_st_map] != [k for k in gen_st_map if k in ex_st_map]:
+                    diffs.append(f"job '{jid}' step ordering")
+                for (sid, _o) in sorted(set(gen_st_map) - set(ex_st_map)):
+                    diffs.append(f"step '{jid}:{sid}' (removed)")
+                for (sid, o), est in sorted(ex_st_map.items()):
+                    gst = gen_st_map.get((sid, o))
+                    if gst is None:
+                        diffs.append(f"step '{jid}:{sid}' (unmatched)")
+                        continue
+                    ex_uses = _normalize_step_uses(str(est.get("uses") or ""))
+                    gen_uses = _normalize_step_uses(str(gst.get("uses") or ""))
+                    if ex_uses != gen_uses:
+                        diffs.append(f"step '{jid}:{sid}' uses")
+                    ex_w = (
+                        {str(wk): _normalize_yaml_scalar_value(wv) for wk, wv in est["with"].items()}
+                        if isinstance(est.get("with"), Mapping)
+                        else {}
+                    )
+                    gen_w = (
+                        {str(wk): _normalize_yaml_scalar_value(wv) for wk, wv in gst["with"].items()}
+                        if isinstance(gst.get("with"), Mapping)
+                        else {}
+                    )
+                    if ex_w != gen_w:
+                        diffs.append(f"step '{jid}:{sid}' with")
+                    for stk in sorted((set(est) | set(gst)) - {"id", "uses", "with", "run", "env", "working-directory"}):
+                        ev = _normalize_yaml_obj(est.get(stk))
+                        gv = _normalize_yaml_obj(gst.get(stk))
+                        if stk == "if":
+                            if _normalize_cond_str(ev) != _normalize_cond_str(gv):
+                                diffs.append(f"step '{jid}:{sid}' if: condition")
+                        elif ev != gv:
+                            diffs.append(f"step '{jid}:{sid}' {stk}")
+        return diffs
+
+    ex_top_s = _extract_top_level_blocks_stdlib(existing)
+    gen_top_s = _extract_top_level_blocks_stdlib(rendered)
+    ex_on_s = ex_top_s.get("on", "")
+    gen_on_s = gen_top_s.get("on", "")
+    if builders_explicit:
+        ex_on_s = re.sub(r"Lane to run \([^)\n]*\)", "Lane to run (<lanes>)", ex_on_s)
+        gen_on_s = re.sub(r"Lane to run \([^)\n]*\)", "Lane to run (<lanes>)", gen_on_s)
+    if ex_on_s != gen_on_s:
+        m_ex_c = re.findall(r"""(?m)^\s*-\s*cron\s*:\s*(.+)$""", ex_on_s)
+        m_gn_c = re.findall(r"""(?m)^\s*-\s*cron\s*:\s*(.+)$""", gen_on_s)
+        if len(m_ex_c) == 1 and len(m_gn_c) == 1:
+            ex_c = _unquote_yaml_value(m_ex_c[0]).strip()
+            gn_c = _unquote_yaml_value(m_gn_c[0]).strip()
+            if default_cron and ex_c == default_cron and gn_c and gn_c != default_cron:
+                ex_on_s = ex_on_s.replace(m_ex_c[0], m_gn_c[0], 1)
+    if ex_on_s != gen_on_s:
+        diffs.append("on: trigger/schedule")
+    for tk in sorted((set(ex_top_s) | set(gen_top_s)) - {"on", "permissions", "env", "jobs"}):
+        ev_t = _unquote_yaml_value(ex_top_s.get(tk, "")).strip() if tk in {"name", "run-name"} else ex_top_s.get(tk)
+        gv_t = _unquote_yaml_value(gen_top_s.get(tk, "")).strip() if tk in {"name", "run-name"} else gen_top_s.get(tk)
+        if ev_t != gv_t:
+            diffs.append(f"top-level {tk}")
+    ex_js = _extract_job_struct_stdlib(existing)
+    gen_js = _extract_job_struct_stdlib(rendered)
+    for jid in sorted(set(gen_js) - set(ex_js)):
+        diffs.append(f"job '{jid}' (removed)")
+    for jid in sorted(set(ex_js) & set(gen_js)):
+        for jk in sorted(set(ex_js[jid]) | set(gen_js[jid])):
+            ev = ex_js[jid].get(jk, "")
+            gv = gen_js[jid].get(jk, "")
+            if jk == "strategy" and builders_explicit:
+                ev = re.sub(r"(?m)^\s*lane\s*:.*$", "lane: <lanes>", ev)
+                gv = re.sub(r"(?m)^\s*lane\s*:.*$", "lane: <lanes>", gv)
+            if ev != gv:
+                diffs.append(f"job '{jid}' if: condition" if jk == "if" else f"job '{jid}' {jk}")
+    ex_ss, ex_sw = _extract_step_struct_stdlib(existing)
+    gen_ss, gen_sw = _extract_step_struct_stdlib(rendered)
+    for jid in sorted(set(ex_js) & set(gen_js)):
+        ex_j_keys = [(sid, o) for (j, sid, o) in ex_ss if j == jid]
+        gen_j_keys = [(sid, o) for (j, sid, o) in gen_ss if j == jid]
+        ex_j_set, gen_j_set = set(ex_j_keys), set(gen_j_keys)
+        if [k for k in ex_j_keys if k in gen_j_set] != [k for k in gen_j_keys if k in ex_j_set]:
+            diffs.append(f"job '{jid}' step ordering")
+    for (jid, sid, o), esm in sorted(ex_ss.items()):
+        gsm = gen_ss.get((jid, sid, o))
+        if gsm is None:
+            diffs.append(f"step '{jid}:{sid}' (unmatched)")
+            continue
+        ex_w = ex_sw.get((jid, sid, o), {})
+        gen_w = gen_sw.get((jid, sid, o), {})
+        if ex_w != gen_w:
+            diffs.append(f"step '{jid}:{sid}' with")
+        for stk in sorted(set(esm) | set(gsm)):
+            if esm.get(stk, "") != gsm.get(stk, ""):
+                diffs.append(f"step '{jid}:{sid}' if: condition" if stk == "if" else f"step '{jid}:{sid}' {stk}")
+    for jid, sid, _o in sorted(k for k in gen_ss if k[0] in ex_js and k not in ex_ss):
+        diffs.append(f"step '{jid}:{sid}' (removed)")
+    return diffs
+
+
+def _sanitize_lint_error_message(msg: str, workflows: Sequence[tuple[str, str]]) -> str:
+    literals: set[str] = set()
+    for _, wf_text in workflows:
+        for _, raw_val in _iter_token_bindings(wf_text):
+            if _sanitize_token_binding_for_report(raw_val) == "[REDACTED_LITERAL]":
+                unq = _unquote_yaml_value(raw_val).strip()
+                if unq:
+                    literals.add(unq)
+                if raw_val:
+                    literals.add(raw_val)
+    out = msg
+    for lit in sorted(literals, key=len, reverse=True):
+        out = out.replace(lit, "[REDACTED_LITERAL]")
+
+    def _redact_bind(m: re.Match[str]) -> str:
+        val = m.group(4).strip()
+        if _sanitize_token_binding_for_report(val) == "[REDACTED_LITERAL]":
+            prefix = m.group(0)[: m.start(4) - m.start(0)]
+            return f"{prefix}[REDACTED_LITERAL]"
+        return m.group(0)
+
+    out = ALL_TOKEN_BIND_RE.sub(_redact_bind, out)
+    return KNOWN_TOKEN_PREFIX_RE.sub("[REDACTED_LITERAL]", out)
+
+
+def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expressions: bool = False) -> list[str]:
+    yaml_mod = _load_yaml_module()
+    found: list[str] = []
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.load(text, Loader=yaml_mod.BaseLoader)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping):
+            env_maps: list[Mapping[str, Any]] = []
+            if isinstance(wf.get("env"), Mapping):
+                env_maps.append(wf["env"])
+            if isinstance(wf.get("jobs"), Mapping):
+                for job in wf["jobs"].values():
+                    if isinstance(job, Mapping):
+                        if isinstance(job.get("env"), Mapping):
+                            env_maps.append(job["env"])
+                        if isinstance(job.get("steps"), list):
+                            env_maps.extend(
+                                st["env"]
+                                for st in job["steps"]
+                                if isinstance(st, Mapping) and isinstance(st.get("env"), Mapping)
+                            )
+            for env_map in env_maps:
+                raw = env_map.get(env_key)
+                if not isinstance(raw, str):
+                    continue
+                val = raw.strip()
+                if val and (include_expressions or "${{" not in val):
+                    found.append(val)
+        return found
+    for k, val in _iter_workflow_env_entries_stdlib(text):
+        if k == env_key and val and (include_expressions or "${{" not in val):
+            found.append(val)
+    return found
+
+
+class UpgradeError(RuntimeError):
+    """Fail-closed error for invalid config, paths, pin refs, or workflow lint."""
+
+    def __init__(self, msg: str, *, config_valid: bool = False, actionlint: str = "skipped") -> None:
+        super().__init__(msg)
+        self.config_valid, self.actionlint = config_valid, actionlint
+
+
+def _validate_pin_ref(raw_ref: str) -> str:
+    segments = raw_ref.split("/") if raw_ref else []
+    if (
+        not raw_ref
+        or raw_ref != raw_ref.strip()
+        or any(ord(c) < 32 or ord(c) == 127 or c.isspace() or c in "~^:?*[\\" for c in raw_ref)
+        or not PIN_REF_RE.fullmatch(raw_ref)
+        or raw_ref.startswith("/")
+        or raw_ref.endswith("/")
+        or raw_ref.endswith(".")
+        or ".." in raw_ref
+        or "//" in raw_ref
+        or "@{" in raw_ref
+        or any(not seg or seg.startswith(".") or seg.endswith(".lock") for seg in segments)
+        or cm_migration._is_standalone_pin_placeholder(raw_ref)
+    ):
+        raise UpgradeError(f"invalid --pin ref: {raw_ref!r}")
+    return raw_ref
+
+
+def _validate_managed_path(repo_root: Path, rel_path: str) -> Path:
+    path_obj = Path(rel_path)
+    if (not rel_path or "\\" in rel_path or any(ord(c) < 32 or ord(c) == 127 for c in rel_path)
+            or path_obj.is_absolute() or not path_obj.parts or any(p in {"", ".", ".."} for p in path_obj.parts)):
+        raise UpgradeError(f"unsafe managed path: {rel_path!r}")
+    cur = repo_root
+    for idx_part, part in enumerate(path_obj.parts):
+        cur = cur / part
+        if cur.is_symlink():
+            raise UpgradeError(f"refusing symlink at managed path: {rel_path}")
+        if idx_part < len(path_obj.parts) - 1 and cur.exists() and not cur.is_dir():
+            raise UpgradeError(f"managed path parent is not a directory: {rel_path}")
+    if cur.exists() and cur.is_dir():
+        raise UpgradeError(f"managed path is a directory, expected file: {rel_path}")
+    try:
+        cur.resolve().relative_to(repo_root)
+    except ValueError as exc:
+        raise UpgradeError(f"managed path escapes repo root: {rel_path}") from exc
+    return cur
+
+
+def _read_utf8(path: Path, rel_path: str) -> str:
+    try:
+        return path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise UpgradeError(f"cannot read UTF-8 file {rel_path}: {exc}", config_valid=True) from exc
+
+
+def _resolve_config_path(repo_root: Path, config_arg: str | None) -> tuple[Path, str | None]:
+    root_cfg = _validate_managed_path(repo_root, "code-mower.yml")
+    if config_arg is None:
+        if not root_cfg.is_file():
+            raise UpgradeError("missing code-mower.yml; run `code-mower init` first")
+        return root_cfg, "code-mower.yml"
+    cand = Path(config_arg).expanduser()
+    if not cand.is_absolute() and ".." not in cand.parts and ((repo_root / cand).exists() or (repo_root / cand).is_symlink()):
+        resolved_path = _validate_managed_path(repo_root, cand.as_posix())
+    else:
+        if cand.is_symlink() or not cand.is_file():
+            raise UpgradeError(f"invalid or missing config path: {config_arg}")
+        resolved_path = cand.resolve()
+    if resolved_path.resolve() != root_cfg.resolve():
+        raise UpgradeError("upgrade requires the repository root code-mower.yml so generated workflows stay consistent")
+    if not root_cfg.is_file():
+        raise UpgradeError(f"invalid or missing config path: {config_arg}")
+    return root_cfg, "code-mower.yml"
+
+
+def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str | None) -> str:
+    profiles = cfg.get("profiles")
+    if not isinstance(profiles, Mapping) or not profiles:
+        raise UpgradeError("config defines no profiles")
+    if profile_arg is not None:
+        if profile_arg not in profiles:
+            raise UpgradeError(f"unknown profile {profile_arg!r}", config_valid=True)
+        return profile_arg
+    if len(profiles) == 1:
+        return str(next(iter(profiles)))
+    gate_rel = ".github/workflows/code-mower-gate.yml"
+    gate_path = _validate_managed_path(repo_root, gate_rel)
+    if gate_path.is_file():
+        gate_text = _read_utf8(gate_path, gate_rel)
+        try:
+            from . import agent_rules as cm_agent_rules
+
+            detected_thin = cm_agent_rules.detect_thin_gate_caller(gate_text)
+        except ValueError as exc:
+            raise UpgradeError(str(exc), config_valid=True) from exc
+        if isinstance(detected_thin, Mapping):
+            if detected_thin.get("invalid_lane_profile"):
+                raise UpgradeError(
+                    "existing reusable gate workflow has an invalid with.lane_profile; reconcile manually or pass --profile <name>",
+                    config_valid=True,
+                )
+            thin_profile = str(detected_thin.get("lane_profile") or "").strip()
+            if thin_profile:
+                if thin_profile not in profiles:
+                    raise UpgradeError(
+                        f"existing reusable gate workflow references unknown profile {thin_profile!r} "
+                        f"(configured: {', '.join(sorted(map(str, profiles)))}); reconcile manually or pass --profile <name>",
+                        config_valid=True,
+                    )
+                return thin_profile
+        if (m := re.search(r"(?m)^\s*CODE_MOWER_PROFILE:\s*['\"]?([A-Za-z0-9_.-]+)['\"]?\s*$", gate_text)) and m.group(1) in profiles:
+            return m.group(1)
+        _, parsed = _extract_workflow_env_json(gate_text, "CODE_MOWER_GATE_LANES_JSON")
+        if isinstance(parsed, list):
+            gate_ids = {str(item["id"]) for item in parsed if isinstance(item, Mapping) and item.get("id")}
+            lanes_cfg = cfg.get("lanes") if isinstance(cfg.get("lanes"), Mapping) else {}
+            matches = [
+                str(name) for name, p in profiles.items()
+                if isinstance(p, Mapping) and {str(lid) for lid in (p.get("lanes") or ()) if isinstance(lanes_cfg.get(lid), Mapping) and lanes_cfg[lid].get("merge_authority")} == gate_ids
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise UpgradeError(f"ambiguous active profile ({', '.join(sorted(matches))}); pass --profile <name>", config_valid=True)
+    raise UpgradeError(f"cannot infer active profile ({', '.join(sorted(map(str, profiles)))}); pass --profile <name>", config_valid=True)
+
+
+def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str | None, init_mod: Any) -> tuple[str, ...]:
+    owner = cfg.get("owner_surface")
+    configured_builders: tuple[str, ...] | None = None
+    if isinstance(owner, Mapping) and "lane_runner_builders" in owner:
+        if not isinstance(owner["lane_runner_builders"], list):
+            raise UpgradeError("owner_surface.lane_runner_builders must be a list", config_valid=True)
+        configured_lanes: list[str] = []
+        for raw_item in owner["lane_runner_builders"]:
+            item_s = str(raw_item).strip()
+            if not item_s:
+                continue
+            try:
+                configured_lanes.append(init_mod._canonical_builder_lane(item_s))
+            except cm_config.ConfigError as exc:
+                raise UpgradeError(f"invalid owner_surface.lane_runner_builders entry: {exc}", config_valid=True) from exc
+        configured_builders = tuple(dict.fromkeys(configured_lanes))
+    if builders_arg is not None:
+        try:
+            requested = tuple(init_mod._parse_builder_lanes(builders_arg))
+        except cm_config.ConfigError as exc:
+            raise UpgradeError(str(exc), config_valid=True) from exc
+        if configured_builders is not None and set(requested) != set(configured_builders):
+            raise UpgradeError(
+                f"--builders ({', '.join(requested)}) conflicts with owner_surface.lane_runner_builders "
+                f"({', '.join(configured_builders) or 'none'}) in code-mower.yml; update code-mower.yml first",
+                config_valid=True,
+            )
+        return configured_builders if configured_builders is not None else requested
+    if configured_builders is not None:
+        return configured_builders
+
+    detected: list[str] = []
+
+    def _add_lane(raw: str) -> None:
+        try:
+            detected.append(init_mod._canonical_builder_lane(raw))
+        except cm_config.ConfigError:
+            return
+
+    dispatch_candidates = [
+        rel
+        for rel in (".github/workflows/dispatch-lanes.yml", ".github/workflows/dispatch-lanes.yaml")
+        if _validate_managed_path(repo_root, rel).is_file()
+    ]
+    if len(dispatch_candidates) > 1:
+        raise UpgradeError(
+            "conflicting .github/workflows/dispatch-lanes.yml and .github/workflows/dispatch-lanes.yaml; reconcile manually",
+            config_valid=True,
+        )
+    if dispatch_candidates:
+        dispatch_rel = dispatch_candidates[0]
+        dispatch_path = _validate_managed_path(repo_root, dispatch_rel)
+        found_lanes, parsed = _extract_workflow_env_json(_read_utf8(dispatch_path, dispatch_rel), "CODE_MOWER_BUILDER_LANES_JSON")
+        if found_lanes:
+            if not isinstance(parsed, list):
+                raise UpgradeError(f"invalid CODE_MOWER_BUILDER_LANES_JSON in {dispatch_rel}; pass --builders <lanes>", config_valid=True)
+            for item in parsed:
+                if not isinstance(item, Mapping) or not isinstance(item.get("lane"), str) or not item["lane"].strip():
+                    raise UpgradeError(f"malformed builder lane entry in {dispatch_rel}; pass --builders <lanes>", config_valid=True)
+                try:
+                    detected.append(init_mod._canonical_builder_lane(item["lane"]))
+                except cm_config.ConfigError as exc:
+                    raise UpgradeError(f"invalid builder lane in {dispatch_rel}: {exc}; pass --builders <lanes>", config_valid=True) from exc
+            return tuple(dict.fromkeys(detected))
+
+    known_lanes = set(getattr(init_mod, "BUILDER_DEFAULT_DOC_SLUGS", ("claude", "codex", "cursor", "devin"))) | set(
+        getattr(init_mod, "BUILDER_ALIAS_TO_LANE", ())
+    )
+    docs_dir, lanes_dir = repo_root / "docs", repo_root / "docs" / "lanes"
+    if not docs_dir.is_symlink() and not lanes_dir.is_symlink() and lanes_dir.is_dir():
+        readme_lanes: list[str] = []
+        readme_path = lanes_dir / "README.md"
+        if not readme_path.is_symlink() and readme_path.is_file():
+            readme_text = _read_utf8(readme_path, "docs/lanes/README.md")
+            readme_lanes.extend(_parse_lane_readme_builders(readme_text, init_mod))
+        doc_lanes: list[str] = []
+        for md in sorted(lanes_dir.glob("*.md")):
+            if md.is_symlink() or not md.is_file() or md.name.lower() == "readme.md":
+                continue
+            if md.stem.lower() in known_lanes:
+                try:
+                    doc_lanes.append(init_mod._canonical_builder_lane(md.stem))
+                except cm_config.ConfigError:
+                    pass
+        if readme_lanes:
+            readme_set = set(readme_lanes)
+            if extra_docs := sorted(set(doc_lanes) - readme_set):
+                raise UpgradeError(
+                    f"conflicting builder lane evidence: docs/lanes/README.md declares ({', '.join(dict.fromkeys(readme_lanes))}) "
+                    f"but docs/lanes/ also contains undeclared lane doc(s) ({', '.join(extra_docs)}); pass --builders <lanes>",
+                    config_valid=True,
+                )
+            detected.extend(readme_lanes)
+        else:
+            detected.extend(doc_lanes)
+
+    builder_infra_paths = sorted({
+        *cm_migration.SETUP_DRIFT_BUILDER_PATHS,
+        *(
+            p[:-4] + ".yaml"
+            for p in cm_migration.SETUP_DRIFT_BUILDER_PATHS
+            if _is_github_workflow_path(p) and p.endswith(".yml")
+        ),
+    })
+    repo_only = [{"path": p, "classification": "repo-only"} for p in builder_infra_paths if _validate_managed_path(repo_root, p).is_file()]
+    hint = cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False)
+    for x in hint.get("suggested_builders") or ():
+        _add_lane(str(x))
+    if not detected and (repo_only or hint.get("status") == "warn"):
+        found_paths = ", ".join(item["path"] for item in repo_only) or "builder infrastructure"
+        raise UpgradeError(
+            f"detected builder infrastructure ({found_paths}) but could not infer enabled builder lanes; pass --builders <lanes>",
+            config_valid=True,
+        )
+    return tuple(dict.fromkeys(detected))
+
+
+def _validate_standalone_repo_url(raw_url: str) -> str:
+    if (
+        not raw_url
+        or len(raw_url) > 256
+        or raw_url != raw_url.strip()
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw_url)
+        or ".." in raw_url
+        or not (
+            HTTPS_REPO_URL_RE.fullmatch(raw_url)
+            or SSH_REPO_URL_RE.fullmatch(raw_url)
+            or SCP_REPO_URL_RE.fullmatch(raw_url)
+        )
+    ):
+        raise UpgradeError("unsupported or malformed standalone repository URL in pin file", config_valid=True)
+    path_part = raw_url.split("://", 1)[1].split("/", 1)[1] if "://" in raw_url else raw_url.split(":", 1)[1]
+    if any(seg in {"", ".", ".."} for seg in path_part.split("/")):
+        raise UpgradeError("unsupported or malformed standalone repository URL in pin file", config_valid=True)
+    return raw_url
+
+
+def _parse_env_value(raw_val: str, key: str) -> str:
+    stripped = raw_val.strip()
+    if stripped and raw_val[:1].isspace() and not stripped.startswith("#"):
+        raise UpgradeError(
+            f"unsupported compound or shell-special {key} assignment in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}; review manually",
+            config_valid=True,
+        )
+    if stripped.startswith('"'):
+        m = re.fullmatch(r'"([^"]*)"(?:\s+#.*)?', stripped)
+        if not m:
+            raise UpgradeError(f"malformed or compound {key} assignment in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        return m.group(1)
+    if stripped.startswith("'"):
+        m = re.fullmatch(r"'([^']*)'(?:\s+#.*)?", stripped)
+        if not m:
+            raise UpgradeError(f"malformed or compound {key} assignment in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        return m.group(1)
+    unquoted = re.sub(r"(?:^|\s+)#.*$", "", stripped).strip()
+    if any(ch.isspace() or ch in UNQUOTED_PIN_METACHARS for ch in unquoted):
+        raise UpgradeError(
+            f"unsupported compound or shell-special {key} assignment in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}; review manually",
+            config_valid=True,
+        )
+    return unquoted
+
+
+def _parse_pin_assignment_key(raw_key: str) -> str:
+    k = raw_key.strip()
+    if m := EXPORT_KEY_PREFIX_RE.fullmatch(k):
+        return m.group(1)
+    return k
+
+
+def _parse_exported_pin_keys(pin_text: str) -> set[str]:
+    exported: set[str] = set()
+    for line in pin_text.splitlines():
+        stripped = re.sub(r"\s+#.*$", "", line.strip()).strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, _ = stripped.partition("=")
+        if sep:
+            if m := EXPORT_KEY_PREFIX_RE.fullmatch(key.strip()):
+                exported.add(m.group(1))
+        elif stripped.startswith(("export ", "export\t")):
+            for tok in stripped.split()[1:]:
+                if PIN_ENV_KEY_RE.fullmatch(tok):
+                    exported.add(tok)
+    return exported
+
+
+def _extract_workflow_shell_refs(text: str, *, include_expressions: bool = False) -> list[str]:
+    found: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, raw_val = stripped.partition("=")
+        if not sep or _parse_pin_assignment_key(key) != STANDALONE_REF_KEY:
+            continue
+        try:
+            parts = shlex.split(raw_val, comments=True, posix=True)
+        except ValueError:
+            continue
+        if not parts or not parts[0]:
+            continue
+        if "${{" in parts[0]:
+            if include_expressions:
+                found.append(parts[0])
+            continue
+        if "$" not in parts[0]:
+            found.append(parts[0])
+    return found
+
+
+def _parse_standalone_repo_url(pin_text: str) -> str | None:
+    found: str | None = None
+    for line in pin_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, raw_val = stripped.partition("=")
+        if not sep or _parse_pin_assignment_key(key) != STANDALONE_REPO_URL_KEY:
+            continue
+        val = _parse_env_value(raw_val, STANDALONE_REPO_URL_KEY)
+        if not val or val == STANDALONE_REPO_URL_PLACEHOLDER:
+            continue
+        validated = _validate_standalone_repo_url(val)
+        if found is not None and found != validated:
+            raise UpgradeError(f"conflicting {STANDALONE_REPO_URL_KEY} entries in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        found = validated
+    return found
+
+
+def _parse_standalone_extra_settings(pin_text: str) -> list[tuple[str, str]]:
+    extras: dict[str, str] = {}
+    for line in pin_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, raw_val = stripped.partition("=")
+        if not sep:
+            no_comment = re.sub(r"\s+#.*$", "", stripped).strip()
+            if no_comment.startswith(("export ", "export\t")):
+                toks = no_comment.split()[1:]
+                if toks and all(PIN_ENV_KEY_RE.fullmatch(tok) for tok in toks):
+                    continue
+            raise UpgradeError(
+                f"unsupported shell statement in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}; review manually",
+                config_valid=True,
+            )
+        k = _parse_pin_assignment_key(key)
+        if not PIN_ENV_KEY_RE.fullmatch(k):
+            raise UpgradeError(
+                f"unsupported shell assignment in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}; review manually",
+                config_valid=True,
+            )
+        if k in {STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY}:
+            continue
+        val = _parse_env_value(raw_val, k)
+        if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in val):
+            raise UpgradeError(f"unsupported or invalid {k} value in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        if k in extras and extras[k] != val:
+            raise UpgradeError(f"conflicting {k} entries in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        extras[k] = val
+    return list(extras.items())
+
+
+def _parse_standalone_pin_ref_strict(pin_text: str) -> str | None:
+    found: str | None = None
+    for line in pin_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, raw_val = stripped.partition("=")
+        if not sep or _parse_pin_assignment_key(key) != STANDALONE_REF_KEY:
+            continue
+        val = _parse_env_value(raw_val, STANDALONE_REF_KEY)
+        if not val or cm_migration._is_standalone_pin_placeholder(val):
+            continue
+        validated = _validate_pin_ref(val)
+        if found is not None and found != validated:
+            raise UpgradeError(f"conflicting {STANDALONE_REF_KEY} entries in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        found = validated
+    return found
+
+
+def _detect_standalone_pin(
+    repo_root: Path,
+    pin_arg: str | None,
+    *,
+    managed_workflows: Sequence[str] | set[str] | frozenset[str] = (),
+) -> tuple[str | None, str | None, list[tuple[str, str]], bool]:
+    target_pin_ref = _validate_pin_ref(pin_arg) if pin_arg is not None else None
+    managed_wf_set = set(managed_workflows)
+    existing_url, existing_ref, extra_settings = None, None, []
+    pin_rel = cm_migration.STANDALONE_PIN_RELATIVE_PATH
+    pin_path = _validate_managed_path(repo_root, pin_rel)
+    pin_exists = pin_path.is_file()
+    if pin_exists:
+        pin_text = _read_utf8(pin_path, pin_rel)
+        existing_url = _parse_standalone_repo_url(pin_text)
+        extra_settings = _parse_standalone_extra_settings(pin_text)
+        existing_ref = _parse_standalone_pin_ref_strict(pin_text)
+    existing_src = dict(extra_settings).get("CODE_MOWER_STANDALONE_SOURCE_DIR")
+    has_extra = bool(existing_url or extra_settings)
+    recovered_url: str | None = None
+    recovered_ref: str | None = None
+    recovered_src: str | None = None
+    src_wfs: set[str] = set()
+    wf_dir = repo_root / ".github" / "workflows"
+    if not (repo_root / ".github").is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
+        for wf in sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"}):
+            if wf.is_symlink() or not wf.is_file():
+                continue
+            wf_text = _read_utf8(wf, wf.name)
+            is_managed = wf.name in managed_wf_set
+            for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY, include_expressions=True):
+                if "${{" in cand_url:
+                    if is_managed:
+                        raise UpgradeError(
+                            f"cannot preserve expression-based {STANDALONE_REPO_URL_KEY} in managed workflow {wf.name}; reconcile manually",
+                            config_valid=True,
+                        )
+                    continue
+                if cand_url != STANDALONE_REPO_URL_PLACEHOLDER and not cm_migration._is_standalone_pin_placeholder(cand_url):
+                    validated_url = _validate_standalone_repo_url(cand_url)
+                    if existing_url is not None and validated_url != existing_url:
+                        raise UpgradeError(
+                            f"conflicting {STANDALONE_REPO_URL_KEY} between {wf.name} and {pin_rel}; reconcile manually",
+                            config_valid=True,
+                        )
+                    if recovered_url is not None and recovered_url != validated_url:
+                        raise UpgradeError(
+                            f"conflicting {STANDALONE_REPO_URL_KEY} values across workflows; set it explicitly in {pin_rel}",
+                            config_valid=True,
+                        )
+                    recovered_url = validated_url
+            for src_dir in _extract_workflow_env_scalars(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR", include_expressions=True):
+                if "${{" in src_dir:
+                    if is_managed:
+                        raise UpgradeError(
+                            f"cannot preserve expression-based CODE_MOWER_STANDALONE_SOURCE_DIR in managed workflow {wf.name}; reconcile manually",
+                            config_valid=True,
+                        )
+                    continue
+                if not cm_migration._is_standalone_pin_placeholder(src_dir):
+                    if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in src_dir):
+                        raise UpgradeError(f"unsupported or invalid CODE_MOWER_STANDALONE_SOURCE_DIR value in {wf.name}", config_valid=True)
+                    src_wfs.add(wf.name)
+                    if existing_src is not None and src_dir != existing_src:
+                        raise UpgradeError(
+                            f"conflicting CODE_MOWER_STANDALONE_SOURCE_DIR between {wf.name} and {pin_rel}; reconcile manually",
+                            config_valid=True,
+                        )
+                    if recovered_src is not None and recovered_src != src_dir:
+                        raise UpgradeError(
+                            "conflicting CODE_MOWER_STANDALONE_SOURCE_DIR values across workflows; set it explicitly in tools/code_mower_standalone_pin.env",
+                            config_valid=True,
+                        )
+                    recovered_src = src_dir
+            cand_refs = [
+                *_extract_workflow_env_scalars(wf_text, STANDALONE_REF_KEY, include_expressions=True),
+                *_extract_workflow_shell_refs(wf_text, include_expressions=True),
+            ]
+            for cand_ref in cand_refs:
+                if "${{" in cand_ref:
+                    if is_managed:
+                        raise UpgradeError(
+                            f"cannot preserve expression-based {STANDALONE_REF_KEY} in managed workflow {wf.name}; reconcile manually",
+                            config_valid=True,
+                        )
+                    continue
+                if not cm_migration._is_standalone_pin_placeholder(cand_ref):
+                    validated_ref = _validate_pin_ref(cand_ref)
+                    if target_pin_ref is None and existing_ref is not None and validated_ref != existing_ref:
+                        raise UpgradeError(
+                            f"conflicting {STANDALONE_REF_KEY} between {wf.name} ({validated_ref!r}) and {pin_rel} ({existing_ref!r}); reconcile manually",
+                            config_valid=True,
+                        )
+                    if target_pin_ref is not None and not is_managed and validated_ref != target_pin_ref:
+                        raise UpgradeError(
+                            f"unmanaged workflow {wf.name} defines conflicting {STANDALONE_REF_KEY} ({validated_ref!r} vs --pin {target_pin_ref!r}); reconcile manually",
+                            config_valid=True,
+                        )
+                    if target_pin_ref is None and recovered_ref is not None and recovered_ref != validated_ref:
+                        raise UpgradeError(
+                            f"conflicting {STANDALONE_REF_KEY} values across workflows ({recovered_ref!r} vs {validated_ref!r}); pass --pin <ref>",
+                            config_valid=True,
+                        )
+                    recovered_ref = validated_ref
+        if existing_url is None and recovered_url is not None:
+            existing_url = recovered_url
+            has_extra = True
+        if recovered_src is not None and existing_src is None:
+            raise UpgradeError(
+                f"workflow-local CODE_MOWER_STANDALONE_SOURCE_DIR in {', '.join(sorted(src_wfs))} cannot be promoted to repo-wide {pin_rel}; move it into {pin_rel} or remove the workflow override",
+                config_valid=True,
+            )
+    if target_pin_ref is not None:
+        return target_pin_ref, existing_url, extra_settings, has_extra
+    if existing_ref:
+        return existing_ref, existing_url, extra_settings, True
+    if recovered_ref is not None:
+        return recovered_ref, existing_url, extra_settings, True
+    return None, existing_url, extra_settings, has_extra
+
+
+def _capture_yaml_block(lines: Sequence[str], start: int, ind: int) -> tuple[int, int]:
+    idx = start + 1
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("#") or (len(lines[idx]) - len(lines[idx].lstrip(" "))) > ind:
+            idx += 1
+            continue
+        break
+    end = idx
+    while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].strip().startswith("#")):
+        end -= 1
+    return end, idx
+
+
+def _parse_job_steps(
+    lines: Sequence[str],
+) -> tuple[dict[str, list[tuple[int, int, int, int]]], dict[str, tuple[int, int]], set[str], int, bool]:
+    """Parse jobs under `jobs:` into per-job step spans, job bounds, ambiguous job IDs, `jobs:` count, and unparsed flag."""
+    job_steps: dict[str, list[tuple[int, int, int, int]]] = {}
+    job_bounds: dict[str, tuple[int, int]] = {}
+    ambiguous: set[str] = set()
+    seen_steps: set[str] = set()
+    unparsed_job = False
+    idx, jobs_count = 0, 0
+    in_jobs, jobs_ind, job_key_ind = False, -1, -1
+    cur_job: str | None = None
+    cur_job_start, job_child_ind = -1, -1
+    in_steps, steps_ind = False, -1
+
+    def _close_job(end_idx: int) -> None:
+        nonlocal cur_job, cur_job_start, job_child_ind, in_steps, steps_ind
+        if cur_job is not None and cur_job not in job_bounds:
+            job_bounds[cur_job] = (cur_job_start, end_idx)
+        cur_job, cur_job_start, job_child_ind, in_steps, steps_ind = None, -1, -1, False, -1
+
+    while idx < len(lines):
+        ln = lines[idx]
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        cur_ind = len(ln) - len(ln.lstrip(" "))
+        if not in_jobs:
+            if cur_ind == 0 and JOBS_KEY_RE.match(stripped):
+                in_jobs, jobs_ind, job_key_ind = True, 0, -1
+                jobs_count += 1
+            idx += 1
+            continue
+        if cur_ind <= jobs_ind:
+            _close_job(idx)
+            in_jobs = False
+            if cur_ind == 0 and JOBS_KEY_RE.match(stripped):
+                in_jobs, jobs_ind, job_key_ind = True, 0, -1
+                jobs_count += 1
+            idx += 1
+            continue
+        if in_steps and (cur_ind < steps_ind or (cur_ind == steps_ind and not re.match(r"^-\s+", stripped))):
+            in_steps = False
+        if job_key_ind < 0:
+            job_key_ind = cur_ind
+        if cur_ind == job_key_ind:
+            _close_job(idx)
+            if m := JOB_KEY_RE.match(ln):
+                job_id = m.group(2) or m.group(3) or m.group(4)
+                if job_id in job_steps:
+                    ambiguous.add(job_id)
+                else:
+                    job_steps[job_id] = []
+                cur_job, cur_job_start = job_id, idx
+            else:
+                unparsed_job = True
+            idx += 1
+            continue
+        if cur_job is None or cur_ind < job_key_ind:
+            idx += 1
+            continue
+        if job_child_ind < 0:
+            job_child_ind = cur_ind
+        if cur_ind == job_child_ind and STEPS_KEY_RE.match(stripped):
+            if cur_job in seen_steps:
+                ambiguous.add(cur_job)
+            seen_steps.add(cur_job)
+            in_steps, steps_ind, idx = True, cur_ind, idx + 1
+            continue
+        if in_steps and (m := re.match(r"^(\s+)-\s+", ln)):
+            ind, start = len(m.group(1)), idx
+            end, idx = _capture_yaml_block(lines, start, ind)
+            job_steps[cur_job].append((steps_ind, ind, start, end))
+            continue
+        idx += 1
+
+    _close_job(len(lines))
+    return job_steps, job_bounds, ambiguous, jobs_count, unparsed_job
+
+
+def _with_span(lines: Sequence[str]) -> tuple[int, int, int]:
+    w_idx, w_ind = -1, 0
+    for idx, ln in enumerate(lines):
+        if not (s := ln.strip()) or s.startswith("#"):
+            continue
+        ind = len(ln) - len(ln.lstrip(" "))
+        if w_idx < 0:
+            if s == "with:":
+                w_idx, w_ind = idx, ind
+        elif ind <= w_ind:
+            return w_idx, idx, w_ind
+    return (w_idx, len(lines), w_ind) if w_idx >= 0 else (-1, -1, 0)
+
+
+def _reindent(lines: Sequence[str], delta: int) -> list[str]:
+    return ["" if not ln.strip() else ((" " * delta) + ln if delta >= 0 else ln[min(-delta, len(ln) - len(ln.lstrip(" "))) :]) for ln in lines]
+
+
+def _step_id(lines: Sequence[str]) -> str:
+    m = re.search(r"^\s*(?:-\s+)?id:\s*([A-Za-z0-9_-]+)\s*$", "\n".join(lines), re.M)
+    return m.group(1) if m else ""
+
+
+def _step_name(lines: Sequence[str]) -> str:
+    m = re.search(r"""^\s*(?:-\s+)?name:\s*(?:'([^']*)'|"([^"]*)"|([^#\n]+?))\s*(?:#.*)?$""", "\n".join(lines), re.M)
+    if not m:
+        return ""
+    if m.group(1) is not None:
+        return m.group(1)
+    if m.group(2) is not None:
+        return m.group(2)
+    return m.group(3).strip()
+
+
+def _step_uses(lines: Sequence[str]) -> str:
+    m = re.search(r"""^\s*(?:-\s+)?uses:\s*(?:'([^']*)'|"([^"]*)"|([^#\n]+?))\s*(?:#.*)?$""", "\n".join(lines), re.M)
+    if not m:
+        return ""
+    if m.group(1) is not None:
+        return m.group(1)
+    if m.group(2) is not None:
+        return m.group(2)
+    return m.group(3).strip()
+
+
+def _extract_step_with_tokens(text: str) -> list[tuple[str, str, str]]:
+    yaml_mod = _load_yaml_module()
+    out: list[tuple[str, str, str]] = []
+    if yaml_mod is not None:
+        try:
+            wf = _safe_load_yaml(yaml_mod, text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                if not isinstance(job, Mapping) or not isinstance(job.get("steps"), list):
+                    continue
+                for st in job["steps"]:
+                    if not isinstance(st, Mapping) or not isinstance(st.get("with"), Mapping):
+                        continue
+                    for k, v in st["with"].items():
+                        if str(k) == "token":
+                            ident = str(st.get("id") or st.get("name") or st.get("uses") or "")
+                            out.append((str(jid), ident, "" if v is None else str(v).strip()))
+            return out
+    lines = text.splitlines()
+    jobs, _, _, _, _ = _parse_job_steps(lines)
+    for jid, spans in jobs.items():
+        for _, _, s, e in spans:
+            blk = lines[s:e]
+            blk_text = "\n".join(blk)
+            ident = _step_id(blk) or _step_name(blk) or _step_uses(blk)
+            if STEP_FLOW_WITH_TOKEN_RE.search(blk_text):
+                out.append((jid, ident, "<flow>"))
+                continue
+            w_s, w_e, _ = _with_span(blk)
+            if w_s < 0:
+                continue
+            for ln in blk[w_s + 1 : w_e]:
+                stripped = ln.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if m := STEP_WITH_TOKEN_KEY_RE.match(ln):
+                    out.append((jid, ident, _unquote_yaml_value(m.group(1)).strip()))
+    return out
+
+
+def _check_workflow_with_tokens(existing: str, merged: str, rel_path: str) -> None:
+    ex_tokens = _extract_step_with_tokens(existing)
+    if not ex_tokens:
+        return
+    gen_tokens = _extract_step_with_tokens(merged)
+    used: set[int] = set()
+    for ex_job, ex_ident, ex_val in ex_tokens:
+        matched: int | None = None
+        if ex_val != "<flow>":
+            for idx, (g_job, g_ident, g_val) in enumerate(gen_tokens):
+                if idx in used:
+                    continue
+                if g_job == ex_job and g_val == ex_val and (not ex_ident or g_ident == ex_ident):
+                    matched = idx
+                    break
+        if matched is None:
+            raise UpgradeError(
+                f"cannot cleanly preserve custom step with.token input(s) in {rel_path}; reconcile manually",
+                config_valid=True,
+            )
+        used.add(matched)
+
+
+def _iter_token_bindings(text: str) -> list[tuple[str, str]]:
+    return [
+        (m.group(2) or m.group(3), m.group(4).strip())
+        for m in ALL_TOKEN_BIND_RE.finditer(text)
+    ]
+
+
+def _has_flow_token_binding(text: str) -> bool:
+    cleaned_lines: list[str] = []
+    for ln in text.splitlines():
+        cleaned = _strip_yaml_comment(ln)
+        cleaned = re.sub(r"\$\{\{[^}]*\}\}", "", cleaned)
+        while True:
+            nxt = re.sub(r"\$\{[^{}]*\}", "", cleaned)
+            if nxt == cleaned:
+                break
+            cleaned = nxt
+        cleaned_lines.append(cleaned)
+    joined = "\n".join(cleaned_lines)
+    for m in re.finditer(r"\{[^{}]*\}", joined):
+        if re.search(
+            r"""(?:^|[{,\s])(?:["']?(?:GH_TOKEN|GITHUB_TOKEN|CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN)["']?)\s*:(?:\s|$)""",
+            m.group(0),
+        ):
+            return True
+    return False
+
+
+def _collect_yaml_token_bindings(
+    text: str,
+) -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, list[tuple[str, str, dict[str, str]]]]] | None:
+    """Return parsed (workflow_env, job_envs, job_step_envs) for tracked token vars via PyYAML, or None if unavailable."""
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is None:
+        return None
+    try:
+        wf = _safe_load_yaml(yaml_mod, text)
+    except yaml_mod.YAMLError:
+        return None
+    if not isinstance(wf, Mapping):
+        return None
+    wf_env: dict[str, str] = {}
+    if isinstance(wf.get("env"), Mapping):
+        for k, v in wf["env"].items():
+            if str(k) in TRACKED_TOKEN_VARS:
+                wf_env[str(k)] = "" if v is None else str(v).strip()
+    job_envs: dict[str, dict[str, str]] = {}
+    job_step_envs: dict[str, list[tuple[str, str, dict[str, str]]]] = {}
+    if isinstance(wf.get("jobs"), Mapping):
+        for jid, job in wf["jobs"].items():
+            if not isinstance(job, Mapping):
+                continue
+            jkey = str(jid)
+            if isinstance(job.get("env"), Mapping):
+                jbinds = {str(k): ("" if v is None else str(v).strip()) for k, v in job["env"].items() if str(k) in TRACKED_TOKEN_VARS}
+                if jbinds:
+                    job_envs[jkey] = jbinds
+            if isinstance(job.get("steps"), list):
+                slist: list[tuple[str, str, dict[str, str]]] = []
+                for st in job["steps"]:
+                    if not isinstance(st, Mapping) or not isinstance(st.get("env"), Mapping):
+                        continue
+                    sbinds = {str(k): ("" if v is None else str(v).strip()) for k, v in st["env"].items() if str(k) in TRACKED_TOKEN_VARS}
+                    if sbinds:
+                        slist.append((str(st.get("id") or ""), str(st.get("name") or ""), sbinds))
+                if slist:
+                    job_step_envs[jkey] = slist
+    return wf_env, job_envs, job_step_envs
+
+
+def _verify_yaml_token_bindings_preserved(
+    ex_yaml_tokens: tuple[dict[str, str], dict[str, dict[str, str]], dict[str, list[tuple[str, str, dict[str, str]]]]] | None,
+    merged_text: str,
+    rel_path: str,
+    *,
+    allowed_token_bindings: set[tuple[str, str]] | None = None,
+) -> None:
+    if ex_yaml_tokens is None:
+        return
+    ex_wf, ex_jobs, ex_steps = ex_yaml_tokens
+    if not ex_wf and not ex_jobs and not ex_steps:
+        return
+    merged_tokens = _collect_yaml_token_bindings(merged_text)
+    if merged_tokens is None:
+        raise UpgradeError(f"cannot verify preserved token bindings in {rel_path}; review manually", config_valid=True)
+    m_wf, m_jobs, m_steps = merged_tokens
+    if any(m_wf.get(var) != val for var, val in ex_wf.items()):
+        raise UpgradeError(f"cannot cleanly preserve custom workflow-level token bindings in {rel_path}; review manually", config_valid=True)
+    for jkey, jbinds in ex_jobs.items():
+        req_jbinds = (
+            jbinds
+            if allowed_token_bindings is None
+            else {var: val for var, val in jbinds.items() if (f"job:{jkey}", var) in allowed_token_bindings}
+        )
+        if any(m_jobs.get(jkey, {}).get(var) != val for var, val in req_jbinds.items()):
+            raise UpgradeError(f"cannot cleanly preserve custom job-level token bindings in job {jkey!r} of {rel_path}; review manually", config_valid=True)
+    for jkey, slist in ex_steps.items():
+        m_slist = m_steps.get(jkey, [])
+        used: set[int] = set()
+        for ex_sid, ex_sname, ex_binds in slist:
+            step_label = ex_sid or ex_sname
+            req_binds = (
+                ex_binds
+                if allowed_token_bindings is None
+                else {
+                    var: val
+                    for var, val in ex_binds.items()
+                    if (f"job:{jkey}/step:{step_label}", var) in allowed_token_bindings
+                }
+            )
+            if not req_binds:
+                continue
+            matched_idx: int | None = None
+            for idx, (m_sid, m_sname, m_binds) in enumerate(m_slist):
+                if idx in used:
+                    continue
+                same_step = (
+                    (bool(ex_sid) and ex_sid == m_sid)
+                    or (not ex_sid and bool(ex_sname) and ex_sname == m_sname)
+                    or (not ex_sid and not ex_sname and not m_sid and not m_sname)
+                )
+                if same_step and all(m_binds.get(var) == val for var, val in req_binds.items()):
+                    matched_idx = idx
+                    break
+            if matched_idx is None:
+                raise UpgradeError(f"cannot cleanly preserve custom token bindings in job {jkey!r} of {rel_path}; review manually", config_valid=True)
+            used.add(matched_idx)
+
+
+def _extract_step_token_bindings(blk: Sequence[str], rel_path: str, job_id: str) -> dict[str, str]:
+    """Extract per-variable token bindings for all 4 tracked token env vars in a step."""
+    out: dict[str, str] = {}
+    for var, val in _iter_token_bindings("\n".join(blk)):
+        if val in BLOCK_SCALAR_INDICATORS:
+            raise UpgradeError(f"cannot cleanly preserve multi-line {var} binding in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if var in out and out[var] != val:
+            raise UpgradeError(f"conflicting {var} bindings in step of job {job_id!r} in {rel_path}; review manually", config_valid=True)
+        out[var] = val
+    return out
+
+
+def _sanitize_token_binding_for_report(raw_val: str) -> str:
+    unquoted = _unquote_yaml_value(raw_val).strip()
+    if PURE_GHA_EXPR_RE.fullmatch(unquoted):
+        return raw_val
+    return "[REDACTED_LITERAL]"
+
+
+def _preserve_job_step_token_bindings(
+    ex_blks: Sequence[list[str]],
+    gen_spans: Sequence[tuple[int, int, int, int]],
+    gen_lines: Sequence[str],
+    rel_path: str,
+    job_id: str,
+    overrides: list[dict[str, str]] | None = None,
+    *,
+    allowed_token_bindings: set[tuple[str, str]] | None = None,
+) -> list[tuple[int, int, list[str]]]:
+    """Uniformly preserve per-step token bindings across GH_TOKEN, GITHUB_TOKEN, CODE_MOWER_GATE_AUTOMERGE_TOKEN, and DISPATCH_TOKEN."""
+    ex_items: list[tuple[str, str, dict[str, str]]] = []
+    for blk in ex_blks:
+        binds = _extract_step_token_bindings(blk, rel_path, job_id)
+        if binds:
+            ex_items.append((_step_id(blk), _step_name(blk), binds))
+
+    gen_items: list[tuple[int, int, str, str, dict[str, str]]] = []
+    for _, _, s, e in gen_spans:
+        blk = gen_lines[s:e]
+        binds = _extract_step_token_bindings(blk, rel_path, job_id)
+        if binds:
+            gen_items.append((s, e, _step_id(blk), _step_name(blk), binds))
+
+    if not ex_items:
+        return []
+    if not gen_items:
+        raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+    if len(ex_items) == len(gen_items) and all(
+        (ex_sid, ex_sname, ex_b) == (g_sid, g_sname, g_b)
+        for (ex_sid, ex_sname, ex_b), (_, _, g_sid, g_sname, g_b) in zip(ex_items, gen_items, strict=True)
+    ):
+        return []
+
+    ex_by_id: dict[str, tuple[int, dict[str, str]]] = {}
+    ex_by_name: dict[str, tuple[int, str, dict[str, str]]] = {}
+    dup_names: set[str] = set()
+    for idx_ex, (sid, sname, binds) in enumerate(ex_items):
+        if not sid and not sname:
+            raise UpgradeError(f"cannot unambiguously match token-binding steps in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if sid:
+            if sid in ex_by_id:
+                raise UpgradeError(f"ambiguous duplicate step id {sid!r} in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            ex_by_id[sid] = (idx_ex, binds)
+        if sname:
+            if sname in ex_by_name:
+                dup_names.add(sname)
+            else:
+                ex_by_name[sname] = (idx_ex, sid, binds)
+
+    rewrites: list[tuple[int, int, list[str]]] = []
+    matched_ex: set[int] = set()
+    seen_gen_ids: set[str] = set()
+    seen_gen_names: set[str] = set()
+    for s, e, sid, sname, gen_binds in gen_items:
+        if not sid and not sname:
+            raise UpgradeError(f"cannot unambiguously match token-binding step in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if sid:
+            if sid in seen_gen_ids:
+                raise UpgradeError(f"ambiguous duplicate step id {sid!r} in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            seen_gen_ids.add(sid)
+        else:
+            if sname in seen_gen_names:
+                raise UpgradeError(f"ambiguous duplicate step name {sname!r} in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            seen_gen_names.add(sname)
+        if sid and sid in ex_by_id:
+            idx_ex, ex_binds = ex_by_id[sid]
+        elif sname and sname in ex_by_name and sname not in dup_names and (not sid or not ex_by_name[sname][1]):
+            idx_ex, _, ex_binds = ex_by_name[sname]
+        else:
+            continue
+        if idx_ex in matched_ex:
+            raise UpgradeError(f"ambiguous step match in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        matched_ex.add(idx_ex)
+        if any(var not in gen_binds for var in ex_binds):
+            raise UpgradeError(f"unmatched custom token variable in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if ex_binds == gen_binds:
+            continue
+        blk = list(gen_lines[s:e])
+        step_label = sid or sname
+        step_scope = f"job:{job_id}/step:{step_label}"
+        step_modified = False
+        for var, ex_v in ex_binds.items():
+            if allowed_token_bindings is not None and (step_scope, var) not in allowed_token_bindings:
+                continue
+            if ex_v != gen_binds.get(var):
+                if overrides is not None:
+                    overrides.append({
+                        "path": rel_path,
+                        "kind": "token_binding",
+                        "scope": step_scope,
+                        "field": var,
+                        "preserved": _sanitize_token_binding_for_report(ex_v),
+                        "displaced": _sanitize_token_binding_for_report(gen_binds[var]),
+                    })
+                var_sub_re = re.compile(
+                    rf"""(?m)^(\s+(?:"{re.escape(var)}"|'{re.escape(var)}'|{re.escape(var)})\s*:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))"""
+                )
+                blk = [var_sub_re.sub(lambda m_b, expr=ex_v: f"{m_b.group(1)} {expr}", ln) for ln in blk]
+                step_modified = True
+        if step_modified:
+            rewrites.append((s, e, blk))
+    if len(matched_ex) != len(ex_items):
+        raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+    return rewrites
+
+
+def _job_header_token_bindings(lines: Sequence[str], start: int, end: int, rel_path: str, job_id: str) -> dict[str, str]:
+    """Extract job-level env token bindings (`GH_TOKEN`, `GITHUB_TOKEN`, `CODE_MOWER_GATE_AUTOMERGE_TOKEN`, `DISPATCH_TOKEN`) before `steps:`."""
+    bindings: dict[str, str] = {}
+    for var, val in _iter_token_bindings("\n".join(lines[start:end])):
+        if val in BLOCK_SCALAR_INDICATORS:
+            raise UpgradeError(f"cannot cleanly preserve multi-line job-level {var} binding in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if var in bindings and bindings[var] != val:
+            raise UpgradeError(f"conflicting job-level {var} bindings in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        bindings[var] = val
+    return bindings
+
+
+def _preserve_job_header_token_bindings(
+    ex_lines: Sequence[str],
+    gen_lines: list[str],
+    ex_bounds: Mapping[str, tuple[int, int]],
+    ex_jobs: Mapping[str, list[tuple[int, int, int, int]]],
+    gen_bounds: Mapping[str, tuple[int, int]],
+    gen_jobs: Mapping[str, list[tuple[int, int, int, int]]],
+    ex_ambiguous: set[str],
+    gen_ambiguous: set[str],
+    rel_path: str,
+    overrides: list[dict[str, str]] | None = None,
+    *,
+    allowed_token_bindings: set[tuple[str, str]] | None = None,
+) -> bool:
+    changed = False
+    for job_id, (ex_js, ex_je) in ex_bounds.items():
+        ex_hdr_end = ex_jobs[job_id][0][2] if ex_jobs.get(job_id) else ex_je
+        ex_binds = _job_header_token_bindings(ex_lines, ex_js, ex_hdr_end, rel_path, job_id)
+        if not ex_binds:
+            continue
+        if job_id in ex_ambiguous or job_id in gen_ambiguous or job_id not in gen_bounds:
+            raise UpgradeError(f"cannot preserve job-level token bindings for missing or ambiguous job {job_id!r} in {rel_path}; review manually", config_valid=True)
+        gen_js, gen_je = gen_bounds[job_id]
+        gen_hdr_end = gen_jobs[job_id][0][2] if gen_jobs.get(job_id) else gen_je
+        gen_binds = _job_header_token_bindings(gen_lines, gen_js, gen_hdr_end, rel_path, job_id)
+        if ex_binds == gen_binds:
+            continue
+        for var, ex_val in ex_binds.items():
+            if allowed_token_bindings is not None and (f"job:{job_id}", var) not in allowed_token_bindings:
+                continue
+            if var not in gen_binds:
+                raise UpgradeError(f"unmatched job-level {var} binding in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            if ex_val != gen_binds[var]:
+                if overrides is not None:
+                    overrides.append({
+                        "path": rel_path,
+                        "kind": "token_binding",
+                        "scope": f"job:{job_id}",
+                        "field": var,
+                        "preserved": _sanitize_token_binding_for_report(ex_val),
+                        "displaced": _sanitize_token_binding_for_report(gen_binds[var]),
+                    })
+                var_sub_re = re.compile(
+                    rf"""(?m)^(\s+(?:"{re.escape(var)}"|'{re.escape(var)}'|{re.escape(var)})\s*:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))"""
+                )
+                for i in range(gen_js, gen_hdr_end):
+                    new_ln = var_sub_re.sub(lambda m_b, expr=ex_val: f"{m_b.group(1)} {expr}", gen_lines[i])
+                    if new_ln != gen_lines[i]:
+                        gen_lines[i] = new_ln
+                        changed = True
+    return changed
+
+
+def _workflow_level_token_bindings(lines: Sequence[str], job_bounds: Mapping[str, tuple[int, int]]) -> dict[str, str]:
+    covered = {i for js, je in job_bounds.values() for i in range(js, je)}
+    outside = "\n".join(ln for i, ln in enumerate(lines) if i not in covered)
+    return dict(_iter_token_bindings(outside))
+
+
+def _is_app_token_step(lines: Sequence[str]) -> bool:
+    text = "\n".join(lines)
+    return _step_id(lines) == "app-token-check" or any(m in text for m in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION))
+
+
+def _preserve_github_app_token_step(
+    existing: str,
+    generated: str,
+    rel_path: str,
+    overrides: list[dict[str, str]] | None = None,
+    *,
+    allowed_token_bindings: set[tuple[str, str]] | None = None,
+    allowed_app_step_scopes: set[str] | None = None,
+) -> tuple[str, bool]:
+    if _has_flow_token_binding(existing):
+        raise UpgradeError(f"cannot cleanly preserve flow-style token bindings in {rel_path}; review manually", config_valid=True)
+    has_app = APP_TOKEN_ACTION in existing or any(m in existing for m in APP_TOKEN_MARKERS)
+    has_token_bind = bool(ALL_TOKEN_BIND_RE.search(existing))
+    ex_yaml_tokens = _collect_yaml_token_bindings(existing)
+    has_yaml_tokens = bool(ex_yaml_tokens and any(ex_yaml_tokens))
+    if not has_app and not has_token_bind:
+        if has_yaml_tokens:
+            _verify_yaml_token_bindings_preserved(
+                ex_yaml_tokens,
+                generated,
+                rel_path,
+                allowed_token_bindings=allowed_token_bindings,
+            )
+        _check_workflow_with_tokens(existing, generated, rel_path)
+        return generated, False
+    ex_lines = existing.splitlines()
+    gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
+    ex_jobs, ex_bounds, ex_ambiguous, ex_jobs_count, ex_unparsed = _parse_job_steps(ex_lines)
+    gen_jobs, gen_bounds, gen_ambiguous, gen_jobs_count, gen_unparsed = _parse_job_steps(gen_lines)
+    ex_token_jobs: dict[str, list[tuple[int, list[str]]]] = {}
+    for job_id, spans in ex_jobs.items():
+        if matched := [(ind, ex_lines[s:e]) for _, ind, s, e in spans if _is_app_token_step(ex_lines[s:e])]:
+            ex_token_jobs[job_id] = matched
+    if has_app and (ex_jobs_count != 1 or gen_jobs_count != 1 or ex_unparsed or gen_unparsed or not ex_token_jobs):
+        raise UpgradeError(f"cannot cleanly preserve custom GitHub App token config in {rel_path}; review manually", config_valid=True)
+
+    ex_top_tokens = _workflow_level_token_bindings(ex_lines, ex_bounds)
+    gen_top_tokens = _workflow_level_token_bindings(gen_lines, gen_bounds)
+    if ex_top_tokens and ex_top_tokens != gen_top_tokens:
+        raise UpgradeError(
+            f"cannot cleanly preserve custom workflow-level token binding(s) ({', '.join(sorted(ex_top_tokens))}) in {rel_path}; review manually",
+            config_valid=True,
+        )
+
+    changed = False
+    if ex_jobs_count == 1 and gen_jobs_count == 1 and not ex_unparsed and not gen_unparsed:
+        changed = _preserve_job_header_token_bindings(
+            ex_lines,
+            gen_lines,
+            ex_bounds,
+            ex_jobs,
+            gen_bounds,
+            gen_jobs,
+            ex_ambiguous,
+            gen_ambiguous,
+            rel_path,
+            overrides=overrides,
+            allowed_token_bindings=allowed_token_bindings,
+        )
+        non_app_jobs = [jid for jid in ex_jobs if jid not in ex_token_jobs]
+        for job_id in sorted(non_app_jobs, key=lambda j: gen_bounds[j][0] if j in gen_bounds else -1, reverse=True):
+            ex_non_token = [ex_lines[s:e] for _, _, s, e in ex_jobs[job_id]]
+            if not any(ALL_TOKEN_BIND_RE.search("\n".join(b)) for b in ex_non_token):
+                continue
+            if job_id in ex_ambiguous or job_id in gen_ambiguous or job_id not in gen_jobs:
+                raise UpgradeError(f"cannot preserve token bindings for missing or ambiguous job {job_id!r} in {rel_path}; review manually", config_valid=True)
+            rewrites = _preserve_job_step_token_bindings(
+                ex_non_token,
+                gen_jobs[job_id],
+                gen_lines,
+                rel_path,
+                job_id,
+                overrides=overrides,
+                allowed_token_bindings=allowed_token_bindings,
+            )
+            if rewrites:
+                changed = True
+                for s, e, new_blk in sorted(rewrites, key=lambda item: item[0], reverse=True):
+                    gen_lines[s:e] = new_blk
+    elif has_token_bind:
+        raise UpgradeError(f"cannot cleanly preserve custom token bindings in {rel_path}; review manually", config_valid=True)
+
+    if not has_app:
+        result = ("\n".join(gen_lines) + nl) if changed else generated
+        _verify_yaml_token_bindings_preserved(
+            ex_yaml_tokens,
+            result,
+            rel_path,
+            allowed_token_bindings=allowed_token_bindings,
+        )
+        _check_workflow_with_tokens(existing, result, rel_path)
+        return (result, True) if changed else (generated, False)
+
+    if changed:
+        gen_jobs, gen_bounds, gen_ambiguous, gen_jobs_count, gen_unparsed = _parse_job_steps(gen_lines)
+
+    for job_id in ex_token_jobs:
+        if job_id in ex_ambiguous or job_id in gen_ambiguous or job_id not in gen_jobs:
+            raise UpgradeError(f"cannot cleanly preserve custom GitHub App token step for job {job_id!r} in {rel_path} (missing or ambiguous target job); review manually", config_valid=True)
+        if not gen_jobs[job_id]:
+            raise UpgradeError(f"cannot cleanly preserve custom GitHub App token step for job {job_id!r} in {rel_path} (no target steps block); review manually", config_valid=True)
+
+    for job_id in sorted(ex_token_jobs, key=lambda j: gen_bounds[j][0], reverse=True):
+        blocks = ex_token_jobs[job_id]
+        gen_spans = gen_jobs[job_id]
+        job_start, job_end = gen_bounds[job_id]
+        gen_job_text = "\n".join(gen_lines[job_start:job_end])
+        ex_non_token = [ex_lines[s:e] for _, _, s, e in ex_jobs[job_id] if not _is_app_token_step(ex_lines[s:e])]
+        if APP_TOKEN_ACTION in gen_job_text or any(m in gen_job_text for m in APP_TOKEN_MARKERS):
+            ex_apps = [(ind, b) for ind, b in blocks if APP_TOKEN_ACTION in "\n".join(b)]
+            gen_apps = [(ind, s, e) for _, ind, s, e in gen_spans if APP_TOKEN_ACTION in "\n".join(gen_lines[s:e])]
+            if not ex_apps or not gen_apps or len(ex_apps) != len(gen_apps):
+                raise UpgradeError(f"cannot cleanly preserve GitHub App token step boundaries in {rel_path}; review manually", config_valid=True)
+            ex_checks = [(ind, b) for ind, b in blocks if APP_TOKEN_ACTION not in "\n".join(b)]
+            gen_checks = [(ind, s, e) for _, ind, s, e in gen_spans if APP_TOKEN_ACTION not in "\n".join(gen_lines[s:e]) and _is_app_token_step(gen_lines[s:e])]
+            replacements: list[tuple[int, int, list[str]]] = []
+            for (ex_ind, ex_blk), (gen_ind, s, e) in zip(ex_apps, gen_apps, strict=True):
+                gen_blk = gen_lines[s:e]
+                ex_w, ex_end, _ = _with_span(ex_blk)
+                if ex_w < 0 or ex_w + 1 >= ex_end or _step_id(ex_blk) != _step_id(gen_blk):
+                    raise UpgradeError(f"cannot cleanly preserve GitHub App token step boundaries in {rel_path}; review manually", config_valid=True)
+                step_label = _step_id(gen_blk) or _step_name(gen_blk) or APP_TOKEN_ACTION
+                step_scope = f"job:{job_id}/step:{step_label}"
+                if allowed_app_step_scopes is not None and step_scope not in allowed_app_step_scopes:
+                    continue
+                gen_uses_ref = ""
+                for ln in gen_blk:
+                    if m_uses := re.search(rf"\buses:\s*([^\s#]*{re.escape(APP_TOKEN_ACTION)}[^\s#]*)", ln):
+                        gen_uses_ref = m_uses.group(1)
+                        break
+                preserved_blk = _reindent(ex_blk, gen_ind - ex_ind)
+                if gen_uses_ref:
+                    preserved_blk = [
+                        re.sub(
+                            rf"(\buses:\s*)([^\s#]*{re.escape(APP_TOKEN_ACTION)}[^\s#]*)",
+                            lambda m_u, ref=gen_uses_ref: f"{m_u.group(1)}{ref}",
+                            ln,
+                            count=1,
+                        )
+                        for ln in preserved_blk
+                    ]
+                if overrides is not None and preserved_blk != gen_blk:
+                    overrides.append({
+                        "path": rel_path,
+                        "kind": "github_app_token_step",
+                        "scope": step_scope,
+                        "field": "step",
+                        "preserved": "custom_app_token_step",
+                        "displaced": "template_app_token_step",
+                    })
+                replacements.append((s, e, preserved_blk))
+            if len(ex_checks) == len(gen_checks):
+                for (ex_ind, ex_blk), (gen_ind, s, e) in zip(ex_checks, gen_checks, strict=True):
+                    step_label = _step_id(gen_lines[s:e]) or _step_name(gen_lines[s:e]) or "app-token-check"
+                    step_scope = f"job:{job_id}/step:{step_label}"
+                    if allowed_app_step_scopes is not None and step_scope not in allowed_app_step_scopes:
+                        continue
+                    reind_chk = _reindent(ex_blk, gen_ind - ex_ind)
+                    if overrides is not None and reind_chk != gen_lines[s:e]:
+                        overrides.append({
+                            "path": rel_path,
+                            "kind": "github_app_token_step",
+                            "scope": step_scope,
+                            "field": "step",
+                            "preserved": "custom_app_token_check_step",
+                            "displaced": "template_app_token_check_step",
+                        })
+                    replacements.append((s, e, reind_chk))
+            elif ex_checks:
+                raise UpgradeError(f"cannot cleanly preserve GitHub App token check step in {rel_path}; review manually", config_valid=True)
+            gen_non_token = [sp for sp in gen_spans if not _is_app_token_step(gen_lines[sp[2]:sp[3]])]
+            replacements.extend(
+                _preserve_job_step_token_bindings(
+                    ex_non_token,
+                    gen_non_token,
+                    gen_lines,
+                    rel_path,
+                    job_id,
+                    overrides=overrides,
+                    allowed_token_bindings=allowed_token_bindings,
+                )
+            )
+            for s, e, new_blk in sorted(replacements, key=lambda item: item[0], reverse=True):
+                gen_lines[s:e] = new_blk
+            continue
+
+        _, t_ind, first_s, first_e = gen_spans[0]
+        after_checkout = "actions/checkout" in "\n".join(gen_lines[first_s:first_e])
+        ex_job_spans = ex_jobs[job_id]
+        app_positions = [i for i, (_, _, s, e) in enumerate(ex_job_spans) if _is_app_token_step(ex_lines[s:e])]
+        preceding_non_app = [
+            ex_lines[s:e]
+            for i, (_, _, s, e) in enumerate(ex_job_spans)
+            if app_positions and i < max(app_positions) and not _is_app_token_step(ex_lines[s:e])
+        ]
+        if after_checkout:
+            if len(preceding_non_app) > 1 or any("actions/checkout" not in "\n".join(p_blk) for p_blk in preceding_non_app):
+                raise UpgradeError(
+                    f"cannot preserve GitHub App token step ordering/dependencies in job {job_id!r} of {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
+        elif preceding_non_app:
+            raise UpgradeError(
+                f"cannot preserve GitHub App token step ordering/dependencies in job {job_id!r} of {rel_path}; reconcile manually",
+                config_valid=True,
+            )
+        own_app_ids = {_step_id(b) for _, b in blocks if _step_id(b)}
+        pre_gen_ids = {_step_id(gen_lines[first_s:first_e])} if after_checkout and _step_id(gen_lines[first_s:first_e]) else set()
+        for _, blk in blocks:
+            missing_deps = sorted((set(STEP_DEP_REF_RE.findall("\n".join(blk))) - own_app_ids) - pre_gen_ids)
+            if missing_deps:
+                raise UpgradeError(
+                    f"cannot preserve GitHub App token step ordering/dependencies ({', '.join(missing_deps)}) in job {job_id!r} of {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
+        ins = first_e if after_checkout else first_s
+        injected: list[str] = []
+        selected_blocks = [
+            (s_ind, blk)
+            for s_ind, blk in blocks
+            if allowed_app_step_scopes is None
+            or f"job:{job_id}/step:{_step_id(blk) or _step_name(blk) or APP_TOKEN_ACTION}" in allowed_app_step_scopes
+        ]
+        for idx_b, (s_ind, blk) in enumerate(selected_blocks):
+            if overrides is not None:
+                step_label = _step_id(blk) or _step_name(blk) or APP_TOKEN_ACTION
+                overrides.append({
+                    "path": rel_path,
+                    "kind": "github_app_token_step",
+                    "scope": f"job:{job_id}/step:{step_label}",
+                    "field": "step",
+                    "preserved": "custom_app_token_step",
+                    "displaced": "<absent>",
+                })
+            if after_checkout and idx_b == 0 and ins < len(gen_lines) and not gen_lines[ins].strip():
+                injected.append("")
+            elif idx_b > 0:
+                injected.append("")
+            injected.extend(_reindent(blk, t_ind - s_ind))
+        if selected_blocks and not after_checkout:
+            injected.append("")
+        post_spans = gen_spans[1:] if after_checkout else gen_spans
+        step_rewrites = _preserve_job_step_token_bindings(
+            ex_non_token,
+            post_spans,
+            gen_lines,
+            rel_path,
+            job_id,
+            overrides=overrides,
+            allowed_token_bindings=allowed_token_bindings,
+        )
+        for s, e, new_blk in sorted(step_rewrites, key=lambda item: item[0], reverse=True):
+            gen_lines[s:e] = new_blk
+        if injected:
+            gen_lines[ins:ins] = injected
+    result = "\n".join(gen_lines) + nl
+    _verify_yaml_token_bindings_preserved(
+        ex_yaml_tokens,
+        result,
+        rel_path,
+        allowed_token_bindings=allowed_token_bindings,
+    )
+    _check_workflow_with_tokens(existing, result, rel_path)
+    return result, True
+
+
+def _parse_permissions_value_stdlib(dedented: Sequence[str], rel_path: str, label: str) -> Any:
+    if not dedented or not (m := PERMISSIONS_KEY_RE.match(dedented[0].strip())):
+        raise UpgradeError(f"malformed {label} permissions block in {rel_path}", config_valid=True)
+    rhs = _strip_yaml_comment(m.group(1)).strip()
+    rest = [ln for ln in dedented[1:] if ln.strip() and not ln.strip().startswith("#")]
+    if rhs:
+        if rest:
+            raise UpgradeError(f"malformed {label} permissions block in {rel_path}", config_valid=True)
+        if rhs.startswith("{") and rhs.endswith("}"):
+            inner = rhs[1:-1].strip()
+            if not inner:
+                return {}
+            out: dict[str, str] = {}
+            for pair in inner.split(","):
+                k_raw, sep, v_raw = pair.partition(":")
+                if not sep:
+                    raise UpgradeError(f"malformed {label} permissions block in {rel_path}", config_valid=True)
+                out[_unquote_yaml_value(k_raw)] = _unquote_yaml_value(v_raw)
+            return out
+        return _unquote_yaml_value(rhs)
+    if not rest:
+        raise UpgradeError(f"malformed {label} permissions value in {rel_path}", config_valid=True)
+    out = {}
+    expected_ind: int | None = None
+    for ln in rest:
+        ind = len(ln) - len(ln.lstrip(" "))
+        if ind <= 0:
+            raise UpgradeError(f"malformed {label} permissions block in {rel_path}", config_valid=True)
+        if expected_ind is None:
+            expected_ind = ind
+        elif ind != expected_ind:
+            raise UpgradeError(f"malformed {label} permissions block in {rel_path}", config_valid=True)
+        entry_m = re.fullmatch(r"""\s*(?:'([^']+)'|"([^"]+)"|([^:\s]+))\s*:\s*(.+)""", ln)
+        if not entry_m:
+            raise UpgradeError(f"malformed {label} permissions block in {rel_path}", config_valid=True)
+        k = entry_m.group(1) if entry_m.group(1) is not None else (entry_m.group(2) if entry_m.group(2) is not None else entry_m.group(3))
+        out[k] = _unquote_yaml_value(entry_m.group(4))
+    return out
+
+
+def _parse_permissions_value(blk: Sequence[str], rel_path: str, label: str) -> Any:
+    dedented = _reindent(blk, -(len(blk[0]) - len(blk[0].lstrip(" "))))
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is not None:
+        try:
+            parsed = _safe_load_yaml(yaml_mod, "\n".join(dedented))
+        except yaml_mod.YAMLError as exc:
+            raise UpgradeError(f"malformed {label} permissions block in {rel_path}: {_format_yaml_error_safe(exc)}", config_valid=True) from exc
+        if not isinstance(parsed, Mapping) or set(parsed.keys()) != {"permissions"}:
+            raise UpgradeError(f"malformed {label} permissions block in {rel_path}", config_valid=True)
+        val = parsed["permissions"]
+    else:
+        val = _parse_permissions_value_stdlib(dedented, rel_path, label)
+    if isinstance(val, str):
+        if val not in VALID_PERMISSION_SCALARS:
+            raise UpgradeError(f"invalid {label} permissions value {val!r} in {rel_path}", config_valid=True)
+        return val
+    if isinstance(val, Mapping):
+        norm: dict[str, str] = {}
+        for k, v in val.items():
+            if not isinstance(k, str) or not PERMISSION_SCOPE_RE.fullmatch(k) or not isinstance(v, str) or v not in VALID_PERMISSION_LEVELS:
+                raise UpgradeError(f"invalid {label} permission entry {k!r}: {v!r} in {rel_path}", config_valid=True)
+            norm[k] = v
+        return norm
+    raise UpgradeError(f"malformed {label} permissions value in {rel_path}", config_valid=True)
+
+
+def _parse_workflow_permissions(
+    lines: Sequence[str],
+) -> tuple[tuple[int, int, int] | None, bool, dict[str, tuple[int, int, int]], dict[str, tuple[int, int]], dict[str, int], set[str], int, int, bool]:
+    """Parse top-level and per-job `permissions:` spans plus job bounds, ambiguity, and unparsed flags."""
+    top_perm: tuple[int, int, int] | None = None
+    top_dup = False
+    job_perms: dict[str, tuple[int, int, int]] = {}
+    job_bounds: dict[str, tuple[int, int]] = {}
+    job_child_inds: dict[str, int] = {}
+    ambiguous: set[str] = set()
+    unparsed_job = False
+    idx, jobs_line, jobs_count = 0, -1, 0
+    in_jobs, jobs_ind, job_key_ind = False, -1, -1
+    cur_job: str | None = None
+    cur_job_start, job_child_ind = -1, -1
+    in_steps, steps_ind = False, -1
+
+    def _close_job(end_idx: int) -> None:
+        nonlocal cur_job, cur_job_start, job_child_ind, in_steps, steps_ind
+        if cur_job is not None and cur_job not in job_bounds:
+            job_bounds[cur_job] = (cur_job_start, end_idx)
+            job_child_inds[cur_job] = job_child_ind if job_child_ind > job_key_ind else (job_key_ind + 2)
+        cur_job, cur_job_start, job_child_ind, in_steps, steps_ind = None, -1, -1, False, -1
+
+    while idx < len(lines):
+        ln = lines[idx]
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        cur_ind = len(ln) - len(ln.lstrip(" "))
+        if in_jobs and cur_ind <= jobs_ind:
+            _close_job(idx)
+            in_jobs = False
+        if not in_jobs:
+            if cur_ind == 0 and PERMISSIONS_KEY_RE.match(stripped):
+                end, next_idx = _capture_yaml_block(lines, idx, 0)
+                if top_perm is not None:
+                    top_dup = True
+                else:
+                    top_perm = (0, idx, end)
+                idx = next_idx
+                continue
+            if cur_ind == 0 and JOBS_KEY_RE.match(stripped):
+                in_jobs, jobs_ind, job_key_ind = True, 0, -1
+                if jobs_line < 0:
+                    jobs_line = idx
+                jobs_count += 1
+            idx += 1
+            continue
+        if in_steps and (cur_ind < steps_ind or (cur_ind == steps_ind and not re.match(r"^-\s+", stripped))):
+            in_steps = False
+        if job_key_ind < 0:
+            job_key_ind = cur_ind
+        if cur_ind == job_key_ind:
+            _close_job(idx)
+            if m := JOB_KEY_RE.match(ln):
+                job_id = m.group(2) or m.group(3) or m.group(4)
+                if job_id in job_bounds or job_id == cur_job:
+                    ambiguous.add(job_id)
+                cur_job, cur_job_start = job_id, idx
+            else:
+                unparsed_job = True
+            idx += 1
+            continue
+        if cur_job is None or cur_ind < job_key_ind:
+            idx += 1
+            continue
+        if job_child_ind < 0:
+            job_child_ind = cur_ind
+        if cur_ind == job_child_ind and PERMISSIONS_KEY_RE.match(stripped):
+            end, next_idx = _capture_yaml_block(lines, idx, cur_ind)
+            if cur_job in job_perms:
+                ambiguous.add(cur_job)
+            else:
+                job_perms[cur_job] = (cur_ind, idx, end)
+            idx = next_idx
+            continue
+        if cur_ind == job_child_ind and STEPS_KEY_RE.match(stripped):
+            in_steps, steps_ind, idx = True, cur_ind, idx + 1
+            continue
+        if in_steps and (m := re.match(r"^(\s+)-\s+", ln)):
+            _, idx = _capture_yaml_block(lines, idx, len(m.group(1)))
+            continue
+        idx += 1
+
+    _close_job(len(lines))
+    return top_perm, top_dup, job_perms, job_bounds, job_child_inds, ambiguous, jobs_line, jobs_count, unparsed_job
+
+
+def _format_perm_value(val: Any) -> str:
+    if isinstance(val, Mapping):
+        return json.dumps(dict(sorted(val.items())), sort_keys=True)
+    return str(val)
+
+
+def _preserve_workflow_permissions(
+    existing: str,
+    generated: str,
+    rel_path: str,
+    overrides: list[dict[str, str]] | None = None,
+    *,
+    allowed_scopes: set[str] | None = None,
+    allow_removed: bool = False,
+) -> tuple[str, bool]:
+    ex_lines = existing.splitlines()
+    gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
+    ex_top, ex_top_dup, ex_jperms, ex_jbounds, _, ex_ambig, _, ex_jcnt, ex_unparsed = _parse_workflow_permissions(ex_lines)
+    gen_top, gen_top_dup, gen_jperms, gen_jbounds, gen_jchild, gen_ambig, gen_jline, gen_jcnt, gen_unparsed = _parse_workflow_permissions(gen_lines)
+    if ex_top_dup or gen_top_dup:
+        raise UpgradeError(f"ambiguous duplicate top-level permissions block in {rel_path}; review manually", config_valid=True)
+    if existing.strip():
+        yaml_mod = _load_yaml_module()
+        if yaml_mod is not None:
+            try:
+                ex_yaml = _safe_load_yaml(yaml_mod, existing)
+            except yaml_mod.YAMLError as exc:
+                raise UpgradeError(f"cannot parse existing workflow YAML in {rel_path}: {_format_yaml_error_safe(exc)}", config_valid=True) from exc
+            if not isinstance(ex_yaml, Mapping):
+                raise UpgradeError(f"cannot parse existing workflow mapping in {rel_path}; review manually", config_valid=True)
+            if "permissions" in ex_yaml and ex_top is None:
+                raise UpgradeError(f"cannot cleanly parse top-level permissions in {rel_path}; review manually", config_valid=True)
+            if "jobs" in ex_yaml:
+                raw_jobs = ex_yaml["jobs"]
+                if not isinstance(raw_jobs, Mapping) or ex_jcnt != 1 or ex_unparsed or set(map(str, raw_jobs.keys())) != set(ex_jbounds.keys()):
+                    raise UpgradeError(f"cannot cleanly parse jobs mapping in {rel_path}; review manually", config_valid=True)
+                for jid, jbody in raw_jobs.items():
+                    if isinstance(jbody, Mapping) and "permissions" in jbody and str(jid) not in ex_jperms:
+                        raise UpgradeError(f"cannot cleanly parse permissions for job {jid!r} in {rel_path}; review manually", config_valid=True)
+        elif ex_unparsed or re.search(r"""(?m)^(?:jobs|"jobs"|'jobs')[ \t]*:[ \t]*[^#\s]""", existing):
+            raise UpgradeError(f"cannot cleanly parse jobs mapping in {rel_path}; review manually", config_valid=True)
+    if gen_unparsed:
+        raise UpgradeError(f"cannot cleanly parse generated jobs mapping in {rel_path}; review manually", config_valid=True)
+
+    if allowed_scopes is None and not allow_removed and existing.strip():
+        if gen_top is not None and ex_top is None:
+            raise UpgradeError(
+                f"cannot restore removed permissions: block in top-level of {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+        if missing_job_perms := sorted(
+            job_id for job_id in gen_jperms if job_id in ex_jbounds and job_id not in ex_jperms
+        ):
+            scopes = ", ".join(f"job:{jid}" for jid in missing_job_perms)
+            raise UpgradeError(
+                f"cannot restore removed permissions: block in {scopes} of {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+
+    edits: list[tuple[int, int, list[str]]] = []
+    if ex_top is not None and (allowed_scopes is None or "top-level" in allowed_scopes):
+        ex_ind, ex_s, ex_e = ex_top
+        ex_blk = ex_lines[ex_s:ex_e]
+        ex_val = _parse_permissions_value(ex_blk, rel_path, "top-level")
+        if gen_top is not None:
+            gen_ind, gen_s, gen_e = gen_top
+            gen_val = _parse_permissions_value(gen_lines[gen_s:gen_e], rel_path, "top-level")
+            if ex_val != gen_val:
+                if overrides is not None:
+                    overrides.append({
+                        "path": rel_path,
+                        "kind": "workflow_permissions",
+                        "scope": "top-level",
+                        "field": "permissions",
+                        "preserved": _format_perm_value(ex_val),
+                        "displaced": _format_perm_value(gen_val),
+                    })
+                edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
+        else:
+            if gen_jline < 0:
+                raise UpgradeError(f"cannot place custom top-level permissions in {rel_path} (no jobs block); review manually", config_valid=True)
+            if overrides is not None:
+                overrides.append({
+                    "path": rel_path,
+                    "kind": "workflow_permissions",
+                    "scope": "top-level",
+                    "field": "permissions",
+                    "preserved": _format_perm_value(ex_val),
+                    "displaced": "<absent>",
+                })
+            prefix = [""] if (gen_jline > 0 and gen_lines[gen_jline - 1].strip()) else []
+            edits.append((gen_jline, gen_jline, prefix + _reindent(ex_blk, -ex_ind) + [""]))
+
+    if ex_jperms:
+        if ex_jcnt != 1 or gen_jcnt != 1:
+            raise UpgradeError(f"ambiguous jobs block while preserving job permissions in {rel_path}; review manually", config_valid=True)
+        for job_id, (ex_ind, ex_s, ex_e) in ex_jperms.items():
+            if allowed_scopes is not None and f"job:{job_id}" not in allowed_scopes:
+                continue
+            ex_blk = ex_lines[ex_s:ex_e]
+            ex_val = _parse_permissions_value(ex_blk, rel_path, f"job {job_id!r}")
+            if job_id in ex_ambig or job_id in gen_ambig or job_id not in gen_jbounds:
+                raise UpgradeError(f"cannot cleanly preserve custom permissions for job {job_id!r} in {rel_path} (missing or ambiguous target job); review manually", config_valid=True)
+            if job_id in gen_jperms:
+                gen_ind, gen_s, gen_e = gen_jperms[job_id]
+                gen_val = _parse_permissions_value(gen_lines[gen_s:gen_e], rel_path, f"job {job_id!r}")
+                if ex_val != gen_val:
+                    if overrides is not None:
+                        overrides.append({
+                            "path": rel_path,
+                            "kind": "workflow_permissions",
+                            "scope": f"job:{job_id}",
+                            "field": "permissions",
+                            "preserved": _format_perm_value(ex_val),
+                            "displaced": _format_perm_value(gen_val),
+                        })
+                    edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
+            else:
+                if overrides is not None:
+                    overrides.append({
+                        "path": rel_path,
+                        "kind": "workflow_permissions",
+                        "scope": f"job:{job_id}",
+                        "field": "permissions",
+                        "preserved": _format_perm_value(ex_val),
+                        "displaced": "<absent>",
+                    })
+                ins = gen_jbounds[job_id][0] + 1
+                edits.append((ins, ins, _reindent(ex_blk, gen_jchild[job_id] - ex_ind)))
+
+    if not edits:
+        return generated, False
+    for s, e, new_blk in sorted(edits, key=lambda item: item[0], reverse=True):
+        gen_lines[s:e] = new_blk
+    return "\n".join(gen_lines) + nl, True
+
+
+def _is_wrapper_path(rel_path: str, entry: Mapping[str, Any]) -> bool:
+    return (
+        rel_path.startswith("tools/")
+        and rel_path != cm_migration.STANDALONE_PIN_RELATIVE_PATH
+        and entry.get("source") != "product-support-helper"
+        and (
+            entry.get("source") in {
+                "product-support-wrapper",
+                "product-support-status-report",
+                "lane-mac-runner-script-template",
+                "lineage-producer",
+                "lane-config-template",
+            }
+            or rel_path.endswith(".sh")
+            or rel_path.startswith("tools/lanes/")
+        )
+    )
+
+
+def _is_lane_doc_path(rel_path: str) -> bool:
+    return rel_path.startswith("docs/lanes/") and rel_path.endswith(".md")
+
+
+def _parse_lane_readme_builders(readme_text: str, init_mod: Any) -> tuple[str, ...]:
+    lanes: list[str] = []
+    for m in LANE_README_ROW_RE.finditer(readme_text):
+        try:
+            lanes.append(init_mod._canonical_builder_lane(m.group(2)))
+        except cm_config.ConfigError:
+            pass
+    return tuple(dict.fromkeys(lanes))
+
+
+def _find_lane_readme_table_span(text: str) -> tuple[int, int] | None:
+    lines = text.splitlines(keepends=True)
+    matches: list[tuple[int, int]] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith("|") and i + 1 < len(lines) and LANE_TABLE_SEP_RE.match(lines[i + 1].strip()):
+            start = i
+            end = i + 2
+            while end < len(lines) and lines[end].lstrip().startswith("|"):
+                end += 1
+            block = "".join(lines[start:end])
+            header_l = lines[start].lower()
+            if LANE_README_ROW_RE.search(block) or ("builder label" in header_l and "dispatch label" in header_l):
+                matches.append((start, end))
+            i = end
+        else:
+            i += 1
+    return matches[0] if len(matches) == 1 else None
+
+
+def _reconcile_lane_readme_table(
+    existing: str,
+    rendered: str,
+    effective_builders: Sequence[str],
+    init_mod: Any,
+    rel_path: str,
+    *,
+    canonical_rows_for_lanes: Callable[[tuple[str, ...]], dict[str, str]] | None = None,
+) -> tuple[str, bool]:
+    existing_lf = existing.replace("\r\n", "\n")
+    rendered_lf = rendered.replace("\r\n", "\n")
+    existing_builders = _parse_lane_readme_builders(existing_lf, init_mod)
+    target_builders = tuple(dict.fromkeys(init_mod._canonical_builder_lane(b) for b in effective_builders))
+    if set(existing_builders) == set(target_builders):
+        return existing, False
+    ex_span = _find_lane_readme_table_span(existing_lf)
+    gen_span = _find_lane_readme_table_span(rendered_lf)
+    if ex_span is None or gen_span is None:
+        raise UpgradeError(
+            f"cannot reconcile builder lane table in {rel_path}; update it manually or pass --replace-docs",
+            config_valid=True,
+        )
+    ex_lines = existing_lf.splitlines(keepends=True)
+    gen_lines = rendered_lf.splitlines(keepends=True)
+    ex_s, ex_e = ex_span
+    gen_s, gen_e = gen_span
+    ex_table_rows = [ln.strip() for ln in ex_lines[ex_s:ex_e] if ln.strip()]
+    gen_table_rows = [ln.strip() for ln in gen_lines[gen_s:gen_e] if ln.strip()]
+    if len(ex_table_rows) < 2 or len(gen_table_rows) < 2 or ex_table_rows[0] != gen_table_rows[0]:
+        return existing, False
+    expected_pipes = gen_table_rows[0].count("|")
+    if ex_table_rows[1].count("|") != expected_pipes:
+        return existing, False
+    gen_row_by_lane: dict[str, str] = {}
+    for row in gen_table_rows[2:]:
+        if m := LANE_README_ROW_RE.match(row):
+            try:
+                gen_row_by_lane[init_mod._canonical_builder_lane(m.group(2))] = row
+            except cm_config.ConfigError:
+                pass
+    removed_lanes = tuple(dict.fromkeys(lane for lane in existing_builders if lane not in gen_row_by_lane))
+    removed_row_by_lane = canonical_rows_for_lanes(removed_lanes) if (removed_lanes and canonical_rows_for_lanes is not None) else {}
+    for row in ex_table_rows[2:]:
+        m = LANE_README_ROW_RE.match(row)
+        if not m or row.count("|") != expected_pipes:
+            return existing, False
+        try:
+            lane = init_mod._canonical_builder_lane(m.group(2))
+        except cm_config.ConfigError:
+            return existing, False
+        expected_row = gen_row_by_lane.get(lane) or removed_row_by_lane.get(lane)
+        if expected_row is None or row != expected_row:
+            return existing, False
+    gen_table = list(gen_lines[gen_s:gen_e])
+    if gen_table and not gen_table[-1].endswith("\n") and ex_e < len(ex_lines):
+        gen_table[-1] += "\n"
+    spliced = "".join([*ex_lines[:ex_s], *gen_table, *ex_lines[ex_e:]])
+    if set(_parse_lane_readme_builders(spliced, init_mod)) != set(target_builders):
+        raise UpgradeError(
+            f"cannot reconcile builder lane table in {rel_path}; update it manually or pass --replace-docs",
+            config_valid=True,
+        )
+    return spliced, True
+
+
+def _atomic_write(repo_root: Path, rel_path: str, text: str, mode: int) -> None:
+    target = _validate_managed_path(repo_root, rel_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=target.parent, prefix=".code-mower-upgrade-", suffix=".tmp", delete=False) as f:
+            tmp_path = Path(f.name)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, mode)
+        if target.is_symlink():
+            raise UpgradeError(f"refusing symlink at managed path: {rel_path}", config_valid=True)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _validate_preserved_mac_runner_script(existing: str, rendered: str, entry: Mapping[str, Any], rel_path: str) -> None:
+    expected = {p.strip() for p in str(entry.get("lane_mac_runner_allowed_case") or "").split("|") if p.strip()}
+    if expected:
+        m = MAC_RUNNER_ALLOWED_CASE_RE.search(existing)
+        if not m:
+            raise UpgradeError(
+                f"customized {rel_path} does not declare allowed lanes for selected builders ({', '.join(sorted(expected))}); pass --replace-wrappers or update {rel_path}",
+                config_valid=True,
+            )
+        allowed = {p.strip().strip("'\"") for p in m.group(1).split("|") if p.strip()}
+        if missing := sorted(expected - allowed):
+            raise UpgradeError(
+                f"customized {rel_path} does not allow selected builder lane(s): {', '.join(missing)}; pass --replace-wrappers or update {rel_path}",
+                config_valid=True,
+            )
+    drifted_vars: list[str] = []
+    for var in MAC_RUNNER_POLICY_VARS:
+        assign_re = re.compile(rf"(?m)^[ \t]*{re.escape(var)}=([^\n]+)")
+        expected_vals = [v.rstrip() for v in assign_re.findall(rendered)]
+        if not expected_vals:
+            continue
+        actual_vals = [v.rstrip() for v in assign_re.findall(existing)]
+        if actual_vals != expected_vals:
+            drifted_vars.append(var)
+    if drifted_vars:
+        raise UpgradeError(
+            f"customized {rel_path} has drifted policy setting(s) ({', '.join(drifted_vars)}) relative to current code-mower.yml; reconcile manually or pass --replace-wrappers",
+            config_valid=True,
+        )
+
+
+def _resolve_template_source_root(init_mod: Any, repo_root: Path) -> Path:
+    pkg_root = Path(init_mod.__file__).resolve().parent
+    checkout_root = pkg_root.parent.parent
+    if (
+        checkout_root != repo_root
+        and (checkout_root / "pyproject.toml").is_file()
+        and (checkout_root / "src" / "code_mower" / "templates").is_dir()
+    ):
+        return checkout_root
+    return pkg_root
+
+
+def _effective_update_mode(existing_mode: int, target_mode: int) -> int:
+    perms = existing_mode & 0o777
+    if target_mode & stat.S_IXUSR:
+        exec_bits = stat.S_IXUSR | ((perms & 0o444) >> 2)
+        return perms | exec_bits
+    return perms & ~0o111
+
+
+def _repair_mode(repo_root: Path, rel_path: str, target_mode: int) -> None:
+    target = _validate_managed_path(repo_root, rel_path)
+    cur_mode = stat.S_IMODE(target.stat().st_mode)
+    os.chmod(target, _effective_update_mode(cur_mode, target_mode))
+
+
+def _extract_workflow_support_paths(text: str) -> set[str]:
+    paths: set[str] = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cleaned = _strip_yaml_comment(line)
+        for rx in (
+            WORKFLOW_SUPPORT_PATH_RE,
+            WORKFLOW_REPO_SCRIPT_PATH_RE,
+            WORKFLOW_INVOKED_REL_PATH_RE,
+            WORKFLOW_INVOKED_ROOT_SCRIPT_RE,
+        ):
+            for m in rx.finditer(cleaned):
+                paths.add(m.group(1))
+    return paths
+
+
+def _merge_summary_lines(
+    existing: str,
+    generated_items: Sequence[str],
+    *,
+    extra_items: Sequence[str] = (),
+) -> tuple[str, bool]:
+    gen_list = [str(item).strip() for item in generated_items if str(item).strip()]
+    gen_set = set(gen_list)
+    existing_extra = {
+        stripped
+        for line in existing.splitlines()
+        if (stripped := line.strip()) and not stripped.startswith("#") and stripped not in gen_set
+    }
+    override_extra = {str(item).strip() for item in extra_items if str(item).strip() and str(item).strip() not in gen_set}
+    extra = sorted(existing_extra | override_extra)
+    return "\n".join([*gen_list, *extra]) + "\n", bool(extra)
+
+
+def _count_diff_lines(existing: str, rendered: str) -> tuple[int, int]:
+    if existing == rendered:
+        return 0, 0
+    diff_lines = list(difflib.unified_diff(existing.splitlines(True), rendered.splitlines(True), lineterm="\n", n=0))
+    body = diff_lines[2:]
+    return sum(ln.startswith("+") for ln in body), sum(ln.startswith("-") for ln in body)
+
+
+def _detect_obsolete_managed_workflows(
+    repo_root: Path,
+    planned_paths: set[str],
+    source_root: Path,
+    pkg_root: Path,
+    init_mod: Any,
+    loaded_cfg: Mapping[str, Any],
+) -> list[str]:
+    wf_dir = repo_root / ".github" / "workflows"
+    if (repo_root / ".github").is_symlink() or wf_dir.is_symlink() or not wf_dir.is_dir():
+        return []
+    known_stems: set[str] = {
+        "audit-label-cleanup",
+        "blind-review-artifacts-dry-run",
+        "builder-lineage-producer",
+        "builder-provenance",
+        "code-mower-agent-pr-labeler",
+        "code-mower-blind-review-artifacts-dry-run",
+        "code-mower-fix-round-dispatch",
+        "code-mower-gate",
+        "code-mower-gate-health",
+        "dispatch-lanes",
+        "lane-mac-runner",
+        "local-audit-publication",
+        "local-audit-request",
+        "local-cli-audit",
+        "needs-owner-notify",
+        "private-standalone-shadow",
+        "review-clear-stale",
+        "weekly-status",
+    }
+    for tmpl_dir in (
+        pkg_root / "templates" / "workflows",
+        source_root / "src" / "code_mower" / "templates" / "workflows",
+        source_root / "templates" / "workflows",
+    ):
+        if tmpl_dir.is_dir():
+            for tmpl in tmpl_dir.glob("*.yml.j2"):
+                known_stems.add(tmpl.name[: -len(".yml.j2")])
+    for attr in (
+        "GATE_WORKFLOW_PATH",
+        "GATE_HEALTH_WORKFLOW_PATH",
+        "AGENT_PR_LABELER_WORKFLOW_PATH",
+        "FIX_ROUND_DISPATCH_WORKFLOW_PATH",
+        "BUILDER_DISPATCH_WORKFLOW_PATH",
+        "LANE_MAC_RUNNER_WORKFLOW_PATH",
+        "LOCAL_AUDIT_WORKFLOW_PATH",
+        "AUDIT_PUBLICATION_WORKFLOW_PATH",
+    ):
+        val = getattr(init_mod, attr, None)
+        if isinstance(val, str) and _is_github_workflow_path(val):
+            known_stems.add(Path(val).stem)
+    for extra_paths in (
+        getattr(cm_migration, "SETUP_DRIFT_BUILDER_PATHS", ()),
+        getattr(cm_migration, "SETUP_DRIFT_WORKFLOW_PATHS", ()),
+    ):
+        for p in extra_paths or ():
+            if isinstance(p, str) and _is_github_workflow_path(p):
+                known_stems.add(Path(p).stem)
+    def _collect_cfg_workflow_stems(node: Any) -> None:
+        if isinstance(node, str):
+            cand = node.strip()
+            if _is_github_workflow_path(cand):
+                known_stems.add(Path(cand).stem)
+        elif isinstance(node, Mapping):
+            for val in node.values():
+                _collect_cfg_workflow_stems(val)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _collect_cfg_workflow_stems(item)
+
+    _collect_cfg_workflow_stems(loaded_cfg)
+    if isinstance(loaded_cfg.get("lanes"), Mapping):
+        for lane_id in loaded_cfg["lanes"]:
+            stem = str(lane_id).strip().replace("_", "-")
+            if stem:
+                known_stems.update({stem, f"{stem}-labeler", f"{stem}-bridge", f"{stem}-clear-stale"})
+                for suffix in ("-audit", "-reviewer"):
+                    if stem.endswith(suffix) and len(stem) > len(suffix):
+                        known_stems.add(f"{stem[: -len(suffix)]}-clear-stale")
+    def _has_cm_evidence(wf_path: Path) -> bool:
+        try:
+            body = wf_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+        return any(marker in body for marker in CODE_MOWER_WORKFLOW_MARKERS)
+
+    planned_wf_paths = {p for p in planned_paths if _is_github_workflow_path(p)}
+    planned_wf_stems = {Path(p).stem for p in planned_wf_paths}
+    obsolete: list[str] = []
+    for wf in sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"}):
+        if wf.is_symlink() or not wf.is_file():
+            continue
+        rel = f".github/workflows/{wf.name}"
+        if rel in planned_wf_paths or wf.stem in planned_wf_stems:
+            continue
+        if (wf.stem in known_stems or KNOWN_LANE_WORKFLOW_STEM_RE.fullmatch(wf.stem)) and _has_cm_evidence(wf):
+            obsolete.append(rel)
+    return obsolete
+
+
+def _load_workflow_baselines(source_root: Path, pkg_root: Path) -> dict[str, Any]:
+    for cand in (
+        pkg_root / WORKFLOW_BASELINES_REL_PATH,
+        source_root / "src" / "code_mower" / WORKFLOW_BASELINES_REL_PATH,
+        source_root / WORKFLOW_BASELINES_REL_PATH,
+    ):
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def _apply_reverse_line_hunks(base_text: str, hunks: Sequence[Any]) -> str | None:
+    lines = base_text.splitlines(keepends=True)
+    out: list[str] = []
+    cursor = 0
+    for hunk in hunks:
+        if not isinstance(hunk, list) or len(hunk) != 3:
+            return None
+        start, end, repl = hunk
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+            or not isinstance(repl, list)
+        ):
+            return None
+        if start < cursor or end < start or end > len(lines):
+            return None
+        if not all(isinstance(item, str) for item in repl):
+            return None
+        out.extend(lines[cursor:start])
+        out.extend(repl)
+        cursor = end
+    out.extend(lines[cursor:])
+    return "".join(out)
+
+
+def _reconstruct_prior_workflow_templates(
+    tmpl_name: str,
+    current_raw_text: str,
+    baselines: Mapping[str, Any],
+) -> list[tuple[str, str]]:
+    templates_map = baselines.get("templates") if isinstance(baselines, Mapping) else None
+    chain = templates_map.get(tmpl_name) if isinstance(templates_map, Mapping) else None
+    if not isinstance(chain, list):
+        return []
+    reconstructed: list[tuple[str, str]] = []
+    cur_text = current_raw_text
+    cur_sha = hashlib.sha256(cur_text.encode("utf-8")).hexdigest()
+    for step in chain:
+        if not isinstance(step, Mapping):
+            break
+        version = str(step.get("version") or "").strip()
+        base_sha = str(step.get("base_sha256") or "")
+        target_sha = str(step.get("target_sha256") or "")
+        hunks = step.get("hunks")
+        if not version or cur_sha != base_sha or not isinstance(hunks, list):
+            break
+        next_text = _apply_reverse_line_hunks(cur_text, hunks)
+        if next_text is None:
+            break
+        next_sha = hashlib.sha256(next_text.encode("utf-8")).hexdigest()
+        if next_sha != target_sha:
+            break
+        reconstructed.append((version, next_text))
+        cur_text = next_text
+        cur_sha = next_sha
+    return reconstructed
+
+
+def _render_workflow_template_text(
+    init_mod: Any,
+    raw_text: str,
+    entry: Mapping[str, Any],
+    *,
+    prior_version: str | None = None,
+    baselines: Mapping[str, Any] | None = None,
+) -> str:
+    src = str(entry.get("source") or "")
+    if src == "shared-stale-label-template":
+        supports_dispatch = 'CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: ""' in raw_text
+        return init_mod._render_stale_workflow_template(
+            raw_text,
+            lane=str(entry.get("stale_lane") or "devin"),
+            local_audit_runner_enabled_var=str(
+                entry.get("local_audit_runner_enabled_var")
+                or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
+            ),
+            local_review_dispatch=bool(entry.get("local_review_dispatch")) and supports_dispatch,
+        )
+    if init_mod._workflow_template_needs_render(src):
+        render_entry: Mapping[str, Any] = entry
+        if prior_version and isinstance(baselines, Mapping):
+            fragments = baselines.get("fragments")
+            ver_frags = fragments.get(prior_version) if isinstance(fragments, Mapping) else None
+            if isinstance(ver_frags, Mapping):
+                overrides = {
+                    str(k): str(v)
+                    for k, v in ver_frags.items()
+                    if entry.get(k)
+                }
+                if overrides:
+                    render_entry = {**entry, **overrides}
+        rendered = init_mod._render_workflow_template(raw_text, render_entry)
+        return rendered.replace(
+            "__LOCAL_AUDIT_RUNNER_LABEL__",
+            str(render_entry.get("local_audit_runner_label") or ""),
+        )
+    return raw_text
+
+
+def _validate_existing_workflow_against_target(
+    existing: str,
+    target_rendered: str,
+    *,
+    rel_path: str,
+    entry: Mapping[str, Any],
+    source_root: Path,
+    pkg_root: Path,
+    replace_workflows: bool,
+    builders_explicit: bool,
+    default_env_vals: Mapping[str, str],
+    default_crons: Mapping[str, str],
+    migrated_pin_vals: Mapping[str, str],
+    pin: str | None,
+    template_raw_text: str | None = None,
+) -> None:
+    ex_jobs = _extract_workflow_jobs_and_uses(existing)
+    gen_jobs = _extract_workflow_jobs_and_uses(target_rendered)
+    if extra_jobs := sorted(jid for jid in ex_jobs if jid not in gen_jobs):
+        raise UpgradeError(
+            f"cannot overwrite custom workflow job(s) ({', '.join(extra_jobs)}) in {rel_path}; reconcile manually",
+            config_valid=True,
+        )
+    if custom_job_uses := sorted(jid for jid, u in ex_jobs.items() if jid in gen_jobs and u != gen_jobs[jid]):
+        raise UpgradeError(
+            f"cannot overwrite custom job-level uses workflow in job(s) ({', '.join(custom_job_uses)}) of {rel_path}; reconcile manually",
+            config_valid=True,
+        )
+    custom_uses = sorted(_extract_workflow_step_uses(existing) - _extract_workflow_step_uses(target_rendered))
+    if custom_uses:
+        raise UpgradeError(
+            f"cannot overwrite custom workflow step uses action(s) ({', '.join(custom_uses)}) in {rel_path}; reconcile manually",
+            config_valid=True,
+        )
+    if not replace_workflows:
+        ex_step_with = _extract_workflow_step_with_maps(existing)
+        gen_step_with = _extract_workflow_step_with_maps(target_rendered)
+        custom_with_diffs: list[str] = []
+        for (jid, uses_name, occ_idx), ex_w in sorted(ex_step_with.items()):
+            if (jid, uses_name, occ_idx) not in gen_step_with:
+                custom_with_diffs.append(f"{jid}:{uses_name}")
+                continue
+            gen_w = gen_step_with[(jid, uses_name, occ_idx)]
+            bad_keys = sorted(k for k in (set(ex_w) | set(gen_w)) if ex_w.get(k) != gen_w.get(k))
+            if bad_keys:
+                custom_with_diffs.append(f"{jid}:{uses_name}({', '.join(bad_keys)})")
+        if custom_with_diffs:
+            raise UpgradeError(
+                f"cannot overwrite custom step with: input(s) ({', '.join(custom_with_diffs)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+    custom_support_paths = sorted(_extract_workflow_support_paths(existing) - _extract_workflow_support_paths(target_rendered))
+    if custom_support_paths:
+        raise UpgradeError(
+            f"cannot overwrite repository-specific workflow support path(s) ({', '.join(custom_support_paths)}) in {rel_path}; review manually",
+            config_valid=True,
+        )
+    if not replace_workflows:
+        ex_path_env = _extract_workflow_path_env_map(existing)
+        gen_path_env = _extract_workflow_path_env_map(target_rendered)
+        if custom_path_env := sorted(
+            {
+                *(
+                    sk[3]
+                    for sk, ex_val in ex_path_env.items()
+                    if gen_path_env.get(sk) != ex_val
+                    and not (
+                        gen_path_env.get(sk) is not None
+                        and sk[3] in default_env_vals
+                        and ex_val == default_env_vals[sk[3]]
+                        and gen_path_env[sk] != default_env_vals[sk[3]]
+                    )
+                ),
+                *(sk[3] for sk in gen_path_env if sk not in ex_path_env),
+            }
+        ):
+            raise UpgradeError(
+                f"cannot overwrite workflow-specific path/report env override(s) ({', '.join(custom_path_env)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+    ex_wds = _extract_workflow_working_directories(existing)
+    gen_wds = _extract_workflow_working_directories(target_rendered)
+    if any(gen_wds.get(k) != v for k, v in ex_wds.items()):
+        raise UpgradeError(
+            f"cannot overwrite custom working-directory override(s) in {rel_path}; review manually",
+            config_valid=True,
+        )
+    if not replace_workflows and ex_wds != gen_wds:
+        raise UpgradeError(
+            f"cannot overwrite custom working-directory override(s) in {rel_path}; reconcile manually or pass --replace-workflows",
+            config_valid=True,
+        )
+    ex_runs_on = _extract_workflow_runs_on(existing)
+    gen_runs_on = _extract_workflow_runs_on(target_rendered)
+    if custom_runners := sorted(
+        jid
+        for jid in (set(ex_runs_on) | set(gen_runs_on))
+        if (jid in ex_jobs or jid in ex_runs_on) and ex_runs_on.get(jid) != gen_runs_on.get(jid)
+    ):
+        raise UpgradeError(
+            f"cannot overwrite custom runs-on runner selection in job(s) ({', '.join(custom_runners)}) of {rel_path}; reconcile manually",
+            config_valid=True,
+        )
+    ex_extra_sa = _extract_workflow_standalone_env_map(existing)
+    gen_extra_sa = _extract_workflow_standalone_env_map(target_rendered)
+    custom_sa_keys = {
+        k for k, vals in ex_extra_sa.items() if vals - gen_extra_sa.get(k, set())
+    }
+    ex_shell_sa = _extract_workflow_shell_standalone_assignments(existing)
+    gen_shell_sa = _extract_workflow_shell_standalone_assignments(target_rendered)
+    for k, vals in ex_shell_sa.items():
+        diff_vals = vals - gen_shell_sa.get(k, set())
+        if not diff_vals:
+            continue
+        if k in migrated_pin_vals and all(_unquote_yaml_value(v).strip() == migrated_pin_vals[k] for v in diff_vals):
+            continue
+        if k == STANDALONE_REF_KEY and pin is not None and all("$" not in _unquote_yaml_value(v) for v in diff_vals):
+            continue
+        custom_sa_keys.add(k)
+    if custom_sa_keys:
+        raise UpgradeError(
+            f"cannot preserve workflow-local standalone setting(s) ({', '.join(sorted(custom_sa_keys))}) in {rel_path}; reconcile manually",
+            config_valid=True,
+        )
+    if not replace_workflows:
+        ex_all_env = _extract_workflow_all_env_map(existing)
+        gen_all_env = _extract_workflow_all_env_map(target_rendered)
+        custom_env_keys: set[str] = set()
+        for sk, ex_val in ex_all_env.items():
+            k = sk[3]
+            if k in HANDLED_STANDALONE_ENV_KEYS or EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
+                continue
+            if k == "CODE_MOWER_BUILDER_LANES_JSON" and builders_explicit:
+                continue
+            gen_val = gen_all_env.get(sk)
+            if gen_val == ex_val:
+                continue
+            if gen_val is not None and k in default_env_vals and ex_val == default_env_vals[k] and gen_val != default_env_vals[k]:
+                continue
+            custom_env_keys.add(k)
+        for sk in gen_all_env:
+            k = sk[3]
+            if sk not in ex_all_env:
+                if k not in HANDLED_STANDALONE_ENV_KEYS and not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
+                    custom_env_keys.add(k)
+        if custom_env_keys:
+            raise UpgradeError(
+                f"cannot overwrite workflow env override(s) ({', '.join(sorted(custom_env_keys))}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+        structural_diffs = _find_workflow_structural_diffs(
+            existing,
+            target_rendered,
+            builders_explicit=builders_explicit,
+            default_cron=default_crons.get(Path(rel_path).name),
+        )
+        if structural_diffs:
+            raise UpgradeError(
+                f"cannot overwrite customized workflow configuration ({', '.join(structural_diffs)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+        ex_run_steps = _extract_workflow_run_steps(existing, migrated_pin_vals=migrated_pin_vals, pin=pin)
+        gen_run_steps = _extract_workflow_run_steps(target_rendered, migrated_pin_vals=migrated_pin_vals, pin=pin)
+        tmpl_run_steps: dict[tuple[str, str, int], str] | None = None
+        modified_run_steps: list[str] = []
+        for (jid, ident, occ), ex_body in sorted(ex_run_steps.items()):
+            if (jid, ident, occ) in gen_run_steps and gen_run_steps[(jid, ident, occ)] == ex_body:
+                continue
+            if (jid, ident, occ) in gen_run_steps:
+                if tmpl_run_steps is None:
+                    if template_raw_text is not None:
+                        tmpl_run_steps = _extract_template_run_steps_from_text(
+                            template_raw_text,
+                            migrated_pin_vals=migrated_pin_vals,
+                            pin=pin,
+                        )
+                    else:
+                        tmpl_run_steps = _load_template_run_steps(
+                            source_root,
+                            pkg_root,
+                            entry,
+                            migrated_pin_vals=migrated_pin_vals,
+                            pin=pin,
+                        )
+                tmpl_body = tmpl_run_steps.get((jid, ident, occ))
+                if tmpl_body is None:
+                    for (tj, tid, tocc), tb in tmpl_run_steps.items():
+                        if tj == jid and tocc == occ and _template_text_matches(tid, ident):
+                            tmpl_body = tb
+                            break
+                if tmpl_body is not None and _template_text_matches(tmpl_body, ex_body):
+                    continue
+            modified_run_steps.append(f"{jid}:{ident}")
+        for jid, ident, _occ in sorted(set(gen_run_steps) - set(ex_run_steps)):
+            modified_run_steps.append(f"{jid}:{ident}")
+        if modified_run_steps := sorted(set(modified_run_steps)):
+            raise UpgradeError(
+                f"cannot overwrite custom or modified run step(s) ({', '.join(modified_run_steps)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+
+
+def _override_scope_keys(
+    overrides: Sequence[Mapping[str, str]],
+) -> tuple[set[str], set[tuple[str, str]], set[str]]:
+    perm_scopes = {str(ov["scope"]) for ov in overrides if ov.get("kind") == "workflow_permissions"}
+    token_bindings = {
+        (str(ov["scope"]), str(ov["field"]))
+        for ov in overrides
+        if ov.get("kind") == "token_binding"
+    }
+    app_scopes = {str(ov["scope"]) for ov in overrides if ov.get("kind") == "github_app_token_step"}
+    return perm_scopes, token_bindings, app_scopes
+
+
+def _match_prior_workflow_baseline(
+    existing: str,
+    *,
+    rel_path: str,
+    entry: Mapping[str, Any],
+    init_mod: Any,
+    source_root: Path,
+    pkg_root: Path,
+    baselines: Mapping[str, Any],
+    replace_workflows: bool,
+    builders_explicit: bool,
+    default_env_vals: Mapping[str, str],
+    default_crons: Mapping[str, str],
+    migrated_pin_vals: Mapping[str, str],
+    pin: str | None,
+) -> tuple[str, list[dict[str, str]]] | None:
+    tmpl_path = _resolve_workflow_template_path(source_root, pkg_root, entry)
+    if tmpl_path is None:
+        return None
+    try:
+        current_raw_text = tmpl_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    priors = _reconstruct_prior_workflow_templates(tmpl_path.name, current_raw_text, baselines)
+    for prior_version, prior_raw in priors:
+        try:
+            prior_base = _render_workflow_template_text(
+                init_mod,
+                prior_raw,
+                entry,
+                prior_version=prior_version,
+                baselines=baselines,
+            )
+        except (OSError, KeyError, ValueError):
+            continue
+        prior_overrides: list[dict[str, str]] = []
+        try:
+            candidate, _ = _preserve_workflow_permissions(
+                existing,
+                prior_base,
+                rel_path,
+                overrides=prior_overrides,
+                allow_removed=replace_workflows,
+            )
+            candidate, _ = _preserve_github_app_token_step(
+                existing,
+                candidate,
+                rel_path,
+                overrides=prior_overrides,
+            )
+            _validate_existing_workflow_against_target(
+                existing,
+                candidate,
+                rel_path=rel_path,
+                entry=entry,
+                source_root=source_root,
+                pkg_root=pkg_root,
+                replace_workflows=replace_workflows,
+                builders_explicit=builders_explicit,
+                default_env_vals=default_env_vals,
+                default_crons=default_crons,
+                migrated_pin_vals=migrated_pin_vals,
+                pin=pin,
+                template_raw_text=prior_raw,
+            )
+        except UpgradeError:
+            continue
+        return prior_version, prior_overrides
+    return None
+
+
+def run_upgrade(
+    *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
+    builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
+    replace_wrappers: bool = False, replace_docs: bool = False, replace_workflows: bool = False,
+) -> tuple[dict[str, Any], int]:
+    mode, raw_repo = ("check" if check else ("dry-run" if dry_run else "apply")), Path(repo).expanduser()
+    if raw_repo.is_symlink() or not raw_repo.is_dir():
+        raise UpgradeError(f"invalid or symlinked repo root: {raw_repo}")
+    repo_root = raw_repo.resolve()
+    config_path, config_rel = _resolve_config_path(repo_root, config)
+    try:
+        loaded_cfg = cm_config.load_config(config_path)
+    except cm_config.ConfigError as exc:
+        detail = (
+            _format_yaml_error_safe(exc.__cause__)
+            if (exc.__cause__ is not None and getattr(exc.__cause__, "problem_mark", None) is not None)
+            else _sanitize_lint_error_message(str(exc), ())
+        )
+        raise UpgradeError(f"invalid config: {detail}") from exc
+    if issues := cm_config.validate_config(loaded_cfg):
+        raise UpgradeError(f"invalid config:\n{cm_config._format_issues(issues)}")
+    init_mod = cm_migration._load_init_module()
+    profile_id = _resolve_profile(repo_root, loaded_cfg, profile)
+    builder_lanes = _detect_builders(repo_root, loaded_cfg, builders, init_mod)
+    owner_cfg = loaded_cfg.get("owner_surface")
+    builders_explicit = builders is not None or (
+        isinstance(owner_cfg, Mapping) and "lane_runner_builders" in owner_cfg
+    )
+    portable_config_path = config_rel or init_mod.ADOPTION_CONFIG_PATH
+    try:
+        plan = init_mod.render_init_plan(
+            loaded_cfg,
+            profile_id=profile_id,
+            config_path=portable_config_path,
+            package_command="code-mower",
+            builders=builder_lanes,
+            repo_root=repo_root,
+            source_kind="explicit_repository_config",
+        )
+    except cm_config.ConfigError as exc:
+        raise UpgradeError(str(exc), config_valid=True) from exc
+
+    source_root = _resolve_template_source_root(init_mod, repo_root)
+    pkg_root = Path(init_mod.__file__).resolve().parent
+    workflow_baselines = _load_workflow_baselines(source_root, pkg_root)
+    entries = {str(e["path"]): e for e in plan.data["generated_files"]}
+    managed_workflow_names = {Path(p).name for p in entries if _is_github_workflow_path(p)}
+    pin_ref, existing_url, extra_pin_settings, pin_preserved = _detect_standalone_pin(
+        repo_root,
+        pin,
+        managed_workflows=managed_workflow_names,
+    )
+    migrated_pin_vals: dict[str, str] = {}
+    if pin_ref is not None:
+        migrated_pin_vals[STANDALONE_REF_KEY] = pin_ref
+    if existing_url is not None:
+        migrated_pin_vals[STANDALONE_REPO_URL_KEY] = existing_url
+    if (pin_src := dict(extra_pin_settings).get("CODE_MOWER_STANDALONE_SOURCE_DIR")) is not None:
+        migrated_pin_vals["CODE_MOWER_STANDALONE_SOURCE_DIR"] = pin_src
+    default_env_vals = _default_owner_surface_env_values(init_mod)
+    default_crons = _default_owner_surface_crons(init_mod)
+    starter_paths = {item[0] for item in init_mod.STARTER_DATA_FILES}
+    skip_paths = {init_mod.ADOPTION_CONFIG_PATH, *([config_rel] if config_rel else [])}
+    preserved = {config_rel or init_mod.ADOPTION_CONFIG_PATH, *(["standalone_pin"] if pin_preserved else [])}
+    preserved_overrides: list[dict[str, str]] = []
+    override_secrets: set[str] = set()
+    override_vars: set[str] = set()
+    planned_files, workflows, writes, chmods, counts = [], [], [], [], {"created": 0, "updated": 0, "unchanged": 0, "preserved": 0}
+    for rel_path in sorted(p for p in entries if p not in skip_paths):
+        entry = entries[rel_path]
+        target = _validate_managed_path(repo_root, rel_path)
+        if _is_github_workflow_path(rel_path):
+            alt_rel = (rel_path[:-4] + ".yaml") if rel_path.endswith(".yml") else (rel_path[:-5] + ".yml")
+            if alt_rel not in entries:
+                alt_target = _validate_managed_path(repo_root, alt_rel)
+                if alt_target.exists():
+                    raise UpgradeError(
+                        f"managed workflow {rel_path} conflicts with existing {alt_rel}; rename or reconcile manually",
+                        config_valid=True,
+                    )
+        existing = _read_utf8(target, rel_path) if target.is_file() else None
+        upgrade_entry = {**entry, "package_copy_first": True} if entry.get("package_copy_from") else entry
+        try:
+            mat = init_mod._materialize_generated_file(upgrade_entry, rel_path, Path(rel_path), source_root=source_root)
+        except (OSError, KeyError, ValueError) as exc:
+            raise UpgradeError(f"failed to materialize managed file {rel_path}: {exc}", config_valid=True) from exc
+        if mat.placeholder:
+            if _is_github_workflow_path(rel_path):
+                raise UpgradeError(
+                    f"missing packaged workflow template for {rel_path}; cannot validate or upgrade workflow",
+                    config_valid=True,
+                )
+            if existing is not None:
+                counts["preserved"] += 1
+                preserved.add(rel_path)
+                planned_files.append({"path": rel_path, "status": "preserved", "added_lines": 0, "removed_lines": 0})
+                continue
+            raise UpgradeError(f"refusing to materialize placeholder content for {rel_path} (missing packaged template)", config_valid=True)
+        rendered, target_mode = mat.text, (0o755 if entry.get("mode") == "0755" else 0o644)
+        if rel_path == cm_migration.STANDALONE_PIN_RELATIVE_PATH:
+            exported_keys = _parse_exported_pin_keys(existing) if existing is not None else set()
+            rendered_keys: set[str] = set()
+            if existing_url:
+                rendered = re.sub(rf"(?m)^{STANDALONE_REPO_URL_KEY}=.*$", lambda _m: f'{STANDALONE_REPO_URL_KEY}="{existing_url}"', rendered)
+                rendered_keys.add(STANDALONE_REPO_URL_KEY)
+            if pin_ref:
+                rendered = re.sub(rf"(?m)^{STANDALONE_REF_KEY}=.*$", lambda _m: f'{STANDALONE_REF_KEY}="{pin_ref}"', rendered)
+                rendered_keys.add(STANDALONE_REF_KEY)
+            for extra_k, extra_v in extra_pin_settings:
+                if re.search(rf"(?m)^{re.escape(extra_k)}=", rendered):
+                    rendered = re.sub(rf"(?m)^{re.escape(extra_k)}=.*$", lambda _m, k=extra_k, v=extra_v: f'{k}="{v}"', rendered)
+                else:
+                    if rendered and not rendered.endswith("\n"):
+                        rendered += "\n"
+                    rendered += f'{extra_k}="{extra_v}"\n'
+                rendered_keys.add(extra_k)
+            for exp_k in sorted(exported_keys):
+                if rendered and not rendered.endswith("\n"):
+                    rendered += "\n"
+                rendered += f"export {exp_k}\n"
+        if existing is not None and _is_github_workflow_path(rel_path):
+            raw_rendered = rendered
+            base_secrets = set(GHA_SECRET_REF_RE.findall(raw_rendered))
+            base_vars = set(GHA_VAR_REF_RE.findall(raw_rendered))
+            head_overrides: list[dict[str, str]] = []
+            head_exc: UpgradeError | None = None
+            head_rendered = raw_rendered
+            perm_ok = False
+            app_ok = False
+            try:
+                head_rendered, perm_ok = _preserve_workflow_permissions(
+                    existing,
+                    head_rendered,
+                    rel_path,
+                    overrides=head_overrides,
+                    allow_removed=replace_workflows,
+                )
+                head_rendered, app_ok = _preserve_github_app_token_step(
+                    existing,
+                    head_rendered,
+                    rel_path,
+                    overrides=head_overrides,
+                )
+                _validate_existing_workflow_against_target(
+                    existing,
+                    head_rendered,
+                    rel_path=rel_path,
+                    entry=entry,
+                    source_root=source_root,
+                    pkg_root=pkg_root,
+                    replace_workflows=replace_workflows,
+                    builders_explicit=builders_explicit,
+                    default_env_vals=default_env_vals,
+                    default_crons=default_crons,
+                    migrated_pin_vals=migrated_pin_vals,
+                    pin=pin,
+                )
+            except UpgradeError as exc:
+                head_exc = exc
+
+            use_prior_recompute = False
+            prior_perm_scopes: set[str] = set()
+            prior_token_bindings: set[tuple[str, str]] = set()
+            prior_app_scopes: set[str] = set()
+            if head_exc is not None:
+                prior_match = _match_prior_workflow_baseline(
+                    existing,
+                    rel_path=rel_path,
+                    entry=entry,
+                    init_mod=init_mod,
+                    source_root=source_root,
+                    pkg_root=pkg_root,
+                    baselines=workflow_baselines,
+                    replace_workflows=replace_workflows,
+                    builders_explicit=builders_explicit,
+                    default_env_vals=default_env_vals,
+                    default_crons=default_crons,
+                    migrated_pin_vals=migrated_pin_vals,
+                    pin=pin,
+                )
+                if prior_match is None:
+                    raise head_exc
+                _, prior_ov = prior_match
+                prior_perm_scopes, prior_token_bindings, prior_app_scopes = _override_scope_keys(prior_ov)
+                use_prior_recompute = True
+            elif head_overrides:
+                prior_match = _match_prior_workflow_baseline(
+                    existing,
+                    rel_path=rel_path,
+                    entry=entry,
+                    init_mod=init_mod,
+                    source_root=source_root,
+                    pkg_root=pkg_root,
+                    baselines=workflow_baselines,
+                    replace_workflows=False,
+                    builders_explicit=builders_explicit,
+                    default_env_vals=default_env_vals,
+                    default_crons=default_crons,
+                    migrated_pin_vals=migrated_pin_vals,
+                    pin=pin,
+                )
+                if prior_match is not None:
+                    _, prior_ov = prior_match
+                    prior_keys = _override_scope_keys(prior_ov)
+                    head_keys = _override_scope_keys(head_overrides)
+                    if prior_keys != head_keys:
+                        prior_perm_scopes, prior_token_bindings, prior_app_scopes = prior_keys
+                        use_prior_recompute = True
+
+            if use_prior_recompute:
+                rendered = raw_rendered
+                final_overrides: list[dict[str, str]] = []
+                perm_ok = False
+                app_ok = False
+                if prior_perm_scopes:
+                    rendered, perm_ok = _preserve_workflow_permissions(
+                        existing,
+                        rendered,
+                        rel_path,
+                        overrides=final_overrides,
+                        allowed_scopes=prior_perm_scopes,
+                    )
+                if prior_token_bindings or prior_app_scopes:
+                    rendered, app_ok = _preserve_github_app_token_step(
+                        existing,
+                        rendered,
+                        rel_path,
+                        overrides=final_overrides,
+                        allowed_token_bindings=prior_token_bindings,
+                        allowed_app_step_scopes=prior_app_scopes,
+                    )
+                preserved_overrides.extend(final_overrides)
+            else:
+                rendered = head_rendered
+                preserved_overrides.extend(head_overrides)
+
+            if perm_ok:
+                preserved.add("workflow_permissions")
+            if app_ok:
+                preserved.add("github_app_token_step")
+            override_secrets.update((set(GHA_SECRET_REF_RE.findall(rendered)) - base_secrets) - {"GITHUB_TOKEN"})
+            override_vars.update(set(GHA_VAR_REF_RE.findall(rendered)) - base_vars)
+        if _is_github_workflow_path(rel_path):
+            workflows.append((rel_path, rendered))
+        file_extra: dict[str, Any] = {}
+        if existing is None:
+            status, added, removed = "create", len(rendered.splitlines()), 0
+            counts["created"] += 1
+            writes.append((rel_path, rendered, target_mode))
+        elif rel_path in starter_paths:
+            status, added, removed = ("unchanged" if existing == rendered else "preserved"), 0, 0
+            counts["unchanged" if status == "unchanged" else "preserved"] += 1
+            if status == "preserved":
+                preserved.add(rel_path)
+        elif existing.replace("\r\n", "\n") != rendered and _is_wrapper_path(rel_path, entry) and not replace_wrappers:
+            if rel_path == getattr(init_mod, "LANE_MAC_RUNNER_SCRIPT_PATH", "tools/lanes/run_mac_lane.sh"):
+                _validate_preserved_mac_runner_script(existing, rendered, entry, rel_path)
+            cur_mode = stat.S_IMODE(target.stat().st_mode)
+            mode_drifted = (cur_mode & 0o777) != _effective_update_mode(cur_mode, target_mode)
+            preserved.add(rel_path)
+            counts["preserved"] += 1
+            if mode_drifted:
+                status, added, removed = "chmod", 0, 0
+                counts["updated"] += 1
+                chmods.append((rel_path, target_mode))
+                file_extra = {"content_preserved": True}
+            else:
+                status, added, removed = "preserved_custom", 0, 0
+        elif existing.replace("\r\n", "\n") != rendered and _is_lane_doc_path(rel_path) and not replace_docs:
+            reconciled_readme = False
+            if rel_path == getattr(init_mod, "LANE_STANDING_README_PATH", "docs/lanes/README.md"):
+                def _canonical_rows_for_lanes(lanes: tuple[str, ...]) -> dict[str, str]:
+                    out_rows: dict[str, str] = {}
+                    try:
+                        ref_plan = init_mod.render_init_plan(
+                            loaded_cfg,
+                            profile_id=profile_id,
+                            config_path=portable_config_path,
+                            package_command="code-mower",
+                            builders=lanes,
+                            repo_root=repo_root,
+                            source_kind="explicit_repository_config",
+                        )
+                    except cm_config.ConfigError:
+                        return out_rows
+                    readme_key = getattr(init_mod, "LANE_STANDING_README_PATH", "docs/lanes/README.md")
+                    for gen_e in ref_plan.data.get("generated_files") or ():
+                        if str(gen_e.get("path")) == readme_key:
+                            for r_ln in str(gen_e.get("builder_lane_rows") or "").splitlines():
+                                r_str = r_ln.strip()
+                                if rm := LANE_README_ROW_RE.match(r_str):
+                                    try:
+                                        out_rows[init_mod._canonical_builder_lane(rm.group(2))] = r_str
+                                    except cm_config.ConfigError:
+                                        pass
+                            break
+                    return out_rows
+
+                spliced_readme, reconciled_readme = _reconcile_lane_readme_table(
+                    existing,
+                    rendered,
+                    builder_lanes,
+                    init_mod,
+                    rel_path,
+                    canonical_rows_for_lanes=_canonical_rows_for_lanes,
+                )
+            if reconciled_readme:
+                cur_mode = stat.S_IMODE(target.stat().st_mode)
+                added, removed = _count_diff_lines(existing, spliced_readme)
+                status = "update"
+                counts["updated"] += 1
+                if spliced_readme != rendered:
+                    preserved.add(rel_path)
+                writes.append((rel_path, spliced_readme, _effective_update_mode(cur_mode, target_mode)))
+            else:
+                status, added, removed = "preserved_custom", 0, 0
+                counts["preserved"] += 1
+                preserved.add(rel_path)
+        else:
+            cur_mode = stat.S_IMODE(target.stat().st_mode)
+            mode_drifted = (cur_mode & 0o777) != _effective_update_mode(cur_mode, target_mode)
+            if existing == rendered and not mode_drifted:
+                status, added, removed = "unchanged", 0, 0
+                counts["unchanged"] += 1
+            else:
+                added, removed = _count_diff_lines(existing, rendered)
+                status = "update"
+                counts["updated"] += 1
+                writes.append((rel_path, rendered, _effective_update_mode(cur_mode, target_mode)))
+        planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed, **file_extra})
+
+    summary_files = {
+        "labels.txt": ("\n".join(plan.data["labels"]) + "\n", 0o644),
+        "required-secrets.txt": ("\n".join(plan.data["required_secrets"]) + "\n", 0o644),
+        "required-variables.txt": ("\n".join(plan.data["required_variables"]) + "\n", 0o644),
+        "smoke-tests.sh": (
+            "#!/usr/bin/env bash\nset -euo pipefail\n\n" + "\n".join(plan.data["smoke_tests"]) + "\n",
+            0o755,
+        ),
+    }
+    for rel_path in sorted(summary_files):
+        if rel_path in entries or rel_path in skip_paths:
+            continue
+        target = _validate_managed_path(repo_root, rel_path)
+        if not target.is_file():
+            continue
+        rendered, target_mode = summary_files[rel_path]
+        existing = _read_utf8(target, rel_path)
+        if rel_path == "labels.txt":
+            rendered, has_extra_summary = _merge_summary_lines(existing, plan.data["labels"])
+            if has_extra_summary:
+                preserved.add(rel_path)
+        elif rel_path == "required-secrets.txt":
+            rendered, has_extra_summary = _merge_summary_lines(
+                existing,
+                plan.data["required_secrets"],
+                extra_items=sorted(override_secrets),
+            )
+            if has_extra_summary:
+                preserved.add(rel_path)
+        elif rel_path == "required-variables.txt":
+            rendered, has_extra_summary = _merge_summary_lines(
+                existing,
+                plan.data["required_variables"],
+                extra_items=sorted(override_vars),
+            )
+            if has_extra_summary:
+                preserved.add(rel_path)
+        cur_mode = stat.S_IMODE(target.stat().st_mode)
+        mode_drifted = (cur_mode & 0o777) != _effective_update_mode(cur_mode, target_mode)
+        file_extra = {}
+        if rel_path == "smoke-tests.sh" and existing.replace("\r\n", "\n") != rendered and not replace_wrappers:
+            preserved.add(rel_path)
+            counts["preserved"] += 1
+            if mode_drifted:
+                status, added, removed = "chmod", 0, 0
+                counts["updated"] += 1
+                chmods.append((rel_path, target_mode))
+                file_extra = {"content_preserved": True}
+            else:
+                status, added, removed = "preserved_custom", 0, 0
+        elif existing == rendered and not mode_drifted:
+            status, added, removed = "unchanged", 0, 0
+            counts["unchanged"] += 1
+        else:
+            added, removed = _count_diff_lines(existing, rendered)
+            status = "update"
+            counts["updated"] += 1
+            writes.append((rel_path, rendered, _effective_update_mode(cur_mode, target_mode)))
+        planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed, **file_extra})
+
+    planned_files.sort(key=lambda item: item["path"])
+    preserved_overrides.sort(key=lambda item: (item["path"], item["kind"], item["scope"], item["field"]))
+
+    lint_status = "skipped_by_flag"
+    if not no_actionlint:
+        try:
+            from . import workflow_actionlint as wf_lint
+        except ImportError:
+            lint_status = "skipped_not_installed"
+        else:
+            try:
+                wf_lint.run_actionlint_on_workflows([wf_lint.GeneratedWorkflow(path=p, text=t) for p, t in workflows])
+                lint_status = "passed"
+            except wf_lint.WorkflowLintUnavailable:
+                lint_status = "skipped_not_installed"
+            except wf_lint.WorkflowLintError as exc:
+                raise UpgradeError(
+                    _sanitize_lint_error_message(str(exc), workflows),
+                    config_valid=True,
+                    actionlint="failed",
+                ) from exc
+    if mode == "apply":
+        applied_paths: list[str] = []
+        try:
+            for rel_path, text, file_mode in writes:
+                _atomic_write(repo_root, rel_path, text, file_mode)
+                applied_paths.append(rel_path)
+            for rel_path, file_mode in chmods:
+                _repair_mode(repo_root, rel_path, file_mode)
+                applied_paths.append(rel_path)
+        except (UpgradeError, OSError) as exc:
+            if applied_paths:
+                raise UpgradeError(
+                    f"{exc} (partial apply; already updated: {', '.join(applied_paths)})",
+                    config_valid=True,
+                    actionlint=lint_status,
+                ) from exc
+            if isinstance(exc, UpgradeError):
+                raise
+            raise UpgradeError(str(exc), config_valid=True, actionlint=lint_status) from exc
+    obsolete_managed_workflows = _detect_obsolete_managed_workflows(
+        repo_root,
+        set(entries),
+        source_root,
+        Path(init_mod.__file__).resolve().parent,
+        init_mod,
+        loaded_cfg,
+    )
+    has_changes = bool(counts["created"] or counts["updated"] or obsolete_managed_workflows)
+    return {
+        "schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "status": "drift" if (mode == "check" and has_changes) else "ok",
+        "repo_root": str(repo_root), "profile": profile_id, "pin_ref": pin_ref, "builders": list(builder_lanes),
+        "preserved_customizations": sorted(preserved), "preserved_overrides": preserved_overrides,
+        "obsolete_managed_workflows": obsolete_managed_workflows,
+        "summary": counts, "files": planned_files,
+        "validation": {"config_valid": True, "actionlint": lint_status},
+    }, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
+
+
+def render_upgrade_text(report: Mapping[str, Any]) -> str:
+    s, v = report["summary"], report["validation"]
+    changed = [f for f in report["files"] if f["status"] in {"create", "update", "chmod"}]
+    custom_wrappers = [f for f in report["files"] if f["status"] == "preserved_custom"]
+    overrides = report.get("preserved_overrides") or []
+    obsolete = report.get("obsolete_managed_workflows") or []
+    next_map = {
+        "apply": "review `git diff` and open a single repo-level PR with these upgraded files.",
+        "dry-run": "rerun the same command without --dry-run to apply, then review `git diff` and open a single repo-level PR.",
+        "check": "rerun the same command without --check to apply, then review `git diff` and open a single repo-level PR.",
+    }
+    if changed:
+        next_line = next_map[report["mode"]]
+    elif obsolete:
+        next_line = "review and remove obsolete managed workflow(s) manually, then rerun --check."
+    else:
+        next_line = "repository is already up to date; no changes needed."
+    return "\n".join([
+        f"Code Mower upgrade ({report['mode']})", f"Repo: {report['repo_root']} (profile: {report['profile']})",
+        f"Builders: {', '.join(report['builders']) or 'none'}", f"Pin ref: {report['pin_ref'] or 'none'}",
+        f"Preserved: {', '.join(report['preserved_customizations']) or 'none'}",
+        f"Validation: config={'valid' if v['config_valid'] else 'invalid'}, actionlint={v['actionlint']}",
+        f"Summary: {s['created']} created, {s['updated']} updated, {s['unchanged']} unchanged, {s['preserved']} preserved",
+        *(f"  {f['status'].upper()} {f['path']} (+{f['added_lines']}/-{f['removed_lines']})" for f in changed),
+        *(f"  PRESERVED_CUSTOM {f['path']} (local edits kept; pass {'--replace-docs' if _is_lane_doc_path(f['path']) else '--replace-wrappers'} to overwrite)" for f in custom_wrappers),
+        *(
+            [
+                f"Preserved overrides ({len(overrides)}):",
+                *(
+                    f"  OVERRIDE {o['path']} [{o['scope']} {o['field']}]: kept {o['preserved']} (displaced template: {o['displaced']})"
+                    for o in overrides
+                ),
+            ]
+            if overrides
+            else []
+        ),
+        *(
+            [
+                "Obsolete managed workflows (review/remove manually):",
+                *(f"  OBSOLETE {p}" for p in obsolete),
+            ]
+            if obsolete
+            else []
+        ),
+        f"Next: {next_line}",
+    ]) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="code-mower upgrade", description="Upgrade managed Code Mower workflows while preserving custom repo config.")
+    for flag, default, h in (("--repo", ".", "Target repo root"), ("--config", None, "Path to code-mower.yml"), ("--profile", None, "Config profile to render"), ("--pin", None, "Standalone version tag or commit SHA"), ("--builders", None, "Comma-separated builder lanes")):
+        p.add_argument(flag, default=default, help=h)
+    mg = p.add_mutually_exclusive_group()
+    mg.add_argument("--dry-run", action="store_true", help="Preview changes without modifying disk")
+    mg.add_argument("--check", action="store_true", help="Exit 1 on drift without modifying disk")
+    p.add_argument("--json", action="store_true", help="Emit JSON report")
+    p.add_argument("--no-actionlint", action="store_true", help="Skip actionlint validation")
+    p.add_argument("--replace-wrappers", action="store_true", help="Overwrite customized tools/ wrapper scripts")
+    p.add_argument("--replace-docs", action="store_true", help="Overwrite customized docs/lanes/*.md standing instructions")
+    p.add_argument("--replace-workflows", action="store_true", help="Overwrite managed workflows with custom or modified run: step bodies")
+    args = p.parse_args(argv)
+    mode = "check" if args.check else ("dry-run" if args.dry_run else "apply")
+    try:
+        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers, replace_docs=args.replace_docs, replace_workflows=args.replace_workflows)
+    except (UpgradeError, OSError) as exc:
+        cfg_ok, lint_st = (exc.config_valid, exc.actionlint) if isinstance(exc, UpgradeError) else (False, "skipped")
+        if args.json:
+            print(json.dumps({"schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "status": "error", "error": str(exc), "validation": {"config_valid": cfg_ok, "actionlint": lint_st}}, indent=2, sort_keys=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_upgrade_text(report), end="\n" if args.json else "")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
