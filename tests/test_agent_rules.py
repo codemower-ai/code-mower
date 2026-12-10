@@ -514,6 +514,11 @@ class AgentRulesTests(unittest.TestCase):
                     'name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n',
                     True,
                 ),
+                (
+                    "unrelated_step_does_not_override_job_disable",
+                    'name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n    steps:\n      - name: Helper\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: echo "helper only"\n      - name: Eval\n        run: gh pr merge 1 --auto\n',
+                    False,
+                ),
             ):
                 case_dir = td / f"am-{case_name}"
                 (case_dir / ".github/workflows").mkdir(parents=True)
@@ -522,22 +527,33 @@ class AgentRulesTests(unittest.TestCase):
                 case_gate = next(e for e in case_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
                 self.assertEqual(case_gate["enable_auto_merge"], expected_am, msg=case_name)
                 self.assertIn(f"enable_auto_merge: {'true' if expected_am else 'false'}", case_gate["rendered_text"], msg=case_name)
-            # Expression-based enable_auto_merge preserved verbatim across thin caller & standalone migration
+            # Expression-based enable_auto_merge & use_github_app_token preserved verbatim across ref bumps
             am_expr = "${{ vars.ENABLE_AUTO_MERGE == 'true' }}"
-            expr_thin_text = agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", enable_auto_merge=am_expr)
+            app_expr = "${{ vars.USE_APP_TOKEN == 'true' }}"
+            expr_thin_text = agent_rules.render_thin_gate_caller_workflow(
+                reusable_ref="v1.8.0", use_github_app_token=app_expr, enable_auto_merge=am_expr,
+            )
+            self.assertIn(f"use_github_app_token: {app_expr}", expr_thin_text)
             self.assertIn(f"enable_auto_merge: {am_expr}", expr_thin_text)
+            self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}", expr_thin_text)
             expr_dir = td / "am-expr-thin"
             (expr_dir / ".github/workflows").mkdir(parents=True)
             (expr_dir / ".github/workflows/code-mower-gate.yml").write_text(expr_thin_text, encoding="utf-8")
             expr_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=expr_dir, reusable_gate_ref="v1.8.1")
             expr_gate = next(e for e in expr_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(expr_gate["use_github_app_token"], app_expr)
             self.assertEqual(expr_gate["enable_auto_merge"], am_expr)
+            self.assertIn(f"use_github_app_token: {app_expr}", expr_gate["rendered_text"])
             self.assertIn(f"enable_auto_merge: {am_expr}", expr_gate["rendered_text"])
+            self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}", expr_gate["rendered_text"])
+            self.assertIn("CODE_MOWER_APP_ID", expr_bump.data["required_secrets"])
             bad_expr_text = expr_thin_text.replace(f"enable_auto_merge: {am_expr}", 'enable_auto_merge: "not-a-bool"', 1)
             self.assertIs(agent_rules.detect_thin_gate_caller(bad_expr_text)["enable_auto_merge"], False)
             for bad_am in ("true", "not-an-expr", "${{ a }}\nrun: pwn", 1, None):
                 with self.subTest(enable_auto_merge=bad_am), self.assertRaises(ValueError):
                     agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", enable_auto_merge=bad_am)  # type: ignore[arg-type]
+                with self.subTest(use_github_app_token=bad_am), self.assertRaises(ValueError):
+                    agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", use_github_app_token=bad_am)  # type: ignore[arg-type]
             # .gitignore keeps .code-mower/AGENT_RULES.md trackable while ignoring runtime state
             ign_rules = subprocess.run(["git", "check-ignore", agent_rules.AGENT_RULES_PATH], cwd=ROOT, capture_output=True, text=True, check=False)
             ign_state = subprocess.run(["git", "check-ignore", ".code-mower/runtime-state.json"], cwd=ROOT, capture_output=True, text=True, check=False)

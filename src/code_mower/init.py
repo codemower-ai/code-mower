@@ -2823,11 +2823,11 @@ def render_init_plan(
     graphify: bool = False,
     include_agent_rules: bool = True,
     reusable_gate_ref: str | None = None,
-    use_github_app_token: bool | None = None,
+    use_github_app_token: bool | str | None = None,
 ) -> RenderedPlan:
     detected_gate = _detect_existing_reusable_gate(repo_root)
     profile_id = _resolve_effective_profile_id(config, profile_id, detected_gate)
-    if use_github_app_token is True and reusable_gate_ref is None and detected_gate is None:
+    if use_github_app_token not in (None, False) and reusable_gate_ref is None and detected_gate is None:
         raise ConfigError("--use-github-app-token requires --reusable-gate-ref")
     if reusable_gate_ref is not None:
         try:
@@ -3208,7 +3208,7 @@ def render_init_plan(
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
 
-    if (reusable_gate_ref is not None or use_github_app_token is True) and not merge_authority_lanes:
+    if (reusable_gate_ref is not None or use_github_app_token not in (None, False)) and not merge_authority_lanes:
         raise ConfigError(
             f"--reusable-gate-ref requires a profile with at least one merge-authority lane; profile {profile.profile_id!r} has none"
         )
@@ -3216,11 +3216,11 @@ def render_init_plan(
     effective_reusable_ref = reusable_gate_ref
     if effective_reusable_ref is None and merge_authority_lanes and detected_gate is not None:
         effective_reusable_ref = str(detected_gate["reusable_gate_ref"])
-    effective_use_app_token = (
-        bool(use_github_app_token)
+    effective_use_app_token: bool | str = (
+        use_github_app_token
         if use_github_app_token is not None
         else (
-            bool(detected_gate["use_github_app_token"])
+            detected_gate["use_github_app_token"]
             if detected_gate is not None
             else (
                 code_mower_agent_rules.existing_gate_uses_github_app_token(repo_root)
@@ -3263,7 +3263,7 @@ def render_init_plan(
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
-            if effective_use_app_token:
+            if effective_use_app_token is not False:
                 required_secrets.update(("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"))
             gate_entry: dict[str, Any] = {
                 "path": GATE_WORKFLOW_PATH, "source": "thin-reusable-gate-caller",
