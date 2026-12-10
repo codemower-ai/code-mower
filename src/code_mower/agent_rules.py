@@ -39,6 +39,8 @@ _GHA_EXPR_RE = re.compile(r"^\$\{\{[^\r\n]+\}\}\Z")
 _NON_CALLER_CTX_RE = re.compile(r"\b(?:steps|needs|job|runner|env|matrix|strategy|secrets)\.")
 _NON_SECRET_CTX_RE = re.compile(r"\b(?:steps|needs|job|runner|env|matrix|strategy)\.")
 _SECRET_REF_RE = re.compile(r"^secrets\.([A-Za-z_][A-Za-z0-9_]*)\Z")
+_SECRET_NAME_IN_EXPR_RE = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b")
+_BOT_AUTHORS_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_BOT_AUTHORS\Z")
 _GEN_AUTHORS_OUTER_RE = re.compile(r"^\$\{\{\s*format\('\{\{([^']*)\}\}',\s*(.+)\)\s*\}\}\Z")
 _GEN_AUTHORS_PAIR_RE = re.compile(r'^"([A-Z][A-Z0-9_]{0,63})":\{(\d+)\}\Z')
 _GEN_AUTHORS_ARG_RE = re.compile(r"^toJSON\(vars\.([A-Z][A-Z0-9_]{0,63})\s*\|\|\s*''\)\Z")
@@ -679,7 +681,33 @@ def _is_default_standalone_author_expr(env_name: str, value: str) -> bool:
     }
 
 
-def existing_gate_author_inputs(repo_root: str | Path | None) -> dict[str, str] | None:
+def app_secret_names_from_mappings(secrets_map: Mapping[str, str] | None) -> tuple[str, ...]:
+    """Return the actual GitHub secret names referenced for App-token forwarding."""
+    names: list[str] = []
+    for key in _APP_SECRET_KEYS:
+        expr = secrets_map.get(key) if isinstance(secrets_map, Mapping) else None
+        found = _SECRET_NAME_IN_EXPR_RE.findall(expr) if isinstance(expr, str) else []
+        for secret_name in (found or [key]):
+            if secret_name not in names:
+                names.append(secret_name)
+    return tuple(names)
+
+
+def _format_authors_json_arg(env_name: str, override_val: str | None) -> str:
+    if override_val is None or _is_default_standalone_author_expr(env_name, override_val):
+        return f"toJSON(vars.{env_name} || '')"
+    if "${{" in override_val:
+        inner = override_val[3:-2].strip()
+        return f"toJSON({inner})"
+    escaped = override_val.replace("'", "''")
+    return f"toJSON('{escaped}')"
+
+
+def existing_gate_author_inputs(
+    repo_root: str | Path | None,
+    *,
+    author_env_vars: Sequence[str] = DEFAULT_AUTHOR_ENV_VARS,
+) -> dict[str, str] | None:
     """Return preserved audit author `with:` inputs for an existing thin or standalone gate workflow."""
     if repo_root is None:
         return None
@@ -707,14 +735,15 @@ def existing_gate_author_inputs(repo_root: str | Path | None) -> dict[str, str] 
     if not isinstance(jobs, Mapping):
         return None
     wf_env = parsed.get("env") if isinstance(parsed.get("env"), Mapping) else {}
-    env_to_input = (
-        ("CLAUDE_AUDIT_BOT_AUTHORS", "claude_audit_bot_authors"),
-        ("CODEX_BOT_AUTHORS", "codex_audit_bot_authors"),
-        ("CODEX_AUDIT_BOT_AUTHORS", "codex_audit_bot_authors"),
-        ("AUDIT_BOT_AUTHORS_JSON", "audit_bot_authors_json"),
-    )
-    resolved: dict[str, str] = {}
-    custom_seen = False
+    known_map = {
+        "CLAUDE_AUDIT_BOT_AUTHORS": "claude_audit_bot_authors",
+        "CODEX_BOT_AUTHORS": "codex_audit_bot_authors",
+        "CODEX_AUDIT_BOT_AUTHORS": "codex_audit_bot_authors",
+        "AUDIT_BOT_AUTHORS_JSON": "audit_bot_authors_json",
+    }
+    tracked_env_vars = list(dict.fromkeys((*_validate_author_env_vars(author_env_vars), "CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS", "CODEX_AUDIT_BOT_AUTHORS", "AUDIT_BOT_AUTHORS_JSON")))
+    per_env_vals: dict[str, str] = {}
+    custom_envs: set[str] = set()
     for job in jobs.values():
         if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
             continue
@@ -727,11 +756,12 @@ def existing_gate_author_inputs(repo_root: str | Path | None) -> dict[str, str] 
                 continue
             step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
             run_text = str(step.get("run") or "")
-            has_author_env = any(name in step_env for name, _ in env_to_input)
+            step_author_keys = [k for k in (*step_env, *job_env, *wf_env) if isinstance(k, str) and (k in tracked_env_vars or _BOT_AUTHORS_ENV_RE.fullmatch(k))]
+            has_author_env = any(k in step_env for k in step_author_keys)
             is_gate_step = has_author_env or "code-mower/gate" in run_text or "audit_labeler_lib" in run_text
             if not is_gate_step:
                 continue
-            for env_name, target_key in env_to_input:
+            for env_name in dict.fromkeys((*tracked_env_vars, *step_author_keys)):
                 raw = step_env.get(env_name, job_env.get(env_name, wf_env.get(env_name)))
                 if raw is None:
                     continue
@@ -746,14 +776,31 @@ def existing_gate_author_inputs(repo_root: str | Path | None) -> dict[str, str] 
                     val = expr
                 else:
                     val = raw
-                is_default = _is_default_standalone_author_expr(env_name, val)
-                if not is_default:
-                    custom_seen = True
-                if target_key in resolved and resolved[target_key] != val:
-                    raise ValueError(f"conflicting {target_key} bindings in standalone gate; reconcile manually")
-                resolved[target_key] = val
-    if not custom_seen:
+                if not _is_default_standalone_author_expr(env_name, val):
+                    custom_envs.add(env_name)
+                if env_name in per_env_vals and per_env_vals[env_name] != val:
+                    raise ValueError(f"conflicting {env_name} bindings in standalone gate; reconcile manually")
+                per_env_vals[env_name] = val
+    if not custom_envs:
         return None
+    extra_custom = sorted(k for k in custom_envs if k not in known_map)
+    if extra_custom:
+        if "AUDIT_BOT_AUTHORS_JSON" in custom_envs:
+            raise ValueError(
+                "conflicting AUDIT_BOT_AUTHORS_JSON and per-lane author overrides in standalone gate; reconcile manually"
+            )
+        json_env_order = list(dict.fromkeys((*_validate_author_env_vars(author_env_vars), *extra_custom)))
+        pairs = ",".join(f'"{name}":{{{idx}}}' for idx, name in enumerate(json_env_order))
+        args = ", ".join(_format_authors_json_arg(name, per_env_vals.get(name)) for name in json_env_order)
+        return {"audit_bot_authors_json": f"${{{{ format('{{{{{pairs}}}}}', {args}) }}}}"}
+    resolved: dict[str, str] = {}
+    for env_name, val in per_env_vals.items():
+        if env_name not in known_map:
+            continue
+        target_key = known_map[env_name]
+        if target_key in resolved and resolved[target_key] != val:
+            raise ValueError(f"conflicting {target_key} bindings in standalone gate; reconcile manually")
+        resolved[target_key] = val
     return resolved
 
 

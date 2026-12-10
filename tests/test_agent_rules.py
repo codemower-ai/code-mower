@@ -746,10 +746,30 @@ class AgentRulesTests(unittest.TestCase):
             mig_custom_gate = next(e for e in mig_custom_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.ORG_APP_ID }}", mig_custom_gate["rendered_text"])
             self.assertIn("CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.ORG_APP_KEY }}", mig_custom_gate["rendered_text"])
+            self.assertIn("ORG_APP_ID", mig_custom_plan.data["required_secrets"])
+            self.assertIn("ORG_APP_KEY", mig_custom_plan.data["required_secrets"])
+            self.assertNotIn("CODE_MOWER_APP_ID", mig_custom_plan.data["required_secrets"])
+            self.assertNotIn("CODE_MOWER_APP_PRIVATE_KEY", mig_custom_plan.data["required_secrets"])
             self.assertIn("CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CUSTOM_AUTOMERGE }}", mig_custom_gate["rendered_text"])
             self.assertNotIn("DISPATCH_TOKEN:", mig_custom_gate["rendered_text"])
             self.assertIn('claude_audit_bot_authors: "my-org-claude-bot"', mig_custom_gate["rendered_text"])
             self.assertIn("codex_audit_bot_authors: ${{ vars.CODEX_BOT_AUTHORS || '' }}", mig_custom_gate["rendered_text"])
+            # Additional reviewer lane custom author override (e.g. GEMINI_AUDIT_BOT_AUTHORS) preserved via audit_bot_authors_json
+            extra_lane_dir = td / "extra-lane-authors-standalone"
+            (extra_lane_dir / ".github/workflows").mkdir(parents=True)
+            (extra_lane_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Evaluate gate\n        env:\n"
+                "          CLAUDE_AUDIT_BOT_AUTHORS: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}\n"
+                "          CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}\n"
+                "          GEMINI_AUDIT_BOT_AUTHORS: my-gemini-bot\n"
+                "        run: echo code-mower/gate\n",
+                encoding="utf-8",
+            )
+            extra_lane_plan = code_mower_init.render_init_plan(cfg_obj, profile_id="deep_review", package_mode=True, repo_root=extra_lane_dir, reusable_gate_ref="v1.8.0")
+            extra_lane_gate = next(e for e in extra_lane_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("GEMINI_AUDIT_BOT_AUTHORS", extra_lane_gate["rendered_text"])
+            self.assertIn("toJSON('my-gemini-bot')", extra_lane_gate["rendered_text"])
             # Unportable standalone author override expression fails closed
             (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
@@ -781,10 +801,10 @@ class AgentRulesTests(unittest.TestCase):
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:
-                c1, c2, c3, c4, c5, c6, c7, c8 = (
+                c1, c2, c3, c4, c5, c6, c7, c8, c9 = (
                     td / "caller-no-app.yml", td / "caller-with-app.yml", td / "caller-am-expr.yml",
                     td / "caller-str-expr.yml", td / "caller-truthy.yml", td / "caller-custom.yml",
-                    td / "caller-no-sec.yml", td / "caller-mig-custom.yml",
+                    td / "caller-no-sec.yml", td / "caller-mig-custom.yml", td / "caller-extra-lane.yml",
                 )
                 c1.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0"), encoding="utf-8")
                 c2.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref=VALID_SHA, use_github_app_token=True), encoding="utf-8")
@@ -794,7 +814,8 @@ class AgentRulesTests(unittest.TestCase):
                 c6.write_text(custom_gate["rendered_text"], encoding="utf-8")
                 c7.write_text(no_sec_gate["rendered_text"], encoding="utf-8")
                 c8.write_text(mig_custom_gate["rendered_text"], encoding="utf-8")
-                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8)], text=True, capture_output=True, check=False)
+                c9.write_text(extra_lane_gate["rendered_text"], encoding="utf-8")
+                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8), str(c9)], text=True, capture_output=True, check=False)
                 self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
 
 

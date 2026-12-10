@@ -3269,7 +3269,9 @@ def render_init_plan(
                 preserved_authors = (
                     detected_gate.get("author_inputs")
                     if detected_gate is not None
-                    else code_mower_agent_rules.existing_gate_author_inputs(repo_root)
+                    else code_mower_agent_rules.existing_gate_author_inputs(
+                        repo_root, author_env_vars=gate_author_vars
+                    )
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
@@ -3284,7 +3286,9 @@ def render_init_plan(
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
             if effective_use_app_token is not False:
-                required_secrets.update(("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"))
+                required_secrets.update(
+                    code_mower_agent_rules.app_secret_names_from_mappings(preserved_secrets)
+                )
             gate_entry: dict[str, Any] = {
                 "path": GATE_WORKFLOW_PATH, "source": "thin-reusable-gate-caller",
                 "reusable_ref": effective_reusable_ref, "use_github_app_token": effective_use_app_token,
