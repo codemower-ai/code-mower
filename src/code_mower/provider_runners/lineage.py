@@ -6,6 +6,7 @@ store is mandatory evidence and its read errors are never treated as absence.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 import re
 import subprocess
@@ -35,9 +36,34 @@ def trusted_policy(checkout, base_sha, *, extra_authorities=()):
     return config, identity, authority
 
 
-def _git_commit_messages(checkout, base_sha: str, head_sha: str) -> tuple[str, ...]:
+class MissingCommitObjectError(ContractError):
+    """Target PR head commit object is absent from the local Git checkout."""
+
+
+def _git_commit_messages(
+    checkout, base_sha: str, head_sha: str, *, expected_count: int | None = None
+) -> tuple[str, ...]:
     if not re.fullmatch(r"[0-9a-fA-F]{40}", base_sha) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
         raise ContractError("Exact 40-hex base and head SHAs required for commit trailer lookup")
+    if expected_count is not None and (
+        type(expected_count) is not int or not 0 <= expected_count <= MAX_COMMIT_MESSAGES
+    ):
+        raise ContractError("PR commit count invalid or exceeds bounded trailer limit")
+    try:
+        shallow = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "--is-shallow-repository"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+        )
+        if shallow.returncode != 0 or shallow.stdout.decode("utf-8").strip().lower() != "false":
+            raise ContractError("Shallow repository cannot prove complete commit history")
+        head_check = subprocess.run(
+            ["git", "-C", str(checkout), "cat-file", "-e", f"{head_sha}^{{commit}}"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        raise ContractError("PR commit history unreadable from trusted checkout") from exc
+    if head_check.returncode != 0:
+        raise MissingCommitObjectError("PR head commit object is missing from trusted checkout")
     try:
         proc = subprocess.run(
             ["git", "-C", str(checkout), "log", "-z", "--format=%B",
@@ -52,6 +78,8 @@ def _git_commit_messages(checkout, base_sha: str, head_sha: str) -> tuple[str, .
     parts = raw.split("\x00")[:-1] if raw.endswith("\x00") else (raw.split("\x00") if raw else [])
     if len(parts) > MAX_COMMIT_MESSAGES:
         raise ContractError("PR commit count exceeds bounded trailer inspection limit")
+    if expected_count is not None and len(parts) != expected_count:
+        raise ContractError("Local PR commit count does not match PR metadata")
     return tuple(parts)
 
 
@@ -64,8 +92,17 @@ def acquire(repo, number, payload, *, checkout, base_sha, fetch_comments,
         identity = identity.with_reviewer_floor(reviewer, reviewer_accounts)
     target, author, labels = lineage_snapshot(repo, number, payload)
     history = History(fetch_comments())
+    expected_commits = (
+        payload["commits"] if isinstance(payload, Mapping) and "commits" in payload else None
+    )
     messages = (
-        (_git_commit_messages(checkout, base_sha, target.head_sha) if identity.enabled else ())
+        (
+            _git_commit_messages(
+                checkout, base_sha, target.head_sha, expected_count=expected_commits
+            )
+            if identity.enabled
+            else ()
+        )
         if commit_messages is None
         else commit_messages
     )

@@ -390,6 +390,87 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
             self.assertEqual(io_disabled.commit_calls, 0)
             self.assertFalse(out_disabled.exists())
 
+    def test_acquire_rejects_shallow_checkout_and_commit_count_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            base = pinned_repo(src, policy())
+            git(src, "checkout", "-qb", "iter/count-check")
+            (src / "work.txt").write_text("one\n", encoding="utf-8")
+            git(src, "add", "work.txt")
+            git(src, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Trailer work\n\nCODE_MOWER_BUILDER:claude")
+            head = git(src, "rev-parse", "HEAD")
+
+            # Matching commit count succeeds and attributes the claude trailer.
+            _, decision = acquire(
+                REPO, 42,
+                complete_pr(branch="iter/count-check", head=head, labels=[]) | {"commits": 1},
+                checkout=src, base_sha=base, fetch_comments=lambda: [], reviewer="codex",
+            )
+            self.assertEqual((decision.status, decision.contributors), ("ready", ("claude",)))
+
+            # Mismatched PR metadata commits count fails closed.
+            with self.assertRaisesRegex(ContractError, "count"):
+                acquire(
+                    REPO, 42,
+                    complete_pr(branch="iter/count-check", head=head, labels=[]) | {"commits": 2},
+                    checkout=src, base_sha=base, fetch_comments=lambda: [], reviewer="codex",
+                )
+
+            # Shallow clone fails closed even when HEAD contains trusted policy.
+            shallow = Path(tmp) / "shallow"
+            subprocess.run(
+                ["git", "clone", "-q", "--depth=1", f"file://{src}", str(shallow)],
+                check=True,
+            )
+            with self.assertRaisesRegex(ContractError, "Shallow"):
+                acquire(
+                    REPO, 42,
+                    complete_pr(branch="iter/count-check", head=head, labels=[]),
+                    checkout=shallow, base_sha=head, fetch_comments=lambda: [], reviewer="codex",
+                )
+
+    def test_codex_audit_pr_recovers_stale_head_on_force_push_and_fails_closed_if_unchanged(self) -> None:
+        from unittest.mock import patch
+        from code_mower import codex_audit_pr as cap
+        from code_mower.provider_runners.lineage import MissingCommitObjectError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = pinned_repo(repo, policy())
+            stale_head = "d" * 40
+            moved_head = "e" * 40
+            start_meta = complete_pr(branch="iter/force-push", head=stale_head, labels=[]) | {"commits": 1}
+            moved_meta = complete_pr(branch="iter/force-push", head=moved_head, labels=[]) | {"commits": 1}
+            config = cap.AuditConfig(
+                "token",
+                {REPO: repo},
+                base_ref=base,
+                dry_run=True,
+                include_plan_context=False,
+                include_decision_context=False,
+            )
+
+            with (
+                patch.object(cap, "fetch_pull_request", side_effect=[start_meta, moved_meta]),
+                patch.object(cap, "fetch_issue_comments", return_value=[]),
+                patch.object(cap, "_fetch_base_ref", return_value=base),
+                patch.object(cap, "_fetch_pr_head", return_value=None),
+            ):
+                result = cap.audit_pr(config, REPO, 42)
+            self.assertEqual(result.verdict, "STALE")
+            self.assertEqual(result.head_sha_start, stale_head)
+            self.assertEqual(result.head_sha_end, moved_head)
+
+            with (
+                patch.object(cap, "fetch_pull_request", side_effect=[start_meta, start_meta]),
+                patch.object(cap, "fetch_issue_comments", return_value=[]),
+                patch.object(cap, "_fetch_base_ref", return_value=base),
+                patch.object(cap, "_fetch_pr_head", return_value=None),
+                self.assertRaises(MissingCommitObjectError),
+            ):
+                cap.audit_pr(config, REPO, 42)
+
 
 if __name__ == "__main__":
     unittest.main()
