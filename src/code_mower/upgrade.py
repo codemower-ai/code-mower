@@ -1279,12 +1279,13 @@ def _extract_job_struct_stdlib(text: str) -> dict[str, dict[str, str]]:
     return out
 
 
-def _extract_step_struct_stdlib(text: str) -> dict[tuple[str, str, int], dict[str, str]]:
+def _extract_step_struct_stdlib(text: str) -> tuple[dict[tuple[str, str, int], dict[str, str]], dict[tuple[str, str, int], dict[str, str]]]:
     lines = text.splitlines()
     jobs, _, _, _, _ = _parse_job_steps(lines)
     key_re = re.compile(r"""^(?:-\s+)?(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(.*)$""")
     skip_keys = {"id", "uses", "with", "run", "env", "working-directory"}
     out: dict[tuple[str, str, int], dict[str, str]] = {}
+    with_out: dict[tuple[str, str, int], dict[str, str]] = {}
     for jid, spans in jobs.items():
         occ: dict[str, int] = {}
         for _, _, s, e in spans:
@@ -1298,6 +1299,9 @@ def _extract_step_struct_stdlib(text: str) -> dict[tuple[str, str, int], dict[st
             o = occ.get(sid, 0)
             occ[sid] = o + 1
             smap: dict[str, str] = {}
+            if raw_uses:
+                smap["uses"] = raw_uses
+            with_out[(jid, sid, o)] = _extract_step_with_map_stdlib(blk)
             first_raw = blk[0]
             first_clean = _strip_yaml_comment(first_raw)
             if first_clean.strip().startswith("- {") or first_clean.strip().startswith("{"):
@@ -1340,7 +1344,7 @@ def _extract_step_struct_stdlib(text: str) -> dict[tuple[str, str, int], dict[st
                         continue
                 idx += 1
             out[(jid, sid, o)] = smap
-    return out
+    return out, with_out
 
 
 def _find_workflow_structural_diffs(
@@ -1437,6 +1441,22 @@ def _find_workflow_structural_diffs(
                     if gst is None:
                         diffs.append(f"step '{jid}:{sid}' (unmatched)")
                         continue
+                    ex_uses = _normalize_step_uses(str(est.get("uses") or ""))
+                    gen_uses = _normalize_step_uses(str(gst.get("uses") or ""))
+                    if ex_uses != gen_uses:
+                        diffs.append(f"step '{jid}:{sid}' uses")
+                    ex_w = (
+                        {str(wk): _normalize_yaml_scalar_value(wv) for wk, wv in est["with"].items()}
+                        if isinstance(est.get("with"), Mapping)
+                        else {}
+                    )
+                    gen_w = (
+                        {str(wk): _normalize_yaml_scalar_value(wv) for wk, wv in gst["with"].items()}
+                        if isinstance(gst.get("with"), Mapping)
+                        else {}
+                    )
+                    if any(wk not in gen_w or gen_w[wk] != wv for wk, wv in ex_w.items()):
+                        diffs.append(f"step '{jid}:{sid}' with")
                     for stk in sorted((set(est) | set(gst)) - {"id", "uses", "with", "run", "env", "working-directory"}):
                         ev = _normalize_yaml_obj(est.get(stk))
                         gv = _normalize_yaml_obj(gst.get(stk))
@@ -1480,8 +1500,8 @@ def _find_workflow_structural_diffs(
                 gv = re.sub(r"(?m)^\s*lane\s*:.*$", "lane: <lanes>", gv)
             if ev != gv:
                 diffs.append(f"job '{jid}' if: condition" if jk == "if" else f"job '{jid}' {jk}")
-    ex_ss = _extract_step_struct_stdlib(existing)
-    gen_ss = _extract_step_struct_stdlib(rendered)
+    ex_ss, ex_sw = _extract_step_struct_stdlib(existing)
+    gen_ss, gen_sw = _extract_step_struct_stdlib(rendered)
     for jid in sorted(set(ex_js) & set(gen_js)):
         ex_j_keys = [(sid, o) for (j, sid, o) in ex_ss if j == jid]
         gen_j_keys = [(sid, o) for (j, sid, o) in gen_ss if j == jid]
@@ -1493,6 +1513,10 @@ def _find_workflow_structural_diffs(
         if gsm is None:
             diffs.append(f"step '{jid}:{sid}' (unmatched)")
             continue
+        ex_w = ex_sw.get((jid, sid, o), {})
+        gen_w = gen_sw.get((jid, sid, o), {})
+        if any(wk not in gen_w or gen_w[wk] != wv for wk, wv in ex_w.items()):
+            diffs.append(f"step '{jid}:{sid}' with")
         for stk in sorted(set(esm) | set(gsm)):
             if esm.get(stk, "") != gsm.get(stk, ""):
                 diffs.append(f"step '{jid}:{sid}' if: condition" if stk == "if" else f"step '{jid}:{sid}' {stk}")
@@ -3035,6 +3059,7 @@ def _is_wrapper_path(rel_path: str, entry: Mapping[str, Any]) -> bool:
                 "product-support-status-report",
                 "lane-mac-runner-script-template",
                 "lineage-producer",
+                "lane-config-template",
             }
             or rel_path.endswith(".sh")
             or rel_path.startswith("tools/lanes/")
@@ -3709,7 +3734,18 @@ def run_upgrade(
                 preserved.add(rel_path)
         cur_mode = stat.S_IMODE(target.stat().st_mode)
         mode_drifted = bool(cur_mode & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
-        if existing == rendered and not mode_drifted:
+        file_extra = {}
+        if rel_path == "smoke-tests.sh" and existing.replace("\r\n", "\n") != rendered and not replace_wrappers:
+            preserved.add(rel_path)
+            counts["preserved"] += 1
+            if mode_drifted:
+                status, added, removed = "chmod", 0, 0
+                counts["updated"] += 1
+                chmods.append((rel_path, target_mode))
+                file_extra = {"content_preserved": True}
+            else:
+                status, added, removed = "preserved_custom", 0, 0
+        elif existing == rendered and not mode_drifted:
             status, added, removed = "unchanged", 0, 0
             counts["unchanged"] += 1
         else:
@@ -3717,7 +3753,7 @@ def run_upgrade(
             status = "update"
             counts["updated"] += 1
             writes.append((rel_path, rendered, _effective_update_mode(cur_mode, target_mode)))
-        planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed})
+        planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed, **file_extra})
 
     planned_files.sort(key=lambda item: item["path"])
     preserved_overrides.sort(key=lambda item: (item["path"], item["kind"], item["scope"], item["field"]))

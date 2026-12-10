@@ -1798,28 +1798,32 @@ class UpgradeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # (a) Existing generated setup summary files are checked for drift and refreshed on apply,
-            # preserving repo-specific labels/secrets/vars and keeping smoke-tests.sh portable.
+            # preserving repo-specific labels/secrets/vars, preserving customized smoke-tests.sh by
+            # default (`preserved_custom` unless `--replace-wrappers`), and keeping replaced
+            # smoke-tests.sh portable.
             repo = _make_repo(root, "summaries")
             summary_names = ("labels.txt", "required-secrets.txt", "required-variables.txt", "smoke-tests.sh")
-            for name in summary_names:
-                (repo / name).write_text("# stale summary\n", encoding="utf-8")
             (repo / "labels.txt").write_text("# stale summary\nteam:platform\npriority:p0\nteam:platform\n", encoding="utf-8")
             (repo / "required-secrets.txt").write_text("# stale summary\nCUSTOM_REPO_SECRET\n", encoding="utf-8")
             (repo / "required-variables.txt").write_text("# stale summary\nCUSTOM_REPO_VAR\n", encoding="utf-8")
-            os.chmod(repo / "smoke-tests.sh", 0o644)
+            custom_smoke = "#!/usr/bin/env bash\nset -euo pipefail\npytest tests/smoke_product.py\n"
+            (repo / "smoke-tests.sh").write_text(custom_smoke, encoding="utf-8")
+            os.chmod(repo / "smoke-tests.sh", 0o755)
 
             chk_r, chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             chk_by_path = {f["path"]: f["status"] for f in chk_r["files"]}
-            self.assertEqual((chk_c, chk_r["summary"]["updated"]), (1, 4))
-            for name in summary_names:
+            self.assertEqual((chk_c, chk_r["summary"]["updated"]), (1, 3))
+            for name in ("labels.txt", "required-secrets.txt", "required-variables.txt"):
                 self.assertEqual(chk_by_path[name], "update")
+            self.assertEqual(chk_by_path["smoke-tests.sh"], "preserved_custom")
 
-            with patch.object(sys, "argv", ["/opt/custom-venv/bin/code-mower", "upgrade"]):
-                app_r, app_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
-            self.assertEqual((app_c, app_r["summary"]["updated"]), (0, 4))
+            app_r, app_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((app_c, app_r["summary"]["updated"]), (0, 3))
             self.assertIn("labels.txt", app_r["preserved_customizations"])
             self.assertIn("required-secrets.txt", app_r["preserved_customizations"])
             self.assertIn("required-variables.txt", app_r["preserved_customizations"])
+            self.assertIn("smoke-tests.sh", app_r["preserved_customizations"])
+            self.assertEqual((repo / "smoke-tests.sh").read_text(encoding="utf-8"), custom_smoke)
             labels_lines = (repo / "labels.txt").read_text(encoding="utf-8").splitlines()
             self.assertIn("builder:codex", labels_lines)
             self.assertEqual(labels_lines.count("team:platform"), 1)
@@ -1830,6 +1834,21 @@ class UpgradeTests(unittest.TestCase):
             var_lines = (repo / "required-variables.txt").read_text(encoding="utf-8").splitlines()
             self.assertIn("CUSTOM_REPO_VAR", var_lines)
             self.assertNotIn("# stale summary", "\n".join(var_lines))
+
+            # Non-executable customized smoke-tests.sh repairs mode while keeping content,
+            # and `--replace-wrappers` replaces it with the portable generated script.
+            os.chmod(repo / "smoke-tests.sh", 0o644)
+            cm_r, cm_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            cm_by_path = {f["path"]: f["status"] for f in cm_r["files"]}
+            self.assertEqual((cm_c, cm_by_path["smoke-tests.sh"]), (0, "chmod"))
+            self.assertEqual((repo / "smoke-tests.sh").read_text(encoding="utf-8"), custom_smoke)
+            self.assertNotEqual(stat.S_IMODE((repo / "smoke-tests.sh").stat().st_mode) & stat.S_IXUSR, 0)
+
+            with patch.object(sys, "argv", ["/opt/custom-venv/bin/code-mower", "upgrade"]):
+                rep_sm_r, rep_sm_c = upgrade.run_upgrade(
+                    repo=repo, profile="recommended", replace_wrappers=True, no_actionlint=True,
+                )
+            self.assertEqual((rep_sm_c, rep_sm_r["summary"]["updated"]), (0, 1))
             smoke_text = (repo / "smoke-tests.sh").read_text(encoding="utf-8")
             self.assertTrue(smoke_text.startswith("#!/usr/bin/env bash\n"))
             self.assertIn("code-mower config validate code-mower.yml", smoke_text)
@@ -2448,6 +2467,32 @@ class UpgradeTests(unittest.TestCase):
             with patch.dict(sys.modules, {"yaml": None}):
                 self.assertTrue(upgrade._find_workflow_structural_diffs(cond_ex, cond_gen, builders_explicit=False))
 
+            # Swapping `actions/checkout` and `actions/setup-python` (and their `with:`) between
+            # two named steps is caught by `_find_workflow_structural_diffs` (both PyYAML and
+            # pure-stdlib fallback), while bumping only `@ref` on a matched step stays clean.
+            swap_gen = (
+                "name: S\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Step A\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "        with:\n          persist-credentials: false\n"
+                "      - name: Step B\n        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n"
+                "        with:\n          python-version: '3.12'\n"
+            )
+            swap_ex = (
+                "name: S\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Step A\n        uses: actions/setup-python@v5\n"
+                "        with:\n          python-version: '3.12'\n"
+                "      - name: Step B\n        uses: actions/checkout@v4\n"
+                "        with:\n          persist-credentials: false\n"
+            )
+            swap_ref_only = swap_gen.replace("3d3c42e5aac5ba805825da76410c181273ba90b1", "v4")
+            swap_diffs = upgrade._find_workflow_structural_diffs(swap_ex, swap_gen, builders_explicit=False)
+            self.assertTrue(any("uses" in d for d in swap_diffs), swap_diffs)
+            self.assertEqual(upgrade._find_workflow_structural_diffs(swap_ref_only, swap_gen, builders_explicit=False), [])
+            with patch.dict(sys.modules, {"yaml": None}):
+                swap_diffs_ny = upgrade._find_workflow_structural_diffs(swap_ex, swap_gen, builders_explicit=False)
+                self.assertTrue(any("uses" in d for d in swap_diffs_ny), swap_diffs_ny)
+                self.assertEqual(upgrade._find_workflow_structural_diffs(swap_ref_only, swap_gen, builders_explicit=False), [])
+
             # Upgrading an older unmodified workflow that lacks a brand-new path/report env var
             # introduced only in the newer upstream template succeeds cleanly (both with PyYAML
             # and under pure-stdlib fallback).
@@ -2563,7 +2608,7 @@ class UpgradeTests(unittest.TestCase):
             diff_gate.write_text("---\n" + diff_gate.read_text(encoding="utf-8"), encoding="utf-8")
             diff_smoke = diff_repo / "smoke-tests.sh"
             diff_smoke.write_text("#!/usr/bin/env bash\n--stale-marker\n", encoding="utf-8")
-            diff_r, diff_c = upgrade.run_upgrade(repo=diff_repo, profile="recommended", dry_run=True, no_actionlint=True)
+            diff_r, diff_c = upgrade.run_upgrade(repo=diff_repo, profile="recommended", dry_run=True, replace_wrappers=True, no_actionlint=True)
             self.assertEqual(diff_c, 0)
             gate_entry = next(f for f in diff_r["files"] if f["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertEqual((gate_entry["status"], gate_entry["added_lines"], gate_entry["removed_lines"]), ("update", 0, 1))
