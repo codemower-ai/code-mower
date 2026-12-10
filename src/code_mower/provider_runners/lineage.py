@@ -135,7 +135,7 @@ def _git_commit_messages(
     if base_check.returncode != 0:
         raise ContractError("PR base commit object is missing from trusted checkout")
     raw_bytes = _read_bounded_git_stdout(
-        ["git", "-C", str(checkout), "log", "-z", "--format=%B",
+        ["git", "-C", str(checkout), "log", "-z", "--encoding=UTF-8", "--format=%B",
          f"--max-count={MAX_COMMIT_MESSAGES + 1}", f"{base_sha}..{head_sha}"],
         max_bytes=max_bytes,
     )

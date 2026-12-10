@@ -719,6 +719,26 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
             self.assertEqual(len(msgs), 1)
             self.assertIn("CODE_MOWER_BUILDER:claude", msgs[0])
 
+    def test_git_commit_messages_forces_utf8_despite_latin1_log_encoding(self) -> None:
+        from code_mower.provider_runners.lineage import _git_commit_messages
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = pinned_repo(repo, policy())
+            git(repo, "checkout", "-qb", "iter/utf8-msg")
+            git(repo, "config", "i18n.logOutputEncoding", "latin1")
+            (repo / "work.txt").write_text("cafe\n", encoding="utf-8")
+            git(repo, "add", "work.txt")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm",
+                "Caf\u00e9 fix \u2014 resum\u00e9\n\nCODE_MOWER_BUILDER:claude")
+            head = git(repo, "rev-parse", "HEAD")
+
+            msgs = _git_commit_messages(repo, base, head)
+            self.assertEqual(len(msgs), 1)
+            self.assertIn("Caf\u00e9", msgs[0])
+            self.assertIn("CODE_MOWER_BUILDER:claude", msgs[0])
+
 
 if __name__ == "__main__":
     unittest.main()
