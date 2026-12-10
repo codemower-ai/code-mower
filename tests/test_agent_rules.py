@@ -1302,6 +1302,27 @@ class AgentRulesTests(unittest.TestCase):
                 msg=ign_plan.data["warnings"],
             )
             self.assertIn("!/.code-mower/AGENT_RULES.md", ign_plan.text)
+            # init --apply (both plain text and --json) also surfaces the .gitignore warning
+            (ign_repo / "code-mower.yml").write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            prev_ign_cwd = Path.cwd()
+            try:
+                os.chdir(ign_repo)
+                txt_buf, json_buf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(txt_buf):
+                    rc_txt = code_mower_init.main(["code-mower.yml", "--apply", "--output-dir", str(td / "ign-out-txt"), "--skip-actionlint", "--skip-github-labels"])
+                with contextlib.redirect_stdout(json_buf):
+                    rc_json = code_mower_init.main(["code-mower.yml", "--apply", "--output-dir", str(td / "ign-out-json"), "--skip-actionlint", "--skip-github-labels", "--json"])
+            finally:
+                os.chdir(prev_ign_cwd)
+            self.assertEqual(rc_txt, 0)
+            self.assertEqual(rc_json, 0)
+            self.assertIn("Warnings:", txt_buf.getvalue())
+            self.assertIn("!/.code-mower/AGENT_RULES.md", txt_buf.getvalue())
+            apply_json = json.loads(json_buf.getvalue())
+            self.assertTrue(
+                any(agent_rules.AGENT_RULES_PATH in w and "!/.code-mower/AGENT_RULES.md" in w for w in apply_json["warnings"]),
+                msg=apply_json,
+            )
             (ign_repo / ".gitignore").write_text("**/.code-mower/\n!/.code-mower/\n/.code-mower/*\n!/.code-mower/AGENT_RULES.md\n", encoding="utf-8")
             unign_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=ign_repo)
             self.assertFalse(any(agent_rules.AGENT_RULES_PATH in w for w in unign_plan.data["warnings"]))

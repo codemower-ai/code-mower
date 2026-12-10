@@ -2558,6 +2558,7 @@ def apply_init_plan(
         "output_dir": str(output_dir),
         "written_files": written_files,
         "placeholder_files": placeholder_files,
+        "warnings": list(plan.data.get("warnings") or ()),
     }
     if actionlint_result is not None:
         result["actionlint"] = actionlint_result
@@ -4138,6 +4139,10 @@ def main(argv: list[str] | None = None) -> int:
             print("Placeholders:")
             for path in apply_result["placeholder_files"]:
                 print(f"- {path}")
+        if apply_result.get("warnings"):
+            print("Warnings:")
+            for warning in apply_result["warnings"]:
+                print(f"- {warning}")
         if args.builders:
             print("Builder loop next steps:")
             token = plan.data["human_automation_token"]
