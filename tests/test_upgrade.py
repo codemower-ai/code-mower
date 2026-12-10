@@ -1272,6 +1272,17 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(upgrade.UpgradeError, msg=bad_stmt) as stmt_ctx:
                     upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
                 self.assertIn("unsupported shell", str(stmt_ctx.exception))
+            for bad_compound in (
+                'CODE_MOWER_STANDALONE_REF="v1.7.5"\nCODE_MOWER_STANDALONE_VENV=/opt/venv CODE_MOWER_BOOTSTRAP_PYTHON=/opt/python\n',
+                'CODE_MOWER_STANDALONE_REF="v1.7.0" OTHER=1\n',
+                'CODE_MOWER_STANDALONE_REF="v1.7.5"\nFOO="a" BAR="b"\n',
+                'CODE_MOWER_STANDALONE_REF="v1.7.5"\nFOO=a; BAR=b\n',
+                'CODE_MOWER_STANDALONE_REF="v1.7.5"\nexport A=1 B=2\n',
+            ):
+                pin_file.write_text(bad_compound, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=bad_compound):
+                    upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertEqual(pin_file.read_text(encoding="utf-8"), bad_compound)
             pin_file.write_text(
                 'export CODE_MOWER_STANDALONE_REF="v1.7.5"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n',
                 encoding="utf-8",

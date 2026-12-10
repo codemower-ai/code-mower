@@ -45,6 +45,7 @@ STANDALONE_EXTRA_KEY_RE = re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]+$")
 PIN_ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 EXPORT_KEY_PREFIX_RE = re.compile(r"^export[ \t]+([A-Za-z_][A-Za-z0-9_]*)$")
 STANDALONE_UNSAFE_VAL_CHARS = frozenset({'"', "'", "`", "$", "\\", ";", "|", "&"})
+UNQUOTED_PIN_METACHARS = frozenset({";", "&", "|", "<", ">", "`", "$", "(", ")", "'", '"', "\\"})
 APP_TOKEN_MARKERS = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
 APP_TOKEN_ACTION = "create-github-app-token"
 VALID_PERMISSION_LEVELS = frozenset({"read", "write", "none"})
@@ -1940,18 +1941,29 @@ def _validate_standalone_repo_url(raw_url: str) -> str:
 
 
 def _parse_env_value(raw_val: str, key: str) -> str:
-    raw_val = raw_val.strip()
-    if raw_val.startswith('"'):
-        m = re.fullmatch(r'"([^"]*)"(?:\s*(?:#.*)?)?', raw_val)
+    stripped = raw_val.strip()
+    if stripped and raw_val[:1].isspace() and not stripped.startswith("#"):
+        raise UpgradeError(
+            f"unsupported compound or shell-special {key} assignment in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}; review manually",
+            config_valid=True,
+        )
+    if stripped.startswith('"'):
+        m = re.fullmatch(r'"([^"]*)"(?:\s+#.*)?', stripped)
         if not m:
-            raise UpgradeError(f"malformed {key} quoting in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+            raise UpgradeError(f"malformed or compound {key} assignment in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
         return m.group(1)
-    if raw_val.startswith("'"):
-        m = re.fullmatch(r"'([^']*)'(?:\s*(?:#.*)?)?", raw_val)
+    if stripped.startswith("'"):
+        m = re.fullmatch(r"'([^']*)'(?:\s+#.*)?", stripped)
         if not m:
-            raise UpgradeError(f"malformed {key} quoting in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+            raise UpgradeError(f"malformed or compound {key} assignment in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
         return m.group(1)
-    return re.sub(r"\s+#.*$", "", raw_val).strip()
+    unquoted = re.sub(r"(?:^|\s+)#.*$", "", stripped).strip()
+    if any(ch.isspace() or ch in UNQUOTED_PIN_METACHARS for ch in unquoted):
+        raise UpgradeError(
+            f"unsupported compound or shell-special {key} assignment in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}; review manually",
+            config_valid=True,
+        )
+    return unquoted
 
 
 def _parse_pin_assignment_key(raw_key: str) -> str:
