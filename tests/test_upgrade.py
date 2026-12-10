@@ -2336,6 +2336,15 @@ class UpgradeTests(unittest.TestCase):
                     "Custom checkout",
                 ),
                 (
+                    re.sub(
+                        r"(      - uses: actions/checkout@[^\n]+\n        with:\n          persist-credentials: false\n)(      - uses: actions/setup-python@[^\n]+\n        with:\n          python-version: \"3\.12\"\n)",
+                        r"\2\1",
+                        weekly_base,
+                        count=1,
+                    ),
+                    "step ordering",
+                ),
+                (
                     weekly_base.replace(
                         "  report:\n",
                         "  report:\n    environment: production\n",

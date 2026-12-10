@@ -1375,6 +1375,8 @@ def _find_workflow_structural_diffs(
 
                 ex_st_map = _index_steps(ej["steps"])
                 gen_st_map = _index_steps(gj["steps"])
+                if [k for k in ex_st_map if k in gen_st_map] != [k for k in gen_st_map if k in ex_st_map]:
+                    diffs.append(f"job '{jid}' step ordering")
                 for (sid, o), est in sorted(ex_st_map.items()):
                     gst = gen_st_map.get((sid, o))
                     if gst is None:
@@ -1423,6 +1425,12 @@ def _find_workflow_structural_diffs(
                 diffs.append(f"job '{jid}' if: condition" if jk == "if" else f"job '{jid}' {jk}")
     ex_ss = _extract_step_struct_stdlib(existing)
     gen_ss = _extract_step_struct_stdlib(rendered)
+    for jid in sorted(set(ex_js) & set(gen_js)):
+        ex_j_keys = [(sid, o) for (j, sid, o) in ex_ss if j == jid]
+        gen_j_keys = [(sid, o) for (j, sid, o) in gen_ss if j == jid]
+        ex_j_set, gen_j_set = set(ex_j_keys), set(gen_j_keys)
+        if [k for k in ex_j_keys if k in gen_j_set] != [k for k in gen_j_keys if k in ex_j_set]:
+            diffs.append(f"job '{jid}' step ordering")
     for (jid, sid, o), esm in sorted(ex_ss.items()):
         gsm = gen_ss.get((jid, sid, o))
         if gsm is None:
