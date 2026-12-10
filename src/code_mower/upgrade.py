@@ -38,6 +38,7 @@ STEPS_KEY_RE = re.compile(r"""^(?:steps|"steps"|'steps')\s*:\s*(?:#.*)?$""")
 STANDALONE_REPO_URL_KEY = "CODE_MOWER_STANDALONE_REPO_URL"
 STANDALONE_REF_KEY = cm_migration.STANDALONE_PIN_REF_KEY
 STANDALONE_EXTRA_KEY_RE = re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]+$")
+PIN_ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 EXPORT_KEY_PREFIX_RE = re.compile(r"^export[ \t]+([A-Za-z_][A-Za-z0-9_]*)$")
 STANDALONE_UNSAFE_VAL_CHARS = frozenset({'"', "'", "`", "$", "\\", ";", "|", "&"})
 APP_TOKEN_MARKERS = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
@@ -468,7 +469,7 @@ def _parse_exported_pin_keys(pin_text: str) -> set[str]:
                 exported.add(m.group(1))
         elif stripped.startswith(("export ", "export\t")):
             for tok in stripped.split()[1:]:
-                if STANDALONE_EXTRA_KEY_RE.fullmatch(tok) or tok in {STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY}:
+                if PIN_ENV_KEY_RE.fullmatch(tok):
                     exported.add(tok)
     return exported
 
@@ -523,8 +524,23 @@ def _parse_standalone_extra_settings(pin_text: str) -> list[tuple[str, str]]:
         if not stripped or stripped.startswith("#"):
             continue
         key, sep, raw_val = stripped.partition("=")
+        if not sep:
+            no_comment = re.sub(r"\s+#.*$", "", stripped).strip()
+            if no_comment.startswith(("export ", "export\t")):
+                toks = no_comment.split()[1:]
+                if toks and all(PIN_ENV_KEY_RE.fullmatch(tok) for tok in toks):
+                    continue
+            raise UpgradeError(
+                f"unsupported shell statement in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}; review manually",
+                config_valid=True,
+            )
         k = _parse_pin_assignment_key(key)
-        if not sep or k in {STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY} or not STANDALONE_EXTRA_KEY_RE.fullmatch(k):
+        if not PIN_ENV_KEY_RE.fullmatch(k):
+            raise UpgradeError(
+                f"unsupported shell assignment in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}; review manually",
+                config_valid=True,
+            )
+        if k in {STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY}:
             continue
         val = _parse_env_value(raw_val, k)
         if not val or val == STANDALONE_REPO_URL_PLACEHOLDER or cm_migration._is_standalone_pin_placeholder(val):
@@ -1866,7 +1882,7 @@ def run_upgrade(
                         rendered += "\n"
                     rendered += f'{extra_k}="{extra_v}"\n'
                 rendered_keys.add(extra_k)
-            for exp_k in sorted(exported_keys & rendered_keys):
+            for exp_k in sorted(exported_keys):
                 if rendered and not rendered.endswith("\n"):
                     rendered += "\n"
                 rendered += f"export {exp_k}\n"

@@ -1002,14 +1002,16 @@ class UpgradeTests(unittest.TestCase):
                         upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             wf_a.write_text(wf_a_clean, encoding="utf-8")
 
-            # Shell `export KEY=value` syntax in tools/code_mower_standalone_pin.env emits plain
-            # `KEY="value"` assignments (compatible with migration.py / sed readers) PLUS separate
-            # `export KEY` lines for child-process inheritance.
+            # Shell `export KEY=value` syntax and non-STANDALONE_* settings (e.g.
+            # CODE_MOWER_BOOTSTRAP_PYTHON) in tools/code_mower_standalone_pin.env emit plain
+            # `KEY="value"` assignments PLUS separate `export KEY` lines; arbitrary shell statements
+            # (like `source ./other.env`) fail closed.
             pin_file.write_text(
                 'export CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/example/code-mower.git"\n'
                 'export CODE_MOWER_STANDALONE_REF="v1.7.5"\n'
                 'export CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"\n'
                 'export CODE_MOWER_STANDALONE_VENV="/opt/custom-venv"\n'
+                'export CODE_MOWER_BOOTSTRAP_PYTHON="/opt/py312/bin/python3"\n'
                 'CODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS="60"\n',
                 encoding="utf-8",
             )
@@ -1022,11 +1024,21 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(upgrade.cm_migration._parse_standalone_pin_ref(exp_pin_text), "v1.7.5")
             self.assertIn('\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"\n', exp_pin_text)
             self.assertIn('\nCODE_MOWER_STANDALONE_VENV="/opt/custom-venv"\n', exp_pin_text)
+            self.assertIn('\nCODE_MOWER_BOOTSTRAP_PYTHON="/opt/py312/bin/python3"\n', exp_pin_text)
+            self.assertIn("\nexport CODE_MOWER_BOOTSTRAP_PYTHON\n", exp_pin_text)
             self.assertIn("\nexport CODE_MOWER_STANDALONE_VENV\n", exp_pin_text)
             self.assertIn("\nexport CODE_MOWER_STANDALONE_REF\n", exp_pin_text)
             self.assertNotIn("export CODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS", exp_pin_text)
             exp_chk, exp_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((exp_chk_c, exp_chk["summary"]["updated"]), (0, 0))
+            for bad_stmt in (
+                'CODE_MOWER_STANDALONE_REF="v1.7.5"\nsource ./other.env\n',
+                'CODE_MOWER_STANDALONE_REF="v1.7.5"\nif [ -n "$FOO" ]; then echo hi; fi\n',
+            ):
+                pin_file.write_text(bad_stmt, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=bad_stmt) as stmt_ctx:
+                    upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn("unsupported shell", str(stmt_ctx.exception))
             pin_file.write_text(
                 'export CODE_MOWER_STANDALONE_REF="v1.7.5"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n',
                 encoding="utf-8",
