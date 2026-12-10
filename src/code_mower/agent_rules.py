@@ -83,6 +83,14 @@ _ALLOWED_THIN_WITH_KEYS = frozenset(
         "audit_bot_authors_json",
     }
 )
+_ALLOWED_STANDALONE_TOP_KEYS = frozenset({"name", "on", True, "permissions", "env", "jobs"})
+_ALLOWED_THIN_TOP_KEYS = frozenset({"name", "on", True, "permissions", "jobs"})
+_ALLOWED_STANDALONE_JOB_KEYS = frozenset(
+    {"name", "if", "runs-on", "timeout-minutes", "permissions", "concurrency", "env", "steps"}
+)
+_ALLOWED_THIN_JOB_KEYS = frozenset({"name", "if", "uses", "with", "secrets", "permissions"})
+_ALLOWED_STANDALONE_STEP_KEYS = frozenset({"name", "id", "if", "uses", "with", "env", "run", "continue-on-error"})
+_STD_CHECKOUT_REF_EXPR = "${{ github.event.repository.default_branch }}"
 ALLOWED_AUTHOR_INPUT_KEYS: tuple[str, ...] = (
     "claude_audit_bot_authors",
     "codex_audit_bot_authors",
@@ -626,6 +634,16 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             raise ValueError(
                 f"existing thin gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"
             )
+        extra_top = set(parsed) - _ALLOWED_THIN_TOP_KEYS
+        if extra_top:
+            raise ValueError(
+                f"existing thin gate workflow defines unsupported top-level keys ({', '.join(sorted(map(str, extra_top)))}); reconcile manually"
+            )
+        extra_job = set(job) - _ALLOWED_THIN_JOB_KEYS
+        if extra_job:
+            raise ValueError(
+                f"existing thin gate job defines unsupported keys ({', '.join(sorted(map(str, extra_job)))}); reconcile manually"
+            )
         reusable_ref = validate_reusable_ref(stripped_uses[len(prefix) :].strip())
         raw_with = job.get("with")
         if raw_with is not None and not isinstance(raw_with, Mapping):
@@ -1064,6 +1082,76 @@ def _is_standard_standalone_step_if(step: Mapping[str, Any]) -> bool:
     return False
 
 
+def _validate_standalone_action_step_with(step: Mapping[str, Any]) -> None:
+    uses = str(step.get("uses") or "").strip()
+    raw_with = step.get("with")
+    if raw_with is None:
+        return
+    if not isinstance(raw_with, Mapping):
+        raise ValueError(f"existing standalone gate step ({uses!r}) has invalid with: mapping; reconcile manually")
+    if uses.startswith("actions/checkout@"):
+        extra = set(raw_with) - {"ref", "persist-credentials"}
+        if extra:
+            raise ValueError(
+                f"existing standalone gate checkout step defines custom inputs ({', '.join(sorted(map(str, extra)))}); reconcile manually"
+            )
+        if "ref" in raw_with:
+            raw_ref = raw_with["ref"]
+            if not isinstance(raw_ref, str) or " ".join(raw_ref.split()) != _STD_CHECKOUT_REF_EXPR:
+                raise ValueError(
+                    f"existing standalone gate checkout step customizes ref ({raw_ref!r}); reconcile manually"
+                )
+        if "persist-credentials" in raw_with and raw_with["persist-credentials"] is not False:
+            raise ValueError(
+                "existing standalone gate checkout step customizes persist-credentials; reconcile manually"
+            )
+    elif uses.startswith("actions/setup-python@"):
+        extra = set(raw_with) - {"python-version"}
+        if extra:
+            raise ValueError(
+                f"existing standalone gate setup-python step defines custom inputs ({', '.join(sorted(map(str, extra)))}); reconcile manually"
+            )
+        if "python-version" in raw_with and str(raw_with["python-version"]).strip() != "3.12":
+            raise ValueError(
+                f"existing standalone gate setup-python step customizes python-version ({raw_with['python-version']!r}); reconcile manually"
+            )
+
+
+def _validate_standalone_job_shape(parsed: Mapping[str, Any], job: Mapping[str, Any]) -> None:
+    extra_top = set(parsed) - _ALLOWED_STANDALONE_TOP_KEYS
+    if extra_top:
+        raise ValueError(
+            f"existing standalone gate defines unsupported top-level keys ({', '.join(sorted(map(str, extra_top)))}); reconcile manually"
+        )
+    extra_job = set(job) - _ALLOWED_STANDALONE_JOB_KEYS
+    if extra_job:
+        raise ValueError(
+            f"existing standalone gate job defines unsupported keys ({', '.join(sorted(map(str, extra_job)))}); reconcile manually"
+        )
+    if "runs-on" in job and job["runs-on"] != "ubuntu-latest":
+        raise ValueError(
+            f"existing standalone gate job customizes runs-on ({job['runs-on']!r}); reconcile manually"
+        )
+    if "timeout-minutes" in job:
+        tm = job["timeout-minutes"]
+        if type(tm) is not int or tm != 5:
+            raise ValueError(
+                f"existing standalone gate job customizes timeout-minutes ({tm!r}); reconcile manually"
+            )
+    if "concurrency" in job:
+        conc = job["concurrency"]
+        if (
+            not isinstance(conc, Mapping)
+            or set(conc) - {"group", "cancel-in-progress"}
+            or not isinstance(conc.get("group"), str)
+            or not conc["group"].strip().startswith("code-mower-gate-")
+            or conc.get("cancel-in-progress") is not False
+        ):
+            raise ValueError(
+                "existing standalone gate job defines custom concurrency settings; reconcile manually"
+            )
+
+
 def _validate_standalone_app_token_with(with_map: Mapping[str, Any]) -> None:
     extra_keys = set(with_map) - {"app-id", "private-key", *_STANDARD_APP_TOKEN_PERMISSIONS}
     if extra_keys:
@@ -1128,6 +1216,7 @@ def existing_gate_secret_mappings(
         if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
             continue
         active_job_list.append(job)
+        _validate_standalone_job_shape(parsed, job)
         if not _is_standard_gate_job_if(job.get("if")):
             raise ValueError(
                 "existing standalone gate job uses a custom if: condition that cannot be preserved in a thin caller; reconcile manually"
@@ -1164,11 +1253,29 @@ def existing_gate_secret_mappings(
                 raise ValueError(
                     f"existing standalone gate contains custom step ({step_label!r}) that cannot be preserved in a thin caller; reconcile manually"
                 )
+            extra_step_keys = set(step) - _ALLOWED_STANDALONE_STEP_KEYS
+            if extra_step_keys:
+                step_label = str(step.get("name") or step.get("uses") or step.get("id") or "gate step")
+                raise ValueError(
+                    f"existing standalone gate step ({step_label!r}) defines unsupported keys ({', '.join(sorted(map(str, extra_step_keys)))}); reconcile manually"
+                )
+            if "continue-on-error" in step:
+                if _is_standalone_app_token_step(step):
+                    if step["continue-on-error"] is not True:
+                        raise ValueError(
+                            "existing standalone gate App-token step customizes continue-on-error; reconcile manually"
+                        )
+                elif step["continue-on-error"] is not False:
+                    step_label = str(step.get("name") or step.get("uses") or step.get("id") or "gate step")
+                    raise ValueError(
+                        f"existing standalone gate step ({step_label!r}) sets continue-on-error; reconcile manually"
+                    )
             if not _is_standard_standalone_step_if(step):
                 step_label = str(step.get("name") or step.get("uses") or step.get("id") or "gate step")
                 raise ValueError(
                     f"existing standalone gate step ({step_label!r}) uses a custom if: condition that cannot be preserved in a thin caller; reconcile manually"
                 )
+            _validate_standalone_action_step_with(step)
             if _is_standalone_app_token_step(step):
                 with_map = step["with"]
                 _validate_standalone_app_token_with(with_map)

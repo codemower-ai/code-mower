@@ -805,6 +805,23 @@ class AgentRulesTests(unittest.TestCase):
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Checkout\n        if: github.ref == 'refs/heads/main'\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
                 "      - run: echo code-mower/gate\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n      - run: echo code-mower/gate\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: self-hosted\n    steps:\n      - run: echo code-mower/gate\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n    steps:\n      - run: echo code-mower/gate\n",
+                "name: Code Mower gate\ndefaults:\n  run:\n    shell: bash\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - working-directory: sub\n        run: echo code-mower/gate\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          path: custom-dir\n"
+                "      - run: echo code-mower/gate\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          ref: custom-branch\n"
+                "      - run: echo code-mower/gate\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          persist-credentials: true\n"
+                "      - run: echo code-mower/gate\n",
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n        with:\n          python-version: '3.12'\n          cache: pip\n"
+                "      - run: echo code-mower/gate\n",
             ):
                 (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_std_extra, encoding="utf-8")
                 with self.subTest(bad_std_extra=bad_std_extra[:70]), self.assertRaises(ConfigError):
@@ -999,6 +1016,8 @@ class AgentRulesTests(unittest.TestCase):
                 'name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      pr_number: "999"\n',
                 'name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      head_sha: "${{ github.sha }}"\n',
                 'name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      config_path: "custom/code-mower.yml"\n',
+                "name: Gate\njobs:\n  gate:\n    environment: production\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
+                "name: Gate\ndefaults:\n  run:\n    shell: bash\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
             ):
                 (retired_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_reusable_yaml, encoding="utf-8")
                 with self.subTest(bad_reusable_yaml=bad_reusable_yaml.strip()), self.assertRaises(ConfigError):
