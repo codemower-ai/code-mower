@@ -4004,6 +4004,10 @@ def run_upgrade(
     init_mod = cm_migration._load_init_module()
     profile_id = _resolve_profile(repo_root, loaded_cfg, profile)
     builder_lanes = _detect_builders(repo_root, loaded_cfg, builders, init_mod)
+    owner_cfg = loaded_cfg.get("owner_surface")
+    builders_explicit = builders is not None or (
+        isinstance(owner_cfg, Mapping) and "lane_runner_builders" in owner_cfg
+    )
     portable_config_path = config_rel or init_mod.ADOPTION_CONFIG_PATH
     try:
         plan = init_mod.render_init_plan(
@@ -4126,7 +4130,7 @@ def run_upgrade(
                     source_root=source_root,
                     pkg_root=pkg_root,
                     replace_workflows=replace_workflows,
-                    builders_explicit=builders is not None,
+                    builders_explicit=builders_explicit,
                     default_env_vals=default_env_vals,
                     default_crons=default_crons,
                     migrated_pin_vals=migrated_pin_vals,
@@ -4149,7 +4153,7 @@ def run_upgrade(
                     pkg_root=pkg_root,
                     baselines=workflow_baselines,
                     replace_workflows=replace_workflows,
-                    builders_explicit=builders is not None,
+                    builders_explicit=builders_explicit,
                     default_env_vals=default_env_vals,
                     default_crons=default_crons,
                     migrated_pin_vals=migrated_pin_vals,
@@ -4170,7 +4174,7 @@ def run_upgrade(
                     pkg_root=pkg_root,
                     baselines=workflow_baselines,
                     replace_workflows=False,
-                    builders_explicit=builders is not None,
+                    builders_explicit=builders_explicit,
                     default_env_vals=default_env_vals,
                     default_crons=default_crons,
                     migrated_pin_vals=migrated_pin_vals,

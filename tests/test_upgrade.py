@@ -3328,6 +3328,102 @@ class UpgradeTests(unittest.TestCase):
                     self.assertEqual(rep_env_code, 0, env_key)
                     self.assertEqual(weekly_path.read_text(encoding="utf-8"), orig_weekly, env_key)
 
+    def test_upgrade_honors_configured_lane_runner_builders_changes_without_cli_flag(self) -> None:
+        for mode_label, extra_ctx in (
+            ("pyyaml", None),
+            ("stdlib_no_yaml", patch.dict(sys.modules, {"yaml": None})),
+        ):
+            with self.subTest(mode=mode_label), tempfile.TemporaryDirectory() as tmp:
+                cfg = config.load_config(EXAMPLE_CONFIG)
+                cfg.setdefault("owner_surface", {})["lane_runner_builders"] = ["claude"]
+                repo = _make_repo(Path(tmp), f"cfg_builders_{mode_label}", builders=("claude",), cfg_override=cfg)
+                cfg_path = repo / "code-mower.yml"
+                dispatch_path = repo / ".github/workflows/dispatch-lanes.yml"
+                runner_path = repo / ".github/workflows/lane-mac-runner.yml"
+                readme_path = repo / "docs/lanes/README.md"
+                found_b, parsed_b = upgrade._extract_workflow_env_json(
+                    dispatch_path.read_text(encoding="utf-8"), "CODE_MOWER_BUILDER_LANES_JSON"
+                )
+                self.assertTrue(found_b)
+                self.assertEqual([item["lane"] for item in parsed_b], ["claude"])
+
+                # Expanding owner_surface.lane_runner_builders in code-mower.yml (without passing
+                # --builders) reconciles CODE_MOWER_BUILDER_LANES_JSON, dispatch inputs/matrix,
+                # and docs/lanes/README.md cleanly.
+                cfg["owner_surface"]["lane_runner_builders"] = ["claude", "codex"]
+                cfg_path.write_text(_render_provider_catalog(cfg), encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        add_res, add_code = upgrade.run_upgrade(
+                            repo=repo,
+                            profile="recommended",
+                            replace_wrappers=True,
+                            no_actionlint=True,
+                        )
+                else:
+                    add_res, add_code = upgrade.run_upgrade(
+                        repo=repo,
+                        profile="recommended",
+                        replace_wrappers=True,
+                        no_actionlint=True,
+                    )
+                self.assertEqual((add_code, add_res["builders"]), (0, ["claude", "codex"]))
+                found_add, parsed_add = upgrade._extract_workflow_env_json(
+                    dispatch_path.read_text(encoding="utf-8"), "CODE_MOWER_BUILDER_LANES_JSON"
+                )
+                self.assertTrue(found_add)
+                self.assertEqual([item["lane"] for item in parsed_add], ["claude", "codex"])
+                runner_after_add = runner_path.read_text(encoding="utf-8")
+                self.assertIn("Lane to run (claude, codex or all)", runner_after_add)
+                self.assertIn('lane: ["claude", "codex"]', runner_after_add)
+                self.assertIn("`lanes/codex.md`", readme_path.read_text(encoding="utf-8"))
+
+                # Narrowing owner_surface.lane_runner_builders back to ["claude"] (without
+                # --builders) also reconciles cleanly.
+                cfg["owner_surface"]["lane_runner_builders"] = ["claude"]
+                cfg_path.write_text(_render_provider_catalog(cfg), encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        rm_res, rm_code = upgrade.run_upgrade(
+                            repo=repo,
+                            profile="recommended",
+                            replace_wrappers=True,
+                            no_actionlint=True,
+                        )
+                else:
+                    rm_res, rm_code = upgrade.run_upgrade(
+                        repo=repo,
+                        profile="recommended",
+                        replace_wrappers=True,
+                        no_actionlint=True,
+                    )
+                self.assertEqual((rm_code, rm_res["builders"]), (0, ["claude"]))
+                found_rm, parsed_rm = upgrade._extract_workflow_env_json(
+                    dispatch_path.read_text(encoding="utf-8"), "CODE_MOWER_BUILDER_LANES_JSON"
+                )
+                self.assertTrue(found_rm)
+                self.assertEqual([item["lane"] for item in parsed_rm], ["claude"])
+                runner_after_rm = runner_path.read_text(encoding="utf-8")
+                self.assertIn("Lane to run (claude or all)", runner_after_rm)
+                self.assertIn('lane: ["claude"]', runner_after_rm)
+                self.assertNotIn("`lanes/codex.md`", readme_path.read_text(encoding="utf-8"))
+
+                # Non-builder customizations in dispatch-lanes.yml STILL fail closed even when
+                # owner_surface.lane_runner_builders is configured.
+                custom_dispatch = dispatch_path.read_text(encoding="utf-8").replace(
+                    "      CODE_MOWER_BUILDER_LANES_JSON:",
+                    '      CUSTOM_NON_BUILDER_ENV: "keep"\n      CODE_MOWER_BUILDER_LANES_JSON:',
+                    1,
+                )
+                dispatch_path.write_text(custom_dispatch, encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx, self.assertRaises(upgrade.UpgradeError) as nb_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    with self.assertRaises(upgrade.UpgradeError) as nb_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn("CUSTOM_NON_BUILDER_ENV", str(nb_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
