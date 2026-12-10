@@ -10,10 +10,17 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
-from code_mower import agent_rules, cli as code_mower_cli, init as code_mower_init, migration as code_mower_migration
+from code_mower import (
+    agent_rules,
+    cli as code_mower_cli,
+    init as code_mower_init,
+    migration as code_mower_migration,
+    participants as code_mower_participants,
+)
 from code_mower.config import ConfigError, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -206,6 +213,41 @@ class AgentRulesTests(unittest.TestCase):
             self.assertIn("use_github_app_token: false", override_gate)
             self.assertNotIn("CODE_MOWER_APP_ID", override_gate)
             self.assertNotIn("CODE_MOWER_APP_ID", (override_dir / "required-secrets.txt").read_text(encoding="utf-8"))
+
+            # --easy preserves detected lane_profile on upgrades; fresh install falls back to recommended
+            self.assertEqual(code_mower_init._resolve_effective_profile_id(cfg, "recommended", {"lane_profile": "deep_review"}), "recommended")
+            self.assertEqual(code_mower_init._resolve_effective_profile_id(cfg, None, {"lane_profile": "deep_review"}), "deep_review")
+            self.assertEqual(code_mower_init._resolve_effective_profile_id(cfg, None, {"lane_profile": "unknown"}), "recommended")
+            easy_buf, fresh_buf, interactive_buf = io.StringIO(), io.StringIO(), io.StringIO()
+            fresh_dir = Path(tmp) / "fresh"
+            fresh_dir.mkdir()
+            seen_picker_profiles: list[str] = []
+            orig_picker_init = code_mower_participants.picker_initial_participants
+
+            def _capture_picker(config_arg, *, profile: str = "recommended"):
+                seen_picker_profiles.append(profile)
+                return orig_picker_init(config_arg, profile=profile)
+
+            try:
+                os.chdir(repo)
+                with contextlib.redirect_stdout(easy_buf):
+                    easy_rc = code_mower_cli.main(["init", "--easy", "--json"])
+                with (
+                    mock.patch.object(code_mower_participants, "picker_initial_participants", side_effect=_capture_picker),
+                    mock.patch.object(code_mower_participants, "pick_participants", side_effect=lambda initial: tuple(initial)),
+                    contextlib.redirect_stdout(interactive_buf),
+                ):
+                    interactive_rc = code_mower_cli.main(["init", "code-mower.yml", "--interactive", "--json"])
+                os.chdir(fresh_dir)
+                with contextlib.redirect_stdout(fresh_buf):
+                    fresh_rc = code_mower_cli.main(["init", "--easy", "--json"])
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual((easy_rc, interactive_rc, fresh_rc), (0, 0, 0))
+            self.assertEqual(json.loads(easy_buf.getvalue())["profile"]["id"], "deep_review")
+            self.assertEqual(json.loads(fresh_buf.getvalue())["profile"]["id"], "recommended")
+            self.assertEqual(seen_picker_profiles, ["deep_review"])
+            self.assertEqual(json.loads(interactive_buf.getvalue())["profile"]["id"], "deep_review")
 
     def test_reusable_gate_workflow_schema_actionlint_and_runtime_behaviors(self) -> None:
         text = REUSABLE_WORKFLOW_PATH.read_text(encoding="utf-8")

@@ -2793,6 +2793,24 @@ def _detect_existing_reusable_gate(repo_root: str | Path | None) -> dict[str, An
         return None
 
 
+def _resolve_effective_profile_id(
+    config: Mapping[str, Any],
+    profile_id: str | None,
+    detected_gate: Mapping[str, Any] | None,
+) -> str:
+    if profile_id is not None:
+        return profile_id
+    detected_profile = detected_gate.get("lane_profile") if detected_gate is not None else None
+    raw_profiles = config.get("profiles")
+    if (
+        isinstance(detected_profile, str)
+        and isinstance(raw_profiles, Mapping)
+        and detected_profile in raw_profiles
+    ):
+        return detected_profile
+    return "recommended"
+
+
 def render_init_plan(
     config: Mapping[str, Any],
     profile_id: str | None = None,
@@ -2816,16 +2834,7 @@ def render_init_plan(
     use_github_app_token: bool | None = None,
 ) -> RenderedPlan:
     detected_gate = _detect_existing_reusable_gate(repo_root)
-    if profile_id is None:
-        detected_profile = detected_gate.get("lane_profile") if detected_gate is not None else None
-        raw_profiles = config.get("profiles")
-        profile_id = (
-            detected_profile
-            if isinstance(detected_profile, str)
-            and isinstance(raw_profiles, Mapping)
-            and detected_profile in raw_profiles
-            else "recommended"
-        )
+    profile_id = _resolve_effective_profile_id(config, profile_id, detected_gate)
     if use_github_app_token is True and reusable_gate_ref is None and detected_gate is None:
         raise ConfigError("--use-github-app-token requires --reusable-gate-ref")
     if reusable_gate_ref is not None:
@@ -3871,7 +3880,6 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.easy:
-        args.profile = "recommended"
         if not args.dry_run and not args.apply:
             args.dry_run = True
     if args.packaged_starter and explicit_config:
@@ -3941,10 +3949,15 @@ def main(argv: list[str] | None = None) -> int:
             code_mower_participants.selected_transports(tuple(args.participants.split(",")))
             if args.participants is not None else {}
         )
+        effective_profile = _resolve_effective_profile_id(
+            config,
+            args.profile,
+            _detect_existing_reusable_gate(Path.cwd()),
+        )
         if args.interactive:
             selected_participants = code_mower_participants.pick_participants(
                 selected_participants or code_mower_participants.picker_initial_participants(
-                    config, profile=args.profile or "recommended",
+                    config, profile=effective_profile,
                 ),
             )
         if selected_participants is not None:
@@ -3958,7 +3971,7 @@ def main(argv: list[str] | None = None) -> int:
         tracker_choice = "jira_cloud" if args.jira else args.tracker
         plan = render_init_plan(
             config,
-            profile_id=args.profile,
+            profile_id=effective_profile,
             config_path=rendered_config_path,
             add_repositories=added_repos,
             builders=builder_lanes,
