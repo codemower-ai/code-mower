@@ -291,6 +291,29 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(wf_call["inputs"][key]["type"], "string")
         for sec in ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "CODE_MOWER_GATE_AUTOMERGE_TOKEN", "DISPATCH_TOKEN"):
             self.assertIn(sec, wf_call["secrets"])
+        # Concurrency separates synchronize events from labeled/unlabeled events on the same PR head
+        conc_group = parsed["jobs"]["gate"]["concurrency"]["group"]
+        self.assertIn("github.event.action == 'synchronize'", conc_group)
+        self.assertIn("sync-{0}-{1}", conc_group)
+        # Optional GitHub App token step checks secrets non-fatally and falls back to github.token
+        gate_steps = parsed["jobs"]["gate"]["steps"]
+        app_check = next(s for s in gate_steps if s.get("id") == "app-token-check")
+        app_mint = next(s for s in gate_steps if s.get("id") == "app-token")
+        self.assertEqual(app_check["if"], "inputs.use_github_app_token")
+        self.assertEqual(app_mint["if"], "steps.app-token-check.outputs.enabled == 'true'")
+        self.assertTrue(app_mint.get("continue-on-error"))
+        self.assertEqual(gate_steps[-1]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
+        with tempfile.TemporaryDirectory() as app_tmp:
+            out_file = Path(app_tmp) / "github_output.txt"
+            for has_id, has_key, expect_enabled in (("true", "true", "true"), ("false", "false", "false"), ("true", "false", "false")):
+                out_file.write_text("", encoding="utf-8")
+                chk = subprocess.run(
+                    ["bash", "-c", app_check["run"]],
+                    env={**os.environ, "HAS_APP_ID": has_id, "HAS_APP_PRIVATE_KEY": has_key, "GITHUB_OUTPUT": str(out_file)},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(chk.returncode, 0, msg=(has_id, has_key))
+                self.assertEqual(out_file.read_text(encoding="utf-8").strip(), f"enabled={expect_enabled}")
 
         validate_step = parsed["jobs"]["gate"]["steps"][0]["run"]
         for ref, expect_rc in (("v1.8.0", 0), (VALID_SHA, 0), ("main", 1), ("v1.8.0\nevil", 1)):
