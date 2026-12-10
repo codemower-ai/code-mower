@@ -821,14 +821,48 @@ class AgentRulesTests(unittest.TestCase):
             wf_run_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.1")
             wf_run_bump_gate = next(e for e in wf_run_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertIn('workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]', wf_run_bump_gate["rendered_text"])
-            # Custom workflow_run filters (branches) or non-completed types fail closed
+            # Custom on: triggers/filters (pull_request, pull_request_target branches/types, issue_comment types, workflow_dispatch inputs, workflow_run) fail closed
             for bad_wr_yaml in (
                 'name: Gate\non:\n  workflow_run:\n    workflows: ["Code Mower Local CLI Audits"]\n    types: [completed]\n    branches: [main]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
                 'name: Gate\non:\n  workflow_run:\n    workflows: ["Code Mower Local CLI Audits"]\n    types: [requested, completed]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n    branches: [main]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  pull_request_target:\n    types: [opened, synchronize]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  pull_request:\n    types: [opened]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  issue_comment:\n    types: [created]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      custom_arg:\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non: pull_request\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n    branches: [release/*]\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n',
             ):
                 (wf_run_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_wr_yaml, encoding="utf-8")
-                with self.assertRaises(ConfigError):
+                with self.subTest(bad_wr_yaml=bad_wr_yaml[:60]), self.assertRaises(ConfigError):
                     code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.0")
+            # Standalone gate with both custom Claude AND extra lane override retains ALL discovered overrides even if Claude is omitted from author_env_vars
+            mixed_custom_dir = td / "mixed-custom-authors-standalone"
+            (mixed_custom_dir / ".github/workflows").mkdir(parents=True)
+            (mixed_custom_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Evaluate gate\n        env:\n"
+                "          CLAUDE_AUDIT_BOT_AUTHORS: my-custom-claude\n"
+                "          GEMINI_AUDIT_BOT_AUTHORS: my-gemini-bot\n"
+                "        run: echo code-mower/gate\n",
+                encoding="utf-8",
+            )
+            mixed_authors = agent_rules.existing_gate_author_inputs(
+                mixed_custom_dir, author_env_vars=("CODEX_BOT_AUTHORS",)
+            )
+            self.assertIsNotNone(mixed_authors)
+            assert mixed_authors is not None
+            self.assertIn("CODEX_BOT_AUTHORS", mixed_authors["audit_bot_authors_json"])
+            self.assertIn("CLAUDE_AUDIT_BOT_AUTHORS", mixed_authors["audit_bot_authors_json"])
+            self.assertIn("toJSON('my-custom-claude')", mixed_authors["audit_bot_authors_json"])
+            self.assertIn("GEMINI_AUDIT_BOT_AUTHORS", mixed_authors["audit_bot_authors_json"])
+            self.assertIn("toJSON('my-gemini-bot')", mixed_authors["audit_bot_authors_json"])
+            # --easy help text accurately documents preserving detected thin-caller or explicit profile
+            help_buf = io.StringIO()
+            with contextlib.redirect_stdout(help_buf), self.assertRaises(SystemExit) as help_exit:
+                code_mower_init.main(["--help"])
+            self.assertEqual(help_exit.exception.code, 0)
+            self.assertIn("preserving an explicit --profile or detected thin-caller profile", " ".join(help_buf.getvalue().split()))
             # Switching profiles on a custom audit_bot_authors_json missing newly selected lanes fails closed
             custom_json_dir = td / "custom-json-profile-switch"
             (custom_json_dir / ".github/workflows").mkdir(parents=True)

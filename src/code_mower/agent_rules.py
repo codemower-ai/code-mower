@@ -287,9 +287,74 @@ def _validate_workflow_run_workflows(workflows: Sequence[str]) -> tuple[str, ...
     return tuple(validated)
 
 
+_STANDARD_GATE_TRIGGER_EVENTS = frozenset(
+    {"pull_request_target", "issue_comment", "workflow_run", "workflow_dispatch"}
+)
+_STANDARD_PRT_TYPES = frozenset({"opened", "reopened", "synchronize", "labeled", "unlabeled", "ready_for_review"})
+_STANDARD_IC_TYPES = frozenset({"created", "edited", "deleted"})
+_STANDARD_WD_INPUTS = frozenset({"pr_number", "head_sha"})
+
+
+def _normalize_trigger_types(raw_types: Any) -> set[str] | None:
+    if isinstance(raw_types, str):
+        return {raw_types}
+    if isinstance(raw_types, list) and all(isinstance(item, str) for item in raw_types):
+        return set(raw_types)
+    return None
+
+
 def _extract_workflow_run_workflows(parsed: Mapping[str, Any]) -> tuple[str, ...] | None:
+    if "on" not in parsed and True not in parsed:
+        return None
     on_block = parsed.get("on") if "on" in parsed else parsed.get(True)
-    if not isinstance(on_block, Mapping) or "workflow_run" not in on_block:
+    if not isinstance(on_block, Mapping):
+        raise ValueError("existing gate workflow has unsupported on: trigger syntax; reconcile manually")
+    extra_events = set(on_block) - _STANDARD_GATE_TRIGGER_EVENTS
+    if extra_events:
+        raise ValueError(
+            f"existing gate workflow has custom trigger events ({', '.join(sorted(map(str, extra_events)))}); reconcile manually"
+        )
+    if "pull_request_target" in on_block:
+        prt = on_block["pull_request_target"]
+        if not isinstance(prt, Mapping):
+            raise ValueError("existing gate workflow has custom pull_request_target trigger; reconcile manually")
+        extra_prt = set(prt) - {"types"}
+        if extra_prt:
+            raise ValueError(
+                f"existing gate workflow has custom pull_request_target filters ({', '.join(sorted(map(str, extra_prt)))}); reconcile manually"
+            )
+        if _normalize_trigger_types(prt.get("types")) != _STANDARD_PRT_TYPES:
+            raise ValueError("existing gate workflow has custom pull_request_target.types; reconcile manually")
+    if "issue_comment" in on_block:
+        ic = on_block["issue_comment"]
+        if not isinstance(ic, Mapping):
+            raise ValueError("existing gate workflow has custom issue_comment trigger; reconcile manually")
+        extra_ic = set(ic) - {"types"}
+        if extra_ic:
+            raise ValueError(
+                f"existing gate workflow has custom issue_comment filters ({', '.join(sorted(map(str, extra_ic)))}); reconcile manually"
+            )
+        if _normalize_trigger_types(ic.get("types")) != _STANDARD_IC_TYPES:
+            raise ValueError("existing gate workflow has custom issue_comment.types; reconcile manually")
+    if "workflow_dispatch" in on_block:
+        wd = on_block["workflow_dispatch"]
+        if wd is not None:
+            if not isinstance(wd, Mapping):
+                raise ValueError("existing gate workflow has custom workflow_dispatch trigger; reconcile manually")
+            extra_wd = set(wd) - {"inputs"}
+            if extra_wd:
+                raise ValueError(
+                    f"existing gate workflow has custom workflow_dispatch keys ({', '.join(sorted(map(str, extra_wd)))}); reconcile manually"
+                )
+            if "inputs" in wd and wd["inputs"] is not None:
+                if not isinstance(wd["inputs"], Mapping):
+                    raise ValueError("existing gate workflow has custom workflow_dispatch.inputs; reconcile manually")
+                extra_inputs = set(wd["inputs"]) - _STANDARD_WD_INPUTS
+                if extra_inputs:
+                    raise ValueError(
+                        f"existing gate workflow has custom workflow_dispatch inputs ({', '.join(sorted(map(str, extra_inputs)))}); reconcile manually"
+                    )
+    if "workflow_run" not in on_block:
         return None
     wr = on_block["workflow_run"]
     if not isinstance(wr, Mapping):
@@ -927,7 +992,17 @@ def existing_gate_author_inputs(
             raise ValueError(
                 "conflicting AUDIT_BOT_AUTHORS_JSON and per-lane author overrides in standalone gate; reconcile manually"
             )
-        json_env_order = list(dict.fromkeys((*_validate_author_env_vars(author_env_vars), *extra_custom)))
+        if (
+            "CODEX_BOT_AUTHORS" in per_env_vals
+            and "CODEX_AUDIT_BOT_AUTHORS" in per_env_vals
+            and per_env_vals["CODEX_BOT_AUTHORS"] != per_env_vals["CODEX_AUDIT_BOT_AUTHORS"]
+        ):
+            raise ValueError("conflicting codex_audit_bot_authors bindings in standalone gate; reconcile manually")
+        if "CODEX_AUDIT_BOT_AUTHORS" in custom_envs and "CODEX_BOT_AUTHORS" not in custom_envs:
+            per_env_vals["CODEX_BOT_AUTHORS"] = per_env_vals["CODEX_AUDIT_BOT_AUTHORS"]
+            custom_envs.add("CODEX_BOT_AUTHORS")
+        all_custom_envs = sorted(k for k in custom_envs if k != "AUDIT_BOT_AUTHORS_JSON")
+        json_env_order = list(dict.fromkeys((*_validate_author_env_vars(author_env_vars), *all_custom_envs)))
         pairs = ",".join(f'"{name}":{{{idx}}}' for idx, name in enumerate(json_env_order))
         args = ", ".join(_format_authors_json_arg(name, per_env_vals.get(name)) for name in json_env_order)
         return {"audit_bot_authors_json": f"${{{{ format('{{{{{pairs}}}}}', {args}) }}}}"}

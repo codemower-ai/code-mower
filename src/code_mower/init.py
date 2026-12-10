@@ -3258,7 +3258,7 @@ def render_init_plan(
                 )
             if detected_gate is not None and detected_gate.get("invalid_workflow_run_workflows"):
                 raise ConfigError(
-                    "existing thin gate workflow has unsupported workflow_run.workflows; reconcile manually"
+                    "existing thin gate workflow has unsupported on: trigger configuration; reconcile manually"
                 )
             gate_author_vars = tuple(dict.fromkeys(
                 _authors_env_for_lane(lid, lane) for lid, lane in selected_lanes.items()
@@ -3834,8 +3834,9 @@ def main(argv: list[str] | None = None) -> int:
         "--easy",
         action="store_true",
         help=(
-            "safe first-run alias for --profile recommended --dry-run; combine "
-            "with --apply to write generated output instead"
+            "safe first-run and upgrade alias defaulting to --dry-run (uses --profile "
+            "recommended on fresh installs while preserving an explicit --profile or "
+            "detected thin-caller profile); combine with --apply to write generated output"
         ),
     )
     parser.add_argument(
