@@ -700,13 +700,16 @@ def _remote(
             history = lineage_history(page)
             history_validated = True
 
-            def commit_page(number, size, target=target):
-                nonlocal budget
-                if budget <= 0:
-                    raise ContractError("Global lineage retrieval budget exhausted")
-                budget -= 1
-                return gh_json_runner(["api", f"repos/{target.repo}/pulls/{target.pr_number}/commits?per_page={size}&page={number}"])
-            commit_messages = lineage_commit_messages(commit_page, expected_head_sha=target.head_sha)
+            if identity.enabled:
+                def commit_page(number, size, target=target):
+                    nonlocal budget
+                    if budget <= 0:
+                        raise ContractError("Global lineage retrieval budget exhausted")
+                    budget -= 1
+                    return gh_json_runner(["api", f"repos/{target.repo}/pulls/{target.pr_number}/commits?per_page={size}&page={number}"])
+                commit_messages = lineage_commit_messages(commit_page, expected_head_sha=target.head_sha)
+            else:
+                commit_messages = ()
 
             for comment in history.comments:
                 if (comment.account in authority.accounts

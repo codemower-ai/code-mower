@@ -1210,7 +1210,7 @@ class ConsumerTests(unittest.TestCase):
             if path == f"/repos/{REPO}":
                 return REPOSITORY
             if path.startswith(f"/repos/{REPO}/pulls/") and "/commits?" in path:
-                return []
+                return [{"sha": api.pr["head"]["sha"], "commit": {"message": "fixture"}}]
             raise AssertionError(path)
 
         return response

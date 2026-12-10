@@ -683,6 +683,8 @@ class CreationLauncherTests(unittest.TestCase):
               return_value=({}, POLICY, AUTHORITY)).start()
         patch("code_mower.lane_delivery.observed_creation_branch",
               return_value=(BRANCH, CREATED)).start()
+        patch("code_mower.provider_runners.lineage._git_commit_messages",
+              return_value=()).start()
         self.attribution = patch("code_mower.builder_runs.record_lineage_builder").start()
         # The discovered pull request is named on disk for real, because the
         # runner reads exactly those bytes to file the private record.
@@ -736,6 +738,20 @@ class CreationLauncherTests(unittest.TestCase):
         # the private record reaches the number a later round reads it under.
         self.assertEqual(self.named_creation(),
                          dict(schema="code_mower.lineageCreated.v1", repo=REPO, pr_number=PR))
+
+    def test_creation_with_conflicting_commit_trailer_fails_closed(self):
+        io = self.unused()
+        with patch("code_mower.provider_runners.lineage._git_commit_messages",
+                   return_value=("Work\n\nCODE_MOWER_BUILDER:codex",)):
+            observer, finish = lane_delivery._start_creation_round(
+                self.args(), io=io, runtime_observation=lambda: "ready")
+            observer.started(32, 32)
+            observer.finish(quiescent=True)
+            io.writer_created()
+            with self.assertRaises(ProducerRefusal):
+                finish(self.result())
+        self.assertNotIn("post", io.effects)
+        self.assertFalse(self.created_output.exists())
 
     def test_a_publication_that_posted_and_then_failed_still_names_the_creation(self):
         """The strandable case: the chain is public, the round's own output is not.

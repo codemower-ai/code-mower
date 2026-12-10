@@ -174,7 +174,7 @@ class RawFetchLabelConsumers(unittest.TestCase):
                 else:
                     payload = history
             elif url.path == f'/repos/{REPO}/pulls/42/commits':
-                payload = []
+                payload = [{'sha': HEAD, 'commit': {'message': 'fixture'}}]
             elif url.path.endswith('/reviews'):
                 if route == 'check-lookup-failed':
                     raise HTTPError(request.full_url, 502, 'fixture unavailable', {}, io.BytesIO(b'{}'))

@@ -129,10 +129,20 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
         pages = {1: [{"sha": HEAD, "commit": {"message": "Work\n\nCODE_MOWER_BUILDER:claude"}}]}
         self.assertEqual(lineage_commit_messages(lambda p, _s: pages.get(p, []), expected_count=1, expected_head_sha=HEAD),
                          ("Work\n\nCODE_MOWER_BUILDER:claude",))
-        for kwargs in ({"expected_count": 251}, {"expected_count": 2, "expected_head_sha": HEAD},
-                       {"expected_count": 1, "expected_head_sha": "c" * 40}):
+        for kwargs in (
+            {"expected_count": 251},
+            {"expected_count": 2, "expected_head_sha": HEAD},
+            {"expected_count": 1, "expected_head_sha": "c" * 40},
+        ):
             with self.assertRaises(ContractError):
                 lineage_commit_messages(lambda p, _s: pages.get(p, []), **kwargs)
+        for bad_page in (
+            [],
+            [{"commit": {"message": "missing sha"}}],
+            [{"sha": "not-a-sha", "commit": {"message": "bad sha"}}],
+        ):
+            with self.assertRaises(ContractError):
+                lineage_commit_messages(lambda p, _s, bp=bad_page: bp if p == 1 else [], expected_head_sha=HEAD)
 
         lanes = [{"id": lane, "author_lane": lane, "done": f"{lane}-audit-done",
                   "blocked": f"{lane}-audit-blocked", "bot_authors": f"{lane}-audit-bot"}
@@ -178,6 +188,70 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
                     out = {k: shlex.split(v)[0] for line in res.stdout.splitlines() if "=" in line for k, v in (line.split("=", 1),) if v}
                     self.assertEqual(out["gate_state"], expected_state, out)
                     self.assertIn(expected_text, out["gate_description"])
+
+                # When exclusion is disabled, >250 commits / missing COMMITS_FILE must not fail the gate.
+                disabled_pr = complete_pr(branch="iter/fix-1", labels=["codex-audit-done", "claude-audit-done"])
+                claude_pass = {"user": {"login": "claude-audit-bot"},
+                               "body": f"Head SHA: `{HEAD}`\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->"}
+                disabled_paths = []
+                for name, data in (("labels", disabled_pr["labels"]), ("comments", [[codex_pass, claude_pass]]),
+                                   ("events", []), ("pr", disabled_pr), ("runs", [])):
+                    p = tmp_path / f"disabled-{name}.json"
+                    p.write_text(json.dumps(data), encoding="utf-8")
+                    disabled_paths.append(str(p))
+                disabled_env = dict(base_env) | {
+                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": False}),
+                    "GITHUB_ACTIONS": "true",
+                }
+                for commits_payload in (
+                    {"code": "bounded_commit_messages", "message": "PR commit count invalid or exceeds bounded trailer limit"},
+                    None,
+                ):
+                    env = dict(disabled_env)
+                    if commits_payload is not None:
+                        cpath = tmp_path / "disabled-commits.json"
+                        cpath.write_text(json.dumps(commits_payload), encoding="utf-8")
+                        env["COMMITS_FILE"] = str(cpath)
+                    else:
+                        env.pop("COMMITS_FILE", None)
+                    res = subprocess.run([sys.executable, "-c", script, *disabled_paths], env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    out = {k: shlex.split(v)[0] for line in res.stdout.splitlines() if "=" in line for k, v in (line.split("=", 1),) if v}
+                    self.assertEqual(out["gate_state"], "success", out)
+
+    def test_disabled_exclusion_skips_commit_lookup_in_status_and_acquire(self) -> None:
+        from test_controller import _config
+
+        cfg = _config()
+        cfg["merge_authority_excludes_author"] = False
+        cfg["builder_identity"] = policy()["builder_identity"]
+        cfg["decisions"] = policy()["decisions"]
+
+        def gh_status(args):
+            if args[:2] == ["pr", "list"]:
+                return [{"number": 42, "headRefName": "iter/huge", "headRefOid": HEAD,
+                         "author": {"login": "human"}, "labels": [], "isDraft": False,
+                         "mergeStateStatus": "CLEAN", "statusCheckRollup": [{"context": "code-mower/gate", "state": "SUCCESS"}]}]
+            if args[:2] == ["run", "list"]:
+                return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                raise AssertionError("commits should not be fetched when exclusion is disabled")
+            return []
+
+        report = lane_status.collect_status(
+            repo=REPO, gh_json_runner=gh_status, lineage_config=cfg,
+            command_runner=lambda args: subprocess.CompletedProcess(args, 0, "", ""),
+        )
+        self.assertEqual(report["remote"]["pull_requests"][0]["lineage"]["status"], "ready")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            disabled_policy = policy() | {"merge_authority_excludes_author": False}
+            base = pinned_repo(repo, disabled_policy)
+            # Fabricated head SHA would fail git log if commit lookup ran, proving lookup is skipped.
+            _, decision = acquire(REPO, 42, complete_pr(branch="iter/huge", head="f" * 40, labels=[]),
+                                  checkout=repo, base_sha=base, fetch_comments=lambda: [])
+            self.assertEqual((decision.status, decision.contributors), ("ready", ()))
 
     def test_lane_status_and_lane_delivery_agree_with_gate_on_trailer_pr(self) -> None:
         import argparse

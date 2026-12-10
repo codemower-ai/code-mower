@@ -164,7 +164,7 @@ def lineage_commit_messages(fetch_page, *, expected_count=None, expected_head_sh
     if expected_count is not None:
         if type(expected_count) is not int or expected_count < 0 or expected_count > max_items:
             raise lineage_core.ContractError("PR commit count invalid or exceeds bounded trailer limit")
-        if expected_count == 0:
+        if expected_count == 0 and expected_head_sha is None:
             return ()
     if type(page_size) is not int or not 1 <= page_size <= 100 or type(max_pages) is not int or not 1 <= max_pages <= 3:
         raise lineage_core.ContractError("Invalid PR commits pagination budget")
@@ -177,10 +177,13 @@ def lineage_commit_messages(fetch_page, *, expected_count=None, expected_head_sh
             commit = item.get("commit") if isinstance(item, Mapping) else None
             if not isinstance(commit, Mapping) or not isinstance(commit.get("message"), str):
                 raise lineage_core.ContractError("GitHub PR commit message is unreadable")
-            if (sha := item.get("sha")) is not None:
-                if not isinstance(sha, str) or not sha.strip() or (sha_norm := sha.strip().lower()) in seen_shas:
-                    raise lineage_core.ContractError("GitHub PR commits invalid or changed during pagination")
-                seen_shas.add(sha_norm)
+            sha = item.get("sha")
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha.strip()):
+                raise lineage_core.ContractError("GitHub PR commit SHA is missing or invalid")
+            sha_norm = sha.strip().lower()
+            if sha_norm in seen_shas:
+                raise lineage_core.ContractError("GitHub PR commits changed during pagination")
+            seen_shas.add(sha_norm)
             messages.append(commit["message"])
             if len(messages) > max_items:
                 raise lineage_core.ContractError("PR commit count exceeds bounded trailer inspection limit")
@@ -190,8 +193,11 @@ def lineage_commit_messages(fetch_page, *, expected_count=None, expected_head_sh
             raise lineage_core.ContractError("PR commits pagination truncated")
     if expected_count is not None and len(messages) != expected_count:
         raise lineage_core.ContractError("Fetched PR commit count does not match PR metadata")
-    if expected_head_sha and seen_shas and expected_head_sha.strip().lower() not in seen_shas:
-        raise lineage_core.ContractError("Fetched PR commits do not contain current PR head")
+    if expected_head_sha is not None:
+        if not isinstance(expected_head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", expected_head_sha.strip()):
+            raise lineage_core.ContractError("Expected PR head SHA is invalid")
+        if expected_head_sha.strip().lower() not in seen_shas:
+            raise lineage_core.ContractError("Fetched PR commits do not contain current PR head")
     return tuple(messages)
 
 

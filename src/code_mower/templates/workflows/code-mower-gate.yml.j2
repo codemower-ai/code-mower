@@ -211,9 +211,9 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           python3 - "${pr_file}" "${commits_file}" <<'PY'
           import json, os, subprocess, sys
           try:
-              from tools.audit_labeler_lib import GITHUB_COMMENT_RESPONSE_BYTES, decode_github_response, lineage_commit_messages
+              from tools.audit_labeler_lib import GITHUB_COMMENT_RESPONSE_BYTES, decode_github_response, lineage_commit_messages, lineage_core
           except ImportError:  # pragma: no cover - package fallback
-              from code_mower.audit_labeler_lib import GITHUB_COMMENT_RESPONSE_BYTES, decode_github_response, lineage_commit_messages
+              from code_mower.audit_labeler_lib import GITHUB_COMMENT_RESPONSE_BYTES, decode_github_response, lineage_commit_messages, lineage_core
 
           def fetch(page, size):
               p = subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{os.environ['PR_NUMBER']}/commits?per_page={size}&page={page}"],
@@ -223,12 +223,16 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               return decode_github_response(p.stdout, maximum_bytes=GITHUB_COMMENT_RESPONSE_BYTES)
 
           try:
-              pr_data = json.load(open(sys.argv[1], encoding="utf-8"))
-              result = list(lineage_commit_messages(
-                  fetch,
-                  expected_count=pr_data.get("commits") if isinstance(pr_data, dict) else None,
-                  expected_head_sha=(str(((pr_data.get("head") or {}).get("sha")) or "") or None) if isinstance(pr_data, dict) else None,
-              ))
+              exclusion = lineage_core.Identity.from_text(os.environ["CODE_MOWER_AUTHOR_EXCLUSION_JSON"])
+              if not exclusion.enabled:
+                  result = []
+              else:
+                  pr_data = json.load(open(sys.argv[1], encoding="utf-8"))
+                  result = list(lineage_commit_messages(
+                      fetch,
+                      expected_count=pr_data.get("commits") if isinstance(pr_data, dict) else None,
+                      expected_head_sha=(str(((pr_data.get("head") or {}).get("sha")) or "") or None) if isinstance(pr_data, dict) else None,
+                  ))
           except Exception as exc:
               result = {"code": "bounded_commit_messages", "message": str(exc)}
           with open(sys.argv[2], "w", encoding="utf-8") as handle:
@@ -562,7 +566,9 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
 
           try:
               commits_file = os.environ.get("COMMITS_FILE", "")
-              if commits_file:
+              if not exclusion.enabled:
+                  commit_messages = ()
+              elif commits_file:
                   with open(commits_file, encoding="utf-8") as commits_handle:
                       commits_payload = lineage_core._json(commits_handle.read())
                   if isinstance(commits_payload, dict) and commits_payload.get("code") == "bounded_commit_messages":

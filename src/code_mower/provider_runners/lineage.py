@@ -65,7 +65,7 @@ def acquire(repo, number, payload, *, checkout, base_sha, fetch_comments,
     target, author, labels = lineage_snapshot(repo, number, payload)
     history = History(fetch_comments())
     messages = (
-        _git_commit_messages(checkout, base_sha, target.head_sha)
+        (_git_commit_messages(checkout, base_sha, target.head_sha) if identity.enabled else ())
         if commit_messages is None
         else commit_messages
     )

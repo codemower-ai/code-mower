@@ -89,6 +89,8 @@ class ProjectionConsumers(unittest.TestCase):
                     'author': {'login': 'human'}, 'labels': [{'name': 'builder:claude'}],
                     'mergeStateStatus': 'CLEAN', 'statusCheckRollup': []}]
             if args[0] == 'api':
+                if '/commits?' in args[1]:
+                    return [{'sha': HEAD, 'commit': {'message': 'fixture'}}]
                 return []
             return []
         report = lane_status.collect_status(repo=REPO, gh_json_runner=gh, lineage_config=cfg,
@@ -177,6 +179,8 @@ class ProjectionConsumers(unittest.TestCase):
                         'author': {'login': 'human'}, 'labels': pr['labels'], 'isDraft': False,
                         'mergeStateStatus': 'CLEAN', 'statusCheckRollup': [
                             {'__typename': 'CheckRun', 'name': 'Code Mower Gate', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}]
+                if args[0] == 'api' and '/commits?' in args[1]:
+                    return [{'sha': HEAD, 'commit': {'message': 'fixture'}}]
                 return []
             report = lane_status.collect_status(repo=REPO, gh_json_runner=gh, lineage_config=cfg,
                 command_runner=lambda args: subprocess.CompletedProcess(args, 0, '', ''))

@@ -20,6 +20,10 @@ def _completed(stdout: str, returncode: int = 0) -> subprocess.CompletedProcess[
     return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr="")
 
 
+def _fixture_commits(sha: str = "abcdef0123456789abcdef0123456789abcdef01") -> list[dict[str, object]]:
+    return [{"sha": sha, "commit": {"message": "fixture commit"}}]
+
+
 class LaneStatusTests(TestCase):
     def test_collect_status_uses_newest_duplicate_check_run_for_current_state(self) -> None:
         def gh_json(args: list[str]) -> object:
@@ -58,8 +62,10 @@ class LaneStatusTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -152,8 +158,10 @@ class LaneStatusTests(TestCase):
                         "url": "https://github.com/owner/repo/actions/runs/99",
                     }
                 ]
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -285,8 +293,10 @@ class LaneStatusTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits("1234567890abcdef1234567890abcdef12345678")
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -327,8 +337,10 @@ class LaneStatusTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -371,8 +383,10 @@ class LaneStatusTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits("1234567890abcdef1234567890abcdef12345678")
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -645,8 +659,10 @@ class LaneStatusTests(TestCase):
                 return []
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         out = StringIO()
@@ -935,8 +951,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -972,8 +990,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -1089,8 +1109,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -1334,8 +1356,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         config_with_codex_audit = policy()
@@ -1464,8 +1488,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         config = policy()
@@ -1598,7 +1624,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
             if args[:2] == ["run", "list"]:
                 return []
             if args[0] == "api" and "/commits?" in args[1]:
-                return []
+                return _fixture_commits("abcdef0123456789abcdef0123456789abcdef99")
             if args[0] == "api" and "/comments?" in args[1]:
                 return [
                     {
@@ -1646,8 +1672,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         invalid_config = {"version": "invalid", "project": {}}
@@ -1684,8 +1712,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         config = policy()
@@ -1724,8 +1754,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
-            if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+            if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         config = policy()
@@ -1776,8 +1808,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                         return [raw_pr]
                     if args[:2] == ["run", "list"]:
                         return []
-                    if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+                    if args[0] == "api" and "/comments?" in args[1]:
                         return []
+                    if args[0] == "api" and "/commits?" in args[1]:
+                        return _fixture_commits()
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
                 report = lane_status.collect_status(
@@ -1898,9 +1932,13 @@ class ListenerInventoryAvailabilityTests(TestCase):
                             ]
                         if args[:2] == ["run", "list"]:
                             return []
-                        if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+                        if args[0] == "api" and "/comments?" in args[1]:
                             if history_available:
                                 return []
+                            raise lane_status.LaneStatusUnavailable("history unavailable")
+                        if args[0] == "api" and "/commits?" in args[1]:
+                            if history_available:
+                                return _fixture_commits()
                             raise lane_status.LaneStatusUnavailable("history unavailable")
                         raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
@@ -1951,8 +1989,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                         ]
                     if args[:2] == ["run", "list"]:
                         return []
-                    if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+                    if args[0] == "api" and "/comments?" in args[1]:
                         return []
+                    if args[0] == "api" and "/commits?" in args[1]:
+                        return _fixture_commits()
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
                 report = lane_status.collect_status(
@@ -2014,8 +2054,10 @@ class ListenerInventoryAvailabilityTests(TestCase):
                         ]
                     if args[:2] == ["run", "list"]:
                         return []
-                    if args[0] == "api" and ("/comments?" in args[1] or "/commits?" in args[1]):
+                    if args[0] == "api" and "/comments?" in args[1]:
                         return []
+                    if args[0] == "api" and "/commits?" in args[1]:
+                        return _fixture_commits()
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
                 report = lane_status.collect_status(
