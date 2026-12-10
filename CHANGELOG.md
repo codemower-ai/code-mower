@@ -7,6 +7,44 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.8.0 — code-mower upgrade, trailer author-exclusion, canonical agent rules, reusable gate, delta re-auditing, execution sandbox, and local replay
+
+Code Mower 1.8.0 delivers the Wave 2 adoption, governance, and audit-execution
+milestone on top of v1.7.0. See the
+[release notes](docs/v180-release-notes.md) and the
+[qualification contract](docs/v180-qualification.md).
+
+- Enforce PR-side cross-vendor author exclusion from
+  `CODE_MOWER_BUILDER:<vendor>` commit trailers in the gate and audit workflows
+  (#1206, #1209).
+- Add single-command `code-mower upgrade` (`upgrade.py`,
+  `templates/upgrade_workflow_baselines.json`) preserving custom repository
+  workflow permissions, App-token bindings, wrappers, and lane docs with
+  SHA-256 baseline verification and symmetric fail-closed structural diffing
+  (#1207, #1213).
+- Emit a single canonical `.code-mower/AGENT_RULES.md` (`agent_rules.py`) and
+  an optional thin reusable `workflow_call` gate
+  (`.github/workflows/code-mower-gate-reusable.yml`) (#1208, #1215).
+- Activate live `--delta-context` stateful delta re-auditing (`delta_audit.py`)
+  with convergence telemetry and configurable path-aware `solo`, `team`, and
+  `regulated` blocker policy profiles (`policy_profiles.py`) (#1176, #1196,
+  #1198, #1199, #1210, #1216).
+- Add a pre-baked read-only execution-capable audit sandbox helper and
+  container layer (`execution_sandbox.py`, `docs/execution-sandbox.md`)
+  (#1086, #1211, #1217).
+- Add zero-setup local retroactive PR replay (`code-mower replay --last N`,
+  `replay.py`), an offline cross-vendor calibration and orthogonality benchmark
+  engine (`calibration_benchmark.py`), and sanitized findings in
+  `docs/calibration-results.md` (#1178, #1203, #1212, #1214).
+- Add durable SQLite operator storage, singleton lease, fenced idempotency
+  ledger, retention prune, redacted export, rollback rehearsal, and
+  observe-only `ShadowOperator` Board lifecycle projection (`operator_store.py`,
+  `operator_store_ops.py`, `shadow_operator.py`) (#1087, #1089, #1200, #1201,
+  #1205); add pinned ACP registry parsing, bounded offline cache, lock records,
+  and drift detection (`acp/registry.py`) (#1118, #1202); add advisory PR-size
+  and complexity `doctor` guardrails (`pr_budget.py`) (#1179, #1197); and
+  document Codex provenance and pre-push peer review conventions (#1204).
+
 ## 1.7.0 — GitHub App gate reconciliation, Linux container runtime, ACP transport, and local preflight
 
 Code Mower 1.7.0 ships the foundational v1.7 runtime capabilities alongside
