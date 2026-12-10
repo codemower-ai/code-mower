@@ -491,6 +491,7 @@ def render_thin_gate_caller_workflow(
     author_env_vars: Sequence[str] = DEFAULT_AUTHOR_ENV_VARS,
     decision_authorities: Sequence[str] = (),
     secrets_map: Mapping[str, str] | None = None,
+    fill_default_app_secrets: bool = False,
     author_inputs: Mapping[str, str] | None = None,
     workflow_run_workflows: Sequence[str] = DEFAULT_WORKFLOW_RUN_WORKFLOWS,
 ) -> str:
@@ -552,9 +553,13 @@ def render_thin_gate_caller_workflow(
         secret_pairs = [(key, f"${{{{ secrets.{key} }}}}") for key in _NON_APP_SECRET_KEYS]
     if validated_app is not False:
         for key in _APP_SECRET_KEYS:
-            secret_pairs.append(
-                (key, preserved_secrets[key] if preserved_secrets and key in preserved_secrets else f"${{{{ secrets.{key} }}}}")
-            )
+            if preserved_secrets is not None and not fill_default_app_secrets:
+                if key in preserved_secrets:
+                    secret_pairs.append((key, preserved_secrets[key]))
+            else:
+                secret_pairs.append(
+                    (key, preserved_secrets[key] if preserved_secrets and key in preserved_secrets else f"${{{{ secrets.{key} }}}}")
+                )
     secrets_block = (
         "    secrets:\n" + "".join(f"      {key}: {val}\n" for key, val in secret_pairs)
         if secret_pairs
@@ -1366,11 +1371,20 @@ def _is_default_standalone_author_expr(env_name: str, value: str) -> bool:
     }
 
 
-def app_secret_names_from_mappings(secrets_map: Mapping[str, str] | None) -> tuple[str, ...]:
+def app_secret_names_from_mappings(
+    secrets_map: Mapping[str, str] | None,
+    *,
+    fill_defaults: bool = True,
+) -> tuple[str, ...]:
     """Return the actual GitHub secret names referenced for App-token forwarding."""
     names: list[str] = []
     for key in _APP_SECRET_KEYS:
-        expr = secrets_map.get(key) if isinstance(secrets_map, Mapping) else None
+        if isinstance(secrets_map, Mapping):
+            if key not in secrets_map and not fill_defaults:
+                continue
+            expr = secrets_map.get(key)
+        else:
+            expr = None
         found = _SECRET_NAME_IN_EXPR_RE.findall(expr) if isinstance(expr, str) else []
         for secret_name in (found or [key]):
             if secret_name not in names:
@@ -1659,7 +1673,7 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool | str
                             )
                         step_val = _parse_auto_merge_env(step.get("env"))
                         gate_step_vals.append(
-                            step_val if step_val is not None else (True if inherited is None else inherited)
+                            step_val if step_val is not None else (False if inherited is None else inherited)
                         )
                 if gate_step_vals:
                     effective = _combine_auto_merge_values(gate_step_vals)
@@ -1667,4 +1681,4 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool | str
                 job_results.append(effective)
         if job_results:
             return _combine_auto_merge_values(job_results)
-    return True if wf_val is None else wf_val
+    return False if wf_val is None else wf_val

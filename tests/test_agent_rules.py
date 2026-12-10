@@ -782,11 +782,19 @@ class AgentRulesTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(agent_rules.existing_gate_secret_mappings(no_sec_std_dir), {})
+            self.assertIs(agent_rules.existing_gate_enables_auto_merge(no_sec_std_dir), False)
             no_sec_std_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_sec_std_dir, reusable_gate_ref="v1.8.0")
             no_sec_std_gate = next(e for e in no_sec_std_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertNotIn("secrets:", no_sec_std_gate["rendered_text"])
             self.assertNotIn("CODE_MOWER_GATE_AUTOMERGE_TOKEN", no_sec_std_gate["rendered_text"])
             self.assertNotIn("DISPATCH_TOKEN", no_sec_std_gate["rendered_text"])
+            # Unset CODE_MOWER_GATE_ENABLE_AUTO_MERGE in standalone gate preserves enable_auto_merge: false, while fresh install defaults to true
+            self.assertIs(no_sec_std_gate["enable_auto_merge"], False)
+            self.assertIn("enable_auto_merge: false", no_sec_std_gate["rendered_text"])
+            fresh_am_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=None, reusable_gate_ref="v1.8.0")
+            fresh_am_gate = next(e for e in fresh_am_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIs(fresh_am_gate["enable_auto_merge"], True)
+            self.assertIn("enable_auto_merge: true", fresh_am_gate["rendered_text"])
             # Custom standalone steps (run:/uses:, even mentioning code-mower/gate or gh pr merge, or modified gate script) and custom CODE_MOWER_* env overrides fail closed
             modified_gate_run_json = json.dumps(std_gate_run + '\necho "custom hook"\n')
             for bad_std_extra in (
@@ -858,6 +866,31 @@ class AgentRulesTests(unittest.TestCase):
             no_sec_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_sec_dir, reusable_gate_ref="v1.8.1")
             no_sec_gate = next(e for e in no_sec_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertNotIn("secrets:", no_sec_gate["rendered_text"])
+            # Thin caller with use_github_app_token: true and omitted App secrets preserves those omissions on upgrade
+            (no_sec_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", use_github_app_token=True, secrets_map={}),
+                encoding="utf-8",
+            )
+            no_app_sec_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_sec_dir, reusable_gate_ref="v1.8.1")
+            no_app_sec_gate = next(e for e in no_app_sec_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("use_github_app_token: true", no_app_sec_gate["rendered_text"])
+            self.assertNotIn("secrets:", no_app_sec_gate["rendered_text"])
+            self.assertNotIn("CODE_MOWER_APP_ID", no_app_sec_bump.data["required_secrets"])
+            self.assertNotIn("CODE_MOWER_APP_PRIVATE_KEY", no_app_sec_bump.data["required_secrets"])
+            (no_sec_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                agent_rules.render_thin_gate_caller_workflow(
+                    reusable_ref="v1.8.0",
+                    use_github_app_token=True,
+                    secrets_map={"CODE_MOWER_APP_ID": "${{ secrets.ORG_APP_ID }}"},
+                ),
+                encoding="utf-8",
+            )
+            partial_app_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_sec_dir, reusable_gate_ref="v1.8.1")
+            partial_app_gate = next(e for e in partial_app_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.ORG_APP_ID }}", partial_app_gate["rendered_text"])
+            self.assertNotIn("CODE_MOWER_APP_PRIVATE_KEY", partial_app_gate["rendered_text"])
+            self.assertIn("ORG_APP_ID", partial_app_bump.data["required_secrets"])
+            self.assertNotIn("CODE_MOWER_APP_PRIVATE_KEY", partial_app_bump.data["required_secrets"])
             # Switching profile refreshes standard generated audit_bot_authors_json for newly added merge-authority lanes
             cfg_3m = {**cfg_obj, "lanes": {**cfg_obj["lanes"], "greptile": {**cfg_obj["lanes"]["greptile"], "merge_authority": True, "informational": False}}}
             prof_switch_dir = td / "profile-switch-thin"

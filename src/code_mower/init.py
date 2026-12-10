@@ -3319,20 +3319,24 @@ def render_init_plan(
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
+            explicit_enable_app = use_github_app_token not in (None, False)
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
                     reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
                     enable_auto_merge=effective_enable_auto_merge,
                     policy_profile=policy_profile_name, lane_profile=profile.profile_id,
                     author_env_vars=gate_author_vars, decision_authorities=decision_authority_list,
-                    secrets_map=preserved_secrets, author_inputs=preserved_authors,
+                    secrets_map=preserved_secrets, fill_default_app_secrets=explicit_enable_app,
+                    author_inputs=preserved_authors,
                     workflow_run_workflows=preserved_wf_runs or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS,
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
             if effective_use_app_token is not False:
                 required_secrets.update(
-                    code_mower_agent_rules.app_secret_names_from_mappings(preserved_secrets)
+                    code_mower_agent_rules.app_secret_names_from_mappings(
+                        preserved_secrets, fill_defaults=explicit_enable_app
+                    )
                 )
             gate_entry: dict[str, Any] = {
                 "path": GATE_WORKFLOW_PATH, "source": "thin-reusable-gate-caller",
