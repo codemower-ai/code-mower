@@ -46,6 +46,10 @@ _STANDARD_STANDALONE_HANDLED_ENV_KEYS = frozenset(
     {
         "CODE_MOWER_GATE_ENABLE_AUTO_MERGE",
         "CODE_MOWER_GATE_AUTOMERGE_TOKEN",
+    }
+)
+_STANDARD_STANDALONE_JSON_ENV_KEYS = frozenset(
+    {
         "CODE_MOWER_AUTHOR_EXCLUSION_JSON",
         "CODE_MOWER_GATE_LANES_JSON",
     }
@@ -998,6 +1002,24 @@ def _validate_standalone_gate_env(
         if not isinstance(key, str) or not key.startswith("CODE_MOWER_"):
             continue
         if key in _STANDARD_STANDALONE_HANDLED_ENV_KEYS:
+            continue
+        if key in _STANDARD_STANDALONE_JSON_ENV_KEYS:
+            if not isinstance(val, str):
+                raise ValueError(
+                    f"existing standalone gate has invalid {key} JSON value; reconcile manually"
+                )
+            try:
+                actual_obj = json.loads(val)
+            except json.JSONDecodeError:
+                raise ValueError(
+                    f"existing standalone gate has malformed {key} JSON; reconcile manually"
+                ) from None
+            if expected_env is not None and key in expected_env:
+                expected_obj = json.loads(expected_env[key])
+                if actual_obj != expected_obj:
+                    raise ValueError(
+                        f"existing standalone gate customizes {key} relative to code-mower.yml; reconcile manually"
+                    )
             continue
         if key == "CODE_MOWER_GATE_CONTEXT":
             if str(val).strip() != "code-mower/gate":

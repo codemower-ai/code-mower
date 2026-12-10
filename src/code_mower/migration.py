@@ -933,7 +933,6 @@ def render_setup_drift_report(
         tuple(add_repositories),
     )
     reusable_gate_ref: str | None = None
-    use_github_app_token: bool | str = False
     from code_mower.agent_rules import detect_thin_gate_caller_in_repo
 
     try:
@@ -952,9 +951,8 @@ def render_setup_drift_report(
         )
         if has_merge_authority:
             reusable_gate_ref = str(detected["reusable_gate_ref"])
-            use_github_app_token = detected["use_github_app_token"]
     extra_plan_kwargs: dict[str, Any] = (
-        {"reusable_gate_ref": reusable_gate_ref, "use_github_app_token": use_github_app_token}
+        {"reusable_gate_ref": reusable_gate_ref}
         if reusable_gate_ref is not None
         else {}
     )

@@ -118,8 +118,9 @@ class AgentRulesTests(unittest.TestCase):
 
     def test_init_wiring_emits_agent_rules_and_optional_thin_caller(self) -> None:
         cfg = load_config(STARTER_CONFIG)
+        repo_cfg = load_config(ROOT / "code-mower.yml")
         plan = code_mower_init.render_init_plan(
-            cfg, profile_id="deep_review", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0", use_github_app_token=True
+            cfg, profile_id="deep_review", package_mode=True, repo_root=None, reusable_gate_ref="v1.8.0", use_github_app_token=True
         )
         self.assertIn("CODE_MOWER_APP_ID", plan.data["required_secrets"])
         self.assertIn("CODE_MOWER_APP_PRIVATE_KEY", plan.data["required_secrets"])
@@ -138,23 +139,25 @@ class AgentRulesTests(unittest.TestCase):
                     author_env_vars=("CODEX_BOT_AUTHORS", "CLAUDE_AUDIT_BOT_AUTHORS"),
                 ),
             )
-            # Dynamic lane author vars + standalone-gate App token preservation during migration
+            # Real standalone-gate migration of ROOT preserves App token and validates JSON env parity
+            plan_root_migrated = code_mower_init.render_init_plan(
+                repo_cfg, profile_id="recommended", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0"
+            )
+            self.assertIn("CODE_MOWER_APP_ID", plan_root_migrated.data["required_secrets"])
+            gate_root_migrated = next(e for e in plan_root_migrated.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("use_github_app_token: true", gate_root_migrated["rendered_text"])
+            self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}", gate_root_migrated["rendered_text"])
+            plan_root_optout = code_mower_init.render_init_plan(
+                repo_cfg, profile_id="recommended", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0", use_github_app_token=False
+            )
+            self.assertNotIn("CODE_MOWER_APP_ID", plan_root_optout.data["required_secrets"])
+            # Dynamic 3-lane author vars on fresh install
             cfg_3lane = {**cfg, "lanes": {**cfg["lanes"], "greptile": {**cfg["lanes"]["greptile"], "merge_authority": True, "informational": False}}}
-            plan_3lane_migrated = code_mower_init.render_init_plan(
-                cfg_3lane, profile_id="deep_review", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0"
-            )
-            self.assertIn("CODE_MOWER_APP_ID", plan_3lane_migrated.data["required_secrets"])
-            gate_3lane_migrated = next(e for e in plan_3lane_migrated.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
-            self.assertIn("use_github_app_token: true", gate_3lane_migrated["rendered_text"])
-            self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}", gate_3lane_migrated["rendered_text"])
-            self.assertIn("toJSON(vars.GREPTILE_BOT_AUTHORS || '')", gate_3lane_migrated["rendered_text"])
-            plan_3lane_optout = code_mower_init.render_init_plan(
-                cfg_3lane, profile_id="deep_review", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0", use_github_app_token=False
-            )
-            self.assertNotIn("CODE_MOWER_APP_ID", plan_3lane_optout.data["required_secrets"])
             plan_3lane_fresh = code_mower_init.render_init_plan(
                 cfg_3lane, profile_id="deep_review", package_mode=True, repo_root=None, reusable_gate_ref="v1.8.0"
             )
+            gate_3lane_fresh = next(e for e in plan_3lane_fresh.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("toJSON(vars.GREPTILE_BOT_AUTHORS || '')", gate_3lane_fresh["rendered_text"])
             self.assertNotIn("CODE_MOWER_APP_ID", plan_3lane_fresh.data["required_secrets"])
             # CLI regression: --reusable-gate-ref value must not be mistaken for a positional config path
             (out / "code-mower.yml").write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
@@ -814,6 +817,9 @@ class AgentRulesTests(unittest.TestCase):
                 f'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_LOGIN: "custom-owner-login"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
                 f'name: Code Mower gate\nenv:\n  CODE_MOWER_CONTEXT_REQUIRED: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
                 f'name: Code Mower gate\nenv:\n  CODE_MOWER_CUSTOM_FLAG: "1"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_LANES_JSON: \'[{{"id":"custom_lane"}}]\'\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_AUTHOR_EXCLUSION_JSON: \'{{"enabled":false}}\'\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_LANES_JSON: "{{not-json"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - id: app-token\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
@@ -891,6 +897,29 @@ class AgentRulesTests(unittest.TestCase):
             self.assertNotIn("CODE_MOWER_APP_PRIVATE_KEY", partial_app_gate["rendered_text"])
             self.assertIn("ORG_APP_ID", partial_app_bump.data["required_secrets"])
             self.assertNotIn("CODE_MOWER_APP_PRIVATE_KEY", partial_app_bump.data["required_secrets"])
+            # setup-drift reports zero drift on a thin caller with use_github_app_token: true and omitted App secrets
+            from code_mower import migration as cm_mig_drift
+            drift_no_app_dir = td / "drift-omitted-app-secrets"
+            drift_plan = code_mower_init.render_init_plan(
+                cfg_obj, profile_id="recommended", package_mode=True, repo_root=None, reusable_gate_ref="v1.8.0",
+            )
+            code_mower_init.apply_init_plan(drift_plan, drift_no_app_dir, source_root=ROOT)
+            (drift_no_app_dir / "code-mower.yml").write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            (drift_no_app_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                agent_rules.render_thin_gate_caller_workflow(
+                    reusable_ref="v1.8.0",
+                    use_github_app_token=True,
+                    lane_profile="recommended",
+                    author_env_vars=("CODEX_BOT_AUTHORS", "CLAUDE_AUDIT_BOT_AUTHORS"),
+                    secrets_map={},
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=drift_no_app_dir, check=True, capture_output=True)
+            subprocess.run(["git", "add", ".github/workflows/code-mower-gate.yml"], cwd=drift_no_app_dir, check=True, capture_output=True)
+            drift_report = cm_mig_drift.render_setup_drift_report(repo_path=drift_no_app_dir)
+            gate_drift_entry = next(f for f in drift_report["files"] if f["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(gate_drift_entry["classification"], "same", msg=gate_drift_entry)
             # Switching profile refreshes standard generated audit_bot_authors_json for newly added merge-authority lanes
             cfg_3m = {**cfg_obj, "lanes": {**cfg_obj["lanes"], "greptile": {**cfg_obj["lanes"]["greptile"], "merge_authority": True, "informational": False}}}
             prof_switch_dir = td / "profile-switch-thin"

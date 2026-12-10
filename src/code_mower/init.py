@@ -3283,6 +3283,11 @@ def render_init_plan(
             ))
             from .context_contract import normalize_policy as _normalize_context_policy
             _ctx_pol = _normalize_context_policy(config.get("context"))
+            gate_lanes_json = json.dumps(
+                [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
             expected_standalone_env = {
                 "CODE_MOWER_CONTEXT_REQUIRED": "true" if (_ctx_pol and _ctx_pol.get("required")) else "false",
                 "CODE_MOWER_GATE_AUTO_MERGE_LABEL": owner_surface["auto_merge_label"],
@@ -3295,6 +3300,8 @@ def render_init_plan(
                     else owner_surface["owner_login"].strip()
                 ),
                 "CODE_MOWER_DECISION_AUTHORITIES": decision_authorities,
+                "CODE_MOWER_AUTHOR_EXCLUSION_JSON": author_exclusion_json,
+                "CODE_MOWER_GATE_LANES_JSON": gate_lanes_json,
             }
             try:
                 preserved_secrets = (
