@@ -21,6 +21,7 @@ import yaml
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from code_mower import agent_rules as code_mower_agent_rules
 from code_mower import branch_policy
 from code_mower import package as code_mower_package
 from code_mower import participants as code_mower_participants
@@ -327,6 +328,7 @@ OWNER_SURFACE_WORKFLOW_FILES = (
     ),
 )
 
+AGENT_RULES_PATH = code_mower_agent_rules.AGENT_RULES_PATH
 GATE_WORKFLOW_PATH = ".github/workflows/code-mower-gate.yml"
 GATE_WORKFLOW_TEMPLATE = "templates/workflows/code-mower-gate.yml.j2"
 DEFAULT_OWNER_LABEL = "needs-owner"
@@ -2364,6 +2366,8 @@ def _materialize_generated_file(
             entry=entry, path=path, destination=destination,
             text=_render_provider_catalog(entry["config_data"]), placeholder=False,
         )
+    if entry.get("source") in {"agent-rules-canonical", "thin-reusable-gate-caller"} and isinstance(entry.get("rendered_text"), str):
+        return MaterializedGeneratedFile(entry=entry, path=path, destination=destination, text=entry["rendered_text"], placeholder=False)
     source = next(
         (candidate for candidate in _copy_source_candidates(source_root, entry, path) if candidate.is_file()),
         None,
@@ -2795,7 +2799,12 @@ def render_init_plan(
     context_required: bool | None = None,
     without_context: bool = False,
     graphify: bool = False,
+    include_agent_rules: bool = True,
+    reusable_gate_ref: str | None = None,
+    use_github_app_token: bool = False,
 ) -> RenderedPlan:
+    if use_github_app_token and reusable_gate_ref is None:
+        raise ConfigError("--use-github-app-token requires --reusable-gate-ref")
     if not builders:
         owner = config.get("owner_surface")
         if isinstance(owner, Mapping) and "lane_runner_builders" in owner:
@@ -3164,6 +3173,12 @@ def render_init_plan(
         generated_paths.add(target)
         generated_files.append(_lane_standing_file_entry(entry, owner_surface))
 
+    from .policy_profiles import policy_profile_from_config
+    try:
+        policy_profile_name = policy_profile_from_config(config).name
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:
         workflow_targets.add(GATE_WORKFLOW_PATH)
         workflows.append(
@@ -3174,8 +3189,19 @@ def render_init_plan(
             }
         )
         generated_paths.add(GATE_WORKFLOW_PATH)
-        generated_files.append(
-            _gate_workflow_entry(
+        if reusable_gate_ref is not None:
+            try:
+                thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
+                    reusable_ref=reusable_gate_ref, use_github_app_token=use_github_app_token, policy_profile=policy_profile_name
+                )
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from None
+            gate_entry: dict[str, Any] = {
+                "path": GATE_WORKFLOW_PATH, "source": "thin-reusable-gate-caller",
+                "reusable_ref": reusable_gate_ref, "use_github_app_token": use_github_app_token, "rendered_text": thin_text,
+            }
+        else:
+            gate_entry = _gate_workflow_entry(
                 config,
                 selected_lanes,
                 author_exclusion_json=author_exclusion_json,
@@ -3186,7 +3212,18 @@ def render_init_plan(
                 auto_merge_label=owner_surface["auto_merge_label"],
                 decision_authorities=decision_authorities,
             )
-        )
+        generated_files.append(gate_entry)
+
+    if include_agent_rules and AGENT_RULES_PATH not in generated_paths:
+        try:
+            rules_text = code_mower_agent_rules.render_agent_rules_markdown(builders=builders, policy_profile=policy_profile_name)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        generated_paths.add(AGENT_RULES_PATH)
+        generated_files.append({
+            "path": AGENT_RULES_PATH, "source": "agent-rules-canonical",
+            "pointer_snippet": code_mower_agent_rules.render_agent_pointer_snippet(), "rendered_text": rules_text,
+        })
 
     has_audit_lanes = any(lane.get("type") == "audit" for lane in selected_lanes.values())
     if has_audit_lanes and GATE_HEALTH_WORKFLOW_PATH not in generated_paths:
@@ -3764,6 +3801,9 @@ def main(argv: list[str] | None = None) -> int:
             "defaults to the current checkout's origin remote"
         ),
     )
+    parser.add_argument("--no-agent-rules", action="store_true", help="skip generating canonical .code-mower/AGENT_RULES.md")
+    parser.add_argument("--reusable-gate-ref", default=None, metavar="REF", help="emit thin reusable workflow_call gate pinned to a 40-hex SHA or SemVer tag vX.Y.Z")
+    parser.add_argument("--use-github-app-token", action="store_true", help="forward CODE_MOWER_APP_ID/CODE_MOWER_APP_PRIVATE_KEY to the thin reusable gate")
     parser.add_argument("--json", action="store_true", help="emit dry-run plan as JSON")
     args = parser.parse_args(argv)
 
@@ -3880,6 +3920,9 @@ def main(argv: list[str] | None = None) -> int:
             context_required=args.context_required,
             without_context=args.without_context,
             graphify=args.graphify,
+            include_agent_rules=not args.no_agent_rules,
+            reusable_gate_ref=args.reusable_gate_ref,
+            use_github_app_token=args.use_github_app_token,
         )
         label_repo = ""
         should_ensure_github_labels = bool(

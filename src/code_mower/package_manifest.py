@@ -32,6 +32,7 @@ PACKAGE_FILES = (
     ("tools/builder_lineage.py", "tools/builder_lineage.py", "core"),
     ("LICENSE", "LICENSE", "package"),
     ("NOTICE", "NOTICE", "package"),
+    ("src/code_mower/agent_rules.py", "src/code_mower/agent_rules.py", "core"),
     ("src/code_mower/cli.py", "src/code_mower/cli.py", "core"),
     ("src/code_mower/bootstrap.py", "src/code_mower/bootstrap.py", "core"),
     ("src/code_mower/board.py", "src/code_mower/board.py", "core"),
