@@ -74,7 +74,13 @@ LANE_README_ROW_RE = re.compile(
     r"""(?m)^\|\s*[^|\n]+\|\s*`lanes/([A-Za-z0-9][A-Za-z0-9_-]*)\.md`\s*\|\s*`builder:[^`\n]+`\s*\|\s*`dispatched:([A-Za-z0-9][A-Za-z0-9_-]*)`\s*\|"""
 )
 WORKFLOW_SUPPORT_PATH_RE = re.compile(
-    r"""(?:(?<![A-Za-z0-9_./-])(?:\./)?|(?<=\}/))((?:tools|scripts)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)(?![A-Za-z0-9_./-])"""
+    r"""(?:(?<![A-Za-z0-9_./:-])(?:\./)?|(?<=\}/))((?:tools|scripts)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)(?![A-Za-z0-9_./-])"""
+)
+WORKFLOW_REPO_SCRIPT_PATH_RE = re.compile(
+    r"""(?:(?<![A-Za-z0-9_./:-])(?:\./)?|(?<=\}/))((?:\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|sh|bash|zsh|rb|pl|js|mjs|cjs|ts))(?![A-Za-z0-9_./-])"""
+)
+WORKFLOW_INVOKED_REL_PATH_RE = re.compile(
+    r"""(?:(?:^|[;&|]\s*|\b(?:python3?|bash|sh|zsh|env|exec)\s+)(?:\./)?|(?<=\s)\./)((?:\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)(?![A-Za-z0-9_./-])"""
 )
 GHA_SECRET_REF_RE = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b")
 GHA_VAR_REF_RE = re.compile(r"\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -362,16 +368,35 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
     )
     docs_dir, lanes_dir = repo_root / "docs", repo_root / "docs" / "lanes"
     if not docs_dir.is_symlink() and not lanes_dir.is_symlink() and lanes_dir.is_dir():
+        readme_lanes: list[str] = []
         readme_path = lanes_dir / "README.md"
         if not readme_path.is_symlink() and readme_path.is_file():
             readme_text = _read_utf8(readme_path, "docs/lanes/README.md")
             for m in LANE_README_ROW_RE.finditer(readme_text):
-                _add_lane(m.group(2))
+                try:
+                    readme_lanes.append(init_mod._canonical_builder_lane(m.group(2)))
+                except cm_config.ConfigError:
+                    pass
+        doc_lanes: list[str] = []
         for md in sorted(lanes_dir.glob("*.md")):
             if md.is_symlink() or not md.is_file() or md.name.lower() == "readme.md":
                 continue
             if md.stem.lower() in known_lanes:
-                _add_lane(md.stem)
+                try:
+                    doc_lanes.append(init_mod._canonical_builder_lane(md.stem))
+                except cm_config.ConfigError:
+                    pass
+        if readme_lanes:
+            readme_set = set(readme_lanes)
+            if extra_docs := sorted(set(doc_lanes) - readme_set):
+                raise UpgradeError(
+                    f"conflicting builder lane evidence: docs/lanes/README.md declares ({', '.join(dict.fromkeys(readme_lanes))}) "
+                    f"but docs/lanes/ also contains undeclared lane doc(s) ({', '.join(extra_docs)}); pass --builders <lanes>",
+                    config_valid=True,
+                )
+            detected.extend(readme_lanes)
+        else:
+            detected.extend(doc_lanes)
 
     repo_only = [{"path": p, "classification": "repo-only"} for p in sorted(cm_migration.SETUP_DRIFT_BUILDER_PATHS) if _validate_managed_path(repo_root, p).is_file()]
     hint = cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False)
@@ -1689,8 +1714,9 @@ def _extract_workflow_support_paths(text: str) -> set[str]:
         if not stripped or stripped.startswith("#"):
             continue
         cleaned = _strip_yaml_comment(line)
-        for m in WORKFLOW_SUPPORT_PATH_RE.finditer(cleaned):
-            paths.add(m.group(1))
+        for rx in (WORKFLOW_SUPPORT_PATH_RE, WORKFLOW_REPO_SCRIPT_PATH_RE, WORKFLOW_INVOKED_REL_PATH_RE):
+            for m in rx.finditer(cleaned):
+                paths.add(m.group(1))
     return paths
 
 

@@ -1314,6 +1314,18 @@ class UpgradeTests(unittest.TestCase):
             pr, pc = upgrade.run_upgrade(repo=prec_repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((pc, pr["builders"]), (0, ["codex"]))
 
+            # When dispatch-lanes.yml is missing and docs/lanes/README.md lists only codex while a
+            # stale docs/lanes/claude.md exists, upgrade fails closed requiring --builders instead
+            # of silently re-enabling claude.
+            prec_dispatch = prec_repo / ".github/workflows/dispatch-lanes.yml"
+            prec_dispatch_text = prec_dispatch.read_text(encoding="utf-8")
+            prec_dispatch.unlink()
+            with self.assertRaises(upgrade.UpgradeError) as stale_doc_ctx:
+                upgrade.run_upgrade(repo=prec_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("--builders", str(stale_doc_ctx.exception))
+            self.assertIn("claude", str(stale_doc_ctx.exception))
+            prec_dispatch.write_text(prec_dispatch_text, encoding="utf-8")
+
             # Customized tools/lanes/run_mac_lane.sh inconsistent with newly added --builders fails closed.
             mac_sh = prec_repo / "tools/lanes/run_mac_lane.sh"
             mac_sh.write_text(mac_sh.read_text(encoding="utf-8") + "\n# local mac runner tweak\n", encoding="utf-8")
@@ -1786,6 +1798,11 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as sup_script_ctx:
                 upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
             self.assertIn("scripts/custom_helper.sh", str(sup_script_ctx.exception))
+            for ext_path in (".github/scripts/custom_status.py", "./bin/custom_helper.sh", "./bin/custom_runner"):
+                weekly.write_text(weekly_custom.replace("tools/custom_status_report.py", ext_path, 1), encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=ext_path) as sup_ext_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn(ext_path.removeprefix("./"), str(sup_ext_ctx.exception))
 
             # (g) Custom step `with.token` inputs (e.g. actions/checkout with custom token) fail
             # closed both with PyYAML and under pure-stdlib fallback instead of being silently dropped.
