@@ -280,6 +280,138 @@ class UpgradeTests(unittest.TestCase):
                     upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
                 self.assertEqual(pin_file.read_text(encoding="utf-8"), bad_content)
 
+    def test_workflow_permissions_preserved_and_unmatched_or_malformed_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp))
+            notify = repo / ".github/workflows/needs-owner-notify.yml"
+            orig = notify.read_text(encoding="utf-8")
+            customized = orig.replace(
+                "permissions:\n  issues: write\n  pull-requests: write\n",
+                "permissions:\n  contents: read\n  issues: write\n  pull-requests: write\n",
+                1,
+            ).replace(
+                "  notify:\n    runs-on: ubuntu-latest\n",
+                "  notify:\n    runs-on: ubuntu-latest\n    permissions:\n      issues: write\n      pull-requests: read\n",
+                1,
+            ) + "\n# drifted-comment\n"
+            notify.write_text(customized, encoding="utf-8")
+
+            r1, c1 = upgrade.run_upgrade(repo=repo, profile="recommended")
+            self.assertEqual(c1, 0)
+            self.assertIn("workflow_permissions", r1["preserved_customizations"])
+            updated = notify.read_text(encoding="utf-8")
+            self.assertNotIn("# drifted-comment", updated)
+            parsed = yaml.safe_load(updated)
+            self.assertEqual(parsed["permissions"], {"contents": "read", "issues": "write", "pull-requests": "write"})
+            self.assertEqual(parsed["jobs"]["notify"]["permissions"], {"issues": "write", "pull-requests": "read"})
+
+            r2, c2 = upgrade.run_upgrade(repo=repo, profile="recommended", check=True)
+            self.assertEqual((c2, r2["summary"]["updated"], r2["summary"]["created"]), (0, 0, 0))
+
+        gen_wf = (
+            "name: Perms\n"
+            "on: push\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  one:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: echo one\n"
+            "  two:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: read\n"
+            "    steps:\n"
+            "      - run: echo two\n"
+        )
+        ex_wf = gen_wf.replace(
+            "permissions:\n  contents: read\n",
+            "permissions:\n  contents: read\n  checks: write\n",
+            1,
+        ).replace(
+            "    permissions:\n      contents: read\n",
+            "    permissions:\n      contents: write\n      statuses: write\n",
+            1,
+        )
+        merged, ok = upgrade._preserve_workflow_permissions(ex_wf, gen_wf, ".github/workflows/perms.yml")
+        self.assertTrue(ok)
+        parsed = yaml.safe_load(merged)
+        self.assertEqual(parsed["permissions"], {"contents": "read", "checks": "write"})
+        self.assertNotIn("permissions", parsed["jobs"]["one"])
+        self.assertEqual(parsed["jobs"]["two"]["permissions"], {"contents": "write", "statuses": "write"})
+        merged_again, ok_again = upgrade._preserve_workflow_permissions(merged, gen_wf, ".github/workflows/perms.yml")
+        self.assertTrue(ok_again)
+        self.assertEqual(merged_again, merged)
+
+        # Unmatched job with custom permissions fails closed.
+        ex_unmatched = gen_wf + (
+            "  legacy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: write\n"
+            "    steps:\n"
+            "      - run: echo legacy\n"
+        )
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_workflow_permissions(ex_unmatched, gen_wf, ".github/workflows/perms.yml")
+
+        # Malformed permissions value fails closed.
+        ex_malformed = gen_wf.replace("  contents: read\n", "  contents: admin\n", 1)
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_workflow_permissions(ex_malformed, gen_wf, ".github/workflows/perms.yml")
+
+        # Duplicate top-level permissions fails closed.
+        ex_dup_top = "permissions:\n  contents: read\n" + gen_wf
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_workflow_permissions(ex_dup_top, gen_wf, ".github/workflows/perms.yml")
+
+    def test_custom_builder_lane_autodetected_and_lane_docs_preserved_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _make_repo(root, "custom_builders", builders=("codex", "custom-bot"))
+            codex_doc = repo / "docs/lanes/codex.md"
+            custom_doc = repo / "docs/lanes/custom-bot.md"
+            dispatch = repo / ".github/workflows/dispatch-lanes.yml"
+            outside_doc = root / "outside.md"
+            outside_doc.write_text("# outside\n", encoding="utf-8")
+            os.symlink(outside_doc, repo / "docs/lanes/symlink-bot.md")
+
+            custom_codex_text = codex_doc.read_text(encoding="utf-8") + "\n# local standing instructions\n"
+            codex_doc.write_text(custom_codex_text, encoding="utf-8")
+
+            # Auto-detects custom-bot from dispatch-lanes.yml + docs/lanes/*.md (ignoring symlink-bot)
+            # and preserves customized docs/lanes/codex.md by default.
+            r1, c1 = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual(c1, 0)
+            self.assertEqual(r1["builders"], ["codex", "custom-bot"])
+            by_path = {f["path"]: f["status"] for f in r1["files"]}
+            self.assertEqual(by_path["docs/lanes/codex.md"], "preserved_custom")
+            self.assertIn("docs/lanes/codex.md", r1["preserved_customizations"])
+            self.assertEqual(codex_doc.read_text(encoding="utf-8"), custom_codex_text)
+            self.assertIn("--replace-docs", upgrade.render_upgrade_text(r1))
+
+            # --check reports clean (0) when only custom docs are preserved.
+            chk_r, chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((chk_c, chk_r["summary"]["updated"]), (0, 0))
+
+            # Removing dispatch-lanes.yml still detects custom-bot from docs/lanes/custom-bot.md.
+            dispatch.unlink()
+            r_doc_only, c_doc_only = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((c_doc_only, r_doc_only["builders"]), (0, ["codex", "custom-bot"]))
+            self.assertTrue(dispatch.is_file())
+
+            # Removing docs/lanes/custom-bot.md still detects custom-bot from dispatch-lanes.yml.
+            custom_doc.unlink()
+            r_wf_only, c_wf_only = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((c_wf_only, r_wf_only["builders"]), (0, ["codex", "custom-bot"]))
+            self.assertTrue(custom_doc.is_file())
+
+            # Explicit --replace-docs overwrites customized docs/lanes/codex.md.
+            rep_r, rep_c = upgrade.run_upgrade(repo=repo, profile="recommended", replace_docs=True, no_actionlint=True)
+            self.assertEqual((rep_c, rep_r["summary"]["updated"]), (0, 1))
+            self.assertNotIn("# local standing instructions", codex_doc.read_text(encoding="utf-8"))
+
     def test_profile_resolution_builders_precedence_and_placeholder_rejection(self) -> None:
         base_cfg = config.load_config(EXAMPLE_CONFIG)
         with tempfile.TemporaryDirectory() as tmp:
@@ -363,6 +495,7 @@ class UpgradeTests(unittest.TestCase):
                 cli.main(["upgrade", "--help"])
             self.assertEqual(cm.exception.code, 0)
             self.assertIn("--replace-wrappers", help_buf.getvalue())
+            self.assertIn("--replace-docs", help_buf.getvalue())
             with redirect_stdout(out):
                 self.assertEqual(cli.main(["upgrade", "--repo", str(r3), "--profile", "recommended", "--check", "--json", "--no-actionlint"]), 0)
             self.assertEqual(json.loads(out.getvalue())["schema"], upgrade.UPGRADE_REPORT_SCHEMA)

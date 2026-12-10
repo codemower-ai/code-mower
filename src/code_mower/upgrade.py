@@ -39,6 +39,10 @@ STANDALONE_REPO_URL_KEY = "CODE_MOWER_STANDALONE_REPO_URL"
 STANDALONE_REF_KEY = cm_migration.STANDALONE_PIN_REF_KEY
 APP_TOKEN_MARKERS = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
 APP_TOKEN_ACTION = "create-github-app-token"
+VALID_PERMISSION_LEVELS = frozenset({"read", "write", "none"})
+VALID_PERMISSION_SCALARS = frozenset({"read-all", "write-all"})
+PERMISSION_SCOPE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+PERMISSIONS_KEY_RE = re.compile(r"^permissions\s*:(.*)$")
 
 
 class UpgradeError(RuntimeError):
@@ -153,10 +157,54 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         if not isinstance(owner["lane_runner_builders"], list):
             raise UpgradeError("owner_surface.lane_runner_builders must be a list", config_valid=True)
         return tuple(dict.fromkeys(str(i).strip() for i in owner["lane_runner_builders"] if str(i).strip()))
+
+    detected: list[str] = []
+
+    def _add_lane(raw: str) -> None:
+        try:
+            detected.append(init_mod._canonical_builder_lane(raw))
+        except cm_config.ConfigError:
+            return
+
+    dispatch_rel = ".github/workflows/dispatch-lanes.yml"
+    dispatch_path = _validate_managed_path(repo_root, dispatch_rel)
+    if dispatch_path.is_file():
+        try:
+            wf = yaml.safe_load(_read_utf8(dispatch_path, dispatch_rel))
+        except yaml.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping):
+            env_maps: list[Mapping[str, Any]] = []
+            if isinstance(wf.get("env"), Mapping):
+                env_maps.append(wf["env"])
+            if isinstance(wf.get("jobs"), Mapping):
+                env_maps.extend(j["env"] for j in wf["jobs"].values() if isinstance(j, Mapping) and isinstance(j.get("env"), Mapping))
+            for env_map in env_maps:
+                raw_lanes = env_map.get("CODE_MOWER_BUILDER_LANES_JSON")
+                if isinstance(raw_lanes, str):
+                    try:
+                        parsed = json.loads(raw_lanes)
+                    except json.JSONDecodeError:
+                        parsed = None
+                elif isinstance(raw_lanes, list):
+                    parsed = raw_lanes
+                else:
+                    parsed = None
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        if isinstance(item, Mapping) and isinstance(item.get("lane"), str) and item["lane"].strip():
+                            _add_lane(item["lane"])
+
+    docs_dir, lanes_dir = repo_root / "docs", repo_root / "docs" / "lanes"
+    if not docs_dir.is_symlink() and not lanes_dir.is_symlink() and lanes_dir.is_dir():
+        for md in sorted(lanes_dir.glob("*.md")):
+            if md.is_symlink() or not md.is_file() or md.name.lower() == "readme.md":
+                continue
+            _add_lane(md.stem)
+
     repo_only = [{"path": p, "classification": "repo-only"} for p in sorted(cm_migration.SETUP_DRIFT_BUILDER_PATHS) if _validate_managed_path(repo_root, p).is_file()]
-    detected = [str(x) for x in (cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False).get("suggested_builders") or ())]
-    if _validate_managed_path(repo_root, "docs/lanes/devin.md").is_file():
-        detected.append("devin")
+    for x in cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False).get("suggested_builders") or ():
+        _add_lane(str(x))
     return tuple(dict.fromkeys(detected))
 
 
@@ -419,8 +467,180 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
     return "\n".join(gen_lines) + nl, True
 
 
+def _parse_permissions_value(blk: Sequence[str], rel_path: str, label: str) -> Any:
+    dedented = _reindent(blk, -(len(blk[0]) - len(blk[0].lstrip(" "))))
+    try:
+        parsed = yaml.safe_load("\n".join(dedented))
+    except yaml.YAMLError as exc:
+        raise UpgradeError(f"malformed {label} permissions block in {rel_path}: {exc}", config_valid=True) from exc
+    if not isinstance(parsed, Mapping) or set(parsed.keys()) != {"permissions"}:
+        raise UpgradeError(f"malformed {label} permissions block in {rel_path}", config_valid=True)
+    val = parsed["permissions"]
+    if isinstance(val, str):
+        if val not in VALID_PERMISSION_SCALARS:
+            raise UpgradeError(f"invalid {label} permissions value {val!r} in {rel_path}", config_valid=True)
+        return val
+    if isinstance(val, Mapping):
+        norm: dict[str, str] = {}
+        for k, v in val.items():
+            if not isinstance(k, str) or not PERMISSION_SCOPE_RE.fullmatch(k) or not isinstance(v, str) or v not in VALID_PERMISSION_LEVELS:
+                raise UpgradeError(f"invalid {label} permission entry {k!r}: {v!r} in {rel_path}", config_valid=True)
+            norm[k] = v
+        return norm
+    raise UpgradeError(f"malformed {label} permissions value in {rel_path}", config_valid=True)
+
+
+def _capture_yaml_block(lines: Sequence[str], start: int, ind: int) -> tuple[int, int]:
+    idx = start + 1
+    while idx < len(lines) and (not lines[idx].strip() or len(lines[idx]) - len(lines[idx].lstrip(" ")) > ind):
+        idx += 1
+    end = idx
+    while end > start + 1 and not lines[end - 1].strip():
+        end -= 1
+    return end, idx
+
+
+def _parse_workflow_permissions(
+    lines: Sequence[str],
+) -> tuple[tuple[int, int, int] | None, bool, dict[str, tuple[int, int, int]], dict[str, tuple[int, int]], dict[str, int], set[str], int, int]:
+    """Parse top-level and per-job `permissions:` spans plus job bounds and ambiguity flags."""
+    top_perm: tuple[int, int, int] | None = None
+    top_dup = False
+    job_perms: dict[str, tuple[int, int, int]] = {}
+    job_bounds: dict[str, tuple[int, int]] = {}
+    job_child_inds: dict[str, int] = {}
+    ambiguous: set[str] = set()
+    idx, jobs_line, jobs_count = 0, -1, 0
+    in_jobs, jobs_ind, job_key_ind = False, -1, -1
+    cur_job: str | None = None
+    cur_job_start, job_child_ind = -1, -1
+    in_steps, steps_ind = False, -1
+
+    def _close_job(end_idx: int) -> None:
+        nonlocal cur_job, cur_job_start, job_child_ind, in_steps, steps_ind
+        if cur_job is not None and cur_job not in job_bounds:
+            job_bounds[cur_job] = (cur_job_start, end_idx)
+            job_child_inds[cur_job] = job_child_ind if job_child_ind > job_key_ind else (job_key_ind + 2)
+        cur_job, cur_job_start, job_child_ind, in_steps, steps_ind = None, -1, -1, False, -1
+
+    while idx < len(lines):
+        ln = lines[idx]
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        cur_ind = len(ln) - len(ln.lstrip(" "))
+        if in_jobs and cur_ind <= jobs_ind:
+            _close_job(idx)
+            in_jobs = False
+        if not in_jobs:
+            if cur_ind == 0 and PERMISSIONS_KEY_RE.match(stripped):
+                end, next_idx = _capture_yaml_block(lines, idx, 0)
+                if top_perm is not None:
+                    top_dup = True
+                else:
+                    top_perm = (0, idx, end)
+                idx = next_idx
+                continue
+            if cur_ind == 0 and re.match(r"^jobs\s*:\s*(?:#.*)?$", stripped):
+                in_jobs, jobs_ind, job_key_ind = True, 0, -1
+                if jobs_line < 0:
+                    jobs_line = idx
+                jobs_count += 1
+            idx += 1
+            continue
+        if in_steps and (cur_ind < steps_ind or (cur_ind == steps_ind and not re.match(r"^-\s+", stripped))):
+            in_steps = False
+        if job_key_ind < 0:
+            job_key_ind = cur_ind
+        if cur_ind == job_key_ind:
+            _close_job(idx)
+            if m := JOB_KEY_RE.match(ln):
+                job_id = m.group(2) or m.group(3) or m.group(4)
+                if job_id in job_bounds or job_id == cur_job:
+                    ambiguous.add(job_id)
+                cur_job, cur_job_start = job_id, idx
+            idx += 1
+            continue
+        if cur_job is None or cur_ind < job_key_ind:
+            idx += 1
+            continue
+        if job_child_ind < 0:
+            job_child_ind = cur_ind
+        if cur_ind == job_child_ind and PERMISSIONS_KEY_RE.match(stripped):
+            end, next_idx = _capture_yaml_block(lines, idx, cur_ind)
+            if cur_job in job_perms:
+                ambiguous.add(cur_job)
+            else:
+                job_perms[cur_job] = (cur_ind, idx, end)
+            idx = next_idx
+            continue
+        if cur_ind == job_child_ind and re.match(r"^steps\s*:\s*(?:#.*)?$", stripped):
+            in_steps, steps_ind, idx = True, cur_ind, idx + 1
+            continue
+        if in_steps and (m := re.match(r"^(\s+)-\s+", ln)):
+            _, idx = _capture_yaml_block(lines, idx, len(m.group(1)))
+            continue
+        idx += 1
+
+    _close_job(len(lines))
+    return top_perm, top_dup, job_perms, job_bounds, job_child_inds, ambiguous, jobs_line, jobs_count
+
+
+def _preserve_workflow_permissions(existing: str, generated: str, rel_path: str) -> tuple[str, bool]:
+    ex_lines = existing.splitlines()
+    gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
+    ex_top, ex_top_dup, ex_jperms, _, _, ex_ambig, _, ex_jcnt = _parse_workflow_permissions(ex_lines)
+    gen_top, gen_top_dup, gen_jperms, gen_jbounds, gen_jchild, gen_ambig, gen_jline, gen_jcnt = _parse_workflow_permissions(gen_lines)
+    if ex_top_dup or gen_top_dup:
+        raise UpgradeError(f"ambiguous duplicate top-level permissions block in {rel_path}; review manually", config_valid=True)
+
+    edits: list[tuple[int, int, list[str]]] = []
+    if ex_top is not None:
+        ex_ind, ex_s, ex_e = ex_top
+        ex_blk = ex_lines[ex_s:ex_e]
+        ex_val = _parse_permissions_value(ex_blk, rel_path, "top-level")
+        if gen_top is not None:
+            gen_ind, gen_s, gen_e = gen_top
+            gen_val = _parse_permissions_value(gen_lines[gen_s:gen_e], rel_path, "top-level")
+            if ex_val != gen_val:
+                edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
+        else:
+            if gen_jline < 0:
+                raise UpgradeError(f"cannot place custom top-level permissions in {rel_path} (no jobs block); review manually", config_valid=True)
+            prefix = [""] if (gen_jline > 0 and gen_lines[gen_jline - 1].strip()) else []
+            edits.append((gen_jline, gen_jline, prefix + _reindent(ex_blk, -ex_ind) + [""]))
+
+    if ex_jperms:
+        if ex_jcnt != 1 or gen_jcnt != 1:
+            raise UpgradeError(f"ambiguous jobs block while preserving job permissions in {rel_path}; review manually", config_valid=True)
+        for job_id, (ex_ind, ex_s, ex_e) in ex_jperms.items():
+            ex_blk = ex_lines[ex_s:ex_e]
+            ex_val = _parse_permissions_value(ex_blk, rel_path, f"job {job_id!r}")
+            if job_id in ex_ambig or job_id in gen_ambig or job_id not in gen_jbounds:
+                raise UpgradeError(f"cannot cleanly preserve custom permissions for job {job_id!r} in {rel_path} (missing or ambiguous target job); review manually", config_valid=True)
+            if job_id in gen_jperms:
+                gen_ind, gen_s, gen_e = gen_jperms[job_id]
+                gen_val = _parse_permissions_value(gen_lines[gen_s:gen_e], rel_path, f"job {job_id!r}")
+                if ex_val != gen_val:
+                    edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
+            else:
+                ins = gen_jbounds[job_id][0] + 1
+                edits.append((ins, ins, _reindent(ex_blk, gen_jchild[job_id] - ex_ind)))
+
+    if not edits:
+        return generated, False
+    for s, e, new_blk in sorted(edits, key=lambda item: item[0], reverse=True):
+        gen_lines[s:e] = new_blk
+    return "\n".join(gen_lines) + nl, True
+
+
 def _is_wrapper_path(rel_path: str, entry: Mapping[str, Any]) -> bool:
     return rel_path.startswith("tools/") and rel_path != cm_migration.STANDALONE_PIN_RELATIVE_PATH and (entry.get("source") == "product-support-wrapper" or rel_path.endswith(".sh") or rel_path.startswith("tools/lanes/"))
+
+
+def _is_lane_doc_path(rel_path: str) -> bool:
+    return rel_path.startswith("docs/lanes/") and rel_path.endswith(".md")
 
 
 def _atomic_write(repo_root: Path, rel_path: str, text: str, mode: int) -> None:
@@ -446,7 +666,7 @@ def _atomic_write(repo_root: Path, rel_path: str, text: str, mode: int) -> None:
 def run_upgrade(
     *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
     builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
-    replace_wrappers: bool = False,
+    replace_wrappers: bool = False, replace_docs: bool = False,
 ) -> tuple[dict[str, Any], int]:
     mode, raw_repo = ("check" if check else ("dry-run" if dry_run else "apply")), Path(repo).expanduser()
     if raw_repo.is_symlink() or not raw_repo.is_dir():
@@ -491,6 +711,9 @@ def run_upgrade(
             if pin_ref:
                 rendered = re.sub(rf"(?m)^{STANDALONE_REF_KEY}=.*$", lambda _m: f'{STANDALONE_REF_KEY}="{pin_ref}"', rendered)
         if existing is not None and wf_lint.is_github_workflow_path(rel_path):
+            rendered, perm_ok = _preserve_workflow_permissions(existing, rendered, rel_path)
+            if perm_ok:
+                preserved.add("workflow_permissions")
             rendered, app_ok = _preserve_github_app_token_step(existing, rendered, rel_path)
             if app_ok:
                 preserved.add("github_app_token_step")
@@ -506,6 +729,10 @@ def run_upgrade(
             if status == "preserved":
                 preserved.add(rel_path)
         elif existing != rendered and _is_wrapper_path(rel_path, entry) and not replace_wrappers:
+            status, added, removed = "preserved_custom", 0, 0
+            counts["preserved"] += 1
+            preserved.add(rel_path)
+        elif existing != rendered and _is_lane_doc_path(rel_path) and not replace_docs:
             status, added, removed = "preserved_custom", 0, 0
             counts["preserved"] += 1
             preserved.add(rel_path)
@@ -558,7 +785,7 @@ def render_upgrade_text(report: Mapping[str, Any]) -> str:
         f"Validation: config={'valid' if v['config_valid'] else 'invalid'}, actionlint={v['actionlint']}",
         f"Summary: {s['created']} created, {s['updated']} updated, {s['unchanged']} unchanged, {s['preserved']} preserved",
         *(f"  {f['status'].upper()} {f['path']} (+{f['added_lines']}/-{f['removed_lines']})" for f in changed),
-        *(f"  PRESERVED_CUSTOM {f['path']} (local edits kept; pass --replace-wrappers to overwrite)" for f in custom_wrappers),
+        *(f"  PRESERVED_CUSTOM {f['path']} (local edits kept; pass {'--replace-docs' if _is_lane_doc_path(f['path']) else '--replace-wrappers'} to overwrite)" for f in custom_wrappers),
         f"Next: {next_map[report['mode']] if changed else 'repository is already up to date; no changes needed.'}",
     ]) + "\n"
 
@@ -573,10 +800,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", help="Emit JSON report")
     p.add_argument("--no-actionlint", action="store_true", help="Skip actionlint validation")
     p.add_argument("--replace-wrappers", action="store_true", help="Overwrite customized tools/ wrapper scripts")
+    p.add_argument("--replace-docs", action="store_true", help="Overwrite customized docs/lanes/*.md standing instructions")
     args = p.parse_args(argv)
     mode = "check" if args.check else ("dry-run" if args.dry_run else "apply")
     try:
-        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers)
+        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers, replace_docs=args.replace_docs)
     except (UpgradeError, OSError) as exc:
         cfg_ok, lint_st = (exc.config_valid, exc.actionlint) if isinstance(exc, UpgradeError) else (False, "skipped")
         if args.json:
