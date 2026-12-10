@@ -916,6 +916,7 @@ def render_setup_drift_report(
     profile: str | None = None,
     builders: str = "",
     add_repositories: Sequence[str] = (),
+    include_agent_rules: bool = True,
 ) -> dict[str, Any]:
     repo_path = repo_path.expanduser().resolve()
     if not repo_path.is_dir():
@@ -964,6 +965,7 @@ def render_setup_drift_report(
         builders=builder_lanes,
         repo_root=repo_path,
         source_kind=source_kind,
+        include_agent_rules=include_agent_rules,
         **extra_plan_kwargs,
     )
     generated = _generated_setup_files_from_plan(
@@ -1293,6 +1295,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="OWNER/REPO",
         help="append a sibling repository target while rendering the setup plan",
     )
+    setup_drift.add_argument(
+        "--no-agent-rules",
+        action="store_true",
+        help="omit .code-mower/AGENT_RULES.md from the expected setup plan",
+    )
     setup_drift.add_argument("--limit", type=int, default=50, help="changed paths to show in text output")
     setup_drift.add_argument("--json", action="store_true")
     aliases = subparsers.add_parser("runner-aliases")
@@ -1454,6 +1461,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile=args.profile,
                 builders=args.builders,
                 add_repositories=tuple(args.add_repo),
+                include_agent_rules=not args.no_agent_rules,
             )
         except (OSError, ValueError) as exc:
             payload = {

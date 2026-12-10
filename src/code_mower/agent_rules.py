@@ -115,6 +115,7 @@ _BOT_AUTHORS_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_BOT_AUTHORS\Z")
 _GEN_AUTHORS_OUTER_RE = re.compile(r"^\$\{\{\s*format\('\{\{([^']*)\}\}',\s*(.+)\)\s*\}\}\Z")
 _GEN_AUTHORS_PAIR_RE = re.compile(r'^"([A-Z][A-Z0-9_]{0,63})":\{(\d+)\}\Z')
 _GEN_AUTHORS_ARG_RE = re.compile(r"^toJSON\(vars\.([A-Z][A-Z0-9_]{0,63})\s*\|\|\s*''\)\Z")
+_GEN_AUTHORS_ANY_ARG_RE = re.compile(r"toJSON\((?:[^()']|'(?:''|[^'])*')+\)")
 _STD_APP_SECRETS_IF_RE = re.compile(
     r"^(?:"
     r"secrets\.CODE_MOWER_APP_ID\s*!=\s*['\"]{2}\s*&&\s*secrets\.CODE_MOWER_APP_PRIVATE_KEY\s*!=\s*['\"]{2}"
@@ -342,6 +343,41 @@ def _is_standard_generated_authors_expr(value: str) -> bool:
     return True
 
 
+def _extract_custom_authors_json_keys(custom_json: str) -> set[str]:
+    stripped = custom_json.strip()
+    if stripped.startswith("${{"):
+        expr = _validate_gha_expr(stripped, field="audit_bot_authors_json")
+        match = _GEN_AUTHORS_OUTER_RE.fullmatch(expr)
+        if not match:
+            raise ValueError(
+                "custom audit_bot_authors_json expression cannot be verified for selected lanes; reconcile manually"
+            )
+        pairs = [p.strip() for p in match.group(1).split(",") if p.strip()]
+        args_str = match.group(2).strip()
+        args = _GEN_AUTHORS_ANY_ARG_RE.findall(args_str)
+        if not pairs or len(pairs) != len(args) or ", ".join(args) != args_str:
+            raise ValueError("custom audit_bot_authors_json format() expression is malformed; reconcile manually")
+        keys: set[str] = set()
+        for idx, pair in enumerate(pairs):
+            pm = _GEN_AUTHORS_PAIR_RE.fullmatch(pair)
+            if not pm or int(pm.group(2)) != idx:
+                raise ValueError("custom audit_bot_authors_json format() keys are malformed; reconcile manually")
+            keys.add(pm.group(1))
+        return keys
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        raise ValueError("custom audit_bot_authors_json must be a valid JSON object of string author overrides") from None
+    if not isinstance(parsed, dict) or not all(
+        isinstance(k, str) and _ENV_VAR_RE.fullmatch(k) and isinstance(v, str)
+        for k, v in parsed.items()
+    ):
+        raise ValueError(
+            "custom audit_bot_authors_json must be a JSON object mapping uppercase env names to strings"
+        )
+    return set(parsed)
+
+
 def _format_author_input_yaml(value: str) -> str:
     try:
         return _validate_gha_expr(value, field="author_input")
@@ -529,7 +565,8 @@ def render_thin_gate_caller_workflow(
             preserved_authors["audit_bot_authors_json"]
         ):
             custom_json = preserved_authors["audit_bot_authors_json"]
-            missing_envs = [name for name in remaining_env_vars if name not in custom_json]
+            custom_keys = _extract_custom_authors_json_keys(custom_json)
+            missing_envs = [name for name in remaining_env_vars if name not in custom_keys]
             if missing_envs:
                 raise ValueError(
                     "custom audit_bot_authors_json does not include selected lane author variables "

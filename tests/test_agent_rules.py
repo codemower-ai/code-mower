@@ -920,6 +920,23 @@ class AgentRulesTests(unittest.TestCase):
             drift_report = cm_mig_drift.render_setup_drift_report(repo_path=drift_no_app_dir)
             gate_drift_entry = next(f for f in drift_report["files"] if f["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertEqual(gate_drift_entry["classification"], "same", msg=gate_drift_entry)
+            # setup-drift --no-agent-rules matches a repo initialized with --no-agent-rules with zero AGENT_RULES drift
+            no_rules_drift_dir = td / "drift-no-agent-rules"
+            no_rules_plan = code_mower_init.render_init_plan(
+                cfg_obj, profile_id="recommended", package_mode=True, repo_root=None, include_agent_rules=False
+            )
+            code_mower_init.apply_init_plan(no_rules_plan, no_rules_drift_dir, source_root=ROOT)
+            (no_rules_drift_dir / "code-mower.yml").write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            subprocess.run(["git", "init"], cwd=no_rules_drift_dir, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=no_rules_drift_dir, check=True, capture_output=True)
+            no_rules_buf = io.StringIO()
+            with contextlib.redirect_stdout(no_rules_buf):
+                drift_rc = cm_mig_drift.main(["setup-drift", "--repo-path", str(no_rules_drift_dir), "--no-agent-rules", "--json"])
+            self.assertEqual(drift_rc, 0)
+            no_rules_drift = json.loads(no_rules_buf.getvalue())
+            self.assertNotIn(agent_rules.AGENT_RULES_PATH, {f["path"] for f in no_rules_drift["files"]})
+            self.assertEqual(no_rules_drift["counts"]["differs"], 0)
+            self.assertEqual(no_rules_drift["counts"]["new"], 0)
             # Switching profile refreshes standard generated audit_bot_authors_json for newly added merge-authority lanes
             cfg_3m = {**cfg_obj, "lanes": {**cfg_obj["lanes"], "greptile": {**cfg_obj["lanes"]["greptile"], "merge_authority": True, "informational": False}}}
             prof_switch_dir = td / "profile-switch-thin"
@@ -1180,6 +1197,19 @@ class AgentRulesTests(unittest.TestCase):
             )
             with self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg_3m, profile_id="deep_review", package_mode=True, repo_root=custom_json_dir, reusable_gate_ref="v1.8.1")
+            # Malformed JSON, non-object JSON, non-string values, and substring-only spoofing in custom audit_bot_authors_json fail closed
+            for bad_custom_json in (
+                "{not-json",
+                '["CLAUDE_AUDIT_BOT_AUTHORS","CODEX_BOT_AUTHORS"]',
+                '{"CLAUDE_AUDIT_BOT_AUTHORS":123,"CODEX_BOT_AUTHORS":"ok"}',
+                '{"OTHER_BOT_AUTHORS":"CLAUDE_AUDIT_BOT_AUTHORS,CODEX_BOT_AUTHORS"}',
+                "${{ vars.OPAQUE_AUTHORS_JSON }}",
+            ):
+                with self.subTest(bad_custom_json=bad_custom_json), self.assertRaises(ValueError):
+                    agent_rules.render_thin_gate_caller_workflow(
+                        reusable_ref="v1.8.0",
+                        author_inputs={"audit_bot_authors_json": bad_custom_json},
+                    )
             # Unportable standalone author override expression fails closed
             (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
