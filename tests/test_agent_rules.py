@@ -169,23 +169,43 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(explicit_rec["profile"], "recommended")
             rec_gate = next(f for f in explicit_rec["files"] if f["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertEqual(rec_gate["classification"], "differs")
-            # init --apply without --reusable-gate-ref preserves existing thin caller & App token setting
-            staged_dir = Path(tmp) / "staged"
-            prev_cwd, regen_buf = Path.cwd(), io.StringIO()
+            # init --apply without --reusable-gate-ref or --profile preserves thin caller, profile & App token
+            staged_dir, bumped_dir, override_dir = Path(tmp) / "staged", Path(tmp) / "bumped", Path(tmp) / "override"
+            prev_cwd = Path.cwd()
             try:
                 os.chdir(repo)
-                with contextlib.redirect_stdout(regen_buf):
+                with contextlib.redirect_stdout(io.StringIO()):
                     regen_rc = code_mower_cli.main([
-                        "init", "code-mower.yml", "--profile", "deep_review",
+                        "init", "code-mower.yml",
                         "--apply", "--output-dir", str(staged_dir), "--skip-actionlint", "--json",
+                    ])
+                    bump_rc = code_mower_cli.main([
+                        "init", "code-mower.yml", "--reusable-gate-ref", "v1.8.1",
+                        "--apply", "--output-dir", str(bumped_dir), "--skip-actionlint", "--json",
+                    ])
+                    override_rc = code_mower_cli.main([
+                        "init", "code-mower.yml", "--reusable-gate-ref", "v1.8.1",
+                        "--no-use-github-app-token", "--profile", "recommended",
+                        "--apply", "--output-dir", str(override_dir), "--skip-actionlint", "--json",
                     ])
             finally:
                 os.chdir(prev_cwd)
-            self.assertEqual(regen_rc, 0)
+            self.assertEqual((regen_rc, bump_rc, override_rc), (0, 0, 0))
             self.assertEqual(
                 (staged_dir / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"),
                 (repo / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"),
             )
+            bumped_gate = (bumped_dir / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8")
+            self.assertIn("code-mower-gate-reusable.yml@v1.8.1", bumped_gate)
+            self.assertIn('runtime_ref: "v1.8.1"', bumped_gate)
+            self.assertIn('lane_profile: "deep_review"', bumped_gate)
+            self.assertIn("use_github_app_token: true", bumped_gate)
+            self.assertIn("CODE_MOWER_APP_ID", (bumped_dir / "required-secrets.txt").read_text(encoding="utf-8"))
+            override_gate = (override_dir / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8")
+            self.assertIn('lane_profile: "recommended"', override_gate)
+            self.assertIn("use_github_app_token: false", override_gate)
+            self.assertNotIn("CODE_MOWER_APP_ID", override_gate)
+            self.assertNotIn("CODE_MOWER_APP_ID", (override_dir / "required-secrets.txt").read_text(encoding="utf-8"))
 
     def test_reusable_gate_workflow_schema_actionlint_and_runtime_behaviors(self) -> None:
         text = REUSABLE_WORKFLOW_PATH.read_text(encoding="utf-8")

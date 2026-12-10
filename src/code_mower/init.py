@@ -2795,7 +2795,7 @@ def _detect_existing_reusable_gate(repo_root: str | Path | None) -> dict[str, An
 
 def render_init_plan(
     config: Mapping[str, Any],
-    profile_id: str = "recommended",
+    profile_id: str | None = None,
     config_path: str = "code-mower.example.yml",
     *,
     package_mode: bool | None = None,
@@ -2813,9 +2813,20 @@ def render_init_plan(
     graphify: bool = False,
     include_agent_rules: bool = True,
     reusable_gate_ref: str | None = None,
-    use_github_app_token: bool = False,
+    use_github_app_token: bool | None = None,
 ) -> RenderedPlan:
-    if use_github_app_token and reusable_gate_ref is None:
+    detected_gate = _detect_existing_reusable_gate(repo_root)
+    if profile_id is None:
+        detected_profile = detected_gate.get("lane_profile") if detected_gate is not None else None
+        raw_profiles = config.get("profiles")
+        profile_id = (
+            detected_profile
+            if isinstance(detected_profile, str)
+            and isinstance(raw_profiles, Mapping)
+            and detected_profile in raw_profiles
+            else "recommended"
+        )
+    if use_github_app_token is True and reusable_gate_ref is None and detected_gate is None:
         raise ConfigError("--use-github-app-token requires --reusable-gate-ref")
     if reusable_gate_ref is not None:
         try:
@@ -3196,18 +3207,19 @@ def render_init_plan(
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
 
-    if reusable_gate_ref is not None and not merge_authority_lanes:
+    if (reusable_gate_ref is not None or use_github_app_token is True) and not merge_authority_lanes:
         raise ConfigError(
             f"--reusable-gate-ref requires a profile with at least one merge-authority lane; profile {profile.profile_id!r} has none"
         )
 
     effective_reusable_ref = reusable_gate_ref
-    effective_use_app_token = use_github_app_token
-    if effective_reusable_ref is None and not effective_use_app_token and merge_authority_lanes:
-        detected_gate = _detect_existing_reusable_gate(repo_root)
-        if detected_gate is not None:
-            effective_reusable_ref = str(detected_gate["reusable_gate_ref"])
-            effective_use_app_token = bool(detected_gate["use_github_app_token"])
+    if effective_reusable_ref is None and merge_authority_lanes and detected_gate is not None:
+        effective_reusable_ref = str(detected_gate["reusable_gate_ref"])
+    effective_use_app_token = (
+        bool(use_github_app_token)
+        if use_github_app_token is not None
+        else (bool(detected_gate["use_github_app_token"]) if detected_gate is not None else False)
+    )
 
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:
         workflow_targets.add(GATE_WORKFLOW_PATH)
@@ -3724,7 +3736,7 @@ def main(argv: list[str] | None = None) -> int:
     # Defaulted after parsing so that an explicit positional selection stays
     # distinguishable from the default even when it names the same file.
     parser.add_argument("config", nargs="?", default=None)
-    parser.add_argument("--profile", default="recommended")
+    parser.add_argument("--profile", default=None)
     parser.add_argument(
         "--with", dest="participants", metavar="PARTICIPANTS",
         help="select participants, for example claude,codex,devin; saves session defaults",
@@ -3840,7 +3852,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-agent-rules", action="store_true", help="skip generating canonical .code-mower/AGENT_RULES.md")
     parser.add_argument("--reusable-gate-ref", default=None, metavar="REF", help="emit thin reusable workflow_call gate pinned to a 40-hex SHA or SemVer tag vX.Y.Z")
-    parser.add_argument("--use-github-app-token", action="store_true", help="forward CODE_MOWER_APP_ID/CODE_MOWER_APP_PRIVATE_KEY to the thin reusable gate")
+    app_token_group = parser.add_mutually_exclusive_group()
+    app_token_group.add_argument("--use-github-app-token", dest="use_github_app_token", action="store_true", default=None, help="forward CODE_MOWER_APP_ID/CODE_MOWER_APP_PRIVATE_KEY to the thin reusable gate")
+    app_token_group.add_argument("--no-use-github-app-token", dest="use_github_app_token", action="store_false", help="disable CODE_MOWER_APP_ID/CODE_MOWER_APP_PRIVATE_KEY forwarding in the thin reusable gate")
     parser.add_argument("--json", action="store_true", help="emit dry-run plan as JSON")
     args = parser.parse_args(argv)
 
@@ -3907,7 +3921,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 "error: "
                 + implicit_starter_apply_error(
-                    profile_id=args.profile, output_dir=args.output_dir
+                    profile_id=args.profile or "recommended", output_dir=args.output_dir
                 ),
                 file=sys.stderr,
             )
@@ -3930,7 +3944,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.interactive:
             selected_participants = code_mower_participants.pick_participants(
                 selected_participants or code_mower_participants.picker_initial_participants(
-                    config, profile=args.profile,
+                    config, profile=args.profile or "recommended",
                 ),
             )
         if selected_participants is not None:
