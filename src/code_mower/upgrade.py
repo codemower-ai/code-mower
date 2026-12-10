@@ -158,7 +158,7 @@ def _extract_workflow_env_json(text: str, env_key: str) -> tuple[bool, Any]:
     return False, None
 
 
-def _extract_workflow_env_scalars(text: str, env_key: str) -> list[str]:
+def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expressions: bool = False) -> list[str]:
     yaml_mod = _load_yaml_module()
     found: list[str] = []
     if yaml_mod is not None:
@@ -185,7 +185,7 @@ def _extract_workflow_env_scalars(text: str, env_key: str) -> list[str]:
                 raw = env_map.get(env_key)
                 if isinstance(raw, str):
                     val = raw.strip()
-                    if val and "${{" not in val:
+                    if val and (include_expressions or "${{" not in val):
                         found.append(val)
         return found
     key_re = re.compile(rf"^\s+{re.escape(env_key)}\s*:\s*(.+)$")
@@ -202,7 +202,7 @@ def _extract_workflow_env_scalars(text: str, env_key: str) -> list[str]:
             continue
         if in_env and (m := key_re.match(line)):
             val = _unquote_yaml_value(m.group(1)).strip()
-            if val and "${{" not in val:
+            if val and (include_expressions or "${{" not in val):
                 found.append(val)
     return found
 
@@ -428,7 +428,7 @@ def _parse_pin_assignment_key(raw_key: str) -> str:
     return k
 
 
-def _extract_workflow_shell_refs(text: str) -> list[str]:
+def _extract_workflow_shell_refs(text: str, *, include_expressions: bool = False) -> list[str]:
     found: list[str] = []
     for line in text.splitlines():
         stripped = line.strip()
@@ -441,7 +441,13 @@ def _extract_workflow_shell_refs(text: str) -> list[str]:
             parts = shlex.split(raw_val, comments=True, posix=True)
         except ValueError:
             continue
-        if parts and parts[0] and "$" not in parts[0] and "${{" not in parts[0]:
+        if not parts or not parts[0]:
+            continue
+        if "${{" in parts[0]:
+            if include_expressions:
+                found.append(parts[0])
+            continue
+        if "$" not in parts[0]:
             found.append(parts[0])
     return found
 
@@ -536,7 +542,14 @@ def _detect_standalone_pin(
                 continue
             wf_text = _read_utf8(wf, wf.name)
             is_managed = wf.name in managed_wf_set
-            for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY):
+            for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY, include_expressions=True):
+                if "${{" in cand_url:
+                    if is_managed:
+                        raise UpgradeError(
+                            f"cannot preserve expression-based {STANDALONE_REPO_URL_KEY} in managed workflow {wf.name}; reconcile manually",
+                            config_valid=True,
+                        )
+                    continue
                 if cand_url != STANDALONE_REPO_URL_PLACEHOLDER and not cm_migration._is_standalone_pin_placeholder(cand_url):
                     validated_url = _validate_standalone_repo_url(cand_url)
                     standalone_wfs.add(wf.name)
@@ -551,7 +564,14 @@ def _detect_standalone_pin(
                             config_valid=True,
                         )
                     recovered_url = validated_url
-            for src_dir in _extract_workflow_env_scalars(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR"):
+            for src_dir in _extract_workflow_env_scalars(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR", include_expressions=True):
+                if "${{" in src_dir:
+                    if is_managed:
+                        raise UpgradeError(
+                            f"cannot preserve expression-based CODE_MOWER_STANDALONE_SOURCE_DIR in managed workflow {wf.name}; reconcile manually",
+                            config_valid=True,
+                        )
+                    continue
                 if not cm_migration._is_standalone_pin_placeholder(src_dir):
                     if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in src_dir):
                         raise UpgradeError(f"unsupported or invalid CODE_MOWER_STANDALONE_SOURCE_DIR value in {wf.name}", config_valid=True)
@@ -569,10 +589,17 @@ def _detect_standalone_pin(
                         )
                     recovered_src = src_dir
             cand_refs = [
-                *_extract_workflow_env_scalars(wf_text, STANDALONE_REF_KEY),
-                *_extract_workflow_shell_refs(wf_text),
+                *_extract_workflow_env_scalars(wf_text, STANDALONE_REF_KEY, include_expressions=True),
+                *_extract_workflow_shell_refs(wf_text, include_expressions=True),
             ]
             for cand_ref in cand_refs:
+                if "${{" in cand_ref:
+                    if is_managed:
+                        raise UpgradeError(
+                            f"cannot preserve expression-based {STANDALONE_REF_KEY} in managed workflow {wf.name}; reconcile manually",
+                            config_valid=True,
+                        )
+                    continue
                 if not cm_migration._is_standalone_pin_placeholder(cand_ref):
                     validated_ref = _validate_pin_ref(cand_ref)
                     standalone_wfs.add(wf.name)
@@ -1926,8 +1953,8 @@ def render_upgrade_text(report: Mapping[str, Any]) -> str:
     overrides = report.get("preserved_overrides") or []
     next_map = {
         "apply": "review `git diff` and open a single repo-level PR with these upgraded files.",
-        "dry-run": "rerun without --dry-run to apply, then review `git diff` and open a single repo-level PR.",
-        "check": "run `code-mower upgrade` to apply, then review `git diff` and open a single repo-level PR.",
+        "dry-run": "rerun the same command without --dry-run to apply, then review `git diff` and open a single repo-level PR.",
+        "check": "rerun the same command without --check to apply, then review `git diff` and open a single repo-level PR.",
     }
     return "\n".join([
         f"Code Mower upgrade ({report['mode']})", f"Repo: {report['repo_root']} (profile: {report['profile']})",

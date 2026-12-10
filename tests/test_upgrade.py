@@ -77,6 +77,9 @@ class UpgradeTests(unittest.TestCase):
 
             check_report, check_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True)
             self.assertEqual((check_code, check_report["summary"]["updated"], check_report["summary"]["created"]), (1, 2, 1))
+            check_text = upgrade.render_upgrade_text(check_report)
+            self.assertIn("without --check", check_text)
+            self.assertNotIn("run `code-mower upgrade` to apply", check_text)
             self.assertEqual((gate.read_text(encoding="utf-8"), missing_sh.exists(), stat.S_IMODE(chmod_sh.stat().st_mode) & 0o111), (gate_drifted, False, 0))
 
             dry_report, dry_code = upgrade.run_upgrade(repo=repo, profile="recommended", dry_run=True)
@@ -955,6 +958,25 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/org/code-mower-mirror.git"', pin_file.read_text(encoding="utf-8"))
             res_chk, res_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((res_chk_c, res_chk["summary"]["updated"], res_chk["summary"]["created"]), (0, 0, 0))
+
+            # Expression-based standalone settings (${{ vars.* }}) in managed workflows fail closed
+            # (both with PyYAML and under pure-stdlib fallback) rather than being silently overwritten.
+            wf_a_clean = wf_a.read_text(encoding="utf-8")
+            for expr_key, expr_val in (
+                ("CODE_MOWER_STANDALONE_REF", "${{ vars.CODE_MOWER_REF }}"),
+                ("CODE_MOWER_STANDALONE_REPO_URL", "${{ vars.CODE_MOWER_REPO_URL }}"),
+                ("CODE_MOWER_STANDALONE_SOURCE_DIR", "${{ vars.CODE_MOWER_SRC_DIR }}"),
+            ):
+                wf_a_expr = wf_a_clean.replace("jobs:\n", f"env:\n  {expr_key}: {expr_val}\njobs:\n", 1)
+                wf_a.write_text(wf_a_expr, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=expr_key) as expr_ctx:
+                    upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn(expr_key, str(expr_ctx.exception))
+                self.assertEqual(wf_a.read_text(encoding="utf-8"), wf_a_expr)
+                with patch.dict(sys.modules, {"yaml": None}):
+                    with self.assertRaises(upgrade.UpgradeError, msg=f"{expr_key}-noyaml"):
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            wf_a.write_text(wf_a_clean, encoding="utf-8")
 
             # Shell `export KEY=value` syntax in tools/code_mower_standalone_pin.env is preserved.
             pin_file.write_text(
