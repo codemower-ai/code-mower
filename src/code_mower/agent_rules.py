@@ -147,6 +147,7 @@ def render_thin_gate_caller_workflow(
     *,
     reusable_ref: str,
     use_github_app_token: bool = False,
+    enable_auto_merge: bool = True,
     policy_profile: str = DEFAULT_POLICY_PROFILE,
     lane_profile: str = DEFAULT_LANE_PROFILE,
     author_env_vars: Sequence[str] = DEFAULT_AUTHOR_ENV_VARS,
@@ -160,6 +161,8 @@ def render_thin_gate_caller_workflow(
     authorities_csv = _validate_decision_authorities(decision_authorities)
     if type(use_github_app_token) is not bool:
         raise ValueError("use_github_app_token must be a boolean")
+    if type(enable_auto_merge) is not bool:
+        raise ValueError("enable_auto_merge must be a boolean")
     if env_vars:
         pairs = ",".join(f'"{name}":{{{idx}}}' for idx, name in enumerate(env_vars))
         args = ", ".join(f"toJSON(vars.{name} || '')" for name in env_vars)
@@ -193,6 +196,7 @@ def render_thin_gate_caller_workflow(
         f"      lane_profile: \"{selected_lane_profile}\"\n"
         f"      policy_profile: \"{profile_name}\"\n"
         f"      use_github_app_token: {'true' if use_github_app_token else 'false'}\n"
+        f"      enable_auto_merge: {'true' if enable_auto_merge else 'false'}\n"
         f"      audit_bot_authors_json: {authors_expr}\n"
         "    secrets:\n"
         "      CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n"
@@ -227,6 +231,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             return None
         with_block = job.get("with") if isinstance(job.get("with"), Mapping) else {}
         raw_app = with_block.get("use_github_app_token", False)
+        raw_enable_am = with_block.get("enable_auto_merge", True)
         raw_profile = with_block.get("lane_profile")
         lane_profile: str | None = None
         if isinstance(raw_profile, str):
@@ -237,6 +242,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
         return {
             "reusable_gate_ref": reusable_ref,
             "use_github_app_token": raw_app if type(raw_app) is bool else False,
+            "enable_auto_merge": raw_enable_am if type(raw_enable_am) is bool else True,
             "lane_profile": lane_profile,
         }
     return None
@@ -271,3 +277,35 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool:
         return bool(detected["use_github_app_token"])
     active = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     return "secrets.CODE_MOWER_APP_ID" in active and "secrets.CODE_MOWER_APP_PRIVATE_KEY" in active
+
+
+def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool:
+    """Return False if an existing gate workflow in `repo_root` explicitly disables auto-merge."""
+    if repo_root is None:
+        return True
+    gate_path = Path(repo_root) / GATE_WORKFLOW_RELPATH
+    try:
+        if gate_path.is_symlink() or not gate_path.is_file():
+            return True
+        text = gate_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return True
+    detected = detect_thin_gate_caller(text)
+    if detected is not None:
+        return bool(detected["enable_auto_merge"])
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return True
+    if not isinstance(parsed, Mapping):
+        return True
+    env_map = parsed.get("env")
+    if isinstance(env_map, Mapping) and "CODE_MOWER_GATE_ENABLE_AUTO_MERGE" in env_map:
+        raw = env_map["CODE_MOWER_GATE_ENABLE_AUTO_MERGE"]
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            return raw.strip().lower() != "false"
+    return True

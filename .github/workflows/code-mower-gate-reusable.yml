@@ -32,6 +32,11 @@ on:
         required: false
         type: boolean
         default: false
+      enable_auto_merge:
+        description: "Enable head-pinned auto-merge queue and revocation when the auto-merge label is used"
+        required: false
+        type: boolean
+        default: true
       claude_audit_bot_authors:
         description: "Optional comma-separated extra Claude audit bot logins"
         required: false
@@ -97,6 +102,13 @@ jobs:
           ref: ${{ inputs.runtime_ref }}
           path: runtime
           persist-credentials: false
+      - name: Set up Python for Code Mower gate runtime
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install Code Mower gate runtime dependencies
+        run: |
+          python3 -m pip install --disable-pip-version-check --no-cache-dir "${{ github.workspace }}/runtime"
       - name: Check optional GitHub App token configuration
         id: app-token-check
         if: inputs.use_github_app_token
@@ -126,6 +138,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/runtime/src
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ inputs.enable_auto_merge && 'true' || 'false' }}
           CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
           INPUT_HEAD_SHA: ${{ inputs.head_sha }}
@@ -171,10 +184,11 @@ jobs:
               print(f"Code Mower gate: {state} - {short}")
 
           pr_payload, auto_merge_label, automerge_revoke_attempted = None, "code-mower:auto-merge", False
+          enable_auto_merge = os.environ.get("CODE_MOWER_GATE_ENABLE_AUTO_MERGE", "true").strip().lower() == "true"
 
           def check_and_revoke_automerge(cur_state, cur_desc):
               global automerge_revoke_attempted
-              if isinstance(pr_payload, dict) and pr_payload.get("auto_merge"):
+              if enable_auto_merge and isinstance(pr_payload, dict) and pr_payload.get("auto_merge"):
                   try: cur_labels = live_label_names(pr_num)
                   except Exception: return "failure", "Could not verify auto-merge authorization label while auto-merge is queued"
                   if not auto_merge_label or auto_merge_label not in cur_labels:
@@ -381,7 +395,7 @@ jobs:
 
           gate_state, gate_desc = check_and_revoke_automerge(gate_state, gate_desc)
           post_status(head_sha, gate_state, gate_desc)
-          if gate_state == "success" and auto_merge_label:
+          if enable_auto_merge and gate_state == "success" and auto_merge_label:
               def revoke_or_fail(reason, fail_desc):
                   dis = subprocess.run(["gh", "pr", "merge", str(pr_num), "--repo", repo, "--disable-auto"], env=am_env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                   if dis.returncode == 0: print(f"::notice::Disabled queued auto-merge ({reason})."); return

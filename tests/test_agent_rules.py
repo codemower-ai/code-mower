@@ -287,6 +287,8 @@ class AgentRulesTests(unittest.TestCase):
         self.assertEqual(wf_call["inputs"]["head_sha"]["type"], "string")
         self.assertEqual(wf_call["inputs"]["lane_profile"]["default"], "recommended")
         self.assertEqual(wf_call["inputs"]["use_github_app_token"]["type"], "boolean")
+        self.assertEqual(wf_call["inputs"]["enable_auto_merge"]["type"], "boolean")
+        self.assertTrue(wf_call["inputs"]["enable_auto_merge"]["default"])
         for key in ("claude_audit_bot_authors", "codex_audit_bot_authors", "audit_bot_authors_json"):
             self.assertEqual(wf_call["inputs"][key]["type"], "string")
         for sec in ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "CODE_MOWER_GATE_AUTOMERGE_TOKEN", "DISPATCH_TOKEN"):
@@ -295,8 +297,12 @@ class AgentRulesTests(unittest.TestCase):
         conc_group = parsed["jobs"]["gate"]["concurrency"]["group"]
         self.assertIn("github.event.action == 'synchronize'", conc_group)
         self.assertIn("sync-{0}-{1}", conc_group)
-        # Optional GitHub App token step checks secrets non-fatally and falls back to github.token
+        # Runtime Python & package dependencies are explicitly provisioned before evaluation
         gate_steps = parsed["jobs"]["gate"]["steps"]
+        self.assertTrue(any(str(s.get("uses") or "").startswith("actions/setup-python@") for s in gate_steps))
+        self.assertTrue(any("pip install" in str(s.get("run") or "") and "runtime" in str(s.get("run") or "") for s in gate_steps))
+        self.assertEqual(gate_steps[-1]["env"]["CODE_MOWER_GATE_ENABLE_AUTO_MERGE"], "${{ inputs.enable_auto_merge && 'true' || 'false' }}")
+        # Optional GitHub App token step checks secrets non-fatally and falls back to github.token
         app_check = next(s for s in gate_steps if s.get("id") == "app-token-check")
         app_mint = next(s for s in gate_steps if s.get("id") == "app-token")
         self.assertEqual(app_check["if"], "inputs.use_github_app_token")
@@ -466,6 +472,31 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(eval_fail.returncode, 0, eval_fail.stderr)
             self.assertIn("state=failure", posted.read_text(encoding="utf-8"))
             self.assertIn("--disable-auto", merges.read_text(encoding="utf-8"))
+            # 12) enable_auto_merge=false publishes gate status without invoking gh pr merge (--auto or --disable-auto)
+            merges.unlink(missing_ok=True)
+            no_am = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "CODE_MOWER_GATE_ENABLE_AUTO_MERGE": "false", "MOCK_LABELS": "claude-audit-done,code-mower:auto-merge", "MOCK_AUTOMERGE": "1"}, text=True, capture_output=True, check=False)
+            self.assertEqual(no_am.returncode, 0, no_am.stderr)
+            self.assertIn("state=success", posted.read_text(encoding="utf-8"))
+            self.assertFalse(merges.exists())
+            # 13) Migrating standalone or thin gate with auto-merge disabled preserves enable_auto_merge: false
+            cfg_obj = load_config(STARTER_CONFIG)
+            no_am_standalone = td / "no-am-standalone"
+            (no_am_standalone / ".github/workflows").mkdir(parents=True)
+            (no_am_standalone / ".github/workflows/code-mower-gate.yml").write_text(
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                encoding="utf-8",
+            )
+            mig_no_am = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_am_standalone, reusable_gate_ref="v1.8.0")
+            mig_gate = next(e for e in mig_no_am.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertFalse(mig_gate["enable_auto_merge"])
+            self.assertIn("enable_auto_merge: false", mig_gate["rendered_text"])
+            no_am_thin = td / "no-am-thin"
+            (no_am_thin / ".github/workflows").mkdir(parents=True)
+            (no_am_thin / ".github/workflows/code-mower-gate.yml").write_text(mig_gate["rendered_text"], encoding="utf-8")
+            bump_no_am = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_am_thin, reusable_gate_ref="v1.8.1")
+            bump_gate = next(e for e in bump_no_am.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertFalse(bump_gate["enable_auto_merge"])
+            self.assertIn("enable_auto_merge: false", bump_gate["rendered_text"])
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:

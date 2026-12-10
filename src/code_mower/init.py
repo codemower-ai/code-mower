@@ -3229,6 +3229,15 @@ def render_init_plan(
             )
         )
     )
+    effective_enable_auto_merge = (
+        bool(detected_gate["enable_auto_merge"])
+        if detected_gate is not None
+        else (
+            code_mower_agent_rules.existing_gate_enables_auto_merge(repo_root)
+            if effective_reusable_ref is not None
+            else True
+        )
+    )
 
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:
         workflow_targets.add(GATE_WORKFLOW_PATH)
@@ -3248,6 +3257,7 @@ def render_init_plan(
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
                     reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
+                    enable_auto_merge=effective_enable_auto_merge,
                     policy_profile=policy_profile_name, lane_profile=profile.profile_id,
                     author_env_vars=gate_author_vars, decision_authorities=decision_authority_list,
                 )
@@ -3257,7 +3267,8 @@ def render_init_plan(
                 required_secrets.update(("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"))
             gate_entry: dict[str, Any] = {
                 "path": GATE_WORKFLOW_PATH, "source": "thin-reusable-gate-caller",
-                "reusable_ref": effective_reusable_ref, "use_github_app_token": effective_use_app_token, "rendered_text": thin_text,
+                "reusable_ref": effective_reusable_ref, "use_github_app_token": effective_use_app_token,
+                "enable_auto_merge": effective_enable_auto_merge, "rendered_text": thin_text,
             }
         else:
             gate_entry = _gate_workflow_entry(
