@@ -43,7 +43,12 @@ class MissingCommitObjectError(ContractError):
 def _git_commit_messages(
     checkout, base_sha: str, head_sha: str, *, expected_count: int | None = None
 ) -> tuple[str, ...]:
-    if not re.fullmatch(r"[0-9a-fA-F]{40}", base_sha) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
+    if (
+        not isinstance(base_sha, str)
+        or not isinstance(head_sha, str)
+        or not re.fullmatch(r"[0-9a-fA-F]{40}", base_sha)
+        or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha)
+    ):
         raise ContractError("Exact 40-hex base and head SHAs required for commit trailer lookup")
     if expected_count is not None and (
         type(expected_count) is not int or not 0 <= expected_count <= MAX_COMMIT_MESSAGES

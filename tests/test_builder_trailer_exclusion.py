@@ -452,6 +452,7 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
             )
 
             with (
+                patch.object(cap, "preflight_codex_cli", return_value="fixture"),
                 patch.object(cap, "fetch_pull_request", side_effect=[start_meta, moved_meta]),
                 patch.object(cap, "fetch_issue_comments", return_value=[]),
                 patch.object(cap, "_fetch_base_ref", return_value=base),
@@ -463,6 +464,7 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
             self.assertEqual(result.head_sha_end, moved_head)
 
             with (
+                patch.object(cap, "preflight_codex_cli", return_value="fixture"),
                 patch.object(cap, "fetch_pull_request", side_effect=[start_meta, start_meta]),
                 patch.object(cap, "fetch_issue_comments", return_value=[]),
                 patch.object(cap, "_fetch_base_ref", return_value=base),
@@ -470,6 +472,100 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
                 self.assertRaises(MissingCommitObjectError),
             ):
                 cap.audit_pr(config, REPO, 42)
+
+    def test_start_lineage_round_uses_actual_pr_base_not_default_policy_base(self) -> None:
+        import argparse
+        from code_mower.builder_lineage import History, Target
+        from code_mower.builder_lineage_producer import Snapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            default_base = pinned_repo(repo, policy())
+            git(repo, "checkout", "-qb", "release/1.0")
+            (repo / "release.txt").write_text("base\n", encoding="utf-8")
+            git(repo, "add", "release.txt")
+            # Unrelated commit between default_base and release/1.0 carries a DIFFERENT builder trailer.
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Release prep\n\nCODE_MOWER_BUILDER:claude")
+            release_base = git(repo, "rev-parse", "HEAD")
+
+            git(repo, "checkout", "-qb", "codex/stacked-fix")
+            (repo / "fix.txt").write_text("v1\n", encoding="utf-8")
+            git(repo, "add", "fix.txt")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "PR commit 1\n\nCODE_MOWER_BUILDER:codex")
+            head1 = git(repo, "rev-parse", "HEAD")
+
+            before_file = root / "before.json"
+            before_file.write_text(json.dumps({
+                "snapshot_complete": True, "kind": "pr", "number": "42", "pr_number": "42",
+                "pr_state": "OPEN", "branch": "codex/stacked-fix", "head_sha": head1,
+                "author": "human", "labels": ["builder:codex"],
+            }), encoding="utf-8")
+
+            class StackedGitFallbackIO:
+                def target(self):
+                    return Target(REPO, 42, "codex/stacked-fix", git(repo, "rev-parse", "HEAD"))
+
+                def snapshot(self, _target):
+                    return Snapshot(self.target(), "human", ("builder:codex",))
+
+                def history(self, _target):
+                    return History([])
+
+                def _json(self, endpoint):
+                    assert endpoint == f"repos/{REPO}/pulls/42"
+                    return complete_pr(
+                        {"base": {"repo": {"full_name": REPO}, "sha": release_base}},
+                        branch="codex/stacked-fix", head=self.target().head_sha,
+                        author="human", labels=["builder:codex"],
+                    )
+
+            class StackedApiIO(StackedGitFallbackIO):
+                def __init__(self) -> None:
+                    self.commit_calls = 0
+
+                def commit_messages(self, target, *, expected_count=None):
+                    self.commit_calls += 1
+                    from code_mower.provider_runners.lineage import _git_commit_messages
+                    return _git_commit_messages(repo, release_base, target.head_sha, expected_count=expected_count)
+
+            for index, io_obj in enumerate((StackedGitFallbackIO(), StackedApiIO())):
+                git(repo, "reset", "--hard", "-q", head1)
+                output = root / f"event-{index}.json"
+                args = argparse.Namespace(
+                    cwd=str(repo),
+                    writer_repo=REPO,
+                    writer_lane="codex",
+                    writer=f"round-{index}",
+                    writer_state_dir=str(root / f"state-{index}"),
+                    lineage_before=before_file,
+                    lineage_base=default_base,
+                    lineage_writer="codex-writer",
+                    lineage_output=output,
+                    lineage_handoff=None,
+                    lineage_handoff_root=None,
+                    lineage_store=None,
+                    lineage_create=False,
+                    lineage_branch=None,
+                    lineage_created=None,
+                )
+                observer, finish = lane_delivery._start_lineage_round(
+                    args, io=io_obj, runtime_observation=lambda: "ready",
+                )
+                observer.started(100 + index, 100 + index)
+                (repo / "fix.txt").write_text(f"v2-{index}\n", encoding="utf-8")
+                git(repo, "add", "fix.txt")
+                git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "PR commit 2\n\nCODE_MOWER_BUILDER:codex")
+                observer.finish(quiescent=True)
+                finish(argparse.Namespace(exit_code=0, reason="completed"))
+                event = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual(event["dimensions"]["lineage"]["current_writer"], "codex")
+                self.assertEqual(event["dimensions"]["lineage"]["contributors"], ["codex"])
+                if isinstance(io_obj, StackedApiIO):
+                    self.assertEqual(io_obj.commit_calls, 2)
 
 
 if __name__ == "__main__":

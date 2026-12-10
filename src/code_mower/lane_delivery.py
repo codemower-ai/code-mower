@@ -2369,7 +2369,11 @@ def _start_creation_round(args, *, io=None, runtime_observation=None):
         created = observer.bind_created(discover_created_pull(io, origin, branch, head_sha))
         snapshot = exact_snapshot(io, created)
         created_commits = (
-            _git_commit_messages(observer.checkout, origin.base_sha, created.head_sha)
+            (
+                io.commit_messages(created)
+                if hasattr(io, "commit_messages")
+                else _git_commit_messages(observer.checkout, origin.base_sha, created.head_sha)
+            )
             if identity.enabled
             else ()
         )
@@ -2426,12 +2430,31 @@ def _start_lineage_round(args, *, io=None, runtime_observation=None):
     # Public-only is explicitly selected for ordinary first writes/first takeover.
     # A selected continuation or re-handoff must read the existing private record.
     previous = store.read(before.target) if store is not None and not args.lineage_create else None
+    def _round_commit_messages(target, *, pr_payload=None):
+        if not identity.enabled:
+            return ()
+        if hasattr(io, "commit_messages"):
+            expected_count = (
+                pr_payload["commits"]
+                if isinstance(pr_payload, dict) and "commits" in pr_payload
+                else None
+            )
+            return io.commit_messages(target, expected_count=expected_count)
+        if pr_payload is None and hasattr(io, "_json"):
+            pr_payload = io._json(f"repos/{target.repo}/pulls/{target.pr_number}")
+        if pr_payload is not None:
+            base = pr_payload.get("base") if isinstance(pr_payload, dict) else None
+            base_sha = base.get("sha") if isinstance(base, dict) else None
+            expected_count = (
+                pr_payload["commits"]
+                if isinstance(pr_payload, dict) and "commits" in pr_payload
+                else None
+            )
+            return _git_commit_messages(checkout, base_sha, target.head_sha, expected_count=expected_count)
+        return _git_commit_messages(checkout, args.lineage_base, target.head_sha)
+
     history = io.history(before.target)
-    before_commits = (
-        _git_commit_messages(checkout, args.lineage_base, before.target.head_sha)
-        if identity.enabled
-        else ()
-    )
+    before_commits = _round_commit_messages(before.target)
     chain, decision = lineage_decision(before.target, identity, authorities, history,
         author=before.author, labels=before.labels, private=previous["episodes"] if previous is not None else (),
         commit_messages=before_commits)
@@ -2468,11 +2491,7 @@ def _start_lineage_round(args, *, io=None, runtime_observation=None):
             delivery = lineage_continuation(observer, after.target, previous)
         else:
             delivery = None
-        after_commits = (
-            _git_commit_messages(checkout, args.lineage_base, after.target.head_sha)
-            if identity.enabled
-            else ()
-        )
+        after_commits = _round_commit_messages(after.target, pr_payload=raw)
         if delivery is not None:
             store.record(delivery, after.target, identity, authorities, io.history(after.target),
                 author=after.author, labels=after.labels, config=config,
