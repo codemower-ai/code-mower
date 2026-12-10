@@ -3285,7 +3285,11 @@ def render_init_plan(
                 preserved_secrets = (
                     detected_gate.get("secrets")
                     if detected_gate is not None
-                    else code_mower_agent_rules.existing_gate_secret_mappings(repo_root)
+                    else code_mower_agent_rules.existing_gate_secret_mappings(
+                        repo_root,
+                        expected_auto_merge_label=owner_surface["auto_merge_label"],
+                        expected_gate_override_label=owner_surface["gate_override_label"],
+                    )
                 )
                 preserved_authors = (
                     detected_gate.get("author_inputs")

@@ -782,6 +782,9 @@ class AgentRulesTests(unittest.TestCase):
                 'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS: "10"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
                 'name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY: "30"\n    steps:\n      - run: echo code-mower/gate\n',
                 'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: custom/gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_AUTO_MERGE_LABEL: "custom-automerge"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_OVERRIDE_LABEL: "custom:override"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_CONFIG_PATH: "custom/code-mower.yml"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
             ):
                 (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_std_extra, encoding="utf-8")
                 with self.subTest(bad_std_extra=bad_std_extra[:70]), self.assertRaises(ConfigError):
@@ -973,6 +976,9 @@ class AgentRulesTests(unittest.TestCase):
                 "name: Gate\njobs:\n  gate:\n    uses: other-org/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
                 'name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      runtime_ref: "v1.7.0"\n',
                 "name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n  custom-check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo custom\n",
+                'name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      pr_number: "999"\n',
+                'name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      head_sha: "${{ github.sha }}"\n',
+                'name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      config_path: "custom/code-mower.yml"\n',
             ):
                 (retired_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_reusable_yaml, encoding="utf-8")
                 with self.subTest(bad_reusable_yaml=bad_reusable_yaml.strip()), self.assertRaises(ConfigError):
