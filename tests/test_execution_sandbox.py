@@ -40,7 +40,7 @@ def _mock_stat_result(
 ):
     real_stat, ov, dev_ov, par_ov = execution_sandbox._stat_result, overrides or {}, dev_overrides or {}, parent_overrides or {}
     resolved = venv_root.resolve()
-    ancestors = set(resolved.parents)
+    ancestors = set(resolved.parents) | set(Path(sys.executable).resolve().parents)
 
     def _fake(path: Path, *, follow: bool = False) -> os.stat_result | None:
         if (st := real_stat(path, follow=follow)) is None:
@@ -177,6 +177,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                 ("nested mount inside venv", _mock_stat_result(venv, uid=0, dev_overrides={"lib": os.lstat(venv).st_dev + 1}), 1000, "nested mount inside venv"),
                 ("user-writable parent dir on rw mount", _mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o777, 0)}), 1000, "writable parent directory"),
                 ("user-owned parent dir on rw mount", _mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o755, 1000)}), 1000, "parent directory owned by current user"),
+                ("external symlink target user-owned parent", _mock_stat_result(venv, uid=0, parent_overrides={Path(sys.executable).resolve().parent: (0o755, 1000)}), 1000, "parent directory owned by current user"),
                 ("writable symlink target", _mock_stat_result(venv, uid=0, target_mode=0o777, target_uid=0), 1000, "writable symlink target"),
             ):
                 with self.subTest(case=label):

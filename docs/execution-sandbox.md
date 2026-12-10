@@ -56,9 +56,13 @@ sudo chown -R root:root /opt/code-mower/audit-venv   # Linux (use root:wheel on 
 sudo chmod -R a-w /opt/code-mower/audit-venv
 ```
 
-Verify health (`code_mower.executionSandboxHealth.v1`) and run focused tests
-against the checked-out PR source (`PYTHONPATH` imports `src/` without
-installing untrusted PR code into the read-only venv):
+Verify health (`code_mower.executionSandboxHealth.v1`) and run focused,
+offline-compatible unit tests against the checked-out PR source (`PYTHONPATH`
+imports `src/` without installing untrusted PR code into the read-only venv).
+Exclude and report as unavailable any tests that invoke `pip wheel` / network /
+writable build paths (`tests/test_lineage_producer_artifacts.py`) or synthesize
+executable `TMPDIR` helper scripts under `noexec`
+(`tests/test_devin_builder_lane.py`, `tests/test_init_actionlint.py`):
 
 ```python
 from pathlib import Path
@@ -70,7 +74,7 @@ assert report.healthy, report.issues
 plan = build_sandbox_env(Path("/workspace"), readonly_venv=Path("/opt/code-mower/audit-venv"))  # omits tmp_root -> resolved system temp dir
 try:
     env = {**plan.env, "PYTHONPATH": str(plan.worktree_root / "src")}
-    subprocess.run(["python", "-m", "unittest", "discover", "-s", "tests"], cwd=plan.worktree_root, env=env, check=True)
+    subprocess.run(["python", "-m", "unittest", "tests/test_execution_sandbox.py"], cwd=plan.worktree_root, env=env, check=True)
 finally:
     plan.cleanup()
 ```

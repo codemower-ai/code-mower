@@ -177,6 +177,20 @@ def _check_entry_readonly(st: os.stat_result, rel: str, kind: str, *, euid: int,
     return issues
 
 
+def _check_ancestor_dirs(target: Path, *, euid: int) -> list[str]:
+    issues: list[str] = []
+    for anc in target.parents:
+        if _is_readonly_mount(anc):
+            continue
+        if (anc_st := _stat_result(anc)) is None:
+            issues.append(f"unreadable parent directory: {anc}")
+        else:
+            issues.extend(_check_entry_readonly(anc_st, str(anc), "parent directory", euid=euid, ro_mount=False, external_target=True))
+        if len(issues) >= 20:
+            return issues[:20]
+    return issues
+
+
 def _check_venv_permissions(venv_root: Path) -> list[str]:
     if os.name == "nt" or not hasattr(os, "geteuid"):
         return ["POSIX read-only permission verification is unsupported on this platform"]
@@ -184,17 +198,10 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
         return ["unreadable directory: ."]
     issues: list[str] = []
     euid, root_ro, root_dev = os.geteuid(), _is_readonly_mount(venv_root), root_st.st_dev
-
     if not root_ro:
-        for anc in venv_root.parents:
-            if _is_readonly_mount(anc):
-                continue
-            if (anc_st := _stat_result(anc)) is None:
-                issues.append(f"unreadable parent directory: {anc}")
-            else:
-                issues.extend(_check_entry_readonly(anc_st, str(anc), "parent directory", euid=euid, ro_mount=False, external_target=True))
-            if len(issues) >= 20:
-                return issues[:20]
+        issues.extend(_check_ancestor_dirs(venv_root, euid=euid))
+        if len(issues) >= 20:
+            return issues[:20]
 
     def _on_walk_error(exc: OSError) -> None:
         if len(issues) < 20:
@@ -224,10 +231,12 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
                 if (tst := _stat_result(fpath, follow=True)) is None or (resolved := _resolve_strict(fpath)) is None:
                     issues.append(f"broken symlink: {rel_file}")
                 else:
-                    ext = not resolved.is_relative_to(venv_root)
+                    ext, target_ro = not resolved.is_relative_to(venv_root), _is_readonly_mount(resolved)
                     if not ext and tst.st_dev != root_dev:
                         issues.append(f"nested mount inside venv: {rel_file}")
-                    issues.extend(_check_entry_readonly(tst, rel_file, "symlink target", euid=euid, ro_mount=_is_readonly_mount(resolved), external_target=ext))
+                    issues.extend(_check_entry_readonly(tst, rel_file, "symlink target", euid=euid, ro_mount=target_ro, external_target=ext))
+                    if ext and not target_ro:
+                        issues.extend(_check_ancestor_dirs(resolved, euid=euid))
             else:
                 if lst.st_dev != root_dev:
                     issues.append(f"nested mount inside venv: {rel_file}")
