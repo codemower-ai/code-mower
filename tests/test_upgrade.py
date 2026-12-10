@@ -1211,6 +1211,23 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((mac_ok_c, mac_ok_r["builders"]), (0, ["codex", "claude"]))
             self.assertIn("codex|claude", mac_sh.read_text(encoding="utf-8"))
 
+            # Customized tools/lanes/run_mac_lane.sh also fails closed when code-mower.yml policy
+            # (e.g. trusted_authors / ready_label) drifts from the embedded script constants.
+            mac_sh.write_text(mac_sh.read_text(encoding="utf-8") + "\n# local mac runner hook\n", encoding="utf-8")
+            prec_cfg_path = prec_repo / "code-mower.yml"
+            prec_cfg = config.load_config(prec_cfg_path)
+            prec_cfg.setdefault("owner_surface", {})["ready_label"] = "queue:ready-v2"
+            prec_cfg_path.write_text(_render_provider_catalog(prec_cfg), encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as pol_ctx:
+                upgrade.run_upgrade(repo=prec_repo, profile="recommended", builders="codex,claude", no_actionlint=True)
+            self.assertIn("ready_label", str(pol_ctx.exception))
+            self.assertIn("--replace-wrappers", str(pol_ctx.exception))
+            pol_ok_r, pol_ok_c = upgrade.run_upgrade(
+                repo=prec_repo, profile="recommended", builders="codex,claude", replace_wrappers=True, no_actionlint=True,
+            )
+            self.assertEqual(pol_ok_c, 0)
+            self.assertIn("queue:ready-v2", mac_sh.read_text(encoding="utf-8"))
+
             # upgrade works cleanly even when PyYAML (`yaml`) is unavailable in sys.modules.
             with patch.dict(sys.modules, {"yaml": None}):
                 noyaml_r, noyaml_c = upgrade.run_upgrade(repo=prec_repo, profile="recommended", check=True, no_actionlint=True)
@@ -1633,6 +1650,65 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as sup_script_ctx:
                 upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
             self.assertIn("scripts/custom_helper.sh", str(sup_script_ctx.exception))
+
+            # (g) Custom step `with.token` inputs (e.g. actions/checkout with custom token) fail
+            # closed both with PyYAML and under pure-stdlib fallback instead of being silently dropped.
+            gen_co_wf = (
+                "name: Checkout\n"
+                "on: push\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "      - run: echo ok\n"
+            )
+            ex_co_token = (
+                "name: Checkout\n"
+                "on: push\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                "          token: ${{ secrets.CUSTOM_CHECKOUT_TOKEN }}\n"
+                "      - run: echo ok\n"
+            )
+            with self.assertRaises(upgrade.UpgradeError) as wt_ctx:
+                upgrade._preserve_github_app_token_step(ex_co_token, gen_co_wf, ".github/workflows/co.yml")
+            self.assertIn("with.token", str(wt_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as wt_ny_ctx:
+                    upgrade._preserve_github_app_token_step(ex_co_token, gen_co_wf, ".github/workflows/co.yml")
+                self.assertIn("with.token", str(wt_ny_ctx.exception))
+            ex_co_flow = ex_co_token.replace("        with:\n          token: ${{ secrets.CUSTOM_CHECKOUT_TOKEN }}\n", "        with: { token: ${{ secrets.CUSTOM_CHECKOUT_TOKEN }} }\n", 1)
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError):
+                    upgrade._preserve_github_app_token_step(ex_co_flow, gen_co_wf, ".github/workflows/co.yml")
+            # Matching identical `with.token` in both existing and generated succeeds cleanly.
+            merged_same_wt, ok_same_wt = upgrade._preserve_github_app_token_step(ex_co_token, ex_co_token, ".github/workflows/co.yml")
+            self.assertEqual((ok_same_wt, merged_same_wt), (False, ex_co_token))
+
+            # (h) Running upgrade from inside a target repo cwd with stale local workflows/helpers
+            # always materializes from installed package templates rather than the stale cwd copy.
+            cwd_repo = _make_repo(root, "cwd_stale")
+            stale_gate = cwd_repo / ".github/workflows/code-mower-gate.yml"
+            stale_helper = cwd_repo / "tools/audit_labeler_lib.py"
+            stale_gate.write_text(stale_gate.read_text(encoding="utf-8") + "\n# stale-cwd-workflow\n", encoding="utf-8")
+            stale_helper.write_text(stale_helper.read_text(encoding="utf-8") + "\n# stale-cwd-helper\n", encoding="utf-8")
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(cwd_repo)
+                cwd_r, cwd_c = upgrade.run_upgrade(repo=".", profile="recommended", no_actionlint=True)
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(cwd_c, 0)
+            self.assertNotIn("# stale-cwd-workflow", stale_gate.read_text(encoding="utf-8"))
+            self.assertNotIn("# stale-cwd-helper", stale_helper.read_text(encoding="utf-8"))
+            cwd_by_path = {f["path"]: f["status"] for f in cwd_r["files"]}
+            self.assertEqual(cwd_by_path[".github/workflows/code-mower-gate.yml"], "update")
+            self.assertEqual(cwd_by_path["tools/audit_labeler_lib.py"], "update")
 
 
 if __name__ == "__main__":

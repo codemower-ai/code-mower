@@ -53,6 +53,23 @@ ALL_TOKEN_BIND_RE = re.compile(
 PURE_GHA_EXPR_RE = re.compile(r"""^\s*\$\{\{[^}]+\}\}\s*$""")
 BLOCK_SCALAR_INDICATORS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
 MAC_RUNNER_ALLOWED_CASE_RE = re.compile(r"""(?m)^\s*case\s+["']?\$\{?LANE\}?["']?\s+in\s+([^)\n]+)\)""")
+MAC_RUNNER_POLICY_VARS = (
+    "builder_labels_json",
+    "branch_prefixes_json",
+    "branch_policy_json",
+    "provenance_labels_json",
+    "builder_authors_json",
+    "configured_trusted_authors",
+    "audit_labels_json",
+    "audit_block_filter",
+    "ready_label",
+    "owner_label",
+    "owner_labels_json",
+)
+STEP_WITH_TOKEN_KEY_RE = re.compile(r"""^\s+(?:"token"|'token'|token)\s*:\s*(.*)$""")
+STEP_FLOW_WITH_TOKEN_RE = re.compile(
+    r"""(?m)^\s*(?:-\s+)?(?:with|"with"|'with')\s*:\s*\{[^}\n]*(?:["']?token["']?)\s*:"""
+)
 LANE_README_ROW_RE = re.compile(
     r"""(?m)^\|\s*[^|\n]+\|\s*`lanes/([A-Za-z0-9][A-Za-z0-9_-]*)\.md`\s*\|\s*`builder:[^`\n]+`\s*\|\s*`dispatched:([A-Za-z0-9][A-Za-z0-9_-]*)`\s*\|"""
 )
@@ -685,6 +702,82 @@ def _step_name(lines: Sequence[str]) -> str:
     return m.group(3).strip()
 
 
+def _step_uses(lines: Sequence[str]) -> str:
+    m = re.search(r"""^\s*(?:-\s+)?uses:\s*(?:'([^']*)'|"([^"]*)"|([^#\n]+?))\s*(?:#.*)?$""", "\n".join(lines), re.M)
+    if not m:
+        return ""
+    if m.group(1) is not None:
+        return m.group(1)
+    if m.group(2) is not None:
+        return m.group(2)
+    return m.group(3).strip()
+
+
+def _extract_step_with_tokens(text: str) -> list[tuple[str, str, str]]:
+    yaml_mod = _load_yaml_module()
+    out: list[tuple[str, str, str]] = []
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                if not isinstance(job, Mapping) or not isinstance(job.get("steps"), list):
+                    continue
+                for st in job["steps"]:
+                    if not isinstance(st, Mapping) or not isinstance(st.get("with"), Mapping):
+                        continue
+                    for k, v in st["with"].items():
+                        if str(k) == "token":
+                            ident = str(st.get("id") or st.get("name") or st.get("uses") or "")
+                            out.append((str(jid), ident, "" if v is None else str(v).strip()))
+            return out
+    lines = text.splitlines()
+    jobs, _, _, _, _ = _parse_job_steps(lines)
+    for jid, spans in jobs.items():
+        for _, _, s, e in spans:
+            blk = lines[s:e]
+            blk_text = "\n".join(blk)
+            ident = _step_id(blk) or _step_name(blk) or _step_uses(blk)
+            if STEP_FLOW_WITH_TOKEN_RE.search(blk_text):
+                out.append((jid, ident, "<flow>"))
+                continue
+            w_s, w_e, _ = _with_span(blk)
+            if w_s < 0:
+                continue
+            for ln in blk[w_s + 1 : w_e]:
+                stripped = ln.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if m := STEP_WITH_TOKEN_KEY_RE.match(ln):
+                    out.append((jid, ident, _unquote_yaml_value(m.group(1)).strip()))
+    return out
+
+
+def _check_workflow_with_tokens(existing: str, merged: str, rel_path: str) -> None:
+    ex_tokens = _extract_step_with_tokens(existing)
+    if not ex_tokens:
+        return
+    gen_tokens = _extract_step_with_tokens(merged)
+    used: set[int] = set()
+    for ex_job, ex_ident, ex_val in ex_tokens:
+        matched: int | None = None
+        if ex_val != "<flow>":
+            for idx, (g_job, g_ident, g_val) in enumerate(gen_tokens):
+                if idx in used:
+                    continue
+                if g_job == ex_job and g_val == ex_val and (not ex_ident or g_ident == ex_ident):
+                    matched = idx
+                    break
+        if matched is None:
+            raise UpgradeError(
+                f"cannot cleanly preserve custom step with.token input(s) in {rel_path}; reconcile manually",
+                config_valid=True,
+            )
+        used.add(matched)
+
+
 def _iter_token_bindings(text: str) -> list[tuple[str, str]]:
     return [
         (m.group(2) or m.group(3), m.group(4).strip())
@@ -1000,6 +1093,7 @@ def _preserve_github_app_token_step(
     if not has_app and not has_token_bind:
         if has_yaml_tokens:
             _verify_yaml_token_bindings_preserved(ex_yaml_tokens, generated, rel_path)
+        _check_workflow_with_tokens(existing, generated, rel_path)
         return generated, False
     ex_lines = existing.splitlines()
     gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
@@ -1043,6 +1137,7 @@ def _preserve_github_app_token_step(
     if not has_app:
         result = ("\n".join(gen_lines) + nl) if changed else generated
         _verify_yaml_token_bindings_preserved(ex_yaml_tokens, result, rel_path)
+        _check_workflow_with_tokens(existing, result, rel_path)
         return (result, True) if changed else (generated, False)
 
     if changed:
@@ -1151,6 +1246,7 @@ def _preserve_github_app_token_step(
         gen_lines[ins:ins] = injected
     result = "\n".join(gen_lines) + nl
     _verify_yaml_token_bindings_preserved(ex_yaml_tokens, result, rel_path)
+    _check_workflow_with_tokens(existing, result, rel_path)
     return result, True
 
 
@@ -1470,22 +1566,47 @@ def _atomic_write(repo_root: Path, rel_path: str, text: str, mode: int) -> None:
         raise
 
 
-def _validate_preserved_mac_runner_script(existing: str, entry: Mapping[str, Any], rel_path: str) -> None:
+def _validate_preserved_mac_runner_script(existing: str, rendered: str, entry: Mapping[str, Any], rel_path: str) -> None:
     expected = {p.strip() for p in str(entry.get("lane_mac_runner_allowed_case") or "").split("|") if p.strip()}
-    if not expected:
-        return
-    m = MAC_RUNNER_ALLOWED_CASE_RE.search(existing)
-    if not m:
+    if expected:
+        m = MAC_RUNNER_ALLOWED_CASE_RE.search(existing)
+        if not m:
+            raise UpgradeError(
+                f"customized {rel_path} does not declare allowed lanes for selected builders ({', '.join(sorted(expected))}); pass --replace-wrappers or update {rel_path}",
+                config_valid=True,
+            )
+        allowed = {p.strip().strip("'\"") for p in m.group(1).split("|") if p.strip()}
+        if missing := sorted(expected - allowed):
+            raise UpgradeError(
+                f"customized {rel_path} does not allow selected builder lane(s): {', '.join(missing)}; pass --replace-wrappers or update {rel_path}",
+                config_valid=True,
+            )
+    drifted_vars: list[str] = []
+    for var in MAC_RUNNER_POLICY_VARS:
+        assign_re = re.compile(rf"(?m)^[ \t]*{re.escape(var)}=([^\n]+)")
+        expected_vals = [v.rstrip() for v in assign_re.findall(rendered)]
+        if not expected_vals:
+            continue
+        actual_vals = [v.rstrip() for v in assign_re.findall(existing)]
+        if actual_vals != expected_vals:
+            drifted_vars.append(var)
+    if drifted_vars:
         raise UpgradeError(
-            f"customized {rel_path} does not declare allowed lanes for selected builders ({', '.join(sorted(expected))}); pass --replace-wrappers or update {rel_path}",
+            f"customized {rel_path} has drifted policy setting(s) ({', '.join(drifted_vars)}) relative to current code-mower.yml; reconcile manually or pass --replace-wrappers",
             config_valid=True,
         )
-    allowed = {p.strip().strip("'\"") for p in m.group(1).split("|") if p.strip()}
-    if missing := sorted(expected - allowed):
-        raise UpgradeError(
-            f"customized {rel_path} does not allow selected builder lane(s): {', '.join(missing)}; pass --replace-wrappers or update {rel_path}",
-            config_valid=True,
-        )
+
+
+def _resolve_template_source_root(init_mod: Any, repo_root: Path) -> Path:
+    pkg_root = Path(init_mod.__file__).resolve().parent
+    checkout_root = pkg_root.parent.parent
+    if (
+        checkout_root != repo_root
+        and (checkout_root / "pyproject.toml").is_file()
+        and (checkout_root / "src" / "code_mower" / "templates").is_dir()
+    ):
+        return checkout_root
+    return pkg_root
 
 
 def _repair_mode(repo_root: Path, rel_path: str, target_mode: int) -> None:
@@ -1544,7 +1665,7 @@ def run_upgrade(
     except cm_config.ConfigError as exc:
         raise UpgradeError(str(exc), config_valid=True) from exc
 
-    source_root = init_mod._repo_root().resolve()
+    source_root = _resolve_template_source_root(init_mod, repo_root)
     entries = {str(e["path"]): e for e in plan.data["generated_files"]}
     starter_paths = {item[0] for item in init_mod.STARTER_DATA_FILES}
     skip_paths = {init_mod.ADOPTION_CONFIG_PATH, *([config_rel] if config_rel else [])}
@@ -1555,8 +1676,9 @@ def run_upgrade(
         entry = entries[rel_path]
         target = _validate_managed_path(repo_root, rel_path)
         existing = _read_utf8(target, rel_path) if target.is_file() else None
+        upgrade_entry = {**entry, "package_copy_first": True} if entry.get("package_copy_from") else entry
         try:
-            mat = init_mod._materialize_generated_file(entry, rel_path, Path(rel_path), source_root=source_root)
+            mat = init_mod._materialize_generated_file(upgrade_entry, rel_path, Path(rel_path), source_root=source_root)
         except (OSError, KeyError, ValueError) as exc:
             raise UpgradeError(f"failed to materialize managed file {rel_path}: {exc}", config_valid=True) from exc
         if mat.placeholder:
@@ -1611,7 +1733,7 @@ def run_upgrade(
                 preserved.add(rel_path)
         elif existing != rendered and _is_wrapper_path(rel_path, entry) and not replace_wrappers:
             if rel_path == getattr(init_mod, "LANE_MAC_RUNNER_SCRIPT_PATH", "tools/lanes/run_mac_lane.sh"):
-                _validate_preserved_mac_runner_script(existing, entry, rel_path)
+                _validate_preserved_mac_runner_script(existing, rendered, entry, rel_path)
             mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
             preserved.add(rel_path)
             counts["preserved"] += 1
