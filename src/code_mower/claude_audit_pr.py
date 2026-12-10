@@ -1013,9 +1013,9 @@ def _build_diff_context(
     stat = _run_git(local_repo, ["diff", "--stat", "--find-renames", diff_range])
     changed_files_text = _run_git(
         local_repo,
-        ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", diff_range],
+        ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", diff_range],
     )
-    changed_files = tuple(line for line in changed_files_text.splitlines() if line)
+    changed_files = tuple(path for path in changed_files_text.split("\x00") if path)
     included_diff, full_diff_bytes, was_truncated = _run_git_limited(
         local_repo,
         ["diff", "--find-renames", "--unified=80", diff_range],
