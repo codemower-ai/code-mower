@@ -116,6 +116,27 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((rep_code, rep_report["summary"]["updated"]), (0, 1))
             self.assertNotIn("# local wrapper customization", wrapper.read_text(encoding="utf-8"))
 
+            # Customized non-executable wrapper fails --check, repairs +x on apply, and preserves custom contents.
+            codex_sh = repo / "tools/run_codex_audit_pr.sh"
+            custom_codex_sh = codex_sh.read_text(encoding="utf-8") + "\n# custom codex audit wrapper\n"
+            codex_sh.write_text(custom_codex_sh, encoding="utf-8")
+            os.chmod(codex_sh, 0o644)
+
+            chmod_chk, chmod_chk_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            chk_by_path = {f["path"]: f for f in chmod_chk["files"]}
+            self.assertEqual((chmod_chk_code, chk_by_path["tools/run_codex_audit_pr.sh"]["status"], chk_by_path["tools/run_codex_audit_pr.sh"].get("content_preserved")), (1, "chmod", True))
+            self.assertEqual(stat.S_IMODE(codex_sh.stat().st_mode) & 0o111, 0)
+            self.assertEqual(codex_sh.read_text(encoding="utf-8"), custom_codex_sh)
+
+            chmod_apply, chmod_apply_code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((chmod_apply_code, chmod_apply["summary"]["updated"]), (0, 1))
+            self.assertNotEqual(stat.S_IMODE(codex_sh.stat().st_mode) & 0o111, 0)
+            self.assertEqual(codex_sh.read_text(encoding="utf-8"), custom_codex_sh)
+
+            after_chk, after_chk_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            after_by_path = {f["path"]: f["status"] for f in after_chk["files"]}
+            self.assertEqual((after_chk_code, after_by_path["tools/run_codex_audit_pr.sh"]), (0, "preserved_custom"))
+
     def test_preserves_github_app_step_boundaries_pin_and_fails_closed_on_complex_step(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp), builders=("codex",))
@@ -373,6 +394,33 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(upgrade.UpgradeError, msg=bad_line):
                     upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
                 self.assertEqual(pin_file.read_text(encoding="utf-8"), bad_content)
+
+            # Local CODE_MOWER_STANDALONE_SOURCE_DIR and other CODE_MOWER_STANDALONE_* settings are preserved.
+            pin_file.write_text(
+                'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git"\n'
+                'CODE_MOWER_STANDALONE_REF="v1.7.0"\n'
+                'CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/code-mower-src"\n'
+                'CODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS="60"\n',
+                encoding="utf-8",
+            )
+            r_src, c_src = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual(c_src, 0)
+            self.assertIn("standalone_pin", r_src["preserved_customizations"])
+            pin_after = pin_file.read_text(encoding="utf-8")
+            self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/code-mower-src"', pin_after)
+            self.assertIn('CODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS="60"', pin_after)
+            r_src2, c_src2 = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((c_src2, r_src2["summary"]["updated"]), (0, 0))
+
+            bad_src = (
+                'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git"\n'
+                'CODE_MOWER_STANDALONE_REF="v1.7.0"\n'
+                'CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/src$(id)"\n'
+            )
+            pin_file.write_text(bad_src, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError):
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual(pin_file.read_text(encoding="utf-8"), bad_src)
 
     def test_workflow_permissions_preserved_and_unmatched_or_malformed_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -39,6 +39,8 @@ JOBS_KEY_RE = re.compile(r"""^(?:jobs|"jobs"|'jobs')\s*:\s*(?:#.*)?$""")
 STEPS_KEY_RE = re.compile(r"""^(?:steps|"steps"|'steps')\s*:\s*(?:#.*)?$""")
 STANDALONE_REPO_URL_KEY = "CODE_MOWER_STANDALONE_REPO_URL"
 STANDALONE_REF_KEY = cm_migration.STANDALONE_PIN_REF_KEY
+STANDALONE_EXTRA_KEY_RE = re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]+$")
+STANDALONE_UNSAFE_VAL_CHARS = frozenset({'"', "'", "`", "$", "\\", ";", "|", "&"})
 APP_TOKEN_MARKERS = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
 APP_TOKEN_ACTION = "create-github-app-token"
 VALID_PERMISSION_LEVELS = frozenset({"read", "write", "none"})
@@ -235,6 +237,21 @@ def _validate_standalone_repo_url(raw_url: str) -> str:
     return raw_url
 
 
+def _parse_env_value(raw_val: str, key: str) -> str:
+    raw_val = raw_val.strip()
+    if raw_val.startswith('"'):
+        m = re.fullmatch(r'"([^"]*)"(?:\s*(?:#.*)?)?', raw_val)
+        if not m:
+            raise UpgradeError(f"malformed {key} quoting in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        return m.group(1)
+    if raw_val.startswith("'"):
+        m = re.fullmatch(r"'([^']*)'(?:\s*(?:#.*)?)?", raw_val)
+        if not m:
+            raise UpgradeError(f"malformed {key} quoting in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        return m.group(1)
+    return re.sub(r"\s+#.*$", "", raw_val).strip()
+
+
 def _parse_standalone_repo_url(pin_text: str) -> str | None:
     found: str | None = None
     for line in pin_text.splitlines():
@@ -244,19 +261,7 @@ def _parse_standalone_repo_url(pin_text: str) -> str | None:
         key, sep, raw_val = stripped.partition("=")
         if not sep or key.strip() != STANDALONE_REPO_URL_KEY:
             continue
-        raw_val = raw_val.strip()
-        if raw_val.startswith('"'):
-            m = re.fullmatch(r'"([^"]*)"(?:\s*(?:#.*)?)?', raw_val)
-            if not m:
-                raise UpgradeError(f"malformed {STANDALONE_REPO_URL_KEY} quoting in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
-            val = m.group(1)
-        elif raw_val.startswith("'"):
-            m = re.fullmatch(r"'([^']*)'(?:\s*(?:#.*)?)?", raw_val)
-            if not m:
-                raise UpgradeError(f"malformed {STANDALONE_REPO_URL_KEY} quoting in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
-            val = m.group(1)
-        else:
-            val = re.sub(r"\s+#.*$", "", raw_val).strip()
+        val = _parse_env_value(raw_val, STANDALONE_REPO_URL_KEY)
         if not val or val == STANDALONE_REPO_URL_PLACEHOLDER:
             continue
         validated = _validate_standalone_repo_url(val)
@@ -266,24 +271,47 @@ def _parse_standalone_repo_url(pin_text: str) -> str | None:
     return found
 
 
-def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | None, str | None, bool]:
-    existing_url, existing_ref = None, ""
+def _parse_standalone_extra_settings(pin_text: str) -> list[tuple[str, str]]:
+    extras: dict[str, str] = {}
+    for line in pin_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, raw_val = stripped.partition("=")
+        k = key.strip()
+        if not sep or k in {STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY} or not STANDALONE_EXTRA_KEY_RE.fullmatch(k):
+            continue
+        val = _parse_env_value(raw_val, k)
+        if not val or val == STANDALONE_REPO_URL_PLACEHOLDER or cm_migration._is_standalone_pin_placeholder(val):
+            continue
+        if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in val):
+            raise UpgradeError(f"unsupported or invalid {k} value in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        if k in extras and extras[k] != val:
+            raise UpgradeError(f"conflicting {k} entries in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        extras[k] = val
+    return list(extras.items())
+
+
+def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | None, str | None, list[tuple[str, str]], bool]:
+    existing_url, existing_ref, extra_settings = None, "", []
     pin_rel = cm_migration.STANDALONE_PIN_RELATIVE_PATH
     pin_path = _validate_managed_path(repo_root, pin_rel)
     if pin_path.is_file():
         pin_text = _read_utf8(pin_path, pin_rel)
         existing_url = _parse_standalone_repo_url(pin_text)
+        extra_settings = _parse_standalone_extra_settings(pin_text)
         existing_ref = cm_migration._parse_standalone_pin_ref(pin_text)
+    has_extra = bool(existing_url or extra_settings)
     if pin_arg is not None:
-        return _validate_pin_ref(pin_arg), existing_url, bool(existing_url)
+        return _validate_pin_ref(pin_arg), existing_url, extra_settings, has_extra
     if existing_ref and not cm_migration._is_standalone_pin_placeholder(existing_ref):
-        return _validate_pin_ref(existing_ref), existing_url, True
+        return _validate_pin_ref(existing_ref), existing_url, extra_settings, True
     wf_dir = repo_root / ".github" / "workflows"
     if not (repo_root / ".github").is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
         for wf in sorted(wf_dir.glob("*.yml")):
             if not wf.is_symlink() and wf.is_file() and (ref := cm_migration._parse_standalone_pin_ref(_read_utf8(wf, wf.name))) and not cm_migration._is_standalone_pin_placeholder(ref):
-                return _validate_pin_ref(ref), existing_url, True
-    return None, existing_url, bool(existing_url)
+                return _validate_pin_ref(ref), existing_url, extra_settings, True
+    return None, existing_url, extra_settings, has_extra
 
 
 def _capture_yaml_block(lines: Sequence[str], start: int, ind: int) -> tuple[int, int]:
@@ -903,6 +931,13 @@ def _atomic_write(repo_root: Path, rel_path: str, text: str, mode: int) -> None:
         raise
 
 
+def _repair_mode(repo_root: Path, rel_path: str, target_mode: int) -> None:
+    target = _validate_managed_path(repo_root, rel_path)
+    cur_mode = stat.S_IMODE(target.stat().st_mode)
+    new_mode = (cur_mode | 0o111) if (target_mode & 0o111) else (cur_mode & ~0o111)
+    os.chmod(target, new_mode)
+
+
 def run_upgrade(
     *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
     builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
@@ -922,7 +957,7 @@ def run_upgrade(
     init_mod = cm_migration._load_init_module()
     profile_id = _resolve_profile(repo_root, loaded_cfg, profile)
     builder_lanes = _detect_builders(repo_root, loaded_cfg, builders, init_mod)
-    pin_ref, existing_url, pin_preserved = _detect_standalone_pin(repo_root, pin)
+    pin_ref, existing_url, extra_pin_settings, pin_preserved = _detect_standalone_pin(repo_root, pin)
     try:
         plan = init_mod.render_init_plan(loaded_cfg, profile_id=profile_id, config_path=str(config_path), builders=builder_lanes, repo_root=repo_root, source_kind="explicit_repository_config")
     except cm_config.ConfigError as exc:
@@ -933,7 +968,7 @@ def run_upgrade(
     starter_paths = {item[0] for item in init_mod.STARTER_DATA_FILES}
     skip_paths = {init_mod.ADOPTION_CONFIG_PATH, *([config_rel] if config_rel else [])}
     preserved = {config_rel or init_mod.ADOPTION_CONFIG_PATH, *(["standalone_pin"] if pin_preserved else [])}
-    planned_files, workflows, writes, counts = [], [], [], {"created": 0, "updated": 0, "unchanged": 0, "preserved": 0}
+    planned_files, workflows, writes, chmods, counts = [], [], [], [], {"created": 0, "updated": 0, "unchanged": 0, "preserved": 0}
     for rel_path in sorted(p for p in entries if p not in skip_paths):
         entry = entries[rel_path]
         target = _validate_managed_path(repo_root, rel_path)
@@ -950,6 +985,13 @@ def run_upgrade(
                 rendered = re.sub(rf"(?m)^{STANDALONE_REPO_URL_KEY}=.*$", lambda _m: f'{STANDALONE_REPO_URL_KEY}="{existing_url}"', rendered)
             if pin_ref:
                 rendered = re.sub(rf"(?m)^{STANDALONE_REF_KEY}=.*$", lambda _m: f'{STANDALONE_REF_KEY}="{pin_ref}"', rendered)
+            for extra_k, extra_v in extra_pin_settings:
+                if re.search(rf"(?m)^{re.escape(extra_k)}=", rendered):
+                    rendered = re.sub(rf"(?m)^{re.escape(extra_k)}=.*$", lambda _m, k=extra_k, v=extra_v: f'{k}="{v}"', rendered)
+                else:
+                    if rendered and not rendered.endswith("\n"):
+                        rendered += "\n"
+                    rendered += f'{extra_k}="{extra_v}"\n'
         if existing is not None and wf_lint.is_github_workflow_path(rel_path):
             rendered, perm_ok = _preserve_workflow_permissions(existing, rendered, rel_path)
             if perm_ok:
@@ -959,6 +1001,7 @@ def run_upgrade(
                 preserved.add("github_app_token_step")
         if wf_lint.is_github_workflow_path(rel_path):
             workflows.append(wf_lint.GeneratedWorkflow(path=rel_path, text=rendered))
+        file_extra: dict[str, Any] = {}
         if existing is None:
             status, added, removed = "create", len(rendered.splitlines()), 0
             counts["created"] += 1
@@ -969,9 +1012,16 @@ def run_upgrade(
             if status == "preserved":
                 preserved.add(rel_path)
         elif existing != rendered and _is_wrapper_path(rel_path, entry) and not replace_wrappers:
-            status, added, removed = "preserved_custom", 0, 0
-            counts["preserved"] += 1
+            mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & 0o111) != bool(target_mode & 0o111)
             preserved.add(rel_path)
+            counts["preserved"] += 1
+            if mode_drifted:
+                status, added, removed = "chmod", 0, 0
+                counts["updated"] += 1
+                chmods.append((rel_path, target_mode))
+                file_extra = {"content_preserved": True}
+            else:
+                status, added, removed = "preserved_custom", 0, 0
         elif existing != rendered and _is_lane_doc_path(rel_path) and not replace_docs:
             status, added, removed = "preserved_custom", 0, 0
             counts["preserved"] += 1
@@ -986,7 +1036,7 @@ def run_upgrade(
                 status, added, removed = "update", sum(ln.startswith("+") for ln in diff), sum(ln.startswith("-") for ln in diff)
                 counts["updated"] += 1
                 writes.append((rel_path, rendered, target_mode))
-        planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed})
+        planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed, **file_extra})
 
     lint_status = "skipped_by_flag"
     if not no_actionlint:
@@ -1000,6 +1050,8 @@ def run_upgrade(
     if mode == "apply":
         for rel_path, text, file_mode in writes:
             _atomic_write(repo_root, rel_path, text, file_mode)
+        for rel_path, file_mode in chmods:
+            _repair_mode(repo_root, rel_path, file_mode)
     has_changes = bool(counts["created"] or counts["updated"])
     return {
         "schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "status": "drift" if (mode == "check" and has_changes) else "ok",
@@ -1011,7 +1063,7 @@ def run_upgrade(
 
 def render_upgrade_text(report: Mapping[str, Any]) -> str:
     s, v = report["summary"], report["validation"]
-    changed = [f for f in report["files"] if f["status"] in {"create", "update"}]
+    changed = [f for f in report["files"] if f["status"] in {"create", "update", "chmod"}]
     custom_wrappers = [f for f in report["files"] if f["status"] == "preserved_custom"]
     next_map = {
         "apply": "review `git diff` and open a single repo-level PR with these upgraded files.",
