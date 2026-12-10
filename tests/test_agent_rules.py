@@ -796,6 +796,31 @@ class AgentRulesTests(unittest.TestCase):
             )
             with self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=conflict_tok_dir, reusable_gate_ref="v1.8.0")
+            # Custom GH_TOKEN / GITHUB_TOKEN binding in standalone gate fails closed
+            custom_gh_tok_dir = td / "custom-gh-token-standalone"
+            (custom_gh_tok_dir / ".github/workflows").mkdir(parents=True)
+            (custom_gh_tok_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Eval\n        env:\n          GH_TOKEN: ${{ secrets.CUSTOM_GATE_TOKEN }}\n        run: echo ok\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=custom_gh_tok_dir, reusable_gate_ref="v1.8.0")
+            # Custom on.workflow_run.workflows subscriptions preserved across migration & ref bumps (+ actionlint)
+            wf_run_dir = td / "custom-wf-run-standalone"
+            (wf_run_dir / ".github/workflows").mkdir(parents=True)
+            (wf_run_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                'name: Code Mower gate\non:\n  workflow_run:\n    workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]\n    types: [completed]\n'
+                "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            wf_run_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.0")
+            wf_run_gate = next(e for e in wf_run_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn('workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]', wf_run_gate["rendered_text"])
+            (wf_run_dir / ".github/workflows/code-mower-gate.yml").write_text(wf_run_gate["rendered_text"], encoding="utf-8")
+            wf_run_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.1")
+            wf_run_bump_gate = next(e for e in wf_run_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn('workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]', wf_run_bump_gate["rendered_text"])
             # Unportable standalone author override expression fails closed
             (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
@@ -843,7 +868,9 @@ class AgentRulesTests(unittest.TestCase):
                 c9.write_text(extra_lane_gate["rendered_text"], encoding="utf-8")
                 c10 = td / "caller-custom-3lane.yml"
                 c10.write_text(custom_3lane_gate["rendered_text"], encoding="utf-8")
-                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8), str(c9), str(c10)], text=True, capture_output=True, check=False)
+                c11 = td / "caller-wf-run.yml"
+                c11.write_text(wf_run_bump_gate["rendered_text"], encoding="utf-8")
+                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8), str(c9), str(c10), str(c11)], text=True, capture_output=True, check=False)
                 self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
 
 

@@ -3256,6 +3256,10 @@ def render_init_plan(
                 raise ConfigError(
                     "existing thin gate workflow has unsupported audit author inputs; reconcile manually"
                 )
+            if detected_gate is not None and detected_gate.get("invalid_workflow_run_workflows"):
+                raise ConfigError(
+                    "existing thin gate workflow has unsupported workflow_run.workflows; reconcile manually"
+                )
             gate_author_vars = tuple(dict.fromkeys(
                 _authors_env_for_lane(lid, lane) for lid, lane in selected_lanes.items()
                 if lane.get("merge_authority") and _authors_env_for_lane(lid, lane)
@@ -3273,6 +3277,11 @@ def render_init_plan(
                         repo_root, author_env_vars=gate_author_vars
                     )
                 )
+                preserved_wf_runs = (
+                    detected_gate.get("workflow_run_workflows")
+                    if detected_gate is not None
+                    else code_mower_agent_rules.existing_gate_workflow_run_workflows(repo_root)
+                )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
             try:
@@ -3282,6 +3291,7 @@ def render_init_plan(
                     policy_profile=policy_profile_name, lane_profile=profile.profile_id,
                     author_env_vars=gate_author_vars, decision_authorities=decision_authority_list,
                     secrets_map=preserved_secrets, author_inputs=preserved_authors,
+                    workflow_run_workflows=preserved_wf_runs or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS,
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None

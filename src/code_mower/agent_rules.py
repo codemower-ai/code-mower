@@ -17,6 +17,7 @@ GATE_WORKFLOW_RELPATH = ".github/workflows/code-mower-gate.yml"
 MIN_PR_LINES, MAX_PR_LINES, DEFAULT_MAX_PR_LINES = 100, 5000, 600
 DEFAULT_LANE_PROFILE = "recommended"
 DEFAULT_AUTHOR_ENV_VARS: tuple[str, ...] = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS")
+DEFAULT_WORKFLOW_RUN_WORKFLOWS: tuple[str, ...] = ("Code Mower Local CLI Audits",)
 ALLOWED_REUSABLE_GATE_SECRETS: tuple[str, ...] = (
     "CODE_MOWER_GATE_AUTOMERGE_TOKEN",
     "DISPATCH_TOKEN",
@@ -273,6 +274,29 @@ def _format_author_input_yaml(value: str) -> str:
         return json.dumps(value)
 
 
+def _validate_workflow_run_workflows(workflows: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(workflows, (str, bytes)) or not isinstance(workflows, Sequence) or not workflows:
+        raise ValueError("workflow_run_workflows must be a non-empty sequence of workflow names")
+    validated: list[str] = []
+    for raw in workflows:
+        if not isinstance(raw, str) or not raw.strip() or _has_control_chars(raw):
+            raise ValueError(f"invalid workflow_run workflow name: {raw!r}")
+        name = raw.strip()
+        if name not in validated:
+            validated.append(name)
+    return tuple(validated)
+
+
+def _extract_workflow_run_workflows(parsed: Mapping[str, Any]) -> tuple[str, ...] | None:
+    on_block = parsed.get("on") if "on" in parsed else parsed.get(True)
+    if not isinstance(on_block, Mapping) or "workflow_run" not in on_block:
+        return None
+    wr = on_block["workflow_run"]
+    if not isinstance(wr, Mapping) or "workflows" not in wr:
+        return None
+    return _validate_workflow_run_workflows(wr["workflows"])
+
+
 def render_thin_gate_caller_workflow(
     *,
     reusable_ref: str,
@@ -284,6 +308,7 @@ def render_thin_gate_caller_workflow(
     decision_authorities: Sequence[str] = (),
     secrets_map: Mapping[str, str] | None = None,
     author_inputs: Mapping[str, str] | None = None,
+    workflow_run_workflows: Sequence[str] = DEFAULT_WORKFLOW_RUN_WORKFLOWS,
 ) -> str:
     """Render a compact caller `.github/workflows/code-mower-gate.yml` delegating to `workflow_call`."""
     pinned_ref = validate_reusable_ref(reusable_ref)
@@ -291,6 +316,8 @@ def render_thin_gate_caller_workflow(
     selected_lane_profile = _validate_lane_profile(lane_profile)
     env_vars = _validate_author_env_vars(author_env_vars)
     authorities_csv = _validate_decision_authorities(decision_authorities)
+    validated_wf_runs = _validate_workflow_run_workflows(workflow_run_workflows)
+    wf_runs_yaml = ", ".join(json.dumps(name) for name in validated_wf_runs)
     validated_app = _validate_bool_or_expr(use_github_app_token, field="use_github_app_token")
     use_app_yaml = ("true" if validated_app else "false") if type(validated_app) is bool else validated_app
     validated_am = _validate_bool_or_expr(enable_auto_merge, field="enable_auto_merge")
@@ -348,7 +375,7 @@ def render_thin_gate_caller_workflow(
         "on:\n"
         "  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n"
         "  issue_comment:\n    types: [created, edited, deleted]\n"
-        "  workflow_run:\n    workflows: [\"Code Mower Local CLI Audits\"]\n    types: [completed]\n"
+        f"  workflow_run:\n    workflows: [{wf_runs_yaml}]\n    types: [completed]\n"
         "  workflow_dispatch:\n    inputs:\n      pr_number:\n        description: \"Pull request number\"\n        required: true\n        type: string\n      head_sha:\n        description: \"Pull request head SHA\"\n        required: false\n        type: string\n"
         "permissions:\n  actions: read\n  contents: read\n  issues: write\n  pull-requests: write\n  statuses: write\n"
         "jobs:\n  gate:\n"
@@ -436,6 +463,12 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
                     detected_author_inputs[key] = raw_val
                 else:
                     invalid_author_inputs = True
+        detected_wf_runs: tuple[str, ...] | None = None
+        invalid_wf_runs = False
+        try:
+            detected_wf_runs = _extract_workflow_run_workflows(parsed)
+        except ValueError:
+            invalid_wf_runs = True
         return {
             "reusable_gate_ref": reusable_ref,
             "use_github_app_token": detected_app,
@@ -445,6 +478,8 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "invalid_secrets": invalid_secrets,
             "author_inputs": detected_author_inputs or None,
             "invalid_author_inputs": invalid_author_inputs,
+            "workflow_run_workflows": detected_wf_runs,
+            "invalid_workflow_run_workflows": invalid_wf_runs,
         }
     return None
 
@@ -595,6 +630,44 @@ def _parse_standalone_automerge_token_expr(raw: Any) -> dict[str, str]:
     return out
 
 
+def _is_standard_gh_token_expr(raw: Any, app_step_ids: set[str]) -> bool:
+    if not isinstance(raw, str):
+        return False
+    norm = " ".join(raw.split())
+    allowed = {"${{ github.token }}", "${{ secrets.GITHUB_TOKEN }}"}
+    for sid in app_step_ids:
+        allowed.update(
+            (
+                f"${{{{ steps.{sid}.outputs.token || github.token }}}}",
+                f"${{{{ steps.{sid}.outputs.token || secrets.GITHUB_TOKEN }}}}",
+                f"${{{{ steps.{sid}.outputs.token }}}}",
+            )
+        )
+    return norm in allowed
+
+
+def existing_gate_workflow_run_workflows(repo_root: str | Path | None) -> tuple[str, ...] | None:
+    """Return preserved `on.workflow_run.workflows` list from an existing thin or standalone gate."""
+    if repo_root is None:
+        return None
+    gate_path = Path(repo_root) / GATE_WORKFLOW_RELPATH
+    try:
+        if gate_path.is_symlink() or not gate_path.is_file():
+            return None
+        text = gate_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    return _extract_workflow_run_workflows(parsed)
+
+
 def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str] | None:
     """Return preserved `secrets:` mappings for an existing thin or standalone gate workflow."""
     if repo_root is None:
@@ -623,6 +696,11 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
     if not isinstance(jobs, Mapping):
         return None
     wf_env = parsed.get("env") if isinstance(parsed.get("env"), Mapping) else {}
+    for tok_var in ("GH_TOKEN", "GITHUB_TOKEN"):
+        if tok_var in wf_env and not _is_standard_gh_token_expr(wf_env[tok_var], set()):
+            raise ValueError(
+                f"existing standalone gate uses a custom {tok_var} binding that cannot be preserved in a thin caller; reconcile manually"
+            )
     app_secrets: dict[str, str] = {}
     token_secrets: dict[str, str] = {}
     saw_token_binding = False
@@ -632,9 +710,23 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
         job_env = job.get("env") if isinstance(job.get("env"), Mapping) else {}
         steps = job.get("steps")
         if not isinstance(steps, list):
-            continue
+            steps = []
         step_by_id = {str(s["id"]): s for s in steps if isinstance(s, Mapping) and s.get("id")}
         disabled_ids = {sid for sid, s in step_by_id.items() if _is_disabled_gha_if(s.get("if"))}
+        app_step_ids = {
+            str(s["id"])
+            for s in steps
+            if isinstance(s, Mapping)
+            and s.get("id")
+            and not _is_disabled_gha_if(s.get("if"))
+            and not any(f"steps.{sid}.outputs." in str(s.get("if") or "") for sid in disabled_ids)
+            and _is_standalone_app_token_step(s)
+        }
+        for tok_var in ("GH_TOKEN", "GITHUB_TOKEN"):
+            if tok_var in job_env and not _is_standard_gh_token_expr(job_env[tok_var], app_step_ids):
+                raise ValueError(
+                    f"existing standalone gate uses a custom {tok_var} binding that cannot be preserved in a thin caller; reconcile manually"
+                )
         for step in steps:
             if not isinstance(step, Mapping) or _is_disabled_gha_if(step.get("if")):
                 continue
@@ -652,6 +744,11 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
                         raise ValueError(f"conflicting {sec_key} bindings in standalone gate; reconcile manually")
                     app_secrets[sec_key] = expr
             step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
+            for tok_var in ("GH_TOKEN", "GITHUB_TOKEN"):
+                if tok_var in step_env and not _is_standard_gh_token_expr(step_env[tok_var], app_step_ids):
+                    raise ValueError(
+                        f"existing standalone gate uses a custom {tok_var} binding that cannot be preserved in a thin caller; reconcile manually"
+                    )
             run_text = str(step.get("run") or "")
             is_gate_step = (
                 "CODE_MOWER_GATE_AUTOMERGE_TOKEN" in step_env
