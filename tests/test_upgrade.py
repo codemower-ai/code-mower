@@ -3109,6 +3109,90 @@ class UpgradeTests(unittest.TestCase):
                     self.assertEqual(rep_code, 0, mut_name)
                     self.assertEqual(pub_path.read_text(encoding="utf-8"), head_pub, mut_name)
 
+    def test_upgrade_fails_closed_on_removed_workflow_step_or_job(self) -> None:
+        for mode_label, extra_ctx in (
+            ("pyyaml", None),
+            ("stdlib_no_yaml", patch.dict(sys.modules, {"yaml": None})),
+        ):
+            with self.subTest(mode=mode_label), tempfile.TemporaryDirectory() as tmp:
+                repo = _make_repo(Path(tmp), f"removed_step_job_{mode_label}")
+                weekly_path = repo / ".github/workflows/weekly-status.yml"
+                orig_weekly = weekly_path.read_text(encoding="utf-8")
+                no_setup_py = re.sub(
+                    r"(?m)^      - uses: actions/setup-python@[^\n]+\n        with:\n          python-version: \"3\.12\"\n",
+                    "",
+                    orig_weekly,
+                    count=1,
+                )
+                self.assertNotEqual(no_setup_py, orig_weekly)
+                weekly_path.write_text(no_setup_py, encoding="utf-8")
+
+                # Removing a non-App-token step fails closed by default.
+                if extra_ctx is not None:
+                    with extra_ctx, self.assertRaises(upgrade.UpgradeError) as step_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    with self.assertRaises(upgrade.UpgradeError) as step_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn("step 'report:uses:actions/setup-python' (removed)", str(step_ctx.exception))
+
+                # Passing --replace-workflows restores the workflow cleanly.
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        _, rep_code = upgrade.run_upgrade(
+                            repo=repo,
+                            profile="recommended",
+                            replace_workflows=True,
+                            no_actionlint=True,
+                        )
+                else:
+                    _, rep_code = upgrade.run_upgrade(
+                        repo=repo,
+                        profile="recommended",
+                        replace_workflows=True,
+                        no_actionlint=True,
+                    )
+                self.assertEqual(rep_code, 0)
+                self.assertEqual(weekly_path.read_text(encoding="utf-8"), orig_weekly)
+
+                # Removing a job from a multi-job workflow also fails closed by default
+                # and succeeds with --replace-workflows.
+                pub_path = repo / ".github/workflows/local-audit-publication.yml"
+                orig_pub = pub_path.read_text(encoding="utf-8")
+                no_receipt = re.sub(
+                    r"(?ms)^  receipt:\n.*?(?=^  # repository_dispatch)",
+                    "",
+                    orig_pub,
+                    count=1,
+                )
+                self.assertNotEqual(no_receipt, orig_pub)
+                pub_path.write_text(no_receipt, encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx, self.assertRaises(upgrade.UpgradeError) as job_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    with self.assertRaises(upgrade.UpgradeError) as job_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn("job 'receipt' (removed)", str(job_ctx.exception))
+
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        _, rep_job_code = upgrade.run_upgrade(
+                            repo=repo,
+                            profile="recommended",
+                            replace_workflows=True,
+                            no_actionlint=True,
+                        )
+                else:
+                    _, rep_job_code = upgrade.run_upgrade(
+                        repo=repo,
+                        profile="recommended",
+                        replace_workflows=True,
+                        no_actionlint=True,
+                    )
+                self.assertEqual(rep_job_code, 0)
+                self.assertEqual(pub_path.read_text(encoding="utf-8"), orig_pub)
+
 
 if __name__ == "__main__":
     unittest.main()
