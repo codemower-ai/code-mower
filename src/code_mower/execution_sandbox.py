@@ -1,0 +1,219 @@
+"""Execution-capable read-only audit sandbox helpers and container layer generator."""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+
+SANDBOX_HEALTH_SCHEMA = "code_mower.executionSandboxHealth.v1"
+MIN_PYTHON_VERSION = (3, 12)
+SAFE_PASSTHROUGH_ENV_KEYS = ("LANG", "LC_ALL", "TZ", "TERM")
+DEFAULT_SAFE_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
+_PYTHON_IMAGES = {v: f"python:{v}-slim-bookworm" for v in ("3.12", "3.13", "3.14")}
+_NODE_IMAGES = {20: "node:20-bookworm-slim", 22: "node:22-bookworm-slim"}
+_PROBE_CODE = "import importlib.util, json, sys; print(json.dumps({'version': list(sys.version_info[:3]), 'pytest': importlib.util.find_spec('pytest') is not None, 'unittest': importlib.util.find_spec('unittest') is not None}))"
+
+
+class ExecutionSandboxError(ValueError):
+    """Raised when sandbox paths, permissions, or container parameters fail validation."""
+
+
+@dataclass(frozen=True)
+class ExecutionSandboxSpec:
+    worktree_root: Path
+    readonly_venv: Path | None = None
+    tmp_root: Path | None = None
+    extra_bin_dirs: tuple[Path, ...] = ()
+    allow_network: bool = False
+
+
+@dataclass(frozen=True)
+class ExecutionSandboxPlan:
+    spec: ExecutionSandboxSpec
+    worktree_root: Path
+    readonly_venv: Path | None
+    run_root: Path
+    tmp_dir: Path
+    home_dir: Path
+    env: dict[str, str]
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.run_root, ignore_errors=True)
+
+
+@dataclass(frozen=True)
+class SandboxHealthReport:
+    schema: str
+    healthy: bool
+    venv_dir: str
+    python_executable: str | None
+    python_version: str | None
+    python_version_ok: bool
+    readonly_permissions_ok: bool
+    pytest_available: bool
+    unittest_available: bool
+    issues: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "issues": list(self.issues)}
+
+
+def _stat_mode(path: Path, *, follow: bool = False) -> int | None:
+    try:
+        return (os.stat if follow else os.lstat)(path).st_mode
+    except OSError:
+        return None
+
+
+def _validate_dir(raw_path: Path, label: str, *, reject_inside: Path | None = None) -> Path:
+    if not isinstance(raw_path, Path) or not str(raw_path) or "\x00" in str(raw_path) or not raw_path.is_absolute() or ".." in raw_path.parts:
+        raise ExecutionSandboxError(f"{label} must be an absolute resolved Path")
+    if (mode := _stat_mode(raw_path)) is None or stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+        raise ExecutionSandboxError(f"{label} must be a non-symlink existing directory")
+    for cur in raw_path.parents:
+        if cur.is_symlink() and not (cur.parent == Path("/") and cur.resolve() == Path("/private") / cur.name):
+            raise ExecutionSandboxError(f"{label} traverses a symlinked ancestor")
+    resolved = raw_path.resolve(strict=True)
+    if reject_inside is not None and (resolved == reject_inside or resolved.is_relative_to(reject_inside)):
+        raise ExecutionSandboxError(f"{label} must not reside inside worktree_root")
+    return resolved
+
+
+def _locate_venv_python(venv_root: Path) -> tuple[Path, Path]:
+    for subdir, exe_name in (("bin", "python"), ("Scripts", "python.exe")):
+        bin_dir = venv_root / subdir
+        if (mode := _stat_mode(bin_dir)) is None:
+            continue
+        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+            raise ExecutionSandboxError("readonly_venv bin directory must not be a symlink")
+        if not (resolved_bin := bin_dir.resolve(strict=True)).is_relative_to(venv_root):
+            raise ExecutionSandboxError("readonly_venv bin directory escapes venv root")
+        if (py_exe := resolved_bin / exe_name).is_file() and os.access(py_exe, os.X_OK):
+            return resolved_bin, py_exe
+    raise ExecutionSandboxError("readonly_venv is missing an executable bin/python")
+
+
+def build_sandbox_env(
+    worktree_root: Path, *, readonly_venv: Path | None = None, tmp_root: Path | None = None,
+    extra_bin_dirs: Sequence[Path] = (), allow_network: bool = False, source_env: Mapping[str, str] | None = None,
+) -> ExecutionSandboxPlan:
+    """Validate inputs, create an isolated 0o700 temp tree, and return a minimal env."""
+    worktree = _validate_dir(worktree_root, "worktree_root")
+    if worktree == Path(worktree.anchor):
+        raise ExecutionSandboxError("worktree_root must not be filesystem root")
+    venv_root = venv_bin = None
+    if readonly_venv is not None:
+        venv_root = _validate_dir(readonly_venv, "readonly_venv", reject_inside=worktree)
+        venv_bin, py_exe = _locate_venv_python(venv_root)
+        if py_exe.resolve(strict=True).is_relative_to(worktree):
+            raise ExecutionSandboxError("readonly_venv python must not reside inside worktree_root")
+    extra_bins = [_validate_dir(p, f"extra_bin_dirs[{i}]", reject_inside=worktree) for i, p in enumerate(extra_bin_dirs)]
+    resolved_tmp = _validate_dir(tmp_root, "tmp_root", reject_inside=worktree) if tmp_root is not None else Path(tempfile.gettempdir()).resolve(strict=True)
+    if resolved_tmp == worktree or resolved_tmp.is_relative_to(worktree):
+        raise ExecutionSandboxError("tmp_root must not reside inside worktree_root")
+    run_root = Path(tempfile.mkdtemp(prefix="code-mower-sandbox-", dir=str(resolved_tmp))).resolve(strict=True)
+    try:
+        if run_root.is_relative_to(worktree):
+            raise ExecutionSandboxError("isolated temp directory must not reside inside worktree_root")
+        os.chmod(run_root, 0o700)
+        dirs = {n: run_root / n for n in ("tmp", "home", "pytest", "ruff-cache", "mypy-cache")}
+        for subdir in dirs.values():
+            subdir.mkdir(mode=0o700, exist_ok=False)
+            os.chmod(subdir, 0o700)
+    except Exception:
+        shutil.rmtree(run_root, ignore_errors=True)
+        raise
+    ambient = os.environ if source_env is None else source_env
+    env = {
+        "LANG": "C.UTF-8",
+        **{k: v for k in SAFE_PASSTHROUGH_ENV_KEYS if isinstance((v := ambient.get(k)), str) and v and "\x00" not in v},
+        "PATH": os.pathsep.join(dict.fromkeys(([str(venv_bin)] if venv_bin else []) + [str(p) for p in extra_bins] + list(DEFAULT_SAFE_PATH_DIRS))),
+        "HOME": str(dirs["home"]), "TMPDIR": str(dirs["tmp"]), "TEMP": str(dirs["tmp"]), "TMP": str(dirs["tmp"]),
+        "PYTEST_DEBUG_TEMPROOT": str(dirs["pytest"]), "RUFF_CACHE_DIR": str(dirs["ruff-cache"]),
+        "MYPY_CACHE_DIR": str(dirs["mypy-cache"]), "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        **({"VIRTUAL_ENV": str(venv_root)} if venv_root is not None else {}),
+        **({"PIP_NO_INDEX": "1", "UV_OFFLINE": "1", "npm_config_offline": "true"} if not allow_network else {}),
+    }
+    return ExecutionSandboxPlan(ExecutionSandboxSpec(worktree, venv_root, resolved_tmp, tuple(extra_bins), allow_network), worktree, venv_root, run_root, dirs["tmp"], dirs["home"], env)
+
+
+def _check_venv_permissions(venv_root: Path) -> list[str]:
+    issues: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(venv_root, followlinks=False):
+        cur = Path(dirpath)
+        if (mode := _stat_mode(cur)) is None:
+            issues.append(f"unreadable directory: {cur.name}")
+            continue
+        if mode & stat.S_IWOTH:
+            issues.append(f"world-writable directory: {cur.relative_to(venv_root)}")
+        for cand in (cur / n for n in dirnames if (cur / n).is_symlink()):
+            try:
+                if not cand.resolve(strict=True).is_relative_to(venv_root):
+                    issues.append(f"symlinked directory escapes venv: {cand.relative_to(venv_root)}")
+            except OSError:
+                issues.append(f"broken symlink directory: {cand.relative_to(venv_root)}")
+        if cur.name in ("bin", "Scripts"):
+            issues.extend(f"world-writable executable: {(cur / n).relative_to(venv_root)}" for n in filenames if (_stat_mode(cur / n, follow=True) or 0) & stat.S_IWOTH)
+    return issues
+
+
+def _probe_python(py_exe: Path) -> tuple[str | None, bool, bool, bool, list[str]]:
+    probe_env = {"PATH": os.pathsep.join(DEFAULT_SAFE_PATH_DIRS), "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
+    proc = subprocess.run([str(py_exe), "-I", "-c", _PROBE_CODE], env=probe_env, capture_output=True, text=True, timeout=10, check=False)
+    if proc.returncode != 0:
+        return None, False, False, False, [f"python probe exited with status {proc.returncode}"]
+    data = json.loads(proc.stdout)
+    if len(parts := tuple(int(x) for x in data["version"][:3])) < 2:
+        raise ValueError("malformed python version")
+    py_ver, ver_ok = ".".join(map(str, parts)), parts[:2] >= MIN_PYTHON_VERSION
+    pytest_ok, unittest_ok = bool(data.get("pytest")), bool(data.get("unittest"))
+    issues = ([] if ver_ok else [f"python version {py_ver} is below 3.12"]) + ([] if (pytest_ok or unittest_ok) else ["no supported test runner (pytest or unittest) available"])
+    return py_ver, ver_ok, pytest_ok, unittest_ok, issues
+
+
+def verify_readonly_sandbox(venv_dir: Path) -> SandboxHealthReport:
+    """Verify Python >= 3.12, non-world-writable permissions, and test runner availability."""
+    try:
+        venv_root = _validate_dir(venv_dir, "venv_dir")
+    except ExecutionSandboxError as exc:
+        return SandboxHealthReport(SANDBOX_HEALTH_SCHEMA, False, str(venv_dir), None, None, False, False, False, False, (str(exc),))
+    issues = _check_venv_permissions(venv_root)
+    readonly_ok, py_exe, py_ver, ver_ok, pytest_ok, unittest_ok = not issues, None, None, False, False, False
+    try:
+        _, py_exe = _locate_venv_python(venv_root)
+        if readonly_ok:
+            py_ver, ver_ok, pytest_ok, unittest_ok, probe_issues = _probe_python(py_exe)
+            issues.extend(probe_issues)
+    except (ExecutionSandboxError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        issues.append(str(exc))
+    healthy = bool(py_exe and ver_ok and readonly_ok and (pytest_ok or unittest_ok) and not issues)
+    return SandboxHealthReport(SANDBOX_HEALTH_SCHEMA, healthy, str(venv_root), str(py_exe) if py_exe else None, py_ver, ver_ok, readonly_ok, pytest_ok, unittest_ok, tuple(issues))
+
+
+def render_sandbox_dockerfile_snippet(*, python_version: str = "3.12", node_major: int | None = None) -> str:
+    """Render a reproducible, non-root, read-only-venv Linux container layer snippet."""
+    if type(python_version) is not str or python_version not in _PYTHON_IMAGES:
+        raise ExecutionSandboxError("python_version must be one of: 3.12, 3.13, 3.14")
+    if node_major is not None and (type(node_major) is not int or node_major not in _NODE_IMAGES):
+        raise ExecutionSandboxError("node_major must be 20, 22, or None")
+    node_stage = f"FROM {_NODE_IMAGES[node_major]} AS node-toolchain\n\n" if node_major is not None else ""
+    node_copy = (
+        "COPY --from=node-toolchain --chown=root:root /usr/local/bin/node /usr/local/bin/node\n"
+        "COPY --from=node-toolchain --chown=root:root /usr/local/lib/node_modules /usr/local/lib/node_modules\n"
+        "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && chmod 0555 /usr/local/bin/node && chmod -R a-w /usr/local/lib/node_modules\n"
+    ) if node_major is not None else ""
+    return (
+        f"# syntax=docker/dockerfile:1.7\n# Pin base images by @sha256:<digest> for air-gapped or strict reproducible builds.\n{node_stage}"
+        f"FROM {_PYTHON_IMAGES[python_version]} AS audit-sandbox\nARG CODE_MOWER_UID=10001\nARG CODE_MOWER_GID=10001\n"
+        'ENV PYTHONDONTWRITEBYTECODE=1 PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1 UV_OFFLINE=1 npm_config_offline=true VIRTUAL_ENV=/opt/audit-venv PATH="/opt/audit-venv/bin:/usr/local/bin:/usr/bin:/bin" TMPDIR=/tmp\n'
+        'COPY requirements-audit.txt /tmp/requirements-audit.txt\nRUN python -m venv /opt/audit-venv && PIP_NO_INDEX=0 /opt/audit-venv/bin/pip install --no-cache-dir -r /tmp/requirements-audit.txt && rm -f /tmp/requirements-audit.txt && chown -R root:root /opt/audit-venv && chmod -R a-w /opt/audit-venv && groupadd --gid "${CODE_MOWER_GID}" --system codemower && useradd --uid "${CODE_MOWER_UID}" --gid "${CODE_MOWER_GID}" --system --no-create-home --shell /bin/sh codemower\n'
+        f"{node_copy}USER ${{CODE_MOWER_UID}}:${{CODE_MOWER_GID}}\nWORKDIR /workspace\n"
+    )

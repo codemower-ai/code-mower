@@ -107,6 +107,8 @@ documents:
   status: supporting
 - path: docs/early-adopter-v05.md
   status: supporting
+- path: docs/execution-sandbox.md
+  status: supporting
 - path: docs/first-run-transcript.md
   status: supporting
 - path: docs/first-user-demo-transcript.md
