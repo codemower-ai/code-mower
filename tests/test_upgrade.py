@@ -998,10 +998,39 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn("unmanaged workflow", str(unm_pin_ctx.exception))
             self.assertIn("standalone-shadow.yml", str(unm_pin_ctx.exception))
 
+            # When current pin is v1.6.2 and an unmanaged workflow already pins the explicit
+            # target --pin ref (e.g. v1.7.0), upgrading with --pin v1.7.0 succeeds cleanly and
+            # passes the subsequent --check, while a conflicting third --pin (e.g. v1.8.0) still
+            # fails closed.
+            shadow_wf.unlink()
+            pin_file.write_text('CODE_MOWER_STANDALONE_REF="v1.6.2"\n', encoding="utf-8")
+            conflict_wf.write_text(
+                "name: Shadow B\n"
+                "on: workflow_dispatch\n"
+                "env:\n"
+                '  CODE_MOWER_STANDALONE_REF: "v1.7.0"\n'
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError):
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            with self.assertRaises(upgrade.UpgradeError) as third_pin_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.8.0", no_actionlint=True)
+            self.assertIn("unmanaged workflow", str(third_pin_ctx.exception))
+            match_unm_r, match_unm_c = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.7.0", no_actionlint=True)
+            self.assertEqual((match_unm_c, match_unm_r["pin_ref"]), (0, "v1.7.0"))
+            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.7.0"', pin_file.read_text(encoding="utf-8"))
+            match_chk_r, match_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((match_chk_c, match_chk_r["summary"]["updated"]), (0, 0))
+            pin_file.unlink()
+            conflict_wf.unlink()
+
             # Explicit --pin resolves ref conflicts across MANAGED workflows cleanly (preserving
             # non-conflicting URL) and the immediately following --check passes with zero drift.
-            shadow_wf.unlink()
-            conflict_wf.unlink()
             wf_a = repo / ".github/workflows/needs-owner-notify.yml"
             wf_b = repo / ".github/workflows/weekly-status.yml"
             wf_a.write_text(

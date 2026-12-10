@@ -2164,7 +2164,7 @@ def _detect_standalone_pin(
                 if not cm_migration._is_standalone_pin_placeholder(cand_ref):
                     validated_ref = _validate_pin_ref(cand_ref)
                     standalone_wfs.add(wf.name)
-                    if existing_ref is not None and validated_ref != existing_ref and (target_pin_ref is None or not is_managed):
+                    if target_pin_ref is None and existing_ref is not None and validated_ref != existing_ref:
                         raise UpgradeError(
                             f"conflicting {STANDALONE_REF_KEY} between {wf.name} ({validated_ref!r}) and {pin_rel} ({existing_ref!r}); reconcile manually",
                             config_valid=True,
