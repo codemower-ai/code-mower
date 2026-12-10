@@ -830,12 +830,34 @@ class AgentRulesTests(unittest.TestCase):
                 'name: Gate\non:\n  pull_request:\n    types: [opened]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
                 'name: Gate\non:\n  issue_comment:\n    types: [created]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
                 'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      custom_arg:\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\n        default: "42"\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: false\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n        required: true\n        type: number\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      head_sha:\n        required: false\n        default: "deadbeef"\n        type: string\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                'name: Gate\non:\n  workflow_dispatch:\n    inputs:\n      head_sha:\n        required: true\n        type: string\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n',
                 'name: Gate\non: pull_request\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
                 'name: Gate\non:\n  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n    branches: [release/*]\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n',
+                'name: Gate\njobs:\n  gate:\n    if: false\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n',
+                "name: Gate\njobs:\n  gate:\n    if: vars.ENABLE_GATE == 'true'\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
             ):
                 (wf_run_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_wr_yaml, encoding="utf-8")
                 with self.subTest(bad_wr_yaml=bad_wr_yaml[:60]), self.assertRaises(ConfigError):
                     code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.0")
+            # Statically disabled jobs and steps do not override active auto-merge settings during standalone migration
+            disabled_am_dir = td / "disabled-am-standalone"
+            (disabled_am_dir / ".github/workflows").mkdir(parents=True)
+            (disabled_am_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n'
+                '  legacy_disabled:\n    if: false\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n'
+                '  gate:\n    runs-on: ubuntu-latest\n    steps:\n'
+                '      - name: Disabled legacy merge\n        if: false\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n        run: gh pr merge 1 --auto\n'
+                '      - name: Active merge\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: gh pr merge 1 --auto\n',
+                encoding="utf-8",
+            )
+            self.assertIs(agent_rules.existing_gate_enables_auto_merge(disabled_am_dir), True)
+            disabled_am_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=disabled_am_dir, reusable_gate_ref="v1.8.0")
+            disabled_am_gate = next(e for e in disabled_am_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("enable_auto_merge: true", disabled_am_gate["rendered_text"])
             # Standalone gate with both custom Claude AND extra lane override retains ALL discovered overrides even if Claude is omitted from author_env_vars
             mixed_custom_dir = td / "mixed-custom-authors-standalone"
             (mixed_custom_dir / ".github/workflows").mkdir(parents=True)

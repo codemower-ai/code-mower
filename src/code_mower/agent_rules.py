@@ -303,7 +303,9 @@ def _normalize_trigger_types(raw_types: Any) -> set[str] | None:
     return None
 
 
-def _extract_workflow_run_workflows(parsed: Mapping[str, Any]) -> tuple[str, ...] | None:
+def _extract_workflow_run_workflows(
+    parsed: Mapping[str, Any], *, is_thin_caller: bool = False
+) -> tuple[str, ...] | None:
     if "on" not in parsed and True not in parsed:
         return None
     on_block = parsed.get("on") if "on" in parsed else parsed.get(True)
@@ -354,6 +356,33 @@ def _extract_workflow_run_workflows(parsed: Mapping[str, Any]) -> tuple[str, ...
                     raise ValueError(
                         f"existing gate workflow has custom workflow_dispatch inputs ({', '.join(sorted(map(str, extra_inputs)))}); reconcile manually"
                     )
+                for input_name, spec in wd["inputs"].items():
+                    if not isinstance(spec, Mapping):
+                        raise ValueError(
+                            f"existing gate workflow has custom workflow_dispatch.inputs.{input_name}; reconcile manually"
+                        )
+                    extra_spec = set(spec) - {"description", "required", "type"}
+                    if extra_spec:
+                        raise ValueError(
+                            f"existing gate workflow has custom workflow_dispatch.inputs.{input_name} fields "
+                            f"({', '.join(sorted(map(str, extra_spec)))}); reconcile manually"
+                        )
+                    if "type" in spec and spec["type"] != "string":
+                        raise ValueError(
+                            f"existing gate workflow has non-string workflow_dispatch.inputs.{input_name}.type; reconcile manually"
+                        )
+                    if "required" in spec and type(spec["required"]) is not bool:
+                        raise ValueError(
+                            f"existing gate workflow has invalid workflow_dispatch.inputs.{input_name}.required; reconcile manually"
+                        )
+                    if input_name == "pr_number" and spec.get("required") is not True:
+                        raise ValueError(
+                            "existing gate workflow has non-required workflow_dispatch.inputs.pr_number; reconcile manually"
+                        )
+                    if input_name == "head_sha" and is_thin_caller and spec.get("required", False) is not False:
+                        raise ValueError(
+                            "existing thin gate workflow has custom required workflow_dispatch.inputs.head_sha; reconcile manually"
+                        )
     if "workflow_run" not in on_block:
         return None
     wr = on_block["workflow_run"]
@@ -552,9 +581,10 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
         detected_wf_runs: tuple[str, ...] | None = None
         invalid_wf_runs = False
         try:
-            detected_wf_runs = _extract_workflow_run_workflows(parsed)
+            detected_wf_runs = _extract_workflow_run_workflows(parsed, is_thin_caller=True)
         except ValueError:
             invalid_wf_runs = True
+        invalid_job_if = "if" in job and not _is_standard_thin_caller_job_if(job.get("if"))
         return {
             "reusable_gate_ref": reusable_ref,
             "use_github_app_token": detected_app,
@@ -566,6 +596,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "invalid_author_inputs": invalid_author_inputs,
             "workflow_run_workflows": detected_wf_runs,
             "invalid_workflow_run_workflows": invalid_wf_runs,
+            "invalid_job_if": invalid_job_if,
         }
     return None
 
@@ -595,6 +626,21 @@ def _is_disabled_gha_if(raw_if: Any) -> bool:
     return False
 
 
+def _is_standard_thin_caller_job_if(raw_if: Any) -> bool:
+    if not isinstance(raw_if, str):
+        return False
+    norm = " ".join(raw_if.split())
+    if norm.startswith("${{") and norm.endswith("}}"):
+        norm = norm[3:-2].strip()
+    if norm == _STD_GATE_JOB_IF_SIMPLE:
+        return True
+    return (
+        norm.startswith(_STD_GATE_JOB_IF_PREFIX)
+        and norm.endswith(_STD_GATE_JOB_IF_SUFFIX)
+        and "'" not in norm[len(_STD_GATE_JOB_IF_PREFIX) : len(norm) - len(_STD_GATE_JOB_IF_SUFFIX)]
+    )
+
+
 def _is_standard_gate_job_if(raw_if: Any) -> bool:
     if raw_if is None or raw_if is True:
         return True
@@ -603,13 +649,9 @@ def _is_standard_gate_job_if(raw_if: Any) -> bool:
     norm = " ".join(raw_if.split())
     if norm.startswith("${{") and norm.endswith("}}"):
         norm = norm[3:-2].strip()
-    if not norm or norm.lower() == "true" or norm == _STD_GATE_JOB_IF_SIMPLE:
+    if not norm or norm.lower() == "true":
         return True
-    return (
-        norm.startswith(_STD_GATE_JOB_IF_PREFIX)
-        and norm.endswith(_STD_GATE_JOB_IF_SUFFIX)
-        and "'" not in norm[len(_STD_GATE_JOB_IF_PREFIX) : len(norm) - len(_STD_GATE_JOB_IF_SUFFIX)]
-    )
+    return _is_standard_thin_caller_job_if(raw_if)
 
 
 def _parse_standalone_auto_merge_literal(expr: str) -> bool:
@@ -751,7 +793,13 @@ def existing_gate_workflow_run_workflows(repo_root: str | Path | None) -> tuple[
         return None
     if not isinstance(parsed, Mapping):
         return None
-    return _extract_workflow_run_workflows(parsed)
+    jobs = parsed.get("jobs")
+    prefix = f"{REUSABLE_GATE_WORKFLOW}@"
+    is_thin = isinstance(jobs, Mapping) and any(
+        isinstance(job, Mapping) and isinstance(job.get("uses"), str) and job["uses"].startswith(prefix)
+        for job in jobs.values()
+    )
+    return _extract_workflow_run_workflows(parsed, is_thin_caller=is_thin)
 
 
 def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str] | None:
@@ -1136,15 +1184,20 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool | str
     if isinstance(jobs, Mapping) and jobs:
         job_results: list[bool | str] = []
         for job in jobs.values():
-            if not isinstance(job, Mapping):
+            if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
                 continue
             job_val = _parse_auto_merge_env(job.get("env"))
             effective = job_val if job_val is not None else wf_val
             steps = job.get("steps")
             if isinstance(steps, list):
+                step_by_id = {str(s["id"]): s for s in steps if isinstance(s, Mapping) and s.get("id")}
+                disabled_ids = {sid for sid, s in step_by_id.items() if _is_disabled_gha_if(s.get("if"))}
                 gate_step_vals: list[bool | str] = []
                 for step in steps:
-                    if not isinstance(step, Mapping):
+                    if not isinstance(step, Mapping) or _is_disabled_gha_if(step.get("if")):
+                        continue
+                    step_if = str(step.get("if") or "")
+                    if any(f"steps.{sid}.outputs." in step_if for sid in disabled_ids):
                         continue
                     step_val = _parse_auto_merge_env(step.get("env"))
                     if step_val is None:
