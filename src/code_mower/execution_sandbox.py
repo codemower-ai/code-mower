@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -16,8 +17,11 @@ SANDBOX_HEALTH_SCHEMA = "code_mower.executionSandboxHealth.v1"
 MIN_PYTHON_VERSION = (3, 12)
 SAFE_PASSTHROUGH_ENV_KEYS = ("LANG", "LC_ALL", "TZ", "TERM")
 DEFAULT_SAFE_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
+_WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+_GROUP_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 _PYTHON_IMAGES = {v: f"python:{v}-slim-bookworm" for v in ("3.12", "3.13", "3.14")}
 _NODE_IMAGES = {20: "node:20-bookworm-slim", 22: "node:22-bookworm-slim"}
+_SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 _PROBE_CODE = "import importlib.util, json, sys; print(json.dumps({'version': list(sys.version_info[:3]), 'pytest': importlib.util.find_spec('pytest') is not None, 'unittest': importlib.util.find_spec('unittest') is not None}))"
 
 
@@ -65,17 +69,26 @@ class SandboxHealthReport:
         return {**asdict(self), "issues": list(self.issues)}
 
 
-def _stat_mode(path: Path, *, follow: bool = False) -> int | None:
+def _stat_result(path: Path, *, follow: bool = False) -> os.stat_result | None:
     try:
-        return (os.stat if follow else os.lstat)(path).st_mode
+        return (os.stat if follow else os.lstat)(path)
     except OSError:
         return None
+
+
+def _is_readonly_mount(path: Path) -> bool:
+    if not hasattr(os, "statvfs") or not hasattr(os, "ST_RDONLY"):
+        return False
+    try:
+        return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+    except OSError:
+        return False
 
 
 def _validate_dir(raw_path: Path, label: str, *, reject_inside: Path | None = None) -> Path:
     if not isinstance(raw_path, Path) or not str(raw_path) or "\x00" in str(raw_path) or not raw_path.is_absolute() or ".." in raw_path.parts:
         raise ExecutionSandboxError(f"{label} must be an absolute resolved Path")
-    if (mode := _stat_mode(raw_path)) is None or stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+    if (st := _stat_result(raw_path)) is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise ExecutionSandboxError(f"{label} must be a non-symlink existing directory")
     for cur in raw_path.parents:
         if cur.is_symlink() and not (cur.parent == Path("/") and cur.resolve() == Path("/private") / cur.name):
@@ -89,9 +102,9 @@ def _validate_dir(raw_path: Path, label: str, *, reject_inside: Path | None = No
 def _locate_venv_python(venv_root: Path) -> tuple[Path, Path]:
     for subdir, exe_name in (("bin", "python"), ("Scripts", "python.exe")):
         bin_dir = venv_root / subdir
-        if (mode := _stat_mode(bin_dir)) is None:
+        if (st := _stat_result(bin_dir)) is None:
             continue
-        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise ExecutionSandboxError("readonly_venv bin directory must not be a symlink")
         if not (resolved_bin := bin_dir.resolve(strict=True)).is_relative_to(venv_root):
             raise ExecutionSandboxError("readonly_venv bin directory escapes venv root")
@@ -145,29 +158,59 @@ def build_sandbox_env(
     return ExecutionSandboxPlan(ExecutionSandboxSpec(worktree, venv_root, resolved_tmp, tuple(extra_bins), allow_network), worktree, venv_root, run_root, dirs["tmp"], dirs["home"], env)
 
 
+def _check_entry_readonly(st: os.stat_result, rel: str, kind: str, *, euid: int | None, ro_mount: bool, external_target: bool = False) -> list[str]:
+    if os.name == "nt":
+        return []
+    issues = [f"writable {kind}: {rel}"] if st.st_mode & (_GROUP_OTHER_WRITE if external_target else _WRITE_BITS) else []
+    if not ro_mount and euid is not None and (euid == 0 or st.st_uid == euid):
+        issues.append(f"{kind} owned by current user (can chmod +w): {rel}")
+    return issues
+
+
 def _check_venv_permissions(venv_root: Path) -> list[str]:
     issues: list[str] = []
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    ro_mount = _is_readonly_mount(venv_root)
     for dirpath, dirnames, filenames in os.walk(venv_root, followlinks=False):
         cur = Path(dirpath)
-        if (mode := _stat_mode(cur)) is None:
-            issues.append(f"unreadable directory: {cur.name}")
+        rel_dir = str(cur.relative_to(venv_root))
+        if (st := _stat_result(cur)) is None:
+            issues.append(f"unreadable directory: {rel_dir}")
             continue
-        if mode & stat.S_IWOTH:
-            issues.append(f"world-writable directory: {cur.relative_to(venv_root)}")
+        issues.extend(_check_entry_readonly(st, rel_dir, "directory", euid=euid, ro_mount=ro_mount))
         for cand in (cur / n for n in dirnames if (cur / n).is_symlink()):
             try:
                 if not cand.resolve(strict=True).is_relative_to(venv_root):
                     issues.append(f"symlinked directory escapes venv: {cand.relative_to(venv_root)}")
             except OSError:
                 issues.append(f"broken symlink directory: {cand.relative_to(venv_root)}")
-        if cur.name in ("bin", "Scripts"):
-            issues.extend(f"world-writable executable: {(cur / n).relative_to(venv_root)}" for n in filenames if (_stat_mode(cur / n, follow=True) or 0) & stat.S_IWOTH)
+        if len(issues) >= 20:
+            return issues[:20]
+        for fpath in (cur / n for n in filenames):
+            rel_file = str(fpath.relative_to(venv_root))
+            if (lst := _stat_result(fpath)) is None:
+                issues.append(f"unreadable file: {rel_file}")
+            elif stat.S_ISLNK(lst.st_mode):
+                tst = _stat_result(fpath, follow=True)
+                try:
+                    resolved = fpath.resolve(strict=True)
+                except OSError:
+                    resolved = None
+                if tst is None or resolved is None:
+                    issues.append(f"broken symlink: {rel_file}")
+                else:
+                    ext = not resolved.is_relative_to(venv_root)
+                    issues.extend(_check_entry_readonly(tst, rel_file, "symlink target", euid=euid, ro_mount=_is_readonly_mount(resolved) if ext else ro_mount, external_target=ext))
+            else:
+                issues.extend(_check_entry_readonly(lst, rel_file, "file", euid=euid, ro_mount=ro_mount))
+            if len(issues) >= 20:
+                return issues[:20]
     return issues
 
 
 def _probe_python(py_exe: Path) -> tuple[str | None, bool, bool, bool, list[str]]:
     probe_env = {"PATH": os.pathsep.join(DEFAULT_SAFE_PATH_DIRS), "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
-    proc = subprocess.run([str(py_exe), "-I", "-c", _PROBE_CODE], env=probe_env, capture_output=True, text=True, timeout=10, check=False)
+    proc = subprocess.run([str(py_exe), "-I", "-B", "-c", _PROBE_CODE], env=probe_env, capture_output=True, text=True, timeout=10, check=False)
     if proc.returncode != 0:
         return None, False, False, False, [f"python probe exited with status {proc.returncode}"]
     data = json.loads(proc.stdout)
@@ -180,7 +223,7 @@ def _probe_python(py_exe: Path) -> tuple[str | None, bool, bool, bool, list[str]
 
 
 def verify_readonly_sandbox(venv_dir: Path) -> SandboxHealthReport:
-    """Verify Python >= 3.12, non-world-writable permissions, and test runner availability."""
+    """Verify Python >= 3.12, strict read-only permissions/ownership, and test runner availability."""
     try:
         venv_root = _validate_dir(venv_dir, "venv_dir")
     except ExecutionSandboxError as exc:
@@ -198,12 +241,16 @@ def verify_readonly_sandbox(venv_dir: Path) -> SandboxHealthReport:
     return SandboxHealthReport(SANDBOX_HEALTH_SCHEMA, healthy, str(venv_root), str(py_exe) if py_exe else None, py_ver, ver_ok, readonly_ok, pytest_ok, unittest_ok, tuple(issues))
 
 
-def render_sandbox_dockerfile_snippet(*, python_version: str = "3.12", node_major: int | None = None) -> str:
+def render_sandbox_dockerfile_snippet(
+    *, python_version: str = "3.12", node_major: int | None = None, requirements_file: str = "requirements-audit.txt",
+) -> str:
     """Render a reproducible, non-root, read-only-venv Linux container layer snippet."""
     if type(python_version) is not str or python_version not in _PYTHON_IMAGES:
         raise ExecutionSandboxError("python_version must be one of: 3.12, 3.13, 3.14")
     if node_major is not None and (type(node_major) is not int or node_major not in _NODE_IMAGES):
         raise ExecutionSandboxError("node_major must be 20, 22, or None")
+    if type(requirements_file) is not str or not _SAFE_REL_PATH_RE.fullmatch(requirements_file) or any(p in ("", ".", "..") for p in requirements_file.split("/")):
+        raise ExecutionSandboxError("requirements_file must be a safe relative path")
     node_stage = f"FROM {_NODE_IMAGES[node_major]} AS node-toolchain\n\n" if node_major is not None else ""
     node_copy = (
         "COPY --from=node-toolchain --chown=root:root /usr/local/bin/node /usr/local/bin/node\n"
@@ -211,9 +258,13 @@ def render_sandbox_dockerfile_snippet(*, python_version: str = "3.12", node_majo
         "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && chmod 0555 /usr/local/bin/node && chmod -R a-w /usr/local/lib/node_modules\n"
     ) if node_major is not None else ""
     return (
-        f"# syntax=docker/dockerfile:1.7\n# Pin base images by @sha256:<digest> for air-gapped or strict reproducible builds.\n{node_stage}"
-        f"FROM {_PYTHON_IMAGES[python_version]} AS audit-sandbox\nARG CODE_MOWER_UID=10001\nARG CODE_MOWER_GID=10001\n"
+        "# syntax=docker/dockerfile:1.7\n"
+        "# Pin base images by @sha256:<digest> for air-gapped or strict reproducible builds.\n"
+        f"# Provision {requirements_file} from a trusted default-branch checkout before `docker build`:\n"
+        f"#   uv pip compile pyproject.toml --extra test -o {requirements_file}\n"
+        f"{node_stage}FROM {_PYTHON_IMAGES[python_version]} AS audit-sandbox\nARG CODE_MOWER_UID=10001\nARG CODE_MOWER_GID=10001\n"
         'ENV PYTHONDONTWRITEBYTECODE=1 PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1 UV_OFFLINE=1 npm_config_offline=true VIRTUAL_ENV=/opt/audit-venv PATH="/opt/audit-venv/bin:/usr/local/bin:/usr/bin:/bin" TMPDIR=/tmp\n'
-        'COPY requirements-audit.txt /tmp/requirements-audit.txt\nRUN python -m venv /opt/audit-venv && PIP_NO_INDEX=0 /opt/audit-venv/bin/pip install --no-cache-dir -r /tmp/requirements-audit.txt && rm -f /tmp/requirements-audit.txt && chown -R root:root /opt/audit-venv && chmod -R a-w /opt/audit-venv && groupadd --gid "${CODE_MOWER_GID}" --system codemower && useradd --uid "${CODE_MOWER_UID}" --gid "${CODE_MOWER_GID}" --system --no-create-home --shell /bin/sh codemower\n'
+        f"COPY {requirements_file} /tmp/requirements-audit.txt\n"
+        'RUN python -m venv /opt/audit-venv && PIP_NO_INDEX=0 /opt/audit-venv/bin/pip install --no-cache-dir -r /tmp/requirements-audit.txt && rm -f /tmp/requirements-audit.txt && chown -R root:root /opt/audit-venv && chmod -R a-w /opt/audit-venv && groupadd --gid "${CODE_MOWER_GID}" --system codemower && useradd --uid "${CODE_MOWER_UID}" --gid "${CODE_MOWER_GID}" --system --no-create-home --shell /bin/sh codemower\n'
         f"{node_copy}USER ${{CODE_MOWER_UID}}:${{CODE_MOWER_GID}}\nWORKDIR /workspace\n"
     )
