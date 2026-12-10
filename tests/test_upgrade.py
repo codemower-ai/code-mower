@@ -151,16 +151,29 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((after_chk_code, after_by_path["tools/run_codex_audit_pr.sh"]), (0, "preserved_custom"))
 
             # Packaged Python runtime helpers under tools/ (e.g. tools/audit_labeler_lib.py,
-            # tools/builder_lineage.py) ARE updated cleanly on upgrade rather than retained stale.
+            # tools/builder_lineage.py) ARE updated cleanly on upgrade rather than retained stale,
+            # while customized tools/status_report.py (product-support-status-report) IS preserved
+            # by default unless --replace-wrappers is passed.
+            status_py = repo / "tools/status_report.py"
+            custom_status_py = status_py.read_text(encoding="utf-8") + "\n# local status report customization\n"
+            status_py.write_text(custom_status_py, encoding="utf-8")
             for helper_rel in ("tools/audit_labeler_lib.py", "tools/builder_lineage.py"):
                 helper_path = repo / helper_rel
                 helper_path.write_text(helper_path.read_text(encoding="utf-8") + "\n# outdated helper\n", encoding="utf-8")
             helper_r, helper_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             helper_by_path = {f["path"]: f["status"] for f in helper_r["files"]}
-            self.assertEqual((helper_c, helper_by_path["tools/audit_labeler_lib.py"], helper_by_path["tools/builder_lineage.py"]), (0, "update", "update"))
+            self.assertEqual(
+                (helper_c, helper_by_path["tools/audit_labeler_lib.py"], helper_by_path["tools/builder_lineage.py"], helper_by_path["tools/status_report.py"]),
+                (0, "update", "update", "preserved_custom"),
+            )
             self.assertNotIn("# outdated helper", (repo / "tools/audit_labeler_lib.py").read_text(encoding="utf-8"))
             self.assertNotIn("# outdated helper", (repo / "tools/builder_lineage.py").read_text(encoding="utf-8"))
             self.assertEqual(codex_sh.read_text(encoding="utf-8"), custom_codex_sh)
+            self.assertEqual(status_py.read_text(encoding="utf-8"), custom_status_py)
+            rep_st_r, rep_st_c = upgrade.run_upgrade(repo=repo, profile="recommended", replace_wrappers=True, no_actionlint=True)
+            self.assertEqual(rep_st_c, 0)
+            self.assertNotIn("# local status report customization", status_py.read_text(encoding="utf-8"))
+            self.assertNotIn("# custom codex audit wrapper", codex_sh.read_text(encoding="utf-8"))
 
     def test_preserves_github_app_step_boundaries_pin_and_fails_closed_on_complex_step(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1439,6 +1452,90 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn("partial apply", err_msg)
             self.assertIn(".github/workflows/code-mower-gate.yml", err_msg)
             self.assertIn("simulated write failure", err_msg)
+
+            # (d) Quoted YAML token keys ("GH_TOKEN": / 'DISPATCH_TOKEN':) are preserved, while
+            # flow-style mappings (env: { GH_TOKEN: ... }) and multi-line scalars fail closed
+            # both with PyYAML and under pure-stdlib fallback.
+            gen_tok_wf = (
+                "name: TokFmt\n"
+                "on: push\n"
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                "      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n"
+                "    steps:\n"
+                "      - name: Notify\n"
+                "        env:\n"
+                "          GH_TOKEN: ${{ github.token }}\n"
+                "        run: echo ok\n"
+            )
+            ex_quoted_tok = (
+                "name: TokFmt\n"
+                "on: push\n"
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                "      'DISPATCH_TOKEN': ${{ secrets.ORG_DISPATCH_PAT }}\n"
+                "    steps:\n"
+                "      - name: Notify\n"
+                "        env:\n"
+                '          "GH_TOKEN": ${{ secrets.ORG_NOTIFY_PAT }}\n'
+                "        run: echo ok\n"
+            )
+            merged_qt, ok_qt = upgrade._preserve_github_app_token_step(ex_quoted_tok, gen_tok_wf, ".github/workflows/tok.yml")
+            self.assertTrue(ok_qt)
+            parsed_qt = yaml.safe_load(merged_qt)
+            self.assertEqual(parsed_qt["jobs"]["run"]["env"]["DISPATCH_TOKEN"], "${{ secrets.ORG_DISPATCH_PAT }}")
+            self.assertEqual(parsed_qt["jobs"]["run"]["steps"][0]["env"]["GH_TOKEN"], "${{ secrets.ORG_NOTIFY_PAT }}")
+            with patch.dict(sys.modules, {"yaml": None}):
+                merged_qt_ny, ok_qt_ny = upgrade._preserve_github_app_token_step(ex_quoted_tok, gen_tok_wf, ".github/workflows/tok.yml")
+            self.assertEqual((ok_qt_ny, merged_qt_ny), (True, merged_qt))
+
+            ex_flow_tok = (
+                "name: TokFlow\n"
+                "on: push\n"
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - name: Notify\n"
+                "        env: { GH_TOKEN: ${{ secrets.ORG_NOTIFY_PAT }} }\n"
+                "        run: echo ok\n"
+            )
+            with self.assertRaises(upgrade.UpgradeError):
+                upgrade._preserve_github_app_token_step(ex_flow_tok, gen_tok_wf, ".github/workflows/tok.yml")
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError):
+                    upgrade._preserve_github_app_token_step(ex_flow_tok, gen_tok_wf, ".github/workflows/tok.yml")
+
+            ex_multiline_tok = (
+                "name: TokMulti\n"
+                "on: push\n"
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - name: Notify\n"
+                "        env:\n"
+                "          GH_TOKEN: >-\n"
+                "            ${{ secrets.ORG_NOTIFY_PAT }}\n"
+                "        run: echo ok\n"
+            )
+            with self.assertRaises(upgrade.UpgradeError):
+                upgrade._preserve_github_app_token_step(ex_multiline_tok, gen_tok_wf, ".github/workflows/tok.yml")
+
+            # (e) _atomic_write cleans up temp files even when write/flush/fsync fails.
+            tmp_repo = root / "atomic_cleanup"
+            tmp_repo.mkdir()
+            tmp_repo = tmp_repo.resolve()
+            with patch.object(upgrade.os, "fsync", side_effect=OSError("fsync failed")):
+                with self.assertRaises(OSError):
+                    upgrade._atomic_write(tmp_repo, "sample.txt", "hello\n", 0o644)
+            leftovers = list(tmp_repo.glob(".code-mower-upgrade-*.tmp"))
+            self.assertEqual(leftovers, [])
+            self.assertFalse((tmp_repo / "sample.txt").exists())
 
 
 if __name__ == "__main__":

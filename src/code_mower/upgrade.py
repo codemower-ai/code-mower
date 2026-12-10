@@ -46,9 +46,11 @@ VALID_PERMISSION_LEVELS = frozenset({"read", "write", "none"})
 VALID_PERMISSION_SCALARS = frozenset({"read-all", "write-all"})
 PERMISSION_SCOPE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 PERMISSIONS_KEY_RE = re.compile(r"""^(?:permissions|"permissions"|'permissions')\s*:(.*)$""")
+TRACKED_TOKEN_VARS = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "CODE_MOWER_GATE_AUTOMERGE_TOKEN", "DISPATCH_TOKEN"})
 ALL_TOKEN_BIND_RE = re.compile(
-    r"(?m)^\s+(GH_TOKEN|GITHUB_TOKEN|CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN):\s*([^\n#]+)"
+    r"""(?m)^\s+(?:(["'])(GH_TOKEN|GITHUB_TOKEN|CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN)\1|(GH_TOKEN|GITHUB_TOKEN|CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN))\s*:\s*([^\n#]+)"""
 )
+BLOCK_SCALAR_INDICATORS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
 MAC_RUNNER_ALLOWED_CASE_RE = re.compile(r"""(?m)^\s*case\s+["']?\$\{?LANE\}?["']?\s+in\s+([^)\n]+)\)""")
 
 
@@ -667,11 +669,122 @@ def _step_name(lines: Sequence[str]) -> str:
     return m.group(3).strip()
 
 
+def _iter_token_bindings(text: str) -> list[tuple[str, str]]:
+    return [
+        (m.group(2) or m.group(3), m.group(4).strip())
+        for m in ALL_TOKEN_BIND_RE.finditer(text)
+    ]
+
+
+def _has_flow_token_binding(text: str) -> bool:
+    cleaned_lines: list[str] = []
+    for ln in text.splitlines():
+        cleaned = _strip_yaml_comment(ln)
+        cleaned = re.sub(r"\$\{\{[^}]*\}\}", "", cleaned)
+        while True:
+            nxt = re.sub(r"\$\{[^{}]*\}", "", cleaned)
+            if nxt == cleaned:
+                break
+            cleaned = nxt
+        cleaned_lines.append(cleaned)
+    joined = "\n".join(cleaned_lines)
+    for m in re.finditer(r"\{[^{}]*\}", joined):
+        if re.search(
+            r"""(?:^|[{,\s])(?:["']?(?:GH_TOKEN|GITHUB_TOKEN|CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN)["']?)\s*:(?:\s|$)""",
+            m.group(0),
+        ):
+            return True
+    return False
+
+
+def _collect_yaml_token_bindings(
+    text: str,
+) -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, list[tuple[str, str, dict[str, str]]]]] | None:
+    """Return parsed (workflow_env, job_envs, job_step_envs) for tracked token vars via PyYAML, or None if unavailable."""
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is None:
+        return None
+    try:
+        wf = yaml_mod.safe_load(text)
+    except yaml_mod.YAMLError:
+        return None
+    if not isinstance(wf, Mapping):
+        return None
+    wf_env: dict[str, str] = {}
+    if isinstance(wf.get("env"), Mapping):
+        for k, v in wf["env"].items():
+            if str(k) in TRACKED_TOKEN_VARS:
+                wf_env[str(k)] = "" if v is None else str(v).strip()
+    job_envs: dict[str, dict[str, str]] = {}
+    job_step_envs: dict[str, list[tuple[str, str, dict[str, str]]]] = {}
+    if isinstance(wf.get("jobs"), Mapping):
+        for jid, job in wf["jobs"].items():
+            if not isinstance(job, Mapping):
+                continue
+            jkey = str(jid)
+            if isinstance(job.get("env"), Mapping):
+                jbinds = {str(k): ("" if v is None else str(v).strip()) for k, v in job["env"].items() if str(k) in TRACKED_TOKEN_VARS}
+                if jbinds:
+                    job_envs[jkey] = jbinds
+            if isinstance(job.get("steps"), list):
+                slist: list[tuple[str, str, dict[str, str]]] = []
+                for st in job["steps"]:
+                    if not isinstance(st, Mapping) or not isinstance(st.get("env"), Mapping):
+                        continue
+                    sbinds = {str(k): ("" if v is None else str(v).strip()) for k, v in st["env"].items() if str(k) in TRACKED_TOKEN_VARS}
+                    if sbinds:
+                        slist.append((str(st.get("id") or ""), str(st.get("name") or ""), sbinds))
+                if slist:
+                    job_step_envs[jkey] = slist
+    return wf_env, job_envs, job_step_envs
+
+
+def _verify_yaml_token_bindings_preserved(
+    ex_yaml_tokens: tuple[dict[str, str], dict[str, dict[str, str]], dict[str, list[tuple[str, str, dict[str, str]]]]] | None,
+    merged_text: str,
+    rel_path: str,
+) -> None:
+    if ex_yaml_tokens is None:
+        return
+    ex_wf, ex_jobs, ex_steps = ex_yaml_tokens
+    if not ex_wf and not ex_jobs and not ex_steps:
+        return
+    merged_tokens = _collect_yaml_token_bindings(merged_text)
+    if merged_tokens is None:
+        raise UpgradeError(f"cannot verify preserved token bindings in {rel_path}; review manually", config_valid=True)
+    m_wf, m_jobs, m_steps = merged_tokens
+    if any(m_wf.get(var) != val for var, val in ex_wf.items()):
+        raise UpgradeError(f"cannot cleanly preserve custom workflow-level token bindings in {rel_path}; review manually", config_valid=True)
+    for jkey, jbinds in ex_jobs.items():
+        if any(m_jobs.get(jkey, {}).get(var) != val for var, val in jbinds.items()):
+            raise UpgradeError(f"cannot cleanly preserve custom job-level token bindings in job {jkey!r} of {rel_path}; review manually", config_valid=True)
+    for jkey, slist in ex_steps.items():
+        m_slist = m_steps.get(jkey, [])
+        used: set[int] = set()
+        for ex_sid, ex_sname, ex_binds in slist:
+            matched_idx: int | None = None
+            for idx, (m_sid, m_sname, m_binds) in enumerate(m_slist):
+                if idx in used:
+                    continue
+                same_step = (
+                    (bool(ex_sid) and ex_sid == m_sid)
+                    or (not ex_sid and bool(ex_sname) and ex_sname == m_sname)
+                    or (not ex_sid and not ex_sname and not m_sid and not m_sname)
+                )
+                if same_step and all(m_binds.get(var) == val for var, val in ex_binds.items()):
+                    matched_idx = idx
+                    break
+            if matched_idx is None:
+                raise UpgradeError(f"cannot cleanly preserve custom token bindings in job {jkey!r} of {rel_path}; review manually", config_valid=True)
+            used.add(matched_idx)
+
+
 def _extract_step_token_bindings(blk: Sequence[str], rel_path: str, job_id: str) -> dict[str, str]:
     """Extract per-variable token bindings for all 4 tracked token env vars in a step."""
     out: dict[str, str] = {}
-    for m in ALL_TOKEN_BIND_RE.finditer("\n".join(blk)):
-        var, val = m.group(1), m.group(2).strip()
+    for var, val in _iter_token_bindings("\n".join(blk)):
+        if val in BLOCK_SCALAR_INDICATORS:
+            raise UpgradeError(f"cannot cleanly preserve multi-line {var} binding in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         if var in out and out[var] != val:
             raise UpgradeError(f"conflicting {var} bindings in step of job {job_id!r} in {rel_path}; review manually", config_valid=True)
         out[var] = val
@@ -767,7 +880,9 @@ def _preserve_job_step_token_bindings(
                         "preserved": ex_v,
                         "displaced": gen_binds[var],
                     })
-                var_sub_re = re.compile(rf"(?m)^(\s+{re.escape(var)}:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))")
+                var_sub_re = re.compile(
+                    rf"""(?m)^(\s+(?:"{re.escape(var)}"|'{re.escape(var)}'|{re.escape(var)})\s*:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))"""
+                )
                 blk = [var_sub_re.sub(lambda m_b, expr=ex_v: f"{m_b.group(1)} {expr}", ln) for ln in blk]
         rewrites.append((s, e, blk))
     if len(matched_ex) != len(ex_items):
@@ -778,8 +893,9 @@ def _preserve_job_step_token_bindings(
 def _job_header_token_bindings(lines: Sequence[str], start: int, end: int, rel_path: str, job_id: str) -> dict[str, str]:
     """Extract job-level env token bindings (`GH_TOKEN`, `GITHUB_TOKEN`, `CODE_MOWER_GATE_AUTOMERGE_TOKEN`, `DISPATCH_TOKEN`) before `steps:`."""
     bindings: dict[str, str] = {}
-    for m in ALL_TOKEN_BIND_RE.finditer("\n".join(lines[start:end])):
-        var, val = m.group(1), m.group(2).strip()
+    for var, val in _iter_token_bindings("\n".join(lines[start:end])):
+        if val in BLOCK_SCALAR_INDICATORS:
+            raise UpgradeError(f"cannot cleanly preserve multi-line job-level {var} binding in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         if var in bindings and bindings[var] != val:
             raise UpgradeError(f"conflicting job-level {var} bindings in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         bindings[var] = val
@@ -824,7 +940,9 @@ def _preserve_job_header_token_bindings(
                         "preserved": ex_val,
                         "displaced": gen_binds[var],
                     })
-                var_sub_re = re.compile(rf"(?m)^(\s+{re.escape(var)}:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))")
+                var_sub_re = re.compile(
+                    rf"""(?m)^(\s+(?:"{re.escape(var)}"|'{re.escape(var)}'|{re.escape(var)})\s*:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))"""
+                )
                 for i in range(gen_js, gen_hdr_end):
                     new_ln = var_sub_re.sub(lambda m_b, expr=ex_val: f"{m_b.group(1)} {expr}", gen_lines[i])
                     if new_ln != gen_lines[i]:
@@ -836,7 +954,7 @@ def _preserve_job_header_token_bindings(
 def _workflow_level_token_bindings(lines: Sequence[str], job_bounds: Mapping[str, tuple[int, int]]) -> dict[str, str]:
     covered = {i for js, je in job_bounds.values() for i in range(js, je)}
     outside = "\n".join(ln for i, ln in enumerate(lines) if i not in covered)
-    return {m.group(1): m.group(2).strip() for m in ALL_TOKEN_BIND_RE.finditer(outside)}
+    return dict(_iter_token_bindings(outside))
 
 
 def _is_app_token_step(lines: Sequence[str]) -> bool:
@@ -850,9 +968,15 @@ def _preserve_github_app_token_step(
     rel_path: str,
     overrides: list[dict[str, str]] | None = None,
 ) -> tuple[str, bool]:
+    if _has_flow_token_binding(existing):
+        raise UpgradeError(f"cannot cleanly preserve flow-style token bindings in {rel_path}; review manually", config_valid=True)
     has_app = APP_TOKEN_ACTION in existing or any(m in existing for m in APP_TOKEN_MARKERS)
     has_token_bind = bool(ALL_TOKEN_BIND_RE.search(existing))
+    ex_yaml_tokens = _collect_yaml_token_bindings(existing)
+    has_yaml_tokens = bool(ex_yaml_tokens and any(ex_yaml_tokens))
     if not has_app and not has_token_bind:
+        if has_yaml_tokens:
+            _verify_yaml_token_bindings_preserved(ex_yaml_tokens, generated, rel_path)
         return generated, False
     ex_lines = existing.splitlines()
     gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
@@ -894,7 +1018,9 @@ def _preserve_github_app_token_step(
         raise UpgradeError(f"cannot cleanly preserve custom token bindings in {rel_path}; review manually", config_valid=True)
 
     if not has_app:
-        return ("\n".join(gen_lines) + nl, True) if changed else (generated, False)
+        result = ("\n".join(gen_lines) + nl) if changed else generated
+        _verify_yaml_token_bindings_preserved(ex_yaml_tokens, result, rel_path)
+        return (result, True) if changed else (generated, False)
 
     if changed:
         gen_jobs, gen_bounds, gen_ambiguous, gen_jobs_count, gen_unparsed = _parse_job_steps(gen_lines)
@@ -1000,7 +1126,9 @@ def _preserve_github_app_token_step(
         for s, e, new_blk in sorted(step_rewrites, key=lambda item: item[0], reverse=True):
             gen_lines[s:e] = new_blk
         gen_lines[ins:ins] = injected
-    return "\n".join(gen_lines) + nl, True
+    result = "\n".join(gen_lines) + nl
+    _verify_yaml_token_bindings_preserved(ex_yaml_tokens, result, rel_path)
+    return result, True
 
 
 def _parse_permissions_value_stdlib(dedented: Sequence[str], rel_path: str, label: str) -> Any:
@@ -1283,7 +1411,12 @@ def _is_wrapper_path(rel_path: str, entry: Mapping[str, Any]) -> bool:
         and rel_path != cm_migration.STANDALONE_PIN_RELATIVE_PATH
         and entry.get("source") != "product-support-helper"
         and (
-            entry.get("source") in {"product-support-wrapper", "lane-mac-runner-script-template", "lineage-producer"}
+            entry.get("source") in {
+                "product-support-wrapper",
+                "product-support-status-report",
+                "lane-mac-runner-script-template",
+                "lineage-producer",
+            }
             or rel_path.endswith(".sh")
             or rel_path.startswith("tools/lanes/")
         )
@@ -1300,10 +1433,10 @@ def _atomic_write(repo_root: Path, rel_path: str, text: str, mode: int) -> None:
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, prefix=".code-mower-upgrade-", suffix=".tmp", delete=False) as f:
+            tmp_path = Path(f.name)
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-            tmp_path = Path(f.name)
         os.chmod(tmp_path, mode)
         if target.is_symlink():
             raise UpgradeError(f"refusing symlink at managed path: {rel_path}", config_valid=True)
