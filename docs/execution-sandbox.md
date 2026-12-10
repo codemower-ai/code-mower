@@ -56,6 +56,15 @@ sudo chown -R root:root /opt/code-mower/audit-venv   # Linux (use root:wheel on 
 sudo chmod -R a-w /opt/code-mower/audit-venv
 ```
 
+On macOS, `verify_readonly_sandbox()` also checks the base interpreter's
+ancestors when `bin/python` is a symlink, so symlinking to a user-owned
+Homebrew Python fails if the audit runtime user owns that Homebrew prefix.
+Use a `root:wheel`-owned Python installation (for example,
+`/Library/Frameworks/Python.framework`), run audit tests under a dedicated
+unprivileged user distinct from the Homebrew owner, create the venv with
+`python3.12 -m venv --copies` (removing the symlink to a user-owned binary),
+or execute inside a container with a read-only mount.
+
 Verify health (`code_mower.executionSandboxHealth.v1`) and run focused,
 offline-compatible unit tests against the checked-out PR source (`PYTHONPATH`
 imports `src/` without installing untrusted PR code into the read-only venv).
