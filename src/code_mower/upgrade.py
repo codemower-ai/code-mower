@@ -456,6 +456,23 @@ def _parse_pin_assignment_key(raw_key: str) -> str:
     return k
 
 
+def _parse_exported_pin_keys(pin_text: str) -> set[str]:
+    exported: set[str] = set()
+    for line in pin_text.splitlines():
+        stripped = re.sub(r"\s+#.*$", "", line.strip()).strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, _ = stripped.partition("=")
+        if sep:
+            if m := EXPORT_KEY_PREFIX_RE.fullmatch(key.strip()):
+                exported.add(m.group(1))
+        elif stripped.startswith(("export ", "export\t")):
+            for tok in stripped.split()[1:]:
+                if STANDALONE_EXTRA_KEY_RE.fullmatch(tok) or tok in {STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY}:
+                    exported.add(tok)
+    return exported
+
+
 def _extract_workflow_shell_refs(text: str, *, include_expressions: bool = False) -> list[str]:
     found: list[str] = []
     for line in text.splitlines():
@@ -1833,17 +1850,21 @@ def run_upgrade(
             raise UpgradeError(f"refusing to materialize placeholder content for {rel_path} (missing packaged template)", config_valid=True)
         rendered, target_mode = mat.text, (0o755 if entry.get("mode") == "0755" else 0o644)
         if rel_path == cm_migration.STANDALONE_PIN_RELATIVE_PATH:
+            exported_keys = _parse_exported_pin_keys(existing) if existing is not None else set()
             if existing_url:
-                rendered = re.sub(rf"(?m)^{STANDALONE_REPO_URL_KEY}=.*$", lambda _m: f'{STANDALONE_REPO_URL_KEY}="{existing_url}"', rendered)
+                url_pfx = "export " if STANDALONE_REPO_URL_KEY in exported_keys else ""
+                rendered = re.sub(rf"(?m)^{STANDALONE_REPO_URL_KEY}=.*$", lambda _m, pfx=url_pfx: f'{pfx}{STANDALONE_REPO_URL_KEY}="{existing_url}"', rendered)
             if pin_ref:
-                rendered = re.sub(rf"(?m)^{STANDALONE_REF_KEY}=.*$", lambda _m: f'{STANDALONE_REF_KEY}="{pin_ref}"', rendered)
+                ref_pfx = "export " if STANDALONE_REF_KEY in exported_keys else ""
+                rendered = re.sub(rf"(?m)^{STANDALONE_REF_KEY}=.*$", lambda _m, pfx=ref_pfx: f'{pfx}{STANDALONE_REF_KEY}="{pin_ref}"', rendered)
             for extra_k, extra_v in extra_pin_settings:
+                ex_pfx = "export " if extra_k in exported_keys else ""
                 if re.search(rf"(?m)^{re.escape(extra_k)}=", rendered):
-                    rendered = re.sub(rf"(?m)^{re.escape(extra_k)}=.*$", lambda _m, k=extra_k, v=extra_v: f'{k}="{v}"', rendered)
+                    rendered = re.sub(rf"(?m)^{re.escape(extra_k)}=.*$", lambda _m, pfx=ex_pfx, k=extra_k, v=extra_v: f'{pfx}{k}="{v}"', rendered)
                 else:
                     if rendered and not rendered.endswith("\n"):
                         rendered += "\n"
-                    rendered += f'{extra_k}="{extra_v}"\n'
+                    rendered += f'{ex_pfx}{extra_k}="{extra_v}"\n'
         if existing is not None and _is_github_workflow_path(rel_path):
             base_secrets = set(GHA_SECRET_REF_RE.findall(rendered))
             base_vars = set(GHA_VAR_REF_RE.findall(rendered))

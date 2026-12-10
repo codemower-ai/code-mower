@@ -1002,20 +1002,25 @@ class UpgradeTests(unittest.TestCase):
                         upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             wf_a.write_text(wf_a_clean, encoding="utf-8")
 
-            # Shell `export KEY=value` syntax in tools/code_mower_standalone_pin.env is preserved.
+            # Shell `export KEY=value` syntax in tools/code_mower_standalone_pin.env preserves
+            # both values AND `export ` prefixes for child-process inheritance.
             pin_file.write_text(
                 'export CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/example/code-mower.git"\n'
                 'export CODE_MOWER_STANDALONE_REF="v1.7.5"\n'
-                'export CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"\n',
+                'export CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"\n'
+                'export CODE_MOWER_STANDALONE_VENV="/opt/custom-venv"\n'
+                'CODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS="60"\n',
                 encoding="utf-8",
             )
             exp_r, exp_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             self.assertEqual((exp_c, exp_r["pin_ref"]), (0, "v1.7.5"))
             self.assertIn("standalone_pin", exp_r["preserved_customizations"])
             exp_pin_text = pin_file.read_text(encoding="utf-8")
-            self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/example/code-mower.git"', exp_pin_text)
-            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.7.5"', exp_pin_text)
-            self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"', exp_pin_text)
+            self.assertIn('export CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/example/code-mower.git"', exp_pin_text)
+            self.assertIn('export CODE_MOWER_STANDALONE_REF="v1.7.5"', exp_pin_text)
+            self.assertIn('export CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"', exp_pin_text)
+            self.assertIn('export CODE_MOWER_STANDALONE_VENV="/opt/custom-venv"', exp_pin_text)
+            self.assertIn('\nCODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS="60"\n', exp_pin_text)
             exp_chk, exp_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((exp_chk_c, exp_chk["summary"]["updated"]), (0, 0))
             pin_file.write_text(
