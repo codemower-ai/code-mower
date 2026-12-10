@@ -1700,11 +1700,18 @@ def _resolve_template_source_root(init_mod: Any, repo_root: Path) -> Path:
     return pkg_root
 
 
+def _effective_update_mode(existing_mode: int, target_mode: int) -> int:
+    perms = existing_mode & 0o777
+    if target_mode & stat.S_IXUSR:
+        exec_bits = stat.S_IXUSR | ((perms & 0o444) >> 2)
+        return perms | exec_bits
+    return perms & ~0o111
+
+
 def _repair_mode(repo_root: Path, rel_path: str, target_mode: int) -> None:
     target = _validate_managed_path(repo_root, rel_path)
     cur_mode = stat.S_IMODE(target.stat().st_mode)
-    new_mode = (cur_mode | 0o111) if (target_mode & stat.S_IXUSR) else (cur_mode & ~0o111)
-    os.chmod(target, new_mode)
+    os.chmod(target, _effective_update_mode(cur_mode, target_mode))
 
 
 def _extract_workflow_support_paths(text: str) -> set[str]:
@@ -1789,6 +1796,15 @@ def run_upgrade(
     for rel_path in sorted(p for p in entries if p not in skip_paths):
         entry = entries[rel_path]
         target = _validate_managed_path(repo_root, rel_path)
+        if _is_github_workflow_path(rel_path):
+            alt_rel = (rel_path[:-4] + ".yaml") if rel_path.endswith(".yml") else (rel_path[:-5] + ".yml")
+            if alt_rel not in entries:
+                alt_target = _validate_managed_path(repo_root, alt_rel)
+                if alt_target.exists():
+                    raise UpgradeError(
+                        f"managed workflow {rel_path} conflicts with existing {alt_rel}; rename or reconcile manually",
+                        config_valid=True,
+                    )
         existing = _read_utf8(target, rel_path) if target.is_file() else None
         upgrade_entry = {**entry, "package_copy_first": True} if entry.get("package_copy_from") else entry
         try:
@@ -1867,7 +1883,8 @@ def run_upgrade(
             counts["preserved"] += 1
             preserved.add(rel_path)
         else:
-            mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
+            cur_mode = stat.S_IMODE(target.stat().st_mode)
+            mode_drifted = bool(cur_mode & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
             if existing == rendered and not mode_drifted:
                 status, added, removed = "unchanged", 0, 0
                 counts["unchanged"] += 1
@@ -1875,7 +1892,7 @@ def run_upgrade(
                 diff = [] if existing == rendered else [ln for ln in difflib.unified_diff(existing.splitlines(True), rendered.splitlines(True), lineterm="\n", n=0) if not ln.startswith(("+++", "---", "@@"))]
                 status, added, removed = "update", sum(ln.startswith("+") for ln in diff), sum(ln.startswith("-") for ln in diff)
                 counts["updated"] += 1
-                writes.append((rel_path, rendered, target_mode))
+                writes.append((rel_path, rendered, _effective_update_mode(cur_mode, target_mode)))
         planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed, **file_extra})
 
     summary_files = {
@@ -1915,7 +1932,8 @@ def run_upgrade(
             )
             if has_extra_summary:
                 preserved.add(rel_path)
-        mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
+        cur_mode = stat.S_IMODE(target.stat().st_mode)
+        mode_drifted = bool(cur_mode & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
         if existing == rendered and not mode_drifted:
             status, added, removed = "unchanged", 0, 0
             counts["unchanged"] += 1
@@ -1923,7 +1941,7 @@ def run_upgrade(
             diff = [] if existing == rendered else [ln for ln in difflib.unified_diff(existing.splitlines(True), rendered.splitlines(True), lineterm="\n", n=0) if not ln.startswith(("+++", "---", "@@"))]
             status, added, removed = "update", sum(ln.startswith("+") for ln in diff), sum(ln.startswith("-") for ln in diff)
             counts["updated"] += 1
-            writes.append((rel_path, rendered, target_mode))
+            writes.append((rel_path, rendered, _effective_update_mode(cur_mode, target_mode)))
         planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed})
 
     planned_files.sort(key=lambda item: item["path"])

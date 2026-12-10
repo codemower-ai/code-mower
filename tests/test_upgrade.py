@@ -96,6 +96,16 @@ class UpgradeTests(unittest.TestCase):
             second_report, second_code = upgrade.run_upgrade(repo=repo, profile="recommended")
             self.assertEqual((second_code, second_report["summary"]["created"], second_report["summary"]["updated"]), (0, 0, 0))
 
+            # Updating existing files preserves restrictive POSIX permissions (0o600 stays 0o600;
+            # 0o600 executable script becomes 0o700, never broadened to 0o755).
+            os.chmod(gate, 0o600)
+            gate.write_text(gate.read_text(encoding="utf-8") + "\n# drifted-600\n", encoding="utf-8")
+            os.chmod(chmod_sh, 0o600)
+            perm_r, perm_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((perm_c, perm_r["summary"]["updated"]), (0, 2))
+            self.assertEqual(stat.S_IMODE(gate.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(chmod_sh.stat().st_mode), 0o700)
+
     def test_starter_data_create_only_and_custom_wrappers_preserved(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
@@ -1500,6 +1510,17 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as pdir_ctx:
                 upgrade.run_upgrade(repo=r2_file, profile="recommended", dry_run=True, no_actionlint=True)
             self.assertIn("not a directory", str(pdir_ctx.exception))
+
+            # Alternate `.yaml` extension for a managed `.yml` workflow fails closed instead of
+            # creating a duplicate `.yml` workflow alongside it.
+            alt_yaml_repo = _make_repo(root, "alt_yaml_wf")
+            alt_gate_yml = alt_yaml_repo / ".github/workflows/code-mower-gate.yml"
+            alt_gate_yaml = alt_yaml_repo / ".github/workflows/code-mower-gate.yaml"
+            alt_gate_yml.rename(alt_gate_yaml)
+            with self.assertRaises(upgrade.UpgradeError) as alt_wf_ctx:
+                upgrade.run_upgrade(repo=alt_yaml_repo, profile="recommended", no_actionlint=True)
+            self.assertIn("code-mower-gate.yaml", str(alt_wf_ctx.exception))
+            self.assertFalse(alt_gate_yml.exists())
 
             r3 = _make_repo(root, "r3")
             for bad_pin in ("../bad", "v1.0; rm -rf /", "<pin-a-reviewed-code-mower-commit-or-tag>", "v1.0\n", "a//b", "v1/"):
