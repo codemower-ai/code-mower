@@ -1676,6 +1676,27 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
     gate_path = _validate_managed_path(repo_root, gate_rel)
     if gate_path.is_file():
         gate_text = _read_utf8(gate_path, gate_rel)
+        try:
+            from . import agent_rules as cm_agent_rules
+
+            detected_thin = cm_agent_rules.detect_thin_gate_caller(gate_text)
+        except ValueError as exc:
+            raise UpgradeError(str(exc), config_valid=True) from exc
+        if isinstance(detected_thin, Mapping):
+            if detected_thin.get("invalid_lane_profile"):
+                raise UpgradeError(
+                    "existing reusable gate workflow has an invalid with.lane_profile; reconcile manually or pass --profile <name>",
+                    config_valid=True,
+                )
+            thin_profile = str(detected_thin.get("lane_profile") or "").strip()
+            if thin_profile:
+                if thin_profile not in profiles:
+                    raise UpgradeError(
+                        f"existing reusable gate workflow references unknown profile {thin_profile!r} "
+                        f"(configured: {', '.join(sorted(map(str, profiles)))}); reconcile manually or pass --profile <name>",
+                        config_valid=True,
+                    )
+                return thin_profile
         if (m := re.search(r"(?m)^\s*CODE_MOWER_PROFILE:\s*['\"]?([A-Za-z0-9_.-]+)['\"]?\s*$", gate_text)) and m.group(1) in profiles:
             return m.group(1)
         _, parsed = _extract_workflow_env_json(gate_text, "CODE_MOWER_GATE_LANES_JSON")

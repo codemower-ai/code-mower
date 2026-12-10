@@ -2709,6 +2709,53 @@ class UpgradeTests(unittest.TestCase):
             clean_chk_r, clean_chk_c = upgrade.run_upgrade(repo=obs_repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((clean_chk_c, clean_chk_r["status"], clean_chk_r["obsolete_managed_workflows"]), (0, "ok", []))
 
+            # (k) Multi-profile repo initialized with a thin reusable gate caller (`--reusable-gate`)
+            # on a non-default profile automatically infers `with.lane_profile` during `run_upgrade()`
+            # without `--profile`, preserves the thin caller + `.code-mower/AGENT_RULES.md`, and fails
+            # closed if `with.lane_profile` references an unknown profile.
+            thin_repo = root / "thin_reusable_profile"
+            thin_repo.mkdir()
+            thin_cfg = config.load_config(EXAMPLE_CONFIG)
+            thin_cfg["profiles"]["secondary"] = copy.deepcopy(thin_cfg["profiles"]["recommended"])
+            (thin_repo / "code-mower.yml").write_text(_render_provider_catalog(thin_cfg), encoding="utf-8")
+            thin_plan = init.render_init_plan(
+                thin_cfg,
+                profile_id="secondary",
+                config_path=str(thin_repo / "code-mower.yml"),
+                package_command="code-mower",
+                reusable_gate_ref="v1.8.0",
+                source_kind="explicit_repository_config",
+            )
+            with tempfile.TemporaryDirectory() as stage_tmp:
+                stage = Path(stage_tmp)
+                init.apply_init_plan(thin_plan, stage, source_root=ROOT)
+                for entry in thin_plan.data["generated_files"]:
+                    rel = str(entry["path"])
+                    if rel == "code-mower.yml":
+                        continue
+                    dst = thin_repo / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(stage / rel, dst)
+            thin_gate = thin_repo / ".github/workflows/code-mower-gate.yml"
+            thin_rules = thin_repo / ".code-mower/AGENT_RULES.md"
+            self.assertTrue(thin_rules.is_file())
+            thin_gate_before = thin_gate.read_text(encoding="utf-8")
+            thin_rules_before = thin_rules.read_text(encoding="utf-8")
+            self.assertIn('lane_profile: "secondary"', thin_gate_before)
+            self.assertIn('runtime_ref: "v1.8.0"', thin_gate_before)
+            thin_r, thin_c = upgrade.run_upgrade(repo=thin_repo, check=True, no_actionlint=True)
+            self.assertEqual((thin_c, thin_r["profile"], thin_r["summary"]["updated"]), (0, "secondary", 0))
+            self.assertEqual(thin_gate.read_text(encoding="utf-8"), thin_gate_before)
+            self.assertEqual(thin_rules.read_text(encoding="utf-8"), thin_rules_before)
+            # Unknown `with.lane_profile` fails closed with UpgradeError.
+            thin_gate.write_text(
+                thin_gate_before.replace('lane_profile: "secondary"', 'lane_profile: "nonexistent-profile"', 1),
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as unk_prof_ctx:
+                upgrade.run_upgrade(repo=thin_repo, check=True, no_actionlint=True)
+            self.assertIn("nonexistent-profile", str(unk_prof_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
