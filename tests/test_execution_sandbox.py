@@ -35,9 +35,9 @@ def _make_fake_venv(venv_dir: Path) -> Path:
 
 def _mock_stat_result(
     venv_root: Path, *, uid: int = 0, target_mode: int = 0o755, target_uid: int = 0,
-    overrides: dict[str, tuple[int, int]] | None = None,
+    overrides: dict[str, tuple[int, int]] | None = None, dev_overrides: dict[str, int] | None = None,
 ):
-    real_stat, ov, resolved = execution_sandbox._stat_result, overrides or {}, venv_root.resolve()
+    real_stat, ov, dev_ov, resolved = execution_sandbox._stat_result, overrides or {}, dev_overrides or {}, venv_root.resolve()
 
     def _fake(path: Path, *, follow: bool = False) -> os.stat_result | None:
         if (st := real_stat(path, follow=follow)) is None:
@@ -46,6 +46,7 @@ def _mock_stat_result(
             rel = str(path.relative_to(resolved) if path.is_symlink() else path.resolve().relative_to(resolved))
         except ValueError:
             rel = None
+        dev = dev_ov.get(rel, st.st_dev) if rel is not None else st.st_dev
         if not follow and stat.S_ISLNK(st.st_mode):
             mode, owner = stat.S_IFLNK | 0o777, uid
         elif follow and path.is_symlink():
@@ -55,7 +56,7 @@ def _mock_stat_result(
             mode = stat.S_IFMT(st.st_mode) | perm
         else:
             return st
-        return os.stat_result((mode, st.st_ino, st.st_dev, st.st_nlink, owner, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return os.stat_result((mode, st.st_ino, dev, st.st_nlink, owner, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
 
     return _fake
 
@@ -119,15 +120,18 @@ class ExecutionSandboxTests(unittest.TestCase):
                 (base / f"{name}-link").symlink_to(target)
             (bad_venv_bin := base / "bad-venv").mkdir()
             (bad_venv_bin / "bin").symlink_to(venv / "bin")
+            (colon_bin := base / f"bin{os.pathsep}injected").mkdir()
+            colon_venv = _make_fake_venv(base / f"venv{os.pathsep}injected")
             for args in (
-                (base / "wt-link", None, tmp_dir), (worktree, base / "venv-link", tmp_dir),
-                (worktree, bad_venv_bin, tmp_dir), (worktree, venv, base / "tmp-link"),
-                (base / "parent-link" / "wt", None, tmp_dir), (Path("relative/wt"), None, tmp_dir),
-                (worktree / ".." / "wt", None, tmp_dir), (worktree, None, inside_tmp),
-                (worktree, inside_venv, tmp_dir),
+                (base / "wt-link", None, tmp_dir, ()), (worktree, base / "venv-link", tmp_dir, ()),
+                (worktree, bad_venv_bin, tmp_dir, ()), (worktree, venv, base / "tmp-link", ()),
+                (base / "parent-link" / "wt", None, tmp_dir, ()), (Path("relative/wt"), None, tmp_dir, ()),
+                (worktree / ".." / "wt", None, tmp_dir, ()), (worktree, None, inside_tmp, ()),
+                (worktree, inside_venv, tmp_dir, ()), (worktree, colon_venv, tmp_dir, ()),
+                (worktree, None, tmp_dir, (colon_bin,)),
             ):
                 with self.assertRaises(ExecutionSandboxError):
-                    build_sandbox_env(args[0], readonly_venv=args[1], tmp_root=args[2])
+                    build_sandbox_env(args[0], readonly_venv=args[1], tmp_root=args[2], extra_bin_dirs=args[3])
 
     def test_verify_readonly_sandbox_permissions_ownership_and_probe_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -162,6 +166,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                 ("world-writable file", _mock_stat_result(venv, uid=0, overrides={pkg_rel: (0o446, 0)}), 1000, "writable file"),
                 ("same-uid ownership", _mock_stat_result(venv, uid=1000), 1000, "owned by current user"),
                 ("root euid on writable mount", _mock_stat_result(venv, uid=0), 0, "owned by current user"),
+                ("nested mount inside venv", _mock_stat_result(venv, uid=0, dev_overrides={"lib": os.lstat(venv).st_dev + 1}), 1000, "nested mount inside venv"),
                 ("writable symlink target", _mock_stat_result(venv, uid=0, target_mode=0o777, target_uid=0), 1000, "writable symlink target"),
             ):
                 with self.subTest(case=label):

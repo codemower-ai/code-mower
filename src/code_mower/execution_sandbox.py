@@ -92,7 +92,7 @@ def _resolve_strict(path: Path) -> Path | None:
         return None
 
 
-def _validate_dir(raw_path: Path, label: str, *, reject_inside: Path | None = None) -> Path:
+def _validate_dir(raw_path: Path, label: str, *, reject_inside: Path | None = None, reject_pathsep: bool = False) -> Path:
     if not isinstance(raw_path, Path) or not str(raw_path) or "\x00" in str(raw_path) or not raw_path.is_absolute() or ".." in raw_path.parts:
         raise ExecutionSandboxError(f"{label} must be an absolute resolved Path")
     if (st := _stat_result(raw_path)) is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
@@ -102,6 +102,8 @@ def _validate_dir(raw_path: Path, label: str, *, reject_inside: Path | None = No
             raise ExecutionSandboxError(f"{label} traverses a symlinked ancestor")
     if (resolved := _resolve_strict(raw_path)) is None:
         raise ExecutionSandboxError(f"{label} cannot be resolved safely")
+    if reject_pathsep and os.pathsep in str(resolved):
+        raise ExecutionSandboxError(f"{label} must not contain path separator {os.pathsep!r}")
     if reject_inside is not None and (resolved == reject_inside or resolved.is_relative_to(reject_inside)):
         raise ExecutionSandboxError(f"{label} must not reside inside worktree_root")
     return resolved
@@ -131,11 +133,13 @@ def build_sandbox_env(
         raise ExecutionSandboxError("worktree_root must not be filesystem root")
     venv_root = venv_bin = None
     if readonly_venv is not None:
-        venv_root = _validate_dir(readonly_venv, "readonly_venv", reject_inside=worktree)
+        venv_root = _validate_dir(readonly_venv, "readonly_venv", reject_inside=worktree, reject_pathsep=True)
         venv_bin, py_exe = _locate_venv_python(venv_root)
+        if os.pathsep in str(venv_bin):
+            raise ExecutionSandboxError(f"readonly_venv bin must not contain path separator {os.pathsep!r}")
         if (resolved_py := _resolve_strict(py_exe)) is None or resolved_py.is_relative_to(worktree):
             raise ExecutionSandboxError("readonly_venv python must not reside inside worktree_root")
-    extra_bins = [_validate_dir(p, f"extra_bin_dirs[{i}]", reject_inside=worktree) for i, p in enumerate(extra_bin_dirs)]
+    extra_bins = [_validate_dir(p, f"extra_bin_dirs[{i}]", reject_inside=worktree, reject_pathsep=True) for i, p in enumerate(extra_bin_dirs)]
     resolved_tmp = _validate_dir(tmp_root, "tmp_root", reject_inside=worktree) if tmp_root is not None else Path(tempfile.gettempdir()).resolve(strict=True)
     if resolved_tmp == worktree or resolved_tmp.is_relative_to(worktree):
         raise ExecutionSandboxError("tmp_root must not reside inside worktree_root")
@@ -176,9 +180,10 @@ def _check_entry_readonly(st: os.stat_result, rel: str, kind: str, *, euid: int,
 def _check_venv_permissions(venv_root: Path) -> list[str]:
     if os.name == "nt" or not hasattr(os, "geteuid"):
         return ["POSIX read-only permission verification is unsupported on this platform"]
+    if (root_st := _stat_result(venv_root)) is None:
+        return ["unreadable directory: ."]
     issues: list[str] = []
-    euid = os.geteuid()
-    ro_mount = _is_readonly_mount(venv_root)
+    euid, ro_mount, root_dev = os.geteuid(), _is_readonly_mount(venv_root), root_st.st_dev
 
     def _on_walk_error(exc: OSError) -> None:
         if len(issues) < 20:
@@ -190,6 +195,8 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
         if (st := _stat_result(cur)) is None:
             issues.append(f"unreadable directory: {rel_dir}")
             continue
+        if st.st_dev != root_dev:
+            issues.append(f"nested mount inside venv: {rel_dir}")
         issues.extend(_check_entry_readonly(st, rel_dir, "directory", euid=euid, ro_mount=ro_mount))
         for cand in (cur / n for n in dirnames if (cur / n).is_symlink()):
             if (resolved_dir := _resolve_strict(cand)) is None:
@@ -207,8 +214,12 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
                     issues.append(f"broken symlink: {rel_file}")
                 else:
                     ext = not resolved.is_relative_to(venv_root)
+                    if not ext and tst.st_dev != root_dev:
+                        issues.append(f"nested mount inside venv: {rel_file}")
                     issues.extend(_check_entry_readonly(tst, rel_file, "symlink target", euid=euid, ro_mount=_is_readonly_mount(resolved) if ext else ro_mount, external_target=ext))
             else:
+                if lst.st_dev != root_dev:
+                    issues.append(f"nested mount inside venv: {rel_file}")
                 issues.extend(_check_entry_readonly(lst, rel_file, "file", euid=euid, ro_mount=ro_mount))
             if len(issues) >= 20:
                 return issues[:20]
