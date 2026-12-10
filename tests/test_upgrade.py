@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -334,6 +335,16 @@ class UpgradeTests(unittest.TestCase):
         merged_mixed_again, _ = upgrade._preserve_github_app_token_step(merged_mixed, gen_mixed, ".github/workflows/mixed.yml")
         self.assertEqual(merged_mixed_again, merged_mixed)
 
+        # Single-quoted '${{ github.token }}' and double-quoted "${{ github.token }}"
+        # are recognized identically to unquoted ${{ github.token }}.
+        for quoted_tok in ("'${{ github.token }}'", '"${{ github.token }}"'):
+            ex_mixed_q = ex_mixed.replace("GH_TOKEN: ${{ github.token }}", f"GH_TOKEN: {quoted_tok}", 1)
+            merged_mq, ok_mq = upgrade._preserve_github_app_token_step(ex_mixed_q, gen_mixed, ".github/workflows/mixed.yml")
+            self.assertTrue(ok_mq)
+            parsed_mq = yaml.safe_load(merged_mq)
+            self.assertEqual(parsed_mq["jobs"]["deploy"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
+            self.assertEqual(parsed_mq["jobs"]["deploy"]["steps"][3]["env"]["GH_TOKEN"], "${{ github.token }}")
+
         # Unmatched renamed step in mixed-token job fails closed.
         gen_mixed_renamed = gen_mixed.replace("name: Post with app", "name: Post renamed", 1)
         with self.assertRaises(upgrade.UpgradeError):
@@ -376,6 +387,14 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(parsed_both["jobs"]["gate"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
         merged_both_again, _ = upgrade._preserve_github_app_token_step(merged_both, gen_both_app, ".github/workflows/dual.yml")
         self.assertEqual(merged_both_again, merged_both)
+        ex_both_quoted = gen_both_app.replace(
+            "          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n        run: echo clear",
+            "          GH_TOKEN: '${{ github.token }}'\n        run: echo clear",
+            1,
+        )
+        merged_bq, ok_bq = upgrade._preserve_github_app_token_step(ex_both_quoted, gen_both_app, ".github/workflows/dual.yml")
+        self.assertTrue(ok_bq)
+        self.assertEqual(yaml.safe_load(merged_bq)["jobs"]["gate"]["steps"][1]["env"]["GH_TOKEN"], "${{ github.token }}")
         with self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_github_app_token_step(
                 ex_both_app,
@@ -715,6 +734,29 @@ class UpgradeTests(unittest.TestCase):
             (prec_repo / "docs/lanes/claude.md").write_text("# stale claude lane doc\n", encoding="utf-8")
             pr, pc = upgrade.run_upgrade(repo=prec_repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((pc, pr["builders"]), (0, ["codex"]))
+
+            # Customized tools/lanes/run_mac_lane.sh inconsistent with newly added --builders fails closed.
+            mac_sh = prec_repo / "tools/lanes/run_mac_lane.sh"
+            mac_sh.write_text(mac_sh.read_text(encoding="utf-8") + "\n# local mac runner tweak\n", encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as mac_ctx:
+                upgrade.run_upgrade(repo=prec_repo, profile="recommended", builders="codex,claude", no_actionlint=True)
+            self.assertIn("claude", str(mac_ctx.exception))
+            self.assertIn("--replace-wrappers", str(mac_ctx.exception))
+            mac_ok_r, mac_ok_c = upgrade.run_upgrade(
+                repo=prec_repo, profile="recommended", builders="codex,claude", replace_wrappers=True, no_actionlint=True,
+            )
+            self.assertEqual((mac_ok_c, mac_ok_r["builders"]), (0, ["codex", "claude"]))
+            self.assertIn("codex|claude", mac_sh.read_text(encoding="utf-8"))
+
+            # upgrade works cleanly even when PyYAML (`yaml`) is unavailable in sys.modules.
+            with patch.dict(sys.modules, {"yaml": None}):
+                noyaml_r, noyaml_c = upgrade.run_upgrade(repo=prec_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertEqual((noyaml_c, noyaml_r["builders"]), (0, ["codex", "claude"]))
+                perm_wf = "name: P\non: push\npermissions:\n  contents: read\njobs:\n  one:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+                perm_ex = perm_wf.replace("  contents: read\n", "  contents: write\n  checks: write\n", 1)
+                perm_merged, perm_ok = upgrade._preserve_workflow_permissions(perm_ex, perm_wf, ".github/workflows/p.yml")
+                self.assertTrue(perm_ok)
+                self.assertIn("checks: write", perm_merged)
 
     def test_profile_resolution_builders_precedence_and_placeholder_rejection(self) -> None:
         base_cfg = config.load_config(EXAMPLE_CONFIG)
