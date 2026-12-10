@@ -25,14 +25,14 @@ from code_mower.package_manifest import PACKAGE_FILES
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _make_fake_venv(venv_dir: Path, *, base_home: Path | None = None, python_target: Path | None = None) -> Path:
+def _make_fake_venv(venv_dir: Path, *, base_home: Path | None = None, python_target: Path | None = None, py_version: str = "3.12.10") -> Path:
     (venv_dir / "bin").mkdir(parents=True)
     target = python_target or (base_home / "python3" if base_home is not None and (base_home / "python3").exists() else Path(sys.executable))
     os.symlink(target, venv_dir / "bin" / "python")
     (pkg_dir := venv_dir / "lib" / "python3.12" / "site-packages").mkdir(parents=True)
     (pkg_dir / "pkg.py").write_text("x = 1\n", encoding="utf-8")
     if base_home is not None:
-        (venv_dir / "pyvenv.cfg").write_text(f"home = {base_home}\n", encoding="utf-8")
+        (venv_dir / "pyvenv.cfg").write_text(f"home = {base_home}\nversion = {py_version}\n", encoding="utf-8")
     return venv_dir
 
 
@@ -152,14 +152,16 @@ class ExecutionSandboxTests(unittest.TestCase):
     def test_verify_readonly_sandbox_permissions_ownership_and_probe_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
+            host_mm = f"{sys.version_info[0]}.{sys.version_info[1]}"
+            host_ver = f"{host_mm}.{sys.version_info[2]}"
             (default_base := base / "sys-py" / "bin").mkdir(parents=True)
             (default_base / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
             (real_bin := base / "sys-py" / "real-bin").mkdir(parents=True)
             (real_py := real_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
-            (sys_stdlib := base / "sys-py" / "lib" / "python3.12").mkdir(parents=True)
+            (sys_stdlib := base / "sys-py" / "lib" / f"python{host_mm}").mkdir(parents=True)
             (sys_stdlib / "site.py").write_text("# stdlib\n", encoding="utf-8")
             (sys_stdlib / "os.py").write_text("# stdlib\n", encoding="utf-8")
-            venv = _make_fake_venv(base / "audit-venv", base_home=default_base, python_target=real_py)
+            venv = _make_fake_venv(base / "audit-venv", base_home=default_base, python_target=real_py, py_version=host_ver)
             real_run, seen_argv = subprocess.run, []
 
             def _ro_access(writable_paths: set[Path] = frozenset()):
@@ -203,7 +205,7 @@ class ExecutionSandboxTests(unittest.TestCase):
             self.assertFalse(dircfg_report.healthy or dircfg_report.readonly_permissions_ok)
             self.assertTrue(any("regular non-symlink file" in issue for issue in dircfg_report.issues), dircfg_report.issues)
             (no_cfg_venv / "pyvenv.cfg").rmdir()
-            (no_cfg_venv / "pyvenv.cfg").symlink_to(base / "sys-py" / "lib" / "python3.12" / "site.py")
+            (no_cfg_venv / "pyvenv.cfg").symlink_to(sys_stdlib / "site.py")
             with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as symcfg_mock:
                 symcfg_report = verify_readonly_sandbox(no_cfg_venv)
             symcfg_mock.assert_not_called()
@@ -211,12 +213,29 @@ class ExecutionSandboxTests(unittest.TestCase):
             self.assertTrue(any("regular non-symlink file" in issue for issue in symcfg_report.issues), symcfg_report.issues)
             (no_cfg_venv / "pyvenv.cfg").unlink()
 
-            (no_cfg_venv / "pyvenv.cfg").write_text(f"home = {empty_home}\n", encoding="utf-8")
+            (no_cfg_venv / "pyvenv.cfg").write_text(f"home = {empty_home}\nversion = 3.12.1\n", encoding="utf-8")
             with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as emp_mock:
                 emp_report = verify_readonly_sandbox(no_cfg_venv)
             emp_mock.assert_not_called()
             self.assertFalse(emp_report.healthy or emp_report.readonly_permissions_ok)
-            self.assertTrue(any("unable to locate and verify base Python standard library" in issue for issue in emp_report.issues), emp_report.issues)
+            self.assertTrue(any("unable to locate and verify base Python 3.12 standard library" in issue for issue in emp_report.issues), emp_report.issues)
+
+            # Wrong-version stdlib (lib/python3.11) must NOT satisfy version = 3.12.1, and missing version fails closed
+            (wrong_stdlib := base / "empty-base" / "lib" / "python3.11").mkdir(parents=True)
+            (wrong_stdlib / "os.py").write_text("# 3.11 stdlib\n", encoding="utf-8")
+            (wrong_stdlib / "site.py").write_text("# 3.11 stdlib\n", encoding="utf-8")
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as wrong_ver_mock:
+                wrong_ver_report = verify_readonly_sandbox(no_cfg_venv)
+            wrong_ver_mock.assert_not_called()
+            self.assertFalse(wrong_ver_report.healthy or wrong_ver_report.readonly_permissions_ok)
+            self.assertTrue(any("unable to locate and verify base Python 3.12 standard library" in issue for issue in wrong_ver_report.issues), wrong_ver_report.issues)
+
+            (no_cfg_venv / "pyvenv.cfg").write_text(f"home = {empty_home}\n", encoding="utf-8")
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as nover_mock:
+                nover_report = verify_readonly_sandbox(no_cfg_venv)
+            nover_mock.assert_not_called()
+            self.assertFalse(nover_report.healthy or nover_report.readonly_permissions_ok)
+            self.assertTrue(any("missing Python version" in issue for issue in nover_report.issues), nover_report.issues)
 
             pkg_rel = "lib/python3.12/site-packages/pkg.py"
             for label, fake_stat, fake_euid, expected_msg in (
@@ -303,7 +322,7 @@ class ExecutionSandboxTests(unittest.TestCase):
             (linked_mod := linked_target / "mod.py").write_text("x = 1\n", encoding="utf-8")
             (base_py_stdlib / "linked-pkg").symlink_to(linked_target)
             (linked_target / "cycle-back").symlink_to(base_py_stdlib)
-            (copied_venv / "pyvenv.cfg").write_text(f"home = {base_py_home}\nbase-prefix = {base_py_root}\n", encoding="utf-8")
+            (copied_venv / "pyvenv.cfg").write_text(f"home = {base_py_home}\nbase-prefix = {base_py_root}\nversion = 3.12.10\n", encoding="utf-8")
             orig_fake = _mock_stat_result(copied_venv, uid=0)
 
             def _stat_with_base(home_uid: int = 0, site_mode: int = 0o644, site_uid: int = 0, linked_mode: int = 0o644):
@@ -341,6 +360,12 @@ class ExecutionSandboxTests(unittest.TestCase):
                 copied_ok = verify_readonly_sandbox(copied_venv)
             self.assertTrue(copied_ok.healthy and copied_ok.readonly_permissions_ok, copied_ok.issues)
 
+            mismatch_probe = subprocess.CompletedProcess(["python"], 0, stdout=json.dumps({"version": [3, 13, 1], "pytest": True, "unittest": True}), stderr="")
+            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base()), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=mismatch_probe):
+                mismatch_report = verify_readonly_sandbox(copied_venv)
+            self.assertFalse(mismatch_report.healthy or mismatch_report.python_version_ok)
+            self.assertTrue(any("does not match pyvenv.cfg version" in issue for issue in mismatch_report.issues), mismatch_report.issues)
+
             (copied_venv / "pyvenv.cfg").write_text("home = /opt/\x00bad\n", encoding="utf-8")
             with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base()), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as nul_mock:
                 nul_report = verify_readonly_sandbox(copied_venv)
@@ -354,13 +379,13 @@ class ExecutionSandboxTests(unittest.TestCase):
             (fw_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
             (fw_root / "lib" / "python3.12" / "site-packages").mkdir(parents=True)
             (fw_root / "lib" / "python3.12" / "site-packages" / "stub.py").write_text("x = 1\n", encoding="utf-8")
-            (copied_venv / "pyvenv.cfg").write_text(f"home = {fw_bin}\n", encoding="utf-8")
+            (copied_venv / "pyvenv.cfg").write_text(f"home = {fw_bin}\nversion = 3.12.10\n", encoding="utf-8")
             fw_stat_stub = _mock_stat_result(copied_venv, uid=0, external_root=fw_root)
             with mock.patch.object(execution_sandbox, "_stat_result", fw_stat_stub), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as stub_mock:
                 stub_report = verify_readonly_sandbox(copied_venv)
             stub_mock.assert_not_called()
             self.assertFalse(stub_report.healthy or stub_report.readonly_permissions_ok)
-            self.assertTrue(any("unable to locate and verify base Python standard library" in issue for issue in stub_report.issues), stub_report.issues)
+            self.assertTrue(any("unable to locate and verify base Python 3.12 standard library" in issue for issue in stub_report.issues), stub_report.issues)
 
             (fw_stdlib := fw_root / "Frameworks" / "Python.framework" / "Versions" / "3.12" / "lib" / "python3.12").mkdir(parents=True)
             (fw_os_py := fw_stdlib / "os.py").write_text("# stdlib\n", encoding="utf-8")
@@ -380,7 +405,7 @@ class ExecutionSandboxTests(unittest.TestCase):
             # Framework executable path (Resources/Python.app/Contents/MacOS/Python) derives Versions/<ver> stdlib
             (fw_app_bin := fw_root / "Frameworks" / "Python.framework" / "Versions" / "3.12" / "Resources" / "Python.app" / "Contents" / "MacOS").mkdir(parents=True)
             (fw_app_exe := fw_app_bin / "Python").write_text("#!/bin/sh\n", encoding="utf-8")
-            (copied_venv / "pyvenv.cfg").write_text(f"home = {empty_home}\nexecutable = {fw_app_exe}\n", encoding="utf-8")
+            (copied_venv / "pyvenv.cfg").write_text(f"home = {empty_home}\nexecutable = {fw_app_exe}\nversion_info = 3.12.10.final.0\n", encoding="utf-8")
             with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(copied_venv, uid=0, external_root=base, parent_overrides={fw_os_py: (0o664, 0)})), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as app_bad_mock:
                 app_bad_report = verify_readonly_sandbox(copied_venv)
             app_bad_mock.assert_not_called()

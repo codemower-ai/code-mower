@@ -22,6 +22,7 @@ _GROUP_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 _PYTHON_IMAGES = {v: f"python:{v}-slim-bookworm" for v in ("3.12", "3.13", "3.14")}
 _NODE_IMAGES = {20: "node:20-bookworm-slim", 22: "node:22-bookworm-slim"}
 _SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_PYVENV_VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:$|\.\d+(?:$|[.\s+-]|(?:a|b|rc)\d+(?:$|[.\s+-])))")
 _PROBE_CODE = "import importlib.util, json, sys; print(json.dumps({'version': list(sys.version_info[:3]), 'pytest': importlib.util.find_spec('pytest') is not None, 'unittest': importlib.util.find_spec('unittest') is not None}))"
 
 
@@ -280,6 +281,12 @@ def _read_pyvenv_cfg(cfg_path: Path) -> tuple[str | None, list[str]]:
         return None, ["unreadable pyvenv.cfg"]
 
 
+def _parse_pyvenv_major_minor(raw: str) -> tuple[int, int] | None:
+    if (m := _PYVENV_VERSION_RE.match(raw.strip())) is None:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
 def _is_real_stdlib_dir(path: Path) -> bool:
     return (
         (os_st := _stat_result(path / "os.py", follow=True)) is not None and stat.S_ISREG(os_st.st_mode)
@@ -287,7 +294,9 @@ def _is_real_stdlib_dir(path: Path) -> bool:
     )
 
 
-def _derive_base_prefixes(parsed: Mapping[str, Path], venv_root: Path, *, euid: int) -> tuple[set[Path], list[str]]:
+def _derive_base_prefixes(
+    parsed: Mapping[str, Path], venv_root: Path, *, euid: int, expected_mm: str | None = None,
+) -> tuple[set[Path], list[str]]:
     prefixes = {parsed[k] for k in ("base-prefix", "base-exec-prefix") if k in parsed}
     if (home_dir := parsed.get("home")) is not None:
         base_dir = home_dir.parent if home_dir.name in ("bin", "Scripts") else home_dir
@@ -321,7 +330,7 @@ def _derive_base_prefixes(parsed: Mapping[str, Path], venv_root: Path, *, euid: 
                 epath = Path(entry.path)
                 if (resolved_ver := _resolve_strict(epath)) is None:
                     issues.append(f"unreadable base python framework: {epath}")
-                elif resolved_ver.is_dir():
+                elif resolved_ver.is_dir() and (expected_mm is None or entry.name == expected_mm or resolved_ver.name == expected_mm):
                     expanded.add(resolved_ver)
         except OSError as exc:
             issues.append(f"unreadable base python framework: {exc.filename or versions_dir}")
@@ -331,6 +340,7 @@ def _derive_base_prefixes(parsed: Mapping[str, Path], venv_root: Path, *, euid: 
 def _scan_dir_prefixed(
     directory: Path, prefixes: tuple[str, ...], *, euid: int, label: str, walk_dirs: bool = False,
     seen: set[Path] | None = None, visited_dirs: set[tuple[int, int]] | None = None,
+    expected_stdlib_name: str | None = None,
 ) -> tuple[list[str], int, int]:
     visited = set() if seen is None else seen
     walked = set() if visited_dirs is None else visited_dirs
@@ -352,7 +362,7 @@ def _scan_dir_prefixed(
         issues.extend(_check_external_entry(epath, euid=euid, label=label, expected_dev=None if epath.is_symlink() else dir_st.st_dev))
         r_epath = _resolve_strict(epath)
         if walk_dirs and r_epath is not None and r_epath.is_dir():
-            if _is_real_stdlib_dir(r_epath):
+            if expected_stdlib_name is not None and entry.name.lower() == expected_stdlib_name and _is_real_stdlib_dir(r_epath):
                 real_stdlib_count += 1
             if r_epath not in visited:
                 visited.add(r_epath)
@@ -364,17 +374,28 @@ def _scan_dir_prefixed(
     return issues, matched_files, real_stdlib_count
 
 
-def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
+def _check_pyvenv_base(venv_root: Path, *, euid: int) -> tuple[list[str], tuple[int, int] | None]:
     text, cfg_issues = _read_pyvenv_cfg(venv_root / "pyvenv.cfg")
     if text is None:
-        return cfg_issues
+        return cfg_issues, None
     issues: list[str] = []
     parsed: dict[str, Path] = {}
+    expected_ver: tuple[int, int] | None = None
+    saw_version_key = False
     for line in text.splitlines():
         if not (stripped := line.strip()) or stripped.startswith("#") or "=" not in stripped:
             continue
         key, _, val = stripped.partition("=")
         k, raw = key.strip().lower(), val.strip()
+        if k in ("version", "version_info"):
+            saw_version_key = True
+            if (parsed_ver := _parse_pyvenv_major_minor(raw)) is None:
+                issues.append(f"invalid pyvenv.cfg {k}: {raw.replace(chr(0), '<NUL>') or '<empty>'}")
+            elif expected_ver is not None and expected_ver != parsed_ver:
+                issues.append(f"conflicting pyvenv.cfg version: {expected_ver[0]}.{expected_ver[1]} vs {parsed_ver[0]}.{parsed_ver[1]}")
+            else:
+                expected_ver = parsed_ver
+            continue
         if k not in ("home", "base-prefix", "base-exec-prefix", "executable"):
             continue
         p = Path(raw) if raw and "\x00" not in raw else None
@@ -391,9 +412,13 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
         if not ro:
             issues.extend(_check_ancestor_dirs(resolved, euid=euid))
         if len(issues) >= 20:
-            return issues[:20]
+            return issues[:20], expected_ver
     if not parsed and not issues:
-        return ["pyvenv.cfg is missing base Python path (home/base-prefix)"]
+        return ["pyvenv.cfg is missing base Python path (home/base-prefix)"], expected_ver
+    if expected_ver is None and not saw_version_key:
+        issues.append("pyvenv.cfg is missing Python version (version/version_info)")
+    expected_mm = f"{expected_ver[0]}.{expected_ver[1]}" if expected_ver is not None else None
+    expected_stdlib_name = f"python{expected_mm}" if expected_mm is not None else None
     seen_dirs: set[Path] = set()
     walked_dirs: set[tuple[int, int]] = set()
     verified_exec = "executable" in parsed
@@ -402,7 +427,7 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
         h_issues, h_files, _ = _scan_dir_prefixed(home_dir, ("python",), euid=euid, label="base python binary", seen=seen_dirs, visited_dirs=walked_dirs)
         issues.extend(h_issues)
         verified_exec = verified_exec or h_files > 0
-    derived_prefixes, fw_issues = _derive_base_prefixes(parsed, venv_root, euid=euid)
+    derived_prefixes, fw_issues = _derive_base_prefixes(parsed, venv_root, euid=euid, expected_mm=expected_mm)
     issues.extend(fw_issues)
     for prefix in sorted(derived_prefixes):
         if prefix != home_dir:
@@ -417,37 +442,39 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
         if _stat_result(win_lib := prefix / "Lib") is not None:
             issues.extend(_check_external_entry(win_lib, euid=euid, label="base python stdlib"))
             if (r_win := _resolve_strict(win_lib)) is not None and r_win.is_dir():
-                if _is_real_stdlib_dir(r_win):
+                if os.name == "nt" and expected_ver is not None and _is_real_stdlib_dir(r_win):
                     verified_stdlib = True
                 if r_win not in seen_dirs:
                     seen_dirs.add(r_win)
                     issues.extend(_walk_external_readonly(r_win, euid=euid, label="base python stdlib", visited_dirs=walked_dirs))
         for lib_sub in ("lib", "lib64"):
             if _stat_result(ldir := prefix / lib_sub) is not None:
-                l_issues, _, l_dirs = _scan_dir_prefixed(ldir, ("python", "libpython"), euid=euid, label="base python stdlib", walk_dirs=True, seen=seen_dirs, visited_dirs=walked_dirs)
+                l_issues, _, l_dirs = _scan_dir_prefixed(ldir, ("python", "libpython"), euid=euid, label="base python stdlib", walk_dirs=True, seen=seen_dirs, visited_dirs=walked_dirs, expected_stdlib_name=expected_stdlib_name)
                 issues.extend(l_issues)
                 verified_stdlib = verified_stdlib or l_dirs > 0
         if len(issues) >= 20:
-            return issues[:20]
+            return issues[:20], expected_ver
     if not verified_exec:
         issues.append("unable to locate and verify base Python executable")
     if not verified_stdlib:
-        issues.append("unable to locate and verify base Python standard library")
-    return issues[:20]
+        ver_label = f" {expected_mm}" if expected_mm else ""
+        issues.append(f"unable to locate and verify base Python{ver_label} standard library")
+    return issues[:20], expected_ver
 
 
-def _check_venv_permissions(venv_root: Path) -> list[str]:
+def _check_venv_permissions(venv_root: Path) -> tuple[list[str], tuple[int, int] | None]:
     if os.name == "nt" or not hasattr(os, "geteuid"):
-        return ["POSIX read-only permission verification is unsupported on this platform"]
+        return ["POSIX read-only permission verification is unsupported on this platform"], None
     if (root_st := _stat_result(venv_root)) is None:
-        return ["unreadable directory: ."]
+        return ["unreadable directory: ."], None
     issues: list[str] = []
     euid, root_ro, root_dev = os.geteuid(), _is_readonly_mount(venv_root), root_st.st_dev
     if not root_ro:
         issues.extend(_check_ancestor_dirs(venv_root, euid=euid))
-    issues.extend(_check_pyvenv_base(venv_root, euid=euid))
+    base_issues, expected_ver = _check_pyvenv_base(venv_root, euid=euid)
+    issues.extend(base_issues)
     if len(issues) >= 20:
-        return issues[:20]
+        return issues[:20], expected_ver
 
     def _on_walk_error(exc: OSError) -> None:
         if len(issues) < 20:
@@ -468,7 +495,7 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
             elif not resolved_dir.is_relative_to(venv_root):
                 issues.append(f"symlinked directory escapes venv: {cand.relative_to(venv_root)}")
         if len(issues) >= 20:
-            return issues[:20]
+            return issues[:20], expected_ver
         for fpath in (cur / n for n in filenames):
             rel_file = str(fpath.relative_to(venv_root))
             if (lst := _stat_result(fpath)) is None:
@@ -488,11 +515,11 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
                     issues.append(f"nested mount inside venv: {rel_file}")
                 issues.extend(_check_entry_readonly(fpath, lst, rel_file, "file", euid=euid, ro_mount=_is_readonly_mount(fpath)))
             if len(issues) >= 20:
-                return issues[:20]
-    return issues
+                return issues[:20], expected_ver
+    return issues, expected_ver
 
 
-def _probe_python(py_exe: Path) -> tuple[str | None, bool, bool, bool, list[str]]:
+def _probe_python(py_exe: Path, *, expected_version: tuple[int, int] | None = None) -> tuple[str | None, bool, bool, bool, list[str]]:
     probe_env = {"PATH": os.pathsep.join(DEFAULT_SAFE_PATH_DIRS), "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
     proc = subprocess.run([str(py_exe), "-I", "-B", "-c", _PROBE_CODE], env=probe_env, capture_output=True, text=True, timeout=10, check=False)
     if proc.returncode != 0:
@@ -503,6 +530,9 @@ def _probe_python(py_exe: Path) -> tuple[str | None, bool, bool, bool, list[str]
     py_ver, ver_ok = ".".join(map(str, parts)), parts[:2] >= MIN_PYTHON_VERSION
     pytest_ok, unittest_ok = bool(data.get("pytest")), bool(data.get("unittest"))
     issues = ([] if ver_ok else [f"python version {py_ver} is below 3.12"]) + ([] if (pytest_ok or unittest_ok) else ["no supported test runner (pytest or unittest) available"])
+    if expected_version is not None and parts[:2] != expected_version:
+        ver_ok = False
+        issues.append(f"python probe version {parts[0]}.{parts[1]} does not match pyvenv.cfg version {expected_version[0]}.{expected_version[1]}")
     return py_ver, ver_ok, pytest_ok, unittest_ok, issues
 
 
@@ -512,12 +542,12 @@ def verify_readonly_sandbox(venv_dir: Path) -> SandboxHealthReport:
         venv_root = _validate_dir(venv_dir, "venv_dir")
     except ExecutionSandboxError as exc:
         return SandboxHealthReport(SANDBOX_HEALTH_SCHEMA, False, str(venv_dir), None, None, False, False, False, False, (str(exc),))
-    issues = _check_venv_permissions(venv_root)
+    issues, expected_ver = _check_venv_permissions(venv_root)
     readonly_ok, py_exe, py_ver, ver_ok, pytest_ok, unittest_ok = not issues, None, None, False, False, False
     try:
         _, py_exe = _locate_venv_python(venv_root)
         if readonly_ok:
-            py_ver, ver_ok, pytest_ok, unittest_ok, probe_issues = _probe_python(py_exe)
+            py_ver, ver_ok, pytest_ok, unittest_ok, probe_issues = _probe_python(py_exe, expected_version=expected_ver)
             issues.extend(probe_issues)
     except (ExecutionSandboxError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         issues.append(str(exc))

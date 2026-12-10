@@ -65,25 +65,31 @@ Python installation (for example, `/Library/Frameworks/Python.framework`), run
 audit tests under a dedicated unprivileged user distinct from the Homebrew
 owner, or execute inside a container with a read-only mount.
 
-Verify health (`code_mower.executionSandboxHealth.v1`) and run focused,
-offline-compatible unit tests against the checked-out PR source (`PYTHONPATH`
-imports `src/` without installing untrusted PR code into the read-only venv).
-Exclude and report as unavailable any tests that invoke `pip wheel` / network /
-writable build paths (`tests/test_lineage_producer_artifacts.py`) or synthesize
-executable `TMPDIR` helper scripts under `noexec`
-(`tests/test_devin_builder_lane.py`, `tests/test_init_actionlint.py`):
+Run the orchestrator snippet below under the **trusted host/runner `code-mower`
+Python installation** (for example installed via `pipx install code-mower` or
+`pip install code-mower` in the runner's trusted control environment — never
+imported from the untrusted PR checkout). It verifies health
+(`code_mower.executionSandboxHealth.v1`) and launches focused, offline-compatible
+unit tests in a subprocess using `/opt/code-mower/audit-venv/bin/python` against
+the checked-out PR source (`PYTHONPATH` imports `src/` without installing
+untrusted PR code into the read-only venv). Exclude and report as unavailable any
+tests that invoke `pip wheel` / network / writable build paths
+(`tests/test_lineage_producer_artifacts.py`) or synthesize executable `TMPDIR`
+helper scripts under `noexec` (`tests/test_devin_builder_lane.py`,
+`tests/test_init_actionlint.py`):
 
 ```python
 from pathlib import Path
 import subprocess
 from code_mower.execution_sandbox import build_sandbox_env, verify_readonly_sandbox
 
-report = verify_readonly_sandbox(Path("/opt/code-mower/audit-venv"))
+audit_venv = Path("/opt/code-mower/audit-venv")
+report = verify_readonly_sandbox(audit_venv)
 assert report.healthy, report.issues
-plan = build_sandbox_env(Path("/workspace"), readonly_venv=Path("/opt/code-mower/audit-venv"))  # omits tmp_root -> resolved system temp dir
+plan = build_sandbox_env(Path("/workspace"), readonly_venv=audit_venv)  # omits tmp_root -> resolved system temp dir
 try:
     env = {**plan.env, "PYTHONPATH": str(plan.worktree_root / "src")}
-    subprocess.run(["python", "-m", "unittest", "tests/test_execution_sandbox.py"], cwd=plan.worktree_root, env=env, check=True)
+    subprocess.run([str(audit_venv / "bin" / "python"), "-m", "unittest", "tests/test_execution_sandbox.py"], cwd=plan.worktree_root, env=env, check=True)
 finally:
     plan.cleanup()
 ```
