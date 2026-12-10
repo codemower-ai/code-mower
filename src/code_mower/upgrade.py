@@ -1538,7 +1538,7 @@ def _find_workflow_structural_diffs(
                         if isinstance(gst.get("with"), Mapping)
                         else {}
                     )
-                    if any(wk not in gen_w or gen_w[wk] != wv for wk, wv in ex_w.items()):
+                    if ex_w != gen_w:
                         diffs.append(f"step '{jid}:{sid}' with")
                     for stk in sorted((set(est) | set(gst)) - {"id", "uses", "with", "run", "env", "working-directory"}):
                         ev = _normalize_yaml_obj(est.get(stk))
@@ -1600,7 +1600,7 @@ def _find_workflow_structural_diffs(
             continue
         ex_w = ex_sw.get((jid, sid, o), {})
         gen_w = gen_sw.get((jid, sid, o), {})
-        if any(wk not in gen_w or gen_w[wk] != wv for wk, wv in ex_w.items()):
+        if ex_w != gen_w:
             diffs.append(f"step '{jid}:{sid}' with")
         for stk in sorted(set(esm) | set(gsm)):
             if esm.get(stk, "") != gsm.get(stk, ""):
@@ -3642,7 +3642,7 @@ def _validate_existing_workflow_against_target(
                 custom_with_diffs.append(f"{jid}:{uses_name}")
                 continue
             gen_w = gen_step_with[(jid, uses_name, occ_idx)]
-            bad_keys = sorted(k for k, v in ex_w.items() if k not in gen_w or gen_w[k] != v)
+            bad_keys = sorted(k for k in (set(ex_w) | set(gen_w)) if ex_w.get(k) != gen_w.get(k))
             if bad_keys:
                 custom_with_diffs.append(f"{jid}:{uses_name}({', '.join(bad_keys)})")
         if custom_with_diffs:
@@ -3659,7 +3659,6 @@ def _validate_existing_workflow_against_target(
     if not replace_workflows:
         ex_path_env = _extract_workflow_path_env_map(existing)
         gen_path_env = _extract_workflow_path_env_map(target_rendered)
-        ex_path_keys = {sk[3] for sk in ex_path_env}
         if custom_path_env := sorted(
             {
                 *(
@@ -3673,7 +3672,7 @@ def _validate_existing_workflow_against_target(
                         and gen_path_env[sk] != default_env_vals[sk[3]]
                     )
                 ),
-                *(sk[3] for sk in gen_path_env if sk not in ex_path_env and sk[3] in ex_path_keys),
+                *(sk[3] for sk in gen_path_env if sk not in ex_path_env),
             }
         ):
             raise UpgradeError(
@@ -3687,9 +3686,18 @@ def _validate_existing_workflow_against_target(
             f"cannot overwrite custom working-directory override(s) in {rel_path}; review manually",
             config_valid=True,
         )
+    if not replace_workflows and ex_wds != gen_wds:
+        raise UpgradeError(
+            f"cannot overwrite custom working-directory override(s) in {rel_path}; reconcile manually or pass --replace-workflows",
+            config_valid=True,
+        )
     ex_runs_on = _extract_workflow_runs_on(existing)
     gen_runs_on = _extract_workflow_runs_on(target_rendered)
-    if custom_runners := sorted(jid for jid, val in ex_runs_on.items() if gen_runs_on.get(jid) != val):
+    if custom_runners := sorted(
+        jid
+        for jid in (set(ex_runs_on) | set(gen_runs_on))
+        if (jid in ex_jobs or jid in ex_runs_on) and ex_runs_on.get(jid) != gen_runs_on.get(jid)
+    ):
         raise UpgradeError(
             f"cannot overwrite custom runs-on runner selection in job(s) ({', '.join(custom_runners)}) of {rel_path}; reconcile manually",
             config_valid=True,
@@ -3718,7 +3726,6 @@ def _validate_existing_workflow_against_target(
     if not replace_workflows:
         ex_all_env = _extract_workflow_all_env_map(existing)
         gen_all_env = _extract_workflow_all_env_map(target_rendered)
-        ex_all_keys = {sk[3] for sk in ex_all_env}
         custom_env_keys: set[str] = set()
         for sk, ex_val in ex_all_env.items():
             k = sk[3]
@@ -3734,7 +3741,7 @@ def _validate_existing_workflow_against_target(
             custom_env_keys.add(k)
         for sk in gen_all_env:
             k = sk[3]
-            if sk not in ex_all_env and k in ex_all_keys:
+            if sk not in ex_all_env:
                 if k not in HANDLED_STANDALONE_ENV_KEYS and not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
                     custom_env_keys.add(k)
         if custom_env_keys:
@@ -3784,6 +3791,8 @@ def _validate_existing_workflow_against_target(
                             break
                 if tmpl_body is not None and _template_text_matches(tmpl_body, ex_body):
                     continue
+            modified_run_steps.append(f"{jid}:{ident}")
+        for jid, ident, _occ in sorted(set(gen_run_steps) - set(ex_run_steps)):
             modified_run_steps.append(f"{jid}:{ident}")
         if modified_run_steps := sorted(set(modified_run_steps)):
             raise UpgradeError(

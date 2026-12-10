@@ -1006,8 +1006,8 @@ class UpgradeTests(unittest.TestCase):
             wf_b = repo / ".github/workflows/weekly-status.yml"
             wf_a.write_text(
                 wf_a.read_text(encoding="utf-8").replace(
-                    "jobs:\n",
-                    'env:\n  CODE_MOWER_STANDALONE_REPO_URL: "ssh://git@github.com/org/code-mower-mirror.git"\n  CODE_MOWER_STANDALONE_REF: "v1.9.0+build.2"\njobs:\n',
+                    "env:\n",
+                    'env:\n  CODE_MOWER_STANDALONE_REPO_URL: "ssh://git@github.com/org/code-mower-mirror.git"\n  CODE_MOWER_STANDALONE_REF: "v1.9.0+build.2"\n',
                     1,
                 ),
                 encoding="utf-8",
@@ -1037,7 +1037,7 @@ class UpgradeTests(unittest.TestCase):
                 ("CODE_MOWER_STANDALONE_REPO_URL", "${{ vars.CODE_MOWER_REPO_URL }}"),
                 ("CODE_MOWER_STANDALONE_SOURCE_DIR", "${{ vars.CODE_MOWER_SRC_DIR }}"),
             ):
-                wf_a_expr = wf_a_clean.replace("jobs:\n", f"env:\n  {expr_key}: {expr_val}\njobs:\n", 1)
+                wf_a_expr = wf_a_clean.replace("env:\n", f"env:\n  {expr_key}: {expr_val}\n", 1)
                 wf_a.write_text(wf_a_expr, encoding="utf-8")
                 with self.assertRaises(upgrade.UpgradeError, msg=expr_key) as expr_ctx:
                     upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
@@ -1059,7 +1059,7 @@ class UpgradeTests(unittest.TestCase):
                 ("CODE_MOWER_STANDALONE_PATH", ""),
             ):
                 env_line = f"  {extra_key}: {extra_yaml}" if extra_yaml else f"  {extra_key}:"
-                wf_a_extra = wf_a_clean.replace("jobs:\n", f"env:\n{env_line}\njobs:\n", 1)
+                wf_a_extra = wf_a_clean.replace("env:\n", f"env:\n{env_line}\n", 1)
                 wf_a.write_text(wf_a_extra, encoding="utf-8")
                 with self.assertRaises(upgrade.UpgradeError, msg=f"{extra_key}:{extra_yaml!r}") as ex_sa_ctx:
                     upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
@@ -1103,7 +1103,7 @@ class UpgradeTests(unittest.TestCase):
             # Explicit --pin reconciles a managed workflow vs existing pin-file ref conflict
             # (pin file has v1.6.0, managed workflow has v1.7.0 -> --pin v1.8.0 succeeds + clean --check).
             pin_file.write_text('CODE_MOWER_STANDALONE_REF="v1.6.0"\n', encoding="utf-8")
-            wf_a.write_text(wf_a_clean.replace("jobs:\n", 'env:\n  CODE_MOWER_STANDALONE_REF: "v1.7.0"\njobs:\n', 1), encoding="utf-8")
+            wf_a.write_text(wf_a_clean.replace("env:\n", 'env:\n  CODE_MOWER_STANDALONE_REF: "v1.7.0"\n', 1), encoding="utf-8")
             with self.assertRaises(upgrade.UpgradeError):
                 upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             rec_pin_r, rec_pin_c = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.8.0", no_actionlint=True)
@@ -1118,7 +1118,7 @@ class UpgradeTests(unittest.TestCase):
             for numeric_ref in ("12345", "012345"):
                 pin_file.unlink()
                 wf_a.write_text(
-                    wf_a_clean.replace("jobs:\n", f"env:\n  CODE_MOWER_STANDALONE_REF: {numeric_ref}\njobs:\n", 1),
+                    wf_a_clean.replace("env:\n", f"env:\n  CODE_MOWER_STANDALONE_REF: {numeric_ref}\n", 1),
                     encoding="utf-8",
                 )
                 num_r, num_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
@@ -1133,8 +1133,8 @@ class UpgradeTests(unittest.TestCase):
             pin_file.unlink()
             wf_a.write_text(
                 wf_a_clean.replace(
-                    "jobs:\n",
-                    'env: {CODE_MOWER_STANDALONE_REF: v1.7.0, "CODE_MOWER_STANDALONE_REPO_URL": "https://github.com/acme/code-mower.git"}\njobs:\n',
+                    "    runs-on: ubuntu-latest\n",
+                    '    runs-on: ubuntu-latest\n    env: {CODE_MOWER_STANDALONE_REF: v1.7.0, "CODE_MOWER_STANDALONE_REPO_URL": "https://github.com/acme/code-mower.git"}\n',
                     1,
                 ),
                 encoding="utf-8",
@@ -1146,7 +1146,7 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="https://github.com/acme/code-mower.git"', pin_file.read_text(encoding="utf-8"))
             pin_file.unlink()
             wf_a.write_text(
-                wf_a_clean.replace("jobs:\n", "env: {\n  CODE_MOWER_STANDALONE_REF: v1.7.0\n}\njobs:\n", 1),
+                wf_a_clean.replace("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    env: {\n      CODE_MOWER_STANDALONE_REF: v1.7.0\n    }\n", 1),
                 encoding="utf-8",
             )
             with patch.dict(sys.modules, {"yaml": None}):
@@ -2704,24 +2704,29 @@ class UpgradeTests(unittest.TestCase):
                 self.assertTrue(any("uses" in d for d in swap_diffs_ny), swap_diffs_ny)
                 self.assertEqual(upgrade._find_workflow_structural_diffs(swap_ref_only, swap_gen, builders_explicit=False), [])
 
-            # Upgrading an older unmodified workflow that lacks a brand-new path/report env var
-            # introduced only in the newer upstream template succeeds cleanly (both with PyYAML
-            # and under pure-stdlib fallback).
-            weekly_older = re.sub(
+            # Deleting a path/report env var completely from a current workflow fails closed
+            # (both with PyYAML and under pure-stdlib fallback) unless --replace-workflows is
+            # passed; genuine upstream additions on unmodified previous releases are recognized
+            # via the packaged baseline manifest instead.
+            weekly_rm_path_env = re.sub(
                 r"(?m)^[ \t]+REVIEWER_VALUE_REPORT_PATH:.*\n",
                 "",
                 weekly_base,
                 count=1,
             )
-            self.assertNotEqual(weekly_older, weekly_base)
-            weekly_orig.write_text(weekly_older, encoding="utf-8")
-            old_r, old_c = upgrade.run_upgrade(repo=sup_repo, profile="recommended", dry_run=True, no_actionlint=True)
-            self.assertEqual(old_c, 0)
-            self.assertEqual(next(f["status"] for f in old_r["files"] if f["path"] == ".github/workflows/weekly-status.yml"), "update")
-            with patch.dict(sys.modules, {"yaml": None}):
-                old_ny_r, old_ny_c = upgrade.run_upgrade(repo=sup_repo, profile="recommended", dry_run=True, no_actionlint=True)
-                self.assertEqual(old_ny_c, 0)
-                self.assertEqual(next(f["status"] for f in old_ny_r["files"] if f["path"] == ".github/workflows/weekly-status.yml"), "update")
+            self.assertNotEqual(weekly_rm_path_env, weekly_base)
+            weekly_orig.write_text(weekly_rm_path_env, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as rm_path_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", dry_run=True, no_actionlint=True)
+            self.assertIn("REVIEWER_VALUE_REPORT_PATH", str(rm_path_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}), self.assertRaises(upgrade.UpgradeError) as rm_path_ny_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", dry_run=True, no_actionlint=True)
+            self.assertIn("REVIEWER_VALUE_REPORT_PATH", str(rm_path_ny_ctx.exception))
+            rep_path_r, rep_path_c = upgrade.run_upgrade(
+                repo=sup_repo, profile="recommended", dry_run=True, replace_workflows=True, no_actionlint=True
+            )
+            self.assertEqual(rep_path_c, 0)
+            self.assertEqual(next(f["status"] for f in rep_path_r["files"] if f["path"] == ".github/workflows/weekly-status.yml"), "update")
             weekly_orig.write_text(weekly_base, encoding="utf-8")
 
             # Scoped path env comparison: removing `CODE_MOWER_REVIEWER_SPEND_PATH` from ONE of
@@ -3192,6 +3197,73 @@ class UpgradeTests(unittest.TestCase):
                     )
                 self.assertEqual(rep_job_code, 0)
                 self.assertEqual(pub_path.read_text(encoding="utf-8"), orig_pub)
+
+                # Removing a step `with:` input (e.g. `python-version` from actions/setup-python)
+                # fails closed by default and succeeds with --replace-workflows.
+                no_py_ver = re.sub(
+                    r"(?m)^        with:\n          python-version: \"3\.12\"\n",
+                    "",
+                    orig_weekly,
+                    count=1,
+                )
+                self.assertNotEqual(no_py_ver, orig_weekly)
+                weekly_path.write_text(no_py_ver, encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx, self.assertRaises(upgrade.UpgradeError) as with_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    with self.assertRaises(upgrade.UpgradeError) as with_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn("python-version", str(with_ctx.exception))
+                # Also verify `_find_workflow_structural_diffs` flags the missing `with:` key symmetrically.
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        with_sdiffs = upgrade._find_workflow_structural_diffs(no_py_ver, orig_weekly, builders_explicit=False)
+                else:
+                    with_sdiffs = upgrade._find_workflow_structural_diffs(no_py_ver, orig_weekly, builders_explicit=False)
+                self.assertTrue(any("with" in d for d in with_sdiffs), with_sdiffs)
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        _, rep_with_code = upgrade.run_upgrade(
+                            repo=repo, profile="recommended", replace_workflows=True, no_actionlint=True
+                        )
+                else:
+                    _, rep_with_code = upgrade.run_upgrade(
+                        repo=repo, profile="recommended", replace_workflows=True, no_actionlint=True
+                    )
+                self.assertEqual(rep_with_code, 0)
+                self.assertEqual(weekly_path.read_text(encoding="utf-8"), orig_weekly)
+
+                # Removing a scoped env var completely (both non-path `NEEDS_OWNER_LABEL` and
+                # path/report `REVIEWER_VALUE_REPORT_PATH`) fails closed by default and succeeds
+                # with --replace-workflows.
+                for env_key in ("NEEDS_OWNER_LABEL", "REVIEWER_VALUE_REPORT_PATH"):
+                    no_env_weekly = re.sub(
+                        rf"(?m)^[ \t]+{re.escape(env_key)}:.*\n",
+                        "",
+                        orig_weekly,
+                        count=1,
+                    )
+                    self.assertNotEqual(no_env_weekly, orig_weekly, env_key)
+                    weekly_path.write_text(no_env_weekly, encoding="utf-8")
+                    if extra_ctx is not None:
+                        with extra_ctx, self.assertRaises(upgrade.UpgradeError, msg=env_key) as env_ctx:
+                            upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                    else:
+                        with self.assertRaises(upgrade.UpgradeError, msg=env_key) as env_ctx:
+                            upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                    self.assertIn(env_key, str(env_ctx.exception))
+                    if extra_ctx is not None:
+                        with extra_ctx:
+                            _, rep_env_code = upgrade.run_upgrade(
+                                repo=repo, profile="recommended", replace_workflows=True, no_actionlint=True
+                            )
+                    else:
+                        _, rep_env_code = upgrade.run_upgrade(
+                            repo=repo, profile="recommended", replace_workflows=True, no_actionlint=True
+                        )
+                    self.assertEqual(rep_env_code, 0, env_key)
+                    self.assertEqual(weekly_path.read_text(encoding="utf-8"), orig_weekly, env_key)
 
 
 if __name__ == "__main__":
