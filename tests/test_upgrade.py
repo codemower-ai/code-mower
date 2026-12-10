@@ -1076,6 +1076,34 @@ class UpgradeTests(unittest.TestCase):
             num_chk, num_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((num_chk_c, num_chk["summary"]["updated"]), (0, 0))
 
+            # Flow-style inline YAML `env: {CODE_MOWER_STANDALONE_REF: v1.7.0}` (and quoted keys)
+            # are recovered cleanly under pure-stdlib fallback (`sys.modules['yaml'] = None`),
+            # while multiline/malformed flow env mappings fail closed instead of dropping pins.
+            pin_file.unlink()
+            wf_a.write_text(
+                wf_a_clean.replace(
+                    "jobs:\n",
+                    'env: {CODE_MOWER_STANDALONE_REF: v1.7.0, "CODE_MOWER_STANDALONE_REPO_URL": "https://github.com/acme/code-mower.git"}\njobs:\n',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(sys.modules, {"yaml": None}):
+                flow_r, flow_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((flow_c, flow_r["pin_ref"]), (0, "v1.7.0"))
+            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.7.0"', pin_file.read_text(encoding="utf-8"))
+            self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="https://github.com/acme/code-mower.git"', pin_file.read_text(encoding="utf-8"))
+            pin_file.unlink()
+            wf_a.write_text(
+                wf_a_clean.replace("jobs:\n", "env: {\n  CODE_MOWER_STANDALONE_REF: v1.7.0\n}\njobs:\n", 1),
+                encoding="utf-8",
+            )
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as bad_flow_ctx:
+                    upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("flow YAML env mapping", str(bad_flow_ctx.exception))
+            wf_a.write_text(wf_a_clean, encoding="utf-8")
+
             # Shell-level standalone assignments inside `run:` blocks (e.g. export
             # CODE_MOWER_STANDALONE_REPO_URL=..., CODE_MOWER_STANDALONE_SOURCE_DIR=...,
             # CODE_MOWER_STANDALONE_VENV=...) in managed workflows fail closed.
@@ -2146,6 +2174,31 @@ class UpgradeTests(unittest.TestCase):
                     with self.assertRaises(upgrade.UpgradeError, msg=f"{env_edit_key}-noyaml") as pe_ny_ctx:
                         upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
                     self.assertIn(env_edit_key, str(pe_ny_ctx.exception))
+            weekly_orig.write_text(weekly_base, encoding="utf-8")
+
+            # Repository-local `uses: ./.github/actions/setup` and custom third-party `uses:` steps
+            # fail closed both with PyYAML and under pure-stdlib fallback instead of being dropped,
+            # while standard action ref upgrades (e.g. actions/checkout@v4 -> pinned SHA) still succeed.
+            for custom_uses_line, expected_uses in (
+                ("      - uses: ./.github/actions/setup\n", "./.github/actions/setup"),
+                ("      - uses: ./local-action\n", "./local-action"),
+                ("      - name: Notify\n        uses: slackapi/slack-github-action@v1\n", "slackapi/slack-github-action"),
+            ):
+                weekly_uses = weekly_base.replace("    steps:\n", f"    steps:\n{custom_uses_line}", 1)
+                weekly_orig.write_text(weekly_uses, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=expected_uses) as uses_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn(expected_uses, str(uses_ctx.exception))
+                with patch.dict(sys.modules, {"yaml": None}):
+                    with self.assertRaises(upgrade.UpgradeError, msg=f"{expected_uses}-noyaml") as uses_ny_ctx:
+                        upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                    self.assertIn(expected_uses, str(uses_ny_ctx.exception))
+            weekly_old_co = re.sub(r"actions/checkout@[0-9a-f]{40}", "actions/checkout@v4", weekly_base, count=1)
+            self.assertNotEqual(weekly_old_co, weekly_base)
+            weekly_orig.write_text(weekly_old_co, encoding="utf-8")
+            co_r, co_c = upgrade.run_upgrade(repo=sup_repo, profile="recommended", dry_run=True, no_actionlint=True)
+            self.assertEqual(co_c, 0)
+            self.assertEqual(next(f["status"] for f in co_r["files"] if f["path"] == ".github/workflows/weekly-status.yml"), "update")
             weekly_orig.write_text(weekly_base, encoding="utf-8")
 
             # (g) Custom step `with.token` inputs (e.g. actions/checkout with custom token) fail

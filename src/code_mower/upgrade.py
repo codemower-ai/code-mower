@@ -99,6 +99,8 @@ WORKFLOW_SHELL_STANDALONE_ASSIGN_RE = re.compile(
 WORKING_DIR_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"working-directory"|'working-directory'|working-directory)\s*:\s*(.+)$""")
 FLOW_WORKING_DIR_RE = re.compile(r"""\{[^}\n]*(?:["']?working-directory["']?)\s*:""")
 RUNS_ON_KEY_RE = re.compile(r"""^(?:"runs-on"|'runs-on'|runs-on)\s*:(.*)$""")
+STEP_USES_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
+FLOW_STEP_USES_RE = re.compile(r"""\{[^}\n]*(?:["']?uses["']?)\s*:\s*([^,}]+)""")
 
 
 def _load_yaml_module() -> Any | None:
@@ -337,6 +339,207 @@ def _extract_workflow_shell_standalone_assignments(text: str) -> dict[str, set[s
     return found
 
 
+def _normalize_step_uses(raw: str) -> str:
+    val = raw.strip()
+    if not val:
+        return ""
+    if val.startswith(("./", "../")):
+        return val.rstrip("/")
+    if val.startswith("docker://"):
+        return val
+    return val.split("@", 1)[0].strip()
+
+
+def _extract_workflow_step_uses(text: str) -> set[str]:
+    yaml_mod = _load_yaml_module()
+    found: set[str] = set()
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for job in wf["jobs"].values():
+                if isinstance(job, Mapping) and isinstance(job.get("steps"), list):
+                    for st in job["steps"]:
+                        if isinstance(st, Mapping):
+                            raw = st.get("uses")
+                            if isinstance(raw, str) and (norm := _normalize_step_uses(raw)):
+                                found.add(norm)
+        return found
+    lines = text.splitlines()
+    jobs, _, _, _, _ = _parse_job_steps(lines)
+    for spans in jobs.values():
+        for _, _, s, e in spans:
+            first_raw = lines[s]
+            first_clean = _strip_yaml_comment(first_raw)
+            if fm := FLOW_STEP_USES_RE.search(first_clean):
+                if norm := _normalize_step_uses(_unquote_yaml_value(fm.group(1))):
+                    found.add(norm)
+                continue
+            if m := STEP_USES_KEY_RE.match(first_clean):
+                if norm := _normalize_step_uses(_unquote_yaml_value(m.group(1))):
+                    found.add(norm)
+                continue
+            m_dash = re.match(r"^(\s*-\s+)", first_raw)
+            key_ind = len(m_dash.group(1)) if m_dash else -1
+            for ln in lines[s + 1 : e]:
+                if not ln.strip() or ln.strip().startswith("#"):
+                    continue
+                ln_ind = len(ln) - len(ln.lstrip(" "))
+                if key_ind < 0:
+                    key_ind = ln_ind
+                if ln_ind == key_ind:
+                    cleaned = _strip_yaml_comment(ln)
+                    if m := STEP_USES_KEY_RE.match(cleaned):
+                        if norm := _normalize_step_uses(_unquote_yaml_value(m.group(1))):
+                            found.add(norm)
+                        break
+    return found
+
+
+def _parse_flow_env_entries(raw_rhs: str) -> list[tuple[str, str]]:
+    rhs = _strip_yaml_comment(raw_rhs).strip()
+    if not (rhs.startswith("{") and rhs.endswith("}")):
+        raise UpgradeError(
+            "cannot parse multiline or malformed flow YAML env mapping without PyYAML; reconcile manually",
+            config_valid=True,
+        )
+    inner = rhs[1:-1].strip()
+    if not inner:
+        return []
+    parts: list[str] = []
+    buf: list[str] = []
+    in_s, in_d, i, n = False, False, 0, len(inner)
+    while i < n:
+        ch = inner[i]
+        if in_s:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_s = False
+            i += 1
+            continue
+        if in_d:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_d = False
+            i += 1
+            continue
+        if inner[i : i + 3] == "${{":
+            end_expr = inner.find("}}", i + 3)
+            if end_expr < 0:
+                raise UpgradeError(
+                    "cannot parse unclosed expression in flow YAML env mapping without PyYAML; reconcile manually",
+                    config_valid=True,
+                )
+            buf.append(inner[i : end_expr + 2])
+            i = end_expr + 2
+            continue
+        if ch == "'":
+            in_s = True
+            buf.append(ch)
+        elif ch == '"':
+            in_d = True
+            buf.append(ch)
+        elif ch in "{}[]":
+            raise UpgradeError(
+                "cannot parse nested flow YAML env mapping without PyYAML; reconcile manually",
+                config_valid=True,
+            )
+        elif ch == ",":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if in_s or in_d:
+        raise UpgradeError(
+            "cannot parse unclosed quote in flow YAML env mapping without PyYAML; reconcile manually",
+            config_valid=True,
+        )
+    parts.append("".join(buf))
+    entries: list[tuple[str, str]] = []
+    for raw_part in parts:
+        seg = raw_part.strip()
+        if not seg:
+            continue
+        colon_idx = -1
+        q_s, q_d, j = False, False, 0
+        while j < len(seg):
+            c = seg[j]
+            if q_s:
+                if c == "'" and j + 1 < len(seg) and seg[j + 1] == "'":
+                    j += 2
+                    continue
+                if c == "'":
+                    q_s = False
+            elif q_d:
+                if c == "\\" and j + 1 < len(seg):
+                    j += 2
+                    continue
+                if c == '"':
+                    q_d = False
+            elif c == "'":
+                q_s = True
+            elif c == '"':
+                q_d = True
+            elif c == ":":
+                colon_idx = j
+                break
+            j += 1
+        if colon_idx < 0:
+            raise UpgradeError(
+                "cannot parse malformed entry in flow YAML env mapping without PyYAML; reconcile manually",
+                config_valid=True,
+            )
+        raw_k = seg[:colon_idx].strip()
+        raw_v = seg[colon_idx + 1 :].strip()
+        k = _unquote_yaml_value(raw_k).strip()
+        if not k or (raw_k[:1] not in ("'", '"') and any(ch.isspace() for ch in k)):
+            raise UpgradeError(
+                "cannot parse malformed key in flow YAML env mapping without PyYAML; reconcile manually",
+                config_valid=True,
+            )
+        v = "" if raw_v in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_v).strip()
+        entries.append((k, v))
+    return entries
+
+
+def _iter_workflow_env_entries_stdlib(text: str) -> list[tuple[str, str]]:
+    entry_re = re.compile(r"""^\s+(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_-]*))\s*:\s*(.*)$""")
+    env_key_re = re.compile(r"""^(?:-\s+)?(?:env|"env"|'env')\s*:(.*)$""")
+    in_env, env_ind = False, -1
+    entries: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cur_ind = len(line) - len(line.lstrip(" "))
+        if in_env and cur_ind <= env_ind:
+            in_env = False
+        if em := env_key_re.match(stripped):
+            rhs = _strip_yaml_comment(em.group(1)).strip()
+            if not rhs:
+                in_env, env_ind = True, cur_ind
+            elif rhs.startswith("{"):
+                entries.extend(_parse_flow_env_entries(rhs))
+            continue
+        if in_env and (m := entry_re.match(line)):
+            k = m.group(1) or m.group(2) or m.group(3)
+            raw_val = _strip_yaml_comment(m.group(4)).strip()
+            v = "" if raw_val in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_val).strip()
+            entries.append((k, v))
+    return entries
+
+
 def _extract_workflow_env_map_matching(text: str, key_predicate: Callable[[str], bool]) -> dict[str, set[str]]:
     yaml_mod = _load_yaml_module()
     found: dict[str, set[str]] = {}
@@ -368,35 +571,8 @@ def _extract_workflow_env_map_matching(text: str, key_predicate: Callable[[str],
                     v = "" if raw_v is None else str(raw_v).strip()
                     found.setdefault(k, set()).add(v)
         return found
-    entry_re = re.compile(r"""^\s+(?:"([^"]+)"|'([^']+)'|([A-Z_][A-Z0-9_]*))\s*:\s*(.*)$""")
-    flow_env_re = re.compile(r"""^(?:-\s+)?(?:env|"env"|'env')\s*:\s*\{(.*)\}\s*(?:#.*)?$""")
-    flow_item_re = re.compile(r"""(?:^|,)\s*(?:"([^"]+)"|'([^']+)'|([A-Z_][A-Z0-9_]*))\s*:\s*([^,]*)""")
-    in_env, env_ind = False, -1
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        cur_ind = len(line) - len(line.lstrip(" "))
-        if in_env and cur_ind <= env_ind:
-            in_env = False
-        if fm := flow_env_re.match(stripped):
-            for im in flow_item_re.finditer(fm.group(1)):
-                k = im.group(1) or im.group(2) or im.group(3)
-                if not key_predicate(k):
-                    continue
-                raw_val = im.group(4).strip()
-                v = "" if raw_val in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_val).strip()
-                found.setdefault(k, set()).add(v)
-            continue
-        if re.match(r"""^(?:-\s+)?(?:env|"env"|'env')\s*:\s*(?:#.*)?$""", stripped):
-            in_env, env_ind = True, cur_ind
-            continue
-        if in_env and (m := entry_re.match(line)):
-            k = m.group(1) or m.group(2) or m.group(3)
-            if not key_predicate(k):
-                continue
-            raw_val = _strip_yaml_comment(m.group(4)).strip()
-            v = "" if raw_val in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_val).strip()
+    for k, v in _iter_workflow_env_entries_stdlib(text):
+        if key_predicate(k):
             found.setdefault(k, set()).add(v)
     return found
 
@@ -474,22 +650,9 @@ def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expression
                 if val and (include_expressions or "${{" not in val):
                     found.append(val)
         return found
-    key_re = re.compile(rf"^\s+{re.escape(env_key)}\s*:\s*(.+)$")
-    in_env, env_ind = False, -1
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        cur_ind = len(line) - len(line.lstrip(" "))
-        if in_env and cur_ind <= env_ind:
-            in_env = False
-        if re.match(r"""^(?:-\s+)?(?:env|"env"|'env')\s*:\s*(?:#.*)?$""", stripped):
-            in_env, env_ind = True, cur_ind
-            continue
-        if in_env and (m := key_re.match(line)):
-            val = _unquote_yaml_value(m.group(1)).strip()
-            if val and (include_expressions or "${{" not in val):
-                found.append(val)
+    for k, val in _iter_workflow_env_entries_stdlib(text):
+        if k == env_key and val and (include_expressions or "${{" not in val):
+            found.append(val)
     return found
 
 
@@ -2285,6 +2448,12 @@ def run_upgrade(
                 preserved.add("github_app_token_step")
             override_secrets.update((set(GHA_SECRET_REF_RE.findall(rendered)) - base_secrets) - {"GITHUB_TOKEN"})
             override_vars.update(set(GHA_VAR_REF_RE.findall(rendered)) - base_vars)
+            custom_uses = sorted(_extract_workflow_step_uses(existing) - _extract_workflow_step_uses(rendered))
+            if custom_uses:
+                raise UpgradeError(
+                    f"cannot overwrite custom workflow step uses action(s) ({', '.join(custom_uses)}) in {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
             custom_support_paths = sorted(_extract_workflow_support_paths(existing) - _extract_workflow_support_paths(rendered))
             if custom_support_paths:
                 raise UpgradeError(
