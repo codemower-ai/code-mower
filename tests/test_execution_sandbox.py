@@ -229,6 +229,34 @@ class ExecutionSandboxTests(unittest.TestCase):
             self.assertFalse(nt_report.healthy or nt_report.readonly_permissions_ok)
             self.assertTrue(any("unsupported on this platform" in issue for issue in nt_report.issues), nt_report.issues)
 
+            # Copied (non-symlink) bin/python + pyvenv.cfg pointing to a user-owned base Python fails closed
+            copied_venv = base / "copied-venv"
+            (copied_venv / "bin").mkdir(parents=True)
+            (copied_py := copied_venv / "bin" / "python").write_text(f"#!{sys.executable}\n", encoding="utf-8")
+            os.chmod(copied_py, 0o555)
+            (base_py_home := base / "homebrew-bin").mkdir()
+            (copied_venv / "pyvenv.cfg").write_text(f"home = {base_py_home}\n", encoding="utf-8")
+            orig_fake = _mock_stat_result(copied_venv, uid=0)
+
+            def _stat_with_base(uid_for_base: int):
+                def _fn(path: Path, *, follow: bool = False):
+                    if path == base_py_home:
+                        st = os.lstat(path)
+                        return os.stat_result((stat.S_IFDIR | 0o755, st.st_ino, st.st_dev, st.st_nlink, uid_for_base, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+                    return orig_fake(path, follow=follow)
+                return _fn
+
+            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base(1000)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as copied_mock:
+                copied_report = verify_readonly_sandbox(copied_venv)
+            copied_mock.assert_not_called()
+            self.assertFalse(copied_report.healthy or copied_report.readonly_permissions_ok)
+            self.assertTrue(any("base python home owned by current user" in issue for issue in copied_report.issues), copied_report.issues)
+
+            ok_probe = subprocess.CompletedProcess(["python"], 0, stdout=json.dumps({"version": [3, 12, 10], "pytest": True, "unittest": True}), stderr="")
+            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base(0)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
+                copied_ok = verify_readonly_sandbox(copied_venv)
+            self.assertTrue(copied_ok.healthy and copied_ok.readonly_permissions_ok, copied_ok.issues)
+
     def test_render_sandbox_dockerfile_snippet_validation_and_injection_rejection(self) -> None:
         py_only = render_sandbox_dockerfile_snippet(python_version="3.12", requirements_file="deps/audit.txt")
         for expected in ("FROM python:3.12-slim-bookworm AS audit-sandbox", 'COPY ["deps/audit.txt", "/tmp/requirements-audit.txt"]', "uv pip compile pyproject.toml --extra test -o deps/audit.txt", "chmod -R a-w /opt/audit-venv", "USER ${CODE_MOWER_UID}:${CODE_MOWER_GID}"):

@@ -191,6 +191,44 @@ def _check_ancestor_dirs(target: Path, *, euid: int) -> list[str]:
     return issues
 
 
+def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
+    cfg_path = venv_root / "pyvenv.cfg"
+    if _stat_result(cfg_path) is None:
+        return []
+    try:
+        text = cfg_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ["unreadable pyvenv.cfg"]
+    issues: list[str] = []
+    seen: set[Path] = set()
+    for line in text.splitlines():
+        if not (stripped := line.strip()) or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, _, val = stripped.partition("=")
+        k, raw = key.strip().lower(), val.strip()
+        if k not in ("home", "base-prefix", "base-exec-prefix", "executable"):
+            continue
+        p = Path(raw) if raw else None
+        if p is None or not p.is_absolute() or (resolved := _resolve_strict(p)) is None:
+            issues.append(f"invalid pyvenv.cfg {k}: {raw or '<empty>'}")
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        st = _stat_result(resolved)
+        expected_ok = st is not None and (stat.S_ISREG(st.st_mode) if k == "executable" else stat.S_ISDIR(st.st_mode))
+        if not expected_ok or st is None:
+            issues.append(f"invalid pyvenv.cfg {k}: {raw}")
+            continue
+        ro = _is_readonly_mount(resolved)
+        issues.extend(_check_entry_readonly(st, str(resolved), f"base python {k}", euid=euid, ro_mount=ro, external_target=True))
+        if not ro:
+            issues.extend(_check_ancestor_dirs(resolved, euid=euid))
+        if len(issues) >= 20:
+            return issues[:20]
+    return issues
+
+
 def _check_venv_permissions(venv_root: Path) -> list[str]:
     if os.name == "nt" or not hasattr(os, "geteuid"):
         return ["POSIX read-only permission verification is unsupported on this platform"]
@@ -200,8 +238,9 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
     euid, root_ro, root_dev = os.geteuid(), _is_readonly_mount(venv_root), root_st.st_dev
     if not root_ro:
         issues.extend(_check_ancestor_dirs(venv_root, euid=euid))
-        if len(issues) >= 20:
-            return issues[:20]
+    issues.extend(_check_pyvenv_base(venv_root, euid=euid))
+    if len(issues) >= 20:
+        return issues[:20]
 
     def _on_walk_error(exc: OSError) -> None:
         if len(issues) < 20:
