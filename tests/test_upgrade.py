@@ -1172,6 +1172,15 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((c_doc_only, r_doc_only["builders"]), (0, ["codex", "custom-bot"]))
             self.assertTrue(dispatch.is_file())
 
+            # Removing BOTH dispatch-lanes.yml AND docs/lanes/custom-bot.md still retains custom-bot
+            # from docs/lanes/README.md's lane table and recreates both files.
+            dispatch.unlink()
+            custom_doc.unlink()
+            r_readme_only, c_readme_only = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((c_readme_only, r_readme_only["builders"]), (0, ["codex", "custom-bot"]))
+            self.assertTrue(dispatch.is_file())
+            self.assertTrue(custom_doc.is_file())
+
             # Removing docs/lanes/custom-bot.md still detects custom-bot from dispatch-lanes.yml.
             custom_doc.unlink()
             r_wf_only, c_wf_only = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
@@ -1468,6 +1477,33 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(cli.main(["upgrade", "--repo", str(repo), "--profile", "recommended", "--check", "--json", "--no-actionlint"]), 0)
             cli_payload = json.loads(json_out.getvalue())
             self.assertEqual(cli_payload["preserved_overrides"], overrides)
+
+            # Literal credential token values (non-expression) are redacted in JSON & text reports
+            # while remaining preserved verbatim inside the workflow file (both job-level & step-level).
+            lit_repo = _make_repo(root, "literal_redact", builders=("codex",))
+            lit_secret = "literal_secret_value_not_an_expr_98765"
+            lit_notify = lit_repo / ".github/workflows/needs-owner-notify.yml"
+            lit_notify.write_text(
+                lit_notify.read_text(encoding="utf-8").replace("GH_TOKEN: ${{ github.token }}", f"GH_TOKEN: {lit_secret}", 1) + "\n# drift\n",
+                encoding="utf-8",
+            )
+            lit_disp = lit_repo / ".github/workflows/dispatch-lanes.yml"
+            lit_disp.write_text(
+                lit_disp.read_text(encoding="utf-8").replace("GH_TOKEN: ${{ secrets.DISPATCH_TOKEN || '' }}", f'GH_TOKEN: "{lit_secret}"', 1) + "\n# drift\n",
+                encoding="utf-8",
+            )
+            lit_r, lit_c = upgrade.run_upgrade(repo=lit_repo, profile="recommended", no_actionlint=True)
+            self.assertEqual(lit_c, 0)
+            self.assertIn(lit_secret, lit_notify.read_text(encoding="utf-8"))
+            self.assertIn(lit_secret, lit_disp.read_text(encoding="utf-8"))
+            lit_json = json.dumps(lit_r)
+            lit_text = upgrade.render_upgrade_text(lit_r)
+            self.assertNotIn(lit_secret, lit_json)
+            self.assertNotIn(lit_secret, lit_text)
+            lit_ovs = [o for o in lit_r["preserved_overrides"] if o["kind"] == "token_binding"]
+            self.assertEqual(len(lit_ovs), 2)
+            self.assertTrue(all(o["preserved"] == "[REDACTED_LITERAL]" for o in lit_ovs))
+            self.assertIn("[REDACTED_LITERAL]", lit_text)
 
             # (c) Partial-apply failure names all already-updated paths in UpgradeError.
             part_repo = _make_repo(root, "partial")

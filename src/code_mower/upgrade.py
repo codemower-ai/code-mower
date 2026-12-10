@@ -50,6 +50,7 @@ TRACKED_TOKEN_VARS = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "CODE_MOWER_GATE_AUT
 ALL_TOKEN_BIND_RE = re.compile(
     r"""(?m)^\s+(?:(["'])(GH_TOKEN|GITHUB_TOKEN|CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN)\1|(GH_TOKEN|GITHUB_TOKEN|CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN))\s*:\s*([^\n#]+)"""
 )
+PURE_GHA_EXPR_RE = re.compile(r"""^\s*\$\{\{[^}]+\}\}\s*$""")
 BLOCK_SCALAR_INDICATORS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
 MAC_RUNNER_ALLOWED_CASE_RE = re.compile(r"""(?m)^\s*case\s+["']?\$\{?LANE\}?["']?\s+in\s+([^)\n]+)\)""")
 LANE_README_ROW_RE = re.compile(
@@ -342,18 +343,15 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
     )
     docs_dir, lanes_dir = repo_root / "docs", repo_root / "docs" / "lanes"
     if not docs_dir.is_symlink() and not lanes_dir.is_symlink() and lanes_dir.is_dir():
-        readme_lanes: set[str] = set()
         readme_path = lanes_dir / "README.md"
         if not readme_path.is_symlink() and readme_path.is_file():
             readme_text = _read_utf8(readme_path, "docs/lanes/README.md")
             for m in LANE_README_ROW_RE.finditer(readme_text):
-                readme_lanes.add(m.group(1).lower())
-                readme_lanes.add(m.group(2).lower())
+                _add_lane(m.group(2))
         for md in sorted(lanes_dir.glob("*.md")):
             if md.is_symlink() or not md.is_file() or md.name.lower() == "readme.md":
                 continue
-            stem_lower = md.stem.lower()
-            if stem_lower in known_lanes or stem_lower in readme_lanes:
+            if md.stem.lower() in known_lanes:
                 _add_lane(md.stem)
 
     repo_only = [{"path": p, "classification": "repo-only"} for p in sorted(cm_migration.SETUP_DRIFT_BUILDER_PATHS) if _validate_managed_path(repo_root, p).is_file()]
@@ -809,6 +807,13 @@ def _extract_step_token_bindings(blk: Sequence[str], rel_path: str, job_id: str)
     return out
 
 
+def _sanitize_token_binding_for_report(raw_val: str) -> str:
+    unquoted = _unquote_yaml_value(raw_val).strip()
+    if PURE_GHA_EXPR_RE.fullmatch(unquoted):
+        return raw_val
+    return "[REDACTED_LITERAL]"
+
+
 def _preserve_job_step_token_bindings(
     ex_blks: Sequence[list[str]],
     gen_spans: Sequence[tuple[int, int, int, int]],
@@ -895,8 +900,8 @@ def _preserve_job_step_token_bindings(
                         "kind": "token_binding",
                         "scope": f"job:{job_id}/step:{step_label}",
                         "field": var,
-                        "preserved": ex_v,
-                        "displaced": gen_binds[var],
+                        "preserved": _sanitize_token_binding_for_report(ex_v),
+                        "displaced": _sanitize_token_binding_for_report(gen_binds[var]),
                     })
                 var_sub_re = re.compile(
                     rf"""(?m)^(\s+(?:"{re.escape(var)}"|'{re.escape(var)}'|{re.escape(var)})\s*:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))"""
@@ -955,8 +960,8 @@ def _preserve_job_header_token_bindings(
                         "kind": "token_binding",
                         "scope": f"job:{job_id}",
                         "field": var,
-                        "preserved": ex_val,
-                        "displaced": gen_binds[var],
+                        "preserved": _sanitize_token_binding_for_report(ex_val),
+                        "displaced": _sanitize_token_binding_for_report(gen_binds[var]),
                     })
                 var_sub_re = re.compile(
                     rf"""(?m)^(\s+(?:"{re.escape(var)}"|'{re.escape(var)}'|{re.escape(var)})\s*:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))"""
