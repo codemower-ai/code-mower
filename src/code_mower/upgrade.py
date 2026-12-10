@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import difflib
 import json
 import os
@@ -116,6 +117,25 @@ CODE_MOWER_WORKFLOW_MARKERS = (
 )
 
 
+_NO_DATE_YAML_LOADERS: dict[int, type[Any]] = {}
+
+
+def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
+    key = id(yaml_mod)
+    loader_cls = _NO_DATE_YAML_LOADERS.get(key)
+    if loader_cls is None:
+        class _NoDateSafeLoader(yaml_mod.SafeLoader):
+            pass
+
+        _NoDateSafeLoader.yaml_implicit_resolvers = {
+            ch: [(tag, rx) for tag, rx in entries if tag != "tag:yaml.org,2002:timestamp"]
+            for ch, entries in yaml_mod.SafeLoader.yaml_implicit_resolvers.items()
+        }
+        _NO_DATE_YAML_LOADERS[key] = _NoDateSafeLoader
+        loader_cls = _NoDateSafeLoader
+    return yaml_mod.load(text, Loader=loader_cls)
+
+
 def _load_yaml_module() -> Any | None:
     try:
         import yaml as yaml_mod
@@ -160,7 +180,7 @@ def _extract_workflow_env_json(text: str, env_key: str) -> tuple[bool, Any]:
     yaml_mod = _load_yaml_module()
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = _safe_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping):
@@ -213,7 +233,7 @@ def _extract_workflow_runs_on(text: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = _safe_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
@@ -271,7 +291,7 @@ def _extract_workflow_working_directories(text: str) -> dict[tuple[str, ...], st
     out: dict[tuple[str, ...], str] = {}
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = _safe_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping):
@@ -361,7 +381,9 @@ def _normalize_yaml_scalar_value(raw: Any) -> str:
         return raw
     if isinstance(raw, (int, float)):
         return str(raw)
-    return json.dumps(raw, sort_keys=True)
+    if isinstance(raw, (datetime.date, datetime.datetime)):
+        return raw.isoformat()
+    return json.dumps(raw, sort_keys=True, default=str)
 
 
 def _extract_workflow_jobs_and_uses(text: str) -> dict[str, str | None]:
@@ -369,7 +391,7 @@ def _extract_workflow_jobs_and_uses(text: str) -> dict[str, str | None]:
     out: dict[str, str | None] = {}
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = _safe_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
@@ -487,7 +509,7 @@ def _extract_workflow_step_with_maps(text: str) -> dict[tuple[str, str, int], di
     out: dict[tuple[str, str, int], dict[str, str]] = {}
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = _safe_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
@@ -605,6 +627,31 @@ def _normalize_run_script_body(
     return "\n".join(out_lines)
 
 
+def _fold_yaml_block_lines(dedented: str) -> str:
+    lines = dedented.splitlines()
+    out: list[str] = []
+    prev_kind: str | None = None
+    blank_count = 0
+    for ln in lines:
+        if ln == "":
+            blank_count += 1
+            prev_kind = "blank"
+            continue
+        cur_kind = "indented" if ln[0] in (" ", "\t") else "plain"
+        if not out:
+            out.append("\n" * blank_count + ln)
+        elif prev_kind == "blank":
+            sep = "\n" * blank_count if (cur_kind == "plain" and not out[-1].startswith((" ", "\t"))) else "\n" * (blank_count + 1)
+            out.append(sep + ln)
+        elif prev_kind == "plain" and cur_kind == "plain":
+            out[-1] = f"{out[-1]} {ln}"
+        else:
+            out.append("\n" + ln)
+        blank_count = 0
+        prev_kind = cur_kind
+    return "".join(out)
+
+
 def _extract_step_run_body_stdlib(blk: Sequence[str]) -> tuple[bool, str]:
     if not blk:
         return False, ""
@@ -645,7 +692,8 @@ def _extract_step_run_body_stdlib(blk: Sequence[str]) -> tuple[bool, str]:
             if ln_ind <= run_ind:
                 break
             body_lines.append(ln)
-        return True, textwrap.dedent("\n".join(body_lines))
+        dedented = textwrap.dedent("\n".join(body_lines))
+        return True, (_fold_yaml_block_lines(dedented) if rhs_clean.startswith(">") else dedented)
     return True, _unquote_yaml_value(run_rhs)
 
 
@@ -704,7 +752,7 @@ def _extract_workflow_run_steps(
     out: dict[tuple[str, str, int], str] = {}
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = _safe_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
@@ -787,7 +835,7 @@ def _extract_workflow_step_uses(text: str) -> set[str]:
     found: set[str] = set()
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = _safe_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
@@ -977,7 +1025,7 @@ def _extract_workflow_env_map_matching(text: str, key_predicate: Callable[[str],
     found: dict[str, set[str]] = {}
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = _safe_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping):
@@ -1025,7 +1073,7 @@ def _extract_workflow_scoped_env_map(
     found: dict[tuple[str, str, str, str], str] = {}
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = _safe_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping):
@@ -1138,6 +1186,8 @@ def _normalize_yaml_obj(val: Any) -> Any:
         return {("on" if k is True else str(k)): _normalize_yaml_obj(v) for k, v in val.items()}
     if isinstance(val, list):
         return [_normalize_yaml_obj(x) for x in val]
+    if isinstance(val, (datetime.date, datetime.datetime)):
+        return val.isoformat()
     if isinstance(val, str):
         return val
     return val
@@ -1360,8 +1410,8 @@ def _find_workflow_structural_diffs(
     yaml_mod = _load_yaml_module()
     if yaml_mod is not None:
         try:
-            ex_wf = yaml_mod.safe_load(existing)
-            gen_wf = yaml_mod.safe_load(rendered)
+            ex_wf = _safe_load_yaml(yaml_mod, existing)
+            gen_wf = _safe_load_yaml(yaml_mod, rendered)
         except yaml_mod.YAMLError:
             return diffs
         if not isinstance(ex_wf, Mapping) or not isinstance(gen_wf, Mapping):
@@ -2260,7 +2310,7 @@ def _extract_step_with_tokens(text: str) -> list[tuple[str, str, str]]:
     out: list[tuple[str, str, str]] = []
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = _safe_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
@@ -2356,7 +2406,7 @@ def _collect_yaml_token_bindings(
     if yaml_mod is None:
         return None
     try:
-        wf = yaml_mod.safe_load(text)
+        wf = _safe_load_yaml(yaml_mod, text)
     except yaml_mod.YAMLError:
         return None
     if not isinstance(wf, Mapping):
@@ -2864,7 +2914,7 @@ def _parse_permissions_value(blk: Sequence[str], rel_path: str, label: str) -> A
     yaml_mod = _load_yaml_module()
     if yaml_mod is not None:
         try:
-            parsed = yaml_mod.safe_load("\n".join(dedented))
+            parsed = _safe_load_yaml(yaml_mod, "\n".join(dedented))
         except yaml_mod.YAMLError as exc:
             raise UpgradeError(f"malformed {label} permissions block in {rel_path}: {_format_yaml_error_safe(exc)}", config_valid=True) from exc
         if not isinstance(parsed, Mapping) or set(parsed.keys()) != {"permissions"}:
@@ -2998,7 +3048,7 @@ def _preserve_workflow_permissions(
         yaml_mod = _load_yaml_module()
         if yaml_mod is not None:
             try:
-                ex_yaml = yaml_mod.safe_load(existing)
+                ex_yaml = _safe_load_yaml(yaml_mod, existing)
             except yaml_mod.YAMLError as exc:
                 raise UpgradeError(f"cannot parse existing workflow YAML in {rel_path}: {_format_yaml_error_safe(exc)}", config_valid=True) from exc
             if not isinstance(ex_yaml, Mapping):
@@ -3170,6 +3220,35 @@ def _reconcile_lane_readme_table(
     gen_lines = rendered_lf.splitlines(keepends=True)
     ex_s, ex_e = ex_span
     gen_s, gen_e = gen_span
+    ex_table_rows = [ln.strip() for ln in ex_lines[ex_s:ex_e] if ln.strip()]
+    gen_table_rows = [ln.strip() for ln in gen_lines[gen_s:gen_e] if ln.strip()]
+    if len(ex_table_rows) < 2 or len(gen_table_rows) < 2 or ex_table_rows[0] != gen_table_rows[0]:
+        return existing, False
+    expected_pipes = gen_table_rows[0].count("|")
+    if ex_table_rows[1].count("|") != expected_pipes:
+        return existing, False
+    gen_row_by_lane: dict[str, str] = {}
+    for row in gen_table_rows[2:]:
+        if m := LANE_README_ROW_RE.match(row):
+            try:
+                gen_row_by_lane[init_mod._canonical_builder_lane(m.group(2))] = row
+            except cm_config.ConfigError:
+                pass
+    for row in ex_table_rows[2:]:
+        m = LANE_README_ROW_RE.match(row)
+        if not m or row.count("|") != expected_pipes:
+            return existing, False
+        try:
+            lane = init_mod._canonical_builder_lane(m.group(2))
+        except cm_config.ConfigError:
+            return existing, False
+        if lane in gen_row_by_lane:
+            if row != gen_row_by_lane[lane]:
+                return existing, False
+        else:
+            cells = [c.strip() for c in row.strip("|").split("|")]
+            if len(cells) != 5 or cells[4] not in {"Mac runner", f"`@{lane}` dispatch comment", f"@{lane} dispatch comment"}:
+                return existing, False
     gen_table = list(gen_lines[gen_s:gen_e])
     if gen_table and not gen_table[-1].endswith("\n") and ex_e < len(ex_lines):
         gen_table[-1] += "\n"

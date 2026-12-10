@@ -1583,6 +1583,38 @@ class UpgradeTests(unittest.TestCase):
                 repo=rm_repo, profile="recommended", builders="codex,claude", replace_docs=True, no_actionlint=True,
             )
             self.assertEqual((rm_rep_c, rm_rep_r["builders"]), (0, ["codex", "claude"]))
+
+            # Customizing a row OR adding a custom column in docs/lanes/README.md preserves local
+            # edits (`preserved_custom`) when changing `--builders` by default, and updates it when
+            # `replace_docs=True`.
+            for custom_tbl_label, custom_tbl_text in (
+                (
+                    "custom-row",
+                    orig_rm.replace("Mac runner |", "Mac runner (primary) |", 1),
+                ),
+                (
+                    "custom-col",
+                    orig_rm.replace(
+                        "| Trigger |\n| --- | --- | --- | --- | --- |\n",
+                        "| Trigger | Notes |\n| --- | --- | --- | --- | --- | --- |\n",
+                        1,
+                    ).replace("Mac runner |\n", "Mac runner | team-a |\n", 1),
+                ),
+            ):
+                self.assertNotEqual(custom_tbl_text, orig_rm, msg=custom_tbl_label)
+                rm_path.write_text(custom_tbl_text, encoding="utf-8")
+                ct_r, ct_c = upgrade.run_upgrade(
+                    repo=rm_repo, profile="recommended", builders="codex,claude", replace_wrappers=True, no_actionlint=True,
+                )
+                self.assertEqual(ct_c, 0, msg=custom_tbl_label)
+                ct_by_path = {f["path"]: f["status"] for f in ct_r["files"]}
+                self.assertEqual(ct_by_path["docs/lanes/README.md"], "preserved_custom", msg=custom_tbl_label)
+                self.assertEqual(rm_path.read_text(encoding="utf-8"), custom_tbl_text, msg=custom_tbl_label)
+            ct_rep_r, ct_rep_c = upgrade.run_upgrade(
+                repo=rm_repo, profile="recommended", builders="codex,claude", replace_docs=True, no_actionlint=True,
+            )
+            self.assertEqual((ct_rep_c, next(f["status"] for f in ct_rep_r["files"] if f["path"] == "docs/lanes/README.md")), (0, "update"))
+            self.assertNotIn("team-a", rm_path.read_text(encoding="utf-8"))
             self.assertIn("`lanes/claude.md`", rm_path.read_text(encoding="utf-8"))
 
             # Customized tools/lanes/run_mac_lane.sh inconsistent with newly added --builders fails closed.
@@ -2400,6 +2432,53 @@ class UpgradeTests(unittest.TestCase):
             )
             self.assertEqual(tw_rep_c, 0)
             self.assertEqual(weekly_orig.read_text(encoding="utf-8"), weekly_base)
+
+            # Changing a multiline `run: |` literal block scalar to folded `run: >` fails closed
+            # both with PyYAML and under pure-stdlib fallback (`sys.modules['yaml'] = None`),
+            # and succeeds with `replace_workflows=True`.
+            weekly_folded = weekly_base.replace("        run: |\n", "        run: >\n", 1)
+            self.assertNotEqual(weekly_folded, weekly_base)
+            weekly_orig.write_text(weekly_folded, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as fl_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("Generate and post", str(fl_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as fl_ny_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("Generate and post", str(fl_ny_ctx.exception))
+            fl_rep_r, fl_rep_c = upgrade.run_upgrade(
+                repo=sup_repo, profile="recommended", replace_workflows=True, no_actionlint=True,
+            )
+            self.assertEqual(fl_rep_c, 0)
+            self.assertEqual(weekly_orig.read_text(encoding="utf-8"), weekly_base)
+
+            # Unquoted YAML ISO date scalars (e.g. `RELEASE_DATE: 2026-01-01` in env: or with:)
+            # do not crash with TypeError during JSON/scalar normalization and fail closed cleanly.
+            import datetime as _dt
+            self.assertEqual(upgrade._normalize_yaml_scalar_value(_dt.date(2026, 1, 1)), "2026-01-01")
+            for date_mod, date_tok in (
+                (
+                    weekly_base.replace("env:\n", "env:\n  RELEASE_DATE: 2026-01-01\n", 1),
+                    "RELEASE_DATE",
+                ),
+                (
+                    weekly_base.replace(
+                        "          persist-credentials: false\n",
+                        "          persist-credentials: false\n          release-date: 2026-01-01\n",
+                        1,
+                    ),
+                    "release-date",
+                ),
+            ):
+                weekly_orig.write_text(date_mod, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=date_tok) as dt_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn(date_tok, str(dt_ctx.exception))
+                with patch.dict(sys.modules, {"yaml": None}):
+                    with self.assertRaises(upgrade.UpgradeError, msg=f"{date_tok}-noyaml") as dt_ny_ctx:
+                        upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                    self.assertIn(date_tok, str(dt_ny_ctx.exception))
+            weekly_orig.write_text(weekly_base, encoding="utf-8")
 
             # Customized `on:` schedule/trigger, job/step `if:` conditions, job `environment`,
             # and non-path env overrides (`NEEDS_OWNER_LABEL: custom-owner`) fail closed by default
