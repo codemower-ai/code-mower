@@ -96,6 +96,7 @@ WORKFLOW_SHELL_STANDALONE_ASSIGN_RE = re.compile(
 )
 WORKING_DIR_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"working-directory"|'working-directory'|working-directory)\s*:\s*(.+)$""")
 FLOW_WORKING_DIR_RE = re.compile(r"""\{[^}\n]*(?:["']?working-directory["']?)\s*:""")
+RUNS_ON_KEY_RE = re.compile(r"""^(?:"runs-on"|'runs-on'|runs-on)\s*:(.*)$""")
 
 
 def _load_yaml_module() -> Any | None:
@@ -188,6 +189,64 @@ def _format_yaml_error_safe(exc: Exception) -> str:
     if isinstance(problem, str) and problem.strip():
         return f"{type(exc).__name__}: {problem.strip()}{loc}"
     return f"{type(exc).__name__}{loc}"
+
+
+def _extract_workflow_runs_on(text: str) -> dict[str, Any]:
+    yaml_mod = _load_yaml_module()
+    out: dict[str, Any] = {}
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                if not isinstance(job, Mapping) or "runs-on" not in job:
+                    continue
+                raw = job["runs-on"]
+                if isinstance(raw, str):
+                    out[str(jid)] = raw.strip()
+                elif isinstance(raw, list):
+                    out[str(jid)] = [str(item).strip() for item in raw]
+                elif isinstance(raw, Mapping):
+                    out[str(jid)] = json.dumps(raw, sort_keys=True)
+                else:
+                    out[str(jid)] = str(raw).strip()
+        return out
+    lines = text.splitlines()
+    jobs, bounds, _, _, _ = _parse_job_steps(lines)
+    for jid, (js, je) in bounds.items():
+        hdr_end = jobs[jid][0][2] if jobs.get(jid) else je
+        idx = js + 1
+        while idx < hdr_end:
+            ln = lines[idx]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+                continue
+            cur_ind = len(ln) - len(ln.lstrip(" "))
+            if m := RUNS_ON_KEY_RE.match(stripped):
+                end, next_idx = _capture_yaml_block(lines, idx, cur_ind)
+                rhs = _strip_yaml_comment(m.group(1)).strip()
+                if rhs:
+                    if rhs.startswith("[") and rhs.endswith("]"):
+                        out[jid] = [_unquote_yaml_value(p).strip() for p in rhs[1:-1].split(",") if p.strip()]
+                    else:
+                        out[jid] = _unquote_yaml_value(rhs).strip()
+                else:
+                    children = [
+                        _strip_yaml_comment(c).strip()
+                        for c in lines[idx + 1 : end]
+                        if c.strip() and not c.strip().startswith("#")
+                    ]
+                    if children and all(c.startswith("-") for c in children):
+                        out[jid] = [_unquote_yaml_value(re.sub(r"^-\s*", "", c)).strip() for c in children]
+                    else:
+                        out[jid] = "\n".join(children)
+                idx = next_idx
+                continue
+            idx += 1
+    return out
 
 
 def _extract_workflow_working_directories(text: str) -> dict[tuple[str, ...], str]:
@@ -886,7 +945,7 @@ def _detect_standalone_pin(
                 if not cm_migration._is_standalone_pin_placeholder(cand_ref):
                     validated_ref = _validate_pin_ref(cand_ref)
                     standalone_wfs.add(wf.name)
-                    if existing_ref is not None and validated_ref != existing_ref:
+                    if existing_ref is not None and validated_ref != existing_ref and (target_pin_ref is None or not is_managed):
                         raise UpgradeError(
                             f"conflicting {STANDALONE_REF_KEY} between {wf.name} ({validated_ref!r}) and {pin_rel} ({existing_ref!r}); reconcile manually",
                             config_valid=True,
@@ -2142,6 +2201,13 @@ def run_upgrade(
             if any(gen_wds.get(k) != v for k, v in ex_wds.items()):
                 raise UpgradeError(
                     f"cannot overwrite custom working-directory override(s) in {rel_path}; review manually",
+                    config_valid=True,
+                )
+            ex_runs_on = _extract_workflow_runs_on(existing)
+            gen_runs_on = _extract_workflow_runs_on(rendered)
+            if custom_runners := sorted(jid for jid, val in ex_runs_on.items() if gen_runs_on.get(jid) != val):
+                raise UpgradeError(
+                    f"cannot overwrite custom runs-on runner selection in job(s) ({', '.join(custom_runners)}) of {rel_path}; reconcile manually",
                     config_valid=True,
                 )
             ex_extra_sa = _extract_workflow_standalone_env_map(existing)

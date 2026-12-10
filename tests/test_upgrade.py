@@ -1042,6 +1042,18 @@ class UpgradeTests(unittest.TestCase):
             sup_pin_chk, sup_pin_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((sup_pin_chk_c, sup_pin_chk["summary"]["updated"]), (0, 0))
 
+            # Explicit --pin reconciles a managed workflow vs existing pin-file ref conflict
+            # (pin file has v1.6.0, managed workflow has v1.7.0 -> --pin v1.8.0 succeeds + clean --check).
+            pin_file.write_text('CODE_MOWER_STANDALONE_REF="v1.6.0"\n', encoding="utf-8")
+            wf_a.write_text(wf_a_clean.replace("jobs:\n", 'env:\n  CODE_MOWER_STANDALONE_REF: "v1.7.0"\njobs:\n', 1), encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError):
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            rec_pin_r, rec_pin_c = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.8.0", no_actionlint=True)
+            self.assertEqual((rec_pin_c, rec_pin_r["pin_ref"]), (0, "v1.8.0"))
+            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.8.0"', pin_file.read_text(encoding="utf-8"))
+            rec_pin_chk, rec_pin_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((rec_pin_chk_c, rec_pin_chk["summary"]["updated"]), (0, 0))
+
             # Unquoted numeric YAML scalar (`CODE_MOWER_STANDALONE_REF: 12345`) is preserved
             # cleanly as `"12345"` instead of silently skipped when parsed by PyYAML.
             pin_file.unlink()
@@ -1483,7 +1495,7 @@ class UpgradeTests(unittest.TestCase):
             # Ambiguous builder infrastructure (e.g. lane-mac-runner.yml / run_mac_lane.sh without
             # dispatch metadata or lane docs) fails closed requiring explicit --builders.
             ambig_b = _make_repo(root, "ambig_builders")
-            (ambig_b / ".github/workflows/lane-mac-runner.yml").write_text("name: Mac Runner\non: workflow_dispatch\njobs:\n  run:\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n", encoding="utf-8")
+            (ambig_b / ".github/workflows/lane-mac-runner.yml").write_text("name: Mac Runner\non: workflow_dispatch\njobs:\n  run:\n    runs-on: [self-hosted, macOS, code-mower-lane]\n    steps:\n      - run: echo ok\n", encoding="utf-8")
             (ambig_b / "tools/lanes").mkdir(parents=True, exist_ok=True)
             (ambig_b / "tools/lanes/run_mac_lane.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
             with self.assertRaises(upgrade.UpgradeError) as ambig_ctx:
@@ -2032,6 +2044,19 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as wd_top_ctx:
                 upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
             self.assertIn("working-directory", str(wd_top_ctx.exception))
+
+            # Customized `runs-on` runner selections (scalar or list) fail closed both with
+            # PyYAML and under pure-stdlib fallback instead of resetting to ubuntu-latest.
+            for custom_runs_on in ("runs-on: self-hosted", "runs-on: [self-hosted, macOS]"):
+                weekly_runner = weekly_base.replace("runs-on: ubuntu-latest", custom_runs_on, 1)
+                weekly_orig.write_text(weekly_runner, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=custom_runs_on) as ro_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("runs-on", str(ro_ctx.exception))
+                with patch.dict(sys.modules, {"yaml": None}):
+                    with self.assertRaises(upgrade.UpgradeError, msg=f"{custom_runs_on}-noyaml") as ro_ny_ctx:
+                        upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                    self.assertIn("runs-on", str(ro_ny_ctx.exception))
 
             # (g) Custom step `with.token` inputs (e.g. actions/checkout with custom token) fail
             # closed both with PyYAML and under pure-stdlib fallback instead of being silently dropped.
