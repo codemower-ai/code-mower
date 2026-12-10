@@ -699,6 +699,26 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
                 acquire(REPO, 42, pr, checkout=local, base_sha=policy_base,
                         fetch_comments=lambda: [], reviewer="claude")
 
+    def test_git_commit_messages_enforces_stdout_byte_budget(self) -> None:
+        from code_mower.provider_runners.lineage import _git_commit_messages
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = pinned_repo(repo, policy())
+            git(repo, "checkout", "-qb", "iter/large-msg")
+            (repo / "work.txt").write_text("data\n", encoding="utf-8")
+            git(repo, "add", "work.txt")
+            large_msg = "Large commit\n\n" + ("x" * 200) + "\n\nCODE_MOWER_BUILDER:claude"
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", large_msg)
+            head = git(repo, "rev-parse", "HEAD")
+
+            with self.assertRaisesRegex(ContractError, "byte budget"):
+                _git_commit_messages(repo, base, head, max_bytes=64)
+            msgs = _git_commit_messages(repo, base, head, max_bytes=1024)
+            self.assertEqual(len(msgs), 1)
+            self.assertIn("CODE_MOWER_BUILDER:claude", msgs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,9 +7,12 @@ store is mandatory evidence and its read errors are never treated as absence.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import os
 from pathlib import Path
 import re
+import selectors
 import subprocess
+import time
 
 from ..audit_labeler_lib import lineage_admission, lineage_decision, lineage_snapshot, lineage_identity, lineage_authorities
 from ..builder_lineage import Authorities, ContractError, History, MAX_COMMIT_MESSAGES
@@ -36,12 +39,68 @@ def trusted_policy(checkout, base_sha, *, extra_authorities=()):
     return config, identity, authority
 
 
+MAX_COMMIT_LOG_BYTES = 8 * 1024 * 1024
+
+
 class MissingCommitObjectError(ContractError):
     """Target PR head commit object is absent from the local Git checkout."""
 
 
+def _read_bounded_git_stdout(
+    argv: list[str], *, max_bytes: int, timeout: float = 30.0
+) -> bytes | None:
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ContractError("Invalid commit history byte budget")
+    deadline = time.monotonic() + timeout
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ContractError("PR commit history unreadable from trusted checkout") from exc
+    assert proc.stdout is not None
+    chunks: list[bytes] = []
+    total = 0
+    fd = proc.stdout.fileno()
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    proc.kill()
+                    proc.wait()
+                    raise ContractError("PR commit history unreadable from trusted checkout")
+                chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    proc.kill()
+                    proc.wait()
+                    raise ContractError("Local PR commit history exceeds byte budget")
+                chunks.append(chunk)
+        returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except ContractError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise ContractError("PR commit history unreadable from trusted checkout") from exc
+    finally:
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return b"".join(chunks) if returncode == 0 else None
+
+
 def _git_commit_messages(
-    checkout, base_sha: str, head_sha: str, *, expected_count: int | None = None
+    checkout,
+    base_sha: str,
+    head_sha: str,
+    *,
+    expected_count: int | None = None,
+    max_bytes: int = MAX_COMMIT_LOG_BYTES,
 ) -> tuple[str, ...]:
     if (
         not isinstance(base_sha, str)
@@ -75,17 +134,17 @@ def _git_commit_messages(
         raise MissingCommitObjectError("PR head commit object is missing from trusted checkout")
     if base_check.returncode != 0:
         raise ContractError("PR base commit object is missing from trusted checkout")
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(checkout), "log", "-z", "--format=%B",
-             f"--max-count={MAX_COMMIT_MESSAGES + 1}", f"{base_sha}..{head_sha}"],
-            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
-        )
-        raw = proc.stdout.decode("utf-8") if proc.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
-        raise ContractError("PR commit history unreadable from trusted checkout") from exc
-    if raw is None:
+    raw_bytes = _read_bounded_git_stdout(
+        ["git", "-C", str(checkout), "log", "-z", "--format=%B",
+         f"--max-count={MAX_COMMIT_MESSAGES + 1}", f"{base_sha}..{head_sha}"],
+        max_bytes=max_bytes,
+    )
+    if raw_bytes is None:
         raise ContractError("PR commit history unreadable from trusted checkout")
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ContractError("PR commit history unreadable from trusted checkout") from exc
     parts = raw.split("\x00")[:-1] if raw.endswith("\x00") else (raw.split("\x00") if raw else [])
     if len(parts) > MAX_COMMIT_MESSAGES:
         raise ContractError("PR commit count exceeds bounded trailer inspection limit")
