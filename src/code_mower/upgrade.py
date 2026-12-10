@@ -24,7 +24,17 @@ from . import workflow_actionlint as wf_lint
 UPGRADE_REPORT_SCHEMA = "code_mower.upgradeReport.v1"
 EXIT_OK, EXIT_DRIFT, EXIT_ERROR = 0, 1, 2
 PIN_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
-SAFE_REPO_URL_RE = re.compile(r"(?:https://|git@)[A-Za-z0-9._:/@-]{1,256}")
+HTTPS_REPO_URL_RE = re.compile(
+    r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*"
+)
+SSH_REPO_URL_RE = re.compile(
+    r"ssh://(?:[A-Za-z0-9][A-Za-z0-9._-]*@)?[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*"
+)
+SCP_REPO_URL_RE = re.compile(
+    r"git@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?:[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)+"
+)
+STANDALONE_REPO_URL_PLACEHOLDER = "https://github.com/OWNER/code-mower.git"
+JOB_KEY_RE = re.compile(r"^(\s+)(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_][A-Za-z0-9_.-]*))\s*:\s*(?:#.*)?$")
 STANDALONE_REPO_URL_KEY = "CODE_MOWER_STANDALONE_REPO_URL"
 STANDALONE_REF_KEY = cm_migration.STANDALONE_PIN_REF_KEY
 APP_TOKEN_MARKERS = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
@@ -150,14 +160,64 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
     return tuple(dict.fromkeys(detected))
 
 
+def _validate_standalone_repo_url(raw_url: str) -> str:
+    if (
+        not raw_url
+        or len(raw_url) > 256
+        or raw_url != raw_url.strip()
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw_url)
+        or ".." in raw_url
+        or not (
+            HTTPS_REPO_URL_RE.fullmatch(raw_url)
+            or SSH_REPO_URL_RE.fullmatch(raw_url)
+            or SCP_REPO_URL_RE.fullmatch(raw_url)
+        )
+    ):
+        raise UpgradeError(f"unsupported or invalid {STANDALONE_REPO_URL_KEY}: {raw_url!r}", config_valid=True)
+    path_part = raw_url.split("://", 1)[1].split("/", 1)[1] if "://" in raw_url else raw_url.split(":", 1)[1]
+    if any(seg in {"", ".", ".."} for seg in path_part.split("/")):
+        raise UpgradeError(f"unsupported or invalid {STANDALONE_REPO_URL_KEY}: {raw_url!r}", config_valid=True)
+    return raw_url
+
+
+def _parse_standalone_repo_url(pin_text: str) -> str | None:
+    found: str | None = None
+    for line in pin_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, raw_val = stripped.partition("=")
+        if not sep or key.strip() != STANDALONE_REPO_URL_KEY:
+            continue
+        raw_val = raw_val.strip()
+        if raw_val.startswith('"'):
+            m = re.fullmatch(r'"([^"]*)"(?:\s*(?:#.*)?)?', raw_val)
+            if not m:
+                raise UpgradeError(f"malformed {STANDALONE_REPO_URL_KEY} quoting in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+            val = m.group(1)
+        elif raw_val.startswith("'"):
+            m = re.fullmatch(r"'([^']*)'(?:\s*(?:#.*)?)?", raw_val)
+            if not m:
+                raise UpgradeError(f"malformed {STANDALONE_REPO_URL_KEY} quoting in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+            val = m.group(1)
+        else:
+            val = re.sub(r"\s+#.*$", "", raw_val).strip()
+        if not val or val == STANDALONE_REPO_URL_PLACEHOLDER:
+            continue
+        validated = _validate_standalone_repo_url(val)
+        if found is not None and found != validated:
+            raise UpgradeError(f"conflicting {STANDALONE_REPO_URL_KEY} entries in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        found = validated
+    return found
+
+
 def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | None, str | None, bool]:
     existing_url, existing_ref = None, ""
     pin_rel = cm_migration.STANDALONE_PIN_RELATIVE_PATH
     pin_path = _validate_managed_path(repo_root, pin_rel)
     if pin_path.is_file():
         pin_text = _read_utf8(pin_path, pin_rel)
-        if (m := re.search(rf"^\s*{STANDALONE_REPO_URL_KEY}\s*=\s*['\"]?([^'\"\n#]+)", pin_text, re.M)) and "/OWNER/" not in m.group(1) and SAFE_REPO_URL_RE.fullmatch(m.group(1).strip()):
-            existing_url = m.group(1).strip()
+        existing_url = _parse_standalone_repo_url(pin_text)
         existing_ref = cm_migration._parse_standalone_pin_ref(pin_text)
     if pin_arg is not None:
         return _validate_pin_ref(pin_arg), existing_url, bool(existing_url)
@@ -171,29 +231,86 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
     return None, existing_url, bool(existing_url)
 
 
-def _step_blocks(lines: Sequence[str]) -> list[tuple[int, int, int, int]]:
-    """Return (steps_indent, step_indent, start, end) strictly for items under `steps:`."""
-    spans: list[tuple[int, int, int, int]] = []
-    idx, in_steps, steps_ind = 0, False, -1
+def _parse_job_steps(
+    lines: Sequence[str],
+) -> tuple[dict[str, list[tuple[int, int, int, int]]], dict[str, tuple[int, int]], set[str], int]:
+    """Parse jobs under `jobs:` into per-job step spans, job bounds, ambiguous job IDs, and `jobs:` count."""
+    job_steps: dict[str, list[tuple[int, int, int, int]]] = {}
+    job_bounds: dict[str, tuple[int, int]] = {}
+    ambiguous: set[str] = set()
+    seen_steps: set[str] = set()
+    idx, jobs_count = 0, 0
+    in_jobs, jobs_ind, job_key_ind = False, -1, -1
+    cur_job: str | None = None
+    cur_job_start, job_child_ind = -1, -1
+    in_steps, steps_ind = False, -1
+
+    def _close_job(end_idx: int) -> None:
+        nonlocal cur_job, cur_job_start, job_child_ind, in_steps, steps_ind
+        if cur_job is not None and cur_job not in job_bounds:
+            job_bounds[cur_job] = (cur_job_start, end_idx)
+        cur_job, cur_job_start, job_child_ind, in_steps, steps_ind = None, -1, -1, False, -1
+
     while idx < len(lines):
-        ln, stripped = lines[idx], lines[idx].strip()
+        ln = lines[idx]
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
         cur_ind = len(ln) - len(ln.lstrip(" "))
-        if stripped == "steps:":
+        if not in_jobs:
+            if cur_ind == 0 and re.match(r"^jobs\s*:\s*(?:#.*)?$", stripped):
+                in_jobs, jobs_ind, job_key_ind = True, 0, -1
+                jobs_count += 1
+            idx += 1
+            continue
+        if cur_ind <= jobs_ind:
+            _close_job(idx)
+            in_jobs = False
+            if cur_ind == 0 and re.match(r"^jobs\s*:\s*(?:#.*)?$", stripped):
+                in_jobs, jobs_ind, job_key_ind = True, 0, -1
+                jobs_count += 1
+            idx += 1
+            continue
+        if in_steps and (cur_ind < steps_ind or (cur_ind == steps_ind and not re.match(r"^-\s+", stripped))):
+            in_steps = False
+        if job_key_ind < 0:
+            job_key_ind = cur_ind
+        if cur_ind == job_key_ind:
+            _close_job(idx)
+            if m := JOB_KEY_RE.match(ln):
+                job_id = m.group(2) or m.group(3) or m.group(4)
+                if job_id in job_steps:
+                    ambiguous.add(job_id)
+                else:
+                    job_steps[job_id] = []
+                cur_job, cur_job_start = job_id, idx
+            idx += 1
+            continue
+        if cur_job is None or cur_ind < job_key_ind:
+            idx += 1
+            continue
+        if job_child_ind < 0:
+            job_child_ind = cur_ind
+        if cur_ind == job_child_ind and re.match(r"^steps\s*:\s*(?:#.*)?$", stripped):
+            if cur_job in seen_steps:
+                ambiguous.add(cur_job)
+            seen_steps.add(cur_job)
             in_steps, steps_ind, idx = True, cur_ind, idx + 1
             continue
-        if in_steps and stripped and cur_ind <= steps_ind:
-            in_steps = False
-        if not (in_steps and (m := re.match(r"^(\s+)-\s+", ln))):
-            idx += 1
+        if in_steps and (m := re.match(r"^(\s+)-\s+", ln)):
+            ind, start, idx = len(m.group(1)), idx, idx + 1
+            while idx < len(lines) and (not lines[idx].strip() or len(lines[idx]) - len(lines[idx].lstrip(" ")) > ind):
+                idx += 1
+            end = idx
+            while end > start + 1 and not lines[end - 1].strip():
+                end -= 1
+            job_steps[cur_job].append((steps_ind, ind, start, end))
             continue
-        ind, start, idx = len(m.group(1)), idx, idx + 1
-        while idx < len(lines) and (not lines[idx].strip() or len(lines[idx]) - len(lines[idx].lstrip(" ")) > ind):
-            idx += 1
-        end = idx
-        while end > start + 1 and not lines[end - 1].strip():
-            end -= 1
-        spans.append((steps_ind, ind, start, end))
-    return spans
+        idx += 1
+
+    _close_job(len(lines))
+    return job_steps, job_bounds, ambiguous, jobs_count
 
 
 def _with_span(lines: Sequence[str]) -> tuple[int, int, int]:
@@ -219,59 +336,87 @@ def _step_id(lines: Sequence[str]) -> str:
     return m.group(1) if m else ""
 
 
+def _is_app_token_step(lines: Sequence[str]) -> bool:
+    text = "\n".join(lines)
+    return _step_id(lines) == "app-token-check" or any(m in text for m in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION))
+
+
 def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str) -> tuple[str, bool]:
     if APP_TOKEN_ACTION not in existing and not any(m in existing for m in APP_TOKEN_MARKERS):
         return generated, False
     ex_lines = existing.splitlines()
-    blocks = [(ind, ex_lines[s:e]) for _, ind, s, e in _step_blocks(ex_lines) if _step_id(ex_lines[s:e]) == "app-token-check" or any(m in "\n".join(ex_lines[s:e]) for m in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION))]
-    if not blocks:
-        raise UpgradeError(f"cannot cleanly preserve custom GitHub App token config in {rel_path}; review manually", config_valid=True)
     gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
-    if APP_TOKEN_ACTION in generated or any(m in generated for m in APP_TOKEN_MARKERS):
-        ex_apps = [(ind, b) for ind, b in blocks if APP_TOKEN_ACTION in "\n".join(b)]
-        gen_apps = [(ind, s, e) for _, ind, s, e in _step_blocks(gen_lines) if APP_TOKEN_ACTION in "\n".join(gen_lines[s:e])]
-        if not ex_apps or not gen_apps or len(ex_apps) != len(gen_apps):
-            raise UpgradeError(f"cannot cleanly preserve GitHub App token step boundaries in {rel_path}; review manually", config_valid=True)
-        ex_checks = [(ind, b) for ind, b in blocks if APP_TOKEN_ACTION not in "\n".join(b)]
-        gen_checks = [(ind, s, e) for _, ind, s, e in _step_blocks(gen_lines) if APP_TOKEN_ACTION not in "\n".join(gen_lines[s:e]) and any(m in "\n".join(gen_lines[s:e]) for m in APP_TOKEN_MARKERS)]
-        replacements: list[tuple[int, int, list[str]]] = []
-        for (ex_ind, ex_blk), (gen_ind, s, e) in zip(ex_apps, gen_apps, strict=True):
-            gen_blk = gen_lines[s:e]
-            ex_w, ex_end, _ = _with_span(ex_blk)
-            if ex_w < 0 or ex_w + 1 >= ex_end or _step_id(ex_blk) != _step_id(gen_blk):
+    ex_jobs, _, ex_ambiguous, ex_jobs_count = _parse_job_steps(ex_lines)
+    gen_jobs, gen_bounds, gen_ambiguous, gen_jobs_count = _parse_job_steps(gen_lines)
+    ex_token_jobs: dict[str, list[tuple[int, list[str]]]] = {}
+    for job_id, spans in ex_jobs.items():
+        if matched := [(ind, ex_lines[s:e]) for _, ind, s, e in spans if _is_app_token_step(ex_lines[s:e])]:
+            ex_token_jobs[job_id] = matched
+    if ex_jobs_count != 1 or gen_jobs_count != 1 or not ex_token_jobs:
+        raise UpgradeError(f"cannot cleanly preserve custom GitHub App token config in {rel_path}; review manually", config_valid=True)
+
+    for job_id in ex_token_jobs:
+        if job_id in ex_ambiguous or job_id in gen_ambiguous or job_id not in gen_jobs:
+            raise UpgradeError(f"cannot cleanly preserve custom GitHub App token step for job {job_id!r} in {rel_path} (missing or ambiguous target job); review manually", config_valid=True)
+        if not gen_jobs[job_id]:
+            raise UpgradeError(f"cannot cleanly preserve custom GitHub App token step for job {job_id!r} in {rel_path} (no target steps block); review manually", config_valid=True)
+
+    for job_id in sorted(ex_token_jobs, key=lambda j: gen_bounds[j][0], reverse=True):
+        blocks = ex_token_jobs[job_id]
+        gen_spans = gen_jobs[job_id]
+        job_start, job_end = gen_bounds[job_id]
+        gen_job_text = "\n".join(gen_lines[job_start:job_end])
+        if APP_TOKEN_ACTION in gen_job_text or any(m in gen_job_text for m in APP_TOKEN_MARKERS):
+            ex_apps = [(ind, b) for ind, b in blocks if APP_TOKEN_ACTION in "\n".join(b)]
+            gen_apps = [(ind, s, e) for _, ind, s, e in gen_spans if APP_TOKEN_ACTION in "\n".join(gen_lines[s:e])]
+            if not ex_apps or not gen_apps or len(ex_apps) != len(gen_apps):
                 raise UpgradeError(f"cannot cleanly preserve GitHub App token step boundaries in {rel_path}; review manually", config_valid=True)
-            gen_uses = next((ln.strip() for ln in gen_blk if APP_TOKEN_ACTION in ln), "")
-            preserved_blk = _reindent(ex_blk, gen_ind - ex_ind)
-            if gen_uses:
-                preserved_blk = [
-                    (ln[: len(ln) - len(ln.lstrip(" "))] + gen_uses if APP_TOKEN_ACTION in ln else ln)
-                    for ln in preserved_blk
-                ]
-            replacements.append((s, e, preserved_blk))
-        if len(ex_checks) == len(gen_checks):
-            for (ex_ind, ex_blk), (gen_ind, s, e) in zip(ex_checks, gen_checks, strict=True):
-                replacements.append((s, e, _reindent(ex_blk, gen_ind - ex_ind)))
-        elif ex_checks:
-            raise UpgradeError(f"cannot cleanly preserve GitHub App token check step in {rel_path}; review manually", config_valid=True)
-        for s, e, new_blk in sorted(replacements, key=lambda item: item[0], reverse=True):
-            gen_lines[s:e] = new_blk
-        return "\n".join(gen_lines) + nl, True
-    if not (spans := _step_blocks(gen_lines)):
-        raise UpgradeError(f"cannot cleanly preserve GitHub App token step in {rel_path} (no target steps block); review manually", config_valid=True)
-    steps_ind, t_ind, first_s, first_e = spans[0]
-    ins = first_e + 1 if "actions/checkout" in "\n".join(gen_lines[first_s:first_e]) else first_s
-    injected, app_id = [], ""
-    for s_ind, blk in blocks:
-        if APP_TOKEN_ACTION in "\n".join(blk) and (found := _step_id(blk)):
-            app_id = found
-        injected.extend(_reindent(blk, t_ind - s_ind))
-        injected.append("")
-    merged = gen_lines[:ins] + injected + gen_lines[ins:]
-    job_end = next((i for i in range(ins + len(injected), len(merged)) if merged[i].strip() and (len(merged[i]) - len(merged[i].lstrip(" "))) < steps_ind), len(merged))
-    if app_id:
-        for i in range(ins + len(injected), job_end):
-            merged[i] = re.sub(r"(GH_TOKEN|GITHUB_TOKEN):\s*\$\{\{\s*github\.token\s*\}\}", rf"\1: ${{{{ steps.{app_id}.outputs.token || github.token }}}}", merged[i])
-    return "\n".join(merged) + nl, True
+            ex_checks = [(ind, b) for ind, b in blocks if APP_TOKEN_ACTION not in "\n".join(b)]
+            gen_checks = [(ind, s, e) for _, ind, s, e in gen_spans if APP_TOKEN_ACTION not in "\n".join(gen_lines[s:e]) and _is_app_token_step(gen_lines[s:e])]
+            replacements: list[tuple[int, int, list[str]]] = []
+            for (ex_ind, ex_blk), (gen_ind, s, e) in zip(ex_apps, gen_apps, strict=True):
+                gen_blk = gen_lines[s:e]
+                ex_w, ex_end, _ = _with_span(ex_blk)
+                if ex_w < 0 or ex_w + 1 >= ex_end or _step_id(ex_blk) != _step_id(gen_blk):
+                    raise UpgradeError(f"cannot cleanly preserve GitHub App token step boundaries in {rel_path}; review manually", config_valid=True)
+                gen_uses = next((ln.strip() for ln in gen_blk if APP_TOKEN_ACTION in ln), "")
+                preserved_blk = _reindent(ex_blk, gen_ind - ex_ind)
+                if gen_uses:
+                    preserved_blk = [
+                        (ln[: len(ln) - len(ln.lstrip(" "))] + gen_uses if APP_TOKEN_ACTION in ln else ln)
+                        for ln in preserved_blk
+                    ]
+                replacements.append((s, e, preserved_blk))
+            if len(ex_checks) == len(gen_checks):
+                for (ex_ind, ex_blk), (gen_ind, s, e) in zip(ex_checks, gen_checks, strict=True):
+                    replacements.append((s, e, _reindent(ex_blk, gen_ind - ex_ind)))
+            elif ex_checks:
+                raise UpgradeError(f"cannot cleanly preserve GitHub App token check step in {rel_path}; review manually", config_valid=True)
+            for s, e, new_blk in sorted(replacements, key=lambda item: item[0], reverse=True):
+                gen_lines[s:e] = new_blk
+            continue
+
+        _, t_ind, first_s, first_e = gen_spans[0]
+        after_checkout = "actions/checkout" in "\n".join(gen_lines[first_s:first_e])
+        ins = first_e if after_checkout else first_s
+        injected: list[str] = []
+        app_id = ""
+        for idx_b, (s_ind, blk) in enumerate(blocks):
+            if APP_TOKEN_ACTION in "\n".join(blk) and (found := _step_id(blk)):
+                app_id = found
+            if after_checkout and idx_b == 0 and ins < len(gen_lines) and not gen_lines[ins].strip():
+                injected.append("")
+            elif idx_b > 0:
+                injected.append("")
+            injected.extend(_reindent(blk, t_ind - s_ind))
+        if not after_checkout:
+            injected.append("")
+        gen_lines[ins:ins] = injected
+        steps_end = gen_spans[-1][3] + len(injected)
+        if app_id:
+            for i in range(ins + len(injected), steps_end):
+                gen_lines[i] = re.sub(r"(GH_TOKEN|GITHUB_TOKEN):\s*\$\{\{\s*github\.token\s*\}\}", rf"\1: ${{{{ steps.{app_id}.outputs.token || github.token }}}}", gen_lines[i])
+    return "\n".join(gen_lines) + nl, True
 
 
 def _is_wrapper_path(rel_path: str, entry: Mapping[str, Any]) -> bool:

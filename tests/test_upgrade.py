@@ -177,6 +177,109 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError):
                 upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
 
+    def test_app_token_job_identity_matching_and_no_blank_line_after_checkout(self) -> None:
+        token_step = (
+            "      - id: app-token\n"
+            "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+            "        with:\n"
+            "          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n"
+            "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+        )
+        # (a) 2-job workflow where Job 2 (not Job 1) has the custom App token step,
+        # AND generated checkout is immediately followed by the next step with NO blank line.
+        gen_wf = (
+            "name: Multi\n"
+            "on: push\n"
+            "jobs:\n"
+            "  one:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - name: First\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ github.token }}\n"
+            "        run: echo one\n"
+            "  two:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - name: Second\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ github.token }}\n"
+            "        run: echo two\n"
+        )
+        ex_job2 = gen_wf.replace("      - name: Second\n", token_step + "      - name: Second\n", 1)
+        merged, ok = upgrade._preserve_github_app_token_step(ex_job2, gen_wf, ".github/workflows/multi.yml")
+        self.assertTrue(ok)
+        parsed = yaml.safe_load(merged)
+        self.assertEqual([s.get("name") or s.get("uses") for s in parsed["jobs"]["one"]["steps"]], ["actions/checkout@v4", "First"])
+        self.assertEqual(parsed["jobs"]["one"]["steps"][1]["env"]["GH_TOKEN"], "${{ github.token }}")
+        self.assertEqual([s.get("id") or s.get("name") or s.get("uses") for s in parsed["jobs"]["two"]["steps"]], ["actions/checkout@v4", "app-token", "Second"])
+        self.assertEqual(parsed["jobs"]["two"]["steps"][2]["run"], "echo two")
+        self.assertEqual(parsed["jobs"]["two"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
+        # Re-running preservation on already-merged output is idempotent.
+        merged_again, ok_again = upgrade._preserve_github_app_token_step(merged, gen_wf, ".github/workflows/multi.yml")
+        self.assertTrue(ok_again)
+        self.assertEqual(merged_again, merged)
+
+        # (b) Custom App token in an unmatched job fails closed rather than relocating credentials.
+        ex_unmatched = (
+            "name: Multi\n"
+            "on: push\n"
+            "jobs:\n"
+            "  legacy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            + token_step
+            + "      - run: echo legacy\n"
+        )
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(ex_unmatched, gen_wf, ".github/workflows/multi.yml")
+
+        # (c) Ambiguous duplicate job ID in target fails closed.
+        gen_dup = gen_wf + (
+            "  two:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: echo dup\n"
+        )
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(ex_job2, gen_dup, ".github/workflows/multi.yml")
+
+    def test_standalone_repo_url_ssh_and_scp_preserved_and_invalid_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp))
+            pin_file = repo / "tools/code_mower_standalone_pin.env"
+            for safe_url in (
+                "ssh://git@github.com/example/code-mower.git",
+                "git@github.com:example/code-mower.git",
+            ):
+                pin_file.write_text(
+                    f'CODE_MOWER_STANDALONE_REPO_URL="{safe_url}"\n'
+                    'CODE_MOWER_STANDALONE_REF="v1.7.0"\n',
+                    encoding="utf-8",
+                )
+                r1, c1 = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertEqual((c1, r1["pin_ref"]), (0, "v1.7.0"))
+                self.assertIn("standalone_pin", r1["preserved_customizations"])
+                self.assertIn(f'CODE_MOWER_STANDALONE_REPO_URL="{safe_url}"', pin_file.read_text(encoding="utf-8"))
+                r2, c2 = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertEqual((c2, r2["summary"]["updated"]), (0, 0))
+
+            for bad_line in (
+                'CODE_MOWER_STANDALONE_REPO_URL="http://github.com/example/code-mower.git"',
+                'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git; rm -rf /"',
+                'CODE_MOWER_STANDALONE_REPO_URL="ssh://-oProxyCommand=evil/org/repo.git"',
+                'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git$(id)"',
+                'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git',
+                'CODE_MOWER_STANDALONE_REPO_URL="file:///tmp/local-code-mower"',
+            ):
+                bad_content = f'{bad_line}\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n'
+                pin_file.write_text(bad_content, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=bad_line):
+                    upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertEqual(pin_file.read_text(encoding="utf-8"), bad_content)
+
     def test_profile_resolution_builders_precedence_and_placeholder_rejection(self) -> None:
         base_cfg = config.load_config(EXAMPLE_CONFIG)
         with tempfile.TemporaryDirectory() as tmp:
