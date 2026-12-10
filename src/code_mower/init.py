@@ -2805,6 +2805,11 @@ def render_init_plan(
 ) -> RenderedPlan:
     if use_github_app_token and reusable_gate_ref is None:
         raise ConfigError("--use-github-app-token requires --reusable-gate-ref")
+    if reusable_gate_ref is not None:
+        try:
+            code_mower_agent_rules.validate_reusable_ref(reusable_gate_ref)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
     if not builders:
         owner = config.get("owner_surface")
         if isinstance(owner, Mapping) and "lane_runner_builders" in owner:
@@ -3179,6 +3184,11 @@ def render_init_plan(
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
 
+    if reusable_gate_ref is not None and not merge_authority_lanes:
+        raise ConfigError(
+            f"--reusable-gate-ref requires a profile with at least one merge-authority lane; profile {profile.profile_id!r} has none"
+        )
+
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:
         workflow_targets.add(GATE_WORKFLOW_PATH)
         workflows.append(
@@ -3201,6 +3211,8 @@ def render_init_plan(
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
+            if use_github_app_token:
+                required_secrets.update(("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"))
             gate_entry: dict[str, Any] = {
                 "path": GATE_WORKFLOW_PATH, "source": "thin-reusable-gate-caller",
                 "reusable_ref": reusable_gate_ref, "use_github_app_token": use_github_app_token, "rendered_text": thin_text,

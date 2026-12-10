@@ -105,10 +105,15 @@ class AgentRulesTests(unittest.TestCase):
         plan = code_mower_init.render_init_plan(
             cfg, profile_id="deep_review", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0", use_github_app_token=True
         )
+        self.assertIn("CODE_MOWER_APP_ID", plan.data["required_secrets"])
+        self.assertIn("CODE_MOWER_APP_PRIVATE_KEY", plan.data["required_secrets"])
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             result = code_mower_init.apply_init_plan(plan, out, source_root=ROOT)
             self.assertNotIn(str(out / agent_rules.AGENT_RULES_PATH), result["placeholder_files"])
+            req_secrets_txt = (out / "required-secrets.txt").read_text(encoding="utf-8")
+            self.assertIn("CODE_MOWER_APP_ID", req_secrets_txt)
+            self.assertIn("CODE_MOWER_APP_PRIVATE_KEY", req_secrets_txt)
             self.assertEqual((out / agent_rules.AGENT_RULES_PATH).read_text(encoding="utf-8"), agent_rules.render_agent_rules_markdown())
             self.assertEqual(
                 (out / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"),
@@ -122,6 +127,7 @@ class AgentRulesTests(unittest.TestCase):
             plan_3lane = code_mower_init.render_init_plan(
                 cfg_3lane, profile_id="deep_review", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0"
             )
+            self.assertNotIn("CODE_MOWER_APP_ID", plan_3lane.data["required_secrets"])
             gate_3lane = next(e for e in plan_3lane.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertIn("toJSON(vars.GREPTILE_BOT_AUTHORS || '')", gate_3lane["rendered_text"])
             # CLI regression: --reusable-gate-ref value must not be mistaken for a positional config path
@@ -145,6 +151,9 @@ class AgentRulesTests(unittest.TestCase):
             code_mower_init.render_init_plan(cfg, package_mode=True, repo_root=ROOT, reusable_gate_ref="main")
         with self.assertRaises(ConfigError):
             code_mower_init.render_init_plan(cfg, package_mode=True, repo_root=ROOT, use_github_app_token=True)
+        for info_ref in ("main", "v1.8.0"):
+            with self.subTest(info_ref=info_ref), self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg, profile_id="privacy", package_mode=True, repo_root=ROOT, reusable_gate_ref=info_ref)
 
     def test_reusable_gate_workflow_schema_actionlint_and_runtime_behaviors(self) -> None:
         text = REUSABLE_WORKFLOW_PATH.read_text(encoding="utf-8")
