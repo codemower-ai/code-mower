@@ -1002,6 +1002,23 @@ class UpgradeTests(unittest.TestCase):
                         upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             wf_a.write_text(wf_a_clean, encoding="utf-8")
 
+            # Additional workflow-local standalone settings (CODE_MOWER_STANDALONE_VENV,
+            # CODE_MOWER_BOOTSTRAP_PYTHON, etc.) in managed workflows fail closed both with
+            # PyYAML and under pure-stdlib fallback.
+            for extra_key, extra_val in (
+                ("CODE_MOWER_STANDALONE_VENV", "/opt/custom-venv"),
+                ("CODE_MOWER_BOOTSTRAP_PYTHON", "/opt/py312/bin/python3"),
+            ):
+                wf_a_extra = wf_a_clean.replace("jobs:\n", f'env:\n  {extra_key}: "{extra_val}"\njobs:\n', 1)
+                wf_a.write_text(wf_a_extra, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=extra_key) as ex_sa_ctx:
+                    upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn(extra_key, str(ex_sa_ctx.exception))
+                with patch.dict(sys.modules, {"yaml": None}):
+                    with self.assertRaises(upgrade.UpgradeError, msg=f"{extra_key}-noyaml"):
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            wf_a.write_text(wf_a_clean, encoding="utf-8")
+
             # Shell `export KEY=value` syntax and non-STANDALONE_* settings (e.g.
             # CODE_MOWER_BOOTSTRAP_PYTHON) in tools/code_mower_standalone_pin.env emit plain
             # `KEY="value"` assignments PLUS separate `export KEY` lines; arbitrary shell statements
@@ -1725,6 +1742,28 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(len(lit_ovs), 2)
             self.assertTrue(all(o["preserved"] == "[REDACTED_LITERAL]" for o in lit_ovs))
             self.assertIn("[REDACTED_LITERAL]", lit_text)
+
+            # WorkflowLintError diagnostics containing literal tokens or token prefixes are
+            # redacted in both text and JSON error output.
+            fake_prefixed = "ghp" + "_ExampleSyntheticTokenValue99999"
+            lint_exc = workflow_actionlint.WorkflowLintError(
+                f".github/workflows/needs-owner-notify.yml:35: error\n"
+                f"          GH_TOKEN: {lit_secret}\n"
+                f"          DISPATCH_TOKEN: {fake_prefixed}\n"
+            )
+            with patch.object(workflow_actionlint, "run_actionlint_on_workflows", side_effect=lint_exc):
+                with self.assertRaises(upgrade.UpgradeError) as lint_red_ctx:
+                    upgrade.run_upgrade(repo=lit_repo, profile="recommended", check=True)
+            redacted_msg = str(lint_red_ctx.exception)
+            self.assertNotIn(lit_secret, redacted_msg)
+            self.assertNotIn(fake_prefixed, redacted_msg)
+            self.assertIn("[REDACTED_LITERAL]", redacted_msg)
+            lint_json_buf = io.StringIO()
+            with patch.object(workflow_actionlint, "run_actionlint_on_workflows", side_effect=lint_exc), redirect_stdout(lint_json_buf):
+                self.assertEqual(cli.main(["upgrade", "--repo", str(lit_repo), "--profile", "recommended", "--check", "--json"]), 2)
+            self.assertNotIn(lit_secret, lint_json_buf.getvalue())
+            self.assertNotIn(fake_prefixed, lint_json_buf.getvalue())
+            self.assertIn("[REDACTED_LITERAL]", lint_json_buf.getvalue())
 
             # (c) Partial-apply failure names all already-updated paths in UpgradeError.
             part_repo = _make_repo(root, "partial")

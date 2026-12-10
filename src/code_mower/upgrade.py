@@ -88,6 +88,9 @@ WORKFLOW_INVOKED_ROOT_SCRIPT_RE = re.compile(
 )
 GHA_SECRET_REF_RE = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b")
 GHA_VAR_REF_RE = re.compile(r"\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b")
+KNOWN_TOKEN_PREFIX_RE = re.compile(r"\b(?:github_pat|gh[pousr])_[A-Za-z0-9_]+\b")
+EXTRA_WORKFLOW_STANDALONE_KEY_RE = re.compile(r"^(?:CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)$")
+HANDLED_STANDALONE_ENV_KEYS = frozenset({STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY, "CODE_MOWER_STANDALONE_SOURCE_DIR"})
 
 
 def _load_yaml_module() -> Any | None:
@@ -166,6 +169,85 @@ def _extract_workflow_env_json(text: str, env_key: str) -> tuple[bool, Any]:
             except json.JSONDecodeError:
                 return True, None
     return False, None
+
+
+def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
+    yaml_mod = _load_yaml_module()
+    found: dict[str, set[str]] = {}
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping):
+            env_maps: list[Mapping[str, Any]] = []
+            if isinstance(wf.get("env"), Mapping):
+                env_maps.append(wf["env"])
+            if isinstance(wf.get("jobs"), Mapping):
+                for job in wf["jobs"].values():
+                    if isinstance(job, Mapping):
+                        if isinstance(job.get("env"), Mapping):
+                            env_maps.append(job["env"])
+                        if isinstance(job.get("steps"), list):
+                            env_maps.extend(
+                                st["env"]
+                                for st in job["steps"]
+                                if isinstance(st, Mapping) and isinstance(st.get("env"), Mapping)
+                            )
+            for env_map in env_maps:
+                for raw_k, raw_v in env_map.items():
+                    k = str(raw_k)
+                    if k in HANDLED_STANDALONE_ENV_KEYS or not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
+                        continue
+                    v = "" if raw_v is None else str(raw_v).strip()
+                    if v:
+                        found.setdefault(k, set()).add(v)
+        return found
+    entry_re = re.compile(r"""^\s+(?:"([^"]+)"|'([^']+)'|([A-Z_][A-Z0-9_]*))\s*:\s*(.+)$""")
+    in_env, env_ind = False, -1
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cur_ind = len(line) - len(line.lstrip(" "))
+        if in_env and cur_ind <= env_ind:
+            in_env = False
+        if re.match(r"""^(?:-\s+)?(?:env|"env"|'env')\s*:\s*(?:#.*)?$""", stripped):
+            in_env, env_ind = True, cur_ind
+            continue
+        if in_env and (m := entry_re.match(line)):
+            k = m.group(1) or m.group(2) or m.group(3)
+            if k in HANDLED_STANDALONE_ENV_KEYS or not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
+                continue
+            v = _unquote_yaml_value(m.group(4)).strip()
+            if v:
+                found.setdefault(k, set()).add(v)
+    return found
+
+
+def _sanitize_lint_error_message(msg: str, workflows: Sequence[tuple[str, str]]) -> str:
+    literals: set[str] = set()
+    for _, wf_text in workflows:
+        for _, raw_val in _iter_token_bindings(wf_text):
+            if _sanitize_token_binding_for_report(raw_val) == "[REDACTED_LITERAL]":
+                unq = _unquote_yaml_value(raw_val).strip()
+                if unq:
+                    literals.add(unq)
+                if raw_val:
+                    literals.add(raw_val)
+    out = msg
+    for lit in sorted(literals, key=len, reverse=True):
+        out = out.replace(lit, "[REDACTED_LITERAL]")
+
+    def _redact_bind(m: re.Match[str]) -> str:
+        val = m.group(4).strip()
+        if _sanitize_token_binding_for_report(val) == "[REDACTED_LITERAL]":
+            prefix = m.group(0)[: m.start(4) - m.start(0)]
+            return f"{prefix}[REDACTED_LITERAL]"
+        return m.group(0)
+
+    out = ALL_TOKEN_BIND_RE.sub(_redact_bind, out)
+    return KNOWN_TOKEN_PREFIX_RE.sub("[REDACTED_LITERAL]", out)
 
 
 def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expressions: bool = False) -> list[str]:
@@ -1903,6 +1985,16 @@ def run_upgrade(
                     f"cannot overwrite repository-specific workflow support path(s) ({', '.join(custom_support_paths)}) in {rel_path}; review manually",
                     config_valid=True,
                 )
+            ex_extra_sa = _extract_workflow_standalone_env_map(existing)
+            gen_extra_sa = _extract_workflow_standalone_env_map(rendered)
+            custom_sa_keys = sorted(
+                k for k, vals in ex_extra_sa.items() if vals - gen_extra_sa.get(k, set())
+            )
+            if custom_sa_keys:
+                raise UpgradeError(
+                    f"cannot preserve workflow-local standalone setting(s) ({', '.join(custom_sa_keys)}) in {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
         if _is_github_workflow_path(rel_path):
             workflows.append((rel_path, rendered))
         file_extra: dict[str, Any] = {}
@@ -2010,7 +2102,11 @@ def run_upgrade(
             except wf_lint.WorkflowLintUnavailable:
                 lint_status = "skipped_not_installed"
             except wf_lint.WorkflowLintError as exc:
-                raise UpgradeError(str(exc), config_valid=True, actionlint="failed") from exc
+                raise UpgradeError(
+                    _sanitize_lint_error_message(str(exc), workflows),
+                    config_valid=True,
+                    actionlint="failed",
+                ) from exc
     if mode == "apply":
         applied_paths: list[str] = []
         try:
