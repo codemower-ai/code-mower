@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit
+from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, policy_profiles as code_mower_policy_profiles
 from code_mower.review_authority import AuthorityRequest as ReviewAuthorityRequest
 
 if __package__ in {None, "", "tools"}:
@@ -265,6 +265,8 @@ class ClaudeAuditConfig:
     max_plan_context_file_bytes: int = code_mower_plan_context.DEFAULT_MAX_FILE_BYTES
     include_decision_context: bool = True
     include_delta_context: bool = False
+    policy_profile: Optional[str] = None
+    path_profile_rules: Dict[str, str] = field(default_factory=dict)
     decision_authorities: Tuple[str, ...] = ()
     merge_authority: bool = True
     # When set, `merge_authority` above is only the fail-closed value used until
@@ -287,10 +289,13 @@ class ClaudeVerdict:
     mismatch_note: str = ""
     summary: str = ""
     findings: Tuple[Dict[str, Any], ...] = field(default_factory=tuple)
+    policy_profile: Optional[str] = None
 
     @property
     def blocker_count(self) -> int:
-        return self.p0_count + self.p1_count + self.p2_count
+        return code_mower_policy_profiles.blocker_count_for_severities(
+            self.p0_count, self.p1_count, self.p2_count, self.p3_count, policy_profile=self.policy_profile
+        )
 
 
 @dataclass
@@ -325,6 +330,11 @@ class DiffContext:
     # constructions keep working; an empty value means "not recorded", not
     # "the working tree".
     fetched_base_ref: str = ""
+    changed_files_decodable: bool = True
+
+    @property
+    def policy_changed_files(self) -> Optional[Tuple[str, ...]]:
+        return self.changed_files if self.changed_files_decodable else None
 
     def __iter__(self):
         """Preserve the historical `(stat, diff, truncated)` unpacking API."""
@@ -410,7 +420,10 @@ def _render_structured_prose(
     return "\n".join(lines)
 
 
-def parse_structured_claude_verdict(data: Any) -> ClaudeVerdict:
+def parse_structured_claude_verdict(
+    data: Any, *, policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None
+) -> ClaudeVerdict:
+    active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     top_keys = {"schema", "verdict", "summary", "findings"}
     finding_keys = {"severity", "title", "file", "line", "detail"}
 
@@ -485,17 +498,12 @@ def parse_structured_claude_verdict(data: Any) -> ClaudeVerdict:
         if len(rendered_findings) < MAX_RENDERED_FINDINGS:
             rendered_findings.append(dict(raw_finding))
 
-    blocker_count = p_counts[0] + p_counts[1] + p_counts[2]
-    if blocker_count > 0:
-        verdict = "BLOCKED"
-        mismatch_note = (
-            "structured verdict declared pass but blocker findings are present"
-            if declared_verdict == "pass" else ""
-        )
-    elif declared_verdict == "pass":
-        verdict = "PASS"
-        mismatch_note = ""
-    else:
+    verdict, mismatch_note, profile_name = code_mower_policy_profiles.evaluate_verdict_counts(
+        p_counts[0], p_counts[1], p_counts[2], p_counts[3],
+        declared_verdict=declared_verdict,
+        policy_profile=active_profile,
+    )
+    if verdict is None:
         return _unknown_structured_verdict(
             "structured verdict declared blocked but no P0/P1/P2 findings were present"
         )
@@ -510,6 +518,7 @@ def parse_structured_claude_verdict(data: Any) -> ClaudeVerdict:
         mismatch_note=mismatch_note,
         summary=summary,
         findings=tuple(dict(finding) for finding in raw_findings),
+        policy_profile=profile_name,
     )
 
 
@@ -818,6 +827,16 @@ def _run_git(local_repo: Path, args: List[str], *, timeout: int = 60) -> str:
     return _shared_run_git_text(local_repo, args, timeout=timeout)
 
 
+def _run_git_bytes(local_repo: Path, args: List[str], *, timeout: int = 60) -> bytes:
+    return subprocess.run(
+        ["git", "-C", str(local_repo), *args],
+        capture_output=True,
+        text=False,
+        check=True,
+        timeout=timeout,
+    ).stdout
+
+
 def _fetch_base_sha_for_diff(
     local_repo: Path,
     base_ref: str,
@@ -1007,13 +1026,11 @@ def _build_diff_context(
         )
     diff_range = f"{fetched_base_ref}...{fetched_head_ref}"
     stat = _run_git(local_repo, ["diff", "--stat", "--find-renames", diff_range])
-    changed_files_text = _run_git(
+    changed_files_raw = _run_git_bytes(
         local_repo,
-        ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames", diff_range],
+        ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", diff_range],
     )
-    changed_files = tuple(
-        line.strip() for line in changed_files_text.splitlines() if line.strip()
-    )
+    changed_files, changed_files_decodable = code_mower_policy_profiles.decode_nul_git_paths(changed_files_raw)
     included_diff, full_diff_bytes, was_truncated = _run_git_limited(
         local_repo,
         ["diff", "--find-renames", "--unified=80", diff_range],
@@ -1035,6 +1052,7 @@ def _build_diff_context(
         included_diff_bytes=len(included_diff.encode("utf-8")),
         adaptive_expanded=adaptive_expanded,
         fetched_base_ref=fetched_base_ref,
+        changed_files_decodable=changed_files_decodable,
     )
 
 
@@ -1247,7 +1265,10 @@ def _decision_authorities_for_repo(
     return tuple(dict.fromkeys(authorities))
 
 
-def _extract_structured_output(stdout: str) -> ClaudeVerdict:
+def _extract_structured_output(
+    stdout: str, *, policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None
+) -> ClaudeVerdict:
+    active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError as exc:
@@ -1263,7 +1284,7 @@ def _extract_structured_output(stdout: str) -> ClaudeVerdict:
         "summary",
         "findings",
     } <= data.keys():
-        return parse_structured_claude_verdict(data)
+        return parse_structured_claude_verdict(data, policy_profile=active_profile)
     structured = data.get("structured_output")
     if structured is None:
         result_payload = data.get("result")
@@ -1281,7 +1302,7 @@ def _extract_structured_output(stdout: str) -> ClaudeVerdict:
         return _unknown_structured_verdict(
             f"Claude output did not include structured_output (subtype={subtype!r})"
         )
-    return parse_structured_claude_verdict(structured)
+    return parse_structured_claude_verdict(structured, policy_profile=active_profile)
 
 
 def run_claude_audit(
@@ -1353,7 +1374,7 @@ def run_claude_audit(
             result.stdout,
             result.stderr,
         )
-    return _extract_structured_output(result.stdout), result.stdout, result.stderr
+    return _extract_structured_output(result.stdout, policy_profile=config.policy_profile), result.stdout, result.stderr
 
 
 def format_comment(
@@ -1405,10 +1426,11 @@ def format_comment(
         )
         return limit_comment_body(body, STALE_TRAILER, provider_name="Claude")
 
+    policy_note = code_mower_policy_profiles.format_comment_policy_note(parsed.policy_profile, arrow="->")
     header += (
         f"Findings: P0={parsed.p0_count}, P1={parsed.p1_count}, "
         f"P2={parsed.p2_count}, P3={parsed.p3_count} "
-        "(blocker policy: any P0/P1/P2 -> BLOCKED)\n\n"
+        f"{policy_note}\n\n"
     )
     verdict_line = "Claude Audit: BLOCKED" if parsed.verdict == "BLOCKED" else "Claude Audit: PASS"
     trailer = BLOCKED_TRAILER if parsed.verdict == "BLOCKED" else DONE_TRAILER
@@ -1434,6 +1456,8 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         )
     if not local_repo.exists():
         raise FileNotFoundError(f"configured local repo path does not exist: {local_repo}")
+    policy_name, policy_rules = code_mower_policy_profiles.parse_live_policy_args(config.policy_profile, config.path_profile_rules or None)
+    config = replace(config, policy_profile=policy_name, path_profile_rules=policy_rules)
     if config.progress is None:
         config = replace(config, progress=AuditProgress("claude-audit"))
 
@@ -1639,6 +1663,13 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             flush=True,
         )
     config = replace(config, max_budget_usd=effective_budget_usd)
+    policy_res = code_mower_policy_profiles.resolve_live_audit_profile(
+        config.policy_profile, config.path_profile_rules, diff_context.policy_changed_files
+    )
+    effective_policy_profile = policy_res.profile if policy_res is not None else None
+    if policy_res is not None:
+        config = replace(config, policy_profile=policy_res.profile.name)
+        print(f"  policy profile: {policy_res.profile.name} ({policy_res.reason})", file=sys.stderr, flush=True)
 
     raw_output_attempts: List[Dict[str, Any]] = []
     parsed = _unknown_structured_verdict("Claude audit did not run")
@@ -1742,6 +1773,9 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             )
             claude_stdout = attempt_stdout
             claude_stderr = attempt_stderr
+            parsed_candidate = code_mower_policy_profiles.apply_policy_profile_to_verdict(
+                parsed_candidate, effective_policy_profile
+            )
             parsed, guardrail_reason = _apply_claude_verdict_guardrails(
                 parsed_candidate,
                 diff_context.changed_files,
@@ -2129,12 +2163,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=_env_flag("CODE_MOWER_NO_DECISION_CONTEXT"),
         help="Disable CODE_MOWER_DECISION registry injection from PR comments.",
     )
-    ap.add_argument(
-        "--delta-context",
-        action="store_true",
-        default=_env_flag("CODE_MOWER_DELTA_AUDIT_CONTEXT"),
-        help="Enable opt-in stateful prior-round delta re-audit context.",
-    )
+    code_mower_policy_profiles.add_live_delta_policy_args(ap, _env_text)
     ap.add_argument("--allow-claude-owned", action="store_true", default=_env_flag("CLAUDE_AUDIT_ALLOW_CLAUDE_OWNED"))
     ap.add_argument("--dry-run", action="store_true", default=_env_flag("CLAUDE_AUDIT_DRY_RUN"))
     ap.add_argument("--read-token-from-stdin", action="store_true")
@@ -2266,6 +2295,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             override=args.merge_authority,
         )
         authority_request.validate()
+        policy_profile_name, path_profile_rules = code_mower_policy_profiles.parse_live_policy_args(
+            args.policy_profile, args.path_profile_rules
+        )
         config = ClaudeAuditConfig(
             github_token=token,
             repo_paths=repo_paths,
@@ -2290,6 +2322,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_plan_context_file_bytes=args.max_plan_context_file_bytes,
             include_decision_context=not args.no_decision_context,
             include_delta_context=args.delta_context,
+            policy_profile=policy_profile_name,
+            path_profile_rules=path_profile_rules,
             # Fail closed until the fetched base decides: nothing rendered before
             # that resolution may claim authority this run has not verified.
             merge_authority=False,

@@ -24,6 +24,10 @@ LANE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MULTILINE)
 ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
 STRICT_FINDINGS_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->$")
+SOLO_POLICY_HEADER_RE = re.compile(
+    r"^\s*Findings:\s*P0=\d+,\s*P1=\d+,\s*P2=\d+,\s*P3=\d+\s*"
+    r"\(policy profile:\s*solo\s*(?:\u2014|--|-)\s*P0/P1 block;\s*P2/P3 advisory\)\s*$"
+)
 VALID_FINDINGS_SCHEMAS = frozenset({"codeMower.auditFindings.v1", "code_mower.auditFindings.v1"})
 DELTA_CONVERGENCE_SCHEMA = "code_mower.deltaConvergence.v1"
 VALID_VERDICTS = frozenset({"PASS", "BLOCKED"})
@@ -197,9 +201,20 @@ def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_he
     up = expected_lane.upper()
     block_tr = f"<!-- {up}_AUDIT_STATE: {expected_lane}-audit-blocked -->"
     pass_tr = f"<!-- {up}_AUDIT_STATE: {expected_lane}-audit-done -->"
-    if any(f.is_blocker for f in sanitized[0]) or (block_tr in body and pass_tr not in body):
+    requeue_tr = f"<!-- {up}_AUDIT_STATE: needs-{expected_lane}-audit -->"
+    has_block_tr = body.count(block_tr) == 1 and pass_tr not in body and requeue_tr not in body
+    has_pass_tr = body.count(pass_tr) == 1 and block_tr not in body and requeue_tr not in body
+    has_always_blocker = any(f.severity in {"P0", "P1"} for f in sanitized[0])
+    has_p2 = any(f.severity == "P2" for f in sanitized[0])
+    header_matches = list(audit_publication.FINDING_COUNTS_HEADER_RE.finditer(body))
+    is_solo_header = (
+        len(header_matches) == 1
+        and header_matches[0].start() < markers[0].start()
+        and SOLO_POLICY_HEADER_RE.fullmatch(header_matches[0].group(0)) is not None
+    )
+    if has_always_blocker or has_block_tr or (has_p2 and not (has_pass_tr and is_solo_header)):
         verdict: str | None = "BLOCKED"
-    elif pass_tr in body and block_tr not in body:
+    elif has_pass_tr:
         verdict = "PASS"
     else:
         verdict = None
