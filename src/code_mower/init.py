@@ -3260,7 +3260,14 @@ def render_init_plan(
                 _authors_env_for_lane(lid, lane) for lid, lane in selected_lanes.items()
                 if lane.get("merge_authority") and _authors_env_for_lane(lid, lane)
             ))
-            preserved_secrets = detected_gate.get("secrets") if detected_gate is not None else None
+            try:
+                preserved_secrets = (
+                    detected_gate.get("secrets")
+                    if detected_gate is not None
+                    else code_mower_agent_rules.existing_gate_secret_mappings(repo_root)
+                )
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from None
             preserved_authors = detected_gate.get("author_inputs") if detected_gate is not None else None
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(

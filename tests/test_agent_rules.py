@@ -683,6 +683,56 @@ class AgentRulesTests(unittest.TestCase):
             )
             with self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=bad_sec_dir, reusable_gate_ref="v1.8.1")
+            # Intentionally absent secrets: block stays absent on ref bump
+            no_sec_dir = td / "no-secrets-thin"
+            (no_sec_dir / ".github/workflows").mkdir(parents=True)
+            (no_sec_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", secrets_map={}),
+                encoding="utf-8",
+            )
+            no_sec_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_sec_dir, reusable_gate_ref="v1.8.1")
+            no_sec_gate = next(e for e in no_sec_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertNotIn("secrets:", no_sec_gate["rendered_text"])
+            # Switching profile refreshes standard generated audit_bot_authors_json for newly added merge-authority lanes
+            cfg_3m = {**cfg_obj, "lanes": {**cfg_obj["lanes"], "greptile": {**cfg_obj["lanes"]["greptile"], "merge_authority": True, "informational": False}}}
+            prof_switch_dir = td / "profile-switch-thin"
+            (prof_switch_dir / ".github/workflows").mkdir(parents=True)
+            (prof_switch_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", lane_profile="recommended"),
+                encoding="utf-8",
+            )
+            switched_plan = code_mower_init.render_init_plan(cfg_3m, profile_id="deep_review", package_mode=True, repo_root=prof_switch_dir, reusable_gate_ref="v1.8.1")
+            switched_gate = next(e for e in switched_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("toJSON(vars.GREPTILE_BOT_AUTHORS || '')", switched_gate["rendered_text"])
+            # Standalone gate migration preserves custom App & auto-merge secret mappings, and fails closed on unportable tokens
+            custom_std_dir = td / "custom-standalone-secrets"
+            (custom_std_dir / ".github/workflows").mkdir(parents=True)
+            (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Mint App token\n"
+                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        with:\n"
+                "          app-id: ${{ secrets.ORG_APP_ID }}\n"
+                "          private-key: ${{ secrets.ORG_APP_KEY }}\n"
+                "      - name: Evaluate gate\n"
+                "        env:\n"
+                "          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CUSTOM_AUTOMERGE || '' }}\n"
+                "        run: gh pr merge 1 --auto\n",
+                encoding="utf-8",
+            )
+            mig_custom_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=custom_std_dir, reusable_gate_ref="v1.8.0")
+            mig_custom_gate = next(e for e in mig_custom_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.ORG_APP_ID }}", mig_custom_gate["rendered_text"])
+            self.assertIn("CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.ORG_APP_KEY }}", mig_custom_gate["rendered_text"])
+            self.assertIn("CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CUSTOM_AUTOMERGE }}", mig_custom_gate["rendered_text"])
+            self.assertNotIn("DISPATCH_TOKEN:", mig_custom_gate["rendered_text"])
+            (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Eval\n        env:\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ steps.mint.outputs.token }}\n        run: gh pr merge 1 --auto\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=custom_std_dir, reusable_gate_ref="v1.8.0")
             bad_am_ctx_dir = td / "standalone-bad-am-ctx"
             (bad_am_ctx_dir / ".github/workflows").mkdir(parents=True)
             (bad_am_ctx_dir / ".github/workflows/code-mower-gate.yml").write_text(
@@ -699,14 +749,20 @@ class AgentRulesTests(unittest.TestCase):
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:
-                c1, c2, c3, c4, c5, c6 = td / "caller-no-app.yml", td / "caller-with-app.yml", td / "caller-am-expr.yml", td / "caller-str-expr.yml", td / "caller-truthy.yml", td / "caller-custom.yml"
+                c1, c2, c3, c4, c5, c6, c7, c8 = (
+                    td / "caller-no-app.yml", td / "caller-with-app.yml", td / "caller-am-expr.yml",
+                    td / "caller-str-expr.yml", td / "caller-truthy.yml", td / "caller-custom.yml",
+                    td / "caller-no-sec.yml", td / "caller-mig-custom.yml",
+                )
                 c1.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0"), encoding="utf-8")
                 c2.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref=VALID_SHA, use_github_app_token=True), encoding="utf-8")
                 c3.write_text(expr_gate["rendered_text"], encoding="utf-8")
                 c4.write_text(mig_str_gate["rendered_text"], encoding="utf-8")
                 c5.write_text(truthy_gate["rendered_text"], encoding="utf-8")
                 c6.write_text(custom_gate["rendered_text"], encoding="utf-8")
-                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6)], text=True, capture_output=True, check=False)
+                c7.write_text(no_sec_gate["rendered_text"], encoding="utf-8")
+                c8.write_text(mig_custom_gate["rendered_text"], encoding="utf-8")
+                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8)], text=True, capture_output=True, check=False)
                 self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
 
 

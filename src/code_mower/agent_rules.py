@@ -37,6 +37,11 @@ _ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}\Z")
 _AUTHORITY_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38})(?:\[bot\])?\Z")
 _GHA_EXPR_RE = re.compile(r"^\$\{\{[^\r\n]+\}\}\Z")
 _NON_CALLER_CTX_RE = re.compile(r"\b(?:steps|needs|job|runner|env|matrix|strategy|secrets)\.")
+_NON_SECRET_CTX_RE = re.compile(r"\b(?:steps|needs|job|runner|env|matrix|strategy)\.")
+_SECRET_REF_RE = re.compile(r"^secrets\.([A-Za-z_][A-Za-z0-9_]*)\Z")
+_GEN_AUTHORS_OUTER_RE = re.compile(r"^\$\{\{\s*format\('\{\{([^']*)\}\}',\s*(.+)\)\s*\}\}\Z")
+_GEN_AUTHORS_PAIR_RE = re.compile(r'^"([A-Z][A-Z0-9_]{0,63})":\{(\d+)\}\Z')
+_GEN_AUTHORS_ARG_RE = re.compile(r"^toJSON\(vars\.([A-Z][A-Z0-9_]{0,63})\s*\|\|\s*''\)\Z")
 _STD_APP_SECRETS_IF_RE = re.compile(
     r"^(?:"
     r"secrets\.CODE_MOWER_APP_ID\s*!=\s*['\"]{2}\s*&&\s*secrets\.CODE_MOWER_APP_PRIVATE_KEY\s*!=\s*['\"]{2}"
@@ -217,6 +222,32 @@ def _validate_author_inputs(author_inputs: Mapping[str, str]) -> dict[str, str]:
     return validated
 
 
+def _render_default_authors_expr(env_vars: Sequence[str]) -> str:
+    if not env_vars:
+        return '"{}"'
+    pairs = ",".join(f'"{name}":{{{idx}}}' for idx, name in enumerate(env_vars))
+    args = ", ".join(f"toJSON(vars.{name} || '')" for name in env_vars)
+    return f"${{{{ format('{{{{{pairs}}}}}', {args}) }}}}"
+
+
+def _is_standard_generated_authors_expr(value: str) -> bool:
+    if value == "{}":
+        return True
+    match = _GEN_AUTHORS_OUTER_RE.fullmatch(value.strip())
+    if not match:
+        return False
+    pairs = [p.strip() for p in match.group(1).split(",") if p.strip()]
+    args = [a.strip() for a in match.group(2).split(",") if a.strip()]
+    if not pairs or len(pairs) != len(args):
+        return False
+    for idx, (pair, arg) in enumerate(zip(pairs, args, strict=True)):
+        pm = _GEN_AUTHORS_PAIR_RE.fullmatch(pair)
+        am = _GEN_AUTHORS_ARG_RE.fullmatch(arg)
+        if not pm or not am or int(pm.group(2)) != idx or pm.group(1) != am.group(1):
+            return False
+    return True
+
+
 def _format_author_input_yaml(value: str) -> str:
     try:
         return _validate_gha_expr(value, field="author_input")
@@ -248,13 +279,11 @@ def render_thin_gate_caller_workflow(
     enable_am_yaml = ("true" if validated_am else "false") if type(validated_am) is bool else validated_am
     preserved_secrets = _validate_secrets_map(secrets_map) if secrets_map is not None else None
     preserved_authors = _validate_author_inputs(author_inputs) if author_inputs is not None else None
-    if env_vars:
-        pairs = ",".join(f'"{name}":{{{idx}}}' for idx, name in enumerate(env_vars))
-        args = ", ".join(f"toJSON(vars.{name} || '')" for name in env_vars)
-        authors_expr = f"${{{{ format('{{{{{pairs}}}}}', {args}) }}}}"
-    else:
-        authors_expr = '"{}"'
-    if preserved_authors:
+    authors_expr = _render_default_authors_expr(env_vars)
+    if preserved_authors and not (
+        set(preserved_authors) == {"audit_bot_authors_json"}
+        and _is_standard_generated_authors_expr(preserved_authors["audit_bot_authors_json"])
+    ):
         author_lines = "".join(
             f"      {key}: {_format_author_input_yaml(preserved_authors[key])}\n"
             for key in ALLOWED_AUTHOR_INPUT_KEYS
@@ -357,7 +386,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
                 lane_profile = _validate_lane_profile(raw_profile)
             except ValueError:
                 lane_profile = None
-        detected_secrets: dict[str, str] | None = None
+        detected_secrets: dict[str, str] = {}
         invalid_secrets = False
         if "secrets" in job and job["secrets"] is not None:
             raw_secrets = job["secrets"]
@@ -463,6 +492,148 @@ def _resolve_standalone_app_step_if(raw_if: Any, *, step_by_id: Mapping[str, Map
     return _if_expr_to_bool_expr(expr) if isinstance(expr, str) else expr
 
 
+def _is_standalone_app_token_step(step: Mapping[str, Any]) -> bool:
+    with_map = step.get("with")
+    if not isinstance(with_map, Mapping):
+        return False
+    uses = str(step.get("uses") or "")
+    if uses.startswith("actions/create-github-app-token") and "app-id" in with_map and "private-key" in with_map:
+        return True
+    vals = " ".join(str(v) for v in with_map.values())
+    return "secrets.CODE_MOWER_APP_ID" in vals and "secrets.CODE_MOWER_APP_PRIVATE_KEY" in vals
+
+
+def _extract_standalone_secret_expr(raw: Any, *, field: str) -> str:
+    expr = _validate_gha_expr(raw, field=field)
+    inner = expr[3:-2].strip()
+    if _NON_SECRET_CTX_RE.search(inner) or "secrets." not in inner:
+        raise ValueError(
+            f"existing standalone gate uses an unportable {field} expression; reconcile manually"
+        )
+    return expr
+
+
+def _parse_standalone_automerge_token_expr(raw: Any) -> dict[str, str]:
+    expr = _validate_gha_expr(raw, field="CODE_MOWER_GATE_AUTOMERGE_TOKEN")
+    inner = expr[3:-2].strip()
+    if _NON_SECRET_CTX_RE.search(inner):
+        raise ValueError(
+            "existing standalone gate uses an unportable CODE_MOWER_GATE_AUTOMERGE_TOKEN expression; reconcile manually"
+        )
+    parts = [part.strip() for part in inner.split("||")]
+    secret_refs: list[str] = []
+    for part in parts:
+        if part in {"''", '""'}:
+            continue
+        if not _SECRET_REF_RE.fullmatch(part):
+            raise ValueError(
+                "existing standalone gate uses an unportable CODE_MOWER_GATE_AUTOMERGE_TOKEN expression; reconcile manually"
+            )
+        ref = f"${{{{ {part} }}}}"
+        if ref not in secret_refs:
+            secret_refs.append(ref)
+    if not secret_refs or len(secret_refs) > 2:
+        raise ValueError(
+            "existing standalone gate uses an unportable CODE_MOWER_GATE_AUTOMERGE_TOKEN expression; reconcile manually"
+        )
+    out = {"CODE_MOWER_GATE_AUTOMERGE_TOKEN": secret_refs[0]}
+    if len(secret_refs) == 2:
+        out["DISPATCH_TOKEN"] = secret_refs[1]
+    return out
+
+
+def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str] | None:
+    """Return preserved `secrets:` mappings for an existing thin or standalone gate workflow."""
+    if repo_root is None:
+        return None
+    gate_path = Path(repo_root) / GATE_WORKFLOW_RELPATH
+    try:
+        if gate_path.is_symlink() or not gate_path.is_file():
+            return None
+        text = gate_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    detected = detect_thin_gate_caller(text)
+    if detected is not None:
+        if detected.get("invalid_secrets"):
+            raise ValueError("existing thin gate workflow has unsupported secrets configuration; reconcile manually")
+        return detected["secrets"]
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    jobs = parsed.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return None
+    wf_env = parsed.get("env") if isinstance(parsed.get("env"), Mapping) else {}
+    app_secrets: dict[str, str] = {}
+    token_secrets: dict[str, str] = {}
+    saw_token_binding = False
+    for job in jobs.values():
+        if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
+            continue
+        job_env = job.get("env") if isinstance(job.get("env"), Mapping) else {}
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        step_by_id = {str(s["id"]): s for s in steps if isinstance(s, Mapping) and s.get("id")}
+        disabled_ids = {sid for sid, s in step_by_id.items() if _is_disabled_gha_if(s.get("if"))}
+        for step in steps:
+            if not isinstance(step, Mapping) or _is_disabled_gha_if(step.get("if")):
+                continue
+            step_if = str(step.get("if") or "")
+            if any(f"steps.{sid}.outputs." in step_if for sid in disabled_ids):
+                continue
+            if not app_secrets and _is_standalone_app_token_step(step):
+                with_map = step["with"]
+                app_secrets["CODE_MOWER_APP_ID"] = _extract_standalone_secret_expr(
+                    with_map.get("app-id"), field="CODE_MOWER_APP_ID"
+                )
+                app_secrets["CODE_MOWER_APP_PRIVATE_KEY"] = _extract_standalone_secret_expr(
+                    with_map.get("private-key"), field="CODE_MOWER_APP_PRIVATE_KEY"
+                )
+            step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
+            run_text = str(step.get("run") or "")
+            is_gate_step = (
+                "CODE_MOWER_GATE_AUTOMERGE_TOKEN" in step_env
+                or "DISPATCH_TOKEN" in step_env
+                or "CODE_MOWER_GATE_AUTOMERGE_TOKEN" in run_text
+                or "gh pr merge" in run_text
+            )
+            if is_gate_step:
+                raw_am = step_env.get(
+                    "CODE_MOWER_GATE_AUTOMERGE_TOKEN",
+                    job_env.get("CODE_MOWER_GATE_AUTOMERGE_TOKEN", wf_env.get("CODE_MOWER_GATE_AUTOMERGE_TOKEN")),
+                )
+                if raw_am is not None:
+                    saw_token_binding = True
+                    token_secrets.update(_parse_standalone_automerge_token_expr(raw_am))
+                raw_disp = step_env.get(
+                    "DISPATCH_TOKEN",
+                    job_env.get("DISPATCH_TOKEN", wf_env.get("DISPATCH_TOKEN")),
+                )
+                if raw_disp is not None:
+                    saw_token_binding = True
+                    disp_expr = _extract_standalone_secret_expr(raw_disp, field="DISPATCH_TOKEN")
+                    if "DISPATCH_TOKEN" in token_secrets and token_secrets["DISPATCH_TOKEN"] != disp_expr:
+                        raise ValueError("conflicting DISPATCH_TOKEN bindings in standalone gate; reconcile manually")
+                    token_secrets["DISPATCH_TOKEN"] = disp_expr
+    if not app_secrets and not saw_token_binding:
+        return None
+    result: dict[str, str] = {}
+    if saw_token_binding:
+        result.update(token_secrets)
+    else:
+        for key in _NON_APP_SECRET_KEYS:
+            result[key] = f"${{{{ secrets.{key} }}}}"
+    result.update(app_secrets)
+    return result
+
+
 def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | str:
     """Return True/expression when an existing gate workflow actively mints a GitHub App token."""
     if repo_root is None:
@@ -506,11 +677,7 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | 
             step_if = str(step.get("if") or "")
             if any(f"steps.{sid}.outputs." in step_if for sid in disabled_ids):
                 continue
-            with_map = step.get("with")
-            if not isinstance(with_map, Mapping):
-                continue
-            vals = " ".join(str(v) for v in with_map.values())
-            if "secrets.CODE_MOWER_APP_ID" in vals and "secrets.CODE_MOWER_APP_PRIVATE_KEY" in vals:
+            if _is_standalone_app_token_step(step):
                 return _resolve_standalone_app_step_if(step.get("if"), step_by_id=step_by_id)
     return False
 
