@@ -1019,6 +1019,18 @@ class UpgradeTests(unittest.TestCase):
                         upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             wf_a.write_text(wf_a_clean, encoding="utf-8")
 
+            # A shell `CODE_MOWER_STANDALONE_REF="<sha>"` inside a managed workflow migrates
+            # cleanly into tools/code_mower_standalone_pin.env when the pin file is missing.
+            pin_file.unlink()
+            shell_sha = "deadbeef0123456789abcdef0123456789abcdef"
+            wf_a_mig = wf_a_clean.replace("        run: |\n", f'        run: |\n          CODE_MOWER_STANDALONE_REF="{shell_sha}"\n', 1)
+            wf_a.write_text(wf_a_mig, encoding="utf-8")
+            mig_r, mig_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((mig_c, mig_r["pin_ref"]), (0, shell_sha))
+            self.assertIn(f'CODE_MOWER_STANDALONE_REF="{shell_sha}"', pin_file.read_text(encoding="utf-8"))
+            mig_chk, mig_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((mig_chk_c, mig_chk["summary"]["updated"]), (0, 0))
+
             # Shell-level standalone assignments inside `run:` blocks (e.g. export
             # CODE_MOWER_STANDALONE_REPO_URL=..., CODE_MOWER_STANDALONE_SOURCE_DIR=...,
             # CODE_MOWER_STANDALONE_VENV=...) in managed workflows fail closed.
@@ -1980,6 +1992,25 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(upgrade.UpgradeError, msg=root_cmd) as sup_root_ctx:
                     upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
                 self.assertIn(expected_tok, str(sup_root_ctx.exception))
+
+            # Custom `working-directory` overrides (step-level and defaults.run) fail closed
+            # both with PyYAML and under pure-stdlib fallback.
+            weekly_orig = (sup_repo / ".github/workflows/weekly-status.yml")
+            weekly_base = _make_repo(root, "wd_base").joinpath(".github/workflows/weekly-status.yml").read_text(encoding="utf-8")
+            weekly_step_wd = weekly_base.replace("        run: |\n", "        working-directory: subrepo\n        run: |\n", 1)
+            weekly_orig.write_text(weekly_step_wd, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as wd_step_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("working-directory", str(wd_step_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as wd_ny_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("working-directory", str(wd_ny_ctx.exception))
+            weekly_top_wd = weekly_base.replace("jobs:\n", "defaults:\n  run:\n    working-directory: packages/app\njobs:\n", 1)
+            weekly_orig.write_text(weekly_top_wd, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as wd_top_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("working-directory", str(wd_top_ctx.exception))
 
             # (g) Custom step `with.token` inputs (e.g. actions/checkout with custom token) fail
             # closed both with PyYAML and under pure-stdlib fallback instead of being silently dropped.

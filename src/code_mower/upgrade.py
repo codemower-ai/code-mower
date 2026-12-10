@@ -94,6 +94,8 @@ HANDLED_STANDALONE_ENV_KEYS = frozenset({STANDALONE_REPO_URL_KEY, STANDALONE_REF
 WORKFLOW_SHELL_STANDALONE_ASSIGN_RE = re.compile(
     r"""(?:^|[;&|]\s*|\brun:\s*|\bexport[ \t]+|\benv[ \t]+)(CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)=([^\s#;|&]+|"[^"\n]*"|'[^'\n]*')"""
 )
+WORKING_DIR_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"working-directory"|'working-directory'|working-directory)\s*:\s*(.+)$""")
+FLOW_WORKING_DIR_RE = re.compile(r"""\{[^}\n]*(?:["']?working-directory["']?)\s*:""")
 
 
 def _load_yaml_module() -> Any | None:
@@ -186,6 +188,78 @@ def _format_yaml_error_safe(exc: Exception) -> str:
     if isinstance(problem, str) and problem.strip():
         return f"{type(exc).__name__}: {problem.strip()}{loc}"
     return f"{type(exc).__name__}{loc}"
+
+
+def _extract_workflow_working_directories(text: str) -> dict[tuple[str, ...], str]:
+    yaml_mod = _load_yaml_module()
+    out: dict[tuple[str, ...], str] = {}
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping):
+            wf_def = wf.get("defaults")
+            if isinstance(wf_def, Mapping) and isinstance(wf_def.get("run"), Mapping):
+                wd = wf_def["run"].get("working-directory")
+                if wd is not None and str(wd).strip():
+                    out[("workflow",)] = str(wd).strip()
+            if isinstance(wf.get("jobs"), Mapping):
+                for jid, job in wf["jobs"].items():
+                    if not isinstance(job, Mapping):
+                        continue
+                    jkey = str(jid)
+                    j_def = job.get("defaults")
+                    if isinstance(j_def, Mapping) and isinstance(j_def.get("run"), Mapping):
+                        wd = j_def["run"].get("working-directory")
+                        if wd is not None and str(wd).strip():
+                            out[("job", jkey)] = str(wd).strip()
+                    if isinstance(job.get("steps"), list):
+                        for idx, st in enumerate(job["steps"]):
+                            if not isinstance(st, Mapping):
+                                continue
+                            wd = st.get("working-directory")
+                            if wd is not None and str(wd).strip():
+                                ident = str(st.get("id") or st.get("name") or f"#{idx}")
+                                out[("step", jkey, ident)] = str(wd).strip()
+        return out
+    lines = text.splitlines()
+    jobs, bounds, _, _, _ = _parse_job_steps(lines)
+    covered_steps: set[int] = set()
+    for jid, spans in jobs.items():
+        for idx, (_, _, s, e) in enumerate(spans):
+            covered_steps.update(range(s, e))
+            blk = lines[s:e]
+            ident = _step_id(blk) or _step_name(blk) or f"#{idx}"
+            for ln in blk:
+                cleaned = _strip_yaml_comment(ln)
+                if FLOW_WORKING_DIR_RE.search(cleaned):
+                    out[("step", jid, ident)] = "<flow>"
+                elif m := WORKING_DIR_KEY_RE.match(cleaned):
+                    if val := _unquote_yaml_value(m.group(1)).strip():
+                        out[("step", jid, ident)] = val
+    covered_jobs: set[int] = set()
+    for jid, (js, je) in bounds.items():
+        covered_jobs.update(range(js, je))
+        for i in range(js, je):
+            if i in covered_steps:
+                continue
+            cleaned = _strip_yaml_comment(lines[i])
+            if FLOW_WORKING_DIR_RE.search(cleaned):
+                out[("job", jid)] = "<flow>"
+            elif m := WORKING_DIR_KEY_RE.match(cleaned):
+                if val := _unquote_yaml_value(m.group(1)).strip():
+                    out[("job", jid)] = val
+    for i, ln in enumerate(lines):
+        if i in covered_jobs:
+            continue
+        cleaned = _strip_yaml_comment(ln)
+        if FLOW_WORKING_DIR_RE.search(cleaned):
+            out[("workflow",)] = "<flow>"
+        elif m := WORKING_DIR_KEY_RE.match(cleaned):
+            if val := _unquote_yaml_value(m.group(1)).strip():
+                out[("workflow",)] = val
+    return out
 
 
 def _extract_workflow_shell_standalone_assignments(text: str) -> dict[str, set[str]]:
@@ -1976,6 +2050,13 @@ def run_upgrade(
         pin,
         managed_workflows=managed_workflow_names,
     )
+    migrated_pin_vals: dict[str, str] = {}
+    if pin_ref is not None:
+        migrated_pin_vals[STANDALONE_REF_KEY] = pin_ref
+    if existing_url is not None:
+        migrated_pin_vals[STANDALONE_REPO_URL_KEY] = existing_url
+    if (pin_src := dict(extra_pin_settings).get("CODE_MOWER_STANDALONE_SOURCE_DIR")) is not None:
+        migrated_pin_vals["CODE_MOWER_STANDALONE_SOURCE_DIR"] = pin_src
     starter_paths = {item[0] for item in init_mod.STARTER_DATA_FILES}
     skip_paths = {init_mod.ADOPTION_CONFIG_PATH, *([config_rel] if config_rel else [])}
     preserved = {config_rel or init_mod.ADOPTION_CONFIG_PATH, *(["standalone_pin"] if pin_preserved else [])}
@@ -2052,6 +2133,13 @@ def run_upgrade(
                     f"cannot overwrite repository-specific workflow support path(s) ({', '.join(custom_support_paths)}) in {rel_path}; review manually",
                     config_valid=True,
                 )
+            ex_wds = _extract_workflow_working_directories(existing)
+            gen_wds = _extract_workflow_working_directories(rendered)
+            if any(gen_wds.get(k) != v for k, v in ex_wds.items()):
+                raise UpgradeError(
+                    f"cannot overwrite custom working-directory override(s) in {rel_path}; review manually",
+                    config_valid=True,
+                )
             ex_extra_sa = _extract_workflow_standalone_env_map(existing)
             gen_extra_sa = _extract_workflow_standalone_env_map(rendered)
             custom_sa_keys = {
@@ -2059,9 +2147,13 @@ def run_upgrade(
             }
             ex_shell_sa = _extract_workflow_shell_standalone_assignments(existing)
             gen_shell_sa = _extract_workflow_shell_standalone_assignments(rendered)
-            custom_sa_keys.update(
-                k for k, vals in ex_shell_sa.items() if vals - gen_shell_sa.get(k, set())
-            )
+            for k, vals in ex_shell_sa.items():
+                diff_vals = vals - gen_shell_sa.get(k, set())
+                if not diff_vals:
+                    continue
+                if k in migrated_pin_vals and all(_unquote_yaml_value(v).strip() == migrated_pin_vals[k] for v in diff_vals):
+                    continue
+                custom_sa_keys.add(k)
             if custom_sa_keys:
                 raise UpgradeError(
                     f"cannot preserve workflow-local standalone setting(s) ({', '.join(sorted(custom_sa_keys))}) in {rel_path}; reconcile manually",
