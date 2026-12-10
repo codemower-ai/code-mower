@@ -161,7 +161,7 @@ jobs:
           python3 - <<'PY'
           import json, os, re, subprocess, sys, time
           from pathlib import Path
-          from code_mower import audit_labeler_lib as lib, config as cm_config, context_review, decisions, init as cm_init, lane_configs, policy_profiles, provider_capabilities
+          from code_mower import audit_labeler_lib as lib, config as cm_config, context_review, decisions, init as cm_init, policy_profiles, provider_capabilities
 
           repo, ctx = os.environ["GITHUB_REPOSITORY"], os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate")
           target_url = f"https://github.com/{repo}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
@@ -275,20 +275,7 @@ jobs:
               exclusion = lib.lineage_core.Identity.from_text(cm_init._author_exclusion_json(cfg, selected_lanes))
               override_auth = [a.strip() for a in os.environ.get("DECISION_AUTHORITIES_OVERRIDE", "").split(",") if a.strip()]
               authorities = set(override_auth or decisions.decision_authorities_from_config(cfg))
-              gate_lanes = []
-              for lid, lane in selected_lanes.items():
-                  if not lane.get("merge_authority"): continue
-                  lbls, t_lane = cm_config._labels_for(lane), str(lane.get("trailer_lane") or lane.get("lane_config") or lid)
-                  if lane.get("driver") == "saas_event":
-                      pcfg = lane.get("provider_config") if isinstance(lane.get("provider_config"), dict) else {}
-                      adapter = str(lane.get("adapter") or lane.get("provider") or lid)
-                      authors_env = f"{adapter.replace('-', '_').upper()}_BOT_AUTHORS"
-                      bot_authors, dec_cov = ",".join(str(a).strip() for a in (pcfg.get("bot_authors") or []) if str(a).strip()), False
-                  else:
-                      try: lc = lane_configs.load_lane_config(t_lane); bot_authors, authors_env, dec_cov = ",".join(lc.default_authors), lc.authors_env_var, bool(lc.decision_coverage)
-                      except ValueError: stem = t_lane.replace("_", "-"); bot_authors, authors_env, dec_cov = f"{stem}-audit-bot,{stem}-audit-bot[bot]", f"{t_lane.replace('-', '_').upper()}_BOT_AUTHORS", False
-                  wfs = (".github/workflows/local-cli-audit.yml,.github/workflows/local-audit-publication.yml" if t_lane in {"claude", "codex"} else ".github/workflows/local-cli-audit.yml") if lane.get("driver") == "local_cli" else ""
-                  gate_lanes.append({"id": lid, "author_lane": str(lane.get("author_lane") or t_lane), "display_name": t_lane.replace("_", " ").replace("-", " ").title(), "done": str(lbls["done"]), "blocked": str(lbls["blocked"]), "decision_coverage": dec_cov, "bot_authors": bot_authors, "authors_env": authors_env, "github_actions_workflows": wfs})
+              gate_lanes = [cm_init._gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")]
               labels = live_label_names(pr_num)
               def fetch_comments(page, size):
                   raw = gh_raw(f"repos/{repo}/issues/{pr_num}/comments?per_page={size}&page={page}")

@@ -369,6 +369,7 @@ class AgentRulesTests(unittest.TestCase):
                 f"  if os.environ.get('MOCK_COMMENTS_FAIL') == '1': sys.exit(1)\n"
                 f"  cs = [{{'id':101,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}}]\n"
                 f"  if os.environ.get('MOCK_HISTORY_REWRITE'): cs.insert(0, {{'id':100,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{prev_sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}})\n"
+                f"  if os.environ.get('MOCK_SAAS_COMMENT') == '1': cs.append({{'id':102,'created_at':'2026-01-01T00:00:01Z','user':{{'login':'greptile-audit-bot[bot]'}},'body':'Head SHA: `{sha}`\\n<!-- GREPTILE_AUDIT_STATE: greptile-audit-done -->'}})\n"
                 f"  print(json.dumps(cs))\n"
                 f"elif '/commits?' in ep: print(json.dumps([{{'sha':{sha!r},'commit':{{'message':'feat: x' if os.environ.get('MOCK_NO_TRAILER') == '1' else 'feat: x\\n\\nCODE_MOWER_BUILDER:codex'}}}}]))\n"
                 f"elif '/actions/runs?' in ep:\n"
@@ -453,6 +454,29 @@ class AgentRulesTests(unittest.TestCase):
             hw_div = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_HISTORY_REWRITE": "diverged"}, text=True, capture_output=True, check=False)
             self.assertEqual(hw_div.returncode, 0, hw_div.stderr)
             self.assertIn(f"CODE_MOWER_HISTORY_REWRITE_WARNING previous={prev_sha} current={sha}", comment_post.read_text(encoding="utf-8"))
+            # 9) saas_event merge-authority lane preserves _gate_lane_entry default bot authors & parity with standalone gate
+            saas_cfg_txt = STARTER_CONFIG.read_text(encoding="utf-8").replace(
+                "  greptile:\n    type: audit\n    driver: saas_event\n    provider: greptile\n    adapter: greptile\n    informational: true\n",
+                "  greptile:\n    type: audit\n    driver: saas_event\n    provider: greptile\n    adapter: greptile\n    merge_authority: true\n    informational: false\n",
+                1,
+            )
+            saas_cfg_path = td / "saas-merge-cfg.yml"
+            saas_cfg_path.write_text(saas_cfg_txt, encoding="utf-8")
+            saas_run = subprocess.run(
+                [sys.executable, "-c", py_src],
+                env={
+                    **base_env,
+                    "CALLER_CONFIG_PATH": str(saas_cfg_path),
+                    "INPUT_LANE_PROFILE": "deep_review",
+                    "MOCK_LABELS": "claude-audit-done,greptile-audit-done",
+                    "MOCK_SAAS_COMMENT": "1",
+                },
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(saas_run.returncode, 0, saas_run.stderr)
+            self.assertIn("state=success", posted.read_text(encoding="utf-8"), saas_run.stdout)
             # 9) Builder identity projection parity: audit-lane builder labels match _author_exclusion_payload
             proj_cfg_path = td / "proj-cfg.yml"
             proj_cfg_path.write_text(base_cfg_txt.replace("    builder:codex: codex\n", "", 1), encoding="utf-8")
