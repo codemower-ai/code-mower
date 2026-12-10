@@ -2327,6 +2327,15 @@ class UpgradeTests(unittest.TestCase):
                     "if: condition",
                 ),
                 (
+                    re.sub(
+                        r"      - uses: actions/checkout@[0-9a-f]{40}\n",
+                        "      - name: Custom checkout\n        if: always()\n        uses: actions/checkout@v4\n",
+                        weekly_base,
+                        count=1,
+                    ),
+                    "Custom checkout",
+                ),
+                (
                     weekly_base.replace(
                         "  report:\n",
                         "  report:\n    environment: production\n",

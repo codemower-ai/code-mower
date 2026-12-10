@@ -1378,6 +1378,7 @@ def _find_workflow_structural_diffs(
                 for (sid, o), est in sorted(ex_st_map.items()):
                     gst = gen_st_map.get((sid, o))
                     if gst is None:
+                        diffs.append(f"step '{jid}:{sid}' (unmatched)")
                         continue
                     for stk in sorted((set(est) | set(gst)) - {"id", "name", "uses", "with", "run", "env", "working-directory"}):
                         ev = _normalize_yaml_obj(est.get(stk))
@@ -1425,6 +1426,7 @@ def _find_workflow_structural_diffs(
     for (jid, sid, o), esm in sorted(ex_ss.items()):
         gsm = gen_ss.get((jid, sid, o))
         if gsm is None:
+            diffs.append(f"step '{jid}:{sid}' (unmatched)")
             continue
         for stk in sorted(set(esm) | set(gsm)):
             if esm.get(stk, "") != gsm.get(stk, ""):
