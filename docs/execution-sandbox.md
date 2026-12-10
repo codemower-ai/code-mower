@@ -61,7 +61,7 @@ from code_mower.execution_sandbox import build_sandbox_env, verify_readonly_sand
 
 report = verify_readonly_sandbox(Path("/opt/code-mower/audit-venv"))
 assert report.healthy, report.issues
-plan = build_sandbox_env(Path("/workspace"), readonly_venv=Path("/opt/code-mower/audit-venv"), tmp_root=Path("/tmp"))
+plan = build_sandbox_env(Path("/workspace"), readonly_venv=Path("/opt/code-mower/audit-venv"))  # omits tmp_root -> resolved system temp dir
 try:
     env = {**plan.env, "PYTHONPATH": str(plan.worktree_root / "src")}
     subprocess.run(["python", "-m", "unittest", "discover", "-s", "tests"], cwd=plan.worktree_root, env=env, check=True)

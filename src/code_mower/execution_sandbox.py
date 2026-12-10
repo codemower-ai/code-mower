@@ -166,18 +166,18 @@ def build_sandbox_env(
     return ExecutionSandboxPlan(ExecutionSandboxSpec(worktree, venv_root, resolved_tmp, tuple(extra_bins), allow_network), worktree, venv_root, run_root, dirs["tmp"], dirs["home"], env)
 
 
-def _check_entry_readonly(st: os.stat_result, rel: str, kind: str, *, euid: int | None, ro_mount: bool, external_target: bool = False) -> list[str]:
-    if os.name == "nt":
-        return []
+def _check_entry_readonly(st: os.stat_result, rel: str, kind: str, *, euid: int, ro_mount: bool, external_target: bool = False) -> list[str]:
     issues = [f"writable {kind}: {rel}"] if st.st_mode & (_GROUP_OTHER_WRITE if external_target else _WRITE_BITS) else []
-    if not ro_mount and euid is not None and (euid == 0 or st.st_uid == euid):
+    if not ro_mount and (euid == 0 or st.st_uid == euid):
         issues.append(f"{kind} owned by current user (can chmod +w): {rel}")
     return issues
 
 
 def _check_venv_permissions(venv_root: Path) -> list[str]:
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        return ["POSIX read-only permission verification is unsupported on this platform"]
     issues: list[str] = []
-    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    euid = os.geteuid()
     ro_mount = _is_readonly_mount(venv_root)
 
     def _on_walk_error(exc: OSError) -> None:

@@ -197,6 +197,12 @@ class ExecutionSandboxTests(unittest.TestCase):
             self.assertFalse(old_report.healthy or old_report.python_version_ok)
             self.assertEqual(old_report.python_version, "3.11.9")
 
+            with mock.patch.object(execution_sandbox.os, "name", "nt"), mock.patch("code_mower.execution_sandbox.subprocess.run") as nt_mock:
+                nt_report = verify_readonly_sandbox(venv)
+            nt_mock.assert_not_called()
+            self.assertFalse(nt_report.healthy or nt_report.readonly_permissions_ok)
+            self.assertTrue(any("unsupported on this platform" in issue for issue in nt_report.issues), nt_report.issues)
+
     def test_render_sandbox_dockerfile_snippet_validation_and_injection_rejection(self) -> None:
         py_only = render_sandbox_dockerfile_snippet(python_version="3.12", requirements_file="deps/audit.txt")
         for expected in ("FROM python:3.12-slim-bookworm AS audit-sandbox", "COPY deps/audit.txt /tmp/requirements-audit.txt", "uv pip compile pyproject.toml --extra test -o deps/audit.txt", "chmod -R a-w /opt/audit-venv", "USER ${CODE_MOWER_UID}:${CODE_MOWER_GID}"):
