@@ -1264,29 +1264,47 @@ class UpgradeTests(unittest.TestCase):
             match_r, match_c = upgrade.run_upgrade(repo=dist_repo, builders="claude", check=True, no_actionlint=True)
             self.assertEqual((match_c, match_r["builders"]), (0, ["claude"]))
 
-            # Placeholder materialization preserves existing files without blocking upgrade,
-            # and fails closed with UpgradeError when the target file does not exist.
+            # Placeholder materialization preserves existing non-workflow files without blocking upgrade,
+            # fails closed when a non-workflow target is absent, and ALWAYS fails closed when a managed
+            # GitHub workflow template is unavailable (even if the workflow already exists on disk).
+            wrapper_file = single_repo / "tools/code_mower"
+            orig_wrapper = wrapper_file.read_text(encoding="utf-8")
             gate = single_repo / ".github/workflows/code-mower-gate.yml"
             orig_gate = gate.read_text(encoding="utf-8")
             real_mat = init._materialize_generated_file
 
-            def fake_mat(entry: dict, path: str, dest: Path, *, source_root: Path) -> init.MaterializedGeneratedFile:
+            def fake_mat_wrapper(entry: dict, path: str, dest: Path, *, source_root: Path) -> init.MaterializedGeneratedFile:
+                if path == "tools/code_mower":
+                    return init.MaterializedGeneratedFile(entry=entry, path=path, destination=dest, text="# placeholder\n", placeholder=True)
+                return real_mat(entry, path, dest, source_root=source_root)
+
+            def fake_mat_workflow(entry: dict, path: str, dest: Path, *, source_root: Path) -> init.MaterializedGeneratedFile:
                 if path == ".github/workflows/code-mower-gate.yml":
                     return init.MaterializedGeneratedFile(entry=entry, path=path, destination=dest, text="# placeholder\n", placeholder=True)
                 return real_mat(entry, path, dest, source_root=source_root)
 
-            with patch.object(init, "_materialize_generated_file", side_effect=fake_mat):
+            with patch.object(init, "_materialize_generated_file", side_effect=fake_mat_wrapper):
                 pr_ex, pc_ex = upgrade.run_upgrade(repo=single_repo, no_actionlint=True)
             by_path_ex = {f["path"]: f["status"] for f in pr_ex["files"]}
-            self.assertEqual((pc_ex, by_path_ex[".github/workflows/code-mower-gate.yml"]), (0, "preserved"))
-            self.assertIn(".github/workflows/code-mower-gate.yml", pr_ex["preserved_customizations"])
-            self.assertEqual(gate.read_text(encoding="utf-8"), orig_gate)
+            self.assertEqual((pc_ex, by_path_ex["tools/code_mower"]), (0, "preserved"))
+            self.assertIn("tools/code_mower", pr_ex["preserved_customizations"])
+            self.assertEqual(wrapper_file.read_text(encoding="utf-8"), orig_wrapper)
 
-            gate.unlink()
-            with patch.object(init, "_materialize_generated_file", side_effect=fake_mat):
+            wrapper_file.unlink()
+            with patch.object(init, "_materialize_generated_file", side_effect=fake_mat_wrapper):
                 with self.assertRaises(upgrade.UpgradeError):
                     upgrade.run_upgrade(repo=single_repo, no_actionlint=True)
-            self.assertFalse(gate.exists())
+            self.assertFalse(wrapper_file.exists())
+            wrapper_file.write_text(orig_wrapper, encoding="utf-8")
+
+            with patch.object(init, "_materialize_generated_file", side_effect=fake_mat_workflow):
+                with self.assertRaises(upgrade.UpgradeError) as wf_ph_chk:
+                    upgrade.run_upgrade(repo=single_repo, check=True, no_actionlint=True)
+                self.assertIn("missing packaged workflow template", str(wf_ph_chk.exception))
+                with self.assertRaises(upgrade.UpgradeError) as wf_ph_app:
+                    upgrade.run_upgrade(repo=single_repo, no_actionlint=True)
+                self.assertIn("missing packaged workflow template", str(wf_ph_app.exception))
+            self.assertEqual(gate.read_text(encoding="utf-8"), orig_gate)
 
     def test_security_actionlint_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1362,11 +1380,13 @@ class UpgradeTests(unittest.TestCase):
     def test_refreshes_existing_setup_summaries_surfaces_overrides_and_reports_partial_apply(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # (a) Existing generated setup summary files are checked for drift and refreshed on apply.
+            # (a) Existing generated setup summary files are checked for drift and refreshed on apply,
+            # preserving repo-specific labels in labels.txt and keeping smoke-tests.sh config paths portable.
             repo = _make_repo(root, "summaries")
             summary_names = ("labels.txt", "required-secrets.txt", "required-variables.txt", "smoke-tests.sh")
             for name in summary_names:
                 (repo / name).write_text("# stale summary\n", encoding="utf-8")
+            (repo / "labels.txt").write_text("# stale summary\nteam:platform\npriority:p0\nteam:platform\n", encoding="utf-8")
             os.chmod(repo / "smoke-tests.sh", 0o644)
 
             chk_r, chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
@@ -1377,10 +1397,18 @@ class UpgradeTests(unittest.TestCase):
 
             app_r, app_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             self.assertEqual((app_c, app_r["summary"]["updated"]), (0, 4))
-            self.assertIn("builder:codex", (repo / "labels.txt").read_text(encoding="utf-8"))
+            self.assertIn("labels.txt", app_r["preserved_customizations"])
+            labels_lines = (repo / "labels.txt").read_text(encoding="utf-8").splitlines()
+            self.assertIn("builder:codex", labels_lines)
+            self.assertEqual(labels_lines.count("team:platform"), 1)
+            self.assertEqual(labels_lines[-2:], ["priority:p0", "team:platform"])
             self.assertIn("DISPATCH_TOKEN", (repo / "required-secrets.txt").read_text(encoding="utf-8"))
             self.assertNotIn("# stale summary", (repo / "required-variables.txt").read_text(encoding="utf-8"))
-            self.assertTrue((repo / "smoke-tests.sh").read_text(encoding="utf-8").startswith("#!/usr/bin/env bash\n"))
+            smoke_text = (repo / "smoke-tests.sh").read_text(encoding="utf-8")
+            self.assertTrue(smoke_text.startswith("#!/usr/bin/env bash\n"))
+            self.assertIn("code-mower.yml", smoke_text)
+            self.assertNotIn(str(repo), smoke_text)
+            self.assertNotIn(str(repo.resolve()), smoke_text)
             self.assertNotEqual(stat.S_IMODE((repo / "smoke-tests.sh").stat().st_mode) & stat.S_IXUSR, 0)
 
             clean_r, clean_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)

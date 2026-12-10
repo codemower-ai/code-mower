@@ -1472,6 +1472,17 @@ def _repair_mode(repo_root: Path, rel_path: str, target_mode: int) -> None:
     os.chmod(target, new_mode)
 
 
+def _merge_labels_summary(existing: str, generated_labels: Sequence[str]) -> tuple[str, bool]:
+    gen_list = [str(lbl).strip() for lbl in generated_labels if str(lbl).strip()]
+    gen_set = set(gen_list)
+    extra = sorted({
+        stripped
+        for line in existing.splitlines()
+        if (stripped := line.strip()) and not stripped.startswith("#") and stripped not in gen_set
+    })
+    return "\n".join([*gen_list, *extra]) + "\n", bool(extra)
+
+
 def run_upgrade(
     *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
     builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
@@ -1492,8 +1503,9 @@ def run_upgrade(
     profile_id = _resolve_profile(repo_root, loaded_cfg, profile)
     builder_lanes = _detect_builders(repo_root, loaded_cfg, builders, init_mod)
     pin_ref, existing_url, extra_pin_settings, pin_preserved = _detect_standalone_pin(repo_root, pin)
+    portable_config_path = config_rel or init_mod.ADOPTION_CONFIG_PATH
     try:
-        plan = init_mod.render_init_plan(loaded_cfg, profile_id=profile_id, config_path=str(config_path), builders=builder_lanes, repo_root=repo_root, source_kind="explicit_repository_config")
+        plan = init_mod.render_init_plan(loaded_cfg, profile_id=profile_id, config_path=portable_config_path, builders=builder_lanes, repo_root=repo_root, source_kind="explicit_repository_config")
     except cm_config.ConfigError as exc:
         raise UpgradeError(str(exc), config_valid=True) from exc
 
@@ -1513,6 +1525,11 @@ def run_upgrade(
         except (OSError, KeyError, ValueError) as exc:
             raise UpgradeError(f"failed to materialize managed file {rel_path}: {exc}", config_valid=True) from exc
         if mat.placeholder:
+            if _is_github_workflow_path(rel_path):
+                raise UpgradeError(
+                    f"missing packaged workflow template for {rel_path}; cannot validate or upgrade workflow",
+                    config_valid=True,
+                )
             if existing is not None:
                 counts["preserved"] += 1
                 preserved.add(rel_path)
@@ -1597,6 +1614,10 @@ def run_upgrade(
             continue
         rendered, target_mode = summary_files[rel_path]
         existing = _read_utf8(target, rel_path)
+        if rel_path == "labels.txt":
+            rendered, has_extra_labels = _merge_labels_summary(existing, plan.data["labels"])
+            if has_extra_labels:
+                preserved.add(rel_path)
         mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
         if existing == rendered and not mode_drifted:
             status, added, removed = "unchanged", 0, 0
