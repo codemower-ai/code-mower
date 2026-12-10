@@ -279,8 +279,19 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool:
     return "secrets.CODE_MOWER_APP_ID" in active and "secrets.CODE_MOWER_APP_PRIVATE_KEY" in active
 
 
+def _parse_auto_merge_env(env_map: Any) -> bool | None:
+    if not isinstance(env_map, Mapping) or "CODE_MOWER_GATE_ENABLE_AUTO_MERGE" not in env_map:
+        return None
+    raw = env_map["CODE_MOWER_GATE_ENABLE_AUTO_MERGE"]
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() == "true"
+    return False
+
+
 def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool:
-    """Return False if an existing gate workflow in `repo_root` explicitly disables auto-merge."""
+    """Resolve whether an existing gate workflow in `repo_root` enables auto-merge (workflow -> job -> step)."""
     if repo_root is None:
         return True
     gate_path = Path(repo_root) / GATE_WORKFLOW_RELPATH
@@ -301,11 +312,34 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool:
         return True
     if not isinstance(parsed, Mapping):
         return True
-    env_map = parsed.get("env")
-    if isinstance(env_map, Mapping) and "CODE_MOWER_GATE_ENABLE_AUTO_MERGE" in env_map:
-        raw = env_map["CODE_MOWER_GATE_ENABLE_AUTO_MERGE"]
-        if isinstance(raw, bool):
-            return raw
-        if isinstance(raw, str):
-            return raw.strip().lower() != "false"
-    return True
+    wf_val = _parse_auto_merge_env(parsed.get("env"))
+    jobs = parsed.get("jobs")
+    if isinstance(jobs, Mapping) and jobs:
+        job_results: list[bool] = []
+        for job in jobs.values():
+            if not isinstance(job, Mapping):
+                continue
+            job_val = _parse_auto_merge_env(job.get("env"))
+            effective = job_val if job_val is not None else wf_val
+            steps = job.get("steps")
+            if isinstance(steps, list):
+                gate_step_vals: list[bool] = []
+                any_step_vals: list[bool] = []
+                for step in steps:
+                    if not isinstance(step, Mapping):
+                        continue
+                    step_val = _parse_auto_merge_env(step.get("env"))
+                    if step_val is None:
+                        continue
+                    any_step_vals.append(step_val)
+                    run_text = str(step.get("run") or "")
+                    if "CODE_MOWER_GATE_ENABLE_AUTO_MERGE" in run_text or "gh pr merge" in run_text:
+                        gate_step_vals.append(step_val)
+                chosen_steps = gate_step_vals or any_step_vals
+                if chosen_steps:
+                    effective = all(chosen_steps)
+            if effective is not None:
+                job_results.append(effective)
+        if job_results:
+            return all(job_results)
+    return True if wf_val is None else wf_val

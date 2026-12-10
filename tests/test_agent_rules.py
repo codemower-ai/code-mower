@@ -497,6 +497,31 @@ class AgentRulesTests(unittest.TestCase):
             bump_gate = next(e for e in bump_no_am.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertFalse(bump_gate["enable_auto_merge"])
             self.assertIn("enable_auto_merge: false", bump_gate["rendered_text"])
+            # Job-level and step-level CODE_MOWER_GATE_ENABLE_AUTO_MERGE precedence
+            for case_name, wf_yaml, expected_am in (
+                (
+                    "job_disables",
+                    'name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n',
+                    False,
+                ),
+                (
+                    "step_disables",
+                    'name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Eval\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n        run: echo "${CODE_MOWER_GATE_ENABLE_AUTO_MERGE}"\n',
+                    False,
+                ),
+                (
+                    "job_enables_over_wf_false",
+                    'name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n',
+                    True,
+                ),
+            ):
+                case_dir = td / f"am-{case_name}"
+                (case_dir / ".github/workflows").mkdir(parents=True)
+                (case_dir / ".github/workflows/code-mower-gate.yml").write_text(wf_yaml, encoding="utf-8")
+                case_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=case_dir, reusable_gate_ref="v1.8.0")
+                case_gate = next(e for e in case_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+                self.assertEqual(case_gate["enable_auto_merge"], expected_am, msg=case_name)
+                self.assertIn(f"enable_auto_merge: {'true' if expected_am else 'false'}", case_gate["rendered_text"], msg=case_name)
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:
