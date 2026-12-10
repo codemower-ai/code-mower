@@ -161,9 +161,9 @@ def build_sandbox_env(
         **{k: v for k in SAFE_PASSTHROUGH_ENV_KEYS if isinstance((v := ambient.get(k)), str) and v and "\x00" not in v},
         "PATH": os.pathsep.join(dict.fromkeys(([str(venv_bin)] if venv_bin else []) + [str(p) for p in extra_bins] + list(DEFAULT_SAFE_PATH_DIRS))),
         "HOME": str(dirs["home"]), "TMPDIR": str(dirs["tmp"]), "TEMP": str(dirs["tmp"]), "TMP": str(dirs["tmp"]),
-        "PYTEST_DEBUG_TEMPROOT": str(dirs["pytest"]), "RUFF_CACHE_DIR": str(dirs["ruff-cache"]),
-        "MYPY_CACHE_DIR": str(dirs["mypy-cache"]), "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONNOUSERSITE": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        "PYTEST_DEBUG_TEMPROOT": str(dirs["pytest"]), "PYTEST_ADDOPTS": "-p no:cacheprovider",
+        "RUFF_CACHE_DIR": str(dirs["ruff-cache"]), "MYPY_CACHE_DIR": str(dirs["mypy-cache"]),
+        "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         **({"VIRTUAL_ENV": str(venv_root)} if venv_root is not None else {}),
         **({"PIP_NO_INDEX": "1", "UV_OFFLINE": "1", "npm_config_offline": "true"} if not allow_network else {}),
     }
@@ -183,7 +183,18 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
     if (root_st := _stat_result(venv_root)) is None:
         return ["unreadable directory: ."]
     issues: list[str] = []
-    euid, ro_mount, root_dev = os.geteuid(), _is_readonly_mount(venv_root), root_st.st_dev
+    euid, root_ro, root_dev = os.geteuid(), _is_readonly_mount(venv_root), root_st.st_dev
+
+    if not root_ro:
+        for anc in venv_root.parents:
+            if _is_readonly_mount(anc):
+                continue
+            if (anc_st := _stat_result(anc)) is None:
+                issues.append(f"unreadable parent directory: {anc}")
+            else:
+                issues.extend(_check_entry_readonly(anc_st, str(anc), "parent directory", euid=euid, ro_mount=False, external_target=True))
+            if len(issues) >= 20:
+                return issues[:20]
 
     def _on_walk_error(exc: OSError) -> None:
         if len(issues) < 20:
@@ -197,7 +208,7 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
             continue
         if st.st_dev != root_dev:
             issues.append(f"nested mount inside venv: {rel_dir}")
-        issues.extend(_check_entry_readonly(st, rel_dir, "directory", euid=euid, ro_mount=ro_mount))
+        issues.extend(_check_entry_readonly(st, rel_dir, "directory", euid=euid, ro_mount=_is_readonly_mount(cur)))
         for cand in (cur / n for n in dirnames if (cur / n).is_symlink()):
             if (resolved_dir := _resolve_strict(cand)) is None:
                 issues.append(f"broken symlink directory: {cand.relative_to(venv_root)}")
@@ -216,11 +227,11 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
                     ext = not resolved.is_relative_to(venv_root)
                     if not ext and tst.st_dev != root_dev:
                         issues.append(f"nested mount inside venv: {rel_file}")
-                    issues.extend(_check_entry_readonly(tst, rel_file, "symlink target", euid=euid, ro_mount=_is_readonly_mount(resolved) if ext else ro_mount, external_target=ext))
+                    issues.extend(_check_entry_readonly(tst, rel_file, "symlink target", euid=euid, ro_mount=_is_readonly_mount(resolved), external_target=ext))
             else:
                 if lst.st_dev != root_dev:
                     issues.append(f"nested mount inside venv: {rel_file}")
-                issues.extend(_check_entry_readonly(lst, rel_file, "file", euid=euid, ro_mount=ro_mount))
+                issues.extend(_check_entry_readonly(lst, rel_file, "file", euid=euid, ro_mount=_is_readonly_mount(fpath)))
             if len(issues) >= 20:
                 return issues[:20]
     return issues
@@ -267,7 +278,7 @@ def render_sandbox_dockerfile_snippet(
         raise ExecutionSandboxError("python_version must be one of: 3.12, 3.13, 3.14")
     if node_major is not None and (type(node_major) is not int or node_major not in _NODE_IMAGES):
         raise ExecutionSandboxError("node_major must be 20, 22, or None")
-    if type(requirements_file) is not str or not _SAFE_REL_PATH_RE.fullmatch(requirements_file) or any(p in ("", ".", "..") for p in requirements_file.split("/")):
+    if type(requirements_file) is not str or requirements_file.startswith("-") or not _SAFE_REL_PATH_RE.fullmatch(requirements_file) or any(p in ("", ".", "..") for p in requirements_file.split("/")):
         raise ExecutionSandboxError("requirements_file must be a safe relative path")
     node_stage = f"FROM {_NODE_IMAGES[node_major]} AS node-toolchain\n\n" if node_major is not None else ""
     node_copy = (
@@ -282,7 +293,7 @@ def render_sandbox_dockerfile_snippet(
         f"#   uv pip compile pyproject.toml --extra test -o {requirements_file}\n"
         f"{node_stage}FROM {_PYTHON_IMAGES[python_version]} AS audit-sandbox\nARG CODE_MOWER_UID=10001\nARG CODE_MOWER_GID=10001\n"
         'ENV PYTHONDONTWRITEBYTECODE=1 PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1 UV_OFFLINE=1 npm_config_offline=true VIRTUAL_ENV=/opt/audit-venv PATH="/opt/audit-venv/bin:/usr/local/bin:/usr/bin:/bin" TMPDIR=/tmp\n'
-        f"COPY {requirements_file} /tmp/requirements-audit.txt\n"
+        f"COPY {json.dumps([requirements_file, '/tmp/requirements-audit.txt'])}\n"
         'RUN python -m venv /opt/audit-venv && PIP_NO_INDEX=0 /opt/audit-venv/bin/pip install --no-cache-dir -r /tmp/requirements-audit.txt && rm -f /tmp/requirements-audit.txt && chown -R root:root /opt/audit-venv && chmod -R a-w /opt/audit-venv && groupadd --gid "${CODE_MOWER_GID}" --system codemower && useradd --uid "${CODE_MOWER_UID}" --gid "${CODE_MOWER_GID}" --system --no-create-home --shell /bin/sh codemower\n'
         f"{node_copy}USER ${{CODE_MOWER_UID}}:${{CODE_MOWER_GID}}\nWORKDIR /workspace\n"
     )

@@ -36,8 +36,11 @@ def _make_fake_venv(venv_dir: Path) -> Path:
 def _mock_stat_result(
     venv_root: Path, *, uid: int = 0, target_mode: int = 0o755, target_uid: int = 0,
     overrides: dict[str, tuple[int, int]] | None = None, dev_overrides: dict[str, int] | None = None,
+    parent_overrides: dict[Path, tuple[int, int]] | None = None,
 ):
-    real_stat, ov, dev_ov, resolved = execution_sandbox._stat_result, overrides or {}, dev_overrides or {}, venv_root.resolve()
+    real_stat, ov, dev_ov, par_ov = execution_sandbox._stat_result, overrides or {}, dev_overrides or {}, parent_overrides or {}
+    resolved = venv_root.resolve()
+    ancestors = set(resolved.parents)
 
     def _fake(path: Path, *, follow: bool = False) -> os.stat_result | None:
         if (st := real_stat(path, follow=follow)) is None:
@@ -53,6 +56,9 @@ def _mock_stat_result(
             mode, owner = stat.S_IFREG | target_mode, target_uid
         elif rel is not None:
             perm, owner = ov.get(rel, (0o555 if stat.S_ISDIR(st.st_mode) else 0o444, uid))
+            mode = stat.S_IFMT(st.st_mode) | perm
+        elif path in ancestors:
+            perm, owner = par_ov.get(path, (0o755, 0))
             mode = stat.S_IFMT(st.st_mode) | perm
         else:
             return st
@@ -83,6 +89,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                     "LANG": "en_US.UTF-8", "LC_ALL": "C.UTF-8", "TZ": "UTC", "TERM": "xterm-256color",
                     "VIRTUAL_ENV": str(venv), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PIP_NO_INDEX": "1",
                     "PIP_DISABLE_PIP_VERSION_CHECK": "1", "UV_OFFLINE": "1", "npm_config_offline": "true",
+                    "PYTEST_ADDOPTS": "-p no:cacheprovider",
                     "TMPDIR": str(plan.tmp_dir), "TEMP": str(plan.tmp_dir), "TMP": str(plan.tmp_dir), "HOME": str(plan.home_dir),
                 }.items():
                     self.assertEqual(plan.env[key], value)
@@ -139,8 +146,9 @@ class ExecutionSandboxTests(unittest.TestCase):
             venv = _make_fake_venv(base / "audit-venv")
             real_run, seen_argv = subprocess.run, []
 
-            def _run_verify(fake_stat, *, euid: int = 1000, run_patch=None, walk_patch=None):
-                with mock.patch.object(execution_sandbox, "_stat_result", fake_stat), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=euid, create=True), mock.patch("code_mower.execution_sandbox.os.walk", side_effect=walk_patch) if walk_patch else nullcontext(), mock.patch("code_mower.execution_sandbox.subprocess.run", **(run_patch or {})) as run_mock:
+            def _run_verify(fake_stat, *, euid: int = 1000, run_patch=None, walk_patch=None, ro_mount=False):
+                ro_patch = mock.patch.object(execution_sandbox, "_is_readonly_mount", side_effect=ro_mount) if callable(ro_mount) else mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=ro_mount)
+                with mock.patch.object(execution_sandbox, "_stat_result", fake_stat), ro_patch, mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=euid, create=True), mock.patch("code_mower.execution_sandbox.os.walk", side_effect=walk_patch) if walk_patch else nullcontext(), mock.patch("code_mower.execution_sandbox.subprocess.run", **(run_patch or {})) as run_mock:
                     return verify_readonly_sandbox(venv), run_mock
 
             with mock.patch("code_mower.execution_sandbox.subprocess.run") as unmocked_run:
@@ -167,6 +175,8 @@ class ExecutionSandboxTests(unittest.TestCase):
                 ("same-uid ownership", _mock_stat_result(venv, uid=1000), 1000, "owned by current user"),
                 ("root euid on writable mount", _mock_stat_result(venv, uid=0), 0, "owned by current user"),
                 ("nested mount inside venv", _mock_stat_result(venv, uid=0, dev_overrides={"lib": os.lstat(venv).st_dev + 1}), 1000, "nested mount inside venv"),
+                ("user-writable parent dir on rw mount", _mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o777, 0)}), 1000, "writable parent directory"),
+                ("user-owned parent dir on rw mount", _mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o755, 1000)}), 1000, "parent directory owned by current user"),
                 ("writable symlink target", _mock_stat_result(venv, uid=0, target_mode=0o777, target_uid=0), 1000, "writable symlink target"),
             ):
                 with self.subTest(case=label):
@@ -174,6 +184,16 @@ class ExecutionSandboxTests(unittest.TestCase):
                     run_mock.assert_not_called()
                     self.assertFalse(report.healthy or report.readonly_permissions_ok)
                     self.assertTrue(any(expected_msg in issue for issue in report.issues), report.issues)
+
+            # Same-dev writable bind mount under a read-only venv root fails closed
+            bind_report, bind_mock = _run_verify(_mock_stat_result(venv, uid=1000), euid=1000, ro_mount=lambda p: p != (venv / "lib"))
+            bind_mock.assert_not_called()
+            self.assertFalse(bind_report.healthy or bind_report.readonly_permissions_ok)
+            self.assertTrue(any("owned by current user" in issue for issue in bind_report.issues), bind_report.issues)
+
+            # User-owned parent passes when venv is mounted read-only (ST_RDONLY)
+            ro_parent_report, _ = _run_verify(_mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o755, 1000)}), ro_mount=True, run_patch={"side_effect": real_run})
+            self.assertTrue(ro_parent_report.healthy, ro_parent_report.issues)
 
             def _walk_err(_root, *, followlinks=False, onerror=None):
                 if onerror:
@@ -210,7 +230,7 @@ class ExecutionSandboxTests(unittest.TestCase):
 
     def test_render_sandbox_dockerfile_snippet_validation_and_injection_rejection(self) -> None:
         py_only = render_sandbox_dockerfile_snippet(python_version="3.12", requirements_file="deps/audit.txt")
-        for expected in ("FROM python:3.12-slim-bookworm AS audit-sandbox", "COPY deps/audit.txt /tmp/requirements-audit.txt", "uv pip compile pyproject.toml --extra test -o deps/audit.txt", "chmod -R a-w /opt/audit-venv", "USER ${CODE_MOWER_UID}:${CODE_MOWER_GID}"):
+        for expected in ("FROM python:3.12-slim-bookworm AS audit-sandbox", 'COPY ["deps/audit.txt", "/tmp/requirements-audit.txt"]', "uv pip compile pyproject.toml --extra test -o deps/audit.txt", "chmod -R a-w /opt/audit-venv", "USER ${CODE_MOWER_UID}:${CODE_MOWER_GID}"):
             self.assertIn(expected, py_only)
         self.assertNotIn("node-toolchain", py_only)
         with_node = render_sandbox_dockerfile_snippet(python_version="3.14", node_major=22)
@@ -219,7 +239,7 @@ class ExecutionSandboxTests(unittest.TestCase):
         for kwargs in (
             *({"python_version": v} for v in ("3.11", "3.12\nRUN bad", "3.12; rm -rf /", "", 312)),
             *({"node_major": v} for v in (18, 24, "20", True)),
-            *({"requirements_file": v} for v in ("req.txt\nRUN bad", "../escape.txt", "/etc/passwd", ".", "req file.txt", "")),
+            *({"requirements_file": v} for v in ("--from=evil", "-x", "req.txt\nRUN bad", "../escape.txt", "/etc/passwd", ".", "req file.txt", "")),
         ):
             with self.assertRaises(ExecutionSandboxError):
                 render_sandbox_dockerfile_snippet(**kwargs)  # type: ignore[arg-type]

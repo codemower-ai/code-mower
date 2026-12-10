@@ -17,7 +17,13 @@ container, or VM layer:
   `--network=none`, `--read-only`, `--cap-drop=ALL`,
   `--security-opt=no-new-privileges:true`, read-only worktree/venv mounts
   (`:ro`, or owned by a separate UID like `root` so the runtime UID cannot
-  `chmod +w`), and bounded `--tmpfs /tmp:rw,noexec,nosuid,size=256m`.
+  `chmod +w`), and bounded `--tmpfs /tmp:rw,noexec,nosuid,size=256m`. Note that
+  `noexec` prevents executing untrusted binaries in `/tmp`; test modules that
+  synthesize executable helper scripts in `TMPDIR` (such as
+  `tests/test_devin_builder_lane.py` and `tests/test_init_actionlint.py`)
+  should either be excluded/reported as skipped under `noexec` or run in a
+  dedicated non-`noexec` container tmpfs strictly inside `--network=none
+  --read-only --cap-drop=ALL --security-opt=no-new-privileges:true`.
 - **Env allowlist (`build_sandbox_env`):** Builds a fresh env with only safe
   locale/terminal keys (`LANG`, `LC_ALL`, `TZ`, `TERM`), minimal `PATH`, and
   per-run `0o700` temp/home/cache dirs outside the worktree — never copying
