@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -17,6 +18,8 @@ from . import audit_publication, preflight, prompts as review_prompts
 
 REPLAY_SCHEMA, REPLAY_ERROR_SCHEMA = "code_mower.replayReport.v1", "code_mower.replayError.v1"
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+EMPTY_TREE_SHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_LAST, MAX_LAST, DEFAULT_REF, DEFAULT_MAX_DIFF_BYTES = 5, 25, "HEAD", 120_000
 DEFAULT_LANES: tuple[str, ...] = ("claude", "codex")
 LINE_TOLERANCE, MAX_SUBJECT_CHARS = 5, 200
@@ -41,8 +44,9 @@ class ReplayCommit:
     diff_bytes: int
     truncated: bool = False
     error: str | None = None
+    empty_tree_sha: str = EMPTY_TREE_SHA
     @property
-    def base_sha(self) -> str: return self.parents[0] if self.parents else EMPTY_TREE_SHA
+    def base_sha(self) -> str: return self.parents[0] if self.parents else self.empty_tree_sha
 
 
 @dataclass(frozen=True)
@@ -93,8 +97,9 @@ def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
 
 
 def _git(root: Path, args: Sequence[str], *, max_bytes: int = preflight.MAX_RUNNER_OUTPUT_BYTES, allow_exceeded: bool = False, fail_msg: str = "", fail_code: str = "GIT_ERROR") -> tuple[bytes, bool]:
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
     try:
-        res = preflight._run_bounded_subprocess(["git", *args], cwd=root, timeout=30, max_stdout_bytes=max_bytes, max_stderr_bytes=64 * 1024)
+        res = preflight._run_bounded_subprocess(["git", *args], cwd=root, timeout=30, max_stdout_bytes=max_bytes, max_stderr_bytes=64 * 1024, env=env)
     except OSError as exc:
         raise ReplayError("GIT_ERROR", "failed to execute git command") from exc
     if res.timed_out or res.stderr_exceeded or (res.stdout_exceeded and not allow_exceeded):
@@ -111,14 +116,21 @@ def _collect_commits_with_root(
     path = Path(repo_root).expanduser().resolve()
     if not path.is_dir():
         raise ReplayError("GIT_ERROR", "repository path does not exist or is not a directory")
-    try:
-        top = preflight._resolve_git_toplevel(path)
-    except preflight.PreflightError as exc:
-        raise ReplayError("GIT_ERROR", exc.message) from exc
+    top_text = _git(path, ("rev-parse", "--show-toplevel"), fail_msg="current directory is not a git repository")[0].decode("utf-8", errors="replace").strip()
+    if not top_text:
+        raise ReplayError("GIT_ERROR", "current directory is not a git repository")
+    top = Path(top_text).resolve()
     if _git(top, ("rev-parse", "--is-shallow-repository"), fail_msg="unable to inspect git repository state")[0].decode("utf-8", errors="replace").strip().lower() == "true":
         raise ReplayError("SHALLOW_REPO", "shallow git repositories are not supported for replay; fetch full history first")
+    obj_fmt = _git(top, ("rev-parse", "--show-object-format"), fail_msg="unable to detect git object format")[0].decode("utf-8", errors="replace").strip().lower()
+    if obj_fmt == "sha1":
+        sha_re, empty_tree = preflight.HEX_SHA_RE, EMPTY_TREE_SHA
+    elif obj_fmt == "sha256":
+        sha_re, empty_tree = _HEX_SHA256_RE, EMPTY_TREE_SHA256
+    else:
+        raise ReplayError("GIT_ERROR", f"unsupported git object format: {obj_fmt!r}")
     tip = _git(top, ("rev-parse", "--verify", "--end-of-options", f"{safe_ref}^{{commit}}"), fail_msg=f"git ref {safe_ref!r} did not resolve to a commit", fail_code="INVALID_REF")[0].decode("utf-8", errors="replace").strip().lower()
-    if preflight.HEX_SHA_RE.fullmatch(tip) is None:
+    if sha_re.fullmatch(tip) is None:
         raise ReplayError("INVALID_REF", f"git ref {safe_ref!r} did not resolve to a commit")
     log_raw, _ = _git(top, ("log", "--first-parent", "--format=%H%x1f%P%x1f%s%x00", "-n", str(count), "--end-of-options", tip, "--"), fail_msg="failed to read recent git commit log")
 
@@ -131,17 +143,17 @@ def _collect_commits_with_root(
             raise ReplayError("GIT_ERROR", "unexpected git log record format")
         sha, parents = parts[0].strip().lower(), tuple(p for p in parts[1].strip().lower().split() if p)
         subj = "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in parts[2]).strip()[:MAX_SUBJECT_CHARS]
-        if preflight.HEX_SHA_RE.fullmatch(sha) is None or any(preflight.HEX_SHA_RE.fullmatch(p) is None for p in parents):
+        if sha_re.fullmatch(sha) is None or any(sha_re.fullmatch(p) is None for p in parents):
             raise ReplayError("GIT_ERROR", "invalid commit SHA in git log output")
-        base_sha = parents[0] if parents else EMPTY_TREE_SHA
+        base_sha = parents[0] if parents else empty_tree
         try:
             f_raw, _ = _git(top, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}")
             files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
             d_raw, exceeded = _git(top, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}")
         except ReplayError as exc:
-            commits.append(ReplayCommit(sha, parents, subj, (), "", 0, False, error=exc.message))
+            commits.append(ReplayCommit(sha, parents, subj, (), "", 0, False, error=exc.message, empty_tree_sha=empty_tree))
             continue
-        commits.append(ReplayCommit(sha, parents, subj, files, "", max(len(d_raw), cap + 1), True) if exceeded else ReplayCommit(sha, parents, subj, files, d_raw.decode("utf-8", errors="replace"), len(d_raw), False))
+        commits.append(ReplayCommit(sha, parents, subj, files, "", max(len(d_raw), cap + 1), True, empty_tree_sha=empty_tree) if exceeded else ReplayCommit(sha, parents, subj, files, d_raw.decode("utf-8", errors="replace"), len(d_raw), False, empty_tree_sha=empty_tree))
     if not commits:
         raise ReplayError("GIT_ERROR", f"no commits found for ref {safe_ref!r}")
     return top, safe_ref, commits
@@ -241,12 +253,15 @@ def run_replay(
             err_n += 1
             rows.append({**base, "status": "error", "error_code": "GIT_ERROR", "message": c.error, "lanes": [], "findings_total": 0})
             continue
-        if c.truncated or dry_run:
-            skip_n += int(c.truncated)
-            rows.append({**base, "status": "skipped_oversized" if c.truncated else "planned", **({} if c.truncated else {"planned_lanes": list(selected)}), "lanes": [], "findings_total": 0})
+        if c.truncated:
+            skip_n += 1
+            rows.append({**base, "status": "skipped_oversized", "lanes": [], "findings_total": 0})
             continue
         if not c.diff_text.strip():
             rows.append({**base, "status": "skipped_empty", "lanes": [], "findings_total": 0})
+            continue
+        if dry_run:
+            rows.append({**base, "status": "planned", "planned_lanes": list(selected), "lanes": [], "findings_total": 0})
             continue
         lane_rows, succeeded, had_err, c_total = [], {}, False, 0
         for ln in selected:

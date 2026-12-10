@@ -69,15 +69,19 @@ class ReplayTests(unittest.TestCase):
     def test_dry_run_plans_offline_without_runner_or_repo_mutations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo, shas = _init_repo(Path(tmp))
+            _git(repo, "commit", "--allow-empty", "-m", "chore: empty commit")
+            empty_sha = _git(repo, "rev-parse", "HEAD")
             before_head = _git(repo, "rev-parse", "HEAD")
 
             def fail_if_called(req: preflight.PreflightLaneRequest) -> dict:
                 raise AssertionError(f"runner must not run during dry_run ({req.lane})")
 
-            rep = replay.run_replay(repo, last=3, dry_run=True, runner=fail_if_called)
-            self.assertEqual((rep.schema, rep.dry_run, rep.read_only, rep.egress, rep.commits_total), (replay.REPLAY_SCHEMA, True, True, "none", 3))
-            self.assertEqual([c["sha"] for c in rep.commits], list(reversed(shas)))
-            self.assertTrue(all(c["status"] == "planned" for c in rep.commits))
+            rep = replay.run_replay(repo, last=4, dry_run=True, runner=fail_if_called)
+            self.assertEqual((rep.schema, rep.dry_run, rep.read_only, rep.egress, rep.commits_total), (replay.REPLAY_SCHEMA, True, True, "none", 4))
+            self.assertEqual([c["sha"] for c in rep.commits], [empty_sha, *reversed(shas)])
+            self.assertEqual((rep.commits[0]["status"], rep.commits[0]["lanes"]), ("skipped_empty", []))
+            self.assertNotIn("planned_lanes", rep.commits[0])
+            self.assertTrue(all(c["status"] == "planned" for c in rep.commits[1:]))
             self.assertEqual((_git(repo, "rev-parse", "HEAD"), _git(repo, "status", "--porcelain")), (before_head, ""))
             self.assertIn("offline, zero code egress", replay.render_replay_text(rep))
 
@@ -167,6 +171,44 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual((rep.commits_ok, rep.commits_errored), (1, 0))
             self.assertFalse((git_dir / "worktrees").exists())
             self.assertEqual(sorted(p.name for p in git_dir.iterdir()), before_entries)
+
+    def test_git_no_lazy_fetch_env_and_sha256_object_format_support(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _ = _init_repo(tmp_path)
+            seen_envs: list[dict[str, str]] = []
+            real_run = preflight._run_bounded_subprocess
+
+            def spy_run(cmd, **kw):
+                if cmd and cmd[0] == "git":
+                    seen_envs.append(dict(kw.get("env") or {}))
+                return real_run(cmd, **kw)
+
+            with mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=spy_run):
+                replay.collect_recent_commits(repo, last=2)
+            self.assertTrue(seen_envs)
+            self.assertTrue(all(e.get("GIT_NO_LAZY_FETCH") == "1" and e.get("GIT_TERMINAL_PROMPT") == "0" for e in seen_envs))
+
+            sha256_repo = tmp_path / "repo256"
+            sha256_repo.mkdir()
+            init_proc = subprocess.run(["git", "init", "--object-format=sha256", "-b", "main"], cwd=sha256_repo, capture_output=True, text=True)
+            if init_proc.returncode == 0:
+                _git(sha256_repo, "config", "user.email", "dev@example.invalid")
+                _git(sha256_repo, "config", "user.name", "Test Dev")
+                (sha256_repo / "a.py").write_text("X = 1\n", encoding="utf-8")
+                _git(sha256_repo, "add", "a.py")
+                _git(sha256_repo, "commit", "-m", "root sha256")
+                root256 = _git(sha256_repo, "rev-parse", "HEAD")
+                (sha256_repo / "b.py").write_text("Y = 2\n", encoding="utf-8")
+                _git(sha256_repo, "add", "b.py")
+                _git(sha256_repo, "commit", "-m", "second sha256")
+                head256 = _git(sha256_repo, "rev-parse", "HEAD")
+
+                commits = replay.collect_recent_commits(sha256_repo, last=2)
+                self.assertEqual([c.sha for c in commits], [head256, root256])
+                self.assertEqual((len(root256), commits[1].base_sha, commits[1].files), (64, replay.EMPTY_TREE_SHA256, ("a.py",)))
+                rep256 = replay.run_replay(sha256_repo, last=2, runner=lambda _r: {"verdict": "pass", "findings": []})
+                self.assertEqual((rep256.commits_ok, rep256.commits_errored), (2, 0))
 
     def test_fail_closed_validation_and_shallow_repo_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
