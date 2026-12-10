@@ -25,6 +25,8 @@ DEFAULT_LANES: tuple[str, ...] = ("claude", "codex")
 LINE_TOLERANCE, MAX_SUBJECT_CHARS = 5, 200
 EXIT_OK, EXIT_FAILED, EXIT_ERROR = 0, 1, 2
 _DIFF_FLAGS = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none")
+_GIT_SAFETY_OPTIONS = ("--no-optional-locks", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-c", "fetch.recurseSubmodules=no", "-c", "uploadpack.allowFilter=false")
+_PARTIAL_CLONE_KEYS = r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$"
 
 
 class ReplayError(ValueError):
@@ -96,15 +98,28 @@ def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
     return tuple(resolved)
 
 
-def _git(root: Path, args: Sequence[str], *, max_bytes: int = preflight.MAX_RUNNER_OUTPUT_BYTES, allow_exceeded: bool = False, fail_msg: str = "", fail_code: str = "GIT_ERROR") -> tuple[bytes, bool]:
-    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+def _git(root: Path, args: Sequence[str], *, max_bytes: int = preflight.MAX_RUNNER_OUTPUT_BYTES, allow_exceeded: bool = False, fail_msg: str = "", fail_code: str = "GIT_ERROR", ok_rcs: tuple[int, ...] = (0,)) -> tuple[bytes, bool]:
+    env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_PROTOCOL_FROM_USER": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_SSH_COMMAND": "/usr/bin/false",
+    }
     try:
-        res = preflight._run_bounded_subprocess(["git", *args], cwd=root, timeout=30, max_stdout_bytes=max_bytes, max_stderr_bytes=64 * 1024, env=env)
+        res = preflight._run_bounded_subprocess(["git", *_GIT_SAFETY_OPTIONS, *args], cwd=root, timeout=30, max_stdout_bytes=max_bytes, max_stderr_bytes=64 * 1024, env=env)
     except OSError as exc:
         raise ReplayError("GIT_ERROR", "failed to execute git command") from exc
     if res.timed_out or res.stderr_exceeded or (res.stdout_exceeded and not allow_exceeded):
         raise ReplayError("GIT_ERROR", "git command timed out or exceeded output limit")
-    if fail_msg and not res.stdout_exceeded and res.returncode != 0:
+    if fail_msg and not res.stdout_exceeded and res.returncode not in ok_rcs:
         raise ReplayError(fail_code, fail_msg)
     return res.stdout, res.stdout_exceeded
 
@@ -122,6 +137,9 @@ def _collect_commits_with_root(
     top = Path(top_text).resolve()
     if _git(top, ("rev-parse", "--is-shallow-repository"), fail_msg="unable to inspect git repository state")[0].decode("utf-8", errors="replace").strip().lower() == "true":
         raise ReplayError("SHALLOW_REPO", "shallow git repositories are not supported for replay; fetch full history first")
+    partial_cfg, _ = _git(top, ("config", "--name-only", "--get-regexp", _PARTIAL_CLONE_KEYS), fail_msg="unable to inspect git repository config", ok_rcs=(0, 1))
+    if partial_cfg.decode("utf-8", errors="replace").strip():
+        raise ReplayError("PARTIAL_CLONE", "partial clone git repositories are not supported for replay; use a full clone")
     obj_fmt = _git(top, ("rev-parse", "--show-object-format"), fail_msg="unable to detect git object format")[0].decode("utf-8", errors="replace").strip().lower()
     if obj_fmt == "sha1":
         sha_re, empty_tree = preflight.HEX_SHA_RE, EMPTY_TREE_SHA

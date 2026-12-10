@@ -191,8 +191,24 @@ class ReplayTests(unittest.TestCase):
                 commits_sig = replay.collect_recent_commits(repo, last=2)
             self.assertEqual(len(commits_sig), 2)
             self.assertTrue(any("log" in c and "--no-show-signature" in c for c in seen_cmds))
+            self.assertTrue(all("protocol.allow=never" in c for c in seen_cmds))
             self.assertTrue(seen_envs)
-            self.assertTrue(all(e.get("GIT_NO_LAZY_FETCH") == "1" and e.get("GIT_TERMINAL_PROMPT") == "0" for e in seen_envs))
+            self.assertTrue(
+                all(
+                    e.get("GIT_NO_LAZY_FETCH") == "1"
+                    and e.get("GIT_NO_REPLACE_OBJECTS") == "1"
+                    and e.get("GIT_ALLOW_PROTOCOL") == ""
+                    and e.get("GIT_TERMINAL_PROMPT") == "0"
+                    for e in seen_envs
+                )
+            )
+
+            partial_repo, _ = _init_repo(tmp_path / "partial_wrap")
+            _git(partial_repo, "config", "core.repositoryformatversion", "1")
+            _git(partial_repo, "config", "extensions.partialclone", "origin")
+            with self.assertRaises(replay.ReplayError) as ctx:
+                replay.collect_recent_commits(partial_repo, last=1)
+            self.assertEqual(ctx.exception.code, "PARTIAL_CLONE")
 
             sha256_repo = tmp_path / "repo256"
             sha256_repo.mkdir()
