@@ -104,6 +104,7 @@ STEP_USES_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"uses"|'uses'|uses)\s*:\s*(.+)
 FLOW_STEP_USES_RE = re.compile(r"""\{[^}\n]*(?:["']?uses["']?)\s*:\s*([^,}]+)""")
 JOB_USES_KEY_RE = re.compile(r"""^(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
 STEP_WITH_KEY_RE = re.compile(r"""^(?:-\s+)?(?:"with"|'with'|with)\s*:(.*)$""")
+KNOWN_LANE_WORKFLOW_STEM_RE = re.compile(r"^[a-z0-9][a-z0-9-]*-(?:audit|reviewer)(?:-(?:labeler|bridge))?$")
 
 
 def _load_yaml_module() -> Any | None:
@@ -3176,6 +3177,84 @@ def _count_diff_lines(existing: str, rendered: str) -> tuple[int, int]:
     return sum(ln.startswith("+") for ln in body), sum(ln.startswith("-") for ln in body)
 
 
+def _detect_obsolete_managed_workflows(
+    repo_root: Path,
+    planned_paths: set[str],
+    source_root: Path,
+    pkg_root: Path,
+    init_mod: Any,
+    loaded_cfg: Mapping[str, Any],
+) -> list[str]:
+    wf_dir = repo_root / ".github" / "workflows"
+    if (repo_root / ".github").is_symlink() or wf_dir.is_symlink() or not wf_dir.is_dir():
+        return []
+    known_stems: set[str] = {
+        "audit-label-cleanup",
+        "blind-review-artifacts-dry-run",
+        "builder-lineage-producer",
+        "builder-provenance",
+        "code-mower-agent-pr-labeler",
+        "code-mower-blind-review-artifacts-dry-run",
+        "code-mower-fix-round-dispatch",
+        "code-mower-gate",
+        "code-mower-gate-health",
+        "dispatch-lanes",
+        "lane-mac-runner",
+        "local-audit-publication",
+        "local-audit-request",
+        "local-cli-audit",
+        "needs-owner-notify",
+        "private-standalone-shadow",
+        "review-clear-stale",
+        "weekly-status",
+    }
+    for tmpl_dir in (
+        pkg_root / "templates" / "workflows",
+        source_root / "src" / "code_mower" / "templates" / "workflows",
+        source_root / "templates" / "workflows",
+    ):
+        if tmpl_dir.is_dir():
+            for tmpl in tmpl_dir.glob("*.yml.j2"):
+                known_stems.add(tmpl.name[: -len(".yml.j2")])
+    for attr in (
+        "GATE_WORKFLOW_PATH",
+        "GATE_HEALTH_WORKFLOW_PATH",
+        "AGENT_PR_LABELER_WORKFLOW_PATH",
+        "FIX_ROUND_DISPATCH_WORKFLOW_PATH",
+        "BUILDER_DISPATCH_WORKFLOW_PATH",
+        "LANE_MAC_RUNNER_WORKFLOW_PATH",
+        "LOCAL_AUDIT_WORKFLOW_PATH",
+        "AUDIT_PUBLICATION_WORKFLOW_PATH",
+    ):
+        val = getattr(init_mod, attr, None)
+        if isinstance(val, str) and _is_github_workflow_path(val):
+            known_stems.add(Path(val).stem)
+    for extra_paths in (
+        getattr(cm_migration, "SETUP_DRIFT_BUILDER_PATHS", ()),
+        getattr(cm_migration, "SETUP_DRIFT_WORKFLOW_PATHS", ()),
+    ):
+        for p in extra_paths or ():
+            if isinstance(p, str) and _is_github_workflow_path(p):
+                known_stems.add(Path(p).stem)
+    if isinstance(loaded_cfg.get("lanes"), Mapping):
+        for lane_id in loaded_cfg["lanes"]:
+            stem = str(lane_id).strip().replace("_", "-")
+            if stem:
+                known_stems.update({stem, f"{stem}-labeler", f"{stem}-bridge"})
+    planned_wf_paths = {p for p in planned_paths if _is_github_workflow_path(p)}
+    planned_wf_stems = {Path(p).stem for p in planned_wf_paths}
+    obsolete: list[str] = []
+    for wf in sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"}):
+        if wf.is_symlink() or not wf.is_file():
+            continue
+        rel = f".github/workflows/{wf.name}"
+        if rel in planned_wf_paths or wf.stem in planned_wf_stems:
+            continue
+        if wf.stem in known_stems or KNOWN_LANE_WORKFLOW_STEM_RE.fullmatch(wf.stem):
+            obsolete.append(rel)
+    return obsolete
+
+
 def run_upgrade(
     *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
     builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
@@ -3617,11 +3696,20 @@ def run_upgrade(
             if isinstance(exc, UpgradeError):
                 raise
             raise UpgradeError(str(exc), config_valid=True, actionlint=lint_status) from exc
-    has_changes = bool(counts["created"] or counts["updated"])
+    obsolete_managed_workflows = _detect_obsolete_managed_workflows(
+        repo_root,
+        set(entries),
+        source_root,
+        Path(init_mod.__file__).resolve().parent,
+        init_mod,
+        loaded_cfg,
+    )
+    has_changes = bool(counts["created"] or counts["updated"] or obsolete_managed_workflows)
     return {
         "schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "status": "drift" if (mode == "check" and has_changes) else "ok",
         "repo_root": str(repo_root), "profile": profile_id, "pin_ref": pin_ref, "builders": list(builder_lanes),
         "preserved_customizations": sorted(preserved), "preserved_overrides": preserved_overrides,
+        "obsolete_managed_workflows": obsolete_managed_workflows,
         "summary": counts, "files": planned_files,
         "validation": {"config_valid": True, "actionlint": lint_status},
     }, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
@@ -3632,11 +3720,18 @@ def render_upgrade_text(report: Mapping[str, Any]) -> str:
     changed = [f for f in report["files"] if f["status"] in {"create", "update", "chmod"}]
     custom_wrappers = [f for f in report["files"] if f["status"] == "preserved_custom"]
     overrides = report.get("preserved_overrides") or []
+    obsolete = report.get("obsolete_managed_workflows") or []
     next_map = {
         "apply": "review `git diff` and open a single repo-level PR with these upgraded files.",
         "dry-run": "rerun the same command without --dry-run to apply, then review `git diff` and open a single repo-level PR.",
         "check": "rerun the same command without --check to apply, then review `git diff` and open a single repo-level PR.",
     }
+    if changed:
+        next_line = next_map[report["mode"]]
+    elif obsolete:
+        next_line = "review and remove obsolete managed workflow(s) manually, then rerun --check."
+    else:
+        next_line = "repository is already up to date; no changes needed."
     return "\n".join([
         f"Code Mower upgrade ({report['mode']})", f"Repo: {report['repo_root']} (profile: {report['profile']})",
         f"Builders: {', '.join(report['builders']) or 'none'}", f"Pin ref: {report['pin_ref'] or 'none'}",
@@ -3656,7 +3751,15 @@ def render_upgrade_text(report: Mapping[str, Any]) -> str:
             if overrides
             else []
         ),
-        f"Next: {next_map[report['mode']] if changed else 'repository is already up to date; no changes needed.'}",
+        *(
+            [
+                "Obsolete managed workflows (review/remove manually):",
+                *(f"  OBSOLETE {p}" for p in obsolete),
+            ]
+            if obsolete
+            else []
+        ),
+        f"Next: {next_line}",
     ]) + "\n"
 
 

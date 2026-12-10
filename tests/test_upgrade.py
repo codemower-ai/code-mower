@@ -2502,6 +2502,36 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(smoke_entry["status"], "update")
             self.assertEqual(smoke_entry["removed_lines"], 1)
 
+            # (j) Existing known managed workflows excluded from the new plan (e.g. removed lane
+            # workflows like gemini-audit.yml or devin-audit-bridge.yml) are reported in
+            # `obsolete_managed_workflows` and text output, left intact on disk (never auto-deleted),
+            # cause `--check` to exit EXIT_DRIFT with status "drift", and never flag user CI files.
+            obs_repo = _make_repo(root, "obsolete_wfs")
+            obs_gemini = obs_repo / ".github/workflows/gemini-audit.yml"
+            obs_devin = obs_repo / ".github/workflows/devin-audit-bridge.yml"
+            user_ci = obs_repo / ".github/workflows/my-ci.yml"
+            stub_wf = "name: Stub\non: workflow_dispatch\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+            obs_gemini.write_text(stub_wf, encoding="utf-8")
+            obs_devin.write_text(stub_wf, encoding="utf-8")
+            user_ci.write_text(stub_wf, encoding="utf-8")
+            obs_r, obs_c = upgrade.run_upgrade(repo=obs_repo, profile="recommended", no_actionlint=True)
+            self.assertEqual(obs_c, 0)
+            expected_obs = [".github/workflows/devin-audit-bridge.yml", ".github/workflows/gemini-audit.yml"]
+            self.assertEqual(obs_r["obsolete_managed_workflows"], expected_obs)
+            self.assertTrue(obs_gemini.is_file())
+            self.assertTrue(obs_devin.is_file())
+            self.assertTrue(user_ci.is_file())
+            obs_txt = upgrade.render_upgrade_text(obs_r)
+            self.assertIn("Obsolete managed workflows (review/remove manually):", obs_txt)
+            self.assertIn(".github/workflows/gemini-audit.yml", obs_txt)
+            self.assertNotIn("my-ci.yml", obs_txt)
+            obs_chk_r, obs_chk_c = upgrade.run_upgrade(repo=obs_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((obs_chk_c, obs_chk_r["status"], obs_chk_r["obsolete_managed_workflows"]), (upgrade.EXIT_DRIFT, "drift", expected_obs))
+            obs_gemini.unlink()
+            obs_devin.unlink()
+            clean_chk_r, clean_chk_c = upgrade.run_upgrade(repo=obs_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((clean_chk_c, clean_chk_r["status"], clean_chk_r["obsolete_managed_workflows"]), (0, "ok", []))
+
 
 if __name__ == "__main__":
     unittest.main()
