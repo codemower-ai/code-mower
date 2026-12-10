@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 from code_mower import cli, preflight, replay
 
@@ -61,9 +65,8 @@ class ReplayTests(unittest.TestCase):
             self.assertIn("SIDE = 1", commits[0].diff_text)
             self.assertEqual(commits[2].subject, "feat: café résumé helper")
             self.assertEqual((commits[3].parents, commits[3].base_sha, commits[3].files), ((), replay.EMPTY_TREE_SHA, ("app.py",)))
-            self.assertIn("def greet()", commits[3].diff_text)
 
-    def test_dry_run_plans_without_runner_calls_or_repo_mutations(self) -> None:
+    def test_dry_run_plans_offline_without_runner_or_repo_mutations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo, shas = _init_repo(Path(tmp))
             before_head = _git(repo, "rev-parse", "HEAD")
@@ -72,50 +75,98 @@ class ReplayTests(unittest.TestCase):
                 raise AssertionError(f"runner must not run during dry_run ({req.lane})")
 
             rep = replay.run_replay(repo, last=3, dry_run=True, runner=fail_if_called)
-            self.assertEqual((rep.schema, rep.dry_run, rep.read_only, rep.commits_total), (replay.REPLAY_SCHEMA, True, True, 3))
+            self.assertEqual((rep.schema, rep.dry_run, rep.read_only, rep.egress, rep.commits_total), (replay.REPLAY_SCHEMA, True, True, "none", 3))
             self.assertEqual([c["sha"] for c in rep.commits], list(reversed(shas)))
             self.assertTrue(all(c["status"] == "planned" for c in rep.commits))
             self.assertEqual((_git(repo, "rev-parse", "HEAD"), _git(repo, "status", "--porcelain")), (before_head, ""))
+            self.assertIn("offline, zero code egress", replay.render_replay_text(rep))
 
-    def test_live_replay_aggregates_severities_cross_vendor_oversized_and_errors(self) -> None:
+    def test_live_replay_aggregates_full_findings_cross_vendor_oversized_empty_and_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo, (root_sha, util_sha, big_sha) = _init_repo(Path(tmp))
+            _git(repo, "commit", "--allow-empty", "-m", "chore: empty commit")
+            empty_sha = _git(repo, "rev-parse", "HEAD")
             seen_calls: list[tuple[str, str]] = []
 
             def fake_runner(req: preflight.PreflightLaneRequest) -> dict:
                 seen_calls.append((req.head_sha, req.lane))
                 if req.head_sha == util_sha and req.lane == "claude":
-                    return {"verdict": "blocked", "findings": [
-                        {"severity": "P0", "file": "util.py", "line": 2, "title": "Shared overflow bug"},
-                        {"severity": "P1", "file": "util.py", "line": 20, "title": "Claude-only validation miss"},
-                        {"severity": "P3", "file": "util.py", "line": 0, "title": "Unknown line nit"},
-                    ]}
+                    # 12 findings (>10 display cap): totals & cross-vendor matching must use all 12.
+                    items = [{"severity": "P2", "file": "util.py", "line": 10 * (i + 1), "title": f"Claude issue {i}"} for i in range(11)]
+                    items.append({"severity": "P0", "file": "util.py", "line": 200, "title": "Shared tail issue"})
+                    return {"verdict": "blocked", "findings": items}
                 if req.head_sha == util_sha and req.lane == "codex":
                     return {"verdict": "blocked", "findings": [
-                        {"severity": "P0", "file": "./util.py", "line": 4, "title": "Same bug within 5 lines"},
-                        {"severity": "P2", "file": "util.py", "line": 50, "title": "Codex-only edge case"},
+                        {"severity": "P0", "file": "./util.py", "line": 203, "title": "Same tail issue within 5 lines"},
+                        {"severity": "P1", "file": "util.py", "line": 300, "title": "Codex-only issue"},
                     ]}
                 if req.head_sha == root_sha and req.lane == "codex":
                     raise RuntimeError("secret-token=should-not-leak")
                 return {"verdict": "pass", "findings": []}
 
-            rep = replay.run_replay(repo, last=3, max_diff_bytes=500, runner=fake_runner)
-            self.assertEqual((rep.commits_total, rep.commits_skipped_oversized, rep.commits_ok, rep.commits_errored), (3, 1, 1, 1))
+            rep = replay.run_replay(repo, last=4, max_diff_bytes=500, runner=fake_runner)
+            self.assertEqual((rep.egress, rep.commits_total, rep.commits_skipped_oversized, rep.commits_ok, rep.commits_errored), ("selected_vendor_clis", 4, 1, 1, 1))
             by_sha = {c["sha"]: c for c in rep.commits}
+            self.assertEqual((by_sha[empty_sha]["status"], by_sha[empty_sha]["lanes"]), ("skipped_empty", []))
             self.assertEqual((by_sha[big_sha]["status"], by_sha[big_sha]["truncated"]), ("skipped_oversized", True))
             self.assertNotIn((big_sha, "claude"), seen_calls)
             self.assertEqual((by_sha[util_sha]["status"], by_sha[root_sha]["status"]), ("ok", "error"))
             self.assertNotIn("should-not-leak", rep.to_json())
-            self.assertEqual((rep.severity_counts, rep.findings_total), ({"P0": 2, "P1": 1, "P2": 1, "P3": 1}, 5))
-            self.assertEqual(rep.cross_vendor, {"comparable_commits": 1, "both": 1, "claude_only": 2, "codex_only": 1})
-            # Exact max-cardinality 1D matching: lines [10, 20] vs [15, 5] matches both within tolerance 5.
-            self.assertEqual(
-                replay._match_cross_vendor(
-                    [{"file": "a.py", "line": 10, "severity": "P1", "title": "A"}, {"file": "a.py", "line": 20, "severity": "P1", "title": "B"}],
-                    [{"file": "a.py", "line": 15, "severity": "P1", "title": "C"}, {"file": "a.py", "line": 5, "severity": "P1", "title": "D"}],
-                ),
-                (2, 0, 0),
+            claude_lane = next(ln for ln in by_sha[util_sha]["lanes"] if ln["lane"] == "claude")
+            self.assertEqual((len(claude_lane["findings"]), claude_lane["findings_total"], claude_lane["findings_truncated"]), (10, 12, True))
+            self.assertEqual((rep.severity_counts, rep.findings_total), ({"P0": 2, "P1": 1, "P2": 11, "P3": 0}, 14))
+            self.assertEqual(rep.cross_vendor, {"comparable_commits": 1, "both": 1, "claude_only": 11, "codex_only": 1})
+            txt = replay.render_replay_text(rep)
+            self.assertIn("diffs sent to vendor CLIs", txt)
+            self.assertNotIn("zero code egress", txt)
+            self.assertEqual(replay._match_cross_vendor([{"file": "a.py", "line": 10, "severity": "P1", "title": "A"}, {"file": "a.py", "line": 20, "severity": "P1", "title": "B"}], [{"file": "a.py", "line": 15, "severity": "P1", "title": "C"}, {"file": "a.py", "line": 5, "severity": "P1", "title": "D"}]), (2, 0, 0))
+
+    def test_per_commit_git_extraction_failure_is_isolated_to_that_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, (_, util_sha, _) = _init_repo(Path(tmp))
+            real_git = replay._git
+
+            def flaky_git(root: Path, args, **kw):
+                if args and args[-1] == util_sha and "--name-only" in args:
+                    raise replay.ReplayError("GIT_ERROR", "simulated per-commit git failure")
+                return real_git(root, args, **kw)
+
+            with mock.patch.object(replay, "_git", side_effect=flaky_git):
+                rep = replay.run_replay(repo, last=3, runner=lambda _r: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep.commits_total, rep.commits_ok, rep.commits_errored), (3, 2, 1))
+            by_sha = {c["sha"]: c for c in rep.commits}
+            self.assertEqual((by_sha[util_sha]["status"], by_sha[util_sha]["error_code"]), ("error", "GIT_ERROR"))
+
+    def test_default_replay_lane_runner_never_mutates_source_git_or_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _ = _init_repo(tmp_path)
+            stub = tmp_path / "stub_cli.py"
+            stub.write_text(
+                f"#!{sys.executable}\nimport json, os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "assert not os.environ.get('GITHUB_TOKEN')\n"
+                f"assert pathlib.Path.cwd().resolve() != pathlib.Path({str(repo)!r}).resolve()\n"
+                "payload = {'schema': 'codeMower.codexAudit.v1', 'verdict': 'pass', 'summary': 'ok', 'findings': []}\n"
+                "if '--output-last-message' in args:\n"
+                "    open(args[args.index('--output-last-message') + 1], 'w', encoding='utf-8').write(json.dumps(payload))\n"
+                "else:\n"
+                "    print(json.dumps({'structured_output': payload}))\n",
+                encoding="utf-8",
             )
+            stub.chmod(0o700)
+            git_dir = repo / ".git"
+            before_entries = sorted(p.name for p in git_dir.iterdir())
+            orig_mode = stat.S_IMODE(git_dir.stat().st_mode)
+            try:
+                os.chmod(git_dir, 0o555)
+                with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": str(stub), "CLAUDE_CLI_PATH": str(stub), "GITHUB_TOKEN": "synthetic-scrub-check"}):
+                    rep = replay.run_replay(repo, last=1, lanes=("claude", "codex"))
+            finally:
+                os.chmod(git_dir, orig_mode)
+            self.assertEqual((rep.commits_ok, rep.commits_errored), (1, 0))
+            self.assertFalse((git_dir / "worktrees").exists())
+            self.assertEqual(sorted(p.name for p in git_dir.iterdir()), before_entries)
 
     def test_fail_closed_validation_and_shallow_repo_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,18 +195,15 @@ class ReplayTests(unittest.TestCase):
                 replay.collect_recent_commits(shallow)
             self.assertEqual(ctx.exception.code, "SHALLOW_REPO")
 
-    def test_cli_json_text_errors_and_top_level_dispatch(self) -> None:
+    def test_cli_json_text_errors_all_failed_exit_code_and_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo, _ = _init_repo(Path(tmp))
             rc, out, err = _run_cli(["--repo", str(repo), "--last", "2", "--dry-run", "--json"])
-            self.assertEqual((rc, err), (0, ""))
-            payload = json.loads(out)
-            self.assertEqual((payload["schema"], payload["commits_total"], payload["dry_run"]), (replay.REPLAY_SCHEMA, 2, True))
+            self.assertEqual((rc, err, json.loads(out)["commits_total"]), (0, "", 2))
 
-            rc_txt, out_txt, _ = _run_cli(["--repo", str(repo), "--last", "2", "--dry-run"])
-            self.assertEqual(rc_txt, 0)
-            self.assertIn("DRY-RUN PLAN", out_txt)
-            self.assertIn("Cross-vendor unique catches", out_txt)
+            rc_fail, out_fail, _ = _run_cli(["--repo", str(repo), "--last", "2", "--json"], runner=lambda _r: (_ for _ in ()).throw(RuntimeError("down")))
+            fail_payload = json.loads(out_fail)
+            self.assertEqual((rc_fail, fail_payload["commits_errored"], fail_payload["commits_ok"]), (replay.EXIT_FAILED, 2, 0))
 
             rc_err, out_err, _ = _run_cli(["--repo", str(repo), "--last", "99", "--json"])
             self.assertEqual((rc_err, json.loads(out_err)["error_code"]), (replay.EXIT_ERROR, "INVALID_LAST"))

@@ -1,27 +1,33 @@
 # Cross-Vendor Calibration Benchmark & Local Day-1 Replay
 
-Code Mower provides two zero-egress verification workflows so teams can validate
+Code Mower provides two zero-setup verification workflows so teams can validate
 independent cross-vendor review before wiring GitHub workflows, secrets, or a
 GitHub App:
 
-1. **Zero-setup Day-1 local replay** (`code-mower replay --last 5`) — read-only
-   analysis of recent commits in any local git checkout.
+1. **Zero-setup Day-1 local replay** (`code-mower replay --last 5`) — strictly
+   read-only analysis of recent commits in any local git checkout. `--dry-run`
+   is offline with zero code egress; live replay sends commit diffs to the
+   configured vendor CLIs (`claude`, `codex`).
 2. **Offline calibration benchmark** (`src/code_mower/calibration_benchmark.py`)
-   — deterministic recall, clean-control false-positive rate (FPR), Wilson 95%
-   confidence intervals, and cross-vendor orthogonality.
+   — 100% offline (zero code egress) deterministic scoring of recall,
+   clean-control false-positive rate (FPR), Wilson 95% confidence intervals,
+   and cross-vendor orthogonality.
 
 ## Day-1 Zero-Setup Local Replay
 
-Preview commit scope, diff budgets, and reviewer lanes without invoking CLIs:
+Preview commit scope, diff budgets, and reviewer lanes offline (zero egress),
+then run live replay across your configured local reviewer CLIs:
 
 ```bash
 code-mower replay --last 5 --dry-run
 code-mower replay --last 5 --lanes claude,codex --json
 ```
 
-Safety guarantees: strictly read-only (zero repo mutations or code egress),
+Safety guarantees: strictly read-only (runs reviewer CLIs inside an isolated
+temporary directory without mutating the repository or `.git/worktrees`),
 `--last` capped at `25`, oversized diffs (`> --max-diff-bytes`, default
 `120000`) marked `skipped_oversized`, and per-commit errors isolated cleanly.
+Live replay transmits commit diffs to the selected vendor CLIs' model providers.
 
 ## Calibration Methodology (`code_mower.calibrationBenchmark.v1`)
 
