@@ -897,6 +897,18 @@ class AgentRulesTests(unittest.TestCase):
                 cfg_obj, profile_id="recommended", package_mode=True, repo_root=retired_dir, reusable_gate_ref="v1.8.1"
             )
             self.assertEqual(explicit_retired.data["profile"]["id"], "recommended")
+            # Unsupported existing reusable gate ref / repo / mismatched runtime_ref fails closed instead of falling back to standalone
+            for bad_reusable_yaml in (
+                "name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@bad..ref\n",
+                "name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@main\n",
+                "name: Gate\njobs:\n  gate:\n    uses: other-org/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
+                'name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      runtime_ref: "v1.7.0"\n',
+            ):
+                (retired_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_reusable_yaml, encoding="utf-8")
+                with self.subTest(bad_reusable_yaml=bad_reusable_yaml.strip()), self.assertRaises(ConfigError):
+                    code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=retired_dir)
+                with self.subTest(drift_bad_reusable=bad_reusable_yaml.strip()), self.assertRaises(ConfigError):
+                    cm_migration.render_setup_drift_report(repo_path=retired_dir)
             # Statically disabled jobs and steps do not override active auto-merge settings during standalone migration
             disabled_am_dir = td / "disabled-am-standalone"
             (disabled_am_dir / ".github/workflows").mkdir(parents=True)

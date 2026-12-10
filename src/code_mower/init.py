@@ -2782,7 +2782,10 @@ def implicit_starter_apply_error(*, profile_id: str, output_dir: str) -> str:
 
 
 def _detect_existing_reusable_gate(repo_root: str | Path | None) -> dict[str, Any] | None:
-    return code_mower_agent_rules.detect_thin_gate_caller_in_repo(repo_root)
+    try:
+        return code_mower_agent_rules.detect_thin_gate_caller_in_repo(repo_root)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
 
 
 def _resolve_effective_profile_id(

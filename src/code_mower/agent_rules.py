@@ -541,13 +541,27 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
         if not isinstance(job, Mapping):
             continue
         uses = job.get("uses")
-        if not isinstance(uses, str) or not uses.startswith(prefix):
+        if not isinstance(uses, str):
             continue
-        try:
-            reusable_ref = validate_reusable_ref(uses[len(prefix) :].strip())
-        except ValueError:
-            return None
+        stripped_uses = uses.strip()
+        if not stripped_uses.startswith(prefix):
+            if "code-mower-gate-reusable.yml" in stripped_uses:
+                raise ValueError(
+                    f"existing gate workflow references an unsupported reusable gate workflow ({stripped_uses!r}); "
+                    f"expected {REUSABLE_GATE_WORKFLOW}@<vX.Y.Z|40-hex-sha>; reconcile manually"
+                )
+            continue
+        reusable_ref = validate_reusable_ref(stripped_uses[len(prefix) :].strip())
         with_block = job.get("with") if isinstance(job.get("with"), Mapping) else {}
+        if "runtime_ref" in with_block and with_block["runtime_ref"] is not None:
+            raw_rt = with_block["runtime_ref"]
+            if not isinstance(raw_rt, str):
+                raise ValueError("existing thin gate workflow has invalid with.runtime_ref; reconcile manually")
+            rt_ref = validate_reusable_ref(raw_rt)
+            if rt_ref != reusable_ref:
+                raise ValueError(
+                    f"existing thin gate workflow has mismatched with.runtime_ref ({rt_ref!r}) vs uses ref ({reusable_ref!r}); reconcile manually"
+                )
         if "use_github_app_token" in with_block:
             try:
                 detected_app: bool | str = _validate_bool_or_expr(

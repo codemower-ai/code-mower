@@ -936,7 +936,10 @@ def render_setup_drift_report(
     use_github_app_token: bool | str = False
     from code_mower.agent_rules import detect_thin_gate_caller_in_repo
 
-    detected = detect_thin_gate_caller_in_repo(repo_path)
+    try:
+        detected = detect_thin_gate_caller_in_repo(repo_path)
+    except ValueError as exc:
+        raise code_mower_init.ConfigError(str(exc)) from None
     effective_profile = code_mower_init._resolve_effective_profile_id(loaded_config, profile, detected)
     if detected is not None:
         profiles_map = loaded_config.get("profiles") if isinstance(loaded_config, Mapping) else None
