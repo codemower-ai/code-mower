@@ -236,43 +236,76 @@ def _walk_external_readonly(root: Path, *, euid: int, label: str, visited_dirs: 
     return issues
 
 
+_MAX_PYVENV_CFG_BYTES = 65_536
+
+
+def _read_pyvenv_cfg(cfg_path: Path) -> tuple[str | None, list[str]]:
+    if (st := _stat_result(cfg_path)) is None:
+        return None, ["missing pyvenv.cfg: cannot verify base Python installation"]
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, ["pyvenv.cfg must be a regular non-symlink file"]
+    if st.st_size > _MAX_PYVENV_CFG_BYTES:
+        return None, ["pyvenv.cfg exceeds maximum allowed size (65536 bytes)"]
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(cfg_path, flags)
+    except (OSError, ValueError):
+        return None, ["unreadable pyvenv.cfg"]
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fst = os.fstat(handle.fileno())
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size > _MAX_PYVENV_CFG_BYTES:
+                return None, ["pyvenv.cfg must be a regular bounded file"]
+            raw = handle.read(_MAX_PYVENV_CFG_BYTES + 1)
+    except (OSError, ValueError):
+        return None, ["unreadable pyvenv.cfg"]
+    if len(raw) > _MAX_PYVENV_CFG_BYTES:
+        return None, ["pyvenv.cfg exceeds maximum allowed size (65536 bytes)"]
+    try:
+        return raw.decode("utf-8"), []
+    except UnicodeDecodeError:
+        return None, ["unreadable pyvenv.cfg"]
+
+
 def _scan_dir_prefixed(
     directory: Path, prefixes: tuple[str, ...], *, euid: int, label: str, walk_dirs: bool = False,
     seen: set[Path] | None = None, visited_dirs: set[tuple[int, int]] | None = None,
-) -> list[str]:
+) -> tuple[list[str], int, int]:
     visited = set() if seen is None else seen
     walked = set() if visited_dirs is None else visited_dirs
     if (resolved_dir := _resolve_strict(directory)) is None or (dir_st := _stat_result(resolved_dir)) is None:
-        return [f"unreadable {label}: {directory}"]
+        return [f"unreadable {label}: {directory}"], 0, 0
     if resolved_dir in visited:
-        return []
+        return [], 0, 0
     visited.add(resolved_dir)
     issues = _check_external_entry(directory, euid=euid, label=label)
+    matched_files = walked_count = 0
     try:
         entries = list(os.scandir(resolved_dir))
     except OSError as exc:
-        return issues + [f"unreadable {label}: {exc.filename or resolved_dir}"]
+        return issues + [f"unreadable {label}: {exc.filename or resolved_dir}"], 0, 0
     for entry in entries:
         if not entry.name.lower().startswith(prefixes):
             continue
         epath = Path(entry.path)
         issues.extend(_check_external_entry(epath, euid=euid, label=label, expected_dev=None if epath.is_symlink() else dir_st.st_dev))
-        if walk_dirs and (r_epath := _resolve_strict(epath)) is not None and r_epath.is_dir() and r_epath not in visited:
-            visited.add(r_epath)
-            issues.extend(_walk_external_readonly(r_epath, euid=euid, label=label, visited_dirs=walked))
+        r_epath = _resolve_strict(epath)
+        if walk_dirs and r_epath is not None and r_epath.is_dir():
+            walked_count += 1
+            if r_epath not in visited:
+                visited.add(r_epath)
+                issues.extend(_walk_external_readonly(r_epath, euid=euid, label=label, visited_dirs=walked))
+        elif r_epath is not None and r_epath.is_file():
+            matched_files += 1
         if len(issues) >= 20:
-            return issues[:20]
-    return issues
+            return issues[:20], matched_files, walked_count
+    return issues, matched_files, walked_count
 
 
 def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
-    cfg_path = venv_root / "pyvenv.cfg"
-    if _stat_result(cfg_path) is None:
-        return ["missing pyvenv.cfg: cannot verify base Python installation"]
-    try:
-        text = cfg_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return ["unreadable pyvenv.cfg"]
+    text, cfg_issues = _read_pyvenv_cfg(venv_root / "pyvenv.cfg")
+    if text is None:
+        return cfg_issues
     issues: list[str] = []
     parsed: dict[str, Path] = {}
     for line in text.splitlines():
@@ -301,8 +334,12 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
         return ["pyvenv.cfg is missing base Python path (home/base-prefix)"]
     seen_dirs: set[Path] = set()
     walked_dirs: set[tuple[int, int]] = set()
+    verified_exec = "executable" in parsed
+    verified_stdlib = False
     if (home_dir := parsed.get("home")) is not None:
-        issues.extend(_scan_dir_prefixed(home_dir, ("python",), euid=euid, label="base python binary", seen=seen_dirs, visited_dirs=walked_dirs))
+        h_issues, h_files, _ = _scan_dir_prefixed(home_dir, ("python",), euid=euid, label="base python binary", seen=seen_dirs, visited_dirs=walked_dirs)
+        issues.extend(h_issues)
+        verified_exec = verified_exec or h_files > 0
     prefixes = {parsed[k] for k in ("base-prefix", "base-exec-prefix") if k in parsed}
     if not prefixes and home_dir is not None:
         prefixes.add(home_dir.parent if home_dir.name in ("bin", "Scripts") else home_dir)
@@ -313,18 +350,28 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
                 issues.extend(_check_ancestor_dirs(prefix, euid=euid))
         for bin_sub in ("bin", "Scripts"):
             if _stat_result(bdir := prefix / bin_sub) is not None:
-                issues.extend(_scan_dir_prefixed(bdir, ("python",), euid=euid, label="base python binary", seen=seen_dirs, visited_dirs=walked_dirs))
+                b_issues, b_files, _ = _scan_dir_prefixed(bdir, ("python",), euid=euid, label="base python binary", seen=seen_dirs, visited_dirs=walked_dirs)
+                issues.extend(b_issues)
+                verified_exec = verified_exec or b_files > 0
         if _stat_result(win_lib := prefix / "Lib") is not None:
             issues.extend(_check_external_entry(win_lib, euid=euid, label="base python stdlib"))
-            if (r_win := _resolve_strict(win_lib)) is not None and r_win.is_dir() and r_win not in seen_dirs:
-                seen_dirs.add(r_win)
-                issues.extend(_walk_external_readonly(r_win, euid=euid, label="base python stdlib", visited_dirs=walked_dirs))
+            if (r_win := _resolve_strict(win_lib)) is not None and r_win.is_dir():
+                verified_stdlib = True
+                if r_win not in seen_dirs:
+                    seen_dirs.add(r_win)
+                    issues.extend(_walk_external_readonly(r_win, euid=euid, label="base python stdlib", visited_dirs=walked_dirs))
         for lib_sub in ("lib", "lib64"):
             if _stat_result(ldir := prefix / lib_sub) is not None:
-                issues.extend(_scan_dir_prefixed(ldir, ("python", "libpython"), euid=euid, label="base python stdlib", walk_dirs=True, seen=seen_dirs, visited_dirs=walked_dirs))
+                l_issues, _, l_dirs = _scan_dir_prefixed(ldir, ("python", "libpython"), euid=euid, label="base python stdlib", walk_dirs=True, seen=seen_dirs, visited_dirs=walked_dirs)
+                issues.extend(l_issues)
+                verified_stdlib = verified_stdlib or l_dirs > 0
         if len(issues) >= 20:
             return issues[:20]
-    return issues
+    if not verified_exec:
+        issues.append("unable to locate and verify base Python executable")
+    if not verified_stdlib:
+        issues.append("unable to locate and verify base Python standard library")
+    return issues[:20]
 
 
 def _check_venv_permissions(venv_root: Path) -> list[str]:

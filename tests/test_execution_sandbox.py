@@ -152,6 +152,9 @@ class ExecutionSandboxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
             (default_base := base / "sys-py" / "bin").mkdir(parents=True)
+            (default_base / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+            (base / "sys-py" / "lib" / "python3.12").mkdir(parents=True)
+            (base / "sys-py" / "lib" / "python3.12" / "site.py").write_text("# stdlib\n", encoding="utf-8")
             venv = _make_fake_venv(base / "audit-venv", base_home=default_base)
             real_run, seen_argv = subprocess.run, []
 
@@ -176,13 +179,36 @@ class ExecutionSandboxTests(unittest.TestCase):
             self.assertEqual(seen_argv[0][1:3], ["-I", "-B"])
             self.assertFalse(verify_readonly_sandbox(base / "does-not-exist").healthy)
 
-            # Missing pyvenv.cfg fails closed without running probe
+            # Missing pyvenv.cfg, symlinked/dir pyvenv.cfg, and empty base dir without stdlib all fail closed
             no_cfg_venv = _make_fake_venv(base / "no-cfg-venv")
             with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as nocfg_mock:
                 nocfg_report = verify_readonly_sandbox(no_cfg_venv)
             nocfg_mock.assert_not_called()
             self.assertFalse(nocfg_report.healthy or nocfg_report.readonly_permissions_ok)
             self.assertTrue(any("missing pyvenv.cfg" in issue for issue in nocfg_report.issues), nocfg_report.issues)
+
+            (no_cfg_venv / "pyvenv.cfg").mkdir()
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as dircfg_mock:
+                dircfg_report = verify_readonly_sandbox(no_cfg_venv)
+            dircfg_mock.assert_not_called()
+            self.assertFalse(dircfg_report.healthy or dircfg_report.readonly_permissions_ok)
+            self.assertTrue(any("regular non-symlink file" in issue for issue in dircfg_report.issues), dircfg_report.issues)
+            (no_cfg_venv / "pyvenv.cfg").rmdir()
+            (no_cfg_venv / "pyvenv.cfg").symlink_to(base / "sys-py" / "lib" / "python3.12" / "site.py")
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as symcfg_mock:
+                symcfg_report = verify_readonly_sandbox(no_cfg_venv)
+            symcfg_mock.assert_not_called()
+            self.assertFalse(symcfg_report.healthy or symcfg_report.readonly_permissions_ok)
+            self.assertTrue(any("regular non-symlink file" in issue for issue in symcfg_report.issues), symcfg_report.issues)
+            (no_cfg_venv / "pyvenv.cfg").unlink()
+
+            (empty_home := base / "empty-base" / "bin").mkdir(parents=True)
+            (no_cfg_venv / "pyvenv.cfg").write_text(f"home = {empty_home}\n", encoding="utf-8")
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as emp_mock:
+                emp_report = verify_readonly_sandbox(no_cfg_venv)
+            emp_mock.assert_not_called()
+            self.assertFalse(emp_report.healthy or emp_report.readonly_permissions_ok)
+            self.assertTrue(any("unable to locate and verify base Python standard library" in issue for issue in emp_report.issues), emp_report.issues)
 
             pkg_rel = "lib/python3.12/site-packages/pkg.py"
             for label, fake_stat, fake_euid, expected_msg in (
@@ -253,6 +279,7 @@ class ExecutionSandboxTests(unittest.TestCase):
             os.chmod(copied_py, 0o555)
             base_py_root = base / "base-py"
             (base_py_home := base_py_root / "bin").mkdir(parents=True)
+            (base_py_home / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
             (base_py_stdlib := base_py_root / "lib" / "python3.12").mkdir(parents=True)
             (base_site_py := base_py_stdlib / "site.py").write_text("# stdlib\n", encoding="utf-8")
             (linked_target := base / "linked-stdlib-pkg").mkdir()
