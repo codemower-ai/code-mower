@@ -2199,6 +2199,63 @@ class UpgradeTests(unittest.TestCase):
             co_r, co_c = upgrade.run_upgrade(repo=sup_repo, profile="recommended", dry_run=True, no_actionlint=True)
             self.assertEqual(co_c, 0)
             self.assertEqual(next(f["status"] for f in co_r["files"] if f["path"] == ".github/workflows/weekly-status.yml"), "update")
+
+            # Extra custom jobs (including reusable workflow `uses: ./.github/workflows/custom-check.yml`)
+            # and job-level `uses:` overrides fail closed both with PyYAML and under pure-stdlib fallback.
+            weekly_extra_job = weekly_base + "\n  custom-check:\n    uses: ./.github/workflows/custom-check.yml\n"
+            weekly_orig.write_text(weekly_extra_job, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as ej_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("custom-check", str(ej_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as ej_ny_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("custom-check", str(ej_ny_ctx.exception))
+            weekly_job_uses = re.sub(
+                r"(?s)  report:\n.*",
+                "  report:\n    uses: ./.github/workflows/custom-weekly.yml\n",
+                weekly_base,
+                count=1,
+            )
+            weekly_orig.write_text(weekly_job_uses, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as ju_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("job-level uses", str(ju_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as ju_ny_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("job-level uses", str(ju_ny_ctx.exception))
+
+            # Customized `with:` inputs on workflow actions (e.g. `submodules: recursive` or
+            # `persist-credentials: true` on `actions/checkout`) fail closed both with PyYAML
+            # and under pure-stdlib fallback instead of being silently dropped.
+            for with_mod, expected_key in (
+                (
+                    weekly_base.replace(
+                        "          persist-credentials: false\n",
+                        "          persist-credentials: false\n          submodules: recursive\n",
+                        1,
+                    ),
+                    "submodules",
+                ),
+                (
+                    weekly_base.replace(
+                        "          persist-credentials: false\n",
+                        "          persist-credentials: true\n",
+                        1,
+                    ),
+                    "persist-credentials",
+                ),
+            ):
+                self.assertNotEqual(with_mod, weekly_base, msg=expected_key)
+                weekly_orig.write_text(with_mod, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=expected_key) as wm_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn(expected_key, str(wm_ctx.exception))
+                with patch.dict(sys.modules, {"yaml": None}):
+                    with self.assertRaises(upgrade.UpgradeError, msg=f"{expected_key}-noyaml") as wm_ny_ctx:
+                        upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                    self.assertIn(expected_key, str(wm_ny_ctx.exception))
             weekly_orig.write_text(weekly_base, encoding="utf-8")
 
             # (g) Custom step `with.token` inputs (e.g. actions/checkout with custom token) fail

@@ -101,6 +101,8 @@ FLOW_WORKING_DIR_RE = re.compile(r"""\{[^}\n]*(?:["']?working-directory["']?)\s*
 RUNS_ON_KEY_RE = re.compile(r"""^(?:"runs-on"|'runs-on'|runs-on)\s*:(.*)$""")
 STEP_USES_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
 FLOW_STEP_USES_RE = re.compile(r"""\{[^}\n]*(?:["']?uses["']?)\s*:\s*([^,}]+)""")
+JOB_USES_KEY_RE = re.compile(r"""^(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
+STEP_WITH_KEY_RE = re.compile(r"""^(?:-\s+)?(?:"with"|'with'|with)\s*:(.*)$""")
 
 
 def _load_yaml_module() -> Any | None:
@@ -337,6 +339,201 @@ def _extract_workflow_shell_standalone_assignments(text: str) -> dict[str, set[s
             raw_v = m.group(2).strip()
             found.setdefault(k, set()).add(raw_v)
     return found
+
+
+def _normalize_yaml_scalar_value(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bool):
+        return "true" if raw else "false"
+    if isinstance(raw, (int, float, str)):
+        return str(raw).strip()
+    return json.dumps(raw, sort_keys=True)
+
+
+def _extract_workflow_jobs_and_uses(text: str) -> dict[str, str | None]:
+    yaml_mod = _load_yaml_module()
+    out: dict[str, str | None] = {}
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                jkey = str(jid)
+                raw_uses = job.get("uses") if isinstance(job, Mapping) else None
+                out[jkey] = _normalize_step_uses(raw_uses) if isinstance(raw_uses, str) and raw_uses.strip() else None
+        return out
+    lines = text.splitlines()
+    _, bounds, _, jobs_count, unparsed_job = _parse_job_steps(lines)
+    if unparsed_job or (jobs_count == 0 and re.search(r"(?m)^jobs\s*:\s*\{", text)):
+        raise UpgradeError(
+            "cannot parse flow-style or complex workflow jobs mapping without PyYAML; reconcile manually",
+            config_valid=True,
+        )
+    for jid, (js, je) in bounds.items():
+        out[jid] = None
+        child_ind = -1
+        for i in range(js + 1, je):
+            ln = lines[i]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            cur_ind = len(ln) - len(ln.lstrip(" "))
+            if child_ind < 0:
+                child_ind = cur_ind
+            if cur_ind == child_ind:
+                cleaned = _strip_yaml_comment(stripped)
+                if m := JOB_USES_KEY_RE.match(cleaned):
+                    out[jid] = _normalize_step_uses(_unquote_yaml_value(m.group(1))) or None
+                    break
+    return out
+
+
+def _extract_step_with_map_stdlib(step_lines: Sequence[str]) -> dict[str, str]:
+    if not step_lines:
+        return {}
+    first_raw = step_lines[0]
+    first_clean = _strip_yaml_comment(first_raw)
+    if re.search(r"""\{[^}\n]*(?:["']?with["']?)\s*:""", first_clean):
+        raise UpgradeError(
+            "cannot parse flow-style step with: mapping without PyYAML; reconcile manually",
+            config_valid=True,
+        )
+    m_dash = re.match(r"^(\s*-\s+)", first_raw)
+    key_ind = len(m_dash.group(1)) if m_dash else -1
+    with_idx, with_ind, with_rhs = -1, -1, ""
+    if m0 := STEP_WITH_KEY_RE.match(first_clean.strip()):
+        with_idx, with_ind, with_rhs = 0, len(first_raw) - len(first_raw.lstrip(" ")), m0.group(1).strip()
+    else:
+        for idx in range(1, len(step_lines)):
+            ln = step_lines[idx]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            ln_ind = len(ln) - len(ln.lstrip(" "))
+            if key_ind < 0:
+                key_ind = ln_ind
+            if ln_ind == key_ind:
+                cleaned = _strip_yaml_comment(stripped)
+                if mw := STEP_WITH_KEY_RE.match(cleaned):
+                    with_idx, with_ind, with_rhs = idx, ln_ind, mw.group(1).strip()
+                    break
+    if with_idx < 0:
+        return {}
+    if with_rhs.startswith("{"):
+        return {k: v for k, v in _parse_flow_env_entries(with_rhs)}
+    if with_rhs:
+        raise UpgradeError(
+            "cannot parse scalar or malformed step with: value without PyYAML; reconcile manually",
+            config_valid=True,
+        )
+    end_idx, _ = _capture_yaml_block(step_lines, with_idx, with_ind)
+    entry_re = re.compile(r"""^\s+(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:\s*(.*)$""")
+    out: dict[str, str] = {}
+    child_ind, idx = -1, with_idx + 1
+    while idx < end_idx:
+        ln = step_lines[idx]
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        cur_ind = len(ln) - len(ln.lstrip(" "))
+        if child_ind < 0:
+            child_ind = cur_ind
+        if cur_ind == child_ind and (m := entry_re.match(ln)):
+            k = m.group(1) or m.group(2) or m.group(3)
+            raw_v = _strip_yaml_comment(m.group(4)).strip()
+            if raw_v in ("|", "|-", "|+", ">", ">-", ">+"):
+                b_end, next_idx = _capture_yaml_block(step_lines, idx, cur_ind)
+                out[k] = "\n".join(c.strip() for c in step_lines[idx + 1 : b_end] if c.strip())
+                idx = next_idx
+                continue
+            if not raw_v:
+                b_end, next_idx = _capture_yaml_block(step_lines, idx, cur_ind)
+                nested = [c.strip() for c in step_lines[idx + 1 : b_end] if c.strip() and not c.strip().startswith("#")]
+                out[k] = "\n".join(nested) if nested else ""
+                idx = next_idx
+                continue
+            if raw_v in ("~", "null", "Null", "NULL"):
+                val = ""
+            elif raw_v in ("True", "TRUE"):
+                val = "true"
+            elif raw_v in ("False", "FALSE"):
+                val = "false"
+            else:
+                val = _unquote_yaml_value(raw_v).strip()
+            out[k] = val
+        idx += 1
+    return out
+
+
+def _extract_workflow_step_with_maps(text: str) -> dict[tuple[str, str, int], dict[str, str]]:
+    yaml_mod = _load_yaml_module()
+    out: dict[tuple[str, str, int], dict[str, str]] = {}
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                if not isinstance(job, Mapping) or not isinstance(job.get("steps"), list):
+                    continue
+                jkey = str(jid)
+                occ: dict[str, int] = {}
+                for st in job["steps"]:
+                    if not isinstance(st, Mapping):
+                        continue
+                    raw_uses = st.get("uses")
+                    if not isinstance(raw_uses, str):
+                        continue
+                    norm = _normalize_step_uses(raw_uses)
+                    if not norm or norm == "actions/create-github-app-token":
+                        continue
+                    idx = occ.get(norm, 0)
+                    occ[norm] = idx + 1
+                    raw_with = st.get("with")
+                    w_map: dict[str, str] = {}
+                    if isinstance(raw_with, Mapping):
+                        for wk, wv in raw_with.items():
+                            w_map[str(wk)] = _normalize_yaml_scalar_value(wv)
+                    out[(jkey, norm, idx)] = w_map
+        return out
+    lines = text.splitlines()
+    jobs, _, _, _, _ = _parse_job_steps(lines)
+    for jid, spans in jobs.items():
+        occ = {}
+        for _, _, s, e in spans:
+            step_lines = lines[s:e]
+            step_uses = ""
+            first_raw = step_lines[0]
+            first_clean = _strip_yaml_comment(first_raw)
+            if fm := FLOW_STEP_USES_RE.search(first_clean):
+                step_uses = _normalize_step_uses(_unquote_yaml_value(fm.group(1)))
+            elif m := STEP_USES_KEY_RE.match(first_clean):
+                step_uses = _normalize_step_uses(_unquote_yaml_value(m.group(1)))
+            else:
+                m_dash = re.match(r"^(\s*-\s+)", first_raw)
+                key_ind = len(m_dash.group(1)) if m_dash else -1
+                for ln in step_lines[1:]:
+                    if not ln.strip() or ln.strip().startswith("#"):
+                        continue
+                    ln_ind = len(ln) - len(ln.lstrip(" "))
+                    if key_ind < 0:
+                        key_ind = ln_ind
+                    if ln_ind == key_ind:
+                        cleaned = _strip_yaml_comment(ln)
+                        if m := STEP_USES_KEY_RE.match(cleaned):
+                            step_uses = _normalize_step_uses(_unquote_yaml_value(m.group(1)))
+                            break
+            if not step_uses or step_uses == "actions/create-github-app-token":
+                continue
+            idx = occ.get(step_uses, 0)
+            occ[step_uses] = idx + 1
+            out[(jid, step_uses, idx)] = _extract_step_with_map_stdlib(step_lines)
+    return out
 
 
 def _normalize_step_uses(raw: str) -> str:
@@ -2448,10 +2645,38 @@ def run_upgrade(
                 preserved.add("github_app_token_step")
             override_secrets.update((set(GHA_SECRET_REF_RE.findall(rendered)) - base_secrets) - {"GITHUB_TOKEN"})
             override_vars.update(set(GHA_VAR_REF_RE.findall(rendered)) - base_vars)
+            ex_jobs = _extract_workflow_jobs_and_uses(existing)
+            gen_jobs = _extract_workflow_jobs_and_uses(rendered)
+            if extra_jobs := sorted(jid for jid in ex_jobs if jid not in gen_jobs):
+                raise UpgradeError(
+                    f"cannot overwrite custom workflow job(s) ({', '.join(extra_jobs)}) in {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
+            if custom_job_uses := sorted(jid for jid, u in ex_jobs.items() if jid in gen_jobs and u != gen_jobs[jid]):
+                raise UpgradeError(
+                    f"cannot overwrite custom job-level uses workflow in job(s) ({', '.join(custom_job_uses)}) of {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
             custom_uses = sorted(_extract_workflow_step_uses(existing) - _extract_workflow_step_uses(rendered))
             if custom_uses:
                 raise UpgradeError(
                     f"cannot overwrite custom workflow step uses action(s) ({', '.join(custom_uses)}) in {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
+            ex_step_with = _extract_workflow_step_with_maps(existing)
+            gen_step_with = _extract_workflow_step_with_maps(rendered)
+            custom_with_diffs: list[str] = []
+            for (jid, uses_name, occ_idx), ex_w in sorted(ex_step_with.items()):
+                if (jid, uses_name, occ_idx) not in gen_step_with:
+                    custom_with_diffs.append(f"{jid}:{uses_name}")
+                    continue
+                gen_w = gen_step_with[(jid, uses_name, occ_idx)]
+                bad_keys = sorted(k for k, v in ex_w.items() if k not in gen_w or gen_w[k] != v)
+                if bad_keys:
+                    custom_with_diffs.append(f"{jid}:{uses_name}({', '.join(bad_keys)})")
+            if custom_with_diffs:
+                raise UpgradeError(
+                    f"cannot overwrite custom step with: input(s) ({', '.join(custom_with_diffs)}) in {rel_path}; reconcile manually",
                     config_valid=True,
                 )
             custom_support_paths = sorted(_extract_workflow_support_paths(existing) - _extract_workflow_support_paths(rendered))
