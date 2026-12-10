@@ -197,10 +197,16 @@ def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_he
     up = expected_lane.upper()
     block_tr = f"<!-- {up}_AUDIT_STATE: {expected_lane}-audit-blocked -->"
     pass_tr = f"<!-- {up}_AUDIT_STATE: {expected_lane}-audit-done -->"
-    if any(f.is_blocker for f in sanitized[0]) or (block_tr in body and pass_tr not in body):
+    requeue_tr = f"<!-- {up}_AUDIT_STATE: needs-{expected_lane}-audit -->"
+    has_block_tr = body.count(block_tr) == 1 and pass_tr not in body and requeue_tr not in body
+    has_pass_tr = body.count(pass_tr) == 1 and block_tr not in body and requeue_tr not in body
+    has_always_blocker = any(f.severity in {"P0", "P1"} for f in sanitized[0])
+    if has_always_blocker or has_block_tr:
         verdict: str | None = "BLOCKED"
-    elif pass_tr in body and block_tr not in body:
+    elif has_pass_tr:
         verdict = "PASS"
+    elif any(f.is_blocker for f in sanitized[0]):
+        verdict = "BLOCKED"
     else:
         verdict = None
     return PriorFindingsResult(comment_sha, sanitized[0], sanitized[1], True, verdict)

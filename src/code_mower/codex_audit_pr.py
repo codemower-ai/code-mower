@@ -1124,7 +1124,7 @@ def _build_review_context_diagnostics(
     diff_range = f"{base_ref}...{head_sha}"
     names = _run_git_text(
         local_repo,
-        ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames", diff_range],
+        ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", diff_range],
     )
     diff_bytes = _count_git_stdout_bytes(
         local_repo,
@@ -1148,7 +1148,7 @@ def _build_review_context_diagnostics(
         explicit_budget_usd=max_budget_usd,
         target_diff_bytes=max_diff_bytes,
     )
-    changed_files = tuple(line.strip() for line in names.splitlines() if line.strip())
+    changed_files = tuple(line for line in names.splitlines() if line)
     return ReviewContextDiagnostics(
         base_ref=base_ref,
         head_sha=head_sha,

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from code_mower import audit_publication, claude_audit_pr, codex_audit_pr, policy_profiles
+from code_mower import audit_publication, claude_audit_pr, codex_audit_pr, delta_audit, policy_profiles
 from lineage_consumer_fixtures import complete_pr, pinned_repo
 
 SHA = "a" * 40
@@ -104,6 +105,21 @@ class LiveDeltaPolicyTests(unittest.TestCase):
                 v_block = parse_fn(_verdict_payload(schema, verdict="pass", severity=sev), policy_profile="solo")
                 self.assertEqual((v_block.verdict, v_block.blocker_count), ("BLOCKED", 1))
             self.assertEqual(parse_fn(_verdict_payload(schema, verdict="blocked", severity="P3"), policy_profile="solo").verdict, "UNKNOWN")
+            # Round-trip delta history preserves PASS for solo P2-only comments and fails closed on P1/BLOCKED.
+            lane = "claude" if mod is claude_audit_pr else "codex"
+            prior_pass = delta_audit.extract_prior_findings_from_comments(
+                [{"user": {"login": f"{lane}-audit-bot[bot]"}, "body": comment}], lane=lane, current_head_sha="b" * 40
+            )
+            self.assertEqual((prior_pass.prev_head_sha, prior_pass.prior_verdict, len(prior_pass.findings), prior_pass.findings[0].severity), (SHA, "PASS", 1, "P2"))
+            prior_blocked = delta_audit.extract_prior_findings_from_comments(
+                [{"user": {"login": f"{lane}-audit-bot[bot]"}, "body": mod.format_comment(legacy, SHA)}], lane=lane, current_head_sha="b" * 40
+            )
+            self.assertEqual(prior_blocked.prior_verdict, "BLOCKED")
+            tampered_p1 = mod.format_comment(parse_fn(_verdict_payload(schema, verdict="blocked", severity="P1"), policy_profile="solo"), SHA).replace(mod.BLOCKED_TRAILER, mod.DONE_TRAILER)
+            self.assertEqual(
+                delta_audit.extract_prior_findings_from_comments([{"user": {"login": f"{lane}-audit-bot[bot]"}, "body": tampered_p1}], lane=lane, current_head_sha="b" * 40).prior_verdict,
+                "BLOCKED",
+            )
             with mock.patch.dict(os.environ, {"CODE_MOWER_POLICY_PROFILE": "solo", "CODE_MOWER_PATH_PROFILE_RULES": "docs/=solo"}, clear=False):
                 args = mod._parse_args(["--repo", "o/r", "--pr", "1"])
                 self.assertEqual((args.policy_profile, args.path_profile_rules), ("solo", "docs/=solo"))
@@ -149,6 +165,41 @@ class LiveDeltaPolicyTests(unittest.TestCase):
                 ):
                     res = codex_audit_pr.audit_pr(cfg, "owner/repo", 7)
                 self.assertEqual((res.verdict, res.parsed.policy_profile if res.parsed else None), expected)
+
+    def test_renames_include_both_paths_for_policy_resolution_in_both_runners(self) -> None:
+        rules = {"docs/": "solo", "auth/": "regulated"}
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            def _git(*args: str) -> str:
+                return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+            _git("init", "-q", "-b", "main")
+            _git("config", "user.name", "Test")
+            _git("config", "user.email", "test@example.invalid")
+            _git("config", "diff.renames", "true")
+            (repo / "auth").mkdir()
+            (repo / "auth" / "jwt.py").write_text("TOKEN_TTL = 60\n", encoding="utf-8")
+            _git("add", "auth/jwt.py")
+            _git("commit", "-q", "-m", "base")
+            base_sha = _git("rev-parse", "HEAD")
+            (repo / "docs").mkdir()
+            _git("mv", "auth/jwt.py", "docs/jwt.md")
+            _git("commit", "-q", "-m", "move auth to docs")
+            head_sha = _git("rev-parse", "HEAD")
+
+            with (
+                mock.patch.object(claude_audit_pr, "_fetch_base_sha_for_diff", return_value=base_sha),
+                mock.patch.object(claude_audit_pr, "_fetch_pr_head_sha_for_diff", return_value=head_sha),
+            ):
+                claude_diff = claude_audit_pr._build_diff_context(repo, 9, base_sha, 10_000, head_sha)
+            codex_diag = codex_audit_pr._build_review_context_diagnostics(repo, base_ref=base_sha, head_sha=head_sha)
+
+            for changed in (claude_diff.changed_files, codex_diag.changed_files):
+                self.assertEqual(set(changed), {"auth/jwt.py", "docs/jwt.md"})
+                resolved = policy_profiles.resolve_live_audit_profile("team", rules, changed)
+                self.assertIsNotNone(resolved)
+                assert resolved is not None
+                self.assertEqual(resolved.profile.name, "regulated")
 
 
 if __name__ == "__main__":
