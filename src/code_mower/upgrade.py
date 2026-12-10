@@ -356,8 +356,10 @@ def _normalize_yaml_scalar_value(raw: Any) -> str:
         return ""
     if isinstance(raw, bool):
         return "true" if raw else "false"
-    if isinstance(raw, (int, float, str)):
-        return str(raw).strip()
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, (int, float)):
+        return str(raw)
     return json.dumps(raw, sort_keys=True)
 
 
@@ -473,7 +475,7 @@ def _extract_step_with_map_stdlib(step_lines: Sequence[str]) -> dict[str, str]:
             elif raw_v in ("False", "FALSE"):
                 val = "false"
             else:
-                val = _unquote_yaml_value(raw_v).strip()
+                val = _unquote_yaml_value(raw_v)
             out[k] = val
         idx += 1
     return out
@@ -938,7 +940,7 @@ def _parse_flow_env_entries(raw_rhs: str) -> list[tuple[str, str]]:
                 "cannot parse malformed key in flow YAML env mapping without PyYAML; reconcile manually",
                 config_valid=True,
             )
-        v = "" if raw_v in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_v).strip()
+        v = "" if raw_v in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_v)
         entries.append((k, v))
     return entries
 
@@ -965,7 +967,7 @@ def _iter_workflow_env_entries_stdlib(text: str) -> list[tuple[str, str]]:
         if in_env and (m := entry_re.match(line)):
             k = m.group(1) or m.group(2) or m.group(3)
             raw_val = _strip_yaml_comment(m.group(4)).strip()
-            v = "" if raw_val in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_val).strip()
+            v = "" if raw_val in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_val)
             entries.append((k, v))
     return entries
 
@@ -1137,7 +1139,7 @@ def _normalize_yaml_obj(val: Any) -> Any:
     if isinstance(val, list):
         return [_normalize_yaml_obj(x) for x in val]
     if isinstance(val, str):
-        return val.strip()
+        return val
     return val
 
 
@@ -1940,8 +1942,6 @@ def _parse_standalone_extra_settings(pin_text: str) -> list[tuple[str, str]]:
         if k in {STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY}:
             continue
         val = _parse_env_value(raw_val, k)
-        if val and (val == STANDALONE_REPO_URL_PLACEHOLDER or cm_migration._is_standalone_pin_placeholder(val)):
-            continue
         if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in val):
             raise UpgradeError(f"unsupported or invalid {k} value in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
         if k in extras and extras[k] != val:
@@ -3486,22 +3486,23 @@ def run_upgrade(
                     f"cannot overwrite custom workflow step uses action(s) ({', '.join(custom_uses)}) in {rel_path}; reconcile manually",
                     config_valid=True,
                 )
-            ex_step_with = _extract_workflow_step_with_maps(existing)
-            gen_step_with = _extract_workflow_step_with_maps(rendered)
-            custom_with_diffs: list[str] = []
-            for (jid, uses_name, occ_idx), ex_w in sorted(ex_step_with.items()):
-                if (jid, uses_name, occ_idx) not in gen_step_with:
-                    custom_with_diffs.append(f"{jid}:{uses_name}")
-                    continue
-                gen_w = gen_step_with[(jid, uses_name, occ_idx)]
-                bad_keys = sorted(k for k, v in ex_w.items() if k not in gen_w or gen_w[k] != v)
-                if bad_keys:
-                    custom_with_diffs.append(f"{jid}:{uses_name}({', '.join(bad_keys)})")
-            if custom_with_diffs:
-                raise UpgradeError(
-                    f"cannot overwrite custom step with: input(s) ({', '.join(custom_with_diffs)}) in {rel_path}; reconcile manually",
-                    config_valid=True,
-                )
+            if not replace_workflows:
+                ex_step_with = _extract_workflow_step_with_maps(existing)
+                gen_step_with = _extract_workflow_step_with_maps(rendered)
+                custom_with_diffs: list[str] = []
+                for (jid, uses_name, occ_idx), ex_w in sorted(ex_step_with.items()):
+                    if (jid, uses_name, occ_idx) not in gen_step_with:
+                        custom_with_diffs.append(f"{jid}:{uses_name}")
+                        continue
+                    gen_w = gen_step_with[(jid, uses_name, occ_idx)]
+                    bad_keys = sorted(k for k, v in ex_w.items() if k not in gen_w or gen_w[k] != v)
+                    if bad_keys:
+                        custom_with_diffs.append(f"{jid}:{uses_name}({', '.join(bad_keys)})")
+                if custom_with_diffs:
+                    raise UpgradeError(
+                        f"cannot overwrite custom step with: input(s) ({', '.join(custom_with_diffs)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                        config_valid=True,
+                    )
             custom_support_paths = sorted(_extract_workflow_support_paths(existing) - _extract_workflow_support_paths(rendered))
             if custom_support_paths:
                 raise UpgradeError(

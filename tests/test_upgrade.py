@@ -1131,6 +1131,8 @@ class UpgradeTests(unittest.TestCase):
                 'export CODE_MOWER_STANDALONE_VENV="/opt/custom-venv"\n'
                 'export CODE_MOWER_STANDALONE_PATH=""\n'
                 'export CODE_MOWER_BOOTSTRAP_PYTHON="/opt/py312/bin/python3"\n'
+                'CUSTOM_PIN_NOTE="TODO"\n'
+                'CUSTOM_PIN_STAGE="TBD"\n'
                 'CODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS="60"\n',
                 encoding="utf-8",
             )
@@ -1145,6 +1147,8 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn('\nCODE_MOWER_STANDALONE_VENV="/opt/custom-venv"\n', exp_pin_text)
             self.assertIn('\nCODE_MOWER_STANDALONE_PATH=""\n', exp_pin_text)
             self.assertIn('\nCODE_MOWER_BOOTSTRAP_PYTHON="/opt/py312/bin/python3"\n', exp_pin_text)
+            self.assertIn('\nCUSTOM_PIN_NOTE="TODO"\n', exp_pin_text)
+            self.assertIn('\nCUSTOM_PIN_STAGE="TBD"\n', exp_pin_text)
             self.assertIn("\nexport CODE_MOWER_BOOTSTRAP_PYTHON\n", exp_pin_text)
             self.assertIn("\nexport CODE_MOWER_STANDALONE_PATH\n", exp_pin_text)
             self.assertIn("\nexport CODE_MOWER_STANDALONE_VENV\n", exp_pin_text)
@@ -2395,6 +2399,23 @@ class UpgradeTests(unittest.TestCase):
                         count=1,
                     ),
                     "NEEDS_OWNER_LABEL",
+                ),
+                (
+                    re.sub(
+                        r'(?m)^([ \t]+NEEDS_OWNER_LABEL:\s*).*$',
+                        r'\1" needs-owner "',
+                        weekly_base,
+                        count=1,
+                    ),
+                    "NEEDS_OWNER_LABEL",
+                ),
+                (
+                    weekly_base.replace(
+                        '          python-version: "3.12"\n',
+                        '          python-version: " 3.12 "\n',
+                        1,
+                    ),
+                    "python-version",
                 ),
             ):
                 self.assertNotEqual(mod_text, weekly_base, msg=expected_msg)
