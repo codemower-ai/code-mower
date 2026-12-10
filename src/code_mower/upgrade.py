@@ -128,6 +128,54 @@ def _extract_workflow_env_json(text: str, env_key: str) -> tuple[bool, Any]:
     return False, None
 
 
+def _extract_workflow_env_scalar(text: str, env_key: str) -> str | None:
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping):
+            env_maps: list[Mapping[str, Any]] = []
+            if isinstance(wf.get("env"), Mapping):
+                env_maps.append(wf["env"])
+            if isinstance(wf.get("jobs"), Mapping):
+                for job in wf["jobs"].values():
+                    if isinstance(job, Mapping):
+                        if isinstance(job.get("env"), Mapping):
+                            env_maps.append(job["env"])
+                        if isinstance(job.get("steps"), list):
+                            env_maps.extend(
+                                st["env"]
+                                for st in job["steps"]
+                                if isinstance(st, Mapping) and isinstance(st.get("env"), Mapping)
+                            )
+            for env_map in env_maps:
+                raw = env_map.get(env_key)
+                if isinstance(raw, str):
+                    val = raw.strip()
+                    if val and "${{" not in val:
+                        return val
+        return None
+    key_re = re.compile(rf"^\s+{re.escape(env_key)}\s*:\s*(.+)$")
+    in_env, env_ind = False, -1
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cur_ind = len(line) - len(line.lstrip(" "))
+        if in_env and cur_ind <= env_ind:
+            in_env = False
+        if re.match(r"""^(?:-\s+)?(?:env|"env"|'env')\s*:\s*(?:#.*)?$""", stripped):
+            in_env, env_ind = True, cur_ind
+            continue
+        if in_env and (m := key_re.match(line)):
+            val = _unquote_yaml_value(m.group(1)).strip()
+            if val and "${{" not in val:
+                return val
+    return None
+
+
 class UpgradeError(RuntimeError):
     """Fail-closed error for invalid config, paths, pin refs, or workflow lint."""
 
@@ -259,8 +307,15 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
             _add_lane(md.stem)
 
     repo_only = [{"path": p, "classification": "repo-only"} for p in sorted(cm_migration.SETUP_DRIFT_BUILDER_PATHS) if _validate_managed_path(repo_root, p).is_file()]
-    for x in cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False).get("suggested_builders") or ():
+    hint = cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False)
+    for x in hint.get("suggested_builders") or ():
         _add_lane(str(x))
+    if not detected and (repo_only or hint.get("status") == "warn"):
+        found_paths = ", ".join(item["path"] for item in repo_only) or "builder infrastructure"
+        raise UpgradeError(
+            f"detected builder infrastructure ({found_paths}) but could not infer enabled builder lanes; pass --builders <lanes>",
+            config_valid=True,
+        )
     return tuple(dict.fromkeys(detected))
 
 
@@ -374,9 +429,26 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
         return existing_ref, existing_url, extra_settings, True
     wf_dir = repo_root / ".github" / "workflows"
     if not (repo_root / ".github").is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
-        for wf in sorted(wf_dir.glob("*.yml")):
-            if not wf.is_symlink() and wf.is_file() and (ref := cm_migration._parse_standalone_pin_ref(_read_utf8(wf, wf.name))) and not cm_migration._is_standalone_pin_placeholder(ref):
-                return _validate_pin_ref(ref), existing_url, extra_settings, True
+        extra_keys = {k for k, _ in extra_settings}
+        recovered_ref: str | None = None
+        for wf in sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"}):
+            if wf.is_symlink() or not wf.is_file():
+                continue
+            wf_text = _read_utf8(wf, wf.name)
+            if "CODE_MOWER_STANDALONE_SOURCE_DIR" not in extra_keys:
+                src_dir = _extract_workflow_env_scalar(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR")
+                if src_dir and not cm_migration._is_standalone_pin_placeholder(src_dir):
+                    if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in src_dir):
+                        raise UpgradeError(f"unsupported or invalid CODE_MOWER_STANDALONE_SOURCE_DIR value in {wf.name}", config_valid=True)
+                    extra_settings.append(("CODE_MOWER_STANDALONE_SOURCE_DIR", src_dir))
+                    extra_keys.add("CODE_MOWER_STANDALONE_SOURCE_DIR")
+                    has_extra = True
+            if recovered_ref is None:
+                cand_ref = _extract_workflow_env_scalar(wf_text, STANDALONE_REF_KEY) or cm_migration._parse_standalone_pin_ref(wf_text)
+                if cand_ref and not cm_migration._is_standalone_pin_placeholder(cand_ref):
+                    recovered_ref = _validate_pin_ref(cand_ref)
+        if recovered_ref is not None:
+            return recovered_ref, existing_url, extra_settings, True
     return None, existing_url, extra_settings, has_extra
 
 

@@ -544,6 +544,31 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(upgrade.UpgradeError):
                     upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
 
+            # Recover reviewed pin ref (and CODE_MOWER_STANDALONE_SOURCE_DIR) from workflow YAML `env:`
+            # when the pin file is missing or contains a placeholder, both with and without PyYAML.
+            pin_file.unlink()
+            shadow_wf = repo / ".github/workflows/standalone-shadow.yml"
+            shadow_wf.write_text(
+                "name: Shadow\n"
+                "on: workflow_dispatch\n"
+                "env:\n"
+                '  CODE_MOWER_STANDALONE_REF: "v1.9.0+build.2"\n'
+                '  CODE_MOWER_STANDALONE_SOURCE_DIR: "/opt/recovered-src"\n'
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            with patch.dict(sys.modules, {"yaml": None}):
+                rec_r, rec_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((rec_c, rec_r["pin_ref"]), (0, "v1.9.0+build.2"))
+            self.assertIn("standalone_pin", rec_r["preserved_customizations"])
+            recovered_pin = pin_file.read_text(encoding="utf-8")
+            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.9.0+build.2"', recovered_pin)
+            self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"', recovered_pin)
+
     def test_workflow_permissions_preserved_and_unmatched_or_malformed_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
@@ -784,6 +809,18 @@ class UpgradeTests(unittest.TestCase):
                 perm_merged, perm_ok = upgrade._preserve_workflow_permissions(perm_ex, perm_wf, ".github/workflows/p.yml")
                 self.assertTrue(perm_ok)
                 self.assertIn("checks: write", perm_merged)
+
+            # Ambiguous builder infrastructure (e.g. lane-mac-runner.yml / run_mac_lane.sh without
+            # dispatch metadata or lane docs) fails closed requiring explicit --builders.
+            ambig_b = _make_repo(root, "ambig_builders")
+            (ambig_b / ".github/workflows/lane-mac-runner.yml").write_text("name: Mac Runner\non: workflow_dispatch\njobs:\n  run:\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n", encoding="utf-8")
+            (ambig_b / "tools/lanes").mkdir(parents=True, exist_ok=True)
+            (ambig_b / "tools/lanes/run_mac_lane.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as ambig_ctx:
+                upgrade.run_upgrade(repo=ambig_b, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("--builders", str(ambig_ctx.exception))
+            exp_r, exp_c = upgrade.run_upgrade(repo=ambig_b, profile="recommended", builders="codex", replace_wrappers=True, no_actionlint=True)
+            self.assertEqual((exp_c, exp_r["builders"]), (0, ["codex"]))
 
     def test_profile_resolution_builders_precedence_and_placeholder_rejection(self) -> None:
         base_cfg = config.load_config(EXAMPLE_CONFIG)
