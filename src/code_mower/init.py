@@ -3377,7 +3377,8 @@ def render_init_plan(
         if code_mower_agent_rules.agent_rules_ignored_by_gitignore(repo_root):
             warnings.append(
                 f"{AGENT_RULES_PATH}: currently ignored by .gitignore; replace '.code-mower/' with "
-                "'.code-mower/*' and '!.code-mower/AGENT_RULES.md' so generated agent rules can be committed"
+                "'**/.code-mower/', '!/.code-mower/', '/.code-mower/*', and '!/.code-mower/AGENT_RULES.md' "
+                "so generated agent rules can be committed while nested runtime state stays ignored"
             )
 
     has_audit_lanes = any(lane.get("type") == "audit" for lane in selected_lanes.values())

@@ -2240,10 +2240,14 @@ _BOARD_HTML = """<!doctype html>
     // gate-shaped: an unrelated `security-gate` check is an ordinary check,
     // not a Code Mower publisher.
     const GATE_PUBLISHER_NAMES = ["code mower gate", "publish code mower gate status"];
+    const REUSABLE_GATE_PUBLISHER_SUFFIX = " / publish code mower gate status";
     // Case- and whitespace-insensitive comparison for payload identifiers.
     const normalized = (value) => text(value).trim().toLowerCase().replace(/\\s+/g, " ");
     const isGateContext = (name) => normalized(name) === GATE_CONTEXT;
-    const isGatePublisher = (name) => GATE_PUBLISHER_NAMES.includes(normalized(name));
+    const isGatePublisher = (name) => {
+      const norm = normalized(name);
+      return GATE_PUBLISHER_NAMES.includes(norm) || (norm.length > REUSABLE_GATE_PUBLISHER_SUFFIX.length && norm.endsWith(REUSABLE_GATE_PUBLISHER_SUFFIX));
+    };
     function gateVerdict(pr) {
       const list = Array.isArray(pr?.checks) ? pr.checks : [];
       const verdict = list.find(check => isGateContext(check?.name));

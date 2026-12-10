@@ -1283,22 +1283,26 @@ class AgentRulesTests(unittest.TestCase):
             )
             with self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=bad_am_ctx_dir, reusable_gate_ref="v1.8.0")
-            # .gitignore keeps .code-mower/AGENT_RULES.md trackable while ignoring runtime state
+            # .gitignore keeps root .code-mower/AGENT_RULES.md trackable while recursively ignoring runtime state & nested .code-mower/
             ign_rules = subprocess.run(["git", "check-ignore", agent_rules.AGENT_RULES_PATH], cwd=ROOT, capture_output=True, text=True, check=False)
             ign_state = subprocess.run(["git", "check-ignore", ".code-mower/runtime-state.json"], cwd=ROOT, capture_output=True, text=True, check=False)
+            ign_nested_state = subprocess.run(["git", "check-ignore", "sub/.code-mower/runtime-state.json"], cwd=ROOT, capture_output=True, text=True, check=False)
+            ign_nested_rules = subprocess.run(["git", "check-ignore", "sub/.code-mower/AGENT_RULES.md"], cwd=ROOT, capture_output=True, text=True, check=False)
             self.assertNotEqual(ign_rules.returncode, 0, msg=f"AGENT_RULES.md should not be gitignored: {ign_rules.stdout}")
             self.assertEqual(ign_state.returncode, 0, msg="runtime state under .code-mower/ should stay gitignored")
-            # Target repo ignoring .code-mower/ triggers a clear warning in init plan; un-ignoring AGENT_RULES.md clears it
+            self.assertEqual(ign_nested_state.returncode, 0, msg="nested sub/.code-mower/ runtime state should stay gitignored")
+            self.assertEqual(ign_nested_rules.returncode, 0, msg="nested sub/.code-mower/AGENT_RULES.md should stay gitignored")
+            # Target repo ignoring .code-mower/ triggers a clear warning in init plan; recursive un-ignore pattern clears it
             ign_repo = td / "ignored-agent-rules-repo"
             ign_repo.mkdir()
             (ign_repo / ".gitignore").write_text(".code-mower/\n", encoding="utf-8")
             ign_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=ign_repo)
             self.assertTrue(
-                any(agent_rules.AGENT_RULES_PATH in w and "!.code-mower/AGENT_RULES.md" in w for w in ign_plan.data["warnings"]),
+                any(agent_rules.AGENT_RULES_PATH in w and "!/.code-mower/AGENT_RULES.md" in w for w in ign_plan.data["warnings"]),
                 msg=ign_plan.data["warnings"],
             )
-            self.assertIn("!.code-mower/AGENT_RULES.md", ign_plan.text)
-            (ign_repo / ".gitignore").write_text(".code-mower/*\n!.code-mower/AGENT_RULES.md\n", encoding="utf-8")
+            self.assertIn("!/.code-mower/AGENT_RULES.md", ign_plan.text)
+            (ign_repo / ".gitignore").write_text("**/.code-mower/\n!/.code-mower/\n/.code-mower/*\n!/.code-mower/AGENT_RULES.md\n", encoding="utf-8")
             unign_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=ign_repo)
             self.assertFalse(any(agent_rules.AGENT_RULES_PATH in w for w in unign_plan.data["warnings"]))
 

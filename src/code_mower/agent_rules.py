@@ -878,7 +878,7 @@ def agent_rules_ignored_by_gitignore(repo_root: str | Path | None) -> bool:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if line in {".code-mower", ".code-mower/", "/.code-mower", "/.code-mower/"}:
+        if line in {".code-mower", ".code-mower/", "/.code-mower", "/.code-mower/", "**/.code-mower", "**/.code-mower/"}:
             dir_ignored = True
             file_ignored = True
         elif line in {"!.code-mower", "!.code-mower/", "!/.code-mower", "!/.code-mower/"}:
