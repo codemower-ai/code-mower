@@ -62,6 +62,7 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((report["summary"]["created"], report["summary"]["updated"]), (0, 0))
             self.assertGreater(report["summary"]["unchanged"], 10)
             self.assertIn("code-mower.yml", report["preserved_customizations"])
+            self.assertEqual(report["preserved_overrides"], [])
 
     def test_drifted_workflow_and_exec_permission_drift_apply_and_idempotency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -846,6 +847,105 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((res_c, res_r["pin_ref"]), (0, "v2.0.0"))
             self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/org/code-mower-mirror.git"', pin_file.read_text(encoding="utf-8"))
 
+            # Shell `export KEY=value` syntax in tools/code_mower_standalone_pin.env is preserved.
+            shadow_wf.unlink()
+            conflict_wf.unlink()
+            pin_file.write_text(
+                'export CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/example/code-mower.git"\n'
+                'export CODE_MOWER_STANDALONE_REF="v1.7.5"\n'
+                'export CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"\n',
+                encoding="utf-8",
+            )
+            exp_r, exp_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((exp_c, exp_r["pin_ref"]), (0, "v1.7.5"))
+            self.assertIn("standalone_pin", exp_r["preserved_customizations"])
+            exp_pin_text = pin_file.read_text(encoding="utf-8")
+            self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/example/code-mower.git"', exp_pin_text)
+            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.7.5"', exp_pin_text)
+            self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"', exp_pin_text)
+            exp_chk, exp_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((exp_chk_c, exp_chk["summary"]["updated"]), (0, 0))
+            pin_file.write_text(
+                'export CODE_MOWER_STANDALONE_REF="v1.7.5"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError):
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+
+            # Conflicting pin settings across two jobs within a SINGLE workflow fail closed
+            # (both with PyYAML and under pure-stdlib fallback).
+            pin_file.unlink()
+            intra_wf = repo / ".github/workflows/standalone-intra-conflict.yml"
+            intra_wf.write_text(
+                "name: Intra Conflict\n"
+                "on: workflow_dispatch\n"
+                "jobs:\n"
+                "  first:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                '      CODE_MOWER_STANDALONE_REF: "v1.9.0"\n'
+                "    steps:\n"
+                "      - run: echo first\n"
+                "  second:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                '      CODE_MOWER_STANDALONE_REF: "v2.0.0"\n'
+                "    steps:\n"
+                "      - run: echo second\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as intra_ref_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("CODE_MOWER_STANDALONE_REF", str(intra_ref_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as intra_noyaml_ctx:
+                    upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn("CODE_MOWER_STANDALONE_REF", str(intra_noyaml_ctx.exception))
+
+            intra_wf.write_text(
+                "name: Intra URL Conflict\n"
+                "on: workflow_dispatch\n"
+                "jobs:\n"
+                "  first:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                '      CODE_MOWER_STANDALONE_REPO_URL: "https://github.com/org-a/code-mower.git"\n'
+                "    steps:\n"
+                "      - run: echo first\n"
+                "  second:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                '      CODE_MOWER_STANDALONE_REPO_URL: "https://github.com/org-b/code-mower.git"\n'
+                "    steps:\n"
+                "      - run: echo second\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as intra_url_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("CODE_MOWER_STANDALONE_REPO_URL", str(intra_url_ctx.exception))
+
+            intra_wf.write_text(
+                "name: Intra Source Dir Conflict\n"
+                "on: workflow_dispatch\n"
+                "jobs:\n"
+                "  first:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                '      CODE_MOWER_STANDALONE_SOURCE_DIR: "/opt/src-a"\n'
+                "    steps:\n"
+                "      - run: echo first\n"
+                "  second:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                '      CODE_MOWER_STANDALONE_SOURCE_DIR: "/opt/src-b"\n'
+                "    steps:\n"
+                "      - run: echo second\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as intra_src_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("CODE_MOWER_STANDALONE_SOURCE_DIR", str(intra_src_ctx.exception))
+
     def test_workflow_permissions_preserved_and_unmatched_or_malformed_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
@@ -1245,6 +1345,100 @@ class UpgradeTests(unittest.TestCase):
             with redirect_stderr(err):
                 self.assertEqual(cli.main(["upgrade", "--repo", str(r3), "--profile", "recommended"]), 2)
             self.assertIn("error:", err.getvalue())
+
+    def test_refreshes_existing_setup_summaries_surfaces_overrides_and_reports_partial_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # (a) Existing generated setup summary files are checked for drift and refreshed on apply.
+            repo = _make_repo(root, "summaries")
+            summary_names = ("labels.txt", "required-secrets.txt", "required-variables.txt", "smoke-tests.sh")
+            for name in summary_names:
+                (repo / name).write_text("# stale summary\n", encoding="utf-8")
+            os.chmod(repo / "smoke-tests.sh", 0o644)
+
+            chk_r, chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            chk_by_path = {f["path"]: f["status"] for f in chk_r["files"]}
+            self.assertEqual((chk_c, chk_r["summary"]["updated"]), (1, 4))
+            for name in summary_names:
+                self.assertEqual(chk_by_path[name], "update")
+
+            app_r, app_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((app_c, app_r["summary"]["updated"]), (0, 4))
+            self.assertIn("builder:codex", (repo / "labels.txt").read_text(encoding="utf-8"))
+            self.assertIn("DISPATCH_TOKEN", (repo / "required-secrets.txt").read_text(encoding="utf-8"))
+            self.assertNotIn("# stale summary", (repo / "required-variables.txt").read_text(encoding="utf-8"))
+            self.assertTrue((repo / "smoke-tests.sh").read_text(encoding="utf-8").startswith("#!/usr/bin/env bash\n"))
+            self.assertNotEqual(stat.S_IMODE((repo / "smoke-tests.sh").stat().st_mode) & stat.S_IXUSR, 0)
+
+            clean_r, clean_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            clean_by_path = {f["path"]: f["status"] for f in clean_r["files"]}
+            self.assertEqual((clean_c, clean_r["summary"]["updated"], clean_r["summary"]["created"]), (0, 0, 0))
+            for name in summary_names:
+                self.assertEqual(clean_by_path[name], "unchanged")
+
+            # (b) Preserved workflow permissions, token bindings, and custom App token steps are
+            # surfaced explicitly in both JSON and text output even when bytes are unchanged.
+            notify = repo / ".github/workflows/needs-owner-notify.yml"
+            notify.write_text(
+                notify.read_text(encoding="utf-8")
+                .replace("permissions:\n  issues: write\n  pull-requests: write\n", "permissions:\n  contents: read\n  issues: write\n  pull-requests: write\n", 1)
+                .replace("GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.CUSTOM_NOTIFY_PAT }}", 1),
+                encoding="utf-8",
+            )
+            gate = repo / ".github/workflows/code-mower-gate.yml"
+            gate.write_text(
+                gate.read_text(encoding="utf-8").replace(
+                    "          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n",
+                    "          app-id: ${{ secrets.CUSTOM_GATE_APP_ID }}\n",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            ov_r, ov_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((ov_c, ov_r["summary"]["updated"], ov_r["summary"]["created"]), (0, 0, 0))
+            overrides = ov_r["preserved_overrides"]
+            kinds = {(o["path"], o["kind"], o["field"]) for o in overrides}
+            self.assertIn((".github/workflows/needs-owner-notify.yml", "workflow_permissions", "permissions"), kinds)
+            self.assertIn((".github/workflows/needs-owner-notify.yml", "token_binding", "GH_TOKEN"), kinds)
+            self.assertIn((".github/workflows/code-mower-gate.yml", "github_app_token_step", "step"), kinds)
+            tok_ov = next(o for o in overrides if o["kind"] == "token_binding" and o["field"] == "GH_TOKEN")
+            self.assertEqual(tok_ov["preserved"], "${{ secrets.CUSTOM_NOTIFY_PAT }}")
+            self.assertEqual(tok_ov["displaced"], "${{ github.token }}")
+            rendered_text = upgrade.render_upgrade_text(ov_r)
+            self.assertIn("Preserved overrides (", rendered_text)
+            self.assertIn("${{ secrets.CUSTOM_NOTIFY_PAT }}", rendered_text)
+            self.assertIn("displaced template: ${{ github.token }}", rendered_text)
+            self.assertIn("[top-level permissions]: kept", rendered_text)
+
+            json_out = io.StringIO()
+            with redirect_stdout(json_out):
+                self.assertEqual(cli.main(["upgrade", "--repo", str(repo), "--profile", "recommended", "--check", "--json", "--no-actionlint"]), 0)
+            cli_payload = json.loads(json_out.getvalue())
+            self.assertEqual(cli_payload["preserved_overrides"], overrides)
+
+            # (c) Partial-apply failure names all already-updated paths in UpgradeError.
+            part_repo = _make_repo(root, "partial")
+            f1 = part_repo / ".github/workflows/code-mower-gate.yml"
+            f2 = part_repo / ".github/workflows/needs-owner-notify.yml"
+            f1.write_text(f1.read_text(encoding="utf-8") + "\n# drift-1\n", encoding="utf-8")
+            f2.write_text(f2.read_text(encoding="utf-8") + "\n# drift-2\n", encoding="utf-8")
+            real_write = upgrade._atomic_write
+            call_count = 0
+
+            def fail_on_second(r_root: Path, rel_path: str, text: str, mode: int) -> None:
+                nonlocal call_count
+                call_count += 1
+                if call_count == 2:
+                    raise OSError("simulated write failure")
+                real_write(r_root, rel_path, text, mode)
+
+            with patch.object(upgrade, "_atomic_write", side_effect=fail_on_second):
+                with self.assertRaises(upgrade.UpgradeError) as part_ctx:
+                    upgrade.run_upgrade(repo=part_repo, profile="recommended", no_actionlint=True)
+            err_msg = str(part_ctx.exception)
+            self.assertIn("partial apply", err_msg)
+            self.assertIn(".github/workflows/code-mower-gate.yml", err_msg)
+            self.assertIn("simulated write failure", err_msg)
 
 
 if __name__ == "__main__":

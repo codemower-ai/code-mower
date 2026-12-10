@@ -8,6 +8,7 @@ import difflib
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -37,6 +38,7 @@ STEPS_KEY_RE = re.compile(r"""^(?:steps|"steps"|'steps')\s*:\s*(?:#.*)?$""")
 STANDALONE_REPO_URL_KEY = "CODE_MOWER_STANDALONE_REPO_URL"
 STANDALONE_REF_KEY = cm_migration.STANDALONE_PIN_REF_KEY
 STANDALONE_EXTRA_KEY_RE = re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]+$")
+EXPORT_KEY_PREFIX_RE = re.compile(r"^export[ \t]+([A-Za-z_][A-Za-z0-9_]*)$")
 STANDALONE_UNSAFE_VAL_CHARS = frozenset({'"', "'", "`", "$", "\\", ";", "|", "&"})
 APP_TOKEN_MARKERS = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
 APP_TOKEN_ACTION = "create-github-app-token"
@@ -128,8 +130,9 @@ def _extract_workflow_env_json(text: str, env_key: str) -> tuple[bool, Any]:
     return False, None
 
 
-def _extract_workflow_env_scalar(text: str, env_key: str) -> str | None:
+def _extract_workflow_env_scalars(text: str, env_key: str) -> list[str]:
     yaml_mod = _load_yaml_module()
+    found: list[str] = []
     if yaml_mod is not None:
         try:
             wf = yaml_mod.safe_load(text)
@@ -155,8 +158,8 @@ def _extract_workflow_env_scalar(text: str, env_key: str) -> str | None:
                 if isinstance(raw, str):
                     val = raw.strip()
                     if val and "${{" not in val:
-                        return val
-        return None
+                        found.append(val)
+        return found
     key_re = re.compile(rf"^\s+{re.escape(env_key)}\s*:\s*(.+)$")
     in_env, env_ind = False, -1
     for line in text.splitlines():
@@ -172,8 +175,8 @@ def _extract_workflow_env_scalar(text: str, env_key: str) -> str | None:
         if in_env and (m := key_re.match(line)):
             val = _unquote_yaml_value(m.group(1)).strip()
             if val and "${{" not in val:
-                return val
-    return None
+                found.append(val)
+    return found
 
 
 class UpgradeError(RuntimeError):
@@ -381,6 +384,31 @@ def _parse_env_value(raw_val: str, key: str) -> str:
     return re.sub(r"\s+#.*$", "", raw_val).strip()
 
 
+def _parse_pin_assignment_key(raw_key: str) -> str:
+    k = raw_key.strip()
+    if m := EXPORT_KEY_PREFIX_RE.fullmatch(k):
+        return m.group(1)
+    return k
+
+
+def _extract_workflow_shell_refs(text: str) -> list[str]:
+    found: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, raw_val = stripped.partition("=")
+        if not sep or _parse_pin_assignment_key(key) != STANDALONE_REF_KEY:
+            continue
+        try:
+            parts = shlex.split(raw_val, comments=True, posix=True)
+        except ValueError:
+            continue
+        if parts and parts[0] and "$" not in parts[0] and "${{" not in parts[0]:
+            found.append(parts[0])
+    return found
+
+
 def _parse_standalone_repo_url(pin_text: str) -> str | None:
     found: str | None = None
     for line in pin_text.splitlines():
@@ -388,7 +416,7 @@ def _parse_standalone_repo_url(pin_text: str) -> str | None:
         if not stripped or stripped.startswith("#"):
             continue
         key, sep, raw_val = stripped.partition("=")
-        if not sep or key.strip() != STANDALONE_REPO_URL_KEY:
+        if not sep or _parse_pin_assignment_key(key) != STANDALONE_REPO_URL_KEY:
             continue
         val = _parse_env_value(raw_val, STANDALONE_REPO_URL_KEY)
         if not val or val == STANDALONE_REPO_URL_PLACEHOLDER:
@@ -407,7 +435,7 @@ def _parse_standalone_extra_settings(pin_text: str) -> list[tuple[str, str]]:
         if not stripped or stripped.startswith("#"):
             continue
         key, sep, raw_val = stripped.partition("=")
-        k = key.strip()
+        k = _parse_pin_assignment_key(key)
         if not sep or k in {STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY} or not STANDALONE_EXTRA_KEY_RE.fullmatch(k):
             continue
         val = _parse_env_value(raw_val, k)
@@ -428,7 +456,7 @@ def _parse_standalone_pin_ref_strict(pin_text: str) -> str | None:
         if not stripped or stripped.startswith("#"):
             continue
         key, sep, raw_val = stripped.partition("=")
-        if not sep or key.strip() != STANDALONE_REF_KEY:
+        if not sep or _parse_pin_assignment_key(key) != STANDALONE_REF_KEY:
             continue
         val = _parse_env_value(raw_val, STANDALONE_REF_KEY)
         if not val or cm_migration._is_standalone_pin_placeholder(val):
@@ -461,36 +489,40 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
                 continue
             wf_text = _read_utf8(wf, wf.name)
             if existing_url is None:
-                cand_url = _extract_workflow_env_scalar(wf_text, STANDALONE_REPO_URL_KEY)
-                if cand_url and cand_url != STANDALONE_REPO_URL_PLACEHOLDER and not cm_migration._is_standalone_pin_placeholder(cand_url):
-                    validated_url = _validate_standalone_repo_url(cand_url)
-                    if recovered_url is not None and recovered_url != validated_url:
-                        raise UpgradeError(
-                            f"conflicting {STANDALONE_REPO_URL_KEY} values across workflows; set it explicitly in {pin_rel}",
-                            config_valid=True,
-                        )
-                    recovered_url = validated_url
+                for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY):
+                    if cand_url != STANDALONE_REPO_URL_PLACEHOLDER and not cm_migration._is_standalone_pin_placeholder(cand_url):
+                        validated_url = _validate_standalone_repo_url(cand_url)
+                        if recovered_url is not None and recovered_url != validated_url:
+                            raise UpgradeError(
+                                f"conflicting {STANDALONE_REPO_URL_KEY} values across workflows; set it explicitly in {pin_rel}",
+                                config_valid=True,
+                            )
+                        recovered_url = validated_url
             if "CODE_MOWER_STANDALONE_SOURCE_DIR" not in extra_keys:
-                src_dir = _extract_workflow_env_scalar(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR")
-                if src_dir and not cm_migration._is_standalone_pin_placeholder(src_dir):
-                    if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in src_dir):
-                        raise UpgradeError(f"unsupported or invalid CODE_MOWER_STANDALONE_SOURCE_DIR value in {wf.name}", config_valid=True)
-                    if recovered_src is not None and recovered_src != src_dir:
-                        raise UpgradeError(
-                            "conflicting CODE_MOWER_STANDALONE_SOURCE_DIR values across workflows; set it explicitly in tools/code_mower_standalone_pin.env",
-                            config_valid=True,
-                        )
-                    recovered_src = src_dir
+                for src_dir in _extract_workflow_env_scalars(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR"):
+                    if not cm_migration._is_standalone_pin_placeholder(src_dir):
+                        if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in src_dir):
+                            raise UpgradeError(f"unsupported or invalid CODE_MOWER_STANDALONE_SOURCE_DIR value in {wf.name}", config_valid=True)
+                        if recovered_src is not None and recovered_src != src_dir:
+                            raise UpgradeError(
+                                "conflicting CODE_MOWER_STANDALONE_SOURCE_DIR values across workflows; set it explicitly in tools/code_mower_standalone_pin.env",
+                                config_valid=True,
+                            )
+                        recovered_src = src_dir
             if pin_arg is None and not existing_ref:
-                cand_ref = _extract_workflow_env_scalar(wf_text, STANDALONE_REF_KEY) or cm_migration._parse_standalone_pin_ref(wf_text)
-                if cand_ref and not cm_migration._is_standalone_pin_placeholder(cand_ref):
-                    validated_ref = _validate_pin_ref(cand_ref)
-                    if recovered_ref is not None and recovered_ref != validated_ref:
-                        raise UpgradeError(
-                            f"conflicting {STANDALONE_REF_KEY} values across workflows ({recovered_ref!r} vs {validated_ref!r}); pass --pin <ref>",
-                            config_valid=True,
-                        )
-                    recovered_ref = validated_ref
+                cand_refs = [
+                    *_extract_workflow_env_scalars(wf_text, STANDALONE_REF_KEY),
+                    *_extract_workflow_shell_refs(wf_text),
+                ]
+                for cand_ref in cand_refs:
+                    if not cm_migration._is_standalone_pin_placeholder(cand_ref):
+                        validated_ref = _validate_pin_ref(cand_ref)
+                        if recovered_ref is not None and recovered_ref != validated_ref:
+                            raise UpgradeError(
+                                f"conflicting {STANDALONE_REF_KEY} values across workflows ({recovered_ref!r} vs {validated_ref!r}); pass --pin <ref>",
+                                config_valid=True,
+                            )
+                        recovered_ref = validated_ref
         if existing_url is None and recovered_url is not None:
             existing_url = recovered_url
             has_extra = True
@@ -652,6 +684,7 @@ def _preserve_job_step_token_bindings(
     gen_lines: Sequence[str],
     rel_path: str,
     job_id: str,
+    overrides: list[dict[str, str]] | None = None,
 ) -> list[tuple[int, int, list[str]]]:
     """Uniformly preserve per-step token bindings across GH_TOKEN, GITHUB_TOKEN, CODE_MOWER_GATE_AUTOMERGE_TOKEN, and DISPATCH_TOKEN."""
     ex_items: list[tuple[str, str, dict[str, str]]] = []
@@ -722,8 +755,18 @@ def _preserve_job_step_token_bindings(
         if ex_binds == gen_binds:
             continue
         blk = list(gen_lines[s:e])
+        step_label = sid or sname
         for var, ex_v in ex_binds.items():
             if ex_v != gen_binds.get(var):
+                if overrides is not None:
+                    overrides.append({
+                        "path": rel_path,
+                        "kind": "token_binding",
+                        "scope": f"job:{job_id}/step:{step_label}",
+                        "field": var,
+                        "preserved": ex_v,
+                        "displaced": gen_binds[var],
+                    })
                 var_sub_re = re.compile(rf"(?m)^(\s+{re.escape(var)}:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))")
                 blk = [var_sub_re.sub(lambda m_b, expr=ex_v: f"{m_b.group(1)} {expr}", ln) for ln in blk]
         rewrites.append((s, e, blk))
@@ -753,6 +796,7 @@ def _preserve_job_header_token_bindings(
     ex_ambiguous: set[str],
     gen_ambiguous: set[str],
     rel_path: str,
+    overrides: list[dict[str, str]] | None = None,
 ) -> bool:
     changed = False
     for job_id, (ex_js, ex_je) in ex_bounds.items():
@@ -771,6 +815,15 @@ def _preserve_job_header_token_bindings(
             if var not in gen_binds:
                 raise UpgradeError(f"unmatched job-level {var} binding in job {job_id!r} of {rel_path}; review manually", config_valid=True)
             if ex_val != gen_binds[var]:
+                if overrides is not None:
+                    overrides.append({
+                        "path": rel_path,
+                        "kind": "token_binding",
+                        "scope": f"job:{job_id}",
+                        "field": var,
+                        "preserved": ex_val,
+                        "displaced": gen_binds[var],
+                    })
                 var_sub_re = re.compile(rf"(?m)^(\s+{re.escape(var)}:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))")
                 for i in range(gen_js, gen_hdr_end):
                     new_ln = var_sub_re.sub(lambda m_b, expr=ex_val: f"{m_b.group(1)} {expr}", gen_lines[i])
@@ -791,7 +844,12 @@ def _is_app_token_step(lines: Sequence[str]) -> bool:
     return _step_id(lines) == "app-token-check" or any(m in text for m in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION))
 
 
-def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str) -> tuple[str, bool]:
+def _preserve_github_app_token_step(
+    existing: str,
+    generated: str,
+    rel_path: str,
+    overrides: list[dict[str, str]] | None = None,
+) -> tuple[str, bool]:
     has_app = APP_TOKEN_ACTION in existing or any(m in existing for m in APP_TOKEN_MARKERS)
     has_token_bind = bool(ALL_TOKEN_BIND_RE.search(existing))
     if not has_app and not has_token_bind:
@@ -818,7 +876,7 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
     changed = False
     if ex_jobs_count == 1 and gen_jobs_count == 1 and not ex_unparsed and not gen_unparsed:
         changed = _preserve_job_header_token_bindings(
-            ex_lines, gen_lines, ex_bounds, ex_jobs, gen_bounds, gen_jobs, ex_ambiguous, gen_ambiguous, rel_path
+            ex_lines, gen_lines, ex_bounds, ex_jobs, gen_bounds, gen_jobs, ex_ambiguous, gen_ambiguous, rel_path, overrides=overrides
         )
         non_app_jobs = [jid for jid in ex_jobs if jid not in ex_token_jobs]
         for job_id in sorted(non_app_jobs, key=lambda j: gen_bounds[j][0] if j in gen_bounds else -1, reverse=True):
@@ -827,7 +885,7 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
                 continue
             if job_id in ex_ambiguous or job_id in gen_ambiguous or job_id not in gen_jobs:
                 raise UpgradeError(f"cannot preserve token bindings for missing or ambiguous job {job_id!r} in {rel_path}; review manually", config_valid=True)
-            rewrites = _preserve_job_step_token_bindings(ex_non_token, gen_jobs[job_id], gen_lines, rel_path, job_id)
+            rewrites = _preserve_job_step_token_bindings(ex_non_token, gen_jobs[job_id], gen_lines, rel_path, job_id, overrides=overrides)
             if rewrites:
                 changed = True
                 for s, e, new_blk in sorted(rewrites, key=lambda item: item[0], reverse=True):
@@ -882,14 +940,35 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
                         )
                         for ln in preserved_blk
                     ]
+                if overrides is not None and preserved_blk != gen_blk:
+                    step_label = _step_id(gen_blk) or _step_name(gen_blk) or APP_TOKEN_ACTION
+                    overrides.append({
+                        "path": rel_path,
+                        "kind": "github_app_token_step",
+                        "scope": f"job:{job_id}/step:{step_label}",
+                        "field": "step",
+                        "preserved": "custom_app_token_step",
+                        "displaced": "template_app_token_step",
+                    })
                 replacements.append((s, e, preserved_blk))
             if len(ex_checks) == len(gen_checks):
                 for (ex_ind, ex_blk), (gen_ind, s, e) in zip(ex_checks, gen_checks, strict=True):
-                    replacements.append((s, e, _reindent(ex_blk, gen_ind - ex_ind)))
+                    reind_chk = _reindent(ex_blk, gen_ind - ex_ind)
+                    if overrides is not None and reind_chk != gen_lines[s:e]:
+                        step_label = _step_id(gen_lines[s:e]) or _step_name(gen_lines[s:e]) or "app-token-check"
+                        overrides.append({
+                            "path": rel_path,
+                            "kind": "github_app_token_step",
+                            "scope": f"job:{job_id}/step:{step_label}",
+                            "field": "step",
+                            "preserved": "custom_app_token_check_step",
+                            "displaced": "template_app_token_check_step",
+                        })
+                    replacements.append((s, e, reind_chk))
             elif ex_checks:
                 raise UpgradeError(f"cannot cleanly preserve GitHub App token check step in {rel_path}; review manually", config_valid=True)
             gen_non_token = [sp for sp in gen_spans if not _is_app_token_step(gen_lines[sp[2]:sp[3]])]
-            replacements.extend(_preserve_job_step_token_bindings(ex_non_token, gen_non_token, gen_lines, rel_path, job_id))
+            replacements.extend(_preserve_job_step_token_bindings(ex_non_token, gen_non_token, gen_lines, rel_path, job_id, overrides=overrides))
             for s, e, new_blk in sorted(replacements, key=lambda item: item[0], reverse=True):
                 gen_lines[s:e] = new_blk
             continue
@@ -899,6 +978,16 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
         ins = first_e if after_checkout else first_s
         injected: list[str] = []
         for idx_b, (s_ind, blk) in enumerate(blocks):
+            if overrides is not None:
+                step_label = _step_id(blk) or _step_name(blk) or APP_TOKEN_ACTION
+                overrides.append({
+                    "path": rel_path,
+                    "kind": "github_app_token_step",
+                    "scope": f"job:{job_id}/step:{step_label}",
+                    "field": "step",
+                    "preserved": "custom_app_token_step",
+                    "displaced": "<absent>",
+                })
             if after_checkout and idx_b == 0 and ins < len(gen_lines) and not gen_lines[ins].strip():
                 injected.append("")
             elif idx_b > 0:
@@ -907,7 +996,7 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
         if not after_checkout:
             injected.append("")
         post_spans = gen_spans[1:] if after_checkout else gen_spans
-        step_rewrites = _preserve_job_step_token_bindings(ex_non_token, post_spans, gen_lines, rel_path, job_id)
+        step_rewrites = _preserve_job_step_token_bindings(ex_non_token, post_spans, gen_lines, rel_path, job_id, overrides=overrides)
         for s, e, new_blk in sorted(step_rewrites, key=lambda item: item[0], reverse=True):
             gen_lines[s:e] = new_blk
         gen_lines[ins:ins] = injected
@@ -1071,7 +1160,18 @@ def _parse_workflow_permissions(
     return top_perm, top_dup, job_perms, job_bounds, job_child_inds, ambiguous, jobs_line, jobs_count, unparsed_job
 
 
-def _preserve_workflow_permissions(existing: str, generated: str, rel_path: str) -> tuple[str, bool]:
+def _format_perm_value(val: Any) -> str:
+    if isinstance(val, Mapping):
+        return json.dumps(dict(sorted(val.items())), sort_keys=True)
+    return str(val)
+
+
+def _preserve_workflow_permissions(
+    existing: str,
+    generated: str,
+    rel_path: str,
+    overrides: list[dict[str, str]] | None = None,
+) -> tuple[str, bool]:
     ex_lines = existing.splitlines()
     gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
     ex_top, ex_top_dup, ex_jperms, ex_jbounds, _, ex_ambig, _, ex_jcnt, ex_unparsed = _parse_workflow_permissions(ex_lines)
@@ -1110,10 +1210,28 @@ def _preserve_workflow_permissions(existing: str, generated: str, rel_path: str)
             gen_ind, gen_s, gen_e = gen_top
             gen_val = _parse_permissions_value(gen_lines[gen_s:gen_e], rel_path, "top-level")
             if ex_val != gen_val:
+                if overrides is not None:
+                    overrides.append({
+                        "path": rel_path,
+                        "kind": "workflow_permissions",
+                        "scope": "top-level",
+                        "field": "permissions",
+                        "preserved": _format_perm_value(ex_val),
+                        "displaced": _format_perm_value(gen_val),
+                    })
                 edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
         else:
             if gen_jline < 0:
                 raise UpgradeError(f"cannot place custom top-level permissions in {rel_path} (no jobs block); review manually", config_valid=True)
+            if overrides is not None:
+                overrides.append({
+                    "path": rel_path,
+                    "kind": "workflow_permissions",
+                    "scope": "top-level",
+                    "field": "permissions",
+                    "preserved": _format_perm_value(ex_val),
+                    "displaced": "<absent>",
+                })
             prefix = [""] if (gen_jline > 0 and gen_lines[gen_jline - 1].strip()) else []
             edits.append((gen_jline, gen_jline, prefix + _reindent(ex_blk, -ex_ind) + [""]))
 
@@ -1129,8 +1247,26 @@ def _preserve_workflow_permissions(existing: str, generated: str, rel_path: str)
                 gen_ind, gen_s, gen_e = gen_jperms[job_id]
                 gen_val = _parse_permissions_value(gen_lines[gen_s:gen_e], rel_path, f"job {job_id!r}")
                 if ex_val != gen_val:
+                    if overrides is not None:
+                        overrides.append({
+                            "path": rel_path,
+                            "kind": "workflow_permissions",
+                            "scope": f"job:{job_id}",
+                            "field": "permissions",
+                            "preserved": _format_perm_value(ex_val),
+                            "displaced": _format_perm_value(gen_val),
+                        })
                     edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
             else:
+                if overrides is not None:
+                    overrides.append({
+                        "path": rel_path,
+                        "kind": "workflow_permissions",
+                        "scope": f"job:{job_id}",
+                        "field": "permissions",
+                        "preserved": _format_perm_value(ex_val),
+                        "displaced": "<absent>",
+                    })
                 ins = gen_jbounds[job_id][0] + 1
                 edits.append((ins, ins, _reindent(ex_blk, gen_jchild[job_id] - ex_ind)))
 
@@ -1233,6 +1369,7 @@ def run_upgrade(
     starter_paths = {item[0] for item in init_mod.STARTER_DATA_FILES}
     skip_paths = {init_mod.ADOPTION_CONFIG_PATH, *([config_rel] if config_rel else [])}
     preserved = {config_rel or init_mod.ADOPTION_CONFIG_PATH, *(["standalone_pin"] if pin_preserved else [])}
+    preserved_overrides: list[dict[str, str]] = []
     planned_files, workflows, writes, chmods, counts = [], [], [], [], {"created": 0, "updated": 0, "unchanged": 0, "preserved": 0}
     for rel_path in sorted(p for p in entries if p not in skip_paths):
         entry = entries[rel_path]
@@ -1263,10 +1400,10 @@ def run_upgrade(
                         rendered += "\n"
                     rendered += f'{extra_k}="{extra_v}"\n'
         if existing is not None and _is_github_workflow_path(rel_path):
-            rendered, perm_ok = _preserve_workflow_permissions(existing, rendered, rel_path)
+            rendered, perm_ok = _preserve_workflow_permissions(existing, rendered, rel_path, overrides=preserved_overrides)
             if perm_ok:
                 preserved.add("workflow_permissions")
-            rendered, app_ok = _preserve_github_app_token_step(existing, rendered, rel_path)
+            rendered, app_ok = _preserve_github_app_token_step(existing, rendered, rel_path, overrides=preserved_overrides)
             if app_ok:
                 preserved.add("github_app_token_step")
         if _is_github_workflow_path(rel_path):
@@ -1310,6 +1447,37 @@ def run_upgrade(
                 writes.append((rel_path, rendered, target_mode))
         planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed, **file_extra})
 
+    summary_files = {
+        "labels.txt": ("\n".join(plan.data["labels"]) + "\n", 0o644),
+        "required-secrets.txt": ("\n".join(plan.data["required_secrets"]) + "\n", 0o644),
+        "required-variables.txt": ("\n".join(plan.data["required_variables"]) + "\n", 0o644),
+        "smoke-tests.sh": (
+            "#!/usr/bin/env bash\nset -euo pipefail\n\n" + "\n".join(plan.data["smoke_tests"]) + "\n",
+            0o755,
+        ),
+    }
+    for rel_path in sorted(summary_files):
+        if rel_path in entries or rel_path in skip_paths:
+            continue
+        target = _validate_managed_path(repo_root, rel_path)
+        if not target.is_file():
+            continue
+        rendered, target_mode = summary_files[rel_path]
+        existing = _read_utf8(target, rel_path)
+        mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
+        if existing == rendered and not mode_drifted:
+            status, added, removed = "unchanged", 0, 0
+            counts["unchanged"] += 1
+        else:
+            diff = [] if existing == rendered else [ln for ln in difflib.unified_diff(existing.splitlines(True), rendered.splitlines(True), lineterm="\n", n=0) if not ln.startswith(("+++", "---", "@@"))]
+            status, added, removed = "update", sum(ln.startswith("+") for ln in diff), sum(ln.startswith("-") for ln in diff)
+            counts["updated"] += 1
+            writes.append((rel_path, rendered, target_mode))
+        planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed})
+
+    planned_files.sort(key=lambda item: item["path"])
+    preserved_overrides.sort(key=lambda item: (item["path"], item["kind"], item["scope"], item["field"]))
+
     lint_status = "skipped_by_flag"
     if not no_actionlint:
         try:
@@ -1325,15 +1493,30 @@ def run_upgrade(
             except wf_lint.WorkflowLintError as exc:
                 raise UpgradeError(str(exc), config_valid=True, actionlint="failed") from exc
     if mode == "apply":
-        for rel_path, text, file_mode in writes:
-            _atomic_write(repo_root, rel_path, text, file_mode)
-        for rel_path, file_mode in chmods:
-            _repair_mode(repo_root, rel_path, file_mode)
+        applied_paths: list[str] = []
+        try:
+            for rel_path, text, file_mode in writes:
+                _atomic_write(repo_root, rel_path, text, file_mode)
+                applied_paths.append(rel_path)
+            for rel_path, file_mode in chmods:
+                _repair_mode(repo_root, rel_path, file_mode)
+                applied_paths.append(rel_path)
+        except (UpgradeError, OSError) as exc:
+            if applied_paths:
+                raise UpgradeError(
+                    f"{exc} (partial apply; already updated: {', '.join(applied_paths)})",
+                    config_valid=True,
+                    actionlint=lint_status,
+                ) from exc
+            if isinstance(exc, UpgradeError):
+                raise
+            raise UpgradeError(str(exc), config_valid=True, actionlint=lint_status) from exc
     has_changes = bool(counts["created"] or counts["updated"])
     return {
         "schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "status": "drift" if (mode == "check" and has_changes) else "ok",
         "repo_root": str(repo_root), "profile": profile_id, "pin_ref": pin_ref, "builders": list(builder_lanes),
-        "preserved_customizations": sorted(preserved), "summary": counts, "files": planned_files,
+        "preserved_customizations": sorted(preserved), "preserved_overrides": preserved_overrides,
+        "summary": counts, "files": planned_files,
         "validation": {"config_valid": True, "actionlint": lint_status},
     }, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
 
@@ -1342,6 +1525,7 @@ def render_upgrade_text(report: Mapping[str, Any]) -> str:
     s, v = report["summary"], report["validation"]
     changed = [f for f in report["files"] if f["status"] in {"create", "update", "chmod"}]
     custom_wrappers = [f for f in report["files"] if f["status"] == "preserved_custom"]
+    overrides = report.get("preserved_overrides") or []
     next_map = {
         "apply": "review `git diff` and open a single repo-level PR with these upgraded files.",
         "dry-run": "rerun without --dry-run to apply, then review `git diff` and open a single repo-level PR.",
@@ -1355,6 +1539,17 @@ def render_upgrade_text(report: Mapping[str, Any]) -> str:
         f"Summary: {s['created']} created, {s['updated']} updated, {s['unchanged']} unchanged, {s['preserved']} preserved",
         *(f"  {f['status'].upper()} {f['path']} (+{f['added_lines']}/-{f['removed_lines']})" for f in changed),
         *(f"  PRESERVED_CUSTOM {f['path']} (local edits kept; pass {'--replace-docs' if _is_lane_doc_path(f['path']) else '--replace-wrappers'} to overwrite)" for f in custom_wrappers),
+        *(
+            [
+                f"Preserved overrides ({len(overrides)}):",
+                *(
+                    f"  OVERRIDE {o['path']} [{o['scope']} {o['field']}]: kept {o['preserved']} (displaced template: {o['displaced']})"
+                    for o in overrides
+                ),
+            ]
+            if overrides
+            else []
+        ),
         f"Next: {next_map[report['mode']] if changed else 'repository is already up to date; no changes needed.'}",
     ]) + "\n"
 
