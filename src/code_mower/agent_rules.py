@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from .policy_profiles import DEFAULT_POLICY_PROFILE, POLICY_PROFILE_NAMES, POLICY_PROFILES
@@ -11,6 +12,7 @@ from .policy_profiles import DEFAULT_POLICY_PROFILE, POLICY_PROFILE_NAMES, POLIC
 AGENT_RULES_PATH = ".code-mower/AGENT_RULES.md"
 AGENT_RULES_POINTER = "See .code-mower/AGENT_RULES.md for Code Mower provenance, preflight, and PR conventions."
 REUSABLE_GATE_WORKFLOW = "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml"
+GATE_WORKFLOW_RELPATH = ".github/workflows/code-mower-gate.yml"
 MIN_PR_LINES, MAX_PR_LINES, DEFAULT_MAX_PR_LINES = 100, 5000, 600
 DEFAULT_LANE_PROFILE = "recommended"
 DEFAULT_AUTHOR_ENV_VARS: tuple[str, ...] = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS")
@@ -18,6 +20,7 @@ DEFAULT_AUTHOR_ENV_VARS: tuple[str, ...] = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_B
 _BUILDER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 _LANE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}\Z")
+_AUTHORITY_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38})(?:\[bot\])?\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SEMVER_TAG_RE = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 
@@ -127,6 +130,19 @@ Single canonical ruleset managed by Code Mower. Point `AGENTS.md` / `CLAUDE.md` 
 """
 
 
+def _validate_decision_authorities(authorities: Sequence[str]) -> str:
+    if isinstance(authorities, (str, bytes)):
+        raise ValueError("decision_authorities must be a sequence of GitHub logins")
+    validated: list[str] = []
+    for raw in authorities:
+        if not isinstance(raw, str) or _has_control_chars(raw) or not _AUTHORITY_LOGIN_RE.fullmatch(raw.strip()):
+            raise ValueError(f"invalid decision authority login: {raw!r}")
+        token = raw.strip()
+        if token not in validated:
+            validated.append(token)
+    return ",".join(validated)
+
+
 def render_thin_gate_caller_workflow(
     *,
     reusable_ref: str,
@@ -134,12 +150,14 @@ def render_thin_gate_caller_workflow(
     policy_profile: str = DEFAULT_POLICY_PROFILE,
     lane_profile: str = DEFAULT_LANE_PROFILE,
     author_env_vars: Sequence[str] = DEFAULT_AUTHOR_ENV_VARS,
+    decision_authorities: Sequence[str] = (),
 ) -> str:
     """Render a compact caller `.github/workflows/code-mower-gate.yml` delegating to `workflow_call`."""
     pinned_ref = validate_reusable_ref(reusable_ref)
     profile_name = _validate_policy_profile(policy_profile)
     selected_lane_profile = _validate_lane_profile(lane_profile)
     env_vars = _validate_author_env_vars(author_env_vars)
+    authorities_csv = _validate_decision_authorities(decision_authorities)
     if type(use_github_app_token) is not bool:
         raise ValueError("use_github_app_token must be a boolean")
     if env_vars:
@@ -164,7 +182,9 @@ def render_thin_gate_caller_workflow(
         "  workflow_dispatch:\n    inputs:\n      pr_number:\n        description: \"Pull request number\"\n        required: true\n        type: string\n      head_sha:\n        description: \"Pull request head SHA\"\n        required: false\n        type: string\n"
         "permissions:\n  actions: read\n  contents: read\n  issues: write\n  pull-requests: write\n  statuses: write\n"
         "jobs:\n  gate:\n"
-        "    if: (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'issue_comment' || github.event.issue.pull_request)\n"
+        "    if: >-\n"
+        "      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) &&\n"
+        f"      (github.event_name != 'issue_comment' || (github.event.issue.pull_request && ((startsWith(github.event.comment.body, 'Code Mower context input') && contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association)) || ((contains(github.event.comment.body, 'CODE_MOWER_DECISION') || contains(github.event.changes.body.from || '', 'CODE_MOWER_DECISION')) && (contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association) || contains(vars.CODE_MOWER_DECISION_AUTHORITIES || '', github.event.comment.user.login) || contains(',{authorities_csv},', format(',{{0}},', github.event.comment.user.login)))))))\n"
         f"    uses: {REUSABLE_GATE_WORKFLOW}@{pinned_ref}\n"
         "    with:\n"
         f"      runtime_ref: \"{pinned_ref}\"\n"
@@ -220,3 +240,16 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "lane_profile": lane_profile,
         }
     return None
+
+
+def detect_thin_gate_caller_in_repo(repo_root: str | Path | None) -> dict[str, Any] | None:
+    """Detect an existing thin reusable gate caller workflow in `repo_root`, ignoring unreadable files."""
+    if repo_root is None:
+        return None
+    gate_path = Path(repo_root) / GATE_WORKFLOW_RELPATH
+    try:
+        if gate_path.is_symlink() or not gate_path.is_file():
+            return None
+        return detect_thin_gate_caller(gate_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None

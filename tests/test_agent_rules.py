@@ -72,19 +72,24 @@ class AgentRulesTests(unittest.TestCase):
                 self.assertIn("toJSON(vars.CLAUDE_AUDIT_BOT_AUTHORS || '')", rendered)
                 self.assertIn("toJSON(vars.CODEX_BOT_AUTHORS || '')", rendered)
                 self.assertIn("use_github_app_token: false", rendered)
+                self.assertIn("Code Mower context input", rendered)
+                self.assertIn("CODE_MOWER_DECISION", rendered)
+                self.assertIn("vars.CODE_MOWER_DECISION_AUTHORITIES", rendered)
                 self.assertIn("CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}", rendered)
                 self.assertIn("DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}", rendered)
                 self.assertNotIn("CODE_MOWER_APP_ID:", rendered)
                 self.assertNotIn("secrets: inherit", rendered)
-                self.assertLessEqual(len(rendered.splitlines()), 42)
+                self.assertLessEqual(len(rendered.splitlines()), 45)
 
         with_app = agent_rules.render_thin_gate_caller_workflow(
             reusable_ref=VALID_SHA, use_github_app_token=True, policy_profile="solo", lane_profile="deep_review",
             author_env_vars=("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS", "GITAR_BOT_AUTHORS"),
+            decision_authorities=("octocat", "review-bot[bot]"),
         )
         for expected in (
             'lane_profile: "deep_review"', 'policy_profile: "solo"', "use_github_app_token: true",
             "toJSON(vars.GITAR_BOT_AUTHORS || '')",
+            "contains(',octocat,review-bot[bot],', format(',{0},', github.event.comment.user.login))",
             "CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}",
             "CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}",
             "CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}",
@@ -92,6 +97,10 @@ class AgentRulesTests(unittest.TestCase):
         ):
             self.assertIn(expected, with_app)
         self.assertNotIn("secrets: inherit", with_app)
+
+        for bad_auths in ("octocat", ["bad'quote"], ["bad,comma"], ["bad\nline"], [123]):
+            with self.subTest(decision_authorities=bad_auths), self.assertRaises(ValueError):
+                agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", decision_authorities=bad_auths)  # type: ignore[arg-type]
 
         for bad_vars in ("CODEX_BOT_AUTHORS", ["bad-var"], ["lower_var"], ["CODEX\nEVIL"], [123]):
             with self.subTest(author_env_vars=bad_vars), self.assertRaises(ValueError):
@@ -248,11 +257,16 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(json.loads(fresh_buf.getvalue())["profile"]["id"], "recommended")
             self.assertEqual(seen_picker_profiles, ["deep_review"])
             self.assertEqual(json.loads(interactive_buf.getvalue())["profile"]["id"], "deep_review")
-            # Invalid UTF-8 in legacy gate workflow must not crash thin-caller detection
+            # Invalid UTF-8 in legacy gate workflow must not crash thin-caller detection or setup-drift
             bad_utf8_repo = Path(tmp) / "bad-utf8"
             (bad_utf8_repo / ".github/workflows").mkdir(parents=True)
+            (bad_utf8_repo / "code-mower.yml").write_text((ROOT / "code-mower.yml").read_text(encoding="utf-8"), encoding="utf-8")
             (bad_utf8_repo / ".github/workflows/code-mower-gate.yml").write_bytes(b"\xff\xfeinvalid-utf8")
             self.assertIsNone(code_mower_init._detect_existing_reusable_gate(bad_utf8_repo))
+            subprocess.run(["git", "init", "-q"], cwd=bad_utf8_repo, check=True)
+            subprocess.run(["git", "add", "."], cwd=bad_utf8_repo, check=True)
+            bad_drift = code_mower_migration.render_setup_drift_report(repo_path=bad_utf8_repo)
+            self.assertEqual(bad_drift["profile"], "recommended")
 
     def test_reusable_gate_workflow_schema_actionlint_and_runtime_behaviors(self) -> None:
         text = REUSABLE_WORKFLOW_PATH.read_text(encoding="utf-8")

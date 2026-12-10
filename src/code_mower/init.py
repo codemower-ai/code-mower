@@ -2782,15 +2782,7 @@ def implicit_starter_apply_error(*, profile_id: str, output_dir: str) -> str:
 
 
 def _detect_existing_reusable_gate(repo_root: str | Path | None) -> dict[str, Any] | None:
-    if repo_root is None:
-        return None
-    gate_path = Path(repo_root) / GATE_WORKFLOW_PATH
-    try:
-        if gate_path.is_symlink() or not gate_path.is_file():
-            return None
-        return code_mower_agent_rules.detect_thin_gate_caller(gate_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError):
-        return None
+    return code_mower_agent_rules.detect_thin_gate_caller_in_repo(repo_root)
 
 
 def _resolve_effective_profile_id(
@@ -3248,7 +3240,8 @@ def render_init_plan(
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
                     reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
-                    policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars,
+                    policy_profile=policy_profile_name, lane_profile=profile.profile_id,
+                    author_env_vars=gate_author_vars, decision_authorities=decision_authority_list,
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
