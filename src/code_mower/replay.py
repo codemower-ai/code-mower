@@ -131,7 +131,7 @@ def _collect_commits_with_root(
     path = Path(repo_root).expanduser().resolve()
     if not path.is_dir():
         raise ReplayError("GIT_ERROR", "repository path does not exist or is not a directory")
-    top_text = _git(path, ("rev-parse", "--show-toplevel"), fail_msg="current directory is not a git repository")[0].decode("utf-8", errors="replace").strip()
+    top_text = _git(path, ("rev-parse", "--show-toplevel"), fail_msg="current directory is not a git repository")[0].decode("utf-8", errors="replace").rstrip("\r\n")
     if not top_text:
         raise ReplayError("GIT_ERROR", "current directory is not a git repository")
     top = Path(top_text).resolve()

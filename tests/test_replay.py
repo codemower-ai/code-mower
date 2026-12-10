@@ -220,6 +220,16 @@ class ReplayTests(unittest.TestCase):
                 isolated = replay.collect_recent_commits(repo, last=1)
             self.assertEqual([c.sha for c in isolated], [repo_head])
 
+            spaced_repo = tmp_path / "repo "
+            spaced_repo.mkdir()
+            _git(spaced_repo, "init", "-b", "main")
+            _git(spaced_repo, "config", "user.email", "dev@example.invalid")
+            _git(spaced_repo, "config", "user.name", "Test Dev")
+            (spaced_repo / "s.py").write_text("S = 1\n", encoding="utf-8")
+            _git(spaced_repo, "add", "s.py")
+            _git(spaced_repo, "commit", "-m", "spaced dir")
+            self.assertEqual([c.sha for c in replay.collect_recent_commits(spaced_repo, last=1)], [_git(spaced_repo, "rev-parse", "HEAD")])
+
             sha256_repo = tmp_path / "repo256"
             sha256_repo.mkdir()
             init_proc = subprocess.run(["git", "init", "--object-format=sha256", "-b", "main"], cwd=sha256_repo, capture_output=True, text=True)
