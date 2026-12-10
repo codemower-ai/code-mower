@@ -1464,6 +1464,45 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn("claude", str(stale_doc_ctx.exception))
             prec_dispatch.write_text(prec_dispatch_text, encoding="utf-8")
 
+            # Upgrading a codex-only repo with custom prose in docs/lanes/README.md to codex,claude
+            # splices the updated Markdown lane table while preserving custom prose above and below,
+            # and _detect_builders cleanly recovers both builders even if dispatch-lanes.yml is removed.
+            rm_repo = _make_repo(root, "readme_reconcile", builders=("codex",))
+            rm_path = rm_repo / "docs/lanes/README.md"
+            orig_rm = rm_path.read_text(encoding="utf-8")
+            custom_rm = "<!-- custom-prose-top -->\n" + orig_rm + "\n<!-- custom-prose-bottom -->\n"
+            rm_path.write_text(custom_rm, encoding="utf-8")
+            rm_r, rm_c = upgrade.run_upgrade(
+                repo=rm_repo, profile="recommended", builders="codex,claude", replace_wrappers=True, no_actionlint=True,
+            )
+            self.assertEqual((rm_c, rm_r["builders"]), (0, ["codex", "claude"]))
+            rm_by_path = {f["path"]: f["status"] for f in rm_r["files"]}
+            self.assertEqual(rm_by_path["docs/lanes/README.md"], "update")
+            self.assertIn("docs/lanes/README.md", rm_r["preserved_customizations"])
+            updated_rm = rm_path.read_text(encoding="utf-8")
+            self.assertIn("<!-- custom-prose-top -->", updated_rm)
+            self.assertIn("<!-- custom-prose-bottom -->", updated_rm)
+            self.assertIn("`lanes/codex.md`", updated_rm)
+            self.assertIn("`lanes/claude.md`", updated_rm)
+            rm_chk, rm_chk_c = upgrade.run_upgrade(repo=rm_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((rm_chk_c, rm_chk["summary"]["updated"]), (0, 0))
+            (rm_repo / ".github/workflows/dispatch-lanes.yml").unlink()
+            rm_cfg = config.load_config(rm_repo / "code-mower.yml")
+            self.assertEqual(
+                upgrade._detect_builders(rm_repo.resolve(), rm_cfg, None, init),
+                ("codex", "claude"),
+            )
+            # If the Markdown lane table cannot be located when builders change, fail closed instructing --replace-docs.
+            rm_path.write_text("# Custom Build Loop\n\nNo Markdown lane table here.\n", encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as no_tbl_ctx:
+                upgrade.run_upgrade(repo=rm_repo, profile="recommended", builders="codex,claude", no_actionlint=True)
+            self.assertIn("--replace-docs", str(no_tbl_ctx.exception))
+            rm_rep_r, rm_rep_c = upgrade.run_upgrade(
+                repo=rm_repo, profile="recommended", builders="codex,claude", replace_docs=True, no_actionlint=True,
+            )
+            self.assertEqual((rm_rep_c, rm_rep_r["builders"]), (0, ["codex", "claude"]))
+            self.assertIn("`lanes/claude.md`", rm_path.read_text(encoding="utf-8"))
+
             # Customized tools/lanes/run_mac_lane.sh inconsistent with newly added --builders fails closed.
             mac_sh = prec_repo / "tools/lanes/run_mac_lane.sh"
             mac_sh.write_text(mac_sh.read_text(encoding="utf-8") + "\n# local mac runner tweak\n", encoding="utf-8")
@@ -2069,6 +2108,45 @@ class UpgradeTests(unittest.TestCase):
                     with self.assertRaises(upgrade.UpgradeError, msg=f"{custom_runs_on}-noyaml") as ro_ny_ctx:
                         upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
                     self.assertIn("runs-on", str(ro_ny_ctx.exception))
+
+            # Workflow-specific data/reporting path env overrides (*_PATH, *_FILE, *_DIR, *_LOG, *_REPORT)
+            # fail closed both with PyYAML and under pure-stdlib fallback instead of being overwritten.
+            for env_edit_key, weekly_mod in (
+                (
+                    "REVIEWER_SPEND_PATH",
+                    weekly_base.replace(
+                        'REVIEWER_SPEND_PATH: ".code-mower/reviewer-spend.json"',
+                        "REVIEWER_SPEND_PATH: reports/spend.json",
+                        1,
+                    ),
+                ),
+                (
+                    "REVIEWER_SPEND_PATH",
+                    weekly_base.replace(
+                        'REVIEWER_SPEND_PATH: ".code-mower/reviewer-spend.json"',
+                        'REVIEWER_SPEND_PATH: ""',
+                        1,
+                    ),
+                ),
+                (
+                    "STATUS_REPORT_FILE",
+                    weekly_base.replace(
+                        'REVIEWER_SPEND_PATH: ".code-mower/reviewer-spend.json"\n',
+                        'REVIEWER_SPEND_PATH: ".code-mower/reviewer-spend.json"\n  STATUS_REPORT_FILE: reports/status.txt\n',
+                        1,
+                    ),
+                ),
+            ):
+                self.assertNotEqual(weekly_mod, weekly_base, msg=env_edit_key)
+                weekly_orig.write_text(weekly_mod, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=env_edit_key) as pe_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn(env_edit_key, str(pe_ctx.exception))
+                with patch.dict(sys.modules, {"yaml": None}):
+                    with self.assertRaises(upgrade.UpgradeError, msg=f"{env_edit_key}-noyaml") as pe_ny_ctx:
+                        upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                    self.assertIn(env_edit_key, str(pe_ny_ctx.exception))
+            weekly_orig.write_text(weekly_base, encoding="utf-8")
 
             # (g) Custom step `with.token` inputs (e.g. actions/checkout with custom token) fail
             # closed both with PyYAML and under pure-stdlib fallback instead of being silently dropped.

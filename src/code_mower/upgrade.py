@@ -12,7 +12,7 @@ import shlex
 import stat
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +74,7 @@ STEP_FLOW_WITH_TOKEN_RE = re.compile(
 LANE_README_ROW_RE = re.compile(
     r"""(?m)^\|\s*[^|\n]+\|\s*`lanes/([A-Za-z0-9][A-Za-z0-9_-]*)\.md`\s*\|\s*`builder:[^`\n]+`\s*\|\s*`dispatched:([A-Za-z0-9][A-Za-z0-9_-]*)`\s*\|"""
 )
+LANE_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?$")
 WORKFLOW_SUPPORT_PATH_RE = re.compile(
     r"""(?:(?<![A-Za-z0-9_./:-])(?:\./)?|(?<=\}/))((?:tools|scripts)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)(?![A-Za-z0-9_./-])"""
 )
@@ -90,6 +91,7 @@ GHA_SECRET_REF_RE = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b")
 GHA_VAR_REF_RE = re.compile(r"\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b")
 KNOWN_TOKEN_PREFIX_RE = re.compile(r"\b(?:github_pat|gh[pousr])_[A-Za-z0-9_]+\b")
 EXTRA_WORKFLOW_STANDALONE_KEY_RE = re.compile(r"^(?:CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)$")
+WORKFLOW_PATH_ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]*_(?:PATH|FILE|DIR|LOG|REPORT)$")
 HANDLED_STANDALONE_ENV_KEYS = frozenset({STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY, "CODE_MOWER_STANDALONE_SOURCE_DIR"})
 WORKFLOW_SHELL_STANDALONE_ASSIGN_RE = re.compile(
     r"""(?:^|[;&|]\s*|\brun:\s*|\bexport[ \t]+|\benv[ \t]+)(CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)=(?!=)("[^"\n]*"|'[^'\n]*'|[^\s#;|&]*)"""
@@ -335,7 +337,7 @@ def _extract_workflow_shell_standalone_assignments(text: str) -> dict[str, set[s
     return found
 
 
-def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
+def _extract_workflow_env_map_matching(text: str, key_predicate: Callable[[str], bool]) -> dict[str, set[str]]:
     yaml_mod = _load_yaml_module()
     found: dict[str, set[str]] = {}
     if yaml_mod is not None:
@@ -361,12 +363,14 @@ def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
             for env_map in env_maps:
                 for raw_k, raw_v in env_map.items():
                     k = str(raw_k)
-                    if k in HANDLED_STANDALONE_ENV_KEYS or not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
+                    if not key_predicate(k):
                         continue
                     v = "" if raw_v is None else str(raw_v).strip()
                     found.setdefault(k, set()).add(v)
         return found
     entry_re = re.compile(r"""^\s+(?:"([^"]+)"|'([^']+)'|([A-Z_][A-Z0-9_]*))\s*:\s*(.*)$""")
+    flow_env_re = re.compile(r"""^(?:-\s+)?(?:env|"env"|'env')\s*:\s*\{(.*)\}\s*(?:#.*)?$""")
+    flow_item_re = re.compile(r"""(?:^|,)\s*(?:"([^"]+)"|'([^']+)'|([A-Z_][A-Z0-9_]*))\s*:\s*([^,]*)""")
     in_env, env_ind = False, -1
     for line in text.splitlines():
         stripped = line.strip()
@@ -375,17 +379,40 @@ def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
         cur_ind = len(line) - len(line.lstrip(" "))
         if in_env and cur_ind <= env_ind:
             in_env = False
+        if fm := flow_env_re.match(stripped):
+            for im in flow_item_re.finditer(fm.group(1)):
+                k = im.group(1) or im.group(2) or im.group(3)
+                if not key_predicate(k):
+                    continue
+                raw_val = im.group(4).strip()
+                v = "" if raw_val in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_val).strip()
+                found.setdefault(k, set()).add(v)
+            continue
         if re.match(r"""^(?:-\s+)?(?:env|"env"|'env')\s*:\s*(?:#.*)?$""", stripped):
             in_env, env_ind = True, cur_ind
             continue
         if in_env and (m := entry_re.match(line)):
             k = m.group(1) or m.group(2) or m.group(3)
-            if k in HANDLED_STANDALONE_ENV_KEYS or not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
+            if not key_predicate(k):
                 continue
             raw_val = _strip_yaml_comment(m.group(4)).strip()
             v = "" if raw_val in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_val).strip()
             found.setdefault(k, set()).add(v)
     return found
+
+
+def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
+    return _extract_workflow_env_map_matching(
+        text,
+        lambda k: k not in HANDLED_STANDALONE_ENV_KEYS and bool(EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k)),
+    )
+
+
+def _extract_workflow_path_env_map(text: str) -> dict[str, set[str]]:
+    return _extract_workflow_env_map_matching(
+        text,
+        lambda k: not k.startswith("CODE_MOWER_STANDALONE_") and bool(WORKFLOW_PATH_ENV_KEY_RE.fullmatch(k)),
+    )
 
 
 def _sanitize_lint_error_message(msg: str, workflows: Sequence[tuple[str, str]]) -> str:
@@ -647,11 +674,7 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         readme_path = lanes_dir / "README.md"
         if not readme_path.is_symlink() and readme_path.is_file():
             readme_text = _read_utf8(readme_path, "docs/lanes/README.md")
-            for m in LANE_README_ROW_RE.finditer(readme_text):
-                try:
-                    readme_lanes.append(init_mod._canonical_builder_lane(m.group(2)))
-                except cm_config.ConfigError:
-                    pass
+            readme_lanes.extend(_parse_lane_readme_builders(readme_text, init_mod))
         doc_lanes: list[str] = []
         for md in sorted(lanes_dir.glob("*.md")):
             if md.is_symlink() or not md.is_file() or md.name.lower() == "readme.md":
@@ -1952,6 +1975,72 @@ def _is_lane_doc_path(rel_path: str) -> bool:
     return rel_path.startswith("docs/lanes/") and rel_path.endswith(".md")
 
 
+def _parse_lane_readme_builders(readme_text: str, init_mod: Any) -> tuple[str, ...]:
+    lanes: list[str] = []
+    for m in LANE_README_ROW_RE.finditer(readme_text):
+        try:
+            lanes.append(init_mod._canonical_builder_lane(m.group(2)))
+        except cm_config.ConfigError:
+            pass
+    return tuple(dict.fromkeys(lanes))
+
+
+def _find_lane_readme_table_span(text: str) -> tuple[int, int] | None:
+    lines = text.splitlines(keepends=True)
+    matches: list[tuple[int, int]] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith("|") and i + 1 < len(lines) and LANE_TABLE_SEP_RE.match(lines[i + 1].strip()):
+            start = i
+            end = i + 2
+            while end < len(lines) and lines[end].lstrip().startswith("|"):
+                end += 1
+            block = "".join(lines[start:end])
+            header_l = lines[start].lower()
+            if LANE_README_ROW_RE.search(block) or ("builder label" in header_l and "dispatch label" in header_l):
+                matches.append((start, end))
+            i = end
+        else:
+            i += 1
+    return matches[0] if len(matches) == 1 else None
+
+
+def _reconcile_lane_readme_table(
+    existing: str,
+    rendered: str,
+    effective_builders: Sequence[str],
+    init_mod: Any,
+    rel_path: str,
+) -> tuple[str, bool]:
+    existing_lf = existing.replace("\r\n", "\n")
+    rendered_lf = rendered.replace("\r\n", "\n")
+    existing_builders = _parse_lane_readme_builders(existing_lf, init_mod)
+    target_builders = tuple(dict.fromkeys(init_mod._canonical_builder_lane(b) for b in effective_builders))
+    if set(existing_builders) == set(target_builders):
+        return existing, False
+    ex_span = _find_lane_readme_table_span(existing_lf)
+    gen_span = _find_lane_readme_table_span(rendered_lf)
+    if ex_span is None or gen_span is None:
+        raise UpgradeError(
+            f"cannot reconcile builder lane table in {rel_path}; update it manually or pass --replace-docs",
+            config_valid=True,
+        )
+    ex_lines = existing_lf.splitlines(keepends=True)
+    gen_lines = rendered_lf.splitlines(keepends=True)
+    ex_s, ex_e = ex_span
+    gen_s, gen_e = gen_span
+    gen_table = list(gen_lines[gen_s:gen_e])
+    if gen_table and not gen_table[-1].endswith("\n") and ex_e < len(ex_lines):
+        gen_table[-1] += "\n"
+    spliced = "".join([*ex_lines[:ex_s], *gen_table, *ex_lines[ex_e:]])
+    if set(_parse_lane_readme_builders(spliced, init_mod)) != set(target_builders):
+        raise UpgradeError(
+            f"cannot reconcile builder lane table in {rel_path}; update it manually or pass --replace-docs",
+            config_valid=True,
+        )
+    return spliced, True
+
+
 def _atomic_write(repo_root: Path, rel_path: str, text: str, mode: int) -> None:
     target = _validate_managed_path(repo_root, rel_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -2202,6 +2291,13 @@ def run_upgrade(
                     f"cannot overwrite repository-specific workflow support path(s) ({', '.join(custom_support_paths)}) in {rel_path}; review manually",
                     config_valid=True,
                 )
+            ex_path_env = _extract_workflow_path_env_map(existing)
+            gen_path_env = _extract_workflow_path_env_map(rendered)
+            if custom_path_env := sorted(k for k, vals in ex_path_env.items() if vals - gen_path_env.get(k, set())):
+                raise UpgradeError(
+                    f"cannot overwrite workflow-specific path/report env override(s) ({', '.join(custom_path_env)}) in {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
             ex_wds = _extract_workflow_working_directories(existing)
             gen_wds = _extract_workflow_working_directories(rendered)
             if any(gen_wds.get(k) != v for k, v in ex_wds.items()):
@@ -2263,9 +2359,27 @@ def run_upgrade(
             else:
                 status, added, removed = "preserved_custom", 0, 0
         elif existing.replace("\r\n", "\n") != rendered and _is_lane_doc_path(rel_path) and not replace_docs:
-            status, added, removed = "preserved_custom", 0, 0
-            counts["preserved"] += 1
-            preserved.add(rel_path)
+            reconciled_readme = False
+            if rel_path == getattr(init_mod, "LANE_STANDING_README_PATH", "docs/lanes/README.md"):
+                spliced_readme, reconciled_readme = _reconcile_lane_readme_table(
+                    existing,
+                    rendered,
+                    builder_lanes,
+                    init_mod,
+                    rel_path,
+                )
+            if reconciled_readme:
+                cur_mode = stat.S_IMODE(target.stat().st_mode)
+                added, removed = _count_diff_lines(existing, spliced_readme)
+                status = "update"
+                counts["updated"] += 1
+                if spliced_readme != rendered:
+                    preserved.add(rel_path)
+                writes.append((rel_path, spliced_readme, _effective_update_mode(cur_mode, target_mode)))
+            else:
+                status, added, removed = "preserved_custom", 0, 0
+                counts["preserved"] += 1
+                preserved.add(rel_path)
         else:
             cur_mode = stat.S_IMODE(target.stat().st_mode)
             mode_drifted = bool(cur_mode & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
