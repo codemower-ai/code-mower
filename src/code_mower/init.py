@@ -3281,14 +3281,28 @@ def render_init_plan(
                 _authors_env_for_lane(lid, lane) for lid, lane in selected_lanes.items()
                 if lane.get("merge_authority") and _authors_env_for_lane(lid, lane)
             ))
+            from .context_contract import normalize_policy as _normalize_context_policy
+            _ctx_pol = _normalize_context_policy(config.get("context"))
+            expected_standalone_env = {
+                "CODE_MOWER_CONTEXT_REQUIRED": "true" if (_ctx_pol and _ctx_pol.get("required")) else "false",
+                "CODE_MOWER_GATE_AUTO_MERGE_LABEL": owner_surface["auto_merge_label"],
+                "CODE_MOWER_GATE_OVERRIDE_LABEL": owner_surface["gate_override_label"],
+                "CODE_MOWER_OWNER_LABEL": owner_surface["needs_owner_label"],
+                "CODE_MOWER_OWNER_SITTING_LABEL": owner_surface["owner_sitting_label"],
+                "CODE_MOWER_OWNER_LOGIN": (
+                    ""
+                    if owner_surface["owner_login"].strip().lower() == "todo_owner_login"
+                    else owner_surface["owner_login"].strip()
+                ),
+                "CODE_MOWER_DECISION_AUTHORITIES": decision_authorities,
+            }
             try:
                 preserved_secrets = (
                     detected_gate.get("secrets")
                     if detected_gate is not None
                     else code_mower_agent_rules.existing_gate_secret_mappings(
                         repo_root,
-                        expected_auto_merge_label=owner_surface["auto_merge_label"],
-                        expected_gate_override_label=owner_surface["gate_override_label"],
+                        expected_env=expected_standalone_env,
                     )
                 )
                 preserved_authors = (

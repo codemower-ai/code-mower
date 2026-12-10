@@ -785,6 +785,11 @@ class AgentRulesTests(unittest.TestCase):
                 'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_AUTO_MERGE_LABEL: "custom-automerge"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
                 'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_OVERRIDE_LABEL: "custom:override"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
                 'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_CONFIG_PATH: "custom/code-mower.yml"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_LABEL: "custom-owner"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_SITTING_LABEL: "custom-sitting"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_LOGIN: "custom-owner-login"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_CONTEXT_REQUIRED: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                'name: Code Mower gate\nenv:\n  CODE_MOWER_CUSTOM_FLAG: "1"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
             ):
                 (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_std_extra, encoding="utf-8")
                 with self.subTest(bad_std_extra=bad_std_extra[:70]), self.assertRaises(ConfigError):

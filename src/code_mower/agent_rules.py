@@ -40,16 +40,29 @@ _STANDARD_GATE_PERMISSIONS: dict[str, str] = {
     "pull-requests": "write",
     "statuses": "write",
 }
-_STANDARD_STANDALONE_GATE_ENV_KEYS = frozenset(
+_STANDARD_STANDALONE_HANDLED_ENV_KEYS = frozenset(
     {
-        "CODE_MOWER_GATE_CONTEXT",
         "CODE_MOWER_GATE_ENABLE_AUTO_MERGE",
-        "CODE_MOWER_GATE_AUTO_MERGE_LABEL",
-        "CODE_MOWER_GATE_OVERRIDE_LABEL",
-        "CODE_MOWER_GATE_LANES_JSON",
         "CODE_MOWER_GATE_AUTOMERGE_TOKEN",
+        "CODE_MOWER_AUTHOR_EXCLUSION_JSON",
+        "CODE_MOWER_GATE_LANES_JSON",
     }
 )
+_STANDARD_STANDALONE_CONFIG_ENV_KEYS = frozenset(
+    {
+        "CODE_MOWER_CONTEXT_REQUIRED",
+        "CODE_MOWER_GATE_AUTO_MERGE_LABEL",
+        "CODE_MOWER_GATE_OVERRIDE_LABEL",
+        "CODE_MOWER_OWNER_LABEL",
+        "CODE_MOWER_OWNER_SITTING_LABEL",
+        "CODE_MOWER_OWNER_LOGIN",
+        "CODE_MOWER_DECISION_AUTHORITIES",
+    }
+)
+_STANDARD_STANDALONE_OVERRIDE_ENV_VARS: dict[str, str] = {
+    "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "CODE_MOWER_OWNER_LOGIN",
+    "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "CODE_MOWER_DECISION_AUTHORITIES",
+}
 _STD_THIN_PR_NUMBER_EXPR = (
     "${{ format('{0}', github.event.pull_request.number || github.event.issue.number "
     "|| github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number || '') }}"
@@ -914,36 +927,44 @@ def existing_gate_workflow_run_workflows(repo_root: str | Path | None) -> tuple[
 def _validate_standalone_gate_env(
     env_map: Mapping[str, Any],
     *,
-    expected_auto_merge_label: str | None = None,
-    expected_gate_override_label: str | None = None,
+    expected_env: Mapping[str, str] | None = None,
 ) -> None:
     for key, val in env_map.items():
-        if not isinstance(key, str) or not key.startswith("CODE_MOWER_GATE_"):
+        if not isinstance(key, str) or not key.startswith("CODE_MOWER_"):
             continue
-        if key not in _STANDARD_STANDALONE_GATE_ENV_KEYS:
-            raise ValueError(
-                f"existing standalone gate defines custom {key} override that cannot be preserved in a thin caller; reconcile manually"
-            )
-        if key == "CODE_MOWER_GATE_CONTEXT" and str(val).strip() != "code-mower/gate":
-            raise ValueError(
-                f"existing standalone gate customizes CODE_MOWER_GATE_CONTEXT ({val!r}); reconcile manually"
-            )
-        if (
-            key == "CODE_MOWER_GATE_AUTO_MERGE_LABEL"
-            and expected_auto_merge_label is not None
-            and ("" if val is None else str(val).strip()) != expected_auto_merge_label
-        ):
-            raise ValueError(
-                f"existing standalone gate customizes CODE_MOWER_GATE_AUTO_MERGE_LABEL ({val!r} != {expected_auto_merge_label!r}); reconcile manually"
-            )
-        if (
-            key == "CODE_MOWER_GATE_OVERRIDE_LABEL"
-            and expected_gate_override_label is not None
-            and ("" if val is None else str(val).strip()) != expected_gate_override_label
-        ):
-            raise ValueError(
-                f"existing standalone gate customizes CODE_MOWER_GATE_OVERRIDE_LABEL ({val!r} != {expected_gate_override_label!r}); reconcile manually"
-            )
+        if key in _STANDARD_STANDALONE_HANDLED_ENV_KEYS:
+            continue
+        if key == "CODE_MOWER_GATE_CONTEXT":
+            if str(val).strip() != "code-mower/gate":
+                raise ValueError(
+                    f"existing standalone gate customizes CODE_MOWER_GATE_CONTEXT ({val!r}); reconcile manually"
+                )
+            continue
+        if key in _STANDARD_STANDALONE_OVERRIDE_ENV_VARS:
+            var_name = _STANDARD_STANDALONE_OVERRIDE_ENV_VARS[key]
+            if not isinstance(val, str) or not _is_default_standalone_author_expr(var_name, val):
+                raise ValueError(
+                    f"existing standalone gate customizes {key} ({val!r}); reconcile manually"
+                )
+            continue
+        if key in _STANDARD_STANDALONE_CONFIG_ENV_KEYS:
+            if expected_env is not None and key in expected_env:
+                if val is None:
+                    actual = ""
+                elif type(val) is bool:
+                    actual = "true" if val else "false"
+                else:
+                    actual = str(val).strip()
+                if key == "CODE_MOWER_OWNER_LOGIN" and actual.lower() == "todo_owner_login":
+                    actual = ""
+                if actual != expected_env[key]:
+                    raise ValueError(
+                        f"existing standalone gate customizes {key} ({val!r} != {expected_env[key]!r}); reconcile manually"
+                    )
+            continue
+        raise ValueError(
+            f"existing standalone gate defines custom {key} override that cannot be preserved in a thin caller; reconcile manually"
+        )
 
 
 def _is_standard_standalone_gate_step(step: Mapping[str, Any]) -> bool:
@@ -999,8 +1020,7 @@ def _validate_standalone_app_token_with(with_map: Mapping[str, Any]) -> None:
 def existing_gate_secret_mappings(
     repo_root: str | Path | None,
     *,
-    expected_auto_merge_label: str | None = None,
-    expected_gate_override_label: str | None = None,
+    expected_env: Mapping[str, str] | None = None,
 ) -> dict[str, str] | None:
     """Return preserved `secrets:` mappings for an existing thin or standalone gate workflow."""
     if repo_root is None:
@@ -1033,11 +1053,7 @@ def existing_gate_secret_mappings(
             f"existing standalone gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"
         )
     wf_env = parsed.get("env") if isinstance(parsed.get("env"), Mapping) else {}
-    _validate_standalone_gate_env(
-        wf_env,
-        expected_auto_merge_label=expected_auto_merge_label,
-        expected_gate_override_label=expected_gate_override_label,
-    )
+    _validate_standalone_gate_env(wf_env, expected_env=expected_env)
     for tok_var in ("GH_TOKEN", "GITHUB_TOKEN"):
         if tok_var in wf_env and not _is_standard_gh_token_expr(wf_env[tok_var], set()):
             raise ValueError(
@@ -1055,11 +1071,7 @@ def existing_gate_secret_mappings(
                 "existing standalone gate job uses a custom if: condition that cannot be preserved in a thin caller; reconcile manually"
             )
         job_env = job.get("env") if isinstance(job.get("env"), Mapping) else {}
-        _validate_standalone_gate_env(
-            job_env,
-            expected_auto_merge_label=expected_auto_merge_label,
-            expected_gate_override_label=expected_gate_override_label,
-        )
+        _validate_standalone_gate_env(job_env, expected_env=expected_env)
         steps = job.get("steps")
         if not isinstance(steps, list):
             steps = []
@@ -1102,11 +1114,7 @@ def existing_gate_secret_mappings(
                         raise ValueError(f"conflicting {sec_key} bindings in standalone gate; reconcile manually")
                     app_secrets[sec_key] = expr
             step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
-            _validate_standalone_gate_env(
-                step_env,
-                expected_auto_merge_label=expected_auto_merge_label,
-                expected_gate_override_label=expected_gate_override_label,
-            )
+            _validate_standalone_gate_env(step_env, expected_env=expected_env)
             for tok_var in ("GH_TOKEN", "GITHUB_TOKEN"):
                 if tok_var in step_env and not _is_standard_gh_token_expr(step_env[tok_var], app_step_ids):
                     raise ValueError(
