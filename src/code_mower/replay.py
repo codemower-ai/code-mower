@@ -340,9 +340,11 @@ def main(argv: list[str] | None = None, *, runner: preflight.RunnerCallable | No
         print(json.dumps({"schema": REPLAY_ERROR_SCHEMA, "read_only": True, "error_code": code, "message": msg, "exit_code": EXIT_ERROR}, indent=2, sort_keys=True)) if want_json else print(f"replay error [{code}]: {msg}", file=sys.stderr)
         return EXIT_ERROR
     print(report.to_json() if want_json else render_replay_text(report), end="\n" if want_json else "")
+    if report.dry_run:
+        return EXIT_FAILED if (report.commits_errored > 0 and not any(c["status"] == "planned" for c in report.commits)) else EXIT_OK
     attempted = report.commits_ok + report.commits_errored
     succeeded_reviews = sum(1 for c in report.commits for ln in c["lanes"] if ln.get("status") == "ok")
-    return EXIT_FAILED if (not report.dry_run and attempted > 0 and succeeded_reviews == 0) else EXIT_OK
+    return EXIT_FAILED if (attempted > 0 and succeeded_reviews == 0) else EXIT_OK
 
 
 if __name__ == "__main__":

@@ -288,6 +288,16 @@ class ReplayTests(unittest.TestCase):
             fail_payload = json.loads(out_fail)
             self.assertEqual((rc_fail, fail_payload["commits_errored"], fail_payload["commits_ok"]), (replay.EXIT_FAILED, 2, 0))
 
+            real_git = replay._git
+            def fail_extract(root: Path, args, **kw):
+                if "diff" in args and "--name-only" in args:
+                    raise replay.ReplayError("GIT_ERROR", "simulated extraction failure")
+                return real_git(root, args, **kw)
+            with mock.patch.object(replay, "_git", side_effect=fail_extract):
+                rc_dry_err, out_dry_err, _ = _run_cli(["--repo", str(repo), "--last", "2", "--dry-run", "--json"])
+            dry_err_payload = json.loads(out_dry_err)
+            self.assertEqual((rc_dry_err, dry_err_payload["commits_errored"]), (replay.EXIT_FAILED, 2))
+
             rc_err, out_err, _ = _run_cli(["--repo", str(repo), "--last", "99", "--json"])
             self.assertEqual((rc_err, json.loads(out_err)["error_code"]), (replay.EXIT_ERROR, "INVALID_LAST"))
 
