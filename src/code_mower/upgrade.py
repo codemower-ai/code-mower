@@ -105,6 +105,7 @@ FLOW_STEP_USES_RE = re.compile(r"""\{[^}\n]*(?:["']?uses["']?)\s*:\s*([^,}]+)"""
 JOB_USES_KEY_RE = re.compile(r"""^(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
 STEP_WITH_KEY_RE = re.compile(r"""^(?:-\s+)?(?:"with"|'with'|with)\s*:(.*)$""")
 KNOWN_LANE_WORKFLOW_STEM_RE = re.compile(r"^[a-z0-9][a-z0-9-]*-(?:audit|reviewer)(?:-(?:labeler|bridge))?$")
+STEP_DEP_REF_RE = re.compile(r"\bsteps\.([A-Za-z0-9_-]+)\.(?:outputs|outcome|conclusion)\b")
 CODE_MOWER_WORKFLOW_MARKERS = (
     "code-mower",
     "code_mower",
@@ -2760,6 +2761,33 @@ def _preserve_github_app_token_step(
 
         _, t_ind, first_s, first_e = gen_spans[0]
         after_checkout = "actions/checkout" in "\n".join(gen_lines[first_s:first_e])
+        ex_job_spans = ex_jobs[job_id]
+        app_positions = [i for i, (_, _, s, e) in enumerate(ex_job_spans) if _is_app_token_step(ex_lines[s:e])]
+        preceding_non_app = [
+            ex_lines[s:e]
+            for i, (_, _, s, e) in enumerate(ex_job_spans)
+            if app_positions and i < max(app_positions) and not _is_app_token_step(ex_lines[s:e])
+        ]
+        if after_checkout:
+            if len(preceding_non_app) > 1 or any("actions/checkout" not in "\n".join(p_blk) for p_blk in preceding_non_app):
+                raise UpgradeError(
+                    f"cannot preserve GitHub App token step ordering/dependencies in job {job_id!r} of {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
+        elif preceding_non_app:
+            raise UpgradeError(
+                f"cannot preserve GitHub App token step ordering/dependencies in job {job_id!r} of {rel_path}; reconcile manually",
+                config_valid=True,
+            )
+        own_app_ids = {_step_id(b) for _, b in blocks if _step_id(b)}
+        pre_gen_ids = {_step_id(gen_lines[first_s:first_e])} if after_checkout and _step_id(gen_lines[first_s:first_e]) else set()
+        for _, blk in blocks:
+            missing_deps = sorted((set(STEP_DEP_REF_RE.findall("\n".join(blk))) - own_app_ids) - pre_gen_ids)
+            if missing_deps:
+                raise UpgradeError(
+                    f"cannot preserve GitHub App token step ordering/dependencies ({', '.join(missing_deps)}) in job {job_id!r} of {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
         ins = first_e if after_checkout else first_s
         injected: list[str] = []
         for idx_b, (s_ind, blk) in enumerate(blocks):
@@ -3668,7 +3696,8 @@ def run_upgrade(
         elif existing.replace("\r\n", "\n") != rendered and _is_wrapper_path(rel_path, entry) and not replace_wrappers:
             if rel_path == getattr(init_mod, "LANE_MAC_RUNNER_SCRIPT_PATH", "tools/lanes/run_mac_lane.sh"):
                 _validate_preserved_mac_runner_script(existing, rendered, entry, rel_path)
-            mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
+            cur_mode = stat.S_IMODE(target.stat().st_mode)
+            mode_drifted = (cur_mode & 0o777) != _effective_update_mode(cur_mode, target_mode)
             preserved.add(rel_path)
             counts["preserved"] += 1
             if mode_drifted:
@@ -3702,7 +3731,7 @@ def run_upgrade(
                 preserved.add(rel_path)
         else:
             cur_mode = stat.S_IMODE(target.stat().st_mode)
-            mode_drifted = bool(cur_mode & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
+            mode_drifted = (cur_mode & 0o777) != _effective_update_mode(cur_mode, target_mode)
             if existing == rendered and not mode_drifted:
                 status, added, removed = "unchanged", 0, 0
                 counts["unchanged"] += 1
@@ -3751,7 +3780,7 @@ def run_upgrade(
             if has_extra_summary:
                 preserved.add(rel_path)
         cur_mode = stat.S_IMODE(target.stat().st_mode)
-        mode_drifted = bool(cur_mode & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
+        mode_drifted = (cur_mode & 0o777) != _effective_update_mode(cur_mode, target_mode)
         file_extra = {}
         if rel_path == "smoke-tests.sh" and existing.replace("\r\n", "\n") != rendered and not replace_wrappers:
             preserved.add(rel_path)

@@ -106,6 +106,18 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(gate.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(chmod_sh.stat().st_mode), 0o700)
 
+            # Executable wrapper with partial execute bits (0o744) is detected as permission drift
+            # (`--check` exits EXIT_DRIFT, apply repairs to 0o755), while restricted 0o700 stays 0o700.
+            os.chmod(chmod_sh, 0o744)
+            m744_chk, m744_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((m744_chk_c, m744_chk["status"], m744_chk["summary"]["updated"]), (upgrade.EXIT_DRIFT, "drift", 1))
+            m744_app, m744_app_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((m744_app_c, stat.S_IMODE(chmod_sh.stat().st_mode)), (0, 0o755))
+            os.chmod(chmod_sh, 0o700)
+            m700_chk, m700_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((m700_chk_c, m700_chk["summary"]["updated"], stat.S_IMODE(chmod_sh.stat().st_mode)), (0, 0, 0o700))
+            os.chmod(chmod_sh, 0o755)
+
             # CRLF (\r\n) line-ending drift in managed executable scripts is detected by --check
             # and repaired back to LF (\n) on apply.
             lf_bytes = chmod_sh.read_bytes()
@@ -438,6 +450,39 @@ class UpgradeTests(unittest.TestCase):
         )
         with self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_github_app_token_step(ex_job2, gen_dup, ".github/workflows/multi.yml")
+
+        # App token step placed after a non-checkout setup step (e.g. actions/setup-python) or
+        # referencing an earlier step's outputs (`steps.setup-creds.outputs.app_id`) fails closed
+        # instead of being silently moved ahead of its dependency.
+        gen_dep = (
+            "name: Dep\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - uses: actions/setup-python@v5\n"
+            "        with:\n          python-version: '3.12'\n"
+            "      - name: Run\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: echo ok\n"
+        )
+        ex_after_py = (
+            "name: Dep\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - uses: actions/setup-python@v5\n"
+            "        with:\n          python-version: '3.12'\n"
+            "      - id: app-token\n        uses: actions/create-github-app-token@v1\n"
+            "        with:\n          app-id: ${{ vars.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+            "      - name: Run\n        env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token }}\n        run: echo ok\n"
+        )
+        with self.assertRaises(upgrade.UpgradeError) as dep_pos_ctx:
+            upgrade._preserve_github_app_token_step(ex_after_py, gen_dep, ".github/workflows/dep.yml")
+        self.assertIn("ordering/dependencies", str(dep_pos_ctx.exception))
+        ex_dep_out = (
+            "name: Dep\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - id: app-token\n        uses: actions/create-github-app-token@v1\n"
+            "        with:\n          app-id: ${{ steps.setup-creds.outputs.app_id }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+            "      - name: Run\n        env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token }}\n        run: echo ok\n"
+        )
+        with self.assertRaises(upgrade.UpgradeError) as dep_ref_ctx:
+            upgrade._preserve_github_app_token_step(ex_dep_out, gen_dep, ".github/workflows/dep.yml")
+        self.assertIn("setup-creds", str(dep_ref_ctx.exception))
 
         # (d) Mixed-token job: rewrites ONLY steps that used the App token and preserves
         # steps intentionally keeping github.token; fails closed if a step cannot match.
