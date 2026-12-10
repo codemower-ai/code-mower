@@ -1034,7 +1034,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
-            lineage_config=policy({}),
+            lineage_config=policy({}) | {"merge_authority_excludes_author": False},
             repo="owner/repo",
             gh_json_runner=gh_json,
             command_runner=lambda _args: _completed(""),
@@ -1045,6 +1045,43 @@ class ListenerInventoryAvailabilityTests(TestCase):
         self.assertEqual(pr["lineage"]["status"], "unmanaged")
         self.assertEqual(pr["lineage"]["reason"], "no_code_mower_provenance")
         self.assertNotEqual(pr["next_action"], "owner action required")
+
+    def test_unclaimed_pr_with_unavailable_history_is_unknown_when_identity_enabled(self) -> None:
+        def gh_json(args: list[str]) -> object:
+            if args[:2] == ["pr", "list"]:
+                return [
+                    {
+                        "number": 78,
+                        "title": "PR with unavailable comments while commit trailers are enabled",
+                        "url": "https://github.com/owner/repo/pull/78",
+                        "headRefName": "iter/work",
+                        "headRefOid": "abcdef0123456789abcdef0123456789abcdef01",
+                        "author": {"login": "contributor"},
+                        "isDraft": False,
+                        "mergeStateStatus": "CLEAN",
+                        "updatedAt": NOW.isoformat().replace("+00:00", "Z"),
+                        "labels": [],
+                        "statusCheckRollup": [],
+                    }
+                ]
+            if args[:2] == ["run", "list"]:
+                return []
+            if args[0] == "api" and "/comments?" in args[1]:
+                raise lane_status.LaneStatusUnavailable("Network timeout")
+            raise lane_status.LaneStatusUnavailable("unexpected gh call")
+
+        report = lane_status.collect_status(
+            lineage_config=policy({}),
+            repo="owner/repo",
+            gh_json_runner=gh_json,
+            command_runner=lambda _args: _completed(""),
+            now=NOW,
+        )
+
+        pr = report["remote"]["pull_requests"][0]
+        self.assertEqual(pr["lineage"]["status"], "unknown")
+        self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
+        self.assertEqual(pr["next_action"], "owner action required")
 
     def test_claimed_pr_with_unavailable_history_is_actionable(self) -> None:
         def gh_json(args: list[str]) -> object:
@@ -1943,7 +1980,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                         raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
                     report = lane_status.collect_status(
-                        lineage_config=policy(),
+                        lineage_config=policy() if history_available else (policy() | {"merge_authority_excludes_author": False}),
                         repo="owner/repo",
                         gh_json_runner=gh_json,
                         command_runner=lambda _args: _completed(""),
@@ -2172,7 +2209,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
                 report = lane_status.collect_status(
-                    lineage_config=policy(),
+                    lineage_config=policy() | {"merge_authority_excludes_author": False},
                     repo="owner/repo",
                     gh_json_runner=gh_json,
                     command_runner=lambda _args: _completed(""),
@@ -2282,3 +2319,48 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 self.assertEqual(pr["lineage"]["status"], "unknown")
                 self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
                 self.assertEqual(pr["next_action"], "owner action required")
+
+    def test_trusted_lineage_marker_pr_with_unavailable_commits_stays_unavailable(self) -> None:
+        head_sha = "abcdef0123456789abcdef0123456789abcdef01"
+        marker_body = (
+            '<!-- CODE_MOWER_BUILDER_LINEAGE: {"episodes":[],"schema":"code_mower.builderLineage.v1"} -->'
+        )
+
+        def gh_json(args: list[str]) -> object:
+            if args[:2] == ["pr", "list"]:
+                return [
+                    {
+                        "number": 341,
+                        "title": "Marker-claimed PR with unavailable commits",
+                        "url": "https://github.com/owner/repo/pull/341",
+                        "headRefName": "iter/marker-only",
+                        "headRefOid": head_sha,
+                        "author": {"login": "developer"},
+                        "isDraft": False,
+                        "mergeStateStatus": "CLEAN",
+                        "updatedAt": NOW.isoformat().replace("+00:00", "Z"),
+                        "labels": [],
+                        "statusCheckRollup": [],
+                    }
+                ]
+            if args[:2] == ["run", "list"]:
+                return []
+            if args[0] == "api" and "/comments?" in args[1]:
+                return [{"id": 1, "user": {"login": "lineage-publisher[bot]"}, "body": marker_body}]
+            if args[0] == "api" and "/commits?" in args[1]:
+                raise lane_status.LaneStatusUnavailable("commits failed")
+            raise lane_status.LaneStatusUnavailable("unexpected gh call")
+
+        report = lane_status.collect_status(
+            lineage_config=policy(),
+            repo="owner/repo",
+            gh_json_runner=gh_json,
+            command_runner=lambda _args: _completed(""),
+            now=NOW,
+        )
+
+        pr = report["remote"]["pull_requests"][0]
+        self.assertEqual(pr["lineage"]["status"], "unavailable")
+        self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
+        self.assertEqual(pr["lineage"]["next_action"], "restore readable lineage metadata and rerun status")
+        self.assertEqual(pr["next_action"], "restore readable lineage metadata and rerun status")

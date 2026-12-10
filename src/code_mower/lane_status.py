@@ -700,6 +700,12 @@ def _remote(
             history = lineage_history(page)
             history_validated = True
 
+            for comment in history.comments:
+                if (comment.account in authority.accounts
+                        and lineage_control_comments(comment.body)):
+                    has_lineage_markers = True
+                    break
+
             if identity.enabled:
                 def commit_page(number, size, target=target):
                     nonlocal budget
@@ -710,12 +716,6 @@ def _remote(
                 commit_messages = lineage_commit_messages(commit_page, expected_head_sha=target.head_sha)
             else:
                 commit_messages = ()
-
-            for comment in history.comments:
-                if (comment.account in authority.accounts
-                        and lineage_control_comments(comment.body)):
-                    has_lineage_markers = True
-                    break
 
             chain, decision = lineage_decision(target, identity, authority, history,
                 author=author_login, labels=label_names, commit_messages=commit_messages)
@@ -761,7 +761,7 @@ def _remote(
                     "admitted_reviewers": [],
                     "next_action": "restore readable lineage metadata and rerun status",
                 }
-            elif history_validated and not commits_validated and identity is not None and identity.enabled:
+            elif identity is not None and identity.enabled and not commits_validated:
                 pr["lineage"] = {"status": "unknown", "reason": "lineage_unreadable",
                                  "current_writer": None, "contributors": [], "admitted_reviewers": []}
             else:
