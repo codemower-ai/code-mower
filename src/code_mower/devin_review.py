@@ -80,7 +80,7 @@ class ReviewInput:
     history: list | None = None
     labels: tuple[str, ...] | None = None
     base_sha: str = ""
-    commit_messages: tuple[str, ...] = ()
+    commit_messages: tuple[str, ...] | None = None
 
     def check(self, current: ReviewInput) -> None:
         try:
@@ -93,8 +93,11 @@ class ReviewInput:
                 raise ValueError("Trusted validated policy required")
             identity = lineage_identity(self.policy).with_reviewer_floor("devin", (
                 "devin-ai-integration", "devin-ai-integration[bot]", "devin-cli-audit-bot", "devin-cli-audit-bot[bot]"))
+            if identity.enabled and self.commit_messages is None:
+                raise ValueError("Explicit commit_messages required")
             _, lineage = lineage_decision(target, identity, Authorities(self.authorities), History(self.history),
-                author=self.author, labels=self.labels, commit_messages=self.commit_messages)
+                author=self.author, labels=self.labels,
+                commit_messages=() if self.commit_messages is None else self.commit_messages)
             valid = (
                 admit(lineage, "devin") and
                 self == current and REPO.fullmatch(self.repository)
