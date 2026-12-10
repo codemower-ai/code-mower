@@ -968,8 +968,8 @@ class UpgradeTests(unittest.TestCase):
             )
             wf_b.write_text(
                 wf_b.read_text(encoding="utf-8").replace(
-                    "jobs:\n",
-                    'env:\n  CODE_MOWER_STANDALONE_REF: "v2.0.0"\njobs:\n',
+                    "env:\n",
+                    'env:\n  CODE_MOWER_STANDALONE_REF: "v2.0.0"\n',
                     1,
                 ),
                 encoding="utf-8",
@@ -1574,7 +1574,10 @@ class UpgradeTests(unittest.TestCase):
             # Ambiguous builder infrastructure (e.g. lane-mac-runner.yml / run_mac_lane.sh without
             # dispatch metadata or lane docs) fails closed requiring explicit --builders.
             ambig_b = _make_repo(root, "ambig_builders")
-            (ambig_b / ".github/workflows/lane-mac-runner.yml").write_text("name: Mac Runner\non: workflow_dispatch\njobs:\n  run:\n    runs-on: [self-hosted, macOS, code-mower-lane]\n    steps:\n      - run: echo ok\n", encoding="utf-8")
+            (ambig_b / ".github/workflows/lane-mac-runner.yml").write_text(
+                "name: Mac Runner\non: workflow_dispatch\njobs:\n  run:\n    runs-on: [self-hosted, macOS, code-mower-lane]\n    steps:\n      - uses: actions/checkout@v4\n",
+                encoding="utf-8",
+            )
             (ambig_b / "tools/lanes").mkdir(parents=True, exist_ok=True)
             (ambig_b / "tools/lanes/run_mac_lane.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
             with self.assertRaises(upgrade.UpgradeError) as ambig_ctx:
@@ -2256,7 +2259,47 @@ class UpgradeTests(unittest.TestCase):
                     with self.assertRaises(upgrade.UpgradeError, msg=f"{expected_key}-noyaml") as wm_ny_ctx:
                         upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
                     self.assertIn(expected_key, str(wm_ny_ctx.exception))
+
+            # Custom inline `run:` steps (named or unnamed) in managed workflows fail closed
+            # both with PyYAML and under pure-stdlib fallback instead of being silently deleted.
+            for run_step_yaml, expected_run_tok in (
+                ('      - name: Custom check\n        run: echo "custom check"\n', "Custom check"),
+                ('      - run: echo "custom check"\n', "<unnamed>"),
+            ):
+                weekly_run = weekly_base.replace("    steps:\n", f"    steps:\n{run_step_yaml}", 1)
+                weekly_orig.write_text(weekly_run, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=expected_run_tok) as rn_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn(expected_run_tok, str(rn_ctx.exception))
+                with patch.dict(sys.modules, {"yaml": None}):
+                    with self.assertRaises(upgrade.UpgradeError, msg=f"{expected_run_tok}-noyaml") as rn_ny_ctx:
+                        upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                    self.assertIn(expected_run_tok, str(rn_ny_ctx.exception))
             weekly_orig.write_text(weekly_base, encoding="utf-8")
+
+            # Scoped path env comparison: removing `CODE_MOWER_REVIEWER_SPEND_PATH` from ONE of
+            # two steps in `local-cli-audit.yml` (while the other step still defines it) fails closed
+            # both with PyYAML and under pure-stdlib fallback instead of passing flat-set comparison.
+            local_audit = sup_repo / ".github/workflows/local-cli-audit.yml"
+            local_audit_base = local_audit.read_text(encoding="utf-8")
+            spend_keys = [k for k in upgrade._extract_workflow_path_env_map(local_audit_base) if k[3] == "CODE_MOWER_REVIEWER_SPEND_PATH"]
+            self.assertEqual(len(spend_keys), 2)
+            local_audit_one_removed = re.sub(
+                r"(?m)^[ \t]+CODE_MOWER_REVIEWER_SPEND_PATH:.*\n",
+                "",
+                local_audit_base,
+                count=1,
+            )
+            self.assertNotEqual(local_audit_one_removed, local_audit_base)
+            local_audit.write_text(local_audit_one_removed, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as sp_rm_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("CODE_MOWER_REVIEWER_SPEND_PATH", str(sp_rm_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as sp_rm_ny_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("CODE_MOWER_REVIEWER_SPEND_PATH", str(sp_rm_ny_ctx.exception))
+            local_audit.write_text(local_audit_base, encoding="utf-8")
 
             # (g) Custom step `with.token` inputs (e.g. actions/checkout with custom token) fail
             # closed both with PyYAML and under pure-stdlib fallback instead of being silently dropped.

@@ -103,6 +103,8 @@ STEP_USES_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"uses"|'uses'|uses)\s*:\s*(.+)
 FLOW_STEP_USES_RE = re.compile(r"""\{[^}\n]*(?:["']?uses["']?)\s*:\s*([^,}]+)""")
 JOB_USES_KEY_RE = re.compile(r"""^(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
 STEP_WITH_KEY_RE = re.compile(r"""^(?:-\s+)?(?:"with"|'with'|with)\s*:(.*)$""")
+STEP_RUN_KEY_RE = re.compile(r"""^(?:-\s+)?(?:"run"|'run'|run)\s*:""")
+FLOW_STEP_RUN_RE = re.compile(r"""\{[^}\n]*(?:["']?run["']?)\s*:""")
 
 
 def _load_yaml_module() -> Any | None:
@@ -536,6 +538,95 @@ def _extract_workflow_step_with_maps(text: str) -> dict[tuple[str, str, int], di
     return out
 
 
+def _step_scalar_prop_stdlib(step_lines: Sequence[str], prop: str) -> str:
+    if not step_lines:
+        return ""
+    first_raw = step_lines[0]
+    first_clean = _strip_yaml_comment(first_raw)
+    flow_re = re.compile(rf"""\{{[^}}\n]*(?:["']?{re.escape(prop)}["']?)\s*:\s*([^,}}]+)""")
+    if fm := flow_re.search(first_clean):
+        return _unquote_yaml_value(fm.group(1)).strip()
+    prop_re = re.compile(rf"""^(?:-\s+)?(?:"{re.escape(prop)}"|'{re.escape(prop)}'|{re.escape(prop)})\s*:\s*(.+)$""")
+    if m0 := prop_re.match(first_clean.strip()):
+        return _unquote_yaml_value(m0.group(1)).strip()
+    m_dash = re.match(r"^(\s*-\s+)", first_raw)
+    key_ind = len(m_dash.group(1)) if m_dash else -1
+    for ln in step_lines[1:]:
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        ln_ind = len(ln) - len(ln.lstrip(" "))
+        if key_ind < 0:
+            key_ind = ln_ind
+        if ln_ind == key_ind:
+            cleaned = _strip_yaml_comment(stripped)
+            if m := prop_re.match(cleaned):
+                return _unquote_yaml_value(m.group(1)).strip()
+    return ""
+
+
+def _extract_workflow_run_steps(text: str) -> dict[str, dict[str, int]]:
+    yaml_mod = _load_yaml_module()
+    out: dict[str, dict[str, int]] = {}
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                if not isinstance(job, Mapping) or not isinstance(job.get("steps"), list):
+                    continue
+                counts: dict[str, int] = {}
+                for st in job["steps"]:
+                    if not isinstance(st, Mapping) or "run" not in st or "uses" in st:
+                        continue
+                    raw_id = str(st.get("id") or "").strip()
+                    raw_name = str(st.get("name") or "").strip()
+                    step_blob = f"{raw_id}\n{raw_name}\n{st.get('run') or ''}\n{st.get('env') or ''}"
+                    if raw_id == "app-token-check" or any(mk in step_blob for mk in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION)):
+                        continue
+                    ident = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else "<unnamed>")
+                    counts[ident] = counts.get(ident, 0) + 1
+                out[str(jid)] = counts
+        return out
+    lines = text.splitlines()
+    jobs, _, _, _, _ = _parse_job_steps(lines)
+    for jid, spans in jobs.items():
+        counts = {}
+        for _, _, s, e in spans:
+            blk = lines[s:e]
+            if not blk or _is_app_token_step(blk):
+                continue
+            first_raw = blk[0]
+            first_clean = _strip_yaml_comment(first_raw)
+            has_uses = bool(FLOW_STEP_USES_RE.search(first_clean) or STEP_USES_KEY_RE.match(first_clean))
+            has_run = bool(FLOW_STEP_RUN_RE.search(first_clean) or STEP_RUN_KEY_RE.match(first_clean.strip()))
+            m_dash = re.match(r"^(\s*-\s+)", first_raw)
+            key_ind = len(m_dash.group(1)) if m_dash else -1
+            for ln in blk[1:]:
+                stripped = ln.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                ln_ind = len(ln) - len(ln.lstrip(" "))
+                if key_ind < 0:
+                    key_ind = ln_ind
+                if ln_ind == key_ind:
+                    cleaned = _strip_yaml_comment(stripped)
+                    if STEP_USES_KEY_RE.match(cleaned):
+                        has_uses = True
+                    elif STEP_RUN_KEY_RE.match(cleaned):
+                        has_run = True
+            if not has_run or has_uses:
+                continue
+            raw_id = _step_scalar_prop_stdlib(blk, "id")
+            raw_name = _step_scalar_prop_stdlib(blk, "name")
+            ident = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else "<unnamed>")
+            counts[ident] = counts.get(ident, 0) + 1
+        out[jid] = counts
+    return out
+
+
 def _normalize_step_uses(raw: str) -> str:
     val = raw.strip()
     if not val:
@@ -781,11 +872,63 @@ def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
     )
 
 
-def _extract_workflow_path_env_map(text: str) -> dict[str, set[str]]:
-    return _extract_workflow_env_map_matching(
-        text,
-        lambda k: not k.startswith("CODE_MOWER_STANDALONE_") and bool(WORKFLOW_PATH_ENV_KEY_RE.fullmatch(k)),
-    )
+def _extract_workflow_path_env_map(text: str) -> dict[tuple[str, str, str, str], str]:
+    def _is_path_key(k: str) -> bool:
+        return not k.startswith("CODE_MOWER_STANDALONE_") and bool(WORKFLOW_PATH_ENV_KEY_RE.fullmatch(k))
+
+    yaml_mod = _load_yaml_module()
+    found: dict[tuple[str, str, str, str], str] = {}
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping):
+            def _record(scope: str, jid: str, sid: str, env_map: Any) -> None:
+                if not isinstance(env_map, Mapping):
+                    return
+                for raw_k, raw_v in env_map.items():
+                    k = str(raw_k)
+                    if _is_path_key(k):
+                        found[(scope, jid, sid, k)] = _normalize_yaml_scalar_value(raw_v)
+
+            _record("workflow", "", "", wf.get("env"))
+            if isinstance(wf.get("jobs"), Mapping):
+                for jid, job in wf["jobs"].items():
+                    if not isinstance(job, Mapping):
+                        continue
+                    jkey = str(jid)
+                    _record("job", jkey, "", job.get("env"))
+                    if isinstance(job.get("steps"), list):
+                        for idx, st in enumerate(job["steps"]):
+                            if not isinstance(st, Mapping):
+                                continue
+                            sid = str(st.get("id") or st.get("name") or f"#{idx}")
+                            _record("step", jkey, sid, st.get("env"))
+        return found
+    lines = text.splitlines()
+    jobs, bounds, _, _, _ = _parse_job_steps(lines)
+    covered_steps: set[int] = set()
+    for jid, spans in jobs.items():
+        for idx, (_, _, s, e) in enumerate(spans):
+            covered_steps.update(range(s, e))
+            blk = lines[s:e]
+            sid = _step_scalar_prop_stdlib(blk, "id") or _step_scalar_prop_stdlib(blk, "name") or f"#{idx}"
+            for k, v in _iter_workflow_env_entries_stdlib("\n".join(blk)):
+                if _is_path_key(k):
+                    found[("step", jid, sid, k)] = v
+    covered_jobs: set[int] = set()
+    for jid, (js, je) in bounds.items():
+        covered_jobs.update(range(js, je))
+        job_only = "\n".join(lines[i] for i in range(js, je) if i not in covered_steps)
+        for k, v in _iter_workflow_env_entries_stdlib(job_only):
+            if _is_path_key(k):
+                found[("job", jid, "", k)] = v
+    wf_only = "\n".join(ln for i, ln in enumerate(lines) if i not in covered_jobs)
+    for k, v in _iter_workflow_env_entries_stdlib(wf_only):
+        if _is_path_key(k):
+            found[("workflow", "", "", k)] = v
+    return found
 
 
 def _sanitize_lint_error_message(msg: str, workflows: Sequence[tuple[str, str]]) -> str:
@@ -2679,6 +2822,19 @@ def run_upgrade(
                     f"cannot overwrite custom step with: input(s) ({', '.join(custom_with_diffs)}) in {rel_path}; reconcile manually",
                     config_valid=True,
                 )
+            ex_run_steps = _extract_workflow_run_steps(existing)
+            gen_run_steps = _extract_workflow_run_steps(rendered)
+            extra_run_steps: list[str] = []
+            for jid, ex_counts in sorted(ex_run_steps.items()):
+                gen_counts = gen_run_steps.get(jid, {})
+                for ident, ex_n in sorted(ex_counts.items()):
+                    if ex_n > gen_counts.get(ident, 0):
+                        extra_run_steps.append(f"{jid}:{ident}")
+            if extra_run_steps:
+                raise UpgradeError(
+                    f"cannot overwrite custom inline run step(s) ({', '.join(extra_run_steps)}) in {rel_path}; reconcile manually",
+                    config_valid=True,
+                )
             custom_support_paths = sorted(_extract_workflow_support_paths(existing) - _extract_workflow_support_paths(rendered))
             if custom_support_paths:
                 raise UpgradeError(
@@ -2687,7 +2843,13 @@ def run_upgrade(
                 )
             ex_path_env = _extract_workflow_path_env_map(existing)
             gen_path_env = _extract_workflow_path_env_map(rendered)
-            if custom_path_env := sorted(k for k, vals in ex_path_env.items() if vals - gen_path_env.get(k, set())):
+            if custom_path_env := sorted(
+                {
+                    sk[3]
+                    for sk in (set(ex_path_env) | set(gen_path_env))
+                    if ex_path_env.get(sk) != gen_path_env.get(sk)
+                }
+            ):
                 raise UpgradeError(
                     f"cannot overwrite workflow-specific path/report env override(s) ({', '.join(custom_path_env)}) in {rel_path}; reconcile manually",
                     config_valid=True,
