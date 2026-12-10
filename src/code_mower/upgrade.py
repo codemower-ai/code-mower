@@ -3172,6 +3172,7 @@ def _preserve_workflow_permissions(
     overrides: list[dict[str, str]] | None = None,
     *,
     allowed_scopes: set[str] | None = None,
+    allow_removed: bool = False,
 ) -> tuple[str, bool]:
     ex_lines = existing.splitlines()
     gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
@@ -3201,6 +3202,21 @@ def _preserve_workflow_permissions(
             raise UpgradeError(f"cannot cleanly parse jobs mapping in {rel_path}; review manually", config_valid=True)
     if gen_unparsed:
         raise UpgradeError(f"cannot cleanly parse generated jobs mapping in {rel_path}; review manually", config_valid=True)
+
+    if allowed_scopes is None and not allow_removed and existing.strip():
+        if gen_top is not None and ex_top is None:
+            raise UpgradeError(
+                f"cannot restore removed permissions: block in top-level of {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
+        if missing_job_perms := sorted(
+            job_id for job_id in gen_jperms if job_id in ex_jbounds and job_id not in ex_jperms
+        ):
+            scopes = ", ".join(f"job:{jid}" for jid in missing_job_perms)
+            raise UpgradeError(
+                f"cannot restore removed permissions: block in {scopes} of {rel_path}; reconcile manually or pass --replace-workflows",
+                config_valid=True,
+            )
 
     edits: list[tuple[int, int, list[str]]] = []
     if ex_top is not None and (allowed_scopes is None or "top-level" in allowed_scopes):
@@ -3978,6 +3994,7 @@ def _match_prior_workflow_baseline(
                 prior_base,
                 rel_path,
                 overrides=prior_overrides,
+                allow_removed=replace_workflows,
             )
             candidate, _ = _preserve_github_app_token_step(
                 existing,
@@ -4141,6 +4158,7 @@ def run_upgrade(
                     head_rendered,
                     rel_path,
                     overrides=head_overrides,
+                    allow_removed=replace_workflows,
                 )
                 head_rendered, app_ok = _preserve_github_app_token_step(
                     existing,

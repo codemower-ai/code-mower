@@ -3371,6 +3371,65 @@ class UpgradeTests(unittest.TestCase):
                     self.assertEqual(rep_env_code, 0, env_key)
                     self.assertEqual(weekly_path.read_text(encoding="utf-8"), orig_weekly, env_key)
 
+                # Removing a workflow-level `permissions:` block from weekly-status.yml fails
+                # closed by default and succeeds with --replace-workflows.
+                no_top_perm = orig_weekly.replace(
+                    "permissions:\n  contents: read\n  issues: write\n  pull-requests: read\n",
+                    "",
+                    1,
+                )
+                self.assertNotEqual(no_top_perm, orig_weekly)
+                weekly_path.write_text(no_top_perm, encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx, self.assertRaises(upgrade.UpgradeError) as top_perm_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    with self.assertRaises(upgrade.UpgradeError) as top_perm_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn("removed permissions: block in top-level", str(top_perm_ctx.exception))
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        _, rep_top_perm_code = upgrade.run_upgrade(
+                            repo=repo, profile="recommended", replace_workflows=True, no_actionlint=True
+                        )
+                else:
+                    _, rep_top_perm_code = upgrade.run_upgrade(
+                        repo=repo, profile="recommended", replace_workflows=True, no_actionlint=True
+                    )
+                self.assertEqual(rep_top_perm_code, 0)
+                self.assertEqual(weekly_path.read_text(encoding="utf-8"), orig_weekly)
+
+                # Removing a job-level `permissions:` block from local-cli-audit.yml (e.g. to
+                # inherit workflow-level permissions) fails closed by default and succeeds with
+                # --replace-workflows.
+                local_audit_path = repo / ".github/workflows/local-cli-audit.yml"
+                orig_local_audit = local_audit_path.read_text(encoding="utf-8")
+                no_job_perm = orig_local_audit.replace(
+                    "    permissions:\n      contents: read\n      pull-requests: read\n",
+                    "",
+                    1,
+                )
+                self.assertNotEqual(no_job_perm, orig_local_audit)
+                local_audit_path.write_text(no_job_perm, encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx, self.assertRaises(upgrade.UpgradeError) as job_perm_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    with self.assertRaises(upgrade.UpgradeError) as job_perm_ctx:
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn("removed permissions: block in job:prepare", str(job_perm_ctx.exception))
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        _, rep_job_perm_code = upgrade.run_upgrade(
+                            repo=repo, profile="recommended", replace_workflows=True, no_actionlint=True
+                        )
+                else:
+                    _, rep_job_perm_code = upgrade.run_upgrade(
+                        repo=repo, profile="recommended", replace_workflows=True, no_actionlint=True
+                    )
+                self.assertEqual(rep_job_perm_code, 0)
+                self.assertEqual(local_audit_path.read_text(encoding="utf-8"), orig_local_audit)
+
     def test_upgrade_honors_configured_lane_runner_builders_changes_without_cli_flag(self) -> None:
         for mode_label, extra_ctx in (
             ("pyyaml", None),
