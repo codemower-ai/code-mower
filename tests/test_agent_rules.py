@@ -615,6 +615,27 @@ class AgentRulesTests(unittest.TestCase):
             self.assertIs(agent_rules.existing_gate_enables_auto_merge(cond_app_dir), False)
             with self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=cond_app_dir, reusable_gate_ref="v1.8.0")
+            # Standalone migration: truthy if: vars.APP_ENABLED preserves truthiness via !!(...) & rejects non-caller auto-merge expr
+            truthy_dir = td / "standalone-truthy-app"
+            (truthy_dir / ".github/workflows").mkdir(parents=True)
+            (truthy_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Mint\n        if: vars.APP_ENABLED\n"
+                "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+                encoding="utf-8",
+            )
+            truthy_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=truthy_dir, reusable_gate_ref="v1.8.0")
+            truthy_gate = next(e for e in truthy_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(truthy_gate["use_github_app_token"], "${{ !!(vars.APP_ENABLED) }}")
+            self.assertIn("use_github_app_token: ${{ !!(vars.APP_ENABLED) }}", truthy_gate["rendered_text"])
+            bad_am_ctx_dir = td / "standalone-bad-am-ctx"
+            (bad_am_ctx_dir / ".github/workflows").mkdir(parents=True)
+            (bad_am_ctx_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ steps.check.outputs.am }}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=bad_am_ctx_dir, reusable_gate_ref="v1.8.0")
             # .gitignore keeps .code-mower/AGENT_RULES.md trackable while ignoring runtime state
             ign_rules = subprocess.run(["git", "check-ignore", agent_rules.AGENT_RULES_PATH], cwd=ROOT, capture_output=True, text=True, check=False)
             ign_state = subprocess.run(["git", "check-ignore", ".code-mower/runtime-state.json"], cwd=ROOT, capture_output=True, text=True, check=False)
@@ -623,12 +644,13 @@ class AgentRulesTests(unittest.TestCase):
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:
-                c1, c2, c3, c4 = td / "caller-no-app.yml", td / "caller-with-app.yml", td / "caller-am-expr.yml", td / "caller-str-expr.yml"
+                c1, c2, c3, c4, c5 = td / "caller-no-app.yml", td / "caller-with-app.yml", td / "caller-am-expr.yml", td / "caller-str-expr.yml", td / "caller-truthy.yml"
                 c1.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0"), encoding="utf-8")
                 c2.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref=VALID_SHA, use_github_app_token=True), encoding="utf-8")
                 c3.write_text(expr_gate["rendered_text"], encoding="utf-8")
                 c4.write_text(mig_str_gate["rendered_text"], encoding="utf-8")
-                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4)], text=True, capture_output=True, check=False)
+                c5.write_text(truthy_gate["rendered_text"], encoding="utf-8")
+                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5)], text=True, capture_output=True, check=False)
                 self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
 
 

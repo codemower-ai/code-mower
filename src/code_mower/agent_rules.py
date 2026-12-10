@@ -328,6 +328,18 @@ def _standalone_expr_to_bool_expr(expr: str) -> bool | str:
     return f"${{{{ ({inner}) == 'true' }}}}"
 
 
+def _if_expr_to_bool_expr(expr: str) -> bool | str:
+    inner = expr[3:-2].strip()
+    lower = inner.lower()
+    if lower in {"true", "'true'", '"true"'}:
+        return True
+    if lower in {"false", "'false'", '"false"', "''", '""'}:
+        return False
+    if _BOOL_EXPR_OP_RE.search(inner) or inner.startswith("!") or _BOOL_EXPR_FN_RE.match(inner):
+        return expr
+    return f"${{{{ !!({inner}) }}}}"
+
+
 def _resolve_standalone_app_step_if(raw_if: Any, *, step_by_id: Mapping[str, Mapping[str, Any]]) -> bool | str:
     if raw_if is None or raw_if is True:
         return True
@@ -355,7 +367,7 @@ def _resolve_standalone_app_step_if(raw_if: Any, *, step_by_id: Mapping[str, Map
             "pass --use-github-app-token or --no-use-github-app-token explicitly"
         )
     expr = _validate_bool_or_expr(f"${{{{ {inner} }}}}", field="use_github_app_token")
-    return _standalone_expr_to_bool_expr(expr) if isinstance(expr, str) else expr
+    return _if_expr_to_bool_expr(expr) if isinstance(expr, str) else expr
 
 
 def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | str:
@@ -424,9 +436,17 @@ def _parse_auto_merge_env(env_map: Any) -> bool | str | None:
             return False
         try:
             validated = _validate_bool_or_expr(stripped, field="enable_auto_merge")
-            return _standalone_expr_to_bool_expr(validated) if isinstance(validated, str) else validated
         except ValueError:
             return False
+        if isinstance(validated, str):
+            inner = validated[3:-2].strip()
+            if _NON_CALLER_CTX_RE.search(inner):
+                raise ValueError(
+                    "existing gate workflow uses a job- or step-scoped CODE_MOWER_GATE_ENABLE_AUTO_MERGE "
+                    "expression that is unavailable in a reusable workflow caller"
+                )
+            return _standalone_expr_to_bool_expr(validated)
+        return validated
     return False
 
 

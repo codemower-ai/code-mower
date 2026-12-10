@@ -3227,15 +3227,15 @@ def render_init_plan(
             raise ConfigError(str(exc)) from None
     else:
         effective_use_app_token = False
-    effective_enable_auto_merge: bool | str = (
-        detected_gate["enable_auto_merge"]
-        if detected_gate is not None
-        else (
-            code_mower_agent_rules.existing_gate_enables_auto_merge(repo_root)
-            if effective_reusable_ref is not None
-            else True
-        )
-    )
+    if detected_gate is not None:
+        effective_enable_auto_merge: bool | str = detected_gate["enable_auto_merge"]
+    elif effective_reusable_ref is not None:
+        try:
+            effective_enable_auto_merge = code_mower_agent_rules.existing_gate_enables_auto_merge(repo_root)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+    else:
+        effective_enable_auto_merge = True
 
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:
         workflow_targets.add(GATE_WORKFLOW_PATH)
