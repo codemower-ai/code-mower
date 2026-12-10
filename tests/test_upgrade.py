@@ -106,6 +106,20 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(gate.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(chmod_sh.stat().st_mode), 0o700)
 
+            # CRLF (\r\n) line-ending drift in managed executable scripts is detected by --check
+            # and repaired back to LF (\n) on apply.
+            lf_bytes = chmod_sh.read_bytes()
+            chmod_sh.write_bytes(lf_bytes.replace(b"\n", b"\r\n"))
+            crlf_chk_r, crlf_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            crlf_by_path = {f["path"]: f["status"] for f in crlf_chk_r["files"]}
+            self.assertEqual((crlf_chk_c, crlf_by_path["tools/run_claude_audit_pr.sh"]), (1, "update"))
+            crlf_app_r, crlf_app_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((crlf_app_c, crlf_app_r["summary"]["updated"]), (0, 1))
+            self.assertNotIn(b"\r\n", chmod_sh.read_bytes())
+            self.assertEqual(chmod_sh.read_bytes(), lf_bytes)
+            crlf_clean_r, crlf_clean_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((crlf_clean_c, crlf_clean_r["summary"]["updated"]), (0, 0))
+
     def test_starter_data_create_only_and_custom_wrappers_preserved(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
@@ -1824,6 +1838,15 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(upgrade.UpgradeError, msg=ext_path) as sup_ext_ctx:
                     upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
                 self.assertIn(ext_path.removeprefix("./"), str(sup_ext_ctx.exception))
+            for root_cmd, expected_tok in (
+                ("bash custom-status.sh", "custom-status.sh"),
+                ("python3 custom_report.py", "custom_report.py"),
+                ("bash -e custom-status.sh", "custom-status.sh"),
+            ):
+                weekly.write_text(weekly_custom.replace("python3 tools/custom_status_report.py", root_cmd, 1), encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError, msg=root_cmd) as sup_root_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn(expected_tok, str(sup_root_ctx.exception))
 
             # (g) Custom step `with.token` inputs (e.g. actions/checkout with custom token) fail
             # closed both with PyYAML and under pure-stdlib fallback instead of being silently dropped.

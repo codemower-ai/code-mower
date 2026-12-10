@@ -82,6 +82,9 @@ WORKFLOW_REPO_SCRIPT_PATH_RE = re.compile(
 WORKFLOW_INVOKED_REL_PATH_RE = re.compile(
     r"""(?:(?:^|[;&|]\s*|\b(?:python3?|bash|sh|zsh|env|exec)\s+)(?:\./)?|(?<=\s)\./)((?:\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)(?![A-Za-z0-9_./-])"""
 )
+WORKFLOW_INVOKED_ROOT_SCRIPT_RE = re.compile(
+    r"""(?:\b(?:python3?|bash|sh|zsh|exec)\s+(?:-o\s+[A-Za-z]+\s+|-(?!c\b|m\b|o\b)[A-Za-z0-9]+\s+)*(?:\./)?|(?<=\s)\./)([A-Za-z0-9_][A-Za-z0-9_.-]*)(?![A-Za-z0-9_./-])"""
+)
 GHA_SECRET_REF_RE = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b")
 GHA_VAR_REF_RE = re.compile(r"\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b")
 
@@ -252,7 +255,7 @@ def _validate_managed_path(repo_root: Path, rel_path: str) -> Path:
 
 def _read_utf8(path: Path, rel_path: str) -> str:
     try:
-        return path.read_text(encoding="utf-8")
+        return path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise UpgradeError(f"cannot read UTF-8 file {rel_path}: {exc}", config_valid=True) from exc
 
@@ -1642,7 +1645,7 @@ def _atomic_write(repo_root: Path, rel_path: str, text: str, mode: int) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, prefix=".code-mower-upgrade-", suffix=".tmp", delete=False) as f:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=target.parent, prefix=".code-mower-upgrade-", suffix=".tmp", delete=False) as f:
             tmp_path = Path(f.name)
             f.write(text)
             f.flush()
@@ -1721,7 +1724,12 @@ def _extract_workflow_support_paths(text: str) -> set[str]:
         if not stripped or stripped.startswith("#"):
             continue
         cleaned = _strip_yaml_comment(line)
-        for rx in (WORKFLOW_SUPPORT_PATH_RE, WORKFLOW_REPO_SCRIPT_PATH_RE, WORKFLOW_INVOKED_REL_PATH_RE):
+        for rx in (
+            WORKFLOW_SUPPORT_PATH_RE,
+            WORKFLOW_REPO_SCRIPT_PATH_RE,
+            WORKFLOW_INVOKED_REL_PATH_RE,
+            WORKFLOW_INVOKED_ROOT_SCRIPT_RE,
+        ):
             for m in rx.finditer(cleaned):
                 paths.add(m.group(1))
     return paths
@@ -1865,7 +1873,7 @@ def run_upgrade(
             counts["unchanged" if status == "unchanged" else "preserved"] += 1
             if status == "preserved":
                 preserved.add(rel_path)
-        elif existing != rendered and _is_wrapper_path(rel_path, entry) and not replace_wrappers:
+        elif existing.replace("\r\n", "\n") != rendered and _is_wrapper_path(rel_path, entry) and not replace_wrappers:
             if rel_path == getattr(init_mod, "LANE_MAC_RUNNER_SCRIPT_PATH", "tools/lanes/run_mac_lane.sh"):
                 _validate_preserved_mac_runner_script(existing, rendered, entry, rel_path)
             mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
@@ -1878,7 +1886,7 @@ def run_upgrade(
                 file_extra = {"content_preserved": True}
             else:
                 status, added, removed = "preserved_custom", 0, 0
-        elif existing != rendered and _is_lane_doc_path(rel_path) and not replace_docs:
+        elif existing.replace("\r\n", "\n") != rendered and _is_lane_doc_path(rel_path) and not replace_docs:
             status, added, removed = "preserved_custom", 0, 0
             counts["preserved"] += 1
             preserved.add(rel_path)
