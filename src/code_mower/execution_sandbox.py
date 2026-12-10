@@ -205,9 +205,14 @@ def _check_external_entry(path: Path, *, euid: int, label: str, expected_dev: in
     return issues
 
 
-def _walk_external_readonly(root: Path, *, euid: int, label: str) -> list[str]:
+def _walk_external_readonly(root: Path, *, euid: int, label: str, visited_dirs: set[tuple[int, int]] | None = None) -> list[str]:
     if (root_st := _stat_result(root)) is None:
         return [f"unreadable {label}: {root}"]
+    visited = set() if visited_dirs is None else visited_dirs
+    root_key = (root_st.st_dev, root_st.st_ino)
+    if root_key in visited:
+        return []
+    visited.add(root_key)
     issues: list[str] = []
     root_dev = root_st.st_dev
 
@@ -220,6 +225,8 @@ def _walk_external_readonly(root: Path, *, euid: int, label: str) -> list[str]:
         issues.extend(_check_external_entry(cur, euid=euid, label=label, expected_dev=root_dev))
         for cand in (cur / n for n in dirnames if (cur / n).is_symlink()):
             issues.extend(_check_external_entry(cand, euid=euid, label=label))
+            if (target := _resolve_strict(cand)) is not None and (tst := _stat_result(target)) is not None and stat.S_ISDIR(tst.st_mode):
+                issues.extend(_walk_external_readonly(target, euid=euid, label=label, visited_dirs=visited))
         if len(issues) >= 20:
             return issues[:20]
         for fpath in (cur / n for n in filenames):
@@ -229,8 +236,12 @@ def _walk_external_readonly(root: Path, *, euid: int, label: str) -> list[str]:
     return issues
 
 
-def _scan_dir_prefixed(directory: Path, prefixes: tuple[str, ...], *, euid: int, label: str, walk_dirs: bool = False, seen: set[Path] | None = None) -> list[str]:
+def _scan_dir_prefixed(
+    directory: Path, prefixes: tuple[str, ...], *, euid: int, label: str, walk_dirs: bool = False,
+    seen: set[Path] | None = None, visited_dirs: set[tuple[int, int]] | None = None,
+) -> list[str]:
     visited = set() if seen is None else seen
+    walked = set() if visited_dirs is None else visited_dirs
     if (resolved_dir := _resolve_strict(directory)) is None or (dir_st := _stat_result(resolved_dir)) is None:
         return [f"unreadable {label}: {directory}"]
     if resolved_dir in visited:
@@ -248,7 +259,7 @@ def _scan_dir_prefixed(directory: Path, prefixes: tuple[str, ...], *, euid: int,
         issues.extend(_check_external_entry(epath, euid=euid, label=label, expected_dev=None if epath.is_symlink() else dir_st.st_dev))
         if walk_dirs and (r_epath := _resolve_strict(epath)) is not None and r_epath.is_dir() and r_epath not in visited:
             visited.add(r_epath)
-            issues.extend(_walk_external_readonly(r_epath, euid=euid, label=label))
+            issues.extend(_walk_external_readonly(r_epath, euid=euid, label=label, visited_dirs=walked))
         if len(issues) >= 20:
             return issues[:20]
     return issues
@@ -257,7 +268,7 @@ def _scan_dir_prefixed(directory: Path, prefixes: tuple[str, ...], *, euid: int,
 def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
     cfg_path = venv_root / "pyvenv.cfg"
     if _stat_result(cfg_path) is None:
-        return []
+        return ["missing pyvenv.cfg: cannot verify base Python installation"]
     try:
         text = cfg_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -286,9 +297,12 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
             issues.extend(_check_ancestor_dirs(resolved, euid=euid))
         if len(issues) >= 20:
             return issues[:20]
+    if not parsed and not issues:
+        return ["pyvenv.cfg is missing base Python path (home/base-prefix)"]
     seen_dirs: set[Path] = set()
+    walked_dirs: set[tuple[int, int]] = set()
     if (home_dir := parsed.get("home")) is not None:
-        issues.extend(_scan_dir_prefixed(home_dir, ("python",), euid=euid, label="base python binary", seen=seen_dirs))
+        issues.extend(_scan_dir_prefixed(home_dir, ("python",), euid=euid, label="base python binary", seen=seen_dirs, visited_dirs=walked_dirs))
     prefixes = {parsed[k] for k in ("base-prefix", "base-exec-prefix") if k in parsed}
     if not prefixes and home_dir is not None:
         prefixes.add(home_dir.parent if home_dir.name in ("bin", "Scripts") else home_dir)
@@ -299,15 +313,15 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
                 issues.extend(_check_ancestor_dirs(prefix, euid=euid))
         for bin_sub in ("bin", "Scripts"):
             if _stat_result(bdir := prefix / bin_sub) is not None:
-                issues.extend(_scan_dir_prefixed(bdir, ("python",), euid=euid, label="base python binary", seen=seen_dirs))
+                issues.extend(_scan_dir_prefixed(bdir, ("python",), euid=euid, label="base python binary", seen=seen_dirs, visited_dirs=walked_dirs))
         if _stat_result(win_lib := prefix / "Lib") is not None:
             issues.extend(_check_external_entry(win_lib, euid=euid, label="base python stdlib"))
             if (r_win := _resolve_strict(win_lib)) is not None and r_win.is_dir() and r_win not in seen_dirs:
                 seen_dirs.add(r_win)
-                issues.extend(_walk_external_readonly(r_win, euid=euid, label="base python stdlib"))
+                issues.extend(_walk_external_readonly(r_win, euid=euid, label="base python stdlib", visited_dirs=walked_dirs))
         for lib_sub in ("lib", "lib64"):
             if _stat_result(ldir := prefix / lib_sub) is not None:
-                issues.extend(_scan_dir_prefixed(ldir, ("python", "libpython"), euid=euid, label="base python stdlib", walk_dirs=True, seen=seen_dirs))
+                issues.extend(_scan_dir_prefixed(ldir, ("python", "libpython"), euid=euid, label="base python stdlib", walk_dirs=True, seen=seen_dirs, visited_dirs=walked_dirs))
         if len(issues) >= 20:
             return issues[:20]
     return issues

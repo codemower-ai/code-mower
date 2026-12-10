@@ -25,22 +25,27 @@ from code_mower.package_manifest import PACKAGE_FILES
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _make_fake_venv(venv_dir: Path) -> Path:
+def _make_fake_venv(venv_dir: Path, *, base_home: Path | None = None) -> Path:
     (venv_dir / "bin").mkdir(parents=True)
     os.symlink(sys.executable, venv_dir / "bin" / "python")
     (pkg_dir := venv_dir / "lib" / "python3.12" / "site-packages").mkdir(parents=True)
     (pkg_dir / "pkg.py").write_text("x = 1\n", encoding="utf-8")
+    if base_home is not None:
+        (venv_dir / "pyvenv.cfg").write_text(f"home = {base_home}\n", encoding="utf-8")
     return venv_dir
 
 
 def _mock_stat_result(
     venv_root: Path, *, uid: int = 0, target_mode: int = 0o755, target_uid: int = 0,
     overrides: dict[str, tuple[int, int]] | None = None, dev_overrides: dict[str, int] | None = None,
-    parent_overrides: dict[Path, tuple[int, int]] | None = None,
+    parent_overrides: dict[Path, tuple[int, int]] | None = None, external_root: Path | None = None,
 ):
     real_stat, ov, dev_ov, par_ov = execution_sandbox._stat_result, overrides or {}, dev_overrides or {}, parent_overrides or {}
     resolved = venv_root.resolve()
     ancestors = set(resolved.parents) | set(Path(sys.executable).resolve().parents)
+    ext_root = external_root.resolve() if external_root is not None else None
+    if ext_root is not None:
+        ancestors |= set(ext_root.parents)
 
     def _fake(path: Path, *, follow: bool = False) -> os.stat_result | None:
         if (st := real_stat(path, follow=follow)) is None:
@@ -53,9 +58,12 @@ def _mock_stat_result(
         if not follow and stat.S_ISLNK(st.st_mode):
             mode, owner = stat.S_IFLNK | 0o777, uid
         elif follow and path.is_symlink():
-            mode, owner = stat.S_IFREG | target_mode, target_uid
+            mode, owner = (stat.S_IFDIR | 0o755, target_uid) if stat.S_ISDIR(st.st_mode) else (stat.S_IFREG | target_mode, target_uid)
         elif rel is not None:
             perm, owner = ov.get(rel, (0o555 if stat.S_ISDIR(st.st_mode) else 0o444, uid))
+            mode = stat.S_IFMT(st.st_mode) | perm
+        elif ext_root is not None and (path == ext_root or path.is_relative_to(ext_root)):
+            perm, owner = par_ov.get(path, (0o755 if stat.S_ISDIR(st.st_mode) else 0o644, 0))
             mode = stat.S_IFMT(st.st_mode) | perm
         elif path in ancestors:
             perm, owner = par_ov.get(path, (0o755, 0))
@@ -143,7 +151,8 @@ class ExecutionSandboxTests(unittest.TestCase):
     def test_verify_readonly_sandbox_permissions_ownership_and_probe_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
-            venv = _make_fake_venv(base / "audit-venv")
+            (default_base := base / "sys-py" / "bin").mkdir(parents=True)
+            venv = _make_fake_venv(base / "audit-venv", base_home=default_base)
             real_run, seen_argv = subprocess.run, []
 
             def _run_verify(fake_stat, *, euid: int = 1000, run_patch=None, walk_patch=None, ro_mount=False):
@@ -160,25 +169,33 @@ class ExecutionSandboxTests(unittest.TestCase):
                 seen_argv.append(list(cmd))
                 return real_run(cmd, *args, **kwargs)
 
-            healthy, _ = _run_verify(_mock_stat_result(venv, uid=0, target_mode=0o755, target_uid=0), run_patch={"side_effect": _capture_run})
+            healthy, _ = _run_verify(_mock_stat_result(venv, uid=0, target_mode=0o755, target_uid=0, external_root=base / "sys-py"), run_patch={"side_effect": _capture_run})
             self.assertEqual(healthy.schema, SANDBOX_HEALTH_SCHEMA)
             self.assertTrue(healthy.healthy and healthy.python_version_ok and healthy.readonly_permissions_ok and healthy.unittest_available, healthy.issues)
             self.assertEqual(healthy.to_dict()["schema"], SANDBOX_HEALTH_SCHEMA)
             self.assertEqual(seen_argv[0][1:3], ["-I", "-B"])
             self.assertFalse(verify_readonly_sandbox(base / "does-not-exist").healthy)
 
+            # Missing pyvenv.cfg fails closed without running probe
+            no_cfg_venv = _make_fake_venv(base / "no-cfg-venv")
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as nocfg_mock:
+                nocfg_report = verify_readonly_sandbox(no_cfg_venv)
+            nocfg_mock.assert_not_called()
+            self.assertFalse(nocfg_report.healthy or nocfg_report.readonly_permissions_ok)
+            self.assertTrue(any("missing pyvenv.cfg" in issue for issue in nocfg_report.issues), nocfg_report.issues)
+
             pkg_rel = "lib/python3.12/site-packages/pkg.py"
             for label, fake_stat, fake_euid, expected_msg in (
-                ("owner-writable site-packages file", _mock_stat_result(venv, uid=0, overrides={pkg_rel: (0o644, 0)}), 1000, "writable file"),
-                ("group-writable dir", _mock_stat_result(venv, uid=0, overrides={"lib": (0o575, 0)}), 1000, "writable directory"),
-                ("world-writable file", _mock_stat_result(venv, uid=0, overrides={pkg_rel: (0o446, 0)}), 1000, "writable file"),
-                ("same-uid ownership", _mock_stat_result(venv, uid=1000), 1000, "owned by current user"),
-                ("root euid on writable mount", _mock_stat_result(venv, uid=0), 0, "owned by current user"),
-                ("nested mount inside venv", _mock_stat_result(venv, uid=0, dev_overrides={"lib": os.lstat(venv).st_dev + 1}), 1000, "nested mount inside venv"),
-                ("user-writable parent dir on rw mount", _mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o777, 0)}), 1000, "writable parent directory"),
-                ("user-owned parent dir on rw mount", _mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o755, 1000)}), 1000, "parent directory owned by current user"),
-                ("external symlink target user-owned parent", _mock_stat_result(venv, uid=0, parent_overrides={Path(sys.executable).resolve().parent: (0o755, 1000)}), 1000, "parent directory owned by current user"),
-                ("writable symlink target", _mock_stat_result(venv, uid=0, target_mode=0o777, target_uid=0), 1000, "writable symlink target"),
+                ("owner-writable site-packages file", _mock_stat_result(venv, uid=0, overrides={pkg_rel: (0o644, 0)}, external_root=base / "sys-py"), 1000, "writable file"),
+                ("group-writable dir", _mock_stat_result(venv, uid=0, overrides={"lib": (0o575, 0)}, external_root=base / "sys-py"), 1000, "writable directory"),
+                ("world-writable file", _mock_stat_result(venv, uid=0, overrides={pkg_rel: (0o446, 0)}, external_root=base / "sys-py"), 1000, "writable file"),
+                ("same-uid ownership", _mock_stat_result(venv, uid=1000, external_root=base / "sys-py"), 1000, "owned by current user"),
+                ("root euid on writable mount", _mock_stat_result(venv, uid=0, external_root=base / "sys-py"), 0, "owned by current user"),
+                ("nested mount inside venv", _mock_stat_result(venv, uid=0, dev_overrides={"lib": os.lstat(venv).st_dev + 1}, external_root=base / "sys-py"), 1000, "nested mount inside venv"),
+                ("user-writable parent dir on rw mount", _mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o777, 0)}, external_root=base / "sys-py"), 1000, "writable parent directory"),
+                ("user-owned parent dir on rw mount", _mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o755, 1000)}, external_root=base / "sys-py"), 1000, "parent directory owned by current user"),
+                ("external symlink target user-owned parent", _mock_stat_result(venv, uid=0, parent_overrides={Path(sys.executable).resolve().parent: (0o755, 1000)}, external_root=base / "sys-py"), 1000, "parent directory owned by current user"),
+                ("writable symlink target", _mock_stat_result(venv, uid=0, target_mode=0o777, target_uid=0, external_root=base / "sys-py"), 1000, "writable symlink target"),
             ):
                 with self.subTest(case=label):
                     report, run_mock = _run_verify(fake_stat, euid=fake_euid)
@@ -187,13 +204,13 @@ class ExecutionSandboxTests(unittest.TestCase):
                     self.assertTrue(any(expected_msg in issue for issue in report.issues), report.issues)
 
             # Same-dev writable bind mount under a read-only venv root fails closed
-            bind_report, bind_mock = _run_verify(_mock_stat_result(venv, uid=1000), euid=1000, ro_mount=lambda p: p != (venv / "lib"))
+            bind_report, bind_mock = _run_verify(_mock_stat_result(venv, uid=1000, external_root=base / "sys-py"), euid=1000, ro_mount=lambda p: p != (venv / "lib"))
             bind_mock.assert_not_called()
             self.assertFalse(bind_report.healthy or bind_report.readonly_permissions_ok)
             self.assertTrue(any("owned by current user" in issue for issue in bind_report.issues), bind_report.issues)
 
             # User-owned parent passes when venv is mounted read-only (ST_RDONLY)
-            ro_parent_report, _ = _run_verify(_mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o755, 1000)}), ro_mount=True, run_patch={"side_effect": real_run})
+            ro_parent_report, _ = _run_verify(_mock_stat_result(venv, uid=0, parent_overrides={venv.parent: (0o755, 1000)}, external_root=base / "sys-py"), ro_mount=True, run_patch={"side_effect": real_run})
             self.assertTrue(ro_parent_report.healthy, ro_parent_report.issues)
 
             def _walk_err(_root, *, followlinks=False, onerror=None):
@@ -201,7 +218,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                     onerror(PermissionError(13, "denied", str(venv / "lib")))
                 return iter([(str(venv), [], [])])
 
-            walk_report, walk_mock = _run_verify(_mock_stat_result(venv, uid=0), walk_patch=_walk_err)
+            walk_report, walk_mock = _run_verify(_mock_stat_result(venv, uid=0, external_root=base / "sys-py"), walk_patch=_walk_err)
             walk_mock.assert_not_called()
             self.assertFalse(walk_report.healthy or walk_report.readonly_permissions_ok)
             self.assertTrue(any("unreadable directory" in issue for issue in walk_report.issues), walk_report.issues)
@@ -210,7 +227,7 @@ class ExecutionSandboxTests(unittest.TestCase):
             loop_a.symlink_to(loop_b)
             loop_b.symlink_to(loop_a)
             try:
-                loop_report, loop_mock = _run_verify(_mock_stat_result(venv, uid=0))
+                loop_report, loop_mock = _run_verify(_mock_stat_result(venv, uid=0, external_root=base / "sys-py"))
                 loop_mock.assert_not_called()
                 self.assertFalse(loop_report.healthy or loop_report.readonly_permissions_ok)
                 self.assertTrue(any("broken symlink" in issue for issue in loop_report.issues), loop_report.issues)
@@ -219,7 +236,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                     p.unlink(missing_ok=True)
 
             old_probe = subprocess.CompletedProcess(["python"], 0, stdout=json.dumps({"version": [3, 11, 9], "pytest": True, "unittest": True}), stderr="")
-            old_report, _ = _run_verify(_mock_stat_result(venv, uid=0), run_patch={"return_value": old_probe})
+            old_report, _ = _run_verify(_mock_stat_result(venv, uid=0, external_root=base / "sys-py"), run_patch={"return_value": old_probe})
             self.assertFalse(old_report.healthy or old_report.python_version_ok)
             self.assertEqual(old_report.python_version, "3.11.9")
 
@@ -238,16 +255,24 @@ class ExecutionSandboxTests(unittest.TestCase):
             (base_py_home := base_py_root / "bin").mkdir(parents=True)
             (base_py_stdlib := base_py_root / "lib" / "python3.12").mkdir(parents=True)
             (base_site_py := base_py_stdlib / "site.py").write_text("# stdlib\n", encoding="utf-8")
+            (linked_target := base / "linked-stdlib-pkg").mkdir()
+            (linked_mod := linked_target / "mod.py").write_text("x = 1\n", encoding="utf-8")
+            (base_py_stdlib / "linked-pkg").symlink_to(linked_target)
+            (linked_target / "cycle-back").symlink_to(base_py_stdlib)
             (copied_venv / "pyvenv.cfg").write_text(f"home = {base_py_home}\nbase-prefix = {base_py_root}\n", encoding="utf-8")
             orig_fake = _mock_stat_result(copied_venv, uid=0)
 
-            def _stat_with_base(home_uid: int = 0, site_mode: int = 0o644, site_uid: int = 0):
+            def _stat_with_base(home_uid: int = 0, site_mode: int = 0o644, site_uid: int = 0, linked_mode: int = 0o644):
                 def _fn(path: Path, *, follow: bool = False):
                     if (st := orig_fake(path, follow=follow)) is None:
                         return None
                     if path == base_site_py:
                         return os.stat_result((stat.S_IFREG | site_mode, st.st_ino, st.st_dev, st.st_nlink, site_uid, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
-                    if path == base_py_home or path.is_relative_to(base_py_root):
+                    if path == linked_mod:
+                        return os.stat_result((stat.S_IFREG | linked_mode, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+                    if path == linked_target or path == base_py_home or path.is_relative_to(base_py_root):
+                        if not follow and stat.S_ISLNK(st.st_mode):
+                            return os.stat_result((stat.S_IFLNK | 0o777, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
                         uid_val = home_uid if path == base_py_home else 0
                         mode_val = (stat.S_IFDIR | 0o755) if stat.S_ISDIR(st.st_mode) else (stat.S_IFREG | 0o644)
                         return os.stat_result((mode_val, st.st_ino, st.st_dev, st.st_nlink, uid_val, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
@@ -258,6 +283,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                 ("user-owned pyvenv home", _stat_with_base(home_uid=1000), "base python home owned by current user"),
                 ("group-writable stdlib file", _stat_with_base(site_mode=0o664), "writable base python stdlib"),
                 ("user-owned stdlib file", _stat_with_base(site_mode=0o644, site_uid=1000), "base python stdlib owned by current user"),
+                ("symlinked stdlib dir with writable file", _stat_with_base(linked_mode=0o664), "writable base python stdlib"),
             ):
                 with self.subTest(case=sub_label):
                     with mock.patch.object(execution_sandbox, "_stat_result", stat_fn), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as copied_mock:
