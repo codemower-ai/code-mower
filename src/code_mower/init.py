@@ -3229,8 +3229,8 @@ def render_init_plan(
             )
         )
     )
-    effective_enable_auto_merge = (
-        bool(detected_gate["enable_auto_merge"])
+    effective_enable_auto_merge: bool | str = (
+        detected_gate["enable_auto_merge"]
         if detected_gate is not None
         else (
             code_mower_agent_rules.existing_gate_enables_auto_merge(repo_root)

@@ -21,6 +21,7 @@ _BUILDER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 _LANE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}\Z")
 _AUTHORITY_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38})(?:\[bot\])?\Z")
+_GHA_EXPR_RE = re.compile(r"^\$\{\{[^\r\n]+\}\}\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SEMVER_TAG_RE = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 
@@ -143,11 +144,28 @@ def _validate_decision_authorities(authorities: Sequence[str]) -> str:
     return ",".join(validated)
 
 
+def _validate_enable_auto_merge(value: bool | str) -> bool | str:
+    if type(value) is bool:
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if (
+            not _has_control_chars(stripped)
+            and _GHA_EXPR_RE.fullmatch(stripped)
+            and stripped.count("${{") == 1
+            and stripped.count("}}") == 1
+            and ": " not in stripped
+            and " #" not in stripped
+        ):
+            return stripped
+    raise ValueError("enable_auto_merge must be a boolean or a single-line GitHub Actions ${{ ... }} expression")
+
+
 def render_thin_gate_caller_workflow(
     *,
     reusable_ref: str,
     use_github_app_token: bool = False,
-    enable_auto_merge: bool = True,
+    enable_auto_merge: bool | str = True,
     policy_profile: str = DEFAULT_POLICY_PROFILE,
     lane_profile: str = DEFAULT_LANE_PROFILE,
     author_env_vars: Sequence[str] = DEFAULT_AUTHOR_ENV_VARS,
@@ -161,8 +179,8 @@ def render_thin_gate_caller_workflow(
     authorities_csv = _validate_decision_authorities(decision_authorities)
     if type(use_github_app_token) is not bool:
         raise ValueError("use_github_app_token must be a boolean")
-    if type(enable_auto_merge) is not bool:
-        raise ValueError("enable_auto_merge must be a boolean")
+    validated_am = _validate_enable_auto_merge(enable_auto_merge)
+    enable_am_yaml = ("true" if validated_am else "false") if type(validated_am) is bool else validated_am
     if env_vars:
         pairs = ",".join(f'"{name}":{{{idx}}}' for idx, name in enumerate(env_vars))
         args = ", ".join(f"toJSON(vars.{name} || '')" for name in env_vars)
@@ -196,7 +214,7 @@ def render_thin_gate_caller_workflow(
         f"      lane_profile: \"{selected_lane_profile}\"\n"
         f"      policy_profile: \"{profile_name}\"\n"
         f"      use_github_app_token: {'true' if use_github_app_token else 'false'}\n"
-        f"      enable_auto_merge: {'true' if enable_auto_merge else 'false'}\n"
+        f"      enable_auto_merge: {enable_am_yaml}\n"
         f"      audit_bot_authors_json: {authors_expr}\n"
         "    secrets:\n"
         "      CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n"
@@ -231,7 +249,13 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             return None
         with_block = job.get("with") if isinstance(job.get("with"), Mapping) else {}
         raw_app = with_block.get("use_github_app_token", False)
-        raw_enable_am = with_block.get("enable_auto_merge", True)
+        if "enable_auto_merge" in with_block:
+            try:
+                detected_enable_am: bool | str = _validate_enable_auto_merge(with_block["enable_auto_merge"])
+            except ValueError:
+                detected_enable_am = False
+        else:
+            detected_enable_am = True
         raw_profile = with_block.get("lane_profile")
         lane_profile: str | None = None
         if isinstance(raw_profile, str):
@@ -242,7 +266,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
         return {
             "reusable_gate_ref": reusable_ref,
             "use_github_app_token": raw_app if type(raw_app) is bool else False,
-            "enable_auto_merge": raw_enable_am if type(raw_enable_am) is bool else True,
+            "enable_auto_merge": detected_enable_am,
             "lane_profile": lane_profile,
         }
     return None
@@ -279,18 +303,37 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool:
     return "secrets.CODE_MOWER_APP_ID" in active and "secrets.CODE_MOWER_APP_PRIVATE_KEY" in active
 
 
-def _parse_auto_merge_env(env_map: Any) -> bool | None:
+def _parse_auto_merge_env(env_map: Any) -> bool | str | None:
     if not isinstance(env_map, Mapping) or "CODE_MOWER_GATE_ENABLE_AUTO_MERGE" not in env_map:
         return None
     raw = env_map["CODE_MOWER_GATE_ENABLE_AUTO_MERGE"]
     if isinstance(raw, bool):
         return raw
     if isinstance(raw, str):
-        return raw.strip().lower() == "true"
+        stripped = raw.strip()
+        if stripped.lower() == "true":
+            return True
+        if stripped.lower() == "false":
+            return False
+        try:
+            return _validate_enable_auto_merge(stripped)
+        except ValueError:
+            return False
     return False
 
 
-def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool:
+def _combine_auto_merge_values(values: Sequence[bool | str]) -> bool | str:
+    if any(v is False for v in values):
+        return False
+    exprs = list(dict.fromkeys(v for v in values if isinstance(v, str)))
+    if len(exprs) == 1:
+        return exprs[0]
+    if len(exprs) > 1:
+        return False
+    return True
+
+
+def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool | str:
     """Resolve whether an existing gate workflow in `repo_root` enables auto-merge (workflow -> job -> step)."""
     if repo_root is None:
         return True
@@ -303,7 +346,7 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool:
         return True
     detected = detect_thin_gate_caller(text)
     if detected is not None:
-        return bool(detected["enable_auto_merge"])
+        return detected["enable_auto_merge"]
     import yaml
 
     try:
@@ -315,7 +358,7 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool:
     wf_val = _parse_auto_merge_env(parsed.get("env"))
     jobs = parsed.get("jobs")
     if isinstance(jobs, Mapping) and jobs:
-        job_results: list[bool] = []
+        job_results: list[bool | str] = []
         for job in jobs.values():
             if not isinstance(job, Mapping):
                 continue
@@ -323,8 +366,8 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool:
             effective = job_val if job_val is not None else wf_val
             steps = job.get("steps")
             if isinstance(steps, list):
-                gate_step_vals: list[bool] = []
-                any_step_vals: list[bool] = []
+                gate_step_vals: list[bool | str] = []
+                any_step_vals: list[bool | str] = []
                 for step in steps:
                     if not isinstance(step, Mapping):
                         continue
@@ -337,9 +380,9 @@ def existing_gate_enables_auto_merge(repo_root: str | Path | None) -> bool:
                         gate_step_vals.append(step_val)
                 chosen_steps = gate_step_vals or any_step_vals
                 if chosen_steps:
-                    effective = all(chosen_steps)
+                    effective = _combine_auto_merge_values(chosen_steps)
             if effective is not None:
                 job_results.append(effective)
         if job_results:
-            return all(job_results)
+            return _combine_auto_merge_values(job_results)
     return True if wf_val is None else wf_val

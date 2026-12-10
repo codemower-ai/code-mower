@@ -522,13 +522,35 @@ class AgentRulesTests(unittest.TestCase):
                 case_gate = next(e for e in case_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
                 self.assertEqual(case_gate["enable_auto_merge"], expected_am, msg=case_name)
                 self.assertIn(f"enable_auto_merge: {'true' if expected_am else 'false'}", case_gate["rendered_text"], msg=case_name)
+            # Expression-based enable_auto_merge preserved verbatim across thin caller & standalone migration
+            am_expr = "${{ vars.ENABLE_AUTO_MERGE == 'true' }}"
+            expr_thin_text = agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", enable_auto_merge=am_expr)
+            self.assertIn(f"enable_auto_merge: {am_expr}", expr_thin_text)
+            expr_dir = td / "am-expr-thin"
+            (expr_dir / ".github/workflows").mkdir(parents=True)
+            (expr_dir / ".github/workflows/code-mower-gate.yml").write_text(expr_thin_text, encoding="utf-8")
+            expr_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=expr_dir, reusable_gate_ref="v1.8.1")
+            expr_gate = next(e for e in expr_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(expr_gate["enable_auto_merge"], am_expr)
+            self.assertIn(f"enable_auto_merge: {am_expr}", expr_gate["rendered_text"])
+            bad_expr_text = expr_thin_text.replace(f"enable_auto_merge: {am_expr}", 'enable_auto_merge: "not-a-bool"', 1)
+            self.assertIs(agent_rules.detect_thin_gate_caller(bad_expr_text)["enable_auto_merge"], False)
+            for bad_am in ("true", "not-an-expr", "${{ a }}\nrun: pwn", 1, None):
+                with self.subTest(enable_auto_merge=bad_am), self.assertRaises(ValueError):
+                    agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", enable_auto_merge=bad_am)  # type: ignore[arg-type]
+            # .gitignore keeps .code-mower/AGENT_RULES.md trackable while ignoring runtime state
+            ign_rules = subprocess.run(["git", "check-ignore", agent_rules.AGENT_RULES_PATH], cwd=ROOT, capture_output=True, text=True, check=False)
+            ign_state = subprocess.run(["git", "check-ignore", ".code-mower/runtime-state.json"], cwd=ROOT, capture_output=True, text=True, check=False)
+            self.assertNotEqual(ign_rules.returncode, 0, msg=f"AGENT_RULES.md should not be gitignored: {ign_rules.stdout}")
+            self.assertEqual(ign_state.returncode, 0, msg="runtime state under .code-mower/ should stay gitignored")
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:
-                c1, c2 = td / "caller-no-app.yml", td / "caller-with-app.yml"
+                c1, c2, c3 = td / "caller-no-app.yml", td / "caller-with-app.yml", td / "caller-am-expr.yml"
                 c1.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0"), encoding="utf-8")
                 c2.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref=VALID_SHA, use_github_app_token=True), encoding="utf-8")
-                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2)], text=True, capture_output=True, check=False)
+                c3.write_text(expr_gate["rendered_text"], encoding="utf-8")
+                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3)], text=True, capture_output=True, check=False)
                 self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
 
 
