@@ -994,6 +994,25 @@ class AgentRulesTests(unittest.TestCase):
             extra_lane_gate = next(e for e in extra_lane_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertIn("GEMINI_AUDIT_BOT_AUTHORS", extra_lane_gate["rendered_text"])
             self.assertIn("toJSON('my-gemini-bot')", extra_lane_gate["rendered_text"])
+            # Additional lane author override using nested caller-scoped function call (format(...)) migrates & round-trips cleanly
+            nested_lane_dir = td / "nested-expr-lane-authors-standalone"
+            (nested_lane_dir / ".github/workflows").mkdir(parents=True)
+            (nested_lane_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Evaluate gate\n        env:\n"
+                "          CLAUDE_AUDIT_BOT_AUTHORS: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}\n"
+                "          CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}\n"
+                "          GEMINI_AUDIT_BOT_AUTHORS: ${{ format('{0}', vars.EXTRA_AUDIT_AUTHORS || '') }}\n"
+                f"        run: {std_gate_run_json}\n",
+                encoding="utf-8",
+            )
+            nested_lane_plan = code_mower_init.render_init_plan(cfg_obj, profile_id="deep_review", package_mode=True, repo_root=nested_lane_dir, reusable_gate_ref="v1.8.0")
+            nested_lane_gate = next(e for e in nested_lane_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("toJSON(format('{0}', vars.EXTRA_AUDIT_AUTHORS || ''))", nested_lane_gate["rendered_text"])
+            (nested_lane_dir / ".github/workflows/code-mower-gate.yml").write_text(nested_lane_gate["rendered_text"], encoding="utf-8")
+            nested_lane_bump = code_mower_init.render_init_plan(cfg_obj, profile_id="deep_review", package_mode=True, repo_root=nested_lane_dir, reusable_gate_ref="v1.8.1")
+            nested_lane_bump_gate = next(e for e in nested_lane_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("toJSON(format('{0}', vars.EXTRA_AUDIT_AUTHORS || ''))", nested_lane_bump_gate["rendered_text"])
             # Switching a thin caller with custom claude_audit_bot_authors to a 3-lane profile retains audit_bot_authors_json for extra lanes
             custom_3lane_dir = td / "custom-claude-3lane-thin"
             (custom_3lane_dir / ".github/workflows").mkdir(parents=True)
@@ -1272,7 +1291,9 @@ class AgentRulesTests(unittest.TestCase):
                 c10.write_text(custom_3lane_gate["rendered_text"], encoding="utf-8")
                 c11 = td / "caller-wf-run.yml"
                 c11.write_text(wf_run_bump_gate["rendered_text"], encoding="utf-8")
-                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8), str(c9), str(c10), str(c11)], text=True, capture_output=True, check=False)
+                c12 = td / "caller-nested-authors.yml"
+                c12.write_text(nested_lane_bump_gate["rendered_text"], encoding="utf-8")
+                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8), str(c9), str(c10), str(c11), str(c12)], text=True, capture_output=True, check=False)
                 self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
 
 

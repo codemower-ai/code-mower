@@ -115,7 +115,6 @@ _BOT_AUTHORS_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_BOT_AUTHORS\Z")
 _GEN_AUTHORS_OUTER_RE = re.compile(r"^\$\{\{\s*format\('\{\{([^']*)\}\}',\s*(.+)\)\s*\}\}\Z")
 _GEN_AUTHORS_PAIR_RE = re.compile(r'^"([A-Z][A-Z0-9_]{0,63})":\{(\d+)\}\Z')
 _GEN_AUTHORS_ARG_RE = re.compile(r"^toJSON\(vars\.([A-Z][A-Z0-9_]{0,63})\s*\|\|\s*''\)\Z")
-_GEN_AUTHORS_ANY_ARG_RE = re.compile(r"toJSON\((?:[^()']|'(?:''|[^'])*')+\)")
 _STD_APP_SECRETS_IF_RE = re.compile(
     r"^(?:"
     r"secrets\.CODE_MOWER_APP_ID\s*!=\s*['\"]{2}\s*&&\s*secrets\.CODE_MOWER_APP_PRIVATE_KEY\s*!=\s*['\"]{2}"
@@ -343,6 +342,70 @@ def _is_standard_generated_authors_expr(value: str) -> bool:
     return True
 
 
+def _split_balanced_tojson_args(args_str: str) -> list[str] | None:
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    in_quote = False
+    i = 0
+    n = len(args_str)
+    while i < n:
+        ch = args_str[i]
+        if in_quote:
+            if ch == "'":
+                if i + 1 < n and args_str[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = False
+        else:
+            if ch == "'":
+                in_quote = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return None
+            elif ch == "," and depth == 0:
+                parts.append(args_str[start:i].strip())
+                start = i + 1
+        i += 1
+    if in_quote or depth != 0:
+        return None
+    parts.append(args_str[start:].strip())
+    for arg in parts:
+        if not (arg.startswith("toJSON(") and arg.endswith(")")):
+            return None
+        inner = arg[len("toJSON(") : -1].strip()
+        if not inner:
+            return None
+        inner_depth = 0
+        inner_quote = False
+        j = 0
+        m = len(inner)
+        while j < m:
+            c = inner[j]
+            if inner_quote:
+                if c == "'":
+                    if j + 1 < m and inner[j + 1] == "'":
+                        j += 2
+                        continue
+                    inner_quote = False
+            else:
+                if c == "'":
+                    inner_quote = True
+                elif c == "(":
+                    inner_depth += 1
+                elif c == ")":
+                    inner_depth -= 1
+                    if inner_depth < 0:
+                        return None
+            j += 1
+        if inner_quote or inner_depth != 0:
+            return None
+    return parts
+
+
 def _extract_custom_authors_json_keys(custom_json: str) -> set[str]:
     stripped = custom_json.strip()
     if stripped.startswith("${{"):
@@ -353,9 +416,8 @@ def _extract_custom_authors_json_keys(custom_json: str) -> set[str]:
                 "custom audit_bot_authors_json expression cannot be verified for selected lanes; reconcile manually"
             )
         pairs = [p.strip() for p in match.group(1).split(",") if p.strip()]
-        args_str = match.group(2).strip()
-        args = _GEN_AUTHORS_ANY_ARG_RE.findall(args_str)
-        if not pairs or len(pairs) != len(args) or ", ".join(args) != args_str:
+        args = _split_balanced_tojson_args(match.group(2).strip())
+        if not pairs or args is None or len(pairs) != len(args):
             raise ValueError("custom audit_bot_authors_json format() expression is malformed; reconcile manually")
         keys: set[str] = set()
         for idx, pair in enumerate(pairs):
