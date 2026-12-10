@@ -35,6 +35,8 @@ SCP_REPO_URL_RE = re.compile(
 )
 STANDALONE_REPO_URL_PLACEHOLDER = "https://github.com/OWNER/code-mower.git"
 JOB_KEY_RE = re.compile(r"^(\s+)(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_][A-Za-z0-9_.-]*))\s*:\s*(?:#.*)?$")
+JOBS_KEY_RE = re.compile(r"""^(?:jobs|"jobs"|'jobs')\s*:\s*(?:#.*)?$""")
+STEPS_KEY_RE = re.compile(r"""^(?:steps|"steps"|'steps')\s*:\s*(?:#.*)?$""")
 STANDALONE_REPO_URL_KEY = "CODE_MOWER_STANDALONE_REPO_URL"
 STANDALONE_REF_KEY = cm_migration.STANDALONE_PIN_REF_KEY
 APP_TOKEN_MARKERS = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
@@ -43,7 +45,7 @@ VALID_PERMISSION_LEVELS = frozenset({"read", "write", "none"})
 VALID_PERMISSION_SCALARS = frozenset({"read-all", "write-all"})
 PERMISSION_SCOPE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 PERMISSIONS_KEY_RE = re.compile(r"""^(?:permissions|"permissions"|'permissions')\s*:(.*)$""")
-TOKEN_BIND_RE = re.compile(r"(GH_TOKEN|GITHUB_TOKEN):\s*([^\n#]+)")
+TOKEN_BIND_RE = re.compile(r"(?m)^\s+(GH_TOKEN|GITHUB_TOKEN):\s*([^\n#]+)")
 GITHUB_TOKEN_ONLY_RE = re.compile(r"^\s*\$\{\{\s*github\.token\s*\}\}\s*$")
 
 
@@ -284,14 +286,29 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
     return None, existing_url, bool(existing_url)
 
 
+def _capture_yaml_block(lines: Sequence[str], start: int, ind: int) -> tuple[int, int]:
+    idx = start + 1
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("#") or (len(lines[idx]) - len(lines[idx].lstrip(" "))) > ind:
+            idx += 1
+            continue
+        break
+    end = idx
+    while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].strip().startswith("#")):
+        end -= 1
+    return end, idx
+
+
 def _parse_job_steps(
     lines: Sequence[str],
-) -> tuple[dict[str, list[tuple[int, int, int, int]]], dict[str, tuple[int, int]], set[str], int]:
-    """Parse jobs under `jobs:` into per-job step spans, job bounds, ambiguous job IDs, and `jobs:` count."""
+) -> tuple[dict[str, list[tuple[int, int, int, int]]], dict[str, tuple[int, int]], set[str], int, bool]:
+    """Parse jobs under `jobs:` into per-job step spans, job bounds, ambiguous job IDs, `jobs:` count, and unparsed flag."""
     job_steps: dict[str, list[tuple[int, int, int, int]]] = {}
     job_bounds: dict[str, tuple[int, int]] = {}
     ambiguous: set[str] = set()
     seen_steps: set[str] = set()
+    unparsed_job = False
     idx, jobs_count = 0, 0
     in_jobs, jobs_ind, job_key_ind = False, -1, -1
     cur_job: str | None = None
@@ -312,7 +329,7 @@ def _parse_job_steps(
             continue
         cur_ind = len(ln) - len(ln.lstrip(" "))
         if not in_jobs:
-            if cur_ind == 0 and re.match(r"^jobs\s*:\s*(?:#.*)?$", stripped):
+            if cur_ind == 0 and JOBS_KEY_RE.match(stripped):
                 in_jobs, jobs_ind, job_key_ind = True, 0, -1
                 jobs_count += 1
             idx += 1
@@ -320,7 +337,7 @@ def _parse_job_steps(
         if cur_ind <= jobs_ind:
             _close_job(idx)
             in_jobs = False
-            if cur_ind == 0 and re.match(r"^jobs\s*:\s*(?:#.*)?$", stripped):
+            if cur_ind == 0 and JOBS_KEY_RE.match(stripped):
                 in_jobs, jobs_ind, job_key_ind = True, 0, -1
                 jobs_count += 1
             idx += 1
@@ -338,6 +355,8 @@ def _parse_job_steps(
                 else:
                     job_steps[job_id] = []
                 cur_job, cur_job_start = job_id, idx
+            else:
+                unparsed_job = True
             idx += 1
             continue
         if cur_job is None or cur_ind < job_key_ind:
@@ -345,25 +364,21 @@ def _parse_job_steps(
             continue
         if job_child_ind < 0:
             job_child_ind = cur_ind
-        if cur_ind == job_child_ind and re.match(r"^steps\s*:\s*(?:#.*)?$", stripped):
+        if cur_ind == job_child_ind and STEPS_KEY_RE.match(stripped):
             if cur_job in seen_steps:
                 ambiguous.add(cur_job)
             seen_steps.add(cur_job)
             in_steps, steps_ind, idx = True, cur_ind, idx + 1
             continue
         if in_steps and (m := re.match(r"^(\s+)-\s+", ln)):
-            ind, start, idx = len(m.group(1)), idx, idx + 1
-            while idx < len(lines) and (not lines[idx].strip() or len(lines[idx]) - len(lines[idx].lstrip(" ")) > ind):
-                idx += 1
-            end = idx
-            while end > start + 1 and not lines[end - 1].strip():
-                end -= 1
+            ind, start = len(m.group(1)), idx
+            end, idx = _capture_yaml_block(lines, start, ind)
             job_steps[cur_job].append((steps_ind, ind, start, end))
             continue
         idx += 1
 
     _close_job(len(lines))
-    return job_steps, job_bounds, ambiguous, jobs_count
+    return job_steps, job_bounds, ambiguous, jobs_count, unparsed_job
 
 
 def _with_span(lines: Sequence[str]) -> tuple[int, int, int]:
@@ -481,6 +496,112 @@ def _select_mixed_token_spans(
     return rewrite_spans
 
 
+def _preserve_existing_app_job_token_bindings(
+    ex_blks: Sequence[list[str]],
+    gen_spans: Sequence[tuple[int, int, int, int]],
+    gen_lines: Sequence[str],
+    app_ids: Sequence[str],
+    rel_path: str,
+    job_id: str,
+) -> list[tuple[int, int, list[str]]]:
+    """Preserve per-step github.token vs App-token overrides when both jobs mint an App token."""
+    if not app_ids:
+        return []
+    app_pat = "|".join(re.escape(aid) for aid in app_ids)
+    app_ref_re = re.compile(rf"steps\.({app_pat})\.outputs\.token\b")
+
+    def _classify(blk: Sequence[str]) -> tuple[str, str]:
+        matches = list(TOKEN_BIND_RE.finditer("\n".join(blk)))
+        if not matches:
+            return "", ""
+        app_hits = [m2.group(1) for m in matches if (m2 := app_ref_re.search(m.group(2)))]
+        gh_only = any(GITHUB_TOKEN_ONLY_RE.fullmatch(m.group(2).strip()) for m in matches)
+        if app_hits and gh_only:
+            return "mixed", ""
+        if app_hits:
+            return "app", app_hits[0]
+        if gh_only:
+            return "github", ""
+        return "", ""
+
+    ex_items: list[tuple[str, str, str, str]] = []
+    for blk in ex_blks:
+        mode, aid = _classify(blk)
+        if mode == "mixed":
+            raise UpgradeError(f"cannot cleanly preserve mixed GH_TOKEN/GITHUB_TOKEN bindings in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if mode:
+            ex_items.append((_step_id(blk), _step_name(blk), mode, aid))
+
+    gen_items: list[tuple[int, int, str, str, str]] = []
+    for _, _, s, e in gen_spans:
+        blk = gen_lines[s:e]
+        mode, _ = _classify(blk)
+        if mode == "mixed":
+            raise UpgradeError(f"cannot cleanly preserve mixed GH_TOKEN/GITHUB_TOKEN bindings in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if mode:
+            gen_items.append((s, e, _step_id(blk), _step_name(blk), mode))
+
+    ex_modes = {m for _, _, m, _ in ex_items}
+    gen_modes = {m for _, _, _, _, m in gen_items}
+    if not ex_items or not gen_items or (len(ex_modes) == 1 and ex_modes == gen_modes):
+        return []
+
+    ex_by_id: dict[str, tuple[int, str, str]] = {}
+    ex_by_name: dict[str, tuple[int, str, str, str]] = {}
+    dup_names: set[str] = set()
+    for idx_ex, (sid, sname, mode, aid) in enumerate(ex_items):
+        if not sid and not sname:
+            raise UpgradeError(f"cannot unambiguously match token-binding steps in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if sid:
+            if sid in ex_by_id:
+                raise UpgradeError(f"ambiguous duplicate step id {sid!r} in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            ex_by_id[sid] = (idx_ex, mode, aid)
+        if sname:
+            if sname in ex_by_name:
+                dup_names.add(sname)
+            else:
+                ex_by_name[sname] = (idx_ex, sid, mode, aid)
+
+    to_gh_re = re.compile(rf"(?m)^(\s+(?:GH_TOKEN|GITHUB_TOKEN):)\s*\$\{{\{{[^}}\n]*steps\.(?:{app_pat})\.outputs\.token[^}}\n]*\}}\}}")
+    to_app_re = re.compile(r"(?m)^(\s+(?:GH_TOKEN|GITHUB_TOKEN):)\s*\$\{\{\s*github\.token\s*\}\}")
+    rewrites: list[tuple[int, int, list[str]]] = []
+    matched_ex: set[int] = set()
+    seen_gen_ids: set[str] = set()
+    seen_gen_names: set[str] = set()
+    for s, e, sid, sname, gen_mode in gen_items:
+        if not sid and not sname:
+            raise UpgradeError(f"cannot unambiguously match token-binding step in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if sid:
+            if sid in seen_gen_ids:
+                raise UpgradeError(f"ambiguous duplicate step id {sid!r} in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            seen_gen_ids.add(sid)
+        else:
+            if sname in seen_gen_names:
+                raise UpgradeError(f"ambiguous duplicate step name {sname!r} in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
+            seen_gen_names.add(sname)
+        if sid and sid in ex_by_id:
+            idx_ex, ex_mode, ex_aid = ex_by_id[sid]
+        elif sname and sname in ex_by_name and sname not in dup_names and (not sid or not ex_by_name[sname][1]):
+            idx_ex, _, ex_mode, ex_aid = ex_by_name[sname]
+        else:
+            raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if idx_ex in matched_ex:
+            raise UpgradeError(f"ambiguous step match in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        matched_ex.add(idx_ex)
+        if ex_mode == gen_mode:
+            continue
+        blk = list(gen_lines[s:e])
+        if ex_mode == "github" and gen_mode == "app":
+            blk = [to_gh_re.sub(r"\1 ${{ github.token }}", ln) for ln in blk]
+        elif ex_mode == "app" and gen_mode == "github":
+            target_aid = ex_aid or app_ids[0]
+            blk = [to_app_re.sub(rf"\1 ${{{{ steps.{target_aid}.outputs.token || github.token }}}}", ln) for ln in blk]
+        rewrites.append((s, e, blk))
+    if len(matched_ex) != len(ex_items):
+        raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+    return rewrites
+
+
 def _is_app_token_step(lines: Sequence[str]) -> bool:
     text = "\n".join(lines)
     return _step_id(lines) == "app-token-check" or any(m in text for m in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION))
@@ -491,13 +612,13 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
         return generated, False
     ex_lines = existing.splitlines()
     gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
-    ex_jobs, _, ex_ambiguous, ex_jobs_count = _parse_job_steps(ex_lines)
-    gen_jobs, gen_bounds, gen_ambiguous, gen_jobs_count = _parse_job_steps(gen_lines)
+    ex_jobs, _, ex_ambiguous, ex_jobs_count, ex_unparsed = _parse_job_steps(ex_lines)
+    gen_jobs, gen_bounds, gen_ambiguous, gen_jobs_count, gen_unparsed = _parse_job_steps(gen_lines)
     ex_token_jobs: dict[str, list[tuple[int, list[str]]]] = {}
     for job_id, spans in ex_jobs.items():
         if matched := [(ind, ex_lines[s:e]) for _, ind, s, e in spans if _is_app_token_step(ex_lines[s:e])]:
             ex_token_jobs[job_id] = matched
-    if ex_jobs_count != 1 or gen_jobs_count != 1 or not ex_token_jobs:
+    if ex_jobs_count != 1 or gen_jobs_count != 1 or ex_unparsed or gen_unparsed or not ex_token_jobs:
         raise UpgradeError(f"cannot cleanly preserve custom GitHub App token config in {rel_path}; review manually", config_valid=True)
 
     for job_id in ex_token_jobs:
@@ -537,6 +658,10 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
                     replacements.append((s, e, _reindent(ex_blk, gen_ind - ex_ind)))
             elif ex_checks:
                 raise UpgradeError(f"cannot cleanly preserve GitHub App token check step in {rel_path}; review manually", config_valid=True)
+            app_ids = [sid for _, blk in ex_apps if (sid := _step_id(blk))]
+            ex_non_token = [ex_lines[s:e] for _, _, s, e in ex_jobs[job_id] if not _is_app_token_step(ex_lines[s:e])]
+            gen_non_token = [sp for sp in gen_spans if not _is_app_token_step(gen_lines[sp[2]:sp[3]])]
+            replacements.extend(_preserve_existing_app_job_token_bindings(ex_non_token, gen_non_token, gen_lines, app_ids, rel_path, job_id))
             for s, e, new_blk in sorted(replacements, key=lambda item: item[0], reverse=True):
                 gen_lines[s:e] = new_blk
             continue
@@ -594,26 +719,17 @@ def _parse_permissions_value(blk: Sequence[str], rel_path: str, label: str) -> A
     raise UpgradeError(f"malformed {label} permissions value in {rel_path}", config_valid=True)
 
 
-def _capture_yaml_block(lines: Sequence[str], start: int, ind: int) -> tuple[int, int]:
-    idx = start + 1
-    while idx < len(lines) and (not lines[idx].strip() or len(lines[idx]) - len(lines[idx].lstrip(" ")) > ind):
-        idx += 1
-    end = idx
-    while end > start + 1 and not lines[end - 1].strip():
-        end -= 1
-    return end, idx
-
-
 def _parse_workflow_permissions(
     lines: Sequence[str],
-) -> tuple[tuple[int, int, int] | None, bool, dict[str, tuple[int, int, int]], dict[str, tuple[int, int]], dict[str, int], set[str], int, int]:
-    """Parse top-level and per-job `permissions:` spans plus job bounds and ambiguity flags."""
+) -> tuple[tuple[int, int, int] | None, bool, dict[str, tuple[int, int, int]], dict[str, tuple[int, int]], dict[str, int], set[str], int, int, bool]:
+    """Parse top-level and per-job `permissions:` spans plus job bounds, ambiguity, and unparsed flags."""
     top_perm: tuple[int, int, int] | None = None
     top_dup = False
     job_perms: dict[str, tuple[int, int, int]] = {}
     job_bounds: dict[str, tuple[int, int]] = {}
     job_child_inds: dict[str, int] = {}
     ambiguous: set[str] = set()
+    unparsed_job = False
     idx, jobs_line, jobs_count = 0, -1, 0
     in_jobs, jobs_ind, job_key_ind = False, -1, -1
     cur_job: str | None = None
@@ -646,7 +762,7 @@ def _parse_workflow_permissions(
                     top_perm = (0, idx, end)
                 idx = next_idx
                 continue
-            if cur_ind == 0 and re.match(r"^jobs\s*:\s*(?:#.*)?$", stripped):
+            if cur_ind == 0 and JOBS_KEY_RE.match(stripped):
                 in_jobs, jobs_ind, job_key_ind = True, 0, -1
                 if jobs_line < 0:
                     jobs_line = idx
@@ -664,6 +780,8 @@ def _parse_workflow_permissions(
                 if job_id in job_bounds or job_id == cur_job:
                     ambiguous.add(job_id)
                 cur_job, cur_job_start = job_id, idx
+            else:
+                unparsed_job = True
             idx += 1
             continue
         if cur_job is None or cur_ind < job_key_ind:
@@ -679,7 +797,7 @@ def _parse_workflow_permissions(
                 job_perms[cur_job] = (cur_ind, idx, end)
             idx = next_idx
             continue
-        if cur_ind == job_child_ind and re.match(r"^steps\s*:\s*(?:#.*)?$", stripped):
+        if cur_ind == job_child_ind and STEPS_KEY_RE.match(stripped):
             in_steps, steps_ind, idx = True, cur_ind, idx + 1
             continue
         if in_steps and (m := re.match(r"^(\s+)-\s+", ln)):
@@ -688,16 +806,34 @@ def _parse_workflow_permissions(
         idx += 1
 
     _close_job(len(lines))
-    return top_perm, top_dup, job_perms, job_bounds, job_child_inds, ambiguous, jobs_line, jobs_count
+    return top_perm, top_dup, job_perms, job_bounds, job_child_inds, ambiguous, jobs_line, jobs_count, unparsed_job
 
 
 def _preserve_workflow_permissions(existing: str, generated: str, rel_path: str) -> tuple[str, bool]:
     ex_lines = existing.splitlines()
     gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
-    ex_top, ex_top_dup, ex_jperms, _, _, ex_ambig, _, ex_jcnt = _parse_workflow_permissions(ex_lines)
-    gen_top, gen_top_dup, gen_jperms, gen_jbounds, gen_jchild, gen_ambig, gen_jline, gen_jcnt = _parse_workflow_permissions(gen_lines)
+    ex_top, ex_top_dup, ex_jperms, ex_jbounds, _, ex_ambig, _, ex_jcnt, ex_unparsed = _parse_workflow_permissions(ex_lines)
+    gen_top, gen_top_dup, gen_jperms, gen_jbounds, gen_jchild, gen_ambig, gen_jline, gen_jcnt, gen_unparsed = _parse_workflow_permissions(gen_lines)
     if ex_top_dup or gen_top_dup:
         raise UpgradeError(f"ambiguous duplicate top-level permissions block in {rel_path}; review manually", config_valid=True)
+    if existing.strip():
+        try:
+            ex_yaml = yaml.safe_load(existing)
+        except yaml.YAMLError as exc:
+            raise UpgradeError(f"cannot parse existing workflow YAML in {rel_path}: {exc}", config_valid=True) from exc
+        if not isinstance(ex_yaml, Mapping):
+            raise UpgradeError(f"cannot parse existing workflow mapping in {rel_path}; review manually", config_valid=True)
+        if "permissions" in ex_yaml and ex_top is None:
+            raise UpgradeError(f"cannot cleanly parse top-level permissions in {rel_path}; review manually", config_valid=True)
+        if "jobs" in ex_yaml:
+            raw_jobs = ex_yaml["jobs"]
+            if not isinstance(raw_jobs, Mapping) or ex_jcnt != 1 or ex_unparsed or set(map(str, raw_jobs.keys())) != set(ex_jbounds.keys()):
+                raise UpgradeError(f"cannot cleanly parse jobs mapping in {rel_path}; review manually", config_valid=True)
+            for jid, jbody in raw_jobs.items():
+                if isinstance(jbody, Mapping) and "permissions" in jbody and str(jid) not in ex_jperms:
+                    raise UpgradeError(f"cannot cleanly parse permissions for job {jid!r} in {rel_path}; review manually", config_valid=True)
+    if gen_unparsed:
+        raise UpgradeError(f"cannot cleanly parse generated jobs mapping in {rel_path}; review manually", config_valid=True)
 
     edits: list[tuple[int, int, list[str]]] = []
     if ex_top is not None:

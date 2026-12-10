@@ -301,6 +301,45 @@ class UpgradeTests(unittest.TestCase):
         with self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_github_app_token_step(ex_mixed, gen_mixed_unnamed, ".github/workflows/mixed.yml")
 
+        # (e) Both existing and generated jobs define an App token step, and existing
+        # intentionally customized one step to github.token alone -> preserved verbatim;
+        # unmatched step fails closed.
+        gen_both_app = (
+            "name: DualApp\n"
+            "on: push\n"
+            "jobs:\n"
+            "  gate:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            + token_step
+            + "      - name: Clear stale\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n"
+            "        run: echo clear\n"
+            "      - name: Publish gate\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n"
+            "        run: echo publish\n"
+        )
+        ex_both_app = gen_both_app.replace(
+            "          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n        run: echo clear",
+            "          GH_TOKEN: ${{ github.token }}\n        run: echo clear",
+            1,
+        )
+        merged_both, ok_both = upgrade._preserve_github_app_token_step(ex_both_app, gen_both_app, ".github/workflows/dual.yml")
+        self.assertTrue(ok_both)
+        parsed_both = yaml.safe_load(merged_both)
+        self.assertEqual(parsed_both["jobs"]["gate"]["steps"][1]["env"]["GH_TOKEN"], "${{ github.token }}")
+        self.assertEqual(parsed_both["jobs"]["gate"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
+        merged_both_again, _ = upgrade._preserve_github_app_token_step(merged_both, gen_both_app, ".github/workflows/dual.yml")
+        self.assertEqual(merged_both_again, merged_both)
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(
+                ex_both_app,
+                gen_both_app.replace("name: Clear stale", "name: Reset stale", 1),
+                ".github/workflows/dual.yml",
+            )
+
     def test_standalone_repo_url_ssh_and_scp_preserved_and_invalid_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
@@ -441,6 +480,65 @@ class UpgradeTests(unittest.TestCase):
         merged_q_again, ok_q_again = upgrade._preserve_workflow_permissions(merged_q, gen_wf, ".github/workflows/perms.yml")
         self.assertTrue(ok_q_again)
         self.assertEqual(merged_q_again, merged_q)
+
+        # Quoted "jobs": key + quoted job ID preserve job-level permissions; unparseable flow jobs fail closed.
+        ex_quoted_jobs = (
+            "name: Perms\n"
+            "on: push\n"
+            "permissions:\n"
+            "  contents: read\n"
+            '"jobs":\n'
+            '  "one":\n'
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: echo one\n"
+            '  "two":\n'
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: write\n"
+            "      issues: write\n"
+            "    steps:\n"
+            "      - run: echo two\n"
+        )
+        merged_qj, ok_qj = upgrade._preserve_workflow_permissions(ex_quoted_jobs, gen_wf, ".github/workflows/perms.yml")
+        self.assertTrue(ok_qj)
+        parsed_qj = yaml.safe_load(merged_qj)
+        self.assertEqual(parsed_qj["jobs"]["two"]["permissions"], {"contents": "write", "issues": "write"})
+        ex_flow_jobs = "name: Flow\non: push\njobs: { two: { permissions: { contents: write }, runs-on: ubuntu-latest } }\n"
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_workflow_permissions(ex_flow_jobs, gen_wf, ".github/workflows/perms.yml")
+
+        # Less-indented comment between permissions entries must NOT truncate the permissions block.
+        ex_comment_perm = (
+            "name: Perms\n"
+            "on: push\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "# less-indented top-level comment between entries\n"
+            "  checks: write\n"
+            "# trailing comment before jobs\n"
+            "jobs:\n"
+            "  one:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: echo one\n"
+            "  two:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: write\n"
+            "# less-indented job comment between entries\n"
+            "      statuses: write\n"
+            "    steps:\n"
+            "      - run: echo two\n"
+        )
+        merged_cp, ok_cp = upgrade._preserve_workflow_permissions(ex_comment_perm, gen_wf, ".github/workflows/perms.yml")
+        self.assertTrue(ok_cp)
+        parsed_cp = yaml.safe_load(merged_cp)
+        self.assertEqual(parsed_cp["permissions"], {"contents": "read", "checks": "write"})
+        self.assertEqual(parsed_cp["jobs"]["two"]["permissions"], {"contents": "write", "statuses": "write"})
+        merged_cp_again, ok_cp_again = upgrade._preserve_workflow_permissions(merged_cp, gen_wf, ".github/workflows/perms.yml")
+        self.assertTrue(ok_cp_again)
+        self.assertEqual(merged_cp_again, merged_cp)
 
     def test_custom_builder_lane_autodetected_and_lane_docs_preserved_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
