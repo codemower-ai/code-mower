@@ -1044,6 +1044,7 @@ class UpgradeTests(unittest.TestCase):
                 'export CODE_MOWER_STANDALONE_REF="v1.7.5"\n'
                 'export CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"\n'
                 'export CODE_MOWER_STANDALONE_VENV="/opt/custom-venv"\n'
+                'export CODE_MOWER_STANDALONE_PATH=""\n'
                 'export CODE_MOWER_BOOTSTRAP_PYTHON="/opt/py312/bin/python3"\n'
                 'CODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS="60"\n',
                 encoding="utf-8",
@@ -1057,8 +1058,10 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(upgrade.cm_migration._parse_standalone_pin_ref(exp_pin_text), "v1.7.5")
             self.assertIn('\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"\n', exp_pin_text)
             self.assertIn('\nCODE_MOWER_STANDALONE_VENV="/opt/custom-venv"\n', exp_pin_text)
+            self.assertIn('\nCODE_MOWER_STANDALONE_PATH=""\n', exp_pin_text)
             self.assertIn('\nCODE_MOWER_BOOTSTRAP_PYTHON="/opt/py312/bin/python3"\n', exp_pin_text)
             self.assertIn("\nexport CODE_MOWER_BOOTSTRAP_PYTHON\n", exp_pin_text)
+            self.assertIn("\nexport CODE_MOWER_STANDALONE_PATH\n", exp_pin_text)
             self.assertIn("\nexport CODE_MOWER_STANDALONE_VENV\n", exp_pin_text)
             self.assertIn("\nexport CODE_MOWER_STANDALONE_REF\n", exp_pin_text)
             self.assertNotIn("export CODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS", exp_pin_text)
@@ -1611,7 +1614,18 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn("lane-mac-runner.yaml", str(alt_mac_ctx.exception))
 
             r3 = _make_repo(root, "r3")
-            for bad_pin in ("../bad", "v1.0; rm -rf /", "<pin-a-reviewed-code-mower-commit-or-tag>", "v1.0\n", "a//b", "v1/"):
+            for bad_pin in (
+                "../bad",
+                "v1.0; rm -rf /",
+                "<pin-a-reviewed-code-mower-commit-or-tag>",
+                "v1.0\n",
+                "a//b",
+                "v1/",
+                "v1.7.0.lock",
+                "v1.7.0.",
+                "foo/.bar",
+                "foo/bar.lock",
+            ):
                 with self.assertRaises(upgrade.UpgradeError, msg=bad_pin):
                     upgrade.run_upgrade(repo=r3, profile="recommended", pin=bad_pin, no_actionlint=True)
             for empty_builders in ("", "   "):

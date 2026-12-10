@@ -340,9 +340,21 @@ class UpgradeError(RuntimeError):
 
 
 def _validate_pin_ref(raw_ref: str) -> str:
-    if (not raw_ref or raw_ref != raw_ref.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_ref)
-            or not PIN_REF_RE.fullmatch(raw_ref) or ".." in raw_ref or "//" in raw_ref
-            or raw_ref.endswith("/") or cm_migration._is_standalone_pin_placeholder(raw_ref)):
+    segments = raw_ref.split("/") if raw_ref else []
+    if (
+        not raw_ref
+        or raw_ref != raw_ref.strip()
+        or any(ord(c) < 32 or ord(c) == 127 or c.isspace() or c in "~^:?*[\\" for c in raw_ref)
+        or not PIN_REF_RE.fullmatch(raw_ref)
+        or raw_ref.startswith("/")
+        or raw_ref.endswith("/")
+        or raw_ref.endswith(".")
+        or ".." in raw_ref
+        or "//" in raw_ref
+        or "@{" in raw_ref
+        or any(not seg or seg.startswith(".") or seg.endswith(".lock") for seg in segments)
+        or cm_migration._is_standalone_pin_placeholder(raw_ref)
+    ):
         raise UpgradeError(f"invalid --pin ref: {raw_ref!r}")
     return raw_ref
 
@@ -675,7 +687,7 @@ def _parse_standalone_extra_settings(pin_text: str) -> list[tuple[str, str]]:
         if k in {STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY}:
             continue
         val = _parse_env_value(raw_val, k)
-        if not val or val == STANDALONE_REPO_URL_PLACEHOLDER or cm_migration._is_standalone_pin_placeholder(val):
+        if val and (val == STANDALONE_REPO_URL_PLACEHOLDER or cm_migration._is_standalone_pin_placeholder(val)):
             continue
         if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in val):
             raise UpgradeError(f"unsupported or invalid {k} value in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
