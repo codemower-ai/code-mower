@@ -319,6 +319,77 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
         self.assertEqual((owner_lin["status"], owner_lin["current_writer"], owner_lin["contributors"]),
                          ("ready", "claude", ["claude"]))
 
+    def test_identity_trailer_token_normalizes_underscores_and_rejects_collisions(self) -> None:
+        identity = Identity({"enabled": True, "trailers": {"custom_builder": "claude"}})
+        self.assertEqual(identity.trailers, (("custom-builder", "claude"),))
+        for raw in ("custom_builder", "custom-builder", "CUSTOM__BUILDER"):
+            decision = resolve_identity_only(
+                identity, "human", [], "iter/custom",
+                commit_messages=[f"Work\n\nCODE_MOWER_BUILDER: {raw}"],
+            )
+            self.assertEqual((decision.status, decision.contributors), ("ready", ("claude",)))
+        with self.assertRaises(ContractError):
+            Identity({"enabled": True, "trailers": {"custom_builder": "claude", "custom-builder": "codex"}})
+
+    def test_staged_record_attributes_commit_trailers_and_skips_when_disabled(self) -> None:
+        from code_mower.builder_lineage import History, Target
+        from code_mower.builder_lineage_producer import Snapshot, staged_record
+        from lineage_consumer_fixtures import BASE
+        from lineage_producer_fixtures import AUTHORITY, TRANSPORT
+
+        target = Target(REPO, 42, "iter/trailer-staged", HEAD)
+
+        class StagedIO:
+            def __init__(self, *, allow_commits: bool) -> None:
+                self.allow_commits = allow_commits
+                self.commit_calls = 0
+
+            def snapshot(self, _target):
+                return Snapshot(target, "human", ())
+
+            def history(self, _target):
+                return History([])
+
+            def commit_messages(self, _target):
+                self.commit_calls += 1
+                if not self.allow_commits:
+                    raise AssertionError("commit_messages must not be called when identity is disabled")
+                return ("Work\n\nCODE_MOWER_BUILDER:claude",)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_enabled = Path(tmp) / "enabled.json"
+            roles = policy()
+            env_enabled = {
+                "LINEAGE_TARGET_JSON": json.dumps({"repo": target.repo, "pr_number": target.pr_number,
+                                                   "branch": target.branch, "head_sha": target.head_sha}),
+                "LINEAGE_POLICY_JSON": json.dumps({"base_sha": BASE, "identity": lineage_identity(roles).to_mapping(),
+                                                   "roles": roles}),
+                "LINEAGE_AUTHORITY_JSON": json.dumps(sorted(AUTHORITY.accounts)),
+                "LINEAGE_TRANSPORT_JSON": json.dumps(TRANSPORT.__dict__),
+                "LINEAGE_OUTPUT": str(out_enabled),
+            }
+            io_enabled = StagedIO(allow_commits=True)
+            staged_record(env_enabled, io=io_enabled, clock=lambda: "2026-01-01T00:00:00+00:00")
+            event = json.loads(out_enabled.read_text(encoding="utf-8"))
+            self.assertEqual(io_enabled.commit_calls, 1)
+            self.assertEqual(event["dimensions"]["lineage"]["current_writer"], "claude")
+            self.assertEqual(event["dimensions"]["lineage"]["contributors"], ["claude"])
+
+            out_disabled = Path(tmp) / "disabled.json"
+            disabled_roles = roles | {"merge_authority_excludes_author": False}
+            env_disabled = env_enabled | {
+                "LINEAGE_POLICY_JSON": json.dumps({"base_sha": BASE,
+                                                   "identity": lineage_identity(disabled_roles).to_mapping(),
+                                                   "roles": disabled_roles}),
+                "LINEAGE_OUTPUT": str(out_disabled),
+            }
+            io_disabled = StagedIO(allow_commits=False)
+            from code_mower.builder_lineage_producer import ProducerRefusal
+            with self.assertRaises(ProducerRefusal):
+                staged_record(env_disabled, io=io_disabled, clock=lambda: "2026-01-01T00:00:00+00:00")
+            self.assertEqual(io_disabled.commit_calls, 0)
+            self.assertFalse(out_disabled.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -216,7 +216,7 @@ def _trailer_token(value: object) -> str:
     value = _text(value, "trailers")
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", value):
         raise ContractError("invalid trailer token")
-    return value
+    return re.sub(r"_+", "-", value)
 
 
 def _aliases(value: object, section: str) -> tuple[tuple[str, str], ...]:

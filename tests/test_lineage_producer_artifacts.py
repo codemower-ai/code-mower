@@ -24,7 +24,7 @@ BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
 # monotonic contributor-lane resolution to the pure contract, so both mirrors of
 # that file move together to the digest below while preserving all prior #963 /
 # #1020 handoff, continuation, and creation semantics verbatim.
-CORE_HASH = "4545caed361baea367936fd10274be6eab68c9ea5d3f4455d5726adf72932ffd"
+CORE_HASH = "7f55eee1ff593bef78a58d01fb405b9675d4c543713158bccf1b891d68d99616"
 ASSETS = ("workflows/builder-lineage-producer.yml.j2", "lanes/lineage-producer.sh")
 
 
@@ -154,6 +154,9 @@ if '/git/trees/' in endpoint:
     raw = {'truncated': False, 'tree': [{'path': 'code-mower.yml', 'type': 'blob', 'sha': 'c' * 40}]}
 elif '/git/blobs/' in endpoint:
     raw = {'encoding': 'base64', 'content': base64.b64encode(fixture['policy'].encode()).decode()}
+elif '/commits?' in endpoint:
+    page = int(endpoint.rsplit('page=', 1)[1])
+    raw = [{'sha': fixture['pr']['head']['sha'], 'commit': {'message': 'fixture'}}] if page == 1 else []
 elif '/pulls/' in endpoint:
     raw = fixture['pr']
     if mode == 'target-failed': sys.exit(1)
@@ -161,7 +164,8 @@ elif '/pulls/' in endpoint:
     if mode == 'branch-missing': del raw['head']['ref']
     if mode == 'branch-case': raw['head']['ref'] = raw['head']['ref'].lower()
     if mode == 'head-race':
-        reads = Path(os.environ['EFFECTS']).read_text().count('/pulls/')
+        reads = sum(1 for line in Path(os.environ['EFFECTS']).read_text().splitlines()
+                    if '/pulls/' in line and '/commits?' not in line)
         if reads > 1: raw['head']['sha'] = 'f' * 40
 elif '/labels?' in endpoint:
     raw = [{'name': 'builder:codex'}]

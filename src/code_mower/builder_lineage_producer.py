@@ -469,8 +469,10 @@ def staged_record(environ, *, io=None, clock=None):
         else transport.executor, bounded=True))
     initial = exact_snapshot(io, target)
     history = io.history(target)
+    commit_messages = io.commit_messages(target) if identity.enabled else ()
     observation = observe(target, identity, authority, history, (),
-                          author=initial.author, labels=initial.labels)
+                          author=initial.author, labels=initial.labels,
+                          commit_messages=commit_messages)
     if exact_snapshot(io, target) != initial:
         raise ProducerRefusal("Snapshot changed before attribution.")
     now = clock() if clock else datetime.now(timezone.utc).replace(microsecond=0).isoformat()
