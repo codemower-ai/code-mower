@@ -383,6 +383,37 @@ class UpgradeTests(unittest.TestCase):
                 ".github/workflows/dual.yml",
             )
 
+        # (f) App token step starting with `- uses: actions/create-github-app-token@...`
+        # preserves the leading `- ` sequence marker when upgrading the action ref.
+        ex_dash_uses = (
+            "name: DualApp\n"
+            "on: push\n"
+            "jobs:\n"
+            "  gate:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/create-github-app-token@0000000000000000000000000000000000000000\n"
+            "        id: app-token\n"
+            "        with:\n"
+            "          app-id: ${{ secrets.CUSTOM_APP_ID }}\n"
+            "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+            "      - name: Clear stale\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n"
+            "        run: echo clear\n"
+            "      - name: Publish gate\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n"
+            "        run: echo publish\n"
+        )
+        merged_du, ok_du = upgrade._preserve_github_app_token_step(ex_dash_uses, gen_both_app, ".github/workflows/dual.yml")
+        self.assertTrue(ok_du)
+        parsed_du = yaml.safe_load(merged_du)
+        self.assertEqual(parsed_du["jobs"]["gate"]["steps"][0]["uses"], "actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349")
+        self.assertEqual(parsed_du["jobs"]["gate"]["steps"][0]["with"]["app-id"], "${{ secrets.CUSTOM_APP_ID }}")
+        merged_du_again, _ = upgrade._preserve_github_app_token_step(merged_du, gen_both_app, ".github/workflows/dual.yml")
+        self.assertEqual(merged_du_again, merged_du)
+
     def test_standalone_repo_url_ssh_and_scp_preserved_and_invalid_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
@@ -765,6 +796,17 @@ class UpgradeTests(unittest.TestCase):
             for empty_builders in ("", "   "):
                 with self.assertRaises(upgrade.UpgradeError, msg=repr(empty_builders)):
                     upgrade.run_upgrade(repo=r3, profile="recommended", builders=empty_builders, no_actionlint=True)
+
+            # Alternate --config paths outside or distinct from <repo_root>/code-mower.yml fail closed.
+            alt_inside = r3 / "alt-code-mower.yml"
+            shutil.copy2(r3 / "code-mower.yml", alt_inside)
+            alt_outside = root / "outside-code-mower.yml"
+            shutil.copy2(r3 / "code-mower.yml", alt_outside)
+            for bad_cfg in ("alt-code-mower.yml", str(alt_outside)):
+                with self.assertRaises(upgrade.UpgradeError, msg=bad_cfg):
+                    upgrade.run_upgrade(repo=r3, config=bad_cfg, profile="recommended", check=True, no_actionlint=True)
+            ok_cfg_r, ok_cfg_c = upgrade.run_upgrade(repo=r3, config=str(r3 / "code-mower.yml"), profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((ok_cfg_c, ok_cfg_r["status"]), (0, "ok"))
 
             with patch.object(workflow_actionlint, "run_actionlint_on_workflows", side_effect=workflow_actionlint.WorkflowLintUnavailable("missing")):
                 ar, ac = upgrade.run_upgrade(repo=r3, profile="recommended", check=True)

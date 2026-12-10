@@ -94,22 +94,23 @@ def _read_utf8(path: Path, rel_path: str) -> str:
 
 
 def _resolve_config_path(repo_root: Path, config_arg: str | None) -> tuple[Path, str | None]:
+    root_cfg = _validate_managed_path(repo_root, "code-mower.yml")
     if config_arg is None:
-        path = _validate_managed_path(repo_root, "code-mower.yml")
-        if not path.is_file():
-            raise UpgradeError("missing code-mower.yml; run `code-mower init` first or pass --config")
-        return path, "code-mower.yml"
+        if not root_cfg.is_file():
+            raise UpgradeError("missing code-mower.yml; run `code-mower init` first")
+        return root_cfg, "code-mower.yml"
     cand = Path(config_arg).expanduser()
     if not cand.is_absolute() and ".." not in cand.parts and ((repo_root / cand).exists() or (repo_root / cand).is_symlink()):
-        return _validate_managed_path(repo_root, cand.as_posix()), cand.as_posix()
-    if cand.is_symlink() or not cand.is_file():
+        resolved_path = _validate_managed_path(repo_root, cand.as_posix())
+    else:
+        if cand.is_symlink() or not cand.is_file():
+            raise UpgradeError(f"invalid or missing config path: {config_arg}")
+        resolved_path = cand.resolve()
+    if resolved_path.resolve() != root_cfg.resolve():
+        raise UpgradeError("upgrade requires the repository root code-mower.yml so generated workflows stay consistent")
+    if not root_cfg.is_file():
         raise UpgradeError(f"invalid or missing config path: {config_arg}")
-    resolved = cand.resolve()
-    try:
-        rel = resolved.relative_to(repo_root).as_posix()
-    except ValueError:
-        return resolved, None
-    return _validate_managed_path(repo_root, rel), rel
+    return root_cfg, "code-mower.yml"
 
 
 def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str | None) -> str:
@@ -692,11 +693,20 @@ def _preserve_github_app_token_step(existing: str, generated: str, rel_path: str
                 ex_w, ex_end, _ = _with_span(ex_blk)
                 if ex_w < 0 or ex_w + 1 >= ex_end or _step_id(ex_blk) != _step_id(gen_blk):
                     raise UpgradeError(f"cannot cleanly preserve GitHub App token step boundaries in {rel_path}; review manually", config_valid=True)
-                gen_uses = next((ln.strip() for ln in gen_blk if APP_TOKEN_ACTION in ln), "")
+                gen_uses_ref = ""
+                for ln in gen_blk:
+                    if m_uses := re.search(rf"\buses:\s*([^\s#]*{re.escape(APP_TOKEN_ACTION)}[^\s#]*)", ln):
+                        gen_uses_ref = m_uses.group(1)
+                        break
                 preserved_blk = _reindent(ex_blk, gen_ind - ex_ind)
-                if gen_uses:
+                if gen_uses_ref:
                     preserved_blk = [
-                        (ln[: len(ln) - len(ln.lstrip(" "))] + gen_uses if APP_TOKEN_ACTION in ln else ln)
+                        re.sub(
+                            rf"(\buses:\s*)([^\s#]*{re.escape(APP_TOKEN_ACTION)}[^\s#]*)",
+                            lambda m_u, ref=gen_uses_ref: f"{m_u.group(1)}{ref}",
+                            ln,
+                            count=1,
+                        )
                         for ln in preserved_blk
                     ]
                 replacements.append((s, e, preserved_blk))
