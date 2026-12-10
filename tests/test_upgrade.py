@@ -918,14 +918,45 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as conf_ctx:
                 upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             self.assertIn("--pin", str(conf_ctx.exception))
-            # Explicit --pin resolves ref conflict cleanly (while still preserving non-conflicting URL).
+            # Unmanaged workflow holding a conflicting ref still fails closed even when --pin is passed,
+            # preventing an upgrade that would immediately fail the next --check.
+            with self.assertRaises(upgrade.UpgradeError) as unm_pin_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", pin="v2.0.0", no_actionlint=True)
+            self.assertIn("unmanaged workflow", str(unm_pin_ctx.exception))
+            self.assertIn("standalone-shadow.yml", str(unm_pin_ctx.exception))
+
+            # Explicit --pin resolves ref conflicts across MANAGED workflows cleanly (preserving
+            # non-conflicting URL) and the immediately following --check passes with zero drift.
+            shadow_wf.unlink()
+            conflict_wf.unlink()
+            wf_a = repo / ".github/workflows/needs-owner-notify.yml"
+            wf_b = repo / ".github/workflows/weekly-status.yml"
+            wf_a.write_text(
+                wf_a.read_text(encoding="utf-8").replace(
+                    "jobs:\n",
+                    'env:\n  CODE_MOWER_STANDALONE_REPO_URL: "ssh://git@github.com/org/code-mower-mirror.git"\n  CODE_MOWER_STANDALONE_REF: "v1.9.0+build.2"\njobs:\n',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            wf_b.write_text(
+                wf_b.read_text(encoding="utf-8").replace(
+                    "jobs:\n",
+                    'env:\n  CODE_MOWER_STANDALONE_REF: "v2.0.0"\njobs:\n',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as mgd_conf_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("--pin", str(mgd_conf_ctx.exception))
             res_r, res_c = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v2.0.0", no_actionlint=True)
             self.assertEqual((res_c, res_r["pin_ref"]), (0, "v2.0.0"))
             self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/org/code-mower-mirror.git"', pin_file.read_text(encoding="utf-8"))
+            res_chk, res_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((res_chk_c, res_chk["summary"]["updated"], res_chk["summary"]["created"]), (0, 0, 0))
 
             # Shell `export KEY=value` syntax in tools/code_mower_standalone_pin.env is preserved.
-            shadow_wf.unlink()
-            conflict_wf.unlink()
             pin_file.write_text(
                 'export CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/example/code-mower.git"\n'
                 'export CODE_MOWER_STANDALONE_REF="v1.7.5"\n'

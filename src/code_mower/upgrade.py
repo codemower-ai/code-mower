@@ -505,7 +505,14 @@ def _parse_standalone_pin_ref_strict(pin_text: str) -> str | None:
     return found
 
 
-def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | None, str | None, list[tuple[str, str]], bool]:
+def _detect_standalone_pin(
+    repo_root: Path,
+    pin_arg: str | None,
+    *,
+    managed_workflows: Sequence[str] | set[str] | frozenset[str] = (),
+) -> tuple[str | None, str | None, list[tuple[str, str]], bool]:
+    target_pin_ref = _validate_pin_ref(pin_arg) if pin_arg is not None else None
+    managed_wf_set = set(managed_workflows)
     existing_url, existing_ref, extra_settings = None, None, []
     pin_rel = cm_migration.STANDALONE_PIN_RELATIVE_PATH
     pin_path = _validate_managed_path(repo_root, pin_rel)
@@ -528,6 +535,7 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
             if wf.is_symlink() or not wf.is_file():
                 continue
             wf_text = _read_utf8(wf, wf.name)
+            is_managed = wf.name in managed_wf_set
             for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY):
                 if cand_url != STANDALONE_REPO_URL_PLACEHOLDER and not cm_migration._is_standalone_pin_placeholder(cand_url):
                     validated_url = _validate_standalone_repo_url(cand_url)
@@ -573,7 +581,12 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
                             f"conflicting {STANDALONE_REF_KEY} between {wf.name} ({validated_ref!r}) and {pin_rel} ({existing_ref!r}); reconcile manually",
                             config_valid=True,
                         )
-                    if pin_arg is None and recovered_ref is not None and recovered_ref != validated_ref:
+                    if target_pin_ref is not None and not is_managed and validated_ref != target_pin_ref:
+                        raise UpgradeError(
+                            f"unmanaged workflow {wf.name} defines conflicting {STANDALONE_REF_KEY} ({validated_ref!r} vs --pin {target_pin_ref!r}); reconcile manually",
+                            config_valid=True,
+                        )
+                    if target_pin_ref is None and recovered_ref is not None and recovered_ref != validated_ref:
                         raise UpgradeError(
                             f"conflicting {STANDALONE_REF_KEY} values across workflows ({recovered_ref!r} vs {validated_ref!r}); pass --pin <ref>",
                             config_valid=True,
@@ -590,8 +603,8 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
                 )
             extra_settings.append(("CODE_MOWER_STANDALONE_SOURCE_DIR", recovered_src))
             has_extra = True
-    if pin_arg is not None:
-        return _validate_pin_ref(pin_arg), existing_url, extra_settings, has_extra
+    if target_pin_ref is not None:
+        return target_pin_ref, existing_url, extra_settings, has_extra
     if existing_ref:
         return existing_ref, existing_url, extra_settings, True
     if recovered_ref is not None:
@@ -1691,7 +1704,6 @@ def run_upgrade(
     init_mod = cm_migration._load_init_module()
     profile_id = _resolve_profile(repo_root, loaded_cfg, profile)
     builder_lanes = _detect_builders(repo_root, loaded_cfg, builders, init_mod)
-    pin_ref, existing_url, extra_pin_settings, pin_preserved = _detect_standalone_pin(repo_root, pin)
     portable_config_path = config_rel or init_mod.ADOPTION_CONFIG_PATH
     try:
         plan = init_mod.render_init_plan(
@@ -1708,6 +1720,12 @@ def run_upgrade(
 
     source_root = _resolve_template_source_root(init_mod, repo_root)
     entries = {str(e["path"]): e for e in plan.data["generated_files"]}
+    managed_workflow_names = {Path(p).name for p in entries if _is_github_workflow_path(p)}
+    pin_ref, existing_url, extra_pin_settings, pin_preserved = _detect_standalone_pin(
+        repo_root,
+        pin,
+        managed_workflows=managed_workflow_names,
+    )
     starter_paths = {item[0] for item in init_mod.STARTER_DATA_FILES}
     skip_paths = {init_mod.ADOPTION_CONFIG_PATH, *([config_rel] if config_rel else [])}
     preserved = {config_rel or init_mod.ADOPTION_CONFIG_PATH, *(["standalone_pin"] if pin_preserved else [])}
