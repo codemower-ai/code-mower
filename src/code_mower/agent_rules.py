@@ -11,8 +11,10 @@ AGENT_RULES_PATH = ".code-mower/AGENT_RULES.md"
 AGENT_RULES_POINTER = "See .code-mower/AGENT_RULES.md for Code Mower provenance, preflight, and PR conventions."
 REUSABLE_GATE_WORKFLOW = "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml"
 MIN_PR_LINES, MAX_PR_LINES, DEFAULT_MAX_PR_LINES = 100, 5000, 600
+DEFAULT_LANE_PROFILE = "recommended"
 
 _BUILDER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
+_LANE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SEMVER_TAG_RE = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 
@@ -31,6 +33,12 @@ def _validate_policy_profile(policy_profile: str) -> str:
     if not isinstance(policy_profile, str) or _has_control_chars(policy_profile) or policy_profile not in POLICY_PROFILE_NAMES:
         raise ValueError(f"policy_profile must be one of: {', '.join(POLICY_PROFILE_NAMES)}")
     return policy_profile
+
+
+def _validate_lane_profile(lane_profile: str) -> str:
+    if not isinstance(lane_profile, str) or _has_control_chars(lane_profile) or _LANE_PROFILE_RE.fullmatch(lane_profile) is None:
+        raise ValueError("lane_profile must be a safe ASCII identifier (letters, digits, '-' or '_')")
+    return lane_profile
 
 
 def _validate_builders(builders: Sequence[str]) -> tuple[str, ...]:
@@ -70,11 +78,10 @@ def render_agent_rules_markdown(
     """Render deterministic `.code-mower/AGENT_RULES.md` guidance for coding agents."""
     limit, profile_name, tokens = _validate_max_pr_lines(max_pr_lines), _validate_policy_profile(policy_profile), _validate_builders(builders)
     blocking = "/".join(POLICY_PROFILES[profile_name].blocking_severities)
-    vendor = tokens[0] if tokens else "<vendor>"
     builders_line = (
-        f"- **Configured builders:** {', '.join(f'`{b}`' for b in tokens)}"
+        f"- **Configured builders:** {', '.join(f'`{b}`' for b in tokens)} (each agent must substitute `<vendor>` with its own active vendor identity)."
         if tokens
-        else "- **Builder vendor:** replace `<vendor>` with your active agent vendor (e.g. `claude`, `codex`, `cursor`, `devin`)."
+        else "- **Builder vendor:** always substitute `<vendor>` with your own active agent vendor (e.g. `claude`, `codex`, `cursor`, `devin`)."
     )
     return f"""# Code Mower Agent Rules
 
@@ -85,13 +92,13 @@ Single canonical ruleset managed by Code Mower. Point `AGENTS.md` / `CLAUDE.md` 
 {builders_line}
 
 ## Provenance and Cross-Vendor Review
-- End every agent-authored commit with a blank line and trailer `CODE_MOWER_BUILDER:{vendor}` (works on any branch name; enforced by PR-side author-exclusion).
+- End every agent-authored commit with a blank line and trailer `CODE_MOWER_BUILDER:<vendor>`, substituting your own active vendor identity (works on any branch name; enforced by PR-side author-exclusion).
 - Preserve builder trailers when amending, rebasing, or squashing commits.
 - Never self-audit your own PR, and never strip or mislabel builder provenance to bypass independent cross-vendor review.
 - Local preflight is advisory only; it does not replace revision-bound peer audits or `code-mower/gate`.
 
 ## Pre-Push Preflight and Focused Checks
-- Commit changes, then run `code-mower preflight --builder {vendor}` before every push (including fix rounds; pass `--base <target-ref>` for non-default targets).
+- Commit changes, then run `code-mower preflight --builder <vendor>` (using your own active vendor) before every push (including fix rounds; pass `--base <target-ref>` for non-default targets).
 - Fix blocking findings and rerun preflight on the updated commit; if preflight cannot run, report the blocker instead of self-auditing.
 - Run focused local tests and linters for the changed files before pushing.
 
@@ -106,10 +113,16 @@ Single canonical ruleset managed by Code Mower. Point `AGENTS.md` / `CLAUDE.md` 
 
 
 def render_thin_gate_caller_workflow(
-    *, reusable_ref: str, use_github_app_token: bool = False, policy_profile: str = DEFAULT_POLICY_PROFILE
+    *,
+    reusable_ref: str,
+    use_github_app_token: bool = False,
+    policy_profile: str = DEFAULT_POLICY_PROFILE,
+    lane_profile: str = DEFAULT_LANE_PROFILE,
 ) -> str:
     """Render a compact caller `.github/workflows/code-mower-gate.yml` delegating to `workflow_call`."""
-    pinned_ref, profile_name = validate_reusable_ref(reusable_ref), _validate_policy_profile(policy_profile)
+    pinned_ref = validate_reusable_ref(reusable_ref)
+    profile_name = _validate_policy_profile(policy_profile)
+    selected_lane_profile = _validate_lane_profile(lane_profile)
     if type(use_github_app_token) is not bool:
         raise ValueError("use_github_app_token must be a boolean")
     secrets_block = (
@@ -130,8 +143,13 @@ def render_thin_gate_caller_workflow(
         "    if: (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'issue_comment' || github.event.issue.pull_request)\n"
         f"    uses: {REUSABLE_GATE_WORKFLOW}@{pinned_ref}\n"
         "    with:\n"
+        f"      runtime_ref: \"{pinned_ref}\"\n"
         "      pr_number: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number || '') }}\n"
-        f"      policy_profile: {profile_name}\n"
+        f"      lane_profile: \"{selected_lane_profile}\"\n"
+        f"      policy_profile: \"{profile_name}\"\n"
         f"      use_github_app_token: {'true' if use_github_app_token else 'false'}\n"
+        "      claude_audit_bot_authors: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}\n"
+        "      codex_audit_bot_authors: ${{ vars.CODEX_BOT_AUTHORS || '' }}\n"
+        "      audit_bot_authors_json: ${{ vars.CODE_MOWER_AUDIT_BOT_AUTHORS_JSON || '' }}\n"
         f"{secrets_block}"
     )

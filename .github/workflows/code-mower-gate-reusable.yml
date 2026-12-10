@@ -3,11 +3,20 @@ name: Code Mower reusable gate
 on:
   workflow_call:
     inputs:
+      runtime_ref:
+        description: "Pinned 40-hex SHA or SemVer tag vX.Y.Z for codemower-ai/code-mower checkout"
+        required: true
+        type: string
       pr_number:
         description: "Pull request number (defaults to triggering PR/issue/workflow_run)"
         required: false
         type: string
         default: ""
+      lane_profile:
+        description: "Lane profile name in caller code-mower.yml"
+        required: false
+        type: string
+        default: "recommended"
       policy_profile:
         description: "Policy profile name (solo, team, or regulated)"
         required: false
@@ -18,6 +27,21 @@ on:
         required: false
         type: boolean
         default: false
+      claude_audit_bot_authors:
+        description: "Optional comma-separated extra Claude audit bot logins"
+        required: false
+        type: string
+        default: ""
+      codex_audit_bot_authors:
+        description: "Optional comma-separated extra Codex audit bot logins"
+        required: false
+        type: string
+        default: ""
+      audit_bot_authors_json:
+        description: "Optional JSON object mapping *_BOT_AUTHORS env names to comma-separated logins"
+        required: false
+        type: string
+        default: ""
     secrets:
       CODE_MOWER_APP_ID:
         description: "Optional GitHub App ID for status attribution"
@@ -44,6 +68,11 @@ jobs:
       group: code-mower-gate-${{ inputs.pr_number || github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
       cancel-in-progress: false
     steps:
+      - name: Validate pinned Code Mower runtime ref
+        env:
+          RUNTIME_REF: ${{ inputs.runtime_ref }}
+        run: |
+          python3 -c 'import os, re, sys; ref = os.environ.get("RUNTIME_REF", ""); sys.exit(0 if re.fullmatch(r"(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\Z", ref) else "::error::Invalid runtime_ref; expected pinned 40-hex SHA or SemVer tag vX.Y.Z.")'
       - name: Check out caller repository default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -54,7 +83,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: codemower-ai/code-mower
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ inputs.runtime_ref }}
           path: runtime
           persist-credentials: false
       - name: Verify GitHub App secrets when App token is requested
@@ -84,7 +113,11 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/runtime/src
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_LANE_PROFILE: ${{ inputs.lane_profile }}
           INPUT_POLICY_PROFILE: ${{ inputs.policy_profile }}
+          INPUT_CLAUDE_AUDIT_BOT_AUTHORS: ${{ inputs.claude_audit_bot_authors }}
+          INPUT_CODEX_AUDIT_BOT_AUTHORS: ${{ inputs.codex_audit_bot_authors }}
+          INPUT_AUDIT_BOT_AUTHORS_JSON: ${{ inputs.audit_bot_authors_json }}
           DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}
           EVENT_PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '' }}
           EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
@@ -92,7 +125,7 @@ jobs:
           CALLER_CONFIG_PATH: ${{ github.workspace }}/caller/code-mower.yml
         run: |
           python3 - <<'PY'
-          import os, re, subprocess, sys
+          import json, os, re, subprocess, sys
           from pathlib import Path
           from code_mower import audit_labeler_lib as lib, config as cm_config, context_review, decisions, lane_configs, policy_profiles
 
@@ -133,26 +166,42 @@ jobs:
           try:
               cfg = cm_config.load_config(cfg_path)
               if cm_config.validate_config(cfg): raise ValueError("code-mower.yml failed validation")
+              author_overrides = {}
+              raw_override_json = os.environ.get("INPUT_AUDIT_BOT_AUTHORS_JSON", "").strip()
+              if raw_override_json:
+                  parsed_overrides = json.loads(raw_override_json)
+                  if not isinstance(parsed_overrides, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in parsed_overrides.items()):
+                      raise ValueError("audit_bot_authors_json must be a JSON object of strings")
+                  author_overrides.update(parsed_overrides)
+              for env_name, in_key in (("CLAUDE_AUDIT_BOT_AUTHORS", "INPUT_CLAUDE_AUDIT_BOT_AUTHORS"), ("CODEX_BOT_AUTHORS", "INPUT_CODEX_AUDIT_BOT_AUTHORS")):
+                  extra = os.environ.get(in_key, "").strip()
+                  if extra: author_overrides[env_name] = ",".join(part for part in (author_overrides.get(env_name, ""), extra) if part)
+              lane_profile = (os.environ.get("INPUT_LANE_PROFILE") or "recommended").strip()
+              profiles_cfg = cfg.get("profiles") if isinstance(cfg.get("profiles"), dict) else {}
+              prof_obj = profiles_cfg.get(lane_profile)
+              if not isinstance(prof_obj, dict) or not isinstance(prof_obj.get("lanes"), list):
+                  raise ValueError(f"unknown lane_profile {lane_profile!r} in code-mower.yml")
+              lanes_cfg = cfg.get("lanes") if isinstance(cfg.get("lanes"), dict) else {}
               exclusion = lib.lineage_identity(cfg)
               override_auth = [a.strip() for a in os.environ.get("DECISION_AUTHORITIES_OVERRIDE", "").split(",") if a.strip()]
               authorities = set(override_auth or decisions.decision_authorities_from_config(cfg))
               owner_surface = cfg.get("owner_surface") if isinstance(cfg.get("owner_surface"), dict) else {}
-              lanes_cfg = cfg.get("lanes") if isinstance(cfg.get("lanes"), dict) else {}
-              rec = (cfg.get("profiles") or {}).get("recommended") if isinstance(cfg.get("profiles"), dict) else {}
-              rec_lanes = rec.get("lanes") if isinstance(rec, dict) and isinstance(rec.get("lanes"), list) else list(lanes_cfg)
               gate_lanes = []
-              for lid in rec_lanes:
+              for lid in prof_obj["lanes"]:
                   lane = lanes_cfg.get(lid)
-                  if not isinstance(lane, dict) or not lane.get("merge_authority"): continue
+                  if not isinstance(lane, dict): raise ValueError(f"profile {lane_profile!r} references missing lane {lid!r}")
+                  if not lane.get("merge_authority"): continue
                   lbls, t_lane = cm_config._labels_for(lane), str(lane.get("trailer_lane") or lane.get("lane_config") or lid)
                   if lane.get("driver") == "saas_event":
                       pcfg = lane.get("provider_config") if isinstance(lane.get("provider_config"), dict) else {}
+                      adapter = str(lane.get("adapter") or lane.get("provider") or lid)
+                      authors_env = f"{adapter.replace('-', '_').upper()}_BOT_AUTHORS"
                       bot_authors, dec_cov = ",".join(str(a).strip() for a in (pcfg.get("bot_authors") or []) if str(a).strip()), False
                   else:
-                      try: lc = lane_configs.load_lane_config(t_lane); bot_authors, dec_cov = ",".join(lc.default_authors), bool(lc.decision_coverage)
-                      except ValueError: stem = t_lane.replace("_", "-"); bot_authors, dec_cov = f"{stem}-audit-bot,{stem}-audit-bot[bot]", False
+                      try: lc = lane_configs.load_lane_config(t_lane); bot_authors, authors_env, dec_cov = ",".join(lc.default_authors), lc.authors_env_var, bool(lc.decision_coverage)
+                      except ValueError: stem = t_lane.replace("_", "-"); bot_authors, authors_env, dec_cov = f"{stem}-audit-bot,{stem}-audit-bot[bot]", f"{t_lane.replace('-', '_').upper()}_BOT_AUTHORS", False
                   wfs = (".github/workflows/local-cli-audit.yml,.github/workflows/local-audit-publication.yml" if t_lane in {"claude", "codex"} else ".github/workflows/local-cli-audit.yml") if lane.get("driver") == "local_cli" else ""
-                  gate_lanes.append({"id": lid, "author_lane": str(lane.get("author_lane") or t_lane), "display_name": t_lane.replace("_", " ").replace("-", " ").title(), "done": str(lbls["done"]), "blocked": str(lbls["blocked"]), "decision_coverage": dec_cov, "bot_authors": bot_authors, "github_actions_workflows": wfs})
+                  gate_lanes.append({"id": lid, "author_lane": str(lane.get("author_lane") or t_lane), "display_name": t_lane.replace("_", " ").replace("-", " ").title(), "done": str(lbls["done"]), "blocked": str(lbls["blocked"]), "decision_coverage": dec_cov, "bot_authors": bot_authors, "authors_env": authors_env, "github_actions_workflows": wfs})
               labels = {str(i.get("name") or "") for i in lib.flatten_paginated_items(gh_json(f"repos/{repo}/issues/{pr_num}/labels?per_page=100", paginate=True)) if isinstance(i, dict)}
               def fetch_comments(page, size):
                   raw = gh_raw(f"repos/{repo}/issues/{pr_num}/comments?per_page={size}&page={page}")
@@ -166,23 +215,47 @@ jobs:
           if lineage.status != "ready": publish(head_sha, "failure" if lineage.status == "conflict" else "pending", "lineage " + lineage.reason)
           for hold_lbl in (str(owner_surface.get("needs_owner_label", "needs-owner") or ""), str(owner_surface.get("owner_sitting_label", "owner-sitting") or "")):
               if hold_lbl and hold_lbl in labels: publish(head_sha, "pending", f"{hold_lbl}: waiting on owner")
+          audit_runs = []
+          trusted_wfs = {w.strip() for ln in gate_lanes for w in str(ln.get("github_actions_workflows") or "").split(",") if w.strip()}
+          if trusted_wfs:
+              try:
+                  pages = []
+                  for st in sorted(lib.AUDIT_RUN_NON_TERMINAL_STATUSES):
+                      pl = gh_json(f"repos/{repo}/actions/runs?event=pull_request_target&status={st}&per_page=100", paginate=True)
+                      pages.extend(pl if isinstance(pl, list) else ([pl] if isinstance(pl, dict) else []))
+                  for run in (r for pg in pages if isinstance(pg, dict) for r in (pg.get("workflow_runs") or []) if isinstance(r, dict)):
+                      if str(run.get("status") or "") not in lib.AUDIT_RUN_NON_TERMINAL_STATUSES or not lib.workflow_path_matches(lib.audit_run_workflow_path(run), trusted_wfs) or not lib.audit_run_matches_pr_head(run, head_sha=head_sha, pr_number=str(pr_num)): continue
+                      rid, jobs, j_fail = str(run.get("id") or ""), [], False
+                      if rid:
+                          try:
+                              jp = gh_json(f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100")
+                              jobs = [j for j in (jp.get("jobs") or []) if isinstance(j, dict)] if isinstance(jp, dict) else []
+                          except Exception: j_fail = True
+                      audit_runs.append({"run": run, "jobs": jobs, "jobs_fetch_failed": j_fail})
+              except Exception: audit_runs = []
           tokens, ctx_req = (lib.GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")),), context_review.required_for_checkout(str(cfg_path), fallback=False)
           cache = lib.GitHubActionsAttestationCache(repo=repo, tokens=tokens)
           def trusted_author(lane, author, body, cid, expected_head_sha=None):
+              merged = str(lane.get("bot_authors") or "") + "," + str(author_overrides.get(str(lane.get("authors_env") or ""), ""))
               login = author.strip().lower()
-              if login not in {a.strip().lower() for a in str(lane.get("bot_authors") or "").split(",") if a.strip()}: return False
+              if login not in {a.strip().lower() for a in merged.split(",") if a.strip()}: return False
               if login != "github-actions[bot]": return True
               wfs = {w.strip() for w in str(lane.get("github_actions_workflows") or "").split(",") if w.strip()}
               return lib.github_actions_comment_attested(repo=repo, body=body, comment_id=cid, issue_number=pr_num, head_sha=expected_head_sha or head_sha, workflow_paths=wfs, tokens=tokens, **cache.lookup_kwargs())
-          def verdict_of(lane):
-              detail = lib.latest_current_audit_verdict_detail(lane, comments, head_sha=head_sha, trusted_comment_author=trusted_author, decision_authorities=tuple(authorities), context_required=ctx_req)
-              return detail.verdict if detail else ""
-          verdicts = {ln["id"]: verdict_of(ln) for ln in gate_lanes}
+          v_details = {ln["id"]: lib.latest_current_audit_verdict_detail(ln, comments, head_sha=head_sha, trusted_comment_author=trusted_author, decision_authorities=tuple(authorities), context_required=ctx_req) for ln in gate_lanes}
+          verdicts = {lid: (d.verdict if d else "") for lid, d in v_details.items()}
           blocked = [ln["display_name"] for ln in gate_lanes if verdicts[ln["id"]] == "blocked"]
           required = [ln for ln in gate_lanes if lib.lineage_core.admit(lineage, ln["author_lane"])]
+          in_flight = []
+          for ln in required:
+              for entry in audit_runs:
+                  det = lib.audit_run_in_flight_detail_for_lane(entry, ln, head_sha=head_sha, pr_number=str(pr_num))
+                  if det is not None and not lib.audit_verdict_newer_than_in_flight(v_details[ln["id"]], det):
+                      in_flight.append(f"{ln['display_name']} ({det.description()})"); break
           missing = [ln["display_name"] for ln in required if ln["done"] not in labels or verdicts[ln["id"]] != "done"]
           if blocked: publish(head_sha, "failure", "blocked audit: " + ", ".join(blocked))
           elif not required: publish(head_sha, "failure", "no independent Code Mower audit lane remains")
+          elif in_flight: publish(head_sha, "pending", "audit in flight: " + ", ".join(in_flight))
           elif missing: publish(head_sha, "pending", "waiting for audit: " + ", ".join(missing))
           else: publish(head_sha, "success", f"Code Mower merge gate passed ({profile.name})")
           PY

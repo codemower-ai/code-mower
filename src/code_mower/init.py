@@ -3192,7 +3192,7 @@ def render_init_plan(
         if reusable_gate_ref is not None:
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
-                    reusable_ref=reusable_gate_ref, use_github_app_token=use_github_app_token, policy_profile=policy_profile_name
+                    reusable_ref=reusable_gate_ref, use_github_app_token=use_github_app_token, policy_profile=policy_profile_name, lane_profile=profile.profile_id
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
