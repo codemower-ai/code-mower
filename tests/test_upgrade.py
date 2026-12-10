@@ -1580,7 +1580,8 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn("not a directory", str(pdir_ctx.exception))
 
             # Alternate `.yaml` extension for a managed `.yml` workflow fails closed instead of
-            # creating a duplicate `.yml` workflow alongside it.
+            # creating a duplicate `.yml` workflow alongside it (including builder workflows
+            # dispatch-lanes.yaml and lane-mac-runner.yaml).
             alt_yaml_repo = _make_repo(root, "alt_yaml_wf")
             alt_gate_yml = alt_yaml_repo / ".github/workflows/code-mower-gate.yml"
             alt_gate_yaml = alt_yaml_repo / ".github/workflows/code-mower-gate.yaml"
@@ -1589,6 +1590,25 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.run_upgrade(repo=alt_yaml_repo, profile="recommended", no_actionlint=True)
             self.assertIn("code-mower-gate.yaml", str(alt_wf_ctx.exception))
             self.assertFalse(alt_gate_yml.exists())
+
+            alt_disp_repo = _make_repo(root, "alt_dispatch_yaml", builders=("codex",))
+            alt_disp_yml = alt_disp_repo / ".github/workflows/dispatch-lanes.yml"
+            alt_disp_yaml = alt_disp_repo / ".github/workflows/dispatch-lanes.yaml"
+            alt_disp_yml.rename(alt_disp_yaml)
+            shutil.rmtree(alt_disp_repo / "docs/lanes")
+            with self.assertRaises(upgrade.UpgradeError) as alt_disp_ctx:
+                upgrade.run_upgrade(repo=alt_disp_repo, profile="recommended", no_actionlint=True)
+            self.assertIn("dispatch-lanes.yaml", str(alt_disp_ctx.exception))
+            self.assertFalse(alt_disp_yml.exists())
+
+            alt_mac_repo = _make_repo(root, "alt_mac_yaml")
+            (alt_mac_repo / ".github/workflows/lane-mac-runner.yaml").write_text(
+                "name: Mac Runner\non: workflow_dispatch\njobs:\n  run:\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as alt_mac_ctx:
+                upgrade.run_upgrade(repo=alt_mac_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("lane-mac-runner.yaml", str(alt_mac_ctx.exception))
 
             r3 = _make_repo(root, "r3")
             for bad_pin in ("../bad", "v1.0; rm -rf /", "<pin-a-reviewed-code-mower-commit-or-tag>", "v1.0\n", "a//b", "v1/"):

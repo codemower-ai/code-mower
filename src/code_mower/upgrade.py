@@ -465,9 +465,19 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         except cm_config.ConfigError:
             return
 
-    dispatch_rel = ".github/workflows/dispatch-lanes.yml"
-    dispatch_path = _validate_managed_path(repo_root, dispatch_rel)
-    if dispatch_path.is_file():
+    dispatch_candidates = [
+        rel
+        for rel in (".github/workflows/dispatch-lanes.yml", ".github/workflows/dispatch-lanes.yaml")
+        if _validate_managed_path(repo_root, rel).is_file()
+    ]
+    if len(dispatch_candidates) > 1:
+        raise UpgradeError(
+            "conflicting .github/workflows/dispatch-lanes.yml and .github/workflows/dispatch-lanes.yaml; reconcile manually",
+            config_valid=True,
+        )
+    if dispatch_candidates:
+        dispatch_rel = dispatch_candidates[0]
+        dispatch_path = _validate_managed_path(repo_root, dispatch_rel)
         found_lanes, parsed = _extract_workflow_env_json(_read_utf8(dispatch_path, dispatch_rel), "CODE_MOWER_BUILDER_LANES_JSON")
         if found_lanes:
             if not isinstance(parsed, list):
@@ -516,7 +526,15 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         else:
             detected.extend(doc_lanes)
 
-    repo_only = [{"path": p, "classification": "repo-only"} for p in sorted(cm_migration.SETUP_DRIFT_BUILDER_PATHS) if _validate_managed_path(repo_root, p).is_file()]
+    builder_infra_paths = sorted({
+        *cm_migration.SETUP_DRIFT_BUILDER_PATHS,
+        *(
+            p[:-4] + ".yaml"
+            for p in cm_migration.SETUP_DRIFT_BUILDER_PATHS
+            if _is_github_workflow_path(p) and p.endswith(".yml")
+        ),
+    })
+    repo_only = [{"path": p, "classification": "repo-only"} for p in builder_infra_paths if _validate_managed_path(repo_root, p).is_file()]
     hint = cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False)
     for x in hint.get("suggested_builders") or ():
         _add_lane(str(x))
