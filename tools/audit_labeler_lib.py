@@ -105,6 +105,25 @@ def lineage_identity(config):
         if not isinstance(mapping, dict):
             raise lineage_core.ContractError("Malformed identity mapping")
         value[section] = {key: aliases.get(lane, lane) for key, lane in mapping.items()}
+    trailers = raw.get("trailers", {})
+    if not isinstance(trailers, dict):
+        raise lineage_core.ContractError("Malformed identity mapping")
+    parsed_trailers: dict[str, Any] = {}
+    for raw_key, lane in trailers.items():
+        if not isinstance(raw_key, str) or (match := lineage_core._BUILDER_TRAILER_RE.match(raw_key.strip())) is None or not match.group(1):
+            raise lineage_core.ContractError("Malformed builder trailer mapping")
+        token = re.sub(r"[\s_]+", "-", match.group(1).strip().lower())
+        if isinstance(lane, str):
+            normalized_lane = lane.strip().lower()
+            target_lane = aliases.get(normalized_lane, normalized_lane)
+        else:
+            target_lane = lane
+        previous = parsed_trailers.get(token)
+        if previous is not None and previous != target_lane:
+            raise lineage_core.ContractError("Conflicting normalized trailers aliases")
+        parsed_trailers[token] = target_lane
+    if parsed_trailers:
+        value["trailers"] = parsed_trailers
     value["require_verified_lineage"] = bool(value["branch_prefixes"])
     return lineage_core.Identity(value)
 
@@ -124,7 +143,7 @@ def lineage_authorities(config, *, extra=()):
     return lineage_core.Authorities((*code_mower_decisions.decision_authorities_from_config(config), *extra))
 
 
-def lineage_decision(target, identity, authorities, history, *, author, labels, private=()):
+def lineage_decision(target, identity, authorities, history, *, author, labels, private=(), commit_messages=()):
     """One complete target-bound consumer decision, including empty histories.
 
     The caller selects public-only evidence explicitly by leaving private empty;
@@ -140,7 +159,64 @@ def lineage_decision(target, identity, authorities, history, *, author, labels, 
         raise lineage_core.ContractError("Readable complete history required")
     bound = lineage_core.Chain.from_arrivals(target, chain_arrivals(
         lineage_core.parse_markers(history, authorities), private))
-    return bound, lineage_core.resolve(bound, identity, author, labels)
+    return bound, lineage_core.resolve(bound, identity, author, labels, commit_messages=commit_messages)
+
+
+def lineage_commit_messages(fetch_page, *, expected_count=None, expected_head_sha=None,
+                            page_size=100, max_pages=3, max_items=lineage_core.MAX_COMMIT_MESSAGES):
+    """Fetch bounded PR commit messages and fail closed on truncation or drift."""
+    if expected_count is not None:
+        if type(expected_count) is not int or expected_count < 0 or expected_count > max_items:
+            raise lineage_core.ContractError("PR commit count invalid or exceeds bounded trailer limit")
+        if expected_count == 0 and expected_head_sha is None:
+            return ()
+    if type(page_size) is not int or not 1 <= page_size <= 100 or type(max_pages) is not int or not 1 <= max_pages <= 3:
+        raise lineage_core.ContractError("Invalid PR commits pagination budget")
+    messages, seen_shas = [], set()
+    for page in range(1, max_pages + 1):
+        raw = fetch_page(page, page_size)
+        if not isinstance(raw, list) or len(raw) > page_size:
+            raise lineage_core.ContractError("GitHub PR commits page is unreadable")
+        for item in raw:
+            commit = item.get("commit") if isinstance(item, Mapping) else None
+            if not isinstance(commit, Mapping) or not isinstance(commit.get("message"), str):
+                raise lineage_core.ContractError("GitHub PR commit message is unreadable")
+            sha = item.get("sha")
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha.strip()):
+                raise lineage_core.ContractError("GitHub PR commit SHA is missing or invalid")
+            sha_norm = sha.strip().lower()
+            if sha_norm in seen_shas:
+                raise lineage_core.ContractError("GitHub PR commits changed during pagination")
+            seen_shas.add(sha_norm)
+            messages.append(commit["message"])
+            if len(messages) > max_items:
+                raise lineage_core.ContractError("PR commit count exceeds bounded trailer inspection limit")
+        if len(raw) < page_size:
+            break
+        if page == max_pages and (expected_count is None or len(messages) < expected_count):
+            raise lineage_core.ContractError("PR commits pagination truncated")
+    if expected_count is not None and len(messages) != expected_count:
+        raise lineage_core.ContractError("Fetched PR commit count does not match PR metadata")
+    if expected_head_sha is not None:
+        if not isinstance(expected_head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", expected_head_sha.strip()):
+            raise lineage_core.ContractError("Expected PR head SHA is invalid")
+        if expected_head_sha.strip().lower() not in seen_shas:
+            raise lineage_core.ContractError("Fetched PR commits do not contain current PR head")
+    return tuple(messages)
+
+
+def fetch_pr_commit_messages(repo: str, pr_number: int, *, pr_payload: Mapping[str, Any] | None = None,
+                             tokens: Sequence[GitHubToken]) -> tuple[str, ...]:
+    """Fetch bounded PR commit messages via the authenticated GitHub REST API."""
+    is_map = isinstance(pr_payload, Mapping)
+    return lineage_commit_messages(
+        lambda page, size: github_request_with_fallback(
+            "GET", f"/repos/{repo}/pulls/{pr_number}/commits?per_page={size}&page={page}",
+            tokens=tokens, maximum_bytes=GITHUB_COMMENT_RESPONSE_BYTES,
+        ),
+        expected_count=pr_payload["commits"] if is_map and "commits" in pr_payload else None,
+        expected_head_sha=(str(((pr_payload.get("head") or {}).get("sha")) or "") or None) if is_map else None,
+    )
 
 
 def lineage_admission(decision, reviewer):
@@ -293,7 +369,7 @@ def lineage_projection(decision):
                 head_sha=decision.target.head_sha, owner_action=decision.owner_action)
 
 
-def lineage_from_environment(repo, number, payload, history, *, reviewer, accounts=()):
+def lineage_from_environment(repo, number, payload, history, *, reviewer, accounts=(), commit_messages=()):
     """Trusted workflow projection, emitted from accepted policy by init/the gate.
 
     Only declared typed Identity fields are supported. Legacy trailers and prose
@@ -304,7 +380,7 @@ def lineage_from_environment(repo, number, payload, history, *, reviewer, accoun
     authorities = lineage_core.Authorities(code_mower_decisions.decision_authorities_from_env())
     target, author, labels = lineage_snapshot(repo, number, payload)
     _, decision = lineage_decision(target, identity, authorities, history,
-                                  author=author, labels=labels)
+                                  author=author, labels=labels, commit_messages=commit_messages)
     return decision
 
 MIN_ABBREVIATED_SHA_LENGTH = 7

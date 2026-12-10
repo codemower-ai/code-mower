@@ -29,6 +29,7 @@ if __package__ and __package__.startswith("code_mower"):
         lineage_from_environment,
         lineage_core,
         lineage_history,
+        fetch_pr_commit_messages,
         fetch_pull_request,
         github_request_with_fallback,
         load_json,
@@ -48,6 +49,7 @@ else:
         lineage_from_environment,
         lineage_core,
         lineage_history,
+            fetch_pr_commit_messages,
             fetch_pull_request,
             github_request_with_fallback,
             load_json,
@@ -66,6 +68,7 @@ else:
         lineage_from_environment,
         lineage_core,
         lineage_history,
+            fetch_pr_commit_messages,
             fetch_pull_request,
             github_request_with_fallback,
             load_json,
@@ -602,8 +605,11 @@ def _github_event_type(adapter: SaaSReviewerAdapter) -> str:
 def _lineage_for_pr(repo, number, current, adapter, tokens):
     history = lineage_core.History(fetch_issue_comments(
         repo, number, tokens=tokens, page_cap=8))
+    commit_messages = fetch_pr_commit_messages(
+        repo, number, pr_payload=current, tokens=tokens)
     return lineage_from_environment(repo, number, current, history,
-        reviewer=adapter.name.lower(), accounts=tuple(adapter.review_authors()))
+        reviewer=adapter.name.lower(), accounts=tuple(adapter.review_authors()),
+        commit_messages=commit_messages)
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser()

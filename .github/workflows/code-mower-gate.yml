@@ -38,7 +38,7 @@ env:
   CODE_MOWER_GATE_OVERRIDE_LABEL: "gate:override"
   CODE_MOWER_DECISION_AUTHORITIES: ""
   CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}
-  CODE_MOWER_AUTHOR_EXCLUSION_JSON: "{\"authors\":{\"chatgpt-codex-connector[bot]\":\"codex\",\"claude[bot]\":\"claude\",\"cursor[bot]\":\"cursor\",\"devin-ai-integration\":\"devin\",\"devin-ai-integration[bot]\":\"devin\",\"grok-bot[bot]\":\"cursor\"},\"branch_prefixes\":{\"antigravity/\":\"antigravity\",\"cursor/\":\"cursor\",\"devin/\":\"devin\"},\"enabled\":true,\"labels\":{\"builder:antigravity\":\"antigravity\",\"builder:claude\":\"claude\",\"builder:codex\":\"codex\",\"builder:cursor\":\"cursor\",\"builder:devin\":\"devin\",\"builder:gitar\":\"gitar\",\"builder:grok-bot\":\"cursor\",\"builder:muse\":\"muse\"},\"require_verified_lineage\":true}"
+  CODE_MOWER_AUTHOR_EXCLUSION_JSON: "{\"authors\":{\"chatgpt-codex-connector[bot]\":\"codex\",\"claude[bot]\":\"claude\",\"cursor[bot]\":\"cursor\",\"devin-ai-integration\":\"devin\",\"devin-ai-integration[bot]\":\"devin\",\"grok-bot[bot]\":\"cursor\"},\"branch_prefixes\":{\"antigravity/\":\"antigravity\",\"cursor/\":\"cursor\",\"devin/\":\"devin\"},\"enabled\":true,\"labels\":{\"builder:antigravity\":\"antigravity\",\"builder:claude\":\"claude\",\"builder:codex\":\"codex\",\"builder:cursor\":\"cursor\",\"builder:devin\":\"devin\",\"builder:gitar\":\"gitar\",\"builder:grok-bot\":\"cursor\",\"builder:muse\":\"muse\"},\"require_verified_lineage\":true,\"trailers\":{\"antigravity\":\"antigravity\",\"claude\":\"claude\",\"codex\":\"codex\",\"cursor\":\"cursor\",\"devin\":\"devin\",\"grok-bot\":\"cursor\",\"muse\":\"muse\"}}"
   CODE_MOWER_GATE_LANES_JSON: "[{\"author_lane\":\"codex\",\"authors_env\":\"CODEX_BOT_AUTHORS\",\"blocked\":\"codex-audit-blocked\",\"bot_authors\":\"codex-audit-bot,codex-audit-bot[bot],github-actions[bot]\",\"builder_label\":\"builder:codex\",\"decision_coverage\":true,\"display_name\":\"Codex\",\"done\":\"codex-audit-done\",\"github_actions_workflows\":\".github/workflows/local-cli-audit.yml,.github/workflows/local-audit-publication.yml\",\"id\":\"codex\"},{\"author_lane\":\"claude\",\"authors_env\":\"CLAUDE_AUDIT_BOT_AUTHORS\",\"blocked\":\"claude-audit-blocked\",\"bot_authors\":\"claude-audit-bot,claude-audit-bot[bot],github-actions[bot]\",\"builder_label\":\"builder:claude\",\"decision_coverage\":true,\"display_name\":\"Claude\",\"done\":\"claude-audit-done\",\"github_actions_workflows\":\".github/workflows/local-cli-audit.yml,.github/workflows/local-audit-publication.yml\",\"id\":\"claude_audit\"}]"
 
 jobs:
@@ -158,6 +158,7 @@ jobs:
 
           labels_file="$(mktemp)"
           comments_file="$(mktemp)"
+          commits_file="$(mktemp)"
           events_file="$(mktemp)"
           pr_file="$(mktemp)"
           workflow_runs_file="$(mktemp)"
@@ -208,6 +209,37 @@ jobs:
           PY
           gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/timeline?per_page=100" > "${events_file}"
           gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" > "${pr_file}"
+          python3 - "${pr_file}" "${commits_file}" <<'PY'
+          import json, os, subprocess, sys
+          try:
+              from tools.audit_labeler_lib import GITHUB_COMMENT_RESPONSE_BYTES, decode_github_response, lineage_commit_messages, lineage_core
+          except ImportError:  # pragma: no cover - package fallback
+              from code_mower.audit_labeler_lib import GITHUB_COMMENT_RESPONSE_BYTES, decode_github_response, lineage_commit_messages, lineage_core
+
+          def fetch(page, size):
+              p = subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{os.environ['PR_NUMBER']}/commits?per_page={size}&page={page}"],
+                                 check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+              if p.returncode != 0:
+                  raise RuntimeError("authenticated GitHub PR commits request failed")
+              return decode_github_response(p.stdout, maximum_bytes=GITHUB_COMMENT_RESPONSE_BYTES)
+
+          try:
+              exclusion = lineage_core.Identity.from_text(os.environ["CODE_MOWER_AUTHOR_EXCLUSION_JSON"])
+              if not exclusion.enabled:
+                  result = []
+              else:
+                  pr_data = json.load(open(sys.argv[1], encoding="utf-8"))
+                  result = list(lineage_commit_messages(
+                      fetch,
+                      expected_count=pr_data.get("commits") if isinstance(pr_data, dict) else None,
+                      expected_head_sha=(str(((pr_data.get("head") or {}).get("sha")) or "") or None) if isinstance(pr_data, dict) else None,
+                  ))
+          except Exception as exc:
+              result = {"code": "bounded_commit_messages", "message": str(exc)}
+          with open(sys.argv[2], "w", encoding="utf-8") as handle:
+              json.dump(result, handle)
+          PY
+          export COMMITS_FILE="${commits_file}"
           if [ -z "${HEAD_SHA:-}" ]; then
             HEAD_SHA="$(python3 - "${pr_file}" <<'PY'
           import json
@@ -534,14 +566,30 @@ jobs:
               return detail.verdict if detail else ""
 
           try:
+              commits_file = os.environ.get("COMMITS_FILE", "")
+              if not exclusion.enabled:
+                  commit_messages = ()
+              elif commits_file:
+                  with open(commits_file, encoding="utf-8") as commits_handle:
+                      commits_payload = lineage_core._json(commits_handle.read())
+                  if isinstance(commits_payload, dict) and commits_payload.get("code") == "bounded_commit_messages":
+                      emit("failure", "Code Mower " + str(commits_payload.get("message") or "PR commits unreadable"))
+                      raise SystemExit(0)
+                  commit_messages = commits_payload
+              elif os.environ.get("GITHUB_ACTIONS") == "true":
+                  emit("failure", "Code Mower PR commits snapshot missing")
+                  raise SystemExit(0)
+              else:
+                  commit_messages = ()
               target, observed_author, observed_labels = lineage_snapshot(
                   os.environ["GITHUB_REPOSITORY"], int(pr_number), pr_payload)
               if set(observed_labels) != labels:
                   raise lineage_core.ContractError("Fetched label snapshots differ")
               _, lineage = lineage_decision(target, exclusion,
                   lineage_core.Authorities(decision_authorities), history,
-                  author=observed_author, labels=observed_labels)
-          except (ValueError, KeyError, TypeError):
+                  author=observed_author, labels=observed_labels,
+                  commit_messages=commit_messages)
+          except (ValueError, KeyError, TypeError, OSError):
               emit("failure", "Code Mower lineage contract unreadable; owner action required")
               raise SystemExit(0)
           if lineage.status != "ready":

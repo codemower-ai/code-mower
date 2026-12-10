@@ -1748,6 +1748,9 @@ jobs:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
             json.dump(audit_runs or [], handle)
             audit_runs_path = handle.name
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
+            json.dump([], handle)
+            commits_path = handle.name
 
         stdout = StringIO()
         action_patch = nullcontext()
@@ -1811,6 +1814,7 @@ jobs:
                         "GH_TOKEN": "test-token",
                         "HEAD_SHA": head_sha,
                         "PR_NUMBER": str(pr_number),
+                        "COMMITS_FILE": commits_path,
                         **(env or {}),
                     },
                 ),
@@ -1840,6 +1844,7 @@ jobs:
             Path(events_path).unlink(missing_ok=True)
             Path(pr_path).unlink(missing_ok=True)
             Path(audit_runs_path).unlink(missing_ok=True)
+            Path(commits_path).unlink(missing_ok=True)
 
         result: dict[str, str] = {}
         for line in stdout.getvalue().splitlines():

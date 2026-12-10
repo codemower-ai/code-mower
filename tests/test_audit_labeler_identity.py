@@ -34,7 +34,7 @@ ENV_LINE_RE = re.compile(
     re.MULTILINE,
 )
 IDENTITY_FIELDS = frozenset(
-    {"enabled", "labels", "authors", "branch_prefixes", "require_verified_lineage"}
+    {"enabled", "labels", "authors", "branch_prefixes", "trailers", "require_verified_lineage"}
 )
 # Every trusted consumer of the value: the gate plus both trailer labelers.
 TRUSTED_WORKFLOWS = (
@@ -147,6 +147,7 @@ class ExactHeadLabelTransition(unittest.TestCase):
                 redirect_stdout(stdout),
                 patch.object(trailer, "fetch_pull_request", return_value=pull_request),
                 patch.object(trailer, "fetch_issue_comments", **history),
+                patch.object(trailer, "fetch_pr_commit_messages", return_value=()),
                 patch.object(trailer, "apply_label_decision") as apply,
             ):
                 self.assertEqual(trailer.main(["--lane", "claude"]), 0)

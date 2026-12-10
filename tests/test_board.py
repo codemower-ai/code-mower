@@ -254,6 +254,8 @@ def _gh_json(args: list[str]) -> object:
         ]
     if args[0] == "api" and "/comments?" in args[1]:
         return []
+    if args[0] == "api" and "/commits?" in args[1]:
+        return [{"sha": "abcdef01abcdef01abcdef01abcdef01abcdef01", "commit": {"message": "fixture"}}]
     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
 

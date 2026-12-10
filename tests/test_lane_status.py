@@ -20,6 +20,10 @@ def _completed(stdout: str, returncode: int = 0) -> subprocess.CompletedProcess[
     return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr="")
 
 
+def _fixture_commits(sha: str = "abcdef0123456789abcdef0123456789abcdef01") -> list[dict[str, object]]:
+    return [{"sha": sha, "commit": {"message": "fixture commit"}}]
+
+
 class LaneStatusTests(TestCase):
     def test_collect_status_uses_newest_duplicate_check_run_for_current_state(self) -> None:
         def gh_json(args: list[str]) -> object:
@@ -60,6 +64,8 @@ class LaneStatusTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -154,6 +160,8 @@ class LaneStatusTests(TestCase):
                 ]
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -287,6 +295,8 @@ class LaneStatusTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits("1234567890abcdef1234567890abcdef12345678")
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -329,6 +339,8 @@ class LaneStatusTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -373,6 +385,8 @@ class LaneStatusTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits("1234567890abcdef1234567890abcdef12345678")
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -647,6 +661,8 @@ class LaneStatusTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         out = StringIO()
@@ -937,6 +953,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -974,6 +992,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -1014,7 +1034,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
-            lineage_config=policy({}),
+            lineage_config=policy({}) | {"merge_authority_excludes_author": False},
             repo="owner/repo",
             gh_json_runner=gh_json,
             command_runner=lambda _args: _completed(""),
@@ -1025,6 +1045,43 @@ class ListenerInventoryAvailabilityTests(TestCase):
         self.assertEqual(pr["lineage"]["status"], "unmanaged")
         self.assertEqual(pr["lineage"]["reason"], "no_code_mower_provenance")
         self.assertNotEqual(pr["next_action"], "owner action required")
+
+    def test_unclaimed_pr_with_unavailable_history_is_unknown_when_identity_enabled(self) -> None:
+        def gh_json(args: list[str]) -> object:
+            if args[:2] == ["pr", "list"]:
+                return [
+                    {
+                        "number": 78,
+                        "title": "PR with unavailable comments while commit trailers are enabled",
+                        "url": "https://github.com/owner/repo/pull/78",
+                        "headRefName": "iter/work",
+                        "headRefOid": "abcdef0123456789abcdef0123456789abcdef01",
+                        "author": {"login": "contributor"},
+                        "isDraft": False,
+                        "mergeStateStatus": "CLEAN",
+                        "updatedAt": NOW.isoformat().replace("+00:00", "Z"),
+                        "labels": [],
+                        "statusCheckRollup": [],
+                    }
+                ]
+            if args[:2] == ["run", "list"]:
+                return []
+            if args[0] == "api" and "/comments?" in args[1]:
+                raise lane_status.LaneStatusUnavailable("Network timeout")
+            raise lane_status.LaneStatusUnavailable("unexpected gh call")
+
+        report = lane_status.collect_status(
+            lineage_config=policy({}),
+            repo="owner/repo",
+            gh_json_runner=gh_json,
+            command_runner=lambda _args: _completed(""),
+            now=NOW,
+        )
+
+        pr = report["remote"]["pull_requests"][0]
+        self.assertEqual(pr["lineage"]["status"], "unknown")
+        self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
+        self.assertEqual(pr["next_action"], "owner action required")
 
     def test_claimed_pr_with_unavailable_history_is_actionable(self) -> None:
         def gh_json(args: list[str]) -> object:
@@ -1091,6 +1148,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         report = lane_status.collect_status(
@@ -1336,6 +1395,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         config_with_codex_audit = policy()
@@ -1466,6 +1527,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         config = policy()
@@ -1597,6 +1660,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 ]
             if args[:2] == ["run", "list"]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits("abcdef0123456789abcdef0123456789abcdef99")
             if args[0] == "api" and "/comments?" in args[1]:
                 return [
                     {
@@ -1646,6 +1711,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         invalid_config = {"version": "invalid", "project": {}}
@@ -1684,6 +1751,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         config = policy()
@@ -1724,6 +1793,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 return []
             if args[0] == "api" and "/comments?" in args[1]:
                 return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                return _fixture_commits()
             raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
         config = policy()
@@ -1776,6 +1847,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                         return []
                     if args[0] == "api" and "/comments?" in args[1]:
                         return []
+                    if args[0] == "api" and "/commits?" in args[1]:
+                        return _fixture_commits()
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
                 report = lane_status.collect_status(
@@ -1900,10 +1973,14 @@ class ListenerInventoryAvailabilityTests(TestCase):
                             if history_available:
                                 return []
                             raise lane_status.LaneStatusUnavailable("history unavailable")
+                        if args[0] == "api" and "/commits?" in args[1]:
+                            if history_available:
+                                return _fixture_commits()
+                            raise lane_status.LaneStatusUnavailable("history unavailable")
                         raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
                     report = lane_status.collect_status(
-                        lineage_config=policy(),
+                        lineage_config=policy() if history_available else (policy() | {"merge_authority_excludes_author": False}),
                         repo="owner/repo",
                         gh_json_runner=gh_json,
                         command_runner=lambda _args: _completed(""),
@@ -1951,6 +2028,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                         return []
                     if args[0] == "api" and "/comments?" in args[1]:
                         return []
+                    if args[0] == "api" and "/commits?" in args[1]:
+                        return _fixture_commits()
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
                 report = lane_status.collect_status(
@@ -2014,6 +2093,8 @@ class ListenerInventoryAvailabilityTests(TestCase):
                         return []
                     if args[0] == "api" and "/comments?" in args[1]:
                         return []
+                    if args[0] == "api" and "/commits?" in args[1]:
+                        return _fixture_commits()
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
                 report = lane_status.collect_status(
@@ -2128,7 +2209,7 @@ class ListenerInventoryAvailabilityTests(TestCase):
                     raise lane_status.LaneStatusUnavailable("unexpected gh call")
 
                 report = lane_status.collect_status(
-                    lineage_config=policy(),
+                    lineage_config=policy() | {"merge_authority_excludes_author": False},
                     repo="owner/repo",
                     gh_json_runner=gh_json,
                     command_runner=lambda _args: _completed(""),
@@ -2190,3 +2271,175 @@ class ListenerInventoryAvailabilityTests(TestCase):
                 self.assertEqual(pr["lineage"]["status"], "unknown")
                 self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
                 self.assertEqual(pr["next_action"], "owner action required")
+
+    def test_unreadable_or_truncated_commit_provenance_is_unknown_not_unmanaged(self) -> None:
+        head_sha = "abcdef0123456789abcdef0123456789abcdef01"
+        cases = (
+            ("unavailable", lambda _endpoint: (_ for _ in ()).throw(lane_status.LaneStatusUnavailable("commits failed"))),
+            ("truncated", lambda _endpoint: [{"sha": f"{i:040x}", "commit": {"message": "c"}} for i in range(100)]),
+            ("head-mismatch", lambda _endpoint: [{"sha": "0" * 40, "commit": {"message": "c"}}]),
+            ("malformed-trailer", lambda _endpoint: [{"sha": head_sha, "commit": {"message": "Fix\n\nCODE_MOWER_BUILDER: !!!"}}]),
+        )
+        for name, commits_handler in cases:
+            with self.subTest(case=name):
+                def gh_json(args: list[str], handler=commits_handler) -> object:
+                    if args[:2] == ["pr", "list"]:
+                        return [
+                            {
+                                "number": 340,
+                                "title": "Unclaimed PR with unreadable commits",
+                                "url": "https://github.com/owner/repo/pull/340",
+                                "headRefName": "iter/work",
+                                "headRefOid": head_sha,
+                                "author": {"login": "developer"},
+                                "isDraft": False,
+                                "mergeStateStatus": "CLEAN",
+                                "updatedAt": NOW.isoformat().replace("+00:00", "Z"),
+                                "labels": [],
+                                "statusCheckRollup": [],
+                            }
+                        ]
+                    if args[:2] == ["run", "list"]:
+                        return []
+                    if args[0] == "api" and "/comments?" in args[1]:
+                        return []
+                    if args[0] == "api" and "/commits?" in args[1]:
+                        return handler(args[1])
+                    raise lane_status.LaneStatusUnavailable("unexpected gh call")
+
+                report = lane_status.collect_status(
+                    lineage_config=policy(),
+                    repo="owner/repo",
+                    gh_json_runner=gh_json,
+                    command_runner=lambda _args: _completed(""),
+                    now=NOW,
+                )
+
+                pr = report["remote"]["pull_requests"][0]
+                self.assertEqual(pr["lineage"]["status"], "unknown")
+                self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
+                self.assertEqual(pr["next_action"], "owner action required")
+
+    def test_trusted_lineage_marker_pr_with_unavailable_commits_stays_unavailable(self) -> None:
+        head_sha = "abcdef0123456789abcdef0123456789abcdef01"
+        marker_body = (
+            '<!-- CODE_MOWER_BUILDER_LINEAGE: {"episodes":[],"schema":"code_mower.builderLineage.v1"} -->'
+        )
+
+        def gh_json(args: list[str]) -> object:
+            if args[:2] == ["pr", "list"]:
+                return [
+                    {
+                        "number": 341,
+                        "title": "Marker-claimed PR with unavailable commits",
+                        "url": "https://github.com/owner/repo/pull/341",
+                        "headRefName": "iter/marker-only",
+                        "headRefOid": head_sha,
+                        "author": {"login": "developer"},
+                        "isDraft": False,
+                        "mergeStateStatus": "CLEAN",
+                        "updatedAt": NOW.isoformat().replace("+00:00", "Z"),
+                        "labels": [],
+                        "statusCheckRollup": [],
+                    }
+                ]
+            if args[:2] == ["run", "list"]:
+                return []
+            if args[0] == "api" and "/comments?" in args[1]:
+                return [{"id": 1, "user": {"login": "lineage-publisher[bot]"}, "body": marker_body}]
+            if args[0] == "api" and "/commits?" in args[1]:
+                raise lane_status.LaneStatusUnavailable("commits failed")
+            raise lane_status.LaneStatusUnavailable("unexpected gh call")
+
+        report = lane_status.collect_status(
+            lineage_config=policy(),
+            repo="owner/repo",
+            gh_json_runner=gh_json,
+            command_runner=lambda _args: _completed(""),
+            now=NOW,
+        )
+
+        pr = report["remote"]["pull_requests"][0]
+        self.assertEqual(pr["lineage"]["status"], "unavailable")
+        self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
+        self.assertEqual(pr["lineage"]["next_action"], "restore readable lineage metadata and rerun status")
+        self.assertEqual(pr["next_action"], "restore readable lineage metadata and rerun status")
+
+    def test_commit_retrieval_uses_separate_bounded_budget_from_comment_history(self) -> None:
+        # 32 single-page PRs consume all 64 comment-history requests (2 stable
+        # reads each) plus 32 commit-history requests; a separate commit budget
+        # prevents commit lookups from starving comment retrieval at PR #22.
+        prs_32 = [
+            {
+                "number": idx,
+                "title": f"PR #{idx}",
+                "url": f"https://github.com/owner/repo/pull/{idx}",
+                "headRefName": f"iter/work-{idx}",
+                "headRefOid": f"{idx:040x}",
+                "author": {"login": "developer"},
+                "isDraft": False,
+                "mergeStateStatus": "CLEAN",
+                "updatedAt": NOW.isoformat().replace("+00:00", "Z"),
+                "labels": [],
+                "statusCheckRollup": [],
+            }
+            for idx in range(1, 33)
+        ]
+
+        def gh_json_32(args: list[str]) -> object:
+            if args[:2] == ["pr", "list"]:
+                return prs_32
+            if args[:2] == ["run", "list"]:
+                return []
+            if args[0] == "api" and "/comments?" in args[1]:
+                return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                pr_num = int(args[1].split("/pulls/")[1].split("/")[0])
+                return [{"sha": f"{pr_num:040x}", "commit": {"message": "Work\n\nCODE_MOWER_BUILDER:claude"}}]
+            raise lane_status.LaneStatusUnavailable("unexpected gh call")
+
+        report = lane_status.collect_status(
+            lineage_config=policy(),
+            repo="owner/repo",
+            gh_json_runner=gh_json_32,
+            command_runner=lambda _args: _completed(""),
+            now=NOW,
+        )
+        self.assertEqual(len(report["remote"]["pull_requests"]), 32)
+        for pr in report["remote"]["pull_requests"]:
+            self.assertEqual(pr["lineage"]["status"], "ready")
+            self.assertEqual(pr["lineage"]["contributors"], ["claude"])
+
+        # Exceeding commit_budget (25 PRs * 3 commit pages = 75 > 64, while
+        # comment history uses only 25 * 2 = 50 <= 64) still fails closed.
+        prs_25 = prs_32[:25]
+
+        def gh_json_overflow(args: list[str]) -> object:
+            if args[:2] == ["pr", "list"]:
+                return prs_25
+            if args[:2] == ["run", "list"]:
+                return []
+            if args[0] == "api" and "/comments?" in args[1]:
+                return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                pr_num = int(args[1].split("/pulls/")[1].split("/")[0])
+                page = int(args[1].rsplit("page=", 1)[1])
+                if page in (1, 2):
+                    base = page * 1000
+                    return [{"sha": f"{base + i:040x}", "commit": {"message": "c"}} for i in range(100)]
+                return [{"sha": f"{pr_num:040x}", "commit": {"message": "Work\n\nCODE_MOWER_BUILDER:claude"}}]
+            raise lane_status.LaneStatusUnavailable("unexpected gh call")
+
+        overflow_report = lane_status.collect_status(
+            lineage_config=policy(),
+            repo="owner/repo",
+            gh_json_runner=gh_json_overflow,
+            command_runner=lambda _args: _completed(""),
+            now=NOW,
+        )
+        statuses = [pr["lineage"]["status"] for pr in overflow_report["remote"]["pull_requests"]]
+        self.assertEqual(statuses[:21], ["ready"] * 21)
+        self.assertEqual(statuses[21:], ["unknown"] * 4)
+        for pr in overflow_report["remote"]["pull_requests"][21:]:
+            self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
+            self.assertEqual(pr["next_action"], "owner action required")

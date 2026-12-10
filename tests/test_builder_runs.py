@@ -588,6 +588,7 @@ def _auto_record_case(root, *, lane="codex", author="chatgpt-codex-connector", b
         def snapshot(self, target):
             return Snapshot(target, author, ('builder:'+lane,))
         def history(self, target): return History([])
+        def commit_messages(self, target): return ()
     env = {
         'LINEAGE_TARGET_JSON': json.dumps(dict(repo=REPO, pr_number=52, branch=lane+'/task', head_sha=HEAD)),
         'LINEAGE_POLICY_JSON': json.dumps(dict(base_sha=BASE, identity=lineage_identity(config).to_mapping(), roles=config)),

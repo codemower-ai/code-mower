@@ -20,11 +20,11 @@ from code_mower.audit_labeler_lib import lineage_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
-# #1020 stage 1 adds the initial issue-to-PR `creation` episode kind to the pure
-# contract, so both mirrors of that one file move together to the digest below.
-# The accepted #963 handoff/continuation semantics and their rendered marker
-# bytes are unchanged, and tests/test_lineage_creation.py asserts both.
-CORE_HASH = "645b7a0dbd92fd5ac9bec743ce19baa70104d8b4ee1f2c5db552bff4b9e1b4ca"
+# #1206 adds pure commit-trailer (`CODE_MOWER_BUILDER:<vendor>`) extraction and
+# monotonic contributor-lane resolution to the pure contract, so both mirrors of
+# that file move together to the digest below while preserving all prior #963 /
+# #1020 handoff, continuation, and creation semantics verbatim.
+CORE_HASH = "7f55eee1ff593bef78a58d01fb405b9675d4c543713158bccf1b891d68d99616"
 ASSETS = ("workflows/builder-lineage-producer.yml.j2", "lanes/lineage-producer.sh")
 
 
@@ -154,6 +154,9 @@ if '/git/trees/' in endpoint:
     raw = {'truncated': False, 'tree': [{'path': 'code-mower.yml', 'type': 'blob', 'sha': 'c' * 40}]}
 elif '/git/blobs/' in endpoint:
     raw = {'encoding': 'base64', 'content': base64.b64encode(fixture['policy'].encode()).decode()}
+elif '/commits?' in endpoint:
+    page = int(endpoint.rsplit('page=', 1)[1])
+    raw = [{'sha': fixture['pr']['head']['sha'], 'commit': {'message': 'fixture'}}] if page == 1 else []
 elif '/pulls/' in endpoint:
     raw = fixture['pr']
     if mode == 'target-failed': sys.exit(1)
@@ -161,7 +164,8 @@ elif '/pulls/' in endpoint:
     if mode == 'branch-missing': del raw['head']['ref']
     if mode == 'branch-case': raw['head']['ref'] = raw['head']['ref'].lower()
     if mode == 'head-race':
-        reads = Path(os.environ['EFFECTS']).read_text().count('/pulls/')
+        reads = sum(1 for line in Path(os.environ['EFFECTS']).read_text().splitlines()
+                    if '/pulls/' in line and '/commits?' not in line)
         if reads > 1: raw['head']['sha'] = 'f' * 40
 elif '/labels?' in endpoint:
     raw = [{'name': 'builder:codex'}]

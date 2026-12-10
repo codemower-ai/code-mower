@@ -148,7 +148,7 @@ class BuilderIdentityTests(unittest.TestCase):
         self.assertEqual(payload["labels"]["builder:cursor"], "cursor")
         self.assertEqual(payload["labels"]["builder:grok-bot"], "cursor")
         self.assertEqual(payload["authors"]["grok-bot[bot]"], "cursor")
-        self.assertNotIn("trailers", payload)
+        self.assertEqual(payload["trailers"], {"grok-bot": "cursor"})
 
     def test_author_exclusion_defaults_include_informational_audit_builders(self) -> None:
         payload = code_mower_init._author_exclusion_payload(

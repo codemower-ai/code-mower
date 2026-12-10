@@ -1209,6 +1209,8 @@ class ConsumerTests(unittest.TestCase):
                 return api.run
             if path == f"/repos/{REPO}":
                 return REPOSITORY
+            if path.startswith(f"/repos/{REPO}/pulls/") and "/commits?" in path:
+                return [{"sha": api.pr["head"]["sha"], "commit": {"message": "fixture"}}]
             raise AssertionError(path)
 
         return response
@@ -1383,6 +1385,8 @@ urllib.request.urlopen=response
                         }
                         for x in ("codex", "claude")
                     ]
+                    commits_path = root / "commits.json"
+                    commits_path.write_text("[]")
                     env = os.environ | {
                         "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps(identity),
                         "CODE_MOWER_GATE_LANES_JSON": json.dumps(lanes),
@@ -1392,6 +1396,7 @@ urllib.request.urlopen=response
                         "PR_NUMBER": "42",
                         "GITHUB_REPOSITORY": REPO,
                         "GH_TOKEN": "fixture",
+                        "COMMITS_FILE": str(commits_path),
                         "CODE_MOWER_OWNER_LOGIN": "",
                         "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "",
                     }
@@ -1840,6 +1845,8 @@ urllib.request.urlopen=response
                 }
                 for x in ("codex", "claude")
             ]
+            commits_path = root / "commits.json"
+            commits_path.write_text("[]")
             env = os.environ | {
                 "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps(identity),
                 "CODE_MOWER_GATE_LANES_JSON": json.dumps(lanes),
@@ -1849,6 +1856,7 @@ urllib.request.urlopen=response
                 "PR_NUMBER": "42",
                 "GITHUB_REPOSITORY": REPO,
                 "GH_TOKEN": "fixture",
+                "COMMITS_FILE": str(commits_path),
                 "CODE_MOWER_OWNER_LOGIN": "",
                 "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "",
             }

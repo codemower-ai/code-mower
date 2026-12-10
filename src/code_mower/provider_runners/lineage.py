@@ -6,11 +6,16 @@ store is mandatory evidence and its read errors are never treated as absence.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+import os
 from pathlib import Path
 import re
+import selectors
+import subprocess
+import time
 
 from ..audit_labeler_lib import lineage_admission, lineage_decision, lineage_snapshot, lineage_identity, lineage_authorities
-from ..builder_lineage import Authorities, ContractError, History
+from ..builder_lineage import Authorities, ContractError, History, MAX_COMMIT_MESSAGES
 from .. import config as repository_config
 from ..decisions import decision_authorities_from_env
 from ..review_authority import resolve_repository_config
@@ -34,17 +39,153 @@ def trusted_policy(checkout, base_sha, *, extra_authorities=()):
     return config, identity, authority
 
 
+MAX_COMMIT_LOG_BYTES = 8 * 1024 * 1024
+
+
+class MissingCommitObjectError(ContractError):
+    """Target PR head commit object is absent from the local Git checkout."""
+
+
+def _read_bounded_git_stdout(
+    argv: list[str], *, max_bytes: int, timeout: float = 30.0
+) -> bytes | None:
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ContractError("Invalid commit history byte budget")
+    deadline = time.monotonic() + timeout
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ContractError("PR commit history unreadable from trusted checkout") from exc
+    assert proc.stdout is not None
+    chunks: list[bytes] = []
+    total = 0
+    fd = proc.stdout.fileno()
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    proc.kill()
+                    proc.wait()
+                    raise ContractError("PR commit history unreadable from trusted checkout")
+                chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    proc.kill()
+                    proc.wait()
+                    raise ContractError("Local PR commit history exceeds byte budget")
+                chunks.append(chunk)
+        returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except ContractError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise ContractError("PR commit history unreadable from trusted checkout") from exc
+    finally:
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return b"".join(chunks) if returncode == 0 else None
+
+
+def _git_commit_messages(
+    checkout,
+    base_sha: str,
+    head_sha: str,
+    *,
+    expected_count: int | None = None,
+    max_bytes: int = MAX_COMMIT_LOG_BYTES,
+) -> tuple[str, ...]:
+    if (
+        not isinstance(base_sha, str)
+        or not isinstance(head_sha, str)
+        or not re.fullmatch(r"[0-9a-fA-F]{40}", base_sha)
+        or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha)
+    ):
+        raise ContractError("Exact 40-hex base and head SHAs required for commit trailer lookup")
+    if expected_count is not None and (
+        type(expected_count) is not int or not 0 <= expected_count <= MAX_COMMIT_MESSAGES
+    ):
+        raise ContractError("PR commit count invalid or exceeds bounded trailer limit")
+    try:
+        shallow = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "--is-shallow-repository"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+        )
+        if shallow.returncode != 0 or shallow.stdout.decode("utf-8").strip().lower() != "false":
+            raise ContractError("Shallow repository cannot prove complete commit history")
+        head_check = subprocess.run(
+            ["git", "-C", str(checkout), "cat-file", "-e", f"{head_sha}^{{commit}}"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+        )
+        base_check = subprocess.run(
+            ["git", "-C", str(checkout), "cat-file", "-e", f"{base_sha}^{{commit}}"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        raise ContractError("PR commit history unreadable from trusted checkout") from exc
+    if head_check.returncode != 0:
+        raise MissingCommitObjectError("PR head commit object is missing from trusted checkout")
+    if base_check.returncode != 0:
+        raise ContractError("PR base commit object is missing from trusted checkout")
+    raw_bytes = _read_bounded_git_stdout(
+        ["git", "-C", str(checkout), "log", "-z", "--encoding=UTF-8", "--format=%B",
+         f"--max-count={MAX_COMMIT_MESSAGES + 1}", f"{base_sha}..{head_sha}"],
+        max_bytes=max_bytes,
+    )
+    if raw_bytes is None:
+        raise ContractError("PR commit history unreadable from trusted checkout")
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ContractError("PR commit history unreadable from trusted checkout") from exc
+    parts = raw.split("\x00")[:-1] if raw.endswith("\x00") else (raw.split("\x00") if raw else [])
+    if len(parts) > MAX_COMMIT_MESSAGES:
+        raise ContractError("PR commit count exceeds bounded trailer inspection limit")
+    if expected_count is not None and len(parts) != expected_count:
+        raise ContractError("Local PR commit count does not match PR metadata")
+    return tuple(parts)
+
+
 def acquire(repo, number, payload, *, checkout, base_sha, fetch_comments,
-            reviewer=None, reviewer_accounts=(), extra_authorities=(), private_store=None):
+            reviewer=None, reviewer_accounts=(), extra_authorities=(),
+            private_store=None, commit_messages=None):
     _, identity, authorities = trusted_policy(checkout, base_sha,
                                               extra_authorities=extra_authorities)
     if reviewer is not None:
         identity = identity.with_reviewer_floor(reviewer, reviewer_accounts)
     target, author, labels = lineage_snapshot(repo, number, payload)
     history = History(fetch_comments())
+    base_obj = payload.get("base") if isinstance(payload, Mapping) else None
+    commit_base_sha = (
+        base_obj["sha"]
+        if isinstance(base_obj, Mapping) and "sha" in base_obj
+        else base_sha
+    )
+    expected_commits = (
+        payload["commits"] if isinstance(payload, Mapping) and "commits" in payload else None
+    )
+    messages = (
+        (
+            _git_commit_messages(
+                checkout, commit_base_sha, target.head_sha, expected_count=expected_commits
+            )
+            if identity.enabled
+            else ()
+        )
+        if commit_messages is None
+        else commit_messages
+    )
     private = () if private_store is None else private_store.read(target)["episodes"]
     bound, decision = lineage_decision(target, identity, authorities, history,
-                                     author=author, labels=labels, private=private)
+                                     author=author, labels=labels, private=private,
+                                     commit_messages=messages)
     if reviewer is not None:
         lineage_admission(decision, reviewer)
     return bound, decision

@@ -37,6 +37,7 @@ class LabelConsumers(unittest.TestCase):
                         out = io.StringIO()
                         with patch.dict(os.environ, env, clear=True), redirect_stdout(out), \
                              patch.object(saas, 'fetch_pull_request', return_value=pr), \
+                             patch.object(saas, 'fetch_pr_commit_messages', return_value=()), \
                              patch.object(saas, 'github_request_with_fallback', return_value=[]), \
                              patch.object(saas, 'fetch_review_comments', side_effect=saas.ReviewCommentsTruncated('capped')), \
                              patch.object(saas, 'apply_label_decision') as apply:
@@ -63,6 +64,7 @@ class LabelConsumers(unittest.TestCase):
                 with patch.dict(os.environ, env, clear=True), \
                      patch.object(trailer, 'fetch_pull_request', return_value=pr), \
                      patch.object(trailer, 'fetch_issue_comments', return_value=history), \
+                     patch.object(trailer, 'fetch_pr_commit_messages', return_value=()), \
                      patch.object(trailer, 'apply_label_decision') as apply:
                     self.assertEqual(trailer.main(['--lane', 'codex']), 0)
                 apply.assert_not_called()
@@ -99,6 +101,7 @@ class LabelConsumers(unittest.TestCase):
                     out = io.StringIO()
                     with patch.dict(os.environ, env, clear=True), redirect_stdout(out), \
                          patch.object(saas, 'fetch_pull_request', return_value=pr), \
+                         patch.object(saas, 'fetch_pr_commit_messages', return_value=()), \
                          patch.object(saas, 'github_request_with_fallback', return_value=[]), \
                          patch.object(saas, 'fetch_review_comments', return_value=[]), \
                          patch.object(saas, 'fetch_issue_comments', return_value=[comment]), \
@@ -170,6 +173,8 @@ class RawFetchLabelConsumers(unittest.TestCase):
                     payload = history[(page-1)*100:page*100]
                 else:
                     payload = history
+            elif url.path == f'/repos/{REPO}/pulls/42/commits':
+                payload = [{'sha': HEAD, 'commit': {'message': 'fixture'}}]
             elif url.path.endswith('/reviews'):
                 if route == 'check-lookup-failed':
                     raise HTTPError(request.full_url, 502, 'fixture unavailable', {}, io.BytesIO(b'{}'))

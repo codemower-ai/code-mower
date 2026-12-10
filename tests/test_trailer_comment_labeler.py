@@ -1185,6 +1185,7 @@ def test_main_uses_fresh_attestation_cache_during_final_reconciliation(monkeypat
             return_value=[older_pass_comment, decision_comment, newer_blocked_comment],
         ),
         mock.patch.object(labeler_mod, "fetch_pull_request", return_value=pr_payload),
+        mock.patch.object(labeler_mod, "fetch_pr_commit_messages", return_value=()),
         mock.patch.object(labeler_mod, "lineage_from_environment", return_value=fake_lineage),
         mock.patch.object(labeler_mod.lineage_core, "admit", return_value=True),
         mock.patch.object(

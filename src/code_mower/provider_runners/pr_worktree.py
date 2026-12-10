@@ -7,13 +7,50 @@ import re
 import secrets
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from .git import local_head_sha, run_git
 
 _SHA40_RE = re.compile(r"[0-9a-fA-F]{40}")
+_SAFE_BRANCH_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_.-]*")
+
+
+def ensure_pr_base_commit(
+    repo_path: Path,
+    pr_meta: Mapping[str, Any],
+    *,
+    remote: str = "origin",
+) -> None:
+    """Ensure ``pr_meta['base']['sha']`` is present locally when it differs from ``--base-ref``."""
+
+    base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else None
+    if not isinstance(base, Mapping):
+        return
+    base_sha = base.get("sha")
+    if not isinstance(base_sha, str) or not _SHA40_RE.fullmatch(base_sha.strip()):
+        return
+    base_sha = base_sha.strip()
+    if run_git(repo_path, ["cat-file", "-e", f"{base_sha}^{{commit}}"], check=False).returncode == 0:
+        return
+    base_ref = base.get("ref")
+    if isinstance(base_ref, str):
+        ref_name = base_ref.strip()
+        if (
+            0 < len(ref_name) <= 200
+            and _SAFE_BRANCH_REF_RE.fullmatch(ref_name)
+            and not any(bad in ref_name for bad in ("..", "//", "@{"))
+            and not ref_name.endswith(("/", ".lock"))
+        ):
+            run_git(
+                repo_path,
+                ["fetch", "--no-tags", remote, f"+refs/heads/{ref_name}:refs/remotes/{remote}/{ref_name}"],
+                check=False,
+            )
+            if run_git(repo_path, ["cat-file", "-e", f"{base_sha}^{{commit}}"], check=False).returncode == 0:
+                return
+    run_git(repo_path, ["fetch", "--no-tags", remote, base_sha], check=False)
 
 
 class FetchedHeadMismatch(RuntimeError):

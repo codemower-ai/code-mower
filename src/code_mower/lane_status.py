@@ -637,10 +637,18 @@ def _remote(
         if isinstance(pr, Mapping)
     ]
 
-    from .audit_labeler_lib import lineage_identity, lineage_decision, lineage_history, lineage_projection, lineage_authorities
+    from .audit_labeler_lib import (
+        lineage_authorities,
+        lineage_commit_messages,
+        lineage_decision,
+        lineage_history,
+        lineage_identity,
+        lineage_projection,
+    )
     from .builder_lineage import Target, ContractError, admit, lineage_control_comments
     from . import config as policy_config
     budget = 64  # Global history requests, including terminal probes; every listed PR stays visible.
+    commit_budget = 64  # Separate bounded commit-history budget so trailer checks do not starve comment history.
     for pr, raw_pr in zip(prs, (item for item in raw_prs if isinstance(item, Mapping)), strict=True):
         if lineage_config is None:
             pr["lineage"] = {
@@ -656,6 +664,7 @@ def _remote(
         has_lineage_markers = False
         prerequisites_validated = False
         history_validated = False
+        commits_validated = False
         raw_labels = raw_pr.get("labels")
         label_names = [item.get("name", "") for item in raw_labels if isinstance(item, Mapping)] if isinstance(raw_labels, list) else []
         raw_author = raw_pr.get("author")
@@ -698,8 +707,20 @@ def _remote(
                     has_lineage_markers = True
                     break
 
+            if identity.enabled:
+                def commit_page(number, size, target=target):
+                    nonlocal commit_budget
+                    if commit_budget <= 0:
+                        raise ContractError("Global lineage commit retrieval budget exhausted")
+                    commit_budget -= 1
+                    return gh_json_runner(["api", f"repos/{target.repo}/pulls/{target.pr_number}/commits?per_page={size}&page={number}"])
+                commit_messages = lineage_commit_messages(commit_page, expected_head_sha=target.head_sha)
+            else:
+                commit_messages = ()
+
             chain, decision = lineage_decision(target, identity, authority, history,
-                author=author_login, labels=label_names)
+                author=author_login, labels=label_names, commit_messages=commit_messages)
+            commits_validated = True
             pr["lineage"] = lineage_projection(decision)
             pr["lineage"]["repo"] = target.repo
             pr["lineage"]["pr_number"] = target.pr_number
@@ -741,11 +762,15 @@ def _remote(
                     "admitted_reviewers": [],
                     "next_action": "restore readable lineage metadata and rerun status",
                 }
+            elif identity is not None and identity.enabled and not commits_validated:
+                pr["lineage"] = {"status": "unknown", "reason": "lineage_unreadable",
+                                 "current_writer": None, "contributors": [], "admitted_reviewers": []}
             else:
                 pr["lineage"] = {"status": "unmanaged", "reason": "no_code_mower_provenance",
                                  "current_writer": None, "contributors": [], "admitted_reviewers": []}
         except (ValueError, KeyError, TypeError, RuntimeError):
-            if not prerequisites_validated or not history_validated:
+            if (not prerequisites_validated or not history_validated
+                    or (identity is not None and identity.enabled and not commits_validated)):
                 pr["lineage"] = {"status": "unknown", "reason": "lineage_unreadable",
                                  "current_writer": None, "contributors": [], "admitted_reviewers": []}
             else:

@@ -32,6 +32,7 @@ from . import config as code_mower_config
 from . import policy_profiles
 from . import pr_budget
 from . import prompts as review_prompts
+from .builder_lineage import extract_commit_builder_trailers
 from .claude_cli_environment import clean_claude_cli_env
 from .decisions import AUDIT_FINDINGS_SCHEMA, stable_finding_id
 from .provider_runners.verdict_artifacts import VERDICT_ARTIFACT_SCHEMA
@@ -53,9 +54,6 @@ LANE_VENDOR_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic"}
 FAIL_ON_RANKS: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_~.-]{0,199}$")
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-TRAILER_KEY_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\s*:.*$")
-TRAILER_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\s*:\s*\S.*$")
-BUILDER_TRAILER_RE = re.compile(r"^CODE_MOWER_BUILDER\s*:\s*(.+?)\s*$", re.IGNORECASE)
 SCRUBBED_ENV_KEYS = ("GITHUB_TOKEN", "GH_TOKEN", "DISPATCH_TOKEN", "CODE_MOWER_CLOUD_TOKEN")
 
 def _canonical_token(raw: str) -> str:
@@ -398,31 +396,7 @@ def validate_base_ref(base_ref: str) -> str:
 
 def _extract_commit_builder_trailers(commit_message: str) -> list[str]:
     """Extract `CODE_MOWER_BUILDER:` values strictly from the commit's final trailer block."""
-    paragraphs: list[list[str]] = []
-    current: list[str] = []
-    for raw_line in commit_message.replace("\r\n", "\n").splitlines():
-        if raw_line.strip():
-            current.append(raw_line)
-        elif current:
-            paragraphs.append(current)
-            current = []
-    if current:
-        paragraphs.append(current)
-    if len(paragraphs) < 2:
-        return []
-    unfolded: list[str] = []
-    for line in paragraphs[-1]:
-        if line[:1] in {" ", "\t"} and line.strip():
-            if not unfolded:
-                return []
-            unfolded[-1] = f"{unfolded[-1]} {line.strip()}"
-        elif TRAILER_KEY_LINE_RE.match(line):
-            unfolded.append(line.strip())
-        else:
-            return []
-    if not unfolded or not all(TRAILER_LINE_RE.match(entry) for entry in unfolded):
-        return []
-    return [m.group(1) for entry in unfolded if (m := BUILDER_TRAILER_RE.match(entry))]
+    return list(extract_commit_builder_trailers(commit_message))
 
 
 def resolve_builder_identities(

@@ -86,6 +86,7 @@ def make_review():
         ),
         ("handler.py",),
         branch="human/fix", policy={}, authorities=(), history=[], labels=(), base_sha="b" * 40,
+        commit_messages=(),
     )
 
 
@@ -605,6 +606,31 @@ class LineageReviewLifecycleTests(unittest.TestCase):
                 run.assert_not_called()
                 api.assert_not_called()
                 self.assertFalse((root/'new-state').exists())
+
+    def test_missing_or_self_attributed_commit_messages_refuse_review(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            review = self.review(root)
+            omitted = replace(review, commit_messages=None)
+            with self.assertRaisesRegex(RemoteError, 'review_binding_mismatch'):
+                omitted.check(omitted)
+
+            self_authored = replace(
+                review,
+                branch='iter/devin-work',
+                labels=(),
+                commit_messages=('Work\n\nCODE_MOWER_BUILDER:devin',),
+            )
+            with self.assertRaisesRegex(RemoteError, 'review_binding_mismatch'):
+                self_authored.check(self_authored)
+
+            other_authored = replace(
+                review,
+                branch='iter/claude-work',
+                labels=(),
+                commit_messages=('Work\n\nCODE_MOWER_BUILDER:claude',),
+            )
+            other_authored.check(other_authored)
 
 
 if __name__ == "__main__":
