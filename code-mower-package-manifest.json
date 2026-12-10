@@ -184,6 +184,11 @@
     },
     {
       "kind": "doc",
+      "source": "docs/execution-sandbox.md",
+      "target": "docs/execution-sandbox.md"
+    },
+    {
+      "kind": "doc",
       "source": "docs/github-app-setup.md",
       "target": "docs/github-app-setup.md"
     },
@@ -1456,6 +1461,11 @@
       "kind": "core",
       "source": "src/code_mower/doctor_checks/supervised_pilot.py",
       "target": "src/code_mower/doctor_checks/supervised_pilot.py"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/execution_sandbox.py",
+      "target": "src/code_mower/execution_sandbox.py"
     },
     {
       "kind": "core",
