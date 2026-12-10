@@ -176,16 +176,21 @@ class ReplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             repo, _ = _init_repo(tmp_path)
+            seen_cmds: list[list[str]] = []
             seen_envs: list[dict[str, str]] = []
             real_run = preflight._run_bounded_subprocess
 
             def spy_run(cmd, **kw):
                 if cmd and cmd[0] == "git":
+                    seen_cmds.append(list(cmd))
                     seen_envs.append(dict(kw.get("env") or {}))
                 return real_run(cmd, **kw)
 
+            _git(repo, "config", "log.showSignature", "true")
             with mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=spy_run):
-                replay.collect_recent_commits(repo, last=2)
+                commits_sig = replay.collect_recent_commits(repo, last=2)
+            self.assertEqual(len(commits_sig), 2)
+            self.assertTrue(any("log" in c and "--no-show-signature" in c for c in seen_cmds))
             self.assertTrue(seen_envs)
             self.assertTrue(all(e.get("GIT_NO_LAZY_FETCH") == "1" and e.get("GIT_TERMINAL_PROMPT") == "0" for e in seen_envs))
 

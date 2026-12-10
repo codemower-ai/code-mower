@@ -24,7 +24,7 @@ DEFAULT_LAST, MAX_LAST, DEFAULT_REF, DEFAULT_MAX_DIFF_BYTES = 5, 25, "HEAD", 120
 DEFAULT_LANES: tuple[str, ...] = ("claude", "codex")
 LINE_TOLERANCE, MAX_SUBJECT_CHARS = 5, 200
 EXIT_OK, EXIT_FAILED, EXIT_ERROR = 0, 1, 2
-_DIFF_FLAGS = ("diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none")
+_DIFF_FLAGS = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none")
 
 
 class ReplayError(ValueError):
@@ -132,7 +132,7 @@ def _collect_commits_with_root(
     tip = _git(top, ("rev-parse", "--verify", "--end-of-options", f"{safe_ref}^{{commit}}"), fail_msg=f"git ref {safe_ref!r} did not resolve to a commit", fail_code="INVALID_REF")[0].decode("utf-8", errors="replace").strip().lower()
     if sha_re.fullmatch(tip) is None:
         raise ReplayError("INVALID_REF", f"git ref {safe_ref!r} did not resolve to a commit")
-    log_raw, _ = _git(top, ("log", "--first-parent", "--format=%H%x1f%P%x1f%s%x00", "-n", str(count), "--end-of-options", tip, "--"), fail_msg="failed to read recent git commit log")
+    log_raw, _ = _git(top, ("log", "--first-parent", "--no-show-signature", "--no-color", "--format=%H%x1f%P%x1f%s%x00", "-n", str(count), "--end-of-options", tip, "--"), fail_msg="failed to read recent git commit log")
 
     commits: list[ReplayCommit] = []
     for rec in (r.lstrip("\r\n") for r in log_raw.decode("utf-8", errors="replace").split("\x00")):
