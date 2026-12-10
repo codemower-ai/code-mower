@@ -315,7 +315,14 @@ def render_replay_text(report: ReplayReport) -> str:
         for ln in c["lanes"]:
             if ln["status"] == "error":
                 lines.append(f"    [{ln['lane']}] ERROR [{ln['error_code']}]: {ln['message']}")
-            lines.extend(f"    [{ln['lane']}] [{f['severity']}] {f['title']} -- {f['file']}:{f['line']}" if f["line"] else f"    [{ln['lane']}] [{f['severity']}] {f['title']} -- {f['file']}" for f in ln["findings"])
+            else:
+                verdict = str(ln.get("verdict", "pass")).upper()
+                total = int(ln.get("findings_total", len(ln["findings"])))
+                note = " — blocked with no structured findings" if verdict == "BLOCKED" and total == 0 else ""
+                lines.append(f"    [{ln['lane']}] {verdict} (blocking={ln.get('blocking_count', 0)}, findings_total={total}){note}")
+            lines.extend(f"      - [{f['severity']}] {f['title']} -- {f['file']}:{f['line']}" if f["line"] else f"      - [{f['severity']}] {f['title']} -- {f['file']}" for f in ln["findings"])
+            if ln.get("findings_truncated"):
+                lines.append(f"      ... ({int(ln.get('findings_total', 0)) - len(ln['findings'])} additional finding(s) omitted from display)")
     sc, cv = report.severity_counts, report.cross_vendor
     lines.extend(["", f"Findings: P0={sc['P0']}, P1={sc['P1']}, P2={sc['P2']}, P3={sc['P3']} (total={report.findings_total})", f"Cross-vendor unique catches ({cv['comparable_commits']} comparable commit(s)): both={cv['both']}, claude_only={cv['claude_only']}, codex_only={cv['codex_only']}"])
     return "\n".join(lines) + "\n"

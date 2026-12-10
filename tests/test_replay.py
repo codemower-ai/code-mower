@@ -123,6 +123,13 @@ class ReplayTests(unittest.TestCase):
             txt = replay.render_replay_text(rep)
             self.assertIn("diffs sent to vendor CLIs", txt)
             self.assertNotIn("zero code egress", txt)
+            self.assertIn("[claude] BLOCKED (blocking=12, findings_total=12)", txt)
+            self.assertIn("2 additional finding(s) omitted from display", txt)
+            # Blocked verdict with 0 findings must remain clearly distinguishable from PASS in text output.
+            rep_blk = replay.run_replay(repo, last=1, ref=root_sha, lanes=("claude", "codex"), runner=lambda r: {"verdict": "blocked" if r.lane == "claude" else "pass", "findings": []})
+            txt_blk = replay.render_replay_text(rep_blk)
+            self.assertIn("[claude] BLOCKED (blocking=0, findings_total=0) — blocked with no structured findings", txt_blk)
+            self.assertIn("[codex] PASS (blocking=0, findings_total=0)", txt_blk)
             self.assertEqual(replay._match_cross_vendor([{"file": "a.py", "line": 10, "severity": "P1", "title": "A"}, {"file": "a.py", "line": 20, "severity": "P1", "title": "B"}], [{"file": "a.py", "line": 15, "severity": "P1", "title": "C"}, {"file": "a.py", "line": 5, "severity": "P1", "title": "D"}]), (2, 0, 0))
 
     def test_per_commit_git_extraction_failure_is_isolated_to_that_commit(self) -> None:
