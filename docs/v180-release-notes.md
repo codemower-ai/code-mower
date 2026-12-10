@@ -69,15 +69,17 @@ repositories with `code-mower upgrade`:
 uv tool install --python 3.12 --reinstall --refresh-package code-mower \
   code-mower==1.8.0
 code-mower --version
-code-mower upgrade --dry-run
+code-mower upgrade --pin v1.8.0 --dry-run
 code-mower doctor --adoption --repo OWNER/REPO --concise
 ```
 
-Review `code-mower upgrade --dry-run` before applying generated workflow
-updates so repository-specific permissions, App-token bindings, wrappers, and
-docs remain intact. Auto-merge remains off until the repository owner adds the
-configured label to a PR. Optional extras (`[acp]`, `[github-app]`,
-`[coworker]`) remain opt-in and outside the base dependency set.
+Review `code-mower upgrade --pin v1.8.0 --dry-run` and retain `--pin v1.8.0`
+when applying (`code-mower upgrade --pin v1.8.0`) so repositories pinned to an
+earlier release advance to `v1.8.0` while repository-specific permissions,
+App-token bindings, wrappers, and docs remain intact. Auto-merge remains off
+until the repository owner adds the configured label to a PR. Optional extras
+(`[acp]`, `[github-app]`, `[coworker]`) remain opt-in and outside the base
+dependency set.
 
 ## Qualification boundary
 
