@@ -229,31 +229,45 @@ class ExecutionSandboxTests(unittest.TestCase):
             self.assertFalse(nt_report.healthy or nt_report.readonly_permissions_ok)
             self.assertTrue(any("unsupported on this platform" in issue for issue in nt_report.issues), nt_report.issues)
 
-            # Copied (non-symlink) bin/python + pyvenv.cfg pointing to a user-owned base Python fails closed
+            # Copied (non-symlink) bin/python + pyvenv.cfg base Python dir & stdlib verification
             copied_venv = base / "copied-venv"
             (copied_venv / "bin").mkdir(parents=True)
             (copied_py := copied_venv / "bin" / "python").write_text(f"#!{sys.executable}\n", encoding="utf-8")
             os.chmod(copied_py, 0o555)
-            (base_py_home := base / "homebrew-bin").mkdir()
-            (copied_venv / "pyvenv.cfg").write_text(f"home = {base_py_home}\n", encoding="utf-8")
+            base_py_root = base / "base-py"
+            (base_py_home := base_py_root / "bin").mkdir(parents=True)
+            (base_py_stdlib := base_py_root / "lib" / "python3.12").mkdir(parents=True)
+            (base_site_py := base_py_stdlib / "site.py").write_text("# stdlib\n", encoding="utf-8")
+            (copied_venv / "pyvenv.cfg").write_text(f"home = {base_py_home}\nbase-prefix = {base_py_root}\n", encoding="utf-8")
             orig_fake = _mock_stat_result(copied_venv, uid=0)
 
-            def _stat_with_base(uid_for_base: int):
+            def _stat_with_base(home_uid: int = 0, site_mode: int = 0o644, site_uid: int = 0):
                 def _fn(path: Path, *, follow: bool = False):
-                    if path == base_py_home:
-                        st = os.lstat(path)
-                        return os.stat_result((stat.S_IFDIR | 0o755, st.st_ino, st.st_dev, st.st_nlink, uid_for_base, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
-                    return orig_fake(path, follow=follow)
+                    if (st := orig_fake(path, follow=follow)) is None:
+                        return None
+                    if path == base_site_py:
+                        return os.stat_result((stat.S_IFREG | site_mode, st.st_ino, st.st_dev, st.st_nlink, site_uid, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+                    if path == base_py_home or path.is_relative_to(base_py_root):
+                        uid_val = home_uid if path == base_py_home else 0
+                        mode_val = (stat.S_IFDIR | 0o755) if stat.S_ISDIR(st.st_mode) else (stat.S_IFREG | 0o644)
+                        return os.stat_result((mode_val, st.st_ino, st.st_dev, st.st_nlink, uid_val, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+                    return st
                 return _fn
 
-            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base(1000)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as copied_mock:
-                copied_report = verify_readonly_sandbox(copied_venv)
-            copied_mock.assert_not_called()
-            self.assertFalse(copied_report.healthy or copied_report.readonly_permissions_ok)
-            self.assertTrue(any("base python home owned by current user" in issue for issue in copied_report.issues), copied_report.issues)
+            for sub_label, stat_fn, expected_issue in (
+                ("user-owned pyvenv home", _stat_with_base(home_uid=1000), "base python home owned by current user"),
+                ("group-writable stdlib file", _stat_with_base(site_mode=0o664), "writable base python stdlib"),
+                ("user-owned stdlib file", _stat_with_base(site_mode=0o644, site_uid=1000), "base python stdlib owned by current user"),
+            ):
+                with self.subTest(case=sub_label):
+                    with mock.patch.object(execution_sandbox, "_stat_result", stat_fn), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as copied_mock:
+                        copied_report = verify_readonly_sandbox(copied_venv)
+                    copied_mock.assert_not_called()
+                    self.assertFalse(copied_report.healthy or copied_report.readonly_permissions_ok)
+                    self.assertTrue(any(expected_issue in issue for issue in copied_report.issues), copied_report.issues)
 
             ok_probe = subprocess.CompletedProcess(["python"], 0, stdout=json.dumps({"version": [3, 12, 10], "pytest": True, "unittest": True}), stderr="")
-            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base(0)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
+            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base()), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
                 copied_ok = verify_readonly_sandbox(copied_venv)
             self.assertTrue(copied_ok.healthy and copied_ok.readonly_permissions_ok, copied_ok.issues)
 
