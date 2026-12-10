@@ -1617,6 +1617,40 @@ class UpgradeTests(unittest.TestCase):
             self.assertNotIn("team-a", rm_path.read_text(encoding="utf-8"))
             self.assertIn("`lanes/claude.md`", rm_path.read_text(encoding="utf-8"))
 
+            # Removing an unmodified builder row still reconciles cleanly, whereas customizing
+            # a removed builder lane's display name or builder label preserves docs/lanes/README.md
+            # (`preserved_custom`) by default and updates it when `replace_docs=True`.
+            two_rm_text = rm_path.read_text(encoding="utf-8")
+            rm_path.write_text("<!-- custom-prose-remove -->\n" + two_rm_text, encoding="utf-8")
+            unmod_rem_r, unmod_rem_c = upgrade.run_upgrade(
+                repo=rm_repo, profile="recommended", builders="codex", replace_wrappers=True, no_actionlint=True,
+            )
+            self.assertEqual(
+                (unmod_rem_c, next(f["status"] for f in unmod_rem_r["files"] if f["path"] == "docs/lanes/README.md")),
+                (0, "update"),
+            )
+            self.assertIn("<!-- custom-prose-remove -->", rm_path.read_text(encoding="utf-8"))
+            self.assertNotIn("claude", rm_path.read_text(encoding="utf-8").lower())
+
+            for rm_cust_label, rm_cust_text in (
+                ("removed-display-name", two_rm_text.replace("| Claude |", "| Claude Custom |", 1)),
+                ("removed-builder-label", two_rm_text.replace("`builder:claude`", "`builder:claude-team`", 1)),
+            ):
+                self.assertNotEqual(rm_cust_text, two_rm_text, msg=rm_cust_label)
+                rm_path.write_text(rm_cust_text, encoding="utf-8")
+                rem_r, rem_c = upgrade.run_upgrade(
+                    repo=rm_repo, profile="recommended", builders="codex", replace_wrappers=True, no_actionlint=True,
+                )
+                self.assertEqual(rem_c, 0, msg=rm_cust_label)
+                rem_by_path = {f["path"]: f["status"] for f in rem_r["files"]}
+                self.assertEqual(rem_by_path["docs/lanes/README.md"], "preserved_custom", msg=rm_cust_label)
+                self.assertEqual(rm_path.read_text(encoding="utf-8"), rm_cust_text, msg=rm_cust_label)
+            rem_rep_r, rem_rep_c = upgrade.run_upgrade(
+                repo=rm_repo, profile="recommended", builders="codex", replace_wrappers=True, replace_docs=True, no_actionlint=True,
+            )
+            self.assertEqual((rem_rep_c, next(f["status"] for f in rem_rep_r["files"] if f["path"] == "docs/lanes/README.md")), (0, "update"))
+            self.assertNotIn("claude", rm_path.read_text(encoding="utf-8").lower())
+
             # Customized tools/lanes/run_mac_lane.sh inconsistent with newly added --builders fails closed.
             mac_sh = prec_repo / "tools/lanes/run_mac_lane.sh"
             mac_sh.write_text(mac_sh.read_text(encoding="utf-8") + "\n# local mac runner tweak\n", encoding="utf-8")

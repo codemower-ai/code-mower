@@ -3202,6 +3202,8 @@ def _reconcile_lane_readme_table(
     effective_builders: Sequence[str],
     init_mod: Any,
     rel_path: str,
+    *,
+    canonical_rows_for_lanes: Callable[[tuple[str, ...]], dict[str, str]] | None = None,
 ) -> tuple[str, bool]:
     existing_lf = existing.replace("\r\n", "\n")
     rendered_lf = rendered.replace("\r\n", "\n")
@@ -3234,6 +3236,8 @@ def _reconcile_lane_readme_table(
                 gen_row_by_lane[init_mod._canonical_builder_lane(m.group(2))] = row
             except cm_config.ConfigError:
                 pass
+    removed_lanes = tuple(dict.fromkeys(lane for lane in existing_builders if lane not in gen_row_by_lane))
+    removed_row_by_lane = canonical_rows_for_lanes(removed_lanes) if (removed_lanes and canonical_rows_for_lanes is not None) else {}
     for row in ex_table_rows[2:]:
         m = LANE_README_ROW_RE.match(row)
         if not m or row.count("|") != expected_pipes:
@@ -3242,13 +3246,9 @@ def _reconcile_lane_readme_table(
             lane = init_mod._canonical_builder_lane(m.group(2))
         except cm_config.ConfigError:
             return existing, False
-        if lane in gen_row_by_lane:
-            if row != gen_row_by_lane[lane]:
-                return existing, False
-        else:
-            cells = [c.strip() for c in row.strip("|").split("|")]
-            if len(cells) != 5 or cells[4] not in {"Mac runner", f"`@{lane}` dispatch comment", f"@{lane} dispatch comment"}:
-                return existing, False
+        expected_row = gen_row_by_lane.get(lane) or removed_row_by_lane.get(lane)
+        if expected_row is None or row != expected_row:
+            return existing, False
     gen_table = list(gen_lines[gen_s:gen_e])
     if gen_table and not gen_table[-1].endswith("\n") and ex_e < len(ex_lines):
         gen_table[-1] += "\n"
@@ -3789,12 +3789,40 @@ def run_upgrade(
         elif existing.replace("\r\n", "\n") != rendered and _is_lane_doc_path(rel_path) and not replace_docs:
             reconciled_readme = False
             if rel_path == getattr(init_mod, "LANE_STANDING_README_PATH", "docs/lanes/README.md"):
+                def _canonical_rows_for_lanes(lanes: tuple[str, ...]) -> dict[str, str]:
+                    out_rows: dict[str, str] = {}
+                    try:
+                        ref_plan = init_mod.render_init_plan(
+                            loaded_cfg,
+                            profile_id=profile_id,
+                            config_path=portable_config_path,
+                            package_command="code-mower",
+                            builders=lanes,
+                            repo_root=repo_root,
+                            source_kind="explicit_repository_config",
+                        )
+                    except cm_config.ConfigError:
+                        return out_rows
+                    readme_key = getattr(init_mod, "LANE_STANDING_README_PATH", "docs/lanes/README.md")
+                    for gen_e in ref_plan.data.get("generated_files") or ():
+                        if str(gen_e.get("path")) == readme_key:
+                            for r_ln in str(gen_e.get("builder_lane_rows") or "").splitlines():
+                                r_str = r_ln.strip()
+                                if rm := LANE_README_ROW_RE.match(r_str):
+                                    try:
+                                        out_rows[init_mod._canonical_builder_lane(rm.group(2))] = r_str
+                                    except cm_config.ConfigError:
+                                        pass
+                            break
+                    return out_rows
+
                 spliced_readme, reconciled_readme = _reconcile_lane_readme_table(
                     existing,
                     rendered,
                     builder_lanes,
                     init_mod,
                     rel_path,
+                    canonical_rows_for_lanes=_canonical_rows_for_lanes,
                 )
             if reconciled_readme:
                 cur_mode = stat.S_IMODE(target.stat().st_mode)
