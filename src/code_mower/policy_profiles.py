@@ -307,7 +307,12 @@ def resolve_live_audit_profile(
 ) -> PathProfileResolution | None:
     if policy_profile is None and not path_profile_rules:
         return None
-    return resolve_effective_profile_for_paths(changed_paths, default_profile=policy_profile or "regulated", path_profiles=path_profile_rules or ())
+    effective_rules = dict(DEFAULT_CRITICAL_REGULATED_PATH_PROFILES)
+    critical_cf = {pat.casefold() for pat in DEFAULT_CRITICAL_REGULATED_PATH_PROFILES}
+    if path_profile_rules:
+        for pat, prof in parse_path_profile_rules(path_profile_rules).items():
+            effective_rules[pat] = "regulated" if pat.casefold() in critical_cf else prof
+    return resolve_effective_profile_for_paths(changed_paths, default_profile=policy_profile or "regulated", path_profiles=effective_rules)
 
 
 def delta_context_env_default(environ: Mapping[str, str] | None = None) -> bool:

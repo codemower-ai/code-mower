@@ -201,6 +201,65 @@ class LiveDeltaPolicyTests(unittest.TestCase):
                 assert resolved is not None
                 self.assertEqual(resolved.profile.name, "regulated")
 
+    def test_live_audit_auto_applies_default_critical_regulated_paths(self) -> None:
+        self.assertIsNone(policy_profiles.resolve_live_audit_profile(None, None, ["auth/jwt.py"]))
+        for paths, rules, expected in (
+            (["src/app.py"], None, ("solo", False)),
+            ([".github/workflows/ci.yml"], None, ("regulated", False)),
+            (["auth/jwt.py"], None, ("regulated", False)),
+            (["auth/jwt.py"], {"auth/": "solo"}, ("regulated", False)),
+            (["auth/jwt.py"], {"AUTH/": "solo"}, ("regulated", False)),
+            ([], None, ("regulated", True)),
+            (None, None, ("regulated", True)),
+        ):
+            res = policy_profiles.resolve_live_audit_profile("solo", rules, paths)
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual((res.profile.name, res.failed_closed), expected, msg=repr((paths, rules)))
+
+        # End-to-end live runners auto-upgrade solo -> regulated on critical paths with no explicit rules.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base_sha = pinned_repo(repo)
+            pr_meta = complete_pr(number=8, head=base_sha, base_sha=base_sha)
+            for changed_files, file_path, expected in (
+                (("src/app.py",), "src/app.py", ("PASS", "solo")),
+                ((".github/workflows/ci.yml",), ".github/workflows/ci.yml", ("BLOCKED", "regulated")),
+            ):
+                p2_cl = claude_audit_pr.parse_structured_claude_verdict(
+                    _verdict_payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, verdict="blocked", severity="P2", file_path=file_path)
+                )
+                diff_ctx = claude_audit_pr.DiffContext("1 file", "+hi\n", changed_files, False, 1000, 1000, 4, 4, fetched_base_ref=base_sha)
+                cfg_cl = claude_audit_pr.ClaudeAuditConfig("tok", {"owner/repo": repo}, dry_run=True, include_plan_context=False, include_decision_context=False, policy_profile="solo")
+                with (
+                    mock.patch.object(claude_audit_pr, "fetch_pull_request", return_value=pr_meta),
+                    mock.patch.object(claude_audit_pr, "fetch_issue_comments", return_value=[]),
+                    mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx),
+                    mock.patch.object(claude_audit_pr, "run_claude_audit", return_value=(p2_cl, "{}", "")),
+                ):
+                    res_cl = claude_audit_pr.audit_pr(cfg_cl, "owner/repo", 8)
+                self.assertEqual((res_cl.verdict, res_cl.parsed.policy_profile if res_cl.parsed else None), expected)
+
+                p2_cx = codex_audit_pr.parse_structured_codex_verdict(
+                    _verdict_payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, verdict="blocked", severity="P2", file_path=file_path)
+                )
+                diag = codex_audit_pr.ReviewContextDiagnostics(base_sha, base_sha, 1, 10, changed_files=changed_files)
+                cfg_cx = codex_audit_pr.AuditConfig("tok", {"owner/repo": repo}, dry_run=True, disable_venv=True, include_plan_context=False, include_decision_context=False, policy_profile="solo")
+                with (
+                    mock.patch.object(codex_audit_pr, "fetch_pull_request", return_value=pr_meta),
+                    mock.patch.object(codex_audit_pr, "fetch_issue_comments", return_value=[]),
+                    mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="codex-test"),
+                    mock.patch.object(codex_audit_pr, "_fetch_pr_head"),
+                    mock.patch.object(codex_audit_pr, "_fetch_base_ref", return_value=base_sha),
+                    mock.patch.object(codex_audit_pr, "_build_review_context_diagnostics", return_value=diag),
+                    mock.patch.object(codex_audit_pr, "_create_temp_worktree", return_value=repo),
+                    mock.patch.object(codex_audit_pr, "_remove_worktree"),
+                    mock.patch.object(codex_audit_pr, "run_codex_review", return_value=("review prose", "")),
+                    mock.patch.object(codex_audit_pr, "run_codex_verdict_structuring", return_value=(p2_cx, "{}", "")),
+                ):
+                    res_cx = codex_audit_pr.audit_pr(cfg_cx, "owner/repo", 8)
+                self.assertEqual((res_cx.verdict, res_cx.parsed.policy_profile if res_cx.parsed else None), expected)
+
 
 if __name__ == "__main__":
     unittest.main()
