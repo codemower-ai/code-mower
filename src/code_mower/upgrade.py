@@ -92,7 +92,7 @@ KNOWN_TOKEN_PREFIX_RE = re.compile(r"\b(?:github_pat|gh[pousr])_[A-Za-z0-9_]+\b"
 EXTRA_WORKFLOW_STANDALONE_KEY_RE = re.compile(r"^(?:CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)$")
 HANDLED_STANDALONE_ENV_KEYS = frozenset({STANDALONE_REPO_URL_KEY, STANDALONE_REF_KEY, "CODE_MOWER_STANDALONE_SOURCE_DIR"})
 WORKFLOW_SHELL_STANDALONE_ASSIGN_RE = re.compile(
-    r"""(?:^|[;&|]\s*|\brun:\s*|\bexport[ \t]+|\benv[ \t]+)(CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)=([^\s#;|&]+|"[^"\n]*"|'[^'\n]*')"""
+    r"""(?:^|[;&|]\s*|\brun:\s*|\bexport[ \t]+|\benv[ \t]+)(CODE_MOWER_STANDALONE_[A-Z0-9_]+|CODE_MOWER_BOOTSTRAP_PYTHON)=(?!=)("[^"\n]*"|'[^'\n]*'|[^\s#;|&]*)"""
 )
 WORKING_DIR_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"working-directory"|'working-directory'|working-directory)\s*:\s*(.+)$""")
 FLOW_WORKING_DIR_RE = re.compile(r"""\{[^}\n]*(?:["']?working-directory["']?)\s*:""")
@@ -331,8 +331,7 @@ def _extract_workflow_shell_standalone_assignments(text: str) -> dict[str, set[s
         for m in WORKFLOW_SHELL_STANDALONE_ASSIGN_RE.finditer(cleaned):
             k = m.group(1)
             raw_v = m.group(2).strip()
-            if raw_v:
-                found.setdefault(k, set()).add(raw_v)
+            found.setdefault(k, set()).add(raw_v)
     return found
 
 
@@ -365,10 +364,9 @@ def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
                     if k in HANDLED_STANDALONE_ENV_KEYS or not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
                         continue
                     v = "" if raw_v is None else str(raw_v).strip()
-                    if v:
-                        found.setdefault(k, set()).add(v)
+                    found.setdefault(k, set()).add(v)
         return found
-    entry_re = re.compile(r"""^\s+(?:"([^"]+)"|'([^']+)'|([A-Z_][A-Z0-9_]*))\s*:\s*(.+)$""")
+    entry_re = re.compile(r"""^\s+(?:"([^"]+)"|'([^']+)'|([A-Z_][A-Z0-9_]*))\s*:\s*(.*)$""")
     in_env, env_ind = False, -1
     for line in text.splitlines():
         stripped = line.strip()
@@ -384,9 +382,9 @@ def _extract_workflow_standalone_env_map(text: str) -> dict[str, set[str]]:
             k = m.group(1) or m.group(2) or m.group(3)
             if k in HANDLED_STANDALONE_ENV_KEYS or not EXTRA_WORKFLOW_STANDALONE_KEY_RE.fullmatch(k):
                 continue
-            v = _unquote_yaml_value(m.group(4)).strip()
-            if v:
-                found.setdefault(k, set()).add(v)
+            raw_val = _strip_yaml_comment(m.group(4)).strip()
+            v = "" if raw_val in ("", "~", "null", "Null", "NULL") else _unquote_yaml_value(raw_val).strip()
+            found.setdefault(k, set()).add(v)
     return found
 
 
@@ -2067,6 +2065,14 @@ def _merge_summary_lines(
     return "\n".join([*gen_list, *extra]) + "\n", bool(extra)
 
 
+def _count_diff_lines(existing: str, rendered: str) -> tuple[int, int]:
+    if existing == rendered:
+        return 0, 0
+    diff_lines = list(difflib.unified_diff(existing.splitlines(True), rendered.splitlines(True), lineterm="\n", n=0))
+    body = diff_lines[2:]
+    return sum(ln.startswith("+") for ln in body), sum(ln.startswith("-") for ln in body)
+
+
 def run_upgrade(
     *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
     builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
@@ -2267,8 +2273,8 @@ def run_upgrade(
                 status, added, removed = "unchanged", 0, 0
                 counts["unchanged"] += 1
             else:
-                diff = [] if existing == rendered else [ln for ln in difflib.unified_diff(existing.splitlines(True), rendered.splitlines(True), lineterm="\n", n=0) if not ln.startswith(("+++", "---", "@@"))]
-                status, added, removed = "update", sum(ln.startswith("+") for ln in diff), sum(ln.startswith("-") for ln in diff)
+                added, removed = _count_diff_lines(existing, rendered)
+                status = "update"
                 counts["updated"] += 1
                 writes.append((rel_path, rendered, _effective_update_mode(cur_mode, target_mode)))
         planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed, **file_extra})
@@ -2316,8 +2322,8 @@ def run_upgrade(
             status, added, removed = "unchanged", 0, 0
             counts["unchanged"] += 1
         else:
-            diff = [] if existing == rendered else [ln for ln in difflib.unified_diff(existing.splitlines(True), rendered.splitlines(True), lineterm="\n", n=0) if not ln.startswith(("+++", "---", "@@"))]
-            status, added, removed = "update", sum(ln.startswith("+") for ln in diff), sum(ln.startswith("-") for ln in diff)
+            added, removed = _count_diff_lines(existing, rendered)
+            status = "update"
             counts["updated"] += 1
             writes.append((rel_path, rendered, _effective_update_mode(cur_mode, target_mode)))
         planned_files.append({"path": rel_path, "status": status, "added_lines": added, "removed_lines": removed})

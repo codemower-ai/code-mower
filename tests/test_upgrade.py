@@ -1003,20 +1003,32 @@ class UpgradeTests(unittest.TestCase):
             wf_a.write_text(wf_a_clean, encoding="utf-8")
 
             # Additional workflow-local standalone settings (CODE_MOWER_STANDALONE_VENV,
-            # CODE_MOWER_BOOTSTRAP_PYTHON, etc.) in managed workflows fail closed both with
+            # CODE_MOWER_BOOTSTRAP_PYTHON, and explicitly empty CODE_MOWER_STANDALONE_PATH: "" /
+            # bare YAML null / shell empty assignment) in managed workflows fail closed both with
             # PyYAML and under pure-stdlib fallback.
-            for extra_key, extra_val in (
-                ("CODE_MOWER_STANDALONE_VENV", "/opt/custom-venv"),
-                ("CODE_MOWER_BOOTSTRAP_PYTHON", "/opt/py312/bin/python3"),
+            for extra_key, extra_yaml in (
+                ("CODE_MOWER_STANDALONE_VENV", '"/opt/custom-venv"'),
+                ("CODE_MOWER_BOOTSTRAP_PYTHON", '"/opt/py312/bin/python3"'),
+                ("CODE_MOWER_STANDALONE_PATH", '""'),
+                ("CODE_MOWER_STANDALONE_PATH", ""),
             ):
-                wf_a_extra = wf_a_clean.replace("jobs:\n", f'env:\n  {extra_key}: "{extra_val}"\njobs:\n', 1)
+                env_line = f"  {extra_key}: {extra_yaml}" if extra_yaml else f"  {extra_key}:"
+                wf_a_extra = wf_a_clean.replace("jobs:\n", f"env:\n{env_line}\njobs:\n", 1)
                 wf_a.write_text(wf_a_extra, encoding="utf-8")
-                with self.assertRaises(upgrade.UpgradeError, msg=extra_key) as ex_sa_ctx:
+                with self.assertRaises(upgrade.UpgradeError, msg=f"{extra_key}:{extra_yaml!r}") as ex_sa_ctx:
                     upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
                 self.assertIn(extra_key, str(ex_sa_ctx.exception))
                 with patch.dict(sys.modules, {"yaml": None}):
-                    with self.assertRaises(upgrade.UpgradeError, msg=f"{extra_key}-noyaml"):
+                    with self.assertRaises(upgrade.UpgradeError, msg=f"{extra_key}:{extra_yaml!r}-noyaml"):
                         upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            for empty_shell in ('export CODE_MOWER_STANDALONE_PATH=""', "export CODE_MOWER_STANDALONE_PATH="):
+                wf_a.write_text(
+                    wf_a_clean.replace("        run: |\n", f"        run: |\n          {empty_shell}\n", 1),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(upgrade.UpgradeError, msg=empty_shell) as ex_sh_ctx:
+                    upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertIn("CODE_MOWER_STANDALONE_PATH", str(ex_sh_ctx.exception))
             wf_a.write_text(wf_a_clean, encoding="utf-8")
 
             # A shell `CODE_MOWER_STANDALONE_REF="<sha>"` inside a managed workflow migrates
@@ -2116,6 +2128,26 @@ class UpgradeTests(unittest.TestCase):
             cwd_by_path = {f["path"]: f["status"] for f in cwd_r["files"]}
             self.assertEqual(cwd_by_path[".github/workflows/code-mower-gate.yml"], "update")
             self.assertEqual(cwd_by_path["tools/audit_labeler_lib.py"], "update")
+
+            # (i) Unified-diff line counts skip only the leading ---/+++ file headers by position,
+            # accurately counting removed `--...` lines and added `++...` lines.
+            self.assertEqual(
+                upgrade._count_diff_lines("keep\n--removed-flag\nold\n", "keep\n++added-marker\nnew\n"),
+                (2, 2),
+            )
+            self.assertEqual(upgrade._count_diff_lines("same\n", "same\n"), (0, 0))
+            diff_repo = _make_repo(root, "diff_counts")
+            diff_gate = diff_repo / ".github/workflows/code-mower-gate.yml"
+            diff_gate.write_text("---\n" + diff_gate.read_text(encoding="utf-8"), encoding="utf-8")
+            diff_smoke = diff_repo / "smoke-tests.sh"
+            diff_smoke.write_text("#!/usr/bin/env bash\n--stale-marker\n", encoding="utf-8")
+            diff_r, diff_c = upgrade.run_upgrade(repo=diff_repo, profile="recommended", dry_run=True, no_actionlint=True)
+            self.assertEqual(diff_c, 0)
+            gate_entry = next(f for f in diff_r["files"] if f["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual((gate_entry["status"], gate_entry["added_lines"], gate_entry["removed_lines"]), ("update", 0, 1))
+            smoke_entry = next(f for f in diff_r["files"] if f["path"] == "smoke-tests.sh")
+            self.assertEqual(smoke_entry["status"], "update")
+            self.assertEqual(smoke_entry["removed_lines"], 1)
 
 
 if __name__ == "__main__":
