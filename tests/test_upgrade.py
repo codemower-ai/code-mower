@@ -180,6 +180,9 @@ class UpgradeTests(unittest.TestCase):
                 "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n"
                 "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n\n", 1,
+            ).replace(
+                "GH_TOKEN: ${{ github.token }}",
+                "GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}", 1,
             ), encoding="utf-8")
 
             r1, c1 = upgrade.run_upgrade(repo=repo, profile="recommended")
@@ -206,13 +209,16 @@ class UpgradeTests(unittest.TestCase):
             # Step injection must never splice into on.pull_request.paths or rewrite unrelated jobs.
             gen_wf = (
                 "name: Shadow\non:\n  pull_request:\n    paths:\n      - \"tools/code_mower\"\n"
-                "jobs:\n  one:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n        env:\n          GH_TOKEN: ${{ github.token }}\n"
-                "  two:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n        env:\n          GH_TOKEN: ${{ github.token }}\n"
+                "jobs:\n  one:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Run one\n        run: echo ok\n        env:\n          GH_TOKEN: ${{ github.token }}\n"
+                "  two:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Run two\n        run: echo ok\n        env:\n          GH_TOKEN: ${{ github.token }}\n"
             )
             ex_wf = gen_wf.replace(
                 "    steps:\n",
                 "    steps:\n      - id: app-token\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n", 1,
+            ).replace(
+                "GH_TOKEN: ${{ github.token }}",
+                "GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}", 1,
             )
             merged, ok = upgrade._preserve_github_app_token_step(ex_wf, gen_wf, ".github/workflows/shadow.yml")
             self.assertTrue(ok)
@@ -257,7 +263,11 @@ class UpgradeTests(unittest.TestCase):
             "          GH_TOKEN: ${{ github.token }}\n"
             "        run: echo two\n"
         )
-        ex_job2 = gen_wf.replace("      - name: Second\n", token_step + "      - name: Second\n", 1)
+        ex_job2 = gen_wf.replace(
+            "      - name: Second\n        env:\n          GH_TOKEN: ${{ github.token }}\n",
+            token_step + "      - name: Second\n        env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n",
+            1,
+        )
         merged, ok = upgrade._preserve_github_app_token_step(ex_job2, gen_wf, ".github/workflows/multi.yml")
         self.assertTrue(ok)
         parsed = yaml.safe_load(merged)
@@ -270,6 +280,58 @@ class UpgradeTests(unittest.TestCase):
         merged_again, ok_again = upgrade._preserve_github_app_token_step(merged, gen_wf, ".github/workflows/multi.yml")
         self.assertTrue(ok_again)
         self.assertEqual(merged_again, merged)
+
+        # Explicit `${{ github.token }}` selection inside an existing App-token job is preserved
+        # verbatim (NEVER silently elevated to `steps.app-token.outputs.token`).
+        ex_job2_explicit_gh = gen_wf.replace("      - name: Second\n", token_step + "      - name: Second\n", 1)
+        merged_egh, ok_egh = upgrade._preserve_github_app_token_step(ex_job2_explicit_gh, gen_wf, ".github/workflows/multi.yml")
+        self.assertTrue(ok_egh)
+        parsed_egh = yaml.safe_load(merged_egh)
+        self.assertEqual(parsed_egh["jobs"]["two"]["steps"][1]["id"], "app-token")
+        self.assertEqual(parsed_egh["jobs"]["two"]["steps"][2]["env"]["GH_TOKEN"], "${{ github.token }}")
+
+        # Auxiliary token bindings (DISPATCH_TOKEN / CODE_MOWER_GATE_AUTOMERGE_TOKEN) are also
+        # preserved verbatim when inserting custom App-token steps into a non-App generated workflow.
+        gen_aux = (
+            "name: Aux\n"
+            "on: push\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - name: Publish\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ github.token }}\n"
+            "          DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n"
+            "          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n"
+            "        run: echo publish\n"
+        )
+        ex_aux = (
+            "name: Aux\n"
+            "on: push\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            + token_step
+            + "      - name: Publish\n"
+            "        env:\n"
+            "          GH_TOKEN: ${{ steps.app-token.outputs.token }}\n"
+            "          DISPATCH_TOKEN: ${{ secrets.ORG_DISPATCH_PAT }}\n"
+            "          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.ORG_AUTOMERGE_PAT }}\n"
+            "        run: echo publish\n"
+        )
+        merged_aux, ok_aux = upgrade._preserve_github_app_token_step(ex_aux, gen_aux, ".github/workflows/aux.yml")
+        self.assertTrue(ok_aux)
+        parsed_aux = yaml.safe_load(merged_aux)
+        aux_env = parsed_aux["jobs"]["deploy"]["steps"][2]["env"]
+        self.assertEqual(aux_env["GH_TOKEN"], "${{ steps.app-token.outputs.token }}")
+        self.assertEqual(aux_env["DISPATCH_TOKEN"], "${{ secrets.ORG_DISPATCH_PAT }}")
+        self.assertEqual(aux_env["CODE_MOWER_GATE_AUTOMERGE_TOKEN"], "${{ secrets.ORG_AUTOMERGE_PAT }}")
+        merged_aux_again, _ = upgrade._preserve_github_app_token_step(merged_aux, gen_aux, ".github/workflows/aux.yml")
+        self.assertEqual(merged_aux_again, merged_aux)
 
         # (b) Custom App token in an unmatched job fails closed rather than relocating credentials.
         ex_unmatched = (
