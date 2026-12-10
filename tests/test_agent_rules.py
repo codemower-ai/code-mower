@@ -753,6 +753,31 @@ class AgentRulesTests(unittest.TestCase):
             )
             with self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=bad_sec_dir, reusable_gate_ref="v1.8.1")
+            # Standalone gate omitting CODE_MOWER_GATE_AUTOMERGE_TOKEN and DISPATCH_TOKEN migrates with no secrets: block
+            no_sec_std_dir = td / "no-secrets-standalone"
+            (no_sec_std_dir / ".github/workflows").mkdir(parents=True)
+            (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(agent_rules.existing_gate_secret_mappings(no_sec_std_dir), {})
+            no_sec_std_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_sec_std_dir, reusable_gate_ref="v1.8.0")
+            no_sec_std_gate = next(e for e in no_sec_std_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertNotIn("secrets:", no_sec_std_gate["rendered_text"])
+            self.assertNotIn("CODE_MOWER_GATE_AUTOMERGE_TOKEN", no_sec_std_gate["rendered_text"])
+            self.assertNotIn("DISPATCH_TOKEN", no_sec_std_gate["rendered_text"])
+            # Custom workflow- or job-level permissions: fail closed on both standalone migration and thin-caller upgrade
+            for bad_perm_yaml in (
+                "name: Gate\npermissions:\n  actions: read\n  contents: write\n  issues: write\n  pull-requests: write\n  statuses: write\njobs:\n  gate:\n    runs-on: ubuntu-latest\n",
+                "name: Gate\npermissions:\n  actions: read\n  contents: read\n  issues: read\n  pull-requests: write\n  statuses: write\njobs:\n  gate:\n    runs-on: ubuntu-latest\n",
+                "name: Gate\npermissions: read-all\njobs:\n  gate:\n    runs-on: ubuntu-latest\n",
+                "name: Gate\njobs:\n  gate:\n    permissions:\n      statuses: write\n    runs-on: ubuntu-latest\n",
+                "name: Gate\npermissions:\n  actions: read\n  contents: read\n  issues: read\n  pull-requests: write\n  statuses: write\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
+                "name: Gate\njobs:\n  gate:\n    permissions:\n      actions: read\n      contents: read\n      issues: write\n      pull-requests: write\n      statuses: write\n      checks: write\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
+            ):
+                (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_perm_yaml, encoding="utf-8")
+                with self.subTest(bad_perm_yaml=bad_perm_yaml[:60]), self.assertRaises(ConfigError):
+                    code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_sec_std_dir, reusable_gate_ref="v1.8.1")
             # Intentionally absent secrets: block stays absent on ref bump
             no_sec_dir = td / "no-secrets-thin"
             (no_sec_dir / ".github/workflows").mkdir(parents=True)

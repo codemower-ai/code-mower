@@ -33,6 +33,13 @@ _STANDARD_APP_TOKEN_PERMISSIONS: dict[str, str] = {
     "permission-pull-requests": "write",
     "permission-statuses": "write",
 }
+_STANDARD_GATE_PERMISSIONS: dict[str, str] = {
+    "actions": "read",
+    "contents": "read",
+    "issues": "write",
+    "pull-requests": "write",
+    "statuses": "write",
+}
 ALLOWED_AUTHOR_INPUT_KEYS: tuple[str, ...] = (
     "claude_audit_bot_authors",
     "codex_audit_bot_authors",
@@ -523,6 +530,22 @@ def render_thin_gate_caller_workflow(
     )
 
 
+def _validate_gate_permissions(
+    parsed: Mapping[str, Any], *, jobs_to_check: Sequence[Mapping[str, Any]]
+) -> None:
+    def _check_perm_map(raw: Any, scope: str) -> None:
+        if not isinstance(raw, Mapping) or {str(k): v for k, v in raw.items()} != _STANDARD_GATE_PERMISSIONS:
+            raise ValueError(
+                f"existing gate workflow has custom {scope} permissions that differ from the standard gate; reconcile manually"
+            )
+
+    if "permissions" in parsed:
+        _check_perm_map(parsed["permissions"], "workflow")
+    for job in jobs_to_check:
+        if "permissions" in job:
+            _check_perm_map(job["permissions"], "job")
+
+
 def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
     """Return reusable-gate caller settings if `workflow_text` delegates to the Code Mower reusable gate."""
     import yaml
@@ -615,6 +638,11 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
         except ValueError:
             invalid_wf_runs = True
         invalid_job_if = "if" in job and not _is_standard_thin_caller_job_if(job.get("if"))
+        invalid_permissions = False
+        try:
+            _validate_gate_permissions(parsed, jobs_to_check=(job,))
+        except ValueError:
+            invalid_permissions = True
         return {
             "reusable_gate_ref": reusable_ref,
             "use_github_app_token": detected_app,
@@ -628,6 +656,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "workflow_run_workflows": detected_wf_runs,
             "invalid_workflow_run_workflows": invalid_wf_runs,
             "invalid_job_if": invalid_job_if,
+            "invalid_permissions": invalid_permissions,
         }
     return None
 
@@ -883,12 +912,11 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
             )
     app_secrets: dict[str, str] = {}
     token_secrets: dict[str, str] = {}
-    saw_token_binding = False
-    active_jobs = 0
+    active_job_list: list[Mapping[str, Any]] = []
     for job in jobs.values():
         if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
             continue
-        active_jobs += 1
+        active_job_list.append(job)
         if not _is_standard_gate_job_if(job.get("if")):
             raise ValueError(
                 "existing standalone gate job uses a custom if: condition that cannot be preserved in a thin caller; reconcile manually"
@@ -949,7 +977,6 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
                     job_env.get("CODE_MOWER_GATE_AUTOMERGE_TOKEN", wf_env.get("CODE_MOWER_GATE_AUTOMERGE_TOKEN")),
                 )
                 if raw_am is not None:
-                    saw_token_binding = True
                     for sec_key, expr in _parse_standalone_automerge_token_expr(raw_am).items():
                         if sec_key in token_secrets and token_secrets[sec_key] != expr:
                             raise ValueError(f"conflicting {sec_key} bindings in standalone gate; reconcile manually")
@@ -959,21 +986,15 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
                     job_env.get("DISPATCH_TOKEN", wf_env.get("DISPATCH_TOKEN")),
                 )
                 if raw_disp is not None:
-                    saw_token_binding = True
                     disp_expr = _extract_standalone_secret_expr(raw_disp, field="DISPATCH_TOKEN")
                     if "DISPATCH_TOKEN" in token_secrets and token_secrets["DISPATCH_TOKEN"] != disp_expr:
                         raise ValueError("conflicting DISPATCH_TOKEN bindings in standalone gate; reconcile manually")
                     token_secrets["DISPATCH_TOKEN"] = disp_expr
-    if jobs and active_jobs == 0:
+    if jobs and not active_job_list:
         raise ValueError("existing standalone gate has all jobs statically disabled; reconcile manually")
-    if not app_secrets and not saw_token_binding:
-        return None
+    _validate_gate_permissions(parsed, jobs_to_check=active_job_list)
     result: dict[str, str] = {}
-    if saw_token_binding:
-        result.update(token_secrets)
-    else:
-        for key in _NON_APP_SECRET_KEYS:
-            result[key] = f"${{{{ secrets.{key} }}}}"
+    result.update(token_secrets)
     result.update(app_secrets)
     return result
 
