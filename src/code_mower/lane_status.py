@@ -648,6 +648,7 @@ def _remote(
     from .builder_lineage import Target, ContractError, admit, lineage_control_comments
     from . import config as policy_config
     budget = 64  # Global history requests, including terminal probes; every listed PR stays visible.
+    commit_budget = 64  # Separate bounded commit-history budget so trailer checks do not starve comment history.
     for pr, raw_pr in zip(prs, (item for item in raw_prs if isinstance(item, Mapping)), strict=True):
         if lineage_config is None:
             pr["lineage"] = {
@@ -708,10 +709,10 @@ def _remote(
 
             if identity.enabled:
                 def commit_page(number, size, target=target):
-                    nonlocal budget
-                    if budget <= 0:
-                        raise ContractError("Global lineage retrieval budget exhausted")
-                    budget -= 1
+                    nonlocal commit_budget
+                    if commit_budget <= 0:
+                        raise ContractError("Global lineage commit retrieval budget exhausted")
+                    commit_budget -= 1
                     return gh_json_runner(["api", f"repos/{target.repo}/pulls/{target.pr_number}/commits?per_page={size}&page={number}"])
                 commit_messages = lineage_commit_messages(commit_page, expected_head_sha=target.head_sha)
             else:

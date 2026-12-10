@@ -2364,3 +2364,82 @@ class ListenerInventoryAvailabilityTests(TestCase):
         self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
         self.assertEqual(pr["lineage"]["next_action"], "restore readable lineage metadata and rerun status")
         self.assertEqual(pr["next_action"], "restore readable lineage metadata and rerun status")
+
+    def test_commit_retrieval_uses_separate_bounded_budget_from_comment_history(self) -> None:
+        # 32 single-page PRs consume all 64 comment-history requests (2 stable
+        # reads each) plus 32 commit-history requests; a separate commit budget
+        # prevents commit lookups from starving comment retrieval at PR #22.
+        prs_32 = [
+            {
+                "number": idx,
+                "title": f"PR #{idx}",
+                "url": f"https://github.com/owner/repo/pull/{idx}",
+                "headRefName": f"iter/work-{idx}",
+                "headRefOid": f"{idx:040x}",
+                "author": {"login": "developer"},
+                "isDraft": False,
+                "mergeStateStatus": "CLEAN",
+                "updatedAt": NOW.isoformat().replace("+00:00", "Z"),
+                "labels": [],
+                "statusCheckRollup": [],
+            }
+            for idx in range(1, 33)
+        ]
+
+        def gh_json_32(args: list[str]) -> object:
+            if args[:2] == ["pr", "list"]:
+                return prs_32
+            if args[:2] == ["run", "list"]:
+                return []
+            if args[0] == "api" and "/comments?" in args[1]:
+                return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                pr_num = int(args[1].split("/pulls/")[1].split("/")[0])
+                return [{"sha": f"{pr_num:040x}", "commit": {"message": "Work\n\nCODE_MOWER_BUILDER:claude"}}]
+            raise lane_status.LaneStatusUnavailable("unexpected gh call")
+
+        report = lane_status.collect_status(
+            lineage_config=policy(),
+            repo="owner/repo",
+            gh_json_runner=gh_json_32,
+            command_runner=lambda _args: _completed(""),
+            now=NOW,
+        )
+        self.assertEqual(len(report["remote"]["pull_requests"]), 32)
+        for pr in report["remote"]["pull_requests"]:
+            self.assertEqual(pr["lineage"]["status"], "ready")
+            self.assertEqual(pr["lineage"]["contributors"], ["claude"])
+
+        # Exceeding commit_budget (25 PRs * 3 commit pages = 75 > 64, while
+        # comment history uses only 25 * 2 = 50 <= 64) still fails closed.
+        prs_25 = prs_32[:25]
+
+        def gh_json_overflow(args: list[str]) -> object:
+            if args[:2] == ["pr", "list"]:
+                return prs_25
+            if args[:2] == ["run", "list"]:
+                return []
+            if args[0] == "api" and "/comments?" in args[1]:
+                return []
+            if args[0] == "api" and "/commits?" in args[1]:
+                pr_num = int(args[1].split("/pulls/")[1].split("/")[0])
+                page = int(args[1].rsplit("page=", 1)[1])
+                if page in (1, 2):
+                    base = page * 1000
+                    return [{"sha": f"{base + i:040x}", "commit": {"message": "c"}} for i in range(100)]
+                return [{"sha": f"{pr_num:040x}", "commit": {"message": "Work\n\nCODE_MOWER_BUILDER:claude"}}]
+            raise lane_status.LaneStatusUnavailable("unexpected gh call")
+
+        overflow_report = lane_status.collect_status(
+            lineage_config=policy(),
+            repo="owner/repo",
+            gh_json_runner=gh_json_overflow,
+            command_runner=lambda _args: _completed(""),
+            now=NOW,
+        )
+        statuses = [pr["lineage"]["status"] for pr in overflow_report["remote"]["pull_requests"]]
+        self.assertEqual(statuses[:21], ["ready"] * 21)
+        self.assertEqual(statuses[21:], ["unknown"] * 4)
+        for pr in overflow_report["remote"]["pull_requests"][21:]:
+            self.assertEqual(pr["lineage"]["reason"], "lineage_unreadable")
+            self.assertEqual(pr["next_action"], "owner action required")
