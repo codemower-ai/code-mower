@@ -2384,6 +2384,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/upgrade.py",
+      "target": "src/code_mower/upgrade.py"
+    },
+    {
+      "kind": "core",
       "source": "tools/code_mower_versioning.py",
       "target": "src/code_mower/versioning.py"
     },

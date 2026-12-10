@@ -396,6 +396,7 @@ PACKAGE_FILES = (
         "core",
     ),
     ("src/code_mower/init.py", "src/code_mower/init.py", "core"),
+    ("src/code_mower/upgrade.py", "src/code_mower/upgrade.py", "core"),
     ("src/code_mower/code_mower_merge.py", "src/code_mower/code_mower_merge.py", "core"),
     ("src/code_mower/migration.py", "src/code_mower/migration.py", "core"),
     ("src/code_mower/migration_install.py", "src/code_mower/migration_install.py", "core"),
