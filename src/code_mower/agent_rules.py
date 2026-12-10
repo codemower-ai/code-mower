@@ -704,11 +704,18 @@ def _validate_gate_permissions(
                 f"existing gate workflow has custom {scope} permissions that differ from the standard gate; reconcile manually"
             )
 
+    has_explicit = False
     if "permissions" in parsed:
         _check_perm_map(parsed["permissions"], "workflow")
+        has_explicit = True
     for job in jobs_to_check:
         if "permissions" in job:
             _check_perm_map(job["permissions"], "job")
+            has_explicit = True
+    if not has_explicit:
+        raise ValueError(
+            "existing gate workflow omits explicit permissions: mapping; reconcile manually"
+        )
 
 
 def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:

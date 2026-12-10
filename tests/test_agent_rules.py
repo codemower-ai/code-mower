@@ -531,10 +531,18 @@ class AgentRulesTests(unittest.TestCase):
                 if s.get("name") == "Publish Code Mower gate status"
             )
             std_gate_run_json = json.dumps(std_gate_run)
+            std_perms = (
+                "permissions:\n"
+                "  actions: read\n"
+                "  contents: read\n"
+                "  issues: write\n"
+                "  pull-requests: write\n"
+                "  statuses: write\n"
+            )
             no_am_standalone = td / "no-am-standalone"
             (no_am_standalone / ".github/workflows").mkdir(parents=True)
             (no_am_standalone / ".github/workflows/code-mower-gate.yml").write_text(
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
+                f'name: Code Mower gate\n{std_perms}env:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n',
                 encoding="utf-8",
             )
             mig_no_am = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_am_standalone, reusable_gate_ref="v1.8.0")
@@ -552,17 +560,17 @@ class AgentRulesTests(unittest.TestCase):
             for case_name, wf_yaml, expected_am in (
                 (
                     "job_disables",
-                    'name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n',
+                    f'name: Gate\n{std_perms}env:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n',
                     False,
                 ),
                 (
                     "step_disables",
-                    f'name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Eval\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n        run: {std_gate_run_json}\n',
+                    f'name: Gate\n{std_perms}env:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Eval\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n        run: {std_gate_run_json}\n',
                     False,
                 ),
                 (
                     "job_enables_over_wf_false",
-                    'name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n',
+                    f'name: Gate\n{std_perms}env:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n',
                     True,
                 ),
             ):
@@ -633,7 +641,7 @@ class AgentRulesTests(unittest.TestCase):
                 with self.subTest(dyn_am=dyn_am), self.assertRaises(ConfigError):
                     code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=str_expr_dir, reusable_gate_ref="v1.8.0")
             (str_expr_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                "name: Code Mower gate\n"
+                f"name: Code Mower gate\n{std_perms}"
                 "env:\n"
                 "  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ 'true' }}\n"
                 "jobs:\n"
@@ -658,7 +666,7 @@ class AgentRulesTests(unittest.TestCase):
             cond_app_dir = td / "standalone-cond-app"
             (cond_app_dir / ".github/workflows").mkdir(parents=True)
             (cond_app_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                "name: Code Mower gate\n"
+                f"name: Code Mower gate\n{std_perms}"
                 "env:\n"
                 "  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ true }}\n"
                 "jobs:\n"
@@ -731,7 +739,7 @@ class AgentRulesTests(unittest.TestCase):
             truthy_dir = td / "standalone-truthy-app"
             (truthy_dir / ".github/workflows").mkdir(parents=True)
             (truthy_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                "name: Gate\n"
+                f"name: Gate\n{std_perms}"
                 "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Mint\n        if: ${{ 'false' }}\n"
                 "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
@@ -797,7 +805,7 @@ class AgentRulesTests(unittest.TestCase):
             no_sec_std_dir = td / "no-secrets-standalone"
             (no_sec_std_dir / ".github/workflows").mkdir(parents=True)
             (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                f"name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n",
+                f"name: Code Mower gate\n{std_perms}jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n",
                 encoding="utf-8",
             )
             self.assertEqual(agent_rules.existing_gate_secret_mappings(no_sec_std_dir), {})
@@ -866,8 +874,10 @@ class AgentRulesTests(unittest.TestCase):
                 (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_std_extra, encoding="utf-8")
                 with self.subTest(bad_std_extra=bad_std_extra[:70]), self.assertRaises(ConfigError):
                     code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=no_sec_std_dir, reusable_gate_ref="v1.8.0")
-            # Custom workflow- or job-level permissions: fail closed on both standalone migration and thin-caller upgrade
+            # Custom or omitted workflow- or job-level permissions: fail closed on both standalone migration and thin-caller upgrade
             for bad_perm_yaml in (
+                f"name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n",
+                "name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
                 "name: Gate\npermissions:\n  actions: read\n  contents: write\n  issues: write\n  pull-requests: write\n  statuses: write\njobs:\n  gate:\n    runs-on: ubuntu-latest\n",
                 "name: Gate\npermissions:\n  actions: read\n  contents: read\n  issues: read\n  pull-requests: write\n  statuses: write\njobs:\n  gate:\n    runs-on: ubuntu-latest\n",
                 "name: Gate\npermissions: read-all\njobs:\n  gate:\n    runs-on: ubuntu-latest\n",
@@ -983,7 +993,7 @@ class AgentRulesTests(unittest.TestCase):
             custom_std_dir = td / "custom-standalone-secrets"
             (custom_std_dir / ".github/workflows").mkdir(parents=True)
             (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                f"name: Code Mower gate\n{std_perms}jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Mint App token\n"
                 "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
                 "        with:\n"
@@ -1013,7 +1023,7 @@ class AgentRulesTests(unittest.TestCase):
             extra_lane_dir = td / "extra-lane-authors-standalone"
             (extra_lane_dir / ".github/workflows").mkdir(parents=True)
             (extra_lane_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                f"name: Code Mower gate\n{std_perms}jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Evaluate gate\n        env:\n"
                 "          CLAUDE_AUDIT_BOT_AUTHORS: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}\n"
                 "          CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}\n"
@@ -1029,7 +1039,7 @@ class AgentRulesTests(unittest.TestCase):
             nested_lane_dir = td / "nested-expr-lane-authors-standalone"
             (nested_lane_dir / ".github/workflows").mkdir(parents=True)
             (nested_lane_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                f"name: Code Mower gate\n{std_perms}jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Evaluate gate\n        env:\n"
                 "          CLAUDE_AUDIT_BOT_AUTHORS: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}\n"
                 "          CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}\n"
@@ -1093,7 +1103,7 @@ class AgentRulesTests(unittest.TestCase):
             wf_run_dir = td / "custom-wf-run-standalone"
             (wf_run_dir / ".github/workflows").mkdir(parents=True)
             (wf_run_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                f'name: Code Mower gate\non:\n{std_prt_ic}  workflow_run:\n    workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]\n    types: [completed]\n{std_wd}'
+                f'name: Code Mower gate\non:\n{std_prt_ic}  workflow_run:\n    workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]\n    types: [completed]\n{std_wd}{std_perms}'
                 f"jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n",
                 encoding="utf-8",
             )
@@ -1180,7 +1190,7 @@ class AgentRulesTests(unittest.TestCase):
                 code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=disabled_am_dir, reusable_gate_ref="v1.8.0")
             # Single-job standalone gate with disabled legacy step migrates cleanly without overriding active merge step
             (disabled_am_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n'
+                f'name: Code Mower gate\n{std_perms}env:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n'
                 '  gate:\n    runs-on: ubuntu-latest\n    steps:\n'
                 '      - name: Disabled legacy merge\n        if: false\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n        run: gh pr merge 1 --auto\n'
                 f'      - name: Active merge\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: {std_gate_run_json}\n',
