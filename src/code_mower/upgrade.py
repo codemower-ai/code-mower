@@ -105,6 +105,14 @@ FLOW_STEP_USES_RE = re.compile(r"""\{[^}\n]*(?:["']?uses["']?)\s*:\s*([^,}]+)"""
 JOB_USES_KEY_RE = re.compile(r"""^(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
 STEP_WITH_KEY_RE = re.compile(r"""^(?:-\s+)?(?:"with"|'with'|with)\s*:(.*)$""")
 KNOWN_LANE_WORKFLOW_STEM_RE = re.compile(r"^[a-z0-9][a-z0-9-]*-(?:audit|reviewer)(?:-(?:labeler|bridge))?$")
+CODE_MOWER_WORKFLOW_MARKERS = (
+    "code-mower",
+    "code_mower",
+    "CODE_MOWER_",
+    "audit_labeler_lib",
+    "local_cli_audit",
+    "Code Mower",
+)
 
 
 def _load_yaml_module() -> Any | None:
@@ -1195,7 +1203,7 @@ def _extract_job_struct_stdlib(text: str) -> dict[str, dict[str, str]]:
     lines = text.splitlines()
     _, bounds, _, _, _ = _parse_job_steps(lines)
     key_re = re.compile(r"""^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(.*)$""")
-    skip_keys = {"name", "runs-on", "permissions", "env", "steps", "uses"}
+    skip_keys = {"runs-on", "permissions", "env", "steps", "uses"}
     out: dict[str, dict[str, str]] = {}
     for jid, (js, je) in bounds.items():
         jmap: dict[str, str] = {}
@@ -1218,6 +1226,8 @@ def _extract_job_struct_stdlib(text: str) -> dict[str, dict[str, str]]:
                     if k == "if":
                         raw_lines = [x for x in raw_lines if not re.fullmatch(r"[|>][0-9]*[+-]?", x.strip())]
                         jmap[k] = _normalize_yaml_block_stdlib(raw_lines, collapse_ws=True)
+                    elif k == "name" and len(raw_lines) == 1:
+                        jmap[k] = _unquote_yaml_value(raw_lines[0]).strip()
                     else:
                         jmap[k] = _normalize_yaml_block_stdlib(raw_lines)
                 idx = next_idx
@@ -1231,7 +1241,7 @@ def _extract_step_struct_stdlib(text: str) -> dict[tuple[str, str, int], dict[st
     lines = text.splitlines()
     jobs, _, _, _, _ = _parse_job_steps(lines)
     key_re = re.compile(r"""^(?:-\s+)?(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(.*)$""")
-    skip_keys = {"id", "name", "uses", "with", "run", "env", "working-directory"}
+    skip_keys = {"id", "uses", "with", "run", "env", "working-directory"}
     out: dict[tuple[str, str, int], dict[str, str]] = {}
     for jid, spans in jobs.items():
         occ: dict[str, int] = {}
@@ -1280,6 +1290,8 @@ def _extract_step_struct_stdlib(text: str) -> dict[tuple[str, str, int], dict[st
                             if k == "if":
                                 raw_lines = [x for x in raw_lines if not re.fullmatch(r"[|>][0-9]*[+-]?", x.strip())]
                                 smap[k] = _normalize_yaml_block_stdlib(raw_lines, collapse_ws=True)
+                            elif k == "name" and len(raw_lines) == 1:
+                                smap[k] = _unquote_yaml_value(raw_lines[0]).strip()
                             else:
                                 smap[k] = _normalize_yaml_block_stdlib(raw_lines)
                         idx = next_idx
@@ -1327,7 +1339,7 @@ def _find_workflow_structural_diffs(
                 ex_on["schedule"] = [{**ex_on["schedule"][0], "cron": gen_cron}]
         if ex_on != gen_on:
             diffs.append("on: trigger/schedule")
-        for tk in sorted((set(ex_top) | set(gen_top)) - {"name", "on", "permissions", "env", "jobs"}):
+        for tk in sorted((set(ex_top) | set(gen_top)) - {"on", "permissions", "env", "jobs"}):
             if _normalize_yaml_obj(ex_top.get(tk)) != _normalize_yaml_obj(gen_top.get(tk)):
                 diffs.append(f"top-level {tk}")
         ex_jobs = ex_top.get("jobs") if isinstance(ex_top.get("jobs"), Mapping) else {}
@@ -1338,7 +1350,7 @@ def _find_workflow_structural_diffs(
             gj = gen_jobs[jid_raw]
             if not isinstance(ej, Mapping) or not isinstance(gj, Mapping):
                 continue
-            for jk in sorted((set(ej) | set(gj)) - {"name", "runs-on", "permissions", "env", "steps", "uses"}):
+            for jk in sorted((set(ej) | set(gj)) - {"runs-on", "permissions", "env", "steps", "uses"}):
                 ev = _normalize_yaml_obj(ej.get(jk))
                 gv = _normalize_yaml_obj(gj.get(jk))
                 if jk == "if":
@@ -1383,7 +1395,7 @@ def _find_workflow_structural_diffs(
                     if gst is None:
                         diffs.append(f"step '{jid}:{sid}' (unmatched)")
                         continue
-                    for stk in sorted((set(est) | set(gst)) - {"id", "name", "uses", "with", "run", "env", "working-directory"}):
+                    for stk in sorted((set(est) | set(gst)) - {"id", "uses", "with", "run", "env", "working-directory"}):
                         ev = _normalize_yaml_obj(est.get(stk))
                         gv = _normalize_yaml_obj(gst.get(stk))
                         if stk == "if":
@@ -1410,8 +1422,10 @@ def _find_workflow_structural_diffs(
                 ex_on_s = ex_on_s.replace(m_ex_c[0], m_gn_c[0], 1)
     if ex_on_s != gen_on_s:
         diffs.append("on: trigger/schedule")
-    for tk in sorted((set(ex_top_s) | set(gen_top_s)) - {"name", "on", "permissions", "env", "jobs"}):
-        if ex_top_s.get(tk) != gen_top_s.get(tk):
+    for tk in sorted((set(ex_top_s) | set(gen_top_s)) - {"on", "permissions", "env", "jobs"}):
+        ev_t = _unquote_yaml_value(ex_top_s.get(tk, "")).strip() if tk in {"name", "run-name"} else ex_top_s.get(tk)
+        gv_t = _unquote_yaml_value(gen_top_s.get(tk, "")).strip() if tk in {"name", "run-name"} else gen_top_s.get(tk)
+        if ev_t != gv_t:
             diffs.append(f"top-level {tk}")
     ex_js = _extract_job_struct_stdlib(existing)
     gen_js = _extract_job_struct_stdlib(rendered)
@@ -3241,6 +3255,13 @@ def _detect_obsolete_managed_workflows(
             stem = str(lane_id).strip().replace("_", "-")
             if stem:
                 known_stems.update({stem, f"{stem}-labeler", f"{stem}-bridge"})
+    def _has_cm_evidence(wf_path: Path) -> bool:
+        try:
+            body = wf_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+        return any(marker in body for marker in CODE_MOWER_WORKFLOW_MARKERS)
+
     planned_wf_paths = {p for p in planned_paths if _is_github_workflow_path(p)}
     planned_wf_stems = {Path(p).stem for p in planned_wf_paths}
     obsolete: list[str] = []
@@ -3250,7 +3271,7 @@ def _detect_obsolete_managed_workflows(
         rel = f".github/workflows/{wf.name}"
         if rel in planned_wf_paths or wf.stem in planned_wf_stems:
             continue
-        if wf.stem in known_stems or KNOWN_LANE_WORKFLOW_STEM_RE.fullmatch(wf.stem):
+        if (wf.stem in known_stems or KNOWN_LANE_WORKFLOW_STEM_RE.fullmatch(wf.stem)) and _has_cm_evidence(wf):
             obsolete.append(rel)
     return obsolete
 
