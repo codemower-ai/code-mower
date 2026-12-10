@@ -116,22 +116,32 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((rep_code, rep_report["summary"]["updated"]), (0, 1))
             self.assertNotIn("# local wrapper customization", wrapper.read_text(encoding="utf-8"))
 
-            # Customized non-executable wrapper fails --check, repairs +x on apply, and preserves custom contents.
+            # Customized non-executable wrapper (including group-only exec 0o654 lacking owner +x)
+            # fails --check, repairs owner +x on apply, and preserves custom contents.
             codex_sh = repo / "tools/run_codex_audit_pr.sh"
             custom_codex_sh = codex_sh.read_text(encoding="utf-8") + "\n# custom codex audit wrapper\n"
             codex_sh.write_text(custom_codex_sh, encoding="utf-8")
-            os.chmod(codex_sh, 0o644)
+            os.chmod(codex_sh, 0o654)
 
             chmod_chk, chmod_chk_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             chk_by_path = {f["path"]: f for f in chmod_chk["files"]}
             self.assertEqual((chmod_chk_code, chk_by_path["tools/run_codex_audit_pr.sh"]["status"], chk_by_path["tools/run_codex_audit_pr.sh"].get("content_preserved")), (1, "chmod", True))
-            self.assertEqual(stat.S_IMODE(codex_sh.stat().st_mode) & 0o111, 0)
+            self.assertEqual(stat.S_IMODE(codex_sh.stat().st_mode) & stat.S_IXUSR, 0)
             self.assertEqual(codex_sh.read_text(encoding="utf-8"), custom_codex_sh)
 
             chmod_apply, chmod_apply_code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             self.assertEqual((chmod_apply_code, chmod_apply["summary"]["updated"]), (0, 1))
-            self.assertNotEqual(stat.S_IMODE(codex_sh.stat().st_mode) & 0o111, 0)
+            self.assertNotEqual(stat.S_IMODE(codex_sh.stat().st_mode) & stat.S_IXUSR, 0)
             self.assertEqual(codex_sh.read_text(encoding="utf-8"), custom_codex_sh)
+
+            # Unmodified managed executable script with mode 0o654 (missing owner +x) is also caught & repaired.
+            claude_sh = repo / "tools/run_claude_audit_pr.sh"
+            os.chmod(claude_sh, 0o654)
+            u_chk, u_chk_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((u_chk_code, u_chk["summary"]["updated"]), (1, 1))
+            u_apply, u_apply_code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((u_apply_code, u_apply["summary"]["updated"]), (0, 1))
+            self.assertNotEqual(stat.S_IMODE(claude_sh.stat().st_mode) & stat.S_IXUSR, 0)
 
             after_chk, after_chk_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             after_by_path = {f["path"]: f["status"] for f in after_chk["files"]}
@@ -448,6 +458,15 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(cli.main(["upgrade", "--repo", str(repo), "--profile", "recommended", "--json", "--no-actionlint"]), 2)
             self.assertNotIn("secret_tok", json_buf.getvalue())
 
+            # Malformed quoting or conflicting duplicate CODE_MOWER_STANDALONE_REF assignments fail closed.
+            for bad_ref_file in (
+                'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git"\nCODE_MOWER_STANDALONE_REF="v1.7.0\n',
+                'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git"\nCODE_MOWER_STANDALONE_REF="v1.7.0"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n',
+            ):
+                pin_file.write_text(bad_ref_file, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError):
+                    upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+
     def test_workflow_permissions_preserved_and_unmatched_or_malformed_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
@@ -743,6 +762,9 @@ class UpgradeTests(unittest.TestCase):
             for bad_pin in ("../bad", "v1.0; rm -rf /", "<pin-a-reviewed-code-mower-commit-or-tag>", "v1.0\n", "a//b", "v1/"):
                 with self.assertRaises(upgrade.UpgradeError, msg=bad_pin):
                     upgrade.run_upgrade(repo=r3, profile="recommended", pin=bad_pin, no_actionlint=True)
+            for empty_builders in ("", "   "):
+                with self.assertRaises(upgrade.UpgradeError, msg=repr(empty_builders)):
+                    upgrade.run_upgrade(repo=r3, profile="recommended", builders=empty_builders, no_actionlint=True)
 
             with patch.object(workflow_actionlint, "run_actionlint_on_workflows", side_effect=workflow_actionlint.WorkflowLintUnavailable("missing")):
                 ar, ac = upgrade.run_upgrade(repo=r3, profile="recommended", check=True)

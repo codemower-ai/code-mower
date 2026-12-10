@@ -155,7 +155,7 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
 def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str | None, init_mod: Any) -> tuple[str, ...]:
     if builders_arg is not None:
         try:
-            return tuple(init_mod._parse_builder_lanes(builders_arg)) if builders_arg.strip() else ()
+            return tuple(init_mod._parse_builder_lanes(builders_arg))
         except cm_config.ConfigError as exc:
             raise UpgradeError(str(exc), config_valid=True) from exc
     owner = cfg.get("owner_surface")
@@ -292,20 +292,39 @@ def _parse_standalone_extra_settings(pin_text: str) -> list[tuple[str, str]]:
     return list(extras.items())
 
 
+def _parse_standalone_pin_ref_strict(pin_text: str) -> str | None:
+    found: str | None = None
+    for line in pin_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, raw_val = stripped.partition("=")
+        if not sep or key.strip() != STANDALONE_REF_KEY:
+            continue
+        val = _parse_env_value(raw_val, STANDALONE_REF_KEY)
+        if not val or cm_migration._is_standalone_pin_placeholder(val):
+            continue
+        validated = _validate_pin_ref(val)
+        if found is not None and found != validated:
+            raise UpgradeError(f"conflicting {STANDALONE_REF_KEY} entries in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}", config_valid=True)
+        found = validated
+    return found
+
+
 def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | None, str | None, list[tuple[str, str]], bool]:
-    existing_url, existing_ref, extra_settings = None, "", []
+    existing_url, existing_ref, extra_settings = None, None, []
     pin_rel = cm_migration.STANDALONE_PIN_RELATIVE_PATH
     pin_path = _validate_managed_path(repo_root, pin_rel)
     if pin_path.is_file():
         pin_text = _read_utf8(pin_path, pin_rel)
         existing_url = _parse_standalone_repo_url(pin_text)
         extra_settings = _parse_standalone_extra_settings(pin_text)
-        existing_ref = cm_migration._parse_standalone_pin_ref(pin_text)
+        existing_ref = _parse_standalone_pin_ref_strict(pin_text)
     has_extra = bool(existing_url or extra_settings)
     if pin_arg is not None:
         return _validate_pin_ref(pin_arg), existing_url, extra_settings, has_extra
-    if existing_ref and not cm_migration._is_standalone_pin_placeholder(existing_ref):
-        return _validate_pin_ref(existing_ref), existing_url, extra_settings, True
+    if existing_ref:
+        return existing_ref, existing_url, extra_settings, True
     wf_dir = repo_root / ".github" / "workflows"
     if not (repo_root / ".github").is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
         for wf in sorted(wf_dir.glob("*.yml")):
@@ -934,7 +953,7 @@ def _atomic_write(repo_root: Path, rel_path: str, text: str, mode: int) -> None:
 def _repair_mode(repo_root: Path, rel_path: str, target_mode: int) -> None:
     target = _validate_managed_path(repo_root, rel_path)
     cur_mode = stat.S_IMODE(target.stat().st_mode)
-    new_mode = (cur_mode | 0o111) if (target_mode & 0o111) else (cur_mode & ~0o111)
+    new_mode = (cur_mode | 0o111) if (target_mode & stat.S_IXUSR) else (cur_mode & ~0o111)
     os.chmod(target, new_mode)
 
 
@@ -1017,7 +1036,7 @@ def run_upgrade(
             if status == "preserved":
                 preserved.add(rel_path)
         elif existing != rendered and _is_wrapper_path(rel_path, entry) and not replace_wrappers:
-            mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & 0o111) != bool(target_mode & 0o111)
+            mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
             preserved.add(rel_path)
             counts["preserved"] += 1
             if mode_drifted:
@@ -1032,7 +1051,7 @@ def run_upgrade(
             counts["preserved"] += 1
             preserved.add(rel_path)
         else:
-            mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & 0o111) != bool(target_mode & 0o111)
+            mode_drifted = bool(stat.S_IMODE(target.stat().st_mode) & stat.S_IXUSR) != bool(target_mode & stat.S_IXUSR)
             if existing == rendered and not mode_drifted:
                 status, added, removed = "unchanged", 0, 0
                 counts["unchanged"] += 1
