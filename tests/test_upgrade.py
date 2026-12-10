@@ -1066,15 +1066,20 @@ class UpgradeTests(unittest.TestCase):
             rec_pin_chk, rec_pin_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((rec_pin_chk_c, rec_pin_chk["summary"]["updated"]), (0, 0))
 
-            # Unquoted numeric YAML scalar (`CODE_MOWER_STANDALONE_REF: 12345`) is preserved
-            # cleanly as `"12345"` instead of silently skipped when parsed by PyYAML.
-            pin_file.unlink()
-            wf_a.write_text(wf_a_clean.replace("jobs:\n", "env:\n  CODE_MOWER_STANDALONE_REF: 12345\njobs:\n", 1), encoding="utf-8")
-            num_r, num_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
-            self.assertEqual((num_c, num_r["pin_ref"]), (0, "12345"))
-            self.assertIn('CODE_MOWER_STANDALONE_REF="12345"', pin_file.read_text(encoding="utf-8"))
-            num_chk, num_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
-            self.assertEqual((num_chk_c, num_chk["summary"]["updated"]), (0, 0))
+            # Unquoted numeric & leading-zero YAML scalars (`CODE_MOWER_STANDALONE_REF: 12345`
+            # and `012345`) are preserved verbatim as `"12345"` / `"012345"` (never octal-coerced
+            # to `"5349"`) via yaml.BaseLoader.
+            for numeric_ref in ("12345", "012345"):
+                pin_file.unlink()
+                wf_a.write_text(
+                    wf_a_clean.replace("jobs:\n", f"env:\n  CODE_MOWER_STANDALONE_REF: {numeric_ref}\njobs:\n", 1),
+                    encoding="utf-8",
+                )
+                num_r, num_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertEqual((num_c, num_r["pin_ref"]), (0, numeric_ref))
+                self.assertIn(f'CODE_MOWER_STANDALONE_REF="{numeric_ref}"', pin_file.read_text(encoding="utf-8"))
+                num_chk, num_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertEqual((num_chk_c, num_chk["summary"]["updated"]), (0, 0))
 
             # Flow-style inline YAML `env: {CODE_MOWER_STANDALONE_REF: v1.7.0}` (and quoted keys)
             # are recovered cleanly under pure-stdlib fallback (`sys.modules['yaml'] = None`),
@@ -2324,6 +2329,32 @@ class UpgradeTests(unittest.TestCase):
             )
             self.assertEqual(mb_rep_c, 0)
             self.assertNotIn("custom pre-report hook", weekly_orig.read_text(encoding="utf-8"))
+
+            # Trailing spaces inside a `run:` script body (e.g. heredoc content) are preserved
+            # verbatim when comparing `existing` vs `rendered`, failing closed by default (with
+            # and without PyYAML) and succeeding with `replace_workflows=True`.
+            weekly_trail_ws = re.sub(
+                r"(        run: \|\n          [^\n]+)\n",
+                r"\1  \n",
+                weekly_base,
+                count=1,
+            )
+            self.assertNotEqual(weekly_trail_ws, weekly_base)
+            weekly_orig.write_text(weekly_trail_ws, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as tw_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("Generate and post", str(tw_ctx.exception))
+            self.assertIn("--replace-workflows", str(tw_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as tw_ny_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("Generate and post", str(tw_ny_ctx.exception))
+                self.assertIn("--replace-workflows", str(tw_ny_ctx.exception))
+            tw_rep_r, tw_rep_c = upgrade.run_upgrade(
+                repo=sup_repo, profile="recommended", replace_workflows=True, no_actionlint=True,
+            )
+            self.assertEqual(tw_rep_c, 0)
+            self.assertEqual(weekly_orig.read_text(encoding="utf-8"), weekly_base)
 
             # Customized `on:` schedule/trigger, job/step `if:` conditions, job `environment`,
             # and non-path env overrides (`NEEDS_OWNER_LABEL: custom-owner`) fail closed by default

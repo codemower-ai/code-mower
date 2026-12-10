@@ -583,11 +583,10 @@ def _normalize_run_script_body(
 ) -> str:
     dedented = textwrap.dedent(body.replace("\r\n", "\n"))
     out_lines: list[str] = []
-    for raw_ln in dedented.splitlines():
-        ln = raw_ln.rstrip()
+    for ln in dedented.splitlines():
         if (migrated_pin_vals or pin is not None) and (
             m := re.fullmatch(
-                r"""\s*(?:export[ \t]+)?(CODE_MOWER_STANDALONE_(?:REF|REPO_URL|SOURCE_DIR))=(?!=)("[^"\n]*"|'[^'\n]*'|[^\s#;|&]*)""",
+                r"""\s*(?:export[ \t]+)?(CODE_MOWER_STANDALONE_(?:REF|REPO_URL|SOURCE_DIR))=(?!=)("[^"\n]*"|'[^'\n]*'|[^\s#;|&]*)\s*""",
                 ln,
             )
         ):
@@ -598,9 +597,9 @@ def _normalize_run_script_body(
             if k == STANDALONE_REF_KEY and pin is not None and "$" not in unq_v:
                 continue
         out_lines.append(ln)
-    while out_lines and not out_lines[0]:
+    while out_lines and out_lines[0] == "":
         out_lines.pop(0)
-    while out_lines and not out_lines[-1]:
+    while out_lines and out_lines[-1] == "":
         out_lines.pop()
     return "\n".join(out_lines)
 
@@ -1555,7 +1554,7 @@ def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expression
     found: list[str] = []
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.safe_load(text)
+            wf = yaml_mod.load(text, Loader=yaml_mod.BaseLoader)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping):
@@ -1575,12 +1574,9 @@ def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expression
                             )
             for env_map in env_maps:
                 raw = env_map.get(env_key)
-                if isinstance(raw, str):
-                    val = raw.strip()
-                elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                    val = str(raw).strip()
-                else:
+                if not isinstance(raw, str):
                     continue
+                val = raw.strip()
                 if val and (include_expressions or "${{" not in val):
                     found.append(val)
         return found

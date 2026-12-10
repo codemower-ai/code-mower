@@ -720,7 +720,14 @@ def _validate_gate_permissions(
 
 def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
     """Return reusable-gate caller settings if `workflow_text` delegates to the Code Mower reusable gate."""
-    import yaml
+    try:
+        import yaml
+    except ImportError:
+        if "code-mower-gate-reusable.yml" in workflow_text:
+            raise ValueError(
+                "PyYAML is required to inspect an existing reusable gate caller workflow; install PyYAML or reconcile manually"
+            ) from None
+        return None
 
     try:
         parsed = yaml.safe_load(workflow_text)
