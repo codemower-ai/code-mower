@@ -3278,6 +3278,22 @@ def render_init_plan(
                 raise ConfigError(
                     "existing thin gate workflow has custom permissions; reconcile manually"
                 )
+            if detected_gate is not None and detected_gate.get("invalid_policy_profile"):
+                raise ConfigError(
+                    "existing thin gate workflow has an invalid policy_profile input; reconcile manually"
+                )
+            detected_policy_profile = (
+                detected_gate.get("policy_profile") if detected_gate is not None else None
+            )
+            if (
+                isinstance(detected_policy_profile, str)
+                and detected_policy_profile != policy_profile_name
+            ):
+                raise ConfigError(
+                    f"existing thin gate workflow specifies policy_profile {detected_policy_profile!r}, "
+                    f"which differs from code-mower.yml ({policy_profile_name!r}); "
+                    "update audit.policy_profile in code-mower.yml or reconcile the gate workflow manually"
+                )
             gate_author_vars = tuple(dict.fromkeys(
                 _authors_env_for_lane(lid, lane) for lid, lane in selected_lanes.items()
                 if lane.get("merge_authority") and _authors_env_for_lane(lid, lane)

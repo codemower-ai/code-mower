@@ -778,7 +778,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             raw_sha = with_block["head_sha"]
             if not isinstance(raw_sha, str) or " ".join(raw_sha.split()) != _STD_THIN_HEAD_SHA_EXPR:
                 raise ValueError("existing thin gate workflow customizes with.head_sha; reconcile manually")
-        if "runtime_ref" in with_block and with_block["runtime_ref"] is not None:
+        if "runtime_ref" in with_block:
             raw_rt = with_block["runtime_ref"]
             if not isinstance(raw_rt, str):
                 raise ValueError("existing thin gate workflow has invalid with.runtime_ref; reconcile manually")
@@ -800,7 +800,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
         raw_profile = with_block.get("lane_profile")
         lane_profile: str | None = None
         invalid_lane_profile = False
-        if "lane_profile" in with_block and raw_profile is not None:
+        if "lane_profile" in with_block:
             if isinstance(raw_profile, str):
                 try:
                     lane_profile = _validate_lane_profile(raw_profile)
@@ -808,6 +808,17 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
                     invalid_lane_profile = True
             else:
                 invalid_lane_profile = True
+        raw_policy_profile = with_block.get("policy_profile")
+        policy_profile: str | None = None
+        invalid_policy_profile = False
+        if "policy_profile" in with_block:
+            if isinstance(raw_policy_profile, str):
+                try:
+                    policy_profile = _validate_policy_profile(raw_policy_profile)
+                except ValueError:
+                    invalid_policy_profile = True
+            else:
+                invalid_policy_profile = True
         detected_secrets: dict[str, str] = {}
         invalid_secrets = False
         if "secrets" in job and job["secrets"] is not None:
@@ -843,6 +854,8 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "enable_auto_merge": detected_enable_am,
             "lane_profile": lane_profile,
             "invalid_lane_profile": invalid_lane_profile,
+            "policy_profile": policy_profile,
+            "invalid_policy_profile": invalid_policy_profile,
             "secrets": detected_secrets,
             "invalid_secrets": invalid_secrets,
             "author_inputs": detected_author_inputs or None,

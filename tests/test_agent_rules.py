@@ -1167,12 +1167,35 @@ class AgentRulesTests(unittest.TestCase):
                 'name: Gate\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      config_path: "custom/code-mower.yml"\n',
                 "name: Gate\njobs:\n  gate:\n    environment: production\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
                 "name: Gate\ndefaults:\n  run:\n    shell: bash\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n",
+                f"name: Gate\n{std_perms}jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      runtime_ref: null\n",
+                f"name: Gate\n{std_perms}jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      lane_profile: null\n",
+                f'name: Gate\n{std_perms}jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      policy_profile: "custom_unknown"\n',
+                f"name: Gate\n{std_perms}jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      policy_profile: null\n",
             ):
                 (retired_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_reusable_yaml, encoding="utf-8")
                 with self.subTest(bad_reusable_yaml=bad_reusable_yaml.strip()), self.assertRaises(ConfigError):
                     code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=retired_dir)
                 with self.subTest(drift_bad_reusable=bad_reusable_yaml.strip()), self.assertRaises(ConfigError):
                     cm_migration.render_setup_drift_report(repo_path=retired_dir)
+            # Existing thin caller with explicit policy_profile conflicting with code-mower.yml fails closed instead of silently overwriting
+            reg_thin_text = agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", policy_profile="regulated")
+            detected_reg = agent_rules.detect_thin_gate_caller(reg_thin_text)
+            self.assertIsNotNone(detected_reg)
+            assert detected_reg is not None
+            self.assertEqual(detected_reg["policy_profile"], "regulated")
+            self.assertFalse(detected_reg["invalid_policy_profile"])
+            (retired_dir / ".github/workflows/code-mower-gate.yml").write_text(reg_thin_text, encoding="utf-8")
+            with self.assertRaises(ConfigError) as pp_ctx:
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=retired_dir, reusable_gate_ref="v1.8.1")
+            self.assertIn("policy_profile", str(pp_ctx.exception))
+            with self.assertRaises(ConfigError):
+                cm_migration.render_setup_drift_report(repo_path=retired_dir)
+            reg_cfg_obj = dict(cfg_obj)
+            reg_cfg_obj["audit"] = {**dict(cfg_obj.get("audit") or {}), "policy_profile": "regulated"}
+            reg_bump = code_mower_init.render_init_plan(reg_cfg_obj, package_mode=True, repo_root=retired_dir, reusable_gate_ref="v1.8.1")
+            reg_bump_gate = next(e for e in reg_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn('policy_profile: "regulated"', reg_bump_gate["rendered_text"])
+            self.assertIn("code-mower-gate-reusable.yml@v1.8.1", reg_bump_gate["rendered_text"])
             # Statically disabled jobs and steps do not override active auto-merge settings during standalone migration
             disabled_am_dir = td / "disabled-am-standalone"
             (disabled_am_dir / ".github/workflows").mkdir(parents=True)
