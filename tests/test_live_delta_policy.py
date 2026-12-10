@@ -1,0 +1,155 @@
+"""Focused tests for live delta re-auditing activation and path-aware policy profiles (#1210)."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from code_mower import audit_publication, claude_audit_pr, codex_audit_pr, policy_profiles
+from lineage_consumer_fixtures import complete_pr, pinned_repo
+
+SHA = "a" * 40
+
+
+def _verdict_payload(schema: str, *, verdict: str, severity: str, file_path: str = "docs/readme.md") -> dict:
+    return {
+        "schema": schema, "verdict": verdict,
+        "summary": "Reviewed pull request diff and recorded structured findings.",
+        "findings": [{"severity": severity, "title": f"Sample {severity} finding", "file": file_path,
+                      "line": 12 if severity != "P3" else 0,
+                      "detail": "Concrete actionable detail explaining the regression and expected behavior."}],
+    }
+
+
+class LiveDeltaPolicyTests(unittest.TestCase):
+    def test_path_aware_policy_lattice_critical_defaults_and_fail_closed(self) -> None:
+        rules = {**policy_profiles.DEFAULT_CRITICAL_REGULATED_PATH_PROFILES, "docs/": "solo"}
+        for paths, default_prof, expected in (
+            (["docs/readme.md", "docs/guide/intro.md"], "team", ("solo", False)),
+            (["docs/readme.md", "src/app.py"], "team", ("team", False)),
+            (["docs/readme.md", "src/code_mower/builder_lineage.py"], "solo", ("regulated", False)),
+            ([".github/workflows/code-mower-gate.yml"], "solo", ("regulated", False)),
+            (["SRC/CODE_MOWER/BUILDER_LINEAGE_PRODUCER.PY"], "solo", ("regulated", False)),
+            (["src/code_mower/operator_store.py"], "solo", ("regulated", False)),
+            (["src/code_mower/policy_profiles.py"], "solo", ("regulated", False)),
+            (["migrations/001_init.sql"], "solo", ("regulated", False)),
+            (["db/migrations/002_idx.sql"], "solo", ("regulated", False)),
+            (["auth/jwt.py"], "solo", ("regulated", False)),
+            (["src/auth/middleware.py"], "solo", ("regulated", False)),
+            (["docs/security/keys.md"], "solo", ("regulated", False)),
+        ):
+            res = policy_profiles.resolve_effective_profile_for_paths(paths, default_profile=default_prof, path_profiles=rules)
+            self.assertEqual((res.profile.name, res.failed_closed), expected, msg=repr(paths))
+
+        for bad_paths in ([], None, [""], ["docs/readme.md", "../escape.py"], ["docs\\win.md"], ["/abs/file.py"], ["bad\x00.py"]):
+            res = policy_profiles.resolve_effective_profile_for_paths(bad_paths, default_profile="solo", path_profiles=rules)
+            self.assertEqual((res.profile.name, res.failed_closed), ("regulated", True), msg=repr(bad_paths))
+        self.assertEqual(policy_profiles.resolve_effective_profile_for_paths([], default_profile="team").profile.name, "team")
+
+        for bad_prof in ("enterprise", "", "   ", 123, None):
+            with self.assertRaises(ValueError):
+                policy_profiles.resolve_effective_profile_for_paths(["docs/a.md"], default_profile=bad_prof)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                policy_profiles.resolve_effective_profile_for_paths(["docs/a.md"], path_profiles={"docs/": bad_prof})  # type: ignore[arg-type]
+        for bad_pat in ("", "  ", " docs/", "../escape", "a/../b", "docs\\a.md", "/etc/passwd", "a//b", "a\x00b", "docs/*"):
+            with self.assertRaises(ValueError, msg=repr(bad_pat)):
+                policy_profiles.resolve_effective_profile_for_paths(["docs/a.md"], path_profiles={bad_pat: "solo"})
+
+        self.assertEqual(
+            policy_profiles.parse_path_profile_rules("docs/=SOLO, src/code_mower/builder_lineage=regulated"),
+            {"docs/": "solo", "src/code_mower/builder_lineage": "regulated"},
+        )
+        self.assertEqual(policy_profiles.parse_path_profile_rules('{"docs/": "solo", "auth/": "regulated"}'), {"docs/": "solo", "auth/": "regulated"})
+        for bad_spec in ("", "docs/", "docs/=solo,DOCS/=regulated", '{"docs/": "solo", "docs/": "regulated"}', "[]"):
+            with self.assertRaises(ValueError, msg=repr(bad_spec)):
+                policy_profiles.parse_path_profile_rules(bad_spec)
+
+    def test_delta_context_env_and_cli_override_both_runners(self) -> None:
+        for mod in (claude_audit_pr, codex_audit_pr):
+            with mock.patch.dict(os.environ, {}, clear=False) as env:
+                env.pop("CODE_MOWER_DELTA_CONTEXT", None)
+                env.pop("CODE_MOWER_DELTA_AUDIT_CONTEXT", None)
+                self.assertFalse(mod._parse_args(["--repo", "o/r", "--pr", "1"]).delta_context)
+                self.assertTrue(mod._parse_args(["--repo", "o/r", "--pr", "1", "--delta-context"]).delta_context)
+            with mock.patch.dict(os.environ, {"CODE_MOWER_DELTA_CONTEXT": "1"}, clear=False) as env:
+                env.pop("CODE_MOWER_DELTA_AUDIT_CONTEXT", None)
+                self.assertTrue(mod._parse_args(["--repo", "o/r", "--pr", "1"]).delta_context)
+                self.assertFalse(mod._parse_args(["--repo", "o/r", "--pr", "1", "--no-delta-context"]).delta_context)
+            with mock.patch.dict(os.environ, {"CODE_MOWER_DELTA_CONTEXT": "0", "CODE_MOWER_DELTA_AUDIT_CONTEXT": "1"}, clear=False):
+                self.assertFalse(mod._parse_args(["--repo", "o/r", "--pr", "1"]).delta_context)
+                self.assertTrue(mod._parse_args(["--repo", "o/r", "--pr", "1", "--delta-context"]).delta_context)
+
+    def test_policy_profile_verdict_evaluation_and_comment_markers(self) -> None:
+        for mod, schema, parse_fn in (
+            (claude_audit_pr, claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, claude_audit_pr.parse_structured_claude_verdict),
+            (codex_audit_pr, codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, codex_audit_pr.parse_structured_codex_verdict),
+        ):
+            legacy = parse_fn(_verdict_payload(schema, verdict="blocked", severity="P2"))
+            self.assertEqual((legacy.verdict, legacy.blocker_count, legacy.policy_profile), ("BLOCKED", 1, None))
+            self.assertIn("blocker policy: any P0/P1/P2", mod.format_comment(legacy, SHA))
+            for strict_prof in ("regulated", "team"):
+                strict_v = parse_fn(_verdict_payload(schema, verdict="blocked", severity="P2"), policy_profile=strict_prof)
+                self.assertEqual((strict_v.verdict, strict_v.blocker_count), ("BLOCKED", 1))
+            solo_p2 = parse_fn(_verdict_payload(schema, verdict="blocked", severity="P2"), policy_profile="solo")
+            self.assertEqual((solo_p2.verdict, solo_p2.blocker_count, solo_p2.policy_profile), ("PASS", 0, "solo"))
+            comment = mod.format_comment(solo_p2, SHA)
+            self.assertIn("(policy profile: solo \u2014 P0/P1 block; P2/P3 advisory)", comment)
+            self.assertIn("CODE_MOWER_AUDIT_FINDINGS:", comment)
+            self.assertIsNotNone(audit_publication.FINDING_COUNTS_HEADER_RE.search(comment))
+            self.assertIn(mod.DONE_TRAILER, comment)
+            for sev in ("P0", "P1"):
+                v_block = parse_fn(_verdict_payload(schema, verdict="pass", severity=sev), policy_profile="solo")
+                self.assertEqual((v_block.verdict, v_block.blocker_count), ("BLOCKED", 1))
+            self.assertEqual(parse_fn(_verdict_payload(schema, verdict="blocked", severity="P3"), policy_profile="solo").verdict, "UNKNOWN")
+            with mock.patch.dict(os.environ, {"CODE_MOWER_POLICY_PROFILE": "solo", "CODE_MOWER_PATH_PROFILE_RULES": "docs/=solo"}, clear=False):
+                args = mod._parse_args(["--repo", "o/r", "--pr", "1"])
+                self.assertEqual((args.policy_profile, args.path_profile_rules), ("solo", "docs/=solo"))
+            with self.assertRaises(ValueError):
+                parse_fn(_verdict_payload(schema, verdict="pass", severity="P3"), policy_profile="invalid")
+
+    def test_live_audit_pr_applies_path_aware_profile_for_claude_and_codex(self) -> None:
+        rules = {"docs/": "solo", "src/code_mower/builder_lineage": "regulated"}
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base_sha = pinned_repo(repo)
+            pr_meta = complete_pr(number=7, head=base_sha, base_sha=base_sha)
+            for changed_files, expected in ((("docs/readme.md",), ("PASS", "solo")), (("docs/readme.md", "src/code_mower/builder_lineage.py"), ("BLOCKED", "regulated"))):
+                p2 = claude_audit_pr.parse_structured_claude_verdict(_verdict_payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, verdict="blocked", severity="P2"))
+                diff_ctx = claude_audit_pr.DiffContext("1 file", "+hi\n", changed_files, False, 1000, 1000, 4, 4, fetched_base_ref=base_sha)
+                cfg = claude_audit_pr.ClaudeAuditConfig("tok", {"owner/repo": repo}, dry_run=True, include_plan_context=False, include_decision_context=False, policy_profile="team", path_profile_rules=rules)
+                with (
+                    mock.patch.object(claude_audit_pr, "fetch_pull_request", return_value=pr_meta),
+                    mock.patch.object(claude_audit_pr, "fetch_issue_comments", return_value=[]),
+                    mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx),
+                    mock.patch.object(claude_audit_pr, "run_claude_audit", return_value=(p2, "{}", "")),
+                ):
+                    res = claude_audit_pr.audit_pr(cfg, "owner/repo", 7)
+                self.assertEqual((res.verdict, res.parsed.policy_profile if res.parsed else None), expected)
+
+            for review_ctx, expected in (
+                (codex_audit_pr.ReviewContextDiagnostics(base_sha, base_sha, 1, 10, changed_files=("docs/readme.md",)), ("PASS", "solo")),
+                (None, ("BLOCKED", "regulated")),
+            ):
+                p2 = codex_audit_pr.parse_structured_codex_verdict(_verdict_payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, verdict="blocked", severity="P2"))
+                cfg = codex_audit_pr.AuditConfig("tok", {"owner/repo": repo}, dry_run=True, disable_venv=True, include_plan_context=False, include_decision_context=False, policy_profile="solo", path_profile_rules=rules)
+                with (
+                    mock.patch.object(codex_audit_pr, "fetch_pull_request", return_value=pr_meta),
+                    mock.patch.object(codex_audit_pr, "fetch_issue_comments", return_value=[]),
+                    mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="codex-test"),
+                    mock.patch.object(codex_audit_pr, "_fetch_pr_head"),
+                    mock.patch.object(codex_audit_pr, "_fetch_base_ref", return_value=base_sha),
+                    mock.patch.object(codex_audit_pr, "_build_review_context_diagnostics", return_value=review_ctx, side_effect=OSError("git diff failed") if review_ctx is None else None),
+                    mock.patch.object(codex_audit_pr, "_create_temp_worktree", return_value=repo),
+                    mock.patch.object(codex_audit_pr, "_remove_worktree"),
+                    mock.patch.object(codex_audit_pr, "run_codex_review", return_value=("review prose", "")),
+                    mock.patch.object(codex_audit_pr, "run_codex_verdict_structuring", return_value=(p2, "{}", "")),
+                ):
+                    res = codex_audit_pr.audit_pr(cfg, "owner/repo", 7)
+                self.assertEqual((res.verdict, res.parsed.policy_profile if res.parsed else None), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

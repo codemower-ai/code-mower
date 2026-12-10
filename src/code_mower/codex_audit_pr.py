@@ -68,7 +68,7 @@ Trailer protocol (mirrors Devin/local LLM):
 
 from __future__ import annotations
 
-from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit
+from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, policy_profiles as code_mower_policy_profiles
 from code_mower.context_contract import ContextError
 from code_mower.review_authority import AuthorityRequest as ReviewAuthorityRequest
 
@@ -295,6 +295,8 @@ class AuditConfig:
     max_plan_context_file_bytes: int = code_mower_plan_context.DEFAULT_MAX_FILE_BYTES
     include_decision_context: bool = True
     include_delta_context: bool = False
+    policy_profile: Optional[str] = None
+    path_profile_rules: Dict[str, str] = field(default_factory=dict)
     decision_authorities: Tuple[str, ...] = ()
     # Whether this lane is allowed to block the merge gate. Defaults to the
     # reference provider catalog's Codex audit posture; pass --informational
@@ -329,13 +331,13 @@ class CodexVerdict:
     # rendered into the public PR comment; audit_pr() logs it to stderr.
     mismatch_note: str = ""
     quarantine_reason: str = ""
+    policy_profile: Optional[str] = None
 
     @property
     def blocker_count(self) -> int:
-        # Policy: P0/P1/P2 = blocker; P3 = concern (non-blocking).
-        # Matches the empirical severity breakdown on #233 where every P2
-        # finding was a real bug worth fixing.
-        return self.p0_count + self.p1_count + self.p2_count
+        return code_mower_policy_profiles.blocker_count_for_severities(
+            self.p0_count, self.p1_count, self.p2_count, self.p3_count, policy_profile=self.policy_profile
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -380,6 +382,7 @@ class ReviewContextDiagnostics:
     hard_limit_bytes: int = DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES
     included_diff_bytes: int = DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES
     effective_budget_usd: str = DEFAULT_MAX_BUDGET_USD
+    changed_files: Tuple[str, ...] = ()
 
     @property
     def was_truncated(self) -> bool:
@@ -544,7 +547,9 @@ def _render_structured_prose(
     return "\n".join(lines)
 
 
-def parse_structured_codex_verdict(data: Any) -> CodexVerdict:
+def parse_structured_codex_verdict(
+    data: Any, *, policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None
+) -> CodexVerdict:
     """Validate and classify a structured Codex audit verdict.
 
     This is deliberately small and stdlib-only. The Codex CLI's
@@ -552,6 +557,7 @@ def parse_structured_codex_verdict(data: Any) -> CodexVerdict:
     authoritative for the label policy and re-checks every field before
     posting a trailer-bearing PR comment.
     """
+    active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     top_keys = {"schema", "verdict", "summary", "findings"}
     finding_keys = {"severity", "title", "file", "line", "detail"}
 
@@ -635,7 +641,6 @@ def parse_structured_codex_verdict(data: Any) -> CodexVerdict:
         if len(rendered_findings) < MAX_RENDERED_FINDINGS:
             rendered_findings.append(raw_finding)
 
-    blocker_count = p_counts[0] + p_counts[1] + p_counts[2]
     if _is_fixture_structured_verdict(summary, raw_findings):
         return CodexVerdict(
             verdict="UNKNOWN",
@@ -650,16 +655,12 @@ def parse_structured_codex_verdict(data: Any) -> CodexVerdict:
             findings=finding_lines,
             quarantine_reason="fixture-shaped structured verdict",
         )
-    if blocker_count > 0:
-        verdict = "BLOCKED"
-        mismatch_note = (
-            "structured verdict declared pass but blocker findings are present"
-            if declared_verdict == "pass" else ""
-        )
-    elif declared_verdict == "pass":
-        verdict = "PASS"
-        mismatch_note = ""
-    else:
+    verdict, mismatch_note, profile_name = code_mower_policy_profiles.evaluate_verdict_counts(
+        p_counts[0], p_counts[1], p_counts[2], p_counts[3],
+        declared_verdict=declared_verdict,
+        policy_profile=active_profile,
+    )
+    if verdict is None:
         return _unknown_structured_verdict(
             "verdict declared blocked but no P0/P1/P2 findings were present"
         )
@@ -674,18 +675,25 @@ def parse_structured_codex_verdict(data: Any) -> CodexVerdict:
         findings=finding_lines,
         structured_findings=tuple(dict(finding) for finding in raw_findings),
         mismatch_note=mismatch_note,
+        policy_profile=profile_name,
     )
 
 
-def parse_structured_codex_verdict_text(text: str) -> CodexVerdict:
+def parse_structured_codex_verdict_text(
+    text: str, *, policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None
+) -> CodexVerdict:
+    active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         return _unknown_structured_verdict(f"invalid JSON: {exc}")
-    return parse_structured_codex_verdict(data)
+    return parse_structured_codex_verdict(data, policy_profile=active_profile)
 
 
-def load_structured_codex_verdict(path: Path) -> CodexVerdict:
+def load_structured_codex_verdict(
+    path: Path, *, policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None
+) -> CodexVerdict:
+    active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     if not path.exists():
         return _unknown_structured_verdict(f"verdict file was not created at {path}")
     try:
@@ -706,7 +714,7 @@ def load_structured_codex_verdict(path: Path) -> CodexVerdict:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         return _unknown_structured_verdict(f"could not read verdict file: {exc}")
-    return parse_structured_codex_verdict_text(text)
+    return parse_structured_codex_verdict_text(text, policy_profile=active_profile)
 
 
 # ----- CLI diagnostic capture -----
@@ -1116,7 +1124,7 @@ def _build_review_context_diagnostics(
     diff_range = f"{base_ref}...{head_sha}"
     names = _run_git_text(
         local_repo,
-        ["diff", "--name-only", "--find-renames", diff_range],
+        ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames", diff_range],
     )
     diff_bytes = _count_git_stdout_bytes(
         local_repo,
@@ -1140,16 +1148,17 @@ def _build_review_context_diagnostics(
         explicit_budget_usd=max_budget_usd,
         target_diff_bytes=max_diff_bytes,
     )
-    changed_file_count = len([line for line in names.splitlines() if line.strip()])
+    changed_files = tuple(line.strip() for line in names.splitlines() if line.strip())
     return ReviewContextDiagnostics(
         base_ref=base_ref,
         head_sha=head_sha,
-        changed_file_count=changed_file_count,
+        changed_file_count=len(changed_files),
         diff_bytes=diff_bytes,
         requested_max_bytes=max_diff_bytes,
         hard_limit_bytes=hard_limit,
         included_diff_bytes=included_diff_bytes,
         effective_budget_usd=effective_budget_usd,
+        changed_files=changed_files,
     )
 
 
@@ -1975,7 +1984,11 @@ def run_codex_verdict_structuring(
                 result.stdout,
                 result.stderr,
             )
-        return load_structured_codex_verdict(verdict_path), result.stdout, result.stderr
+        return (
+            load_structured_codex_verdict(verdict_path, policy_profile=config.policy_profile),
+            result.stdout,
+            result.stderr,
+        )
     finally:
         shutil.rmtree(str(tmp_dir), ignore_errors=True)
 
@@ -2032,10 +2045,11 @@ def format_comment(
         )
         return limit_comment_body(body, STALE_TRAILER, provider_name="Codex")
 
+    policy_note = code_mower_policy_profiles.format_comment_policy_note(parsed.policy_profile, arrow="→")
     header += (
         f"Findings: P0={parsed.p0_count}, P1={parsed.p1_count}, "
         f"P2={parsed.p2_count}, P3={parsed.p3_count} "
-        f"(blocker policy: any P0/P1/P2 → BLOCKED)\n\n"
+        f"{policy_note}\n\n"
     )
 
     verdict_line = (
@@ -2106,6 +2120,8 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         raise FileNotFoundError(
             f"configured local repo path does not exist: {local_repo}"
         )
+    policy_name, policy_rules = code_mower_policy_profiles.parse_live_policy_args(config.policy_profile, config.path_profile_rules or None)
+    config = replace(config, policy_profile=policy_name, path_profile_rules=policy_rules)
     if config.progress is None:
         config = replace(config, progress=AuditProgress("codex-audit"))
     pr_meta = fetch_pull_request(repo, pr_number, token=config.github_token)
@@ -2349,6 +2365,14 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             file=sys.stderr,
             flush=True,
         )
+    policy_res = code_mower_policy_profiles.resolve_live_audit_profile(
+        config.policy_profile, config.path_profile_rules,
+        review_context.changed_files if review_context is not None else None,
+    )
+    effective_policy_profile = policy_res.profile if policy_res is not None else None
+    if policy_res is not None:
+        config = replace(config, policy_profile=policy_res.profile.name)
+        print(f"  policy profile: {policy_res.profile.name} ({policy_res.reason})", file=sys.stderr, flush=True)
 
     # Codex round 6 of #234 — P3: handle the force-push race where
     # `head_sha_start` was read before the user force-pushed and our
@@ -2485,6 +2509,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             review_text,
             effective_trusted_context,
         )
+        parsed = code_mower_policy_profiles.apply_policy_profile_to_verdict(parsed, effective_policy_profile)
     dt = time.time() - t0
     print(
         f"  codex verdict structuring completed in {dt:.0f}s",
@@ -2850,12 +2875,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=_env_flag("CODE_MOWER_NO_DECISION_CONTEXT"),
         help="Disable CODE_MOWER_DECISION registry injection from PR comments.",
     )
-    ap.add_argument(
-        "--delta-context",
-        action="store_true",
-        default=_env_flag("CODE_MOWER_DELTA_AUDIT_CONTEXT"),
-        help="Enable opt-in stateful prior-round delta re-audit context.",
-    )
+    code_mower_policy_profiles.add_live_delta_policy_args(ap, _env_text)
     ap.add_argument(
         "--read-token-from-stdin",
         action="store_true",
@@ -3064,6 +3084,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             override=args.merge_authority,
         )
         authority_request.validate()
+        policy_profile_name, path_profile_rules = code_mower_policy_profiles.parse_live_policy_args(
+            args.policy_profile, args.path_profile_rules
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -3112,6 +3135,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_plan_context_file_bytes=args.max_plan_context_file_bytes,
         include_decision_context=not args.no_decision_context,
         include_delta_context=args.delta_context,
+        policy_profile=policy_profile_name,
+        path_profile_rules=path_profile_rules,
         # Fail closed until the fetched base decides: nothing rendered before
         # that resolution may claim authority this run has not verified.
         merge_authority=False,
