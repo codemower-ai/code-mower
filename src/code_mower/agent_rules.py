@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -16,6 +17,19 @@ GATE_WORKFLOW_RELPATH = ".github/workflows/code-mower-gate.yml"
 MIN_PR_LINES, MAX_PR_LINES, DEFAULT_MAX_PR_LINES = 100, 5000, 600
 DEFAULT_LANE_PROFILE = "recommended"
 DEFAULT_AUTHOR_ENV_VARS: tuple[str, ...] = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS")
+ALLOWED_REUSABLE_GATE_SECRETS: tuple[str, ...] = (
+    "CODE_MOWER_GATE_AUTOMERGE_TOKEN",
+    "DISPATCH_TOKEN",
+    "CODE_MOWER_APP_ID",
+    "CODE_MOWER_APP_PRIVATE_KEY",
+)
+_APP_SECRET_KEYS: tuple[str, ...] = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
+_NON_APP_SECRET_KEYS: tuple[str, ...] = ("CODE_MOWER_GATE_AUTOMERGE_TOKEN", "DISPATCH_TOKEN")
+ALLOWED_AUTHOR_INPUT_KEYS: tuple[str, ...] = (
+    "claude_audit_bot_authors",
+    "codex_audit_bot_authors",
+    "audit_bot_authors_json",
+)
 
 _BUILDER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 _LANE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
@@ -151,21 +165,63 @@ def _validate_decision_authorities(authorities: Sequence[str]) -> str:
     return ",".join(validated)
 
 
-def _validate_bool_or_expr(value: bool | str, *, field: str) -> bool | str:
-    if type(value) is bool:
-        return value
+def _strip_gha_single_quoted(text: str) -> str:
+    return re.sub(r"'(?:''|[^'])*'", "''", text)
+
+
+def _validate_gha_expr(value: Any, *, field: str) -> str:
     if isinstance(value, str):
         stripped = value.strip()
         if (
             not _has_control_chars(stripped)
             and _GHA_EXPR_RE.fullmatch(stripped)
-            and stripped.count("${{") == 1
-            and stripped.count("}}") == 1
             and ": " not in stripped
             and " #" not in stripped
         ):
-            return stripped
-    raise ValueError(f"{field} must be a boolean or a single-line GitHub Actions ${{{{ ... }}}} expression")
+            unquoted = _strip_gha_single_quoted(stripped[3:-2])
+            if "${{" not in unquoted and "}}" not in unquoted:
+                return stripped
+    raise ValueError(f"{field} must be a single-line GitHub Actions ${{{{ ... }}}} expression")
+
+
+def _validate_bool_or_expr(value: bool | str, *, field: str) -> bool | str:
+    if type(value) is bool:
+        return value
+    try:
+        return _validate_gha_expr(value, field=field)
+    except ValueError:
+        raise ValueError(f"{field} must be a boolean or a single-line GitHub Actions ${{{{ ... }}}} expression") from None
+
+
+def _validate_secrets_map(secrets_map: Mapping[str, str]) -> dict[str, str]:
+    if not isinstance(secrets_map, Mapping):
+        raise ValueError("secrets_map must be a mapping")
+    validated: dict[str, str] = {}
+    for key, val in secrets_map.items():
+        if not isinstance(key, str) or key not in ALLOWED_REUSABLE_GATE_SECRETS:
+            raise ValueError(f"unsupported reusable gate secret key: {key!r}")
+        validated[key] = _validate_gha_expr(val, field=f"secrets.{key}")
+    return validated
+
+
+def _validate_author_inputs(author_inputs: Mapping[str, str]) -> dict[str, str]:
+    if not isinstance(author_inputs, Mapping):
+        raise ValueError("author_inputs must be a mapping")
+    validated: dict[str, str] = {}
+    for key, val in author_inputs.items():
+        if not isinstance(key, str) or key not in ALLOWED_AUTHOR_INPUT_KEYS:
+            raise ValueError(f"unsupported reusable gate author input: {key!r}")
+        if not isinstance(val, str) or _has_control_chars(val):
+            raise ValueError(f"invalid reusable gate author input {key!r}")
+        validated[key] = val
+    return validated
+
+
+def _format_author_input_yaml(value: str) -> str:
+    try:
+        return _validate_gha_expr(value, field="author_input")
+    except ValueError:
+        return json.dumps(value)
 
 
 def render_thin_gate_caller_workflow(
@@ -177,6 +233,8 @@ def render_thin_gate_caller_workflow(
     lane_profile: str = DEFAULT_LANE_PROFILE,
     author_env_vars: Sequence[str] = DEFAULT_AUTHOR_ENV_VARS,
     decision_authorities: Sequence[str] = (),
+    secrets_map: Mapping[str, str] | None = None,
+    author_inputs: Mapping[str, str] | None = None,
 ) -> str:
     """Render a compact caller `.github/workflows/code-mower-gate.yml` delegating to `workflow_call`."""
     pinned_ref = validate_reusable_ref(reusable_ref)
@@ -188,16 +246,38 @@ def render_thin_gate_caller_workflow(
     use_app_yaml = ("true" if validated_app else "false") if type(validated_app) is bool else validated_app
     validated_am = _validate_bool_or_expr(enable_auto_merge, field="enable_auto_merge")
     enable_am_yaml = ("true" if validated_am else "false") if type(validated_am) is bool else validated_am
+    preserved_secrets = _validate_secrets_map(secrets_map) if secrets_map is not None else None
+    preserved_authors = _validate_author_inputs(author_inputs) if author_inputs is not None else None
     if env_vars:
         pairs = ",".join(f'"{name}":{{{idx}}}' for idx, name in enumerate(env_vars))
         args = ", ".join(f"toJSON(vars.{name} || '')" for name in env_vars)
         authors_expr = f"${{{{ format('{{{{{pairs}}}}}', {args}) }}}}"
     else:
         authors_expr = '"{}"'
-    app_secrets = (
-        "      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n"
-        "      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
-        if validated_app is not False
+    if preserved_authors:
+        author_lines = "".join(
+            f"      {key}: {_format_author_input_yaml(preserved_authors[key])}\n"
+            for key in ALLOWED_AUTHOR_INPUT_KEYS
+            if key in preserved_authors
+        )
+    else:
+        author_lines = f"      audit_bot_authors_json: {authors_expr}\n"
+    if preserved_secrets is not None:
+        secret_pairs: list[tuple[str, str]] = [
+            (key, preserved_secrets[key])
+            for key in _NON_APP_SECRET_KEYS
+            if key in preserved_secrets
+        ]
+    else:
+        secret_pairs = [(key, f"${{{{ secrets.{key} }}}}") for key in _NON_APP_SECRET_KEYS]
+    if validated_app is not False:
+        for key in _APP_SECRET_KEYS:
+            secret_pairs.append(
+                (key, preserved_secrets[key] if preserved_secrets and key in preserved_secrets else f"${{{{ secrets.{key} }}}}")
+            )
+    secrets_block = (
+        "    secrets:\n" + "".join(f"      {key}: {val}\n" for key, val in secret_pairs)
+        if secret_pairs
         else ""
     )
     return (
@@ -222,11 +302,8 @@ def render_thin_gate_caller_workflow(
         f"      policy_profile: \"{profile_name}\"\n"
         f"      use_github_app_token: {use_app_yaml}\n"
         f"      enable_auto_merge: {enable_am_yaml}\n"
-        f"      audit_bot_authors_json: {authors_expr}\n"
-        "    secrets:\n"
-        "      CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n"
-        "      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n"
-        f"{app_secrets}"
+        f"{author_lines}"
+        f"{secrets_block}"
     )
 
 
@@ -280,11 +357,32 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
                 lane_profile = _validate_lane_profile(raw_profile)
             except ValueError:
                 lane_profile = None
+        detected_secrets: dict[str, str] | None = None
+        invalid_secrets = False
+        if "secrets" in job and job["secrets"] is not None:
+            raw_secrets = job["secrets"]
+            try:
+                detected_secrets = _validate_secrets_map(raw_secrets)
+            except ValueError:
+                invalid_secrets = True
+        detected_author_inputs: dict[str, str] = {}
+        invalid_author_inputs = False
+        for key in ALLOWED_AUTHOR_INPUT_KEYS:
+            if key in with_block:
+                raw_val = with_block[key]
+                if isinstance(raw_val, str) and not _has_control_chars(raw_val):
+                    detected_author_inputs[key] = raw_val
+                else:
+                    invalid_author_inputs = True
         return {
             "reusable_gate_ref": reusable_ref,
             "use_github_app_token": detected_app,
             "enable_auto_merge": detected_enable_am,
             "lane_profile": lane_profile,
+            "secrets": detected_secrets,
+            "invalid_secrets": invalid_secrets,
+            "author_inputs": detected_author_inputs or None,
+            "invalid_author_inputs": invalid_author_inputs,
         }
     return None
 
@@ -316,10 +414,11 @@ def _is_disabled_gha_if(raw_if: Any) -> bool:
 
 def _standalone_expr_to_bool_expr(expr: str) -> bool | str:
     inner = expr[3:-2].strip()
-    lower = inner.lower()
-    if lower in {"true", "'true'", '"true"'}:
+    if inner.lower() == "true" or inner in {"'true'", '"true"'}:
         return True
-    if lower in {"false", "'false'", '"false"'}:
+    if inner.lower() == "false" or inner in {"'false'", '"false"'}:
+        return False
+    if (inner.startswith("'") and inner.endswith("'")) or (inner.startswith('"') and inner.endswith('"')):
         return False
     return f"${{{{ format('{{0}}', {inner}) == 'true' }}}}"
 
@@ -420,16 +519,17 @@ def _parse_auto_merge_env(env_map: Any) -> bool | str | None:
     if not isinstance(env_map, Mapping) or "CODE_MOWER_GATE_ENABLE_AUTO_MERGE" not in env_map:
         return None
     raw = env_map["CODE_MOWER_GATE_ENABLE_AUTO_MERGE"]
-    if isinstance(raw, bool):
+    if type(raw) is bool:
         return raw
     if isinstance(raw, str):
-        stripped = raw.strip()
-        if stripped.lower() == "true":
+        if raw == "true":
             return True
-        if stripped.lower() == "false":
+        if raw == "false":
+            return False
+        if not (raw.startswith("${{") and raw.endswith("}}")):
             return False
         try:
-            validated = _validate_bool_or_expr(stripped, field="enable_auto_merge")
+            validated = _validate_bool_or_expr(raw, field="enable_auto_merge")
         except ValueError:
             return False
         if isinstance(validated, str):

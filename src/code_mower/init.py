@@ -3248,16 +3248,27 @@ def render_init_plan(
         )
         generated_paths.add(GATE_WORKFLOW_PATH)
         if effective_reusable_ref is not None:
+            if detected_gate is not None and detected_gate.get("invalid_secrets"):
+                raise ConfigError(
+                    "existing thin gate workflow has unsupported secrets configuration; reconcile manually"
+                )
+            if detected_gate is not None and detected_gate.get("invalid_author_inputs"):
+                raise ConfigError(
+                    "existing thin gate workflow has unsupported audit author inputs; reconcile manually"
+                )
             gate_author_vars = tuple(dict.fromkeys(
                 _authors_env_for_lane(lid, lane) for lid, lane in selected_lanes.items()
                 if lane.get("merge_authority") and _authors_env_for_lane(lid, lane)
             ))
+            preserved_secrets = detected_gate.get("secrets") if detected_gate is not None else None
+            preserved_authors = detected_gate.get("author_inputs") if detected_gate is not None else None
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
                     reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
                     enable_auto_merge=effective_enable_auto_merge,
                     policy_profile=policy_profile_name, lane_profile=profile.profile_id,
                     author_env_vars=gate_author_vars, decision_authorities=decision_authority_list,
+                    secrets_map=preserved_secrets, author_inputs=preserved_authors,
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None

@@ -632,6 +632,57 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(truthy_gate["enable_auto_merge"], "${{ format('{0}', vars.MODE == 'enabled' && 'true' || 'false') == 'true' }}")
             self.assertEqual(truthy_gate["use_github_app_token"], "${{ !!('false') }}")
             self.assertIn("use_github_app_token: ${{ !!('false') }}", truthy_gate["rendered_text"])
+            # Exact standalone auto-merge semantics: "TRUE" and " true " must evaluate to False
+            for raw_am_val in ('"TRUE"', '" true "', '"${{ \'TRUE\' }}"'):
+                case_am_dir = td / f"am-exact-{abs(hash(raw_am_val))}"
+                (case_am_dir / ".github/workflows").mkdir(parents=True)
+                (case_am_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                    f"name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: {raw_am_val}\njobs:\n  gate:\n    runs-on: ubuntu-latest\n",
+                    encoding="utf-8",
+                )
+                self.assertIs(agent_rules.existing_gate_enables_auto_merge(case_am_dir), False, msg=raw_am_val)
+            # Preserving custom secrets: mappings and custom audit author inputs across thin-caller ref bumps
+            custom_thin_dir = td / "custom-secrets-authors-thin"
+            (custom_thin_dir / ".github/workflows").mkdir(parents=True)
+            custom_thin_text = agent_rules.render_thin_gate_caller_workflow(
+                reusable_ref="v1.8.0",
+                use_github_app_token=True,
+                secrets_map={
+                    "CODE_MOWER_GATE_AUTOMERGE_TOKEN": "${{ secrets.ORG_AM_TOKEN }}",
+                    "DISPATCH_TOKEN": "${{ secrets.ORG_DISPATCH_TOKEN }}",
+                    "CODE_MOWER_APP_ID": "${{ secrets.ORG_APP_ID }}",
+                    "CODE_MOWER_APP_PRIVATE_KEY": "${{ secrets.ORG_APP_KEY }}",
+                },
+                author_inputs={
+                    "claude_audit_bot_authors": "custom-claude-bot",
+                    "codex_audit_bot_authors": "${{ vars.ORG_CODEX_BOTS }}",
+                },
+            )
+            (custom_thin_dir / ".github/workflows/code-mower-gate.yml").write_text(custom_thin_text, encoding="utf-8")
+            custom_bump = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=custom_thin_dir, reusable_gate_ref="v1.8.1")
+            custom_gate = next(e for e in custom_bump.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            for expected_line in (
+                "code-mower-gate-reusable.yml@v1.8.1",
+                "CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.ORG_AM_TOKEN }}",
+                "DISPATCH_TOKEN: ${{ secrets.ORG_DISPATCH_TOKEN }}",
+                "CODE_MOWER_APP_ID: ${{ secrets.ORG_APP_ID }}",
+                "CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.ORG_APP_KEY }}",
+                'claude_audit_bot_authors: "custom-claude-bot"',
+                "codex_audit_bot_authors: ${{ vars.ORG_CODEX_BOTS }}",
+            ):
+                self.assertIn(expected_line, custom_gate["rendered_text"])
+            self.assertNotIn("audit_bot_authors_json:", custom_gate["rendered_text"])
+            # Unsupported secrets (secrets: inherit) fails closed during thin-caller regeneration
+            bad_sec_dir = td / "bad-secrets-inherit"
+            (bad_sec_dir / ".github/workflows").mkdir(parents=True)
+            (bad_sec_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Gate\non: [workflow_dispatch]\njobs:\n  gate:\n"
+                "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n"
+                "    secrets: inherit\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=bad_sec_dir, reusable_gate_ref="v1.8.1")
             bad_am_ctx_dir = td / "standalone-bad-am-ctx"
             (bad_am_ctx_dir / ".github/workflows").mkdir(parents=True)
             (bad_am_ctx_dir / ".github/workflows/code-mower-gate.yml").write_text(
@@ -648,13 +699,14 @@ class AgentRulesTests(unittest.TestCase):
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:
-                c1, c2, c3, c4, c5 = td / "caller-no-app.yml", td / "caller-with-app.yml", td / "caller-am-expr.yml", td / "caller-str-expr.yml", td / "caller-truthy.yml"
+                c1, c2, c3, c4, c5, c6 = td / "caller-no-app.yml", td / "caller-with-app.yml", td / "caller-am-expr.yml", td / "caller-str-expr.yml", td / "caller-truthy.yml", td / "caller-custom.yml"
                 c1.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0"), encoding="utf-8")
                 c2.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref=VALID_SHA, use_github_app_token=True), encoding="utf-8")
                 c3.write_text(expr_gate["rendered_text"], encoding="utf-8")
                 c4.write_text(mig_str_gate["rendered_text"], encoding="utf-8")
                 c5.write_text(truthy_gate["rendered_text"], encoding="utf-8")
-                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5)], text=True, capture_output=True, check=False)
+                c6.write_text(custom_gate["rendered_text"], encoding="utf-8")
+                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6)], text=True, capture_output=True, check=False)
                 self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
 
 
