@@ -162,9 +162,12 @@ class ExecutionSandboxTests(unittest.TestCase):
             venv = _make_fake_venv(base / "audit-venv", base_home=default_base, python_target=real_py)
             real_run, seen_argv = subprocess.run, []
 
-            def _run_verify(fake_stat, *, euid: int = 1000, run_patch=None, walk_patch=None, ro_mount=False):
+            def _ro_access(writable_paths: set[Path] = frozenset()):
+                return lambda p, mode, **_kw: True if mode == os.X_OK else (Path(p) in writable_paths if mode == os.W_OK else False)
+
+            def _run_verify(fake_stat, *, euid: int = 1000, run_patch=None, walk_patch=None, ro_mount=False, writable_paths: set[Path] = frozenset()):
                 ro_patch = mock.patch.object(execution_sandbox, "_is_readonly_mount", side_effect=ro_mount) if callable(ro_mount) else mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=ro_mount)
-                with mock.patch.object(execution_sandbox, "_stat_result", fake_stat), ro_patch, mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=euid, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.os.walk", side_effect=walk_patch) if walk_patch else nullcontext(), mock.patch("code_mower.execution_sandbox.subprocess.run", **(run_patch or {})) as run_mock:
+                with mock.patch.object(execution_sandbox, "_stat_result", fake_stat), ro_patch, mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=euid, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access(writable_paths)), mock.patch("code_mower.execution_sandbox.os.walk", side_effect=walk_patch) if walk_patch else nullcontext(), mock.patch("code_mower.execution_sandbox.subprocess.run", **(run_patch or {})) as run_mock:
                     return verify_readonly_sandbox(venv), run_mock
 
             with mock.patch("code_mower.execution_sandbox.subprocess.run") as unmocked_run:
@@ -187,21 +190,21 @@ class ExecutionSandboxTests(unittest.TestCase):
             (empty_home := base / "empty-base" / "bin").mkdir(parents=True)
             (empty_py := empty_home / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
             no_cfg_venv = _make_fake_venv(base / "no-cfg-venv", python_target=empty_py)
-            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as nocfg_mock:
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as nocfg_mock:
                 nocfg_report = verify_readonly_sandbox(no_cfg_venv)
             nocfg_mock.assert_not_called()
             self.assertFalse(nocfg_report.healthy or nocfg_report.readonly_permissions_ok)
             self.assertTrue(any("missing pyvenv.cfg" in issue for issue in nocfg_report.issues), nocfg_report.issues)
 
             (no_cfg_venv / "pyvenv.cfg").mkdir()
-            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as dircfg_mock:
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as dircfg_mock:
                 dircfg_report = verify_readonly_sandbox(no_cfg_venv)
             dircfg_mock.assert_not_called()
             self.assertFalse(dircfg_report.healthy or dircfg_report.readonly_permissions_ok)
             self.assertTrue(any("regular non-symlink file" in issue for issue in dircfg_report.issues), dircfg_report.issues)
             (no_cfg_venv / "pyvenv.cfg").rmdir()
             (no_cfg_venv / "pyvenv.cfg").symlink_to(base / "sys-py" / "lib" / "python3.12" / "site.py")
-            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as symcfg_mock:
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as symcfg_mock:
                 symcfg_report = verify_readonly_sandbox(no_cfg_venv)
             symcfg_mock.assert_not_called()
             self.assertFalse(symcfg_report.healthy or symcfg_report.readonly_permissions_ok)
@@ -209,7 +212,7 @@ class ExecutionSandboxTests(unittest.TestCase):
             (no_cfg_venv / "pyvenv.cfg").unlink()
 
             (no_cfg_venv / "pyvenv.cfg").write_text(f"home = {empty_home}\n", encoding="utf-8")
-            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as emp_mock:
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(no_cfg_venv, uid=0, external_root=base / "empty-base")), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as emp_mock:
                 emp_report = verify_readonly_sandbox(no_cfg_venv)
             emp_mock.assert_not_called()
             self.assertFalse(emp_report.healthy or emp_report.readonly_permissions_ok)
@@ -233,6 +236,14 @@ class ExecutionSandboxTests(unittest.TestCase):
                     run_mock.assert_not_called()
                     self.assertFalse(report.healthy or report.readonly_permissions_ok)
                     self.assertTrue(any(expected_msg in issue for issue in report.issues), report.issues)
+
+            # ACL / effective write permission check fails closed on 0o444 root-owned file and 0o755 root-owned ancestor
+            for acl_label, acl_path in (("file ACL write", venv / pkg_rel), ("ancestor ACL write", venv.parent)):
+                with self.subTest(case=acl_label):
+                    acl_report, acl_mock = _run_verify(_mock_stat_result(venv, uid=0, external_root=base / "sys-py"), writable_paths={acl_path})
+                    acl_mock.assert_not_called()
+                    self.assertFalse(acl_report.healthy or acl_report.readonly_permissions_ok)
+                    self.assertTrue(any("effective write access permitted (mode/ACL)" in issue for issue in acl_report.issues), acl_report.issues)
 
             # Same-dev writable bind mount under a read-only venv root fails closed
             bind_report, bind_mock = _run_verify(_mock_stat_result(venv, uid=1000, external_root=base / "sys-py"), euid=1000, ro_mount=lambda p: p != (venv / "lib"))
@@ -319,19 +330,19 @@ class ExecutionSandboxTests(unittest.TestCase):
                 ("symlinked stdlib dir with writable file", _stat_with_base(linked_mode=0o664), "writable base python stdlib"),
             ):
                 with self.subTest(case=sub_label):
-                    with mock.patch.object(execution_sandbox, "_stat_result", stat_fn), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as copied_mock:
+                    with mock.patch.object(execution_sandbox, "_stat_result", stat_fn), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as copied_mock:
                         copied_report = verify_readonly_sandbox(copied_venv)
                     copied_mock.assert_not_called()
                     self.assertFalse(copied_report.healthy or copied_report.readonly_permissions_ok)
                     self.assertTrue(any(expected_issue in issue for issue in copied_report.issues), copied_report.issues)
 
             ok_probe = subprocess.CompletedProcess(["python"], 0, stdout=json.dumps({"version": [3, 12, 10], "pytest": True, "unittest": True}), stderr="")
-            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base()), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
+            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base()), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
                 copied_ok = verify_readonly_sandbox(copied_venv)
             self.assertTrue(copied_ok.healthy and copied_ok.readonly_permissions_ok, copied_ok.issues)
 
             (copied_venv / "pyvenv.cfg").write_text("home = /opt/\x00bad\n", encoding="utf-8")
-            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base()), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as nul_mock:
+            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base()), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as nul_mock:
                 nul_report = verify_readonly_sandbox(copied_venv)
             nul_mock.assert_not_called()
             self.assertFalse(nul_report.healthy or nul_report.readonly_permissions_ok)
@@ -345,7 +356,7 @@ class ExecutionSandboxTests(unittest.TestCase):
             (fw_root / "lib" / "python3.12" / "site-packages" / "stub.py").write_text("x = 1\n", encoding="utf-8")
             (copied_venv / "pyvenv.cfg").write_text(f"home = {fw_bin}\n", encoding="utf-8")
             fw_stat_stub = _mock_stat_result(copied_venv, uid=0, external_root=fw_root)
-            with mock.patch.object(execution_sandbox, "_stat_result", fw_stat_stub), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as stub_mock:
+            with mock.patch.object(execution_sandbox, "_stat_result", fw_stat_stub), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as stub_mock:
                 stub_report = verify_readonly_sandbox(copied_venv)
             stub_mock.assert_not_called()
             self.assertFalse(stub_report.healthy or stub_report.readonly_permissions_ok)
@@ -355,14 +366,14 @@ class ExecutionSandboxTests(unittest.TestCase):
             (fw_os_py := fw_stdlib / "os.py").write_text("# stdlib\n", encoding="utf-8")
             (fw_stdlib / "site.py").write_text("# stdlib\n", encoding="utf-8")
             fw_bad = _mock_stat_result(copied_venv, uid=0, external_root=fw_root, parent_overrides={fw_os_py: (0o664, 0)})
-            with mock.patch.object(execution_sandbox, "_stat_result", fw_bad), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as fw_bad_mock:
+            with mock.patch.object(execution_sandbox, "_stat_result", fw_bad), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as fw_bad_mock:
                 fw_bad_report = verify_readonly_sandbox(copied_venv)
             fw_bad_mock.assert_not_called()
             self.assertFalse(fw_bad_report.healthy or fw_bad_report.readonly_permissions_ok)
             self.assertTrue(any("writable base python stdlib" in issue for issue in fw_bad_report.issues), fw_bad_report.issues)
 
             fw_ok_stat = _mock_stat_result(copied_venv, uid=0, external_root=fw_root)
-            with mock.patch.object(execution_sandbox, "_stat_result", fw_ok_stat), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
+            with mock.patch.object(execution_sandbox, "_stat_result", fw_ok_stat), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
                 fw_ok_report = verify_readonly_sandbox(copied_venv)
             self.assertTrue(fw_ok_report.healthy and fw_ok_report.readonly_permissions_ok, fw_ok_report.issues)
 
@@ -370,12 +381,12 @@ class ExecutionSandboxTests(unittest.TestCase):
             (fw_app_bin := fw_root / "Frameworks" / "Python.framework" / "Versions" / "3.12" / "Resources" / "Python.app" / "Contents" / "MacOS").mkdir(parents=True)
             (fw_app_exe := fw_app_bin / "Python").write_text("#!/bin/sh\n", encoding="utf-8")
             (copied_venv / "pyvenv.cfg").write_text(f"home = {empty_home}\nexecutable = {fw_app_exe}\n", encoding="utf-8")
-            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(copied_venv, uid=0, external_root=base, parent_overrides={fw_os_py: (0o664, 0)})), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as app_bad_mock:
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(copied_venv, uid=0, external_root=base, parent_overrides={fw_os_py: (0o664, 0)})), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run") as app_bad_mock:
                 app_bad_report = verify_readonly_sandbox(copied_venv)
             app_bad_mock.assert_not_called()
             self.assertFalse(app_bad_report.healthy or app_bad_report.readonly_permissions_ok)
             self.assertTrue(any("writable base python stdlib" in issue for issue in app_bad_report.issues), app_bad_report.issues)
-            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(copied_venv, uid=0, external_root=base)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
+            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(copied_venv, uid=0, external_root=base)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", side_effect=_ro_access()), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=ok_probe):
                 app_ok_report = verify_readonly_sandbox(copied_venv)
             self.assertTrue(app_ok_report.healthy and app_ok_report.readonly_permissions_ok, app_ok_report.issues)
 

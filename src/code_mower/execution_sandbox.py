@@ -170,10 +170,23 @@ def build_sandbox_env(
     return ExecutionSandboxPlan(ExecutionSandboxSpec(worktree, venv_root, resolved_tmp, tuple(extra_bins), allow_network), worktree, venv_root, run_root, dirs["tmp"], dirs["home"], env)
 
 
-def _check_entry_readonly(st: os.stat_result, rel: str, kind: str, *, euid: int, ro_mount: bool, external_target: bool = False) -> list[str]:
+def _has_effective_write_access(path: Path) -> bool:
+    try:
+        if os.access in os.supports_effective_ids:
+            return os.access(path, os.W_OK, effective_ids=True)
+        return os.access(path, os.W_OK)
+    except (OSError, ValueError, NotImplementedError):
+        return True
+
+
+def _check_entry_readonly(
+    path: Path, st: os.stat_result, rel: str, kind: str, *, euid: int, ro_mount: bool, external_target: bool = False,
+) -> list[str]:
     issues = [f"writable {kind}: {rel}"] if st.st_mode & (_GROUP_OTHER_WRITE if external_target else _WRITE_BITS) else []
     if not ro_mount and (euid == 0 or st.st_uid == euid):
         issues.append(f"{kind} owned by current user (can chmod +w): {rel}")
+    if not ro_mount and _has_effective_write_access(path):
+        issues.append(f"effective write access permitted (mode/ACL) on {kind}: {rel}")
     return issues
 
 
@@ -185,7 +198,7 @@ def _check_ancestor_dirs(target: Path, *, euid: int) -> list[str]:
         if (anc_st := _stat_result(anc)) is None:
             issues.append(f"unreadable parent directory: {anc}")
         else:
-            issues.extend(_check_entry_readonly(anc_st, str(anc), "parent directory", euid=euid, ro_mount=False, external_target=True))
+            issues.extend(_check_entry_readonly(anc, anc_st, str(anc), "parent directory", euid=euid, ro_mount=False, external_target=True))
         if len(issues) >= 20:
             return issues[:20]
     return issues
@@ -198,10 +211,10 @@ def _check_external_entry(path: Path, *, euid: int, label: str, expected_dev: in
         if (tst := _stat_result(path, follow=True)) is None or (resolved := _resolve_strict(path)) is None:
             return [f"broken {label} symlink: {path}"]
         ro = _is_readonly_mount(resolved)
-        res = _check_entry_readonly(tst, str(resolved), label, euid=euid, ro_mount=ro, external_target=True)
+        res = _check_entry_readonly(resolved, tst, str(resolved), label, euid=euid, ro_mount=ro, external_target=True)
         return res + ([] if ro else _check_ancestor_dirs(resolved, euid=euid))
     issues = [f"nested mount inside {label}: {path}"] if expected_dev is not None and lst.st_dev != expected_dev else []
-    issues.extend(_check_entry_readonly(lst, str(path), label, euid=euid, ro_mount=_is_readonly_mount(path), external_target=True))
+    issues.extend(_check_entry_readonly(path, lst, str(path), label, euid=euid, ro_mount=_is_readonly_mount(path), external_target=True))
     return issues
 
 
@@ -374,7 +387,7 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
             continue
         parsed[k] = resolved
         ro = _is_readonly_mount(resolved)
-        issues.extend(_check_entry_readonly(st, str(resolved), f"base python {k}", euid=euid, ro_mount=ro, external_target=True))
+        issues.extend(_check_entry_readonly(resolved, st, str(resolved), f"base python {k}", euid=euid, ro_mount=ro, external_target=True))
         if not ro:
             issues.extend(_check_ancestor_dirs(resolved, euid=euid))
         if len(issues) >= 20:
@@ -448,7 +461,7 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
             continue
         if st.st_dev != root_dev:
             issues.append(f"nested mount inside venv: {rel_dir}")
-        issues.extend(_check_entry_readonly(st, rel_dir, "directory", euid=euid, ro_mount=_is_readonly_mount(cur)))
+        issues.extend(_check_entry_readonly(cur, st, rel_dir, "directory", euid=euid, ro_mount=_is_readonly_mount(cur)))
         for cand in (cur / n for n in dirnames if (cur / n).is_symlink()):
             if (resolved_dir := _resolve_strict(cand)) is None:
                 issues.append(f"broken symlink directory: {cand.relative_to(venv_root)}")
@@ -467,13 +480,13 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
                     ext, target_ro = not resolved.is_relative_to(venv_root), _is_readonly_mount(resolved)
                     if not ext and tst.st_dev != root_dev:
                         issues.append(f"nested mount inside venv: {rel_file}")
-                    issues.extend(_check_entry_readonly(tst, rel_file, "symlink target", euid=euid, ro_mount=target_ro, external_target=ext))
+                    issues.extend(_check_entry_readonly(resolved, tst, rel_file, "symlink target", euid=euid, ro_mount=target_ro, external_target=ext))
                     if ext and not target_ro:
                         issues.extend(_check_ancestor_dirs(resolved, euid=euid))
             else:
                 if lst.st_dev != root_dev:
                     issues.append(f"nested mount inside venv: {rel_file}")
-                issues.extend(_check_entry_readonly(lst, rel_file, "file", euid=euid, ro_mount=_is_readonly_mount(fpath)))
+                issues.extend(_check_entry_readonly(fpath, lst, rel_file, "file", euid=euid, ro_mount=_is_readonly_mount(fpath)))
             if len(issues) >= 20:
                 return issues[:20]
     return issues
