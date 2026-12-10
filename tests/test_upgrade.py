@@ -3018,6 +3018,22 @@ class UpgradeTests(unittest.TestCase):
         self.assertIn("needs: receipt", pub_priors["v1.6.2"])
         self.assertIn("v1.7.0", gate_priors)
         self.assertIn("v1.6.2", req_priors)
+        local_audit_priors = dict(
+            upgrade._reconstruct_prior_workflow_templates(
+                "self-hosted-local-audit.yml.j2",
+                (wf_dir / "self-hosted-local-audit.yml.j2").read_text(encoding="utf-8"),
+                baselines,
+            )
+        )
+        stale_priors = dict(
+            upgrade._reconstruct_prior_workflow_templates(
+                "review-clear-stale.yml.j2",
+                (wf_dir / "review-clear-stale.yml.j2").read_text(encoding="utf-8"),
+                baselines,
+            )
+        )
+        self.assertIn("v1.6.2", local_audit_priors)
+        self.assertIn("v1.6.1", stale_priors)
 
         for mode_label, extra_ctx in (
             ("pyyaml", None),
@@ -3040,9 +3056,13 @@ class UpgradeTests(unittest.TestCase):
                 pub_path = repo / ".github/workflows/local-audit-publication.yml"
                 gate_path = repo / ".github/workflows/code-mower-gate.yml"
                 req_path = repo / ".github/workflows/local-audit-request.yml"
+                local_audit_path = repo / ".github/workflows/local-cli-audit.yml"
+                stale_path = repo / ".github/workflows/codex-clear-stale.yml"
                 head_pub = pub_path.read_text(encoding="utf-8")
                 head_gate = gate_path.read_text(encoding="utf-8")
                 head_req = req_path.read_text(encoding="utf-8")
+                head_local_audit = local_audit_path.read_text(encoding="utf-8")
+                head_stale = stale_path.read_text(encoding="utf-8")
                 self.assertIn("needs: [publish, receipt]", head_pub)
 
                 v162_pub = upgrade._render_workflow_template_text(
@@ -3054,13 +3074,34 @@ class UpgradeTests(unittest.TestCase):
                 v162_req = upgrade._render_workflow_template_text(
                     init, req_priors["v1.6.2"], entries[".github/workflows/local-audit-request.yml"]
                 )
+                v162_local_audit = upgrade._render_workflow_template_text(
+                    init,
+                    local_audit_priors["v1.6.2"],
+                    entries[".github/workflows/local-cli-audit.yml"],
+                    prior_version="v1.6.2",
+                    baselines=baselines,
+                )
+                self.assertIn("recompute_gate:", v162_local_audit)
+                self.assertIn("GH_TOKEN: ${{ github.token }}", v162_local_audit)
+                self.assertNotIn("actions/create-github-app-token", v162_local_audit)
+                v161_stale = upgrade._render_workflow_template_text(
+                    init,
+                    stale_priors["v1.6.1"],
+                    entries[".github/workflows/codex-clear-stale.yml"],
+                    prior_version="v1.6.1",
+                    baselines=baselines,
+                )
+                self.assertIn("contents: read", v161_stale)
 
                 # (1) Unmodified v1.6.2 local-audit-publication.yml, v1.7.0 code-mower-gate.yml,
-                # and v1.6.2 local-audit-request.yml all upgrade cleanly WITHOUT --replace-workflows
-                # and without mistaking old upstream GH_TOKEN defaults for local overrides.
+                # v1.6.2 local-audit-request.yml, v1.6.2 local-cli-audit.yml (with v1.6.2
+                # recompute_gate fragment), and v1.6.1 codex-clear-stale.yml all upgrade cleanly
+                # WITHOUT --replace-workflows and with ZERO bogus preserved_overrides.
                 pub_path.write_text(v162_pub, encoding="utf-8")
                 gate_path.write_text(v170_gate, encoding="utf-8")
                 req_path.write_text(v162_req, encoding="utf-8")
+                local_audit_path.write_text(v162_local_audit, encoding="utf-8")
+                stale_path.write_text(v161_stale, encoding="utf-8")
                 if extra_ctx is not None:
                     with extra_ctx:
                         res, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
@@ -3071,6 +3112,8 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(pub_path.read_text(encoding="utf-8"), head_pub)
                 self.assertEqual(gate_path.read_text(encoding="utf-8"), head_gate)
                 self.assertEqual(req_path.read_text(encoding="utf-8"), head_req)
+                self.assertEqual(local_audit_path.read_text(encoding="utf-8"), head_local_audit)
+                self.assertEqual(stale_path.read_text(encoding="utf-8"), head_stale)
 
                 # (2) A v1.6.2 workflow with a supported custom permissions block upgrades cleanly
                 # to HEAD while preserving the custom permissions override.

@@ -1,5 +1,10 @@
 {
   "schema_version": 1,
+  "fragments": {
+    "v1.6.2": {
+      "local_audit_recompute_gate_job": "\n  recompute_gate:\n    name: recompute Code Mower gate\n    needs: [prepare, audit]\n    if: >-\n      always() &&\n      needs.audit.result != 'success' &&\n      needs.prepare.outputs.ready == 'true' &&\n      needs.prepare.outputs.pr_number != '' &&\n      needs.prepare.outputs.head_sha != ''\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    permissions:\n      actions: write\n    steps:\n      - name: Dispatch Code Mower gate recomputation\n        env:\n          GH_TOKEN: ${{ github.token }}\n          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}\n          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}\n        run: |\n          set -euo pipefail\n          gh workflow run code-mower-gate.yml \\\n            --repo \"${GITHUB_REPOSITORY}\" \\\n            --ref \"${{ github.event.repository.default_branch }}\" \\\n            -f \"pr_number=${PR_NUMBER}\" \\\n            -f \"head_sha=${HEAD_SHA}\""
+    }
+  },
   "templates": {
     "blind-review-artifacts-dry-run.yml.j2": [
       {

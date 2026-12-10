@@ -3680,9 +3680,17 @@ def _reconstruct_prior_workflow_templates(
     return reconstructed
 
 
-def _render_workflow_template_text(init_mod: Any, raw_text: str, entry: Mapping[str, Any]) -> str:
+def _render_workflow_template_text(
+    init_mod: Any,
+    raw_text: str,
+    entry: Mapping[str, Any],
+    *,
+    prior_version: str | None = None,
+    baselines: Mapping[str, Any] | None = None,
+) -> str:
     src = str(entry.get("source") or "")
     if src == "shared-stale-label-template":
+        supports_dispatch = 'CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: ""' in raw_text
         return init_mod._render_stale_workflow_template(
             raw_text,
             lane=str(entry.get("stale_lane") or "devin"),
@@ -3690,13 +3698,25 @@ def _render_workflow_template_text(init_mod: Any, raw_text: str, entry: Mapping[
                 entry.get("local_audit_runner_enabled_var")
                 or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
             ),
-            local_review_dispatch=bool(entry.get("local_review_dispatch")),
+            local_review_dispatch=bool(entry.get("local_review_dispatch")) and supports_dispatch,
         )
     if init_mod._workflow_template_needs_render(src):
-        rendered = init_mod._render_workflow_template(raw_text, entry)
+        render_entry: Mapping[str, Any] = entry
+        if prior_version and isinstance(baselines, Mapping):
+            fragments = baselines.get("fragments")
+            ver_frags = fragments.get(prior_version) if isinstance(fragments, Mapping) else None
+            if isinstance(ver_frags, Mapping):
+                overrides = {
+                    str(k): str(v)
+                    for k, v in ver_frags.items()
+                    if entry.get(k)
+                }
+                if overrides:
+                    render_entry = {**entry, **overrides}
+        rendered = init_mod._render_workflow_template(raw_text, render_entry)
         return rendered.replace(
             "__LOCAL_AUDIT_RUNNER_LABEL__",
-            str(entry.get("local_audit_runner_label") or ""),
+            str(render_entry.get("local_audit_runner_label") or ""),
         )
     return raw_text
 
@@ -3942,7 +3962,13 @@ def _match_prior_workflow_baseline(
     priors = _reconstruct_prior_workflow_templates(tmpl_path.name, current_raw_text, baselines)
     for prior_version, prior_raw in priors:
         try:
-            prior_base = _render_workflow_template_text(init_mod, prior_raw, entry)
+            prior_base = _render_workflow_template_text(
+                init_mod,
+                prior_raw,
+                entry,
+                prior_version=prior_version,
+                baselines=baselines,
+            )
         except (OSError, KeyError, ValueError):
             continue
         prior_overrides: list[dict[str, str]] = []
