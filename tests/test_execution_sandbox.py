@@ -271,6 +271,13 @@ class ExecutionSandboxTests(unittest.TestCase):
                 copied_ok = verify_readonly_sandbox(copied_venv)
             self.assertTrue(copied_ok.healthy and copied_ok.readonly_permissions_ok, copied_ok.issues)
 
+            (copied_venv / "pyvenv.cfg").write_text("home = /opt/\x00bad\n", encoding="utf-8")
+            with mock.patch.object(execution_sandbox, "_stat_result", _stat_with_base()), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=1000, create=True), mock.patch("code_mower.execution_sandbox.os.access", return_value=True), mock.patch("code_mower.execution_sandbox.subprocess.run") as nul_mock:
+                nul_report = verify_readonly_sandbox(copied_venv)
+            nul_mock.assert_not_called()
+            self.assertFalse(nul_report.healthy or nul_report.readonly_permissions_ok)
+            self.assertTrue(any("invalid pyvenv.cfg home" in issue for issue in nul_report.issues), nul_report.issues)
+
     def test_render_sandbox_dockerfile_snippet_validation_and_injection_rejection(self) -> None:
         py_only = render_sandbox_dockerfile_snippet(python_version="3.12", requirements_file="deps/audit.txt")
         for expected in ("FROM python:3.12-slim-bookworm AS audit-sandbox", 'COPY ["deps/audit.txt", "/tmp/requirements-audit.txt"]', "uv pip compile pyproject.toml --extra test -o deps/audit.txt", "chmod -R a-w /opt/audit-venv", "USER ${CODE_MOWER_UID}:${CODE_MOWER_GID}"):

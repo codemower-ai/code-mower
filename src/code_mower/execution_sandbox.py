@@ -72,7 +72,7 @@ class SandboxHealthReport:
 def _stat_result(path: Path, *, follow: bool = False) -> os.stat_result | None:
     try:
         return (os.stat if follow else os.lstat)(path)
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -81,14 +81,14 @@ def _is_readonly_mount(path: Path) -> bool:
         return False
     try:
         return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
 def _resolve_strict(path: Path) -> Path | None:
     try:
         return path.resolve(strict=True)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return None
 
 
@@ -271,9 +271,9 @@ def _check_pyvenv_base(venv_root: Path, *, euid: int) -> list[str]:
         k, raw = key.strip().lower(), val.strip()
         if k not in ("home", "base-prefix", "base-exec-prefix", "executable"):
             continue
-        p = Path(raw) if raw else None
+        p = Path(raw) if raw and "\x00" not in raw else None
         if p is None or not p.is_absolute() or (resolved := _resolve_strict(p)) is None:
-            issues.append(f"invalid pyvenv.cfg {k}: {raw or '<empty>'}")
+            issues.append(f"invalid pyvenv.cfg {k}: {raw.replace(chr(0), '<NUL>') or '<empty>'}")
             continue
         st = _stat_result(resolved)
         if st is None or not (stat.S_ISREG(st.st_mode) if k == "executable" else stat.S_ISDIR(st.st_mode)):
