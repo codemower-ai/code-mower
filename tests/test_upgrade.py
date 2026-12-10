@@ -1154,7 +1154,19 @@ class UpgradeTests(unittest.TestCase):
             chk_r, chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((chk_c, chk_r["summary"]["updated"]), (0, 0))
 
-            # Removing dispatch-lanes.yml still detects custom-bot from docs/lanes/custom-bot.md.
+            # Arbitrary Markdown files under docs/lanes/ (e.g. troubleshooting.md) are NOT
+            # inferred as enabled builder lanes when dispatch-lanes.yml is absent.
+            arb_repo = _make_repo(root, "arbitrary_lane_doc")
+            (arb_repo / "docs/lanes").mkdir(parents=True, exist_ok=True)
+            (arb_repo / "docs/lanes/troubleshooting.md").write_text("# Troubleshooting\n", encoding="utf-8")
+            arb_r, arb_c = upgrade.run_upgrade(repo=arb_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((arb_c, arb_r["builders"]), (0, []))
+            (arb_repo / "docs/lanes/codex.md").write_text("# Codex lane\n", encoding="utf-8")
+            arb_r2, arb_c2 = upgrade.run_upgrade(repo=arb_repo, profile="recommended", dry_run=True, no_actionlint=True)
+            self.assertEqual((arb_c2, arb_r2["builders"]), (0, ["codex"]))
+            self.assertNotIn("troubleshooting", arb_r2["builders"])
+
+            # Removing dispatch-lanes.yml still detects custom-bot when corroborated by docs/lanes/README.md.
             dispatch.unlink()
             r_doc_only, c_doc_only = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             self.assertEqual((c_doc_only, r_doc_only["builders"]), (0, ["codex", "custom-bot"]))
@@ -1564,6 +1576,27 @@ class UpgradeTests(unittest.TestCase):
             leftovers = list(tmp_repo.glob(".code-mower-upgrade-*.tmp"))
             self.assertEqual(leftovers, [])
             self.assertFalse((tmp_repo / "sample.txt").exists())
+
+            # (f) Repository-specific support script paths in managed workflows (e.g. weekly-status.yml
+            # invoking tools/custom_status_report.py or scripts/custom_helper.sh) fail closed instead
+            # of being silently overwritten.
+            sup_repo = _make_repo(root, "custom_support_paths")
+            weekly = sup_repo / ".github/workflows/weekly-status.yml"
+            weekly_custom = weekly.read_text(encoding="utf-8").replace(
+                "tools/status_report.py",
+                "tools/custom_status_report.py",
+                1,
+            )
+            weekly.write_text(weekly_custom, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as sup_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", no_actionlint=True)
+            self.assertIn("tools/custom_status_report.py", str(sup_ctx.exception))
+            self.assertEqual(weekly.read_text(encoding="utf-8"), weekly_custom)
+            weekly_script = weekly_custom.replace("tools/custom_status_report.py", "./scripts/custom_helper.sh", 1)
+            weekly.write_text(weekly_script, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as sup_script_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("scripts/custom_helper.sh", str(sup_script_ctx.exception))
 
 
 if __name__ == "__main__":

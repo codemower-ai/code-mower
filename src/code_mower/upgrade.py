@@ -52,6 +52,12 @@ ALL_TOKEN_BIND_RE = re.compile(
 )
 BLOCK_SCALAR_INDICATORS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
 MAC_RUNNER_ALLOWED_CASE_RE = re.compile(r"""(?m)^\s*case\s+["']?\$\{?LANE\}?["']?\s+in\s+([^)\n]+)\)""")
+LANE_README_ROW_RE = re.compile(
+    r"""(?m)^\|\s*[^|\n]+\|\s*`lanes/([A-Za-z0-9][A-Za-z0-9_-]*)\.md`\s*\|\s*`builder:[^`\n]+`\s*\|\s*`dispatched:([A-Za-z0-9][A-Za-z0-9_-]*)`\s*\|"""
+)
+WORKFLOW_SUPPORT_PATH_RE = re.compile(
+    r"""(?:(?<![A-Za-z0-9_./-])(?:\./)?|(?<=\}/))((?:tools|scripts)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)(?![A-Za-z0-9_./-])"""
+)
 
 
 def _load_yaml_module() -> Any | None:
@@ -331,12 +337,24 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
                     raise UpgradeError(f"invalid builder lane in {dispatch_rel}: {exc}; pass --builders <lanes>", config_valid=True) from exc
             return tuple(dict.fromkeys(detected))
 
+    known_lanes = set(getattr(init_mod, "BUILDER_DEFAULT_DOC_SLUGS", ("claude", "codex", "cursor", "devin"))) | set(
+        getattr(init_mod, "BUILDER_ALIAS_TO_LANE", ())
+    )
     docs_dir, lanes_dir = repo_root / "docs", repo_root / "docs" / "lanes"
     if not docs_dir.is_symlink() and not lanes_dir.is_symlink() and lanes_dir.is_dir():
+        readme_lanes: set[str] = set()
+        readme_path = lanes_dir / "README.md"
+        if not readme_path.is_symlink() and readme_path.is_file():
+            readme_text = _read_utf8(readme_path, "docs/lanes/README.md")
+            for m in LANE_README_ROW_RE.finditer(readme_text):
+                readme_lanes.add(m.group(1).lower())
+                readme_lanes.add(m.group(2).lower())
         for md in sorted(lanes_dir.glob("*.md")):
             if md.is_symlink() or not md.is_file() or md.name.lower() == "readme.md":
                 continue
-            _add_lane(md.stem)
+            stem_lower = md.stem.lower()
+            if stem_lower in known_lanes or stem_lower in readme_lanes:
+                _add_lane(md.stem)
 
     repo_only = [{"path": p, "classification": "repo-only"} for p in sorted(cm_migration.SETUP_DRIFT_BUILDER_PATHS) if _validate_managed_path(repo_root, p).is_file()]
     hint = cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False)
@@ -1472,6 +1490,18 @@ def _repair_mode(repo_root: Path, rel_path: str, target_mode: int) -> None:
     os.chmod(target, new_mode)
 
 
+def _extract_workflow_support_paths(text: str) -> set[str]:
+    paths: set[str] = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cleaned = _strip_yaml_comment(line)
+        for m in WORKFLOW_SUPPORT_PATH_RE.finditer(cleaned):
+            paths.add(m.group(1))
+    return paths
+
+
 def _merge_labels_summary(existing: str, generated_labels: Sequence[str]) -> tuple[str, bool]:
     gen_list = [str(lbl).strip() for lbl in generated_labels if str(lbl).strip()]
     gen_set = set(gen_list)
@@ -1556,6 +1586,12 @@ def run_upgrade(
             rendered, app_ok = _preserve_github_app_token_step(existing, rendered, rel_path, overrides=preserved_overrides)
             if app_ok:
                 preserved.add("github_app_token_step")
+            custom_support_paths = sorted(_extract_workflow_support_paths(existing) - _extract_workflow_support_paths(rendered))
+            if custom_support_paths:
+                raise UpgradeError(
+                    f"cannot overwrite repository-specific workflow support path(s) ({', '.join(custom_support_paths)}) in {rel_path}; review manually",
+                    config_valid=True,
+                )
         if _is_github_workflow_path(rel_path):
             workflows.append((rel_path, rendered))
         file_extra: dict[str, Any] = {}
