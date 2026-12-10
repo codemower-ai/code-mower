@@ -22,8 +22,6 @@ _LANE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}\Z")
 _AUTHORITY_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38})(?:\[bot\])?\Z")
 _GHA_EXPR_RE = re.compile(r"^\$\{\{[^\r\n]+\}\}\Z")
-_BOOL_EXPR_OP_RE = re.compile(r"==|!=|<=|>=|<|>")
-_BOOL_EXPR_FN_RE = re.compile(r"^(?:contains|startsWith|endsWith|always|success|failure|cancelled)\s*\(")
 _NON_CALLER_CTX_RE = re.compile(r"\b(?:steps|needs|job|runner|env|matrix|strategy|secrets)\.")
 _STD_APP_SECRETS_IF_RE = re.compile(
     r"^(?:"
@@ -323,20 +321,16 @@ def _standalone_expr_to_bool_expr(expr: str) -> bool | str:
         return True
     if lower in {"false", "'false'", '"false"'}:
         return False
-    if _BOOL_EXPR_OP_RE.search(inner) or inner.startswith("!") or _BOOL_EXPR_FN_RE.match(inner):
-        return expr
-    return f"${{{{ ({inner}) == 'true' }}}}"
+    return f"${{{{ format('{{0}}', {inner}) == 'true' }}}}"
 
 
 def _if_expr_to_bool_expr(expr: str) -> bool | str:
     inner = expr[3:-2].strip()
     lower = inner.lower()
-    if lower in {"true", "'true'", '"true"'}:
+    if lower == "true":
         return True
-    if lower in {"false", "'false'", '"false"', "''", '""'}:
+    if lower == "false":
         return False
-    if _BOOL_EXPR_OP_RE.search(inner) or inner.startswith("!") or _BOOL_EXPR_FN_RE.match(inner):
-        return expr
     return f"${{{{ !!({inner}) }}}}"
 
 
