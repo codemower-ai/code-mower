@@ -198,6 +198,10 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((pc, pr["pin_ref"]), (0, "v1.8.0"))
             self.assertIn('CODE_MOWER_STANDALONE_REF="v1.8.0"', pin_file.read_text(encoding="utf-8"))
 
+            pr_plus, pc_plus = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.7.0+build.1", no_actionlint=True)
+            self.assertEqual((pc_plus, pr_plus["pin_ref"]), (0, "v1.7.0+build.1"))
+            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.7.0+build.1"', pin_file.read_text(encoding="utf-8"))
+
             # Step injection must never splice into on.pull_request.paths or rewrite unrelated jobs.
             gen_wf = (
                 "name: Shadow\non:\n  pull_request:\n    paths:\n      - \"tools/code_mower\"\n"
@@ -395,6 +399,29 @@ class UpgradeTests(unittest.TestCase):
         merged_bq, ok_bq = upgrade._preserve_github_app_token_step(ex_both_quoted, gen_both_app, ".github/workflows/dual.yml")
         self.assertTrue(ok_bq)
         self.assertEqual(yaml.safe_load(merged_bq)["jobs"]["gate"]["steps"][1]["env"]["GH_TOKEN"], "${{ github.token }}")
+
+        # Explicit no-fallback App-token binding (`${{ steps.app-token.outputs.token }}`)
+        # is preserved verbatim without adding `|| github.token` in both dual-App and injected jobs.
+        ex_no_fb_dual = gen_both_app.replace(
+            "GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}",
+            "GH_TOKEN: ${{ steps.app-token.outputs.token }}",
+            1,
+        )
+        merged_nfd, ok_nfd = upgrade._preserve_github_app_token_step(ex_no_fb_dual, gen_both_app, ".github/workflows/dual.yml")
+        self.assertTrue(ok_nfd)
+        parsed_nfd = yaml.safe_load(merged_nfd)
+        self.assertEqual(parsed_nfd["jobs"]["gate"]["steps"][1]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token }}")
+        self.assertEqual(parsed_nfd["jobs"]["gate"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
+        ex_no_fb_mixed = ex_mixed.replace(
+            "GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}",
+            "GH_TOKEN: ${{ steps.app-token.outputs.token }}",
+            1,
+        )
+        merged_nfm, ok_nfm = upgrade._preserve_github_app_token_step(ex_no_fb_mixed, gen_mixed, ".github/workflows/mixed.yml")
+        self.assertTrue(ok_nfm)
+        parsed_nfm = yaml.safe_load(merged_nfm)
+        self.assertEqual(parsed_nfm["jobs"]["deploy"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token }}")
+        self.assertEqual(parsed_nfm["jobs"]["deploy"]["steps"][3]["env"]["GH_TOKEN"], "${{ github.token }}")
         with self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_github_app_token_step(
                 ex_both_app,
