@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Zero-setup read-only local retroactive PR replay (`code-mower replay`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, NoReturn
+
+from . import audit_publication, preflight, prompts as review_prompts
+
+REPLAY_SCHEMA, REPLAY_ERROR_SCHEMA = "code_mower.replayReport.v1", "code_mower.replayError.v1"
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+DEFAULT_LAST, MAX_LAST, DEFAULT_REF, DEFAULT_MAX_DIFF_BYTES = 5, 25, "HEAD", 120_000
+DEFAULT_LANES: tuple[str, ...] = ("claude", "codex")
+LINE_TOLERANCE, MAX_SUBJECT_CHARS, EXIT_OK, EXIT_ERROR = 5, 200, 0, 2
+_DIFF_FLAGS = ("diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none")
+
+
+class ReplayError(ValueError):
+    """Expected local replay configuration, git, or invocation error."""
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+@dataclass(frozen=True)
+class ReplayCommit:
+    sha: str
+    parents: tuple[str, ...]
+    subject: str
+    files: tuple[str, ...]
+    diff_text: str
+    diff_bytes: int
+    truncated: bool = False
+    @property
+    def base_sha(self) -> str: return self.parents[0] if self.parents else EMPTY_TREE_SHA
+
+
+@dataclass(frozen=True)
+class ReplayReport:
+    schema: str
+    ref: str
+    lanes: tuple[str, ...]
+    dry_run: bool
+    read_only: bool
+    commits_requested: int
+    commits_total: int
+    commits_ok: int
+    commits_errored: int
+    commits_skipped_oversized: int
+    severity_counts: dict[str, int]
+    findings_total: int
+    cross_vendor: dict[str, int]
+    commits: tuple[dict[str, Any], ...]
+    def to_dict(self) -> dict[str, Any]: return {**(d := asdict(self)), "lanes": list(d["lanes"]), "commits": list(d["commits"])}
+    def to_json(self) -> str: return json.dumps(self.to_dict(), indent=2, sort_keys=True)
+
+
+def _check_int(val: Any, name: str, lo: int, hi: int, code: str) -> int:
+    if isinstance(val, bool) or type(val) is not int or not (lo <= val <= hi):
+        raise ReplayError(code, f"{name} must be an integer between {lo} and {hi}")
+    return val
+
+def _check_ref(ref: Any) -> str:
+    if not isinstance(ref, str) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in ref):
+        raise ReplayError("INVALID_REF", "git ref must be a clean non-empty string")
+    try:
+        return preflight.validate_base_ref(ref)
+    except preflight.PreflightError as exc:
+        raise ReplayError("INVALID_REF", exc.message) from exc
+
+def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(lanes, (str, bytes, bytearray)) or not isinstance(lanes, Sequence) or not lanes:
+        raise ReplayError("INVALID_LANES", "lanes must be a non-empty sequence of reviewer lanes")
+    resolved: list[str] = []
+    for raw in lanes:
+        canon = preflight.LANE_ALIASES.get(preflight._canonical_token(raw)) if isinstance(raw, str) and raw.strip() else None
+        if canon not in preflight.SUPPORTED_LANES:
+            raise ReplayError("INVALID_LANES", f"unsupported replay lane: {raw!r}; choose from {', '.join(preflight.SUPPORTED_LANES)}")
+        if canon not in resolved:
+            resolved.append(canon)
+    return tuple(resolved)
+
+
+def _git(root: Path, args: Sequence[str], *, max_bytes: int = preflight.MAX_RUNNER_OUTPUT_BYTES, allow_exceeded: bool = False, fail_msg: str = "", fail_code: str = "GIT_ERROR") -> tuple[bytes, bool]:
+    try:
+        res = preflight._run_bounded_subprocess(["git", *args], cwd=root, timeout=30, max_stdout_bytes=max_bytes, max_stderr_bytes=64 * 1024)
+    except OSError as exc:
+        raise ReplayError("GIT_ERROR", "failed to execute git command") from exc
+    if res.timed_out or res.stderr_exceeded or (res.stdout_exceeded and not allow_exceeded):
+        raise ReplayError("GIT_ERROR", "git command timed out or exceeded output limit")
+    if fail_msg and not res.stdout_exceeded and res.returncode != 0:
+        raise ReplayError(fail_code, fail_msg)
+    return res.stdout, res.stdout_exceeded
+
+def _collect_commits_with_root(
+    repo_root: Path | str, *, last: int = DEFAULT_LAST, ref: str = DEFAULT_REF, max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES
+) -> tuple[Path, str, list[ReplayCommit]]:
+    count, safe_ref = _check_int(last, "last", 1, MAX_LAST, "INVALID_LAST"), _check_ref(ref)
+    cap = _check_int(max_diff_bytes, "max_diff_bytes", 1, preflight.MAX_PROMPT_DIFF_BYTES, "INVALID_MAX_DIFF_BYTES")
+    path = Path(repo_root).expanduser().resolve()
+    if not path.is_dir():
+        raise ReplayError("GIT_ERROR", "repository path does not exist or is not a directory")
+    try:
+        top = preflight._resolve_git_toplevel(path)
+    except preflight.PreflightError as exc:
+        raise ReplayError("GIT_ERROR", exc.message) from exc
+    if _git(top, ("rev-parse", "--is-shallow-repository"), fail_msg="unable to inspect git repository state")[0].decode("utf-8", errors="replace").strip().lower() == "true":
+        raise ReplayError("SHALLOW_REPO", "shallow git repositories are not supported for replay; fetch full history first")
+    tip = _git(top, ("rev-parse", "--verify", "--end-of-options", f"{safe_ref}^{{commit}}"), fail_msg=f"git ref {safe_ref!r} did not resolve to a commit", fail_code="INVALID_REF")[0].decode("utf-8", errors="replace").strip().lower()
+    if preflight.HEX_SHA_RE.fullmatch(tip) is None:
+        raise ReplayError("INVALID_REF", f"git ref {safe_ref!r} did not resolve to a commit")
+    log_raw, _ = _git(top, ("log", "--first-parent", "--format=%H%x1f%P%x1f%s%x00", "-n", str(count), "--end-of-options", tip, "--"), fail_msg="failed to read recent git commit log")
+
+    commits: list[ReplayCommit] = []
+    for rec in (r.lstrip("\r\n") for r in log_raw.decode("utf-8", errors="replace").split("\x00")):
+        if not rec:
+            continue
+        parts = rec.split("\x1f", 2)
+        if len(parts) != 3:
+            raise ReplayError("GIT_ERROR", "unexpected git log record format")
+        sha, parents = parts[0].strip().lower(), tuple(p for p in parts[1].strip().lower().split() if p)
+        subj = "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in parts[2]).strip()[:MAX_SUBJECT_CHARS]
+        if preflight.HEX_SHA_RE.fullmatch(sha) is None or any(preflight.HEX_SHA_RE.fullmatch(p) is None for p in parents):
+            raise ReplayError("GIT_ERROR", "invalid commit SHA in git log output")
+        base_sha = parents[0] if parents else EMPTY_TREE_SHA
+        f_raw, _ = _git(top, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}")
+        files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
+        d_raw, exceeded = _git(top, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}")
+        commits.append(ReplayCommit(sha, parents, subj, files, "", max(len(d_raw), cap + 1), True) if exceeded else ReplayCommit(sha, parents, subj, files, d_raw.decode("utf-8", errors="replace"), len(d_raw), False))
+    if not commits:
+        raise ReplayError("GIT_ERROR", f"no commits found for ref {safe_ref!r}")
+    return top, safe_ref, commits
+def collect_recent_commits(repo_root: Path | str, *, last: int = DEFAULT_LAST, ref: str = DEFAULT_REF, max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES) -> list[ReplayCommit]:
+    """Read-only extraction of the last `last` commits and bounded diffs from `ref`."""
+    return _collect_commits_with_root(repo_root, last=last, ref=ref, max_diff_bytes=max_diff_bytes)[2]
+
+
+def _build_prompt(commit: ReplayCommit, lane: str) -> str:
+    try:
+        doctrine = review_prompts.load_review_prompt(("base-audit",), prompt_dir=review_prompts.packaged_prompt_dir(), missing_ok=True).strip()
+    except (OSError, ValueError):
+        doctrine = ""
+    hdr = f"You are running a read-only local {lane} retroactive replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\nInspect files read-only; do not edit files or run mutating commands. Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
+    return f"{hdr}\n{doctrine}\n\n```diff\n{commit.diff_text}\n```\n" if doctrine else f"{hdr}\n```diff\n{commit.diff_text}\n```\n"
+
+def _match_cross_vendor(claude_items: Sequence[Mapping[str, Any]], codex_items: Sequence[Mapping[str, Any]]) -> tuple[int, int, int]:
+    def _dedup(items: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+        seen: set[tuple[str, int, str, str]] = set()
+        return [f for f in items if (k := (str(f["file"]), int(f["line"]), str(f["severity"]), str(f["title"]))) not in seen and not seen.add(k)]
+    c_list, x_list = _dedup(claude_items), _dedup(codex_items)
+    by_file: tuple[dict[str, list[int]], dict[str, list[int]]] = ({}, {})
+    for bucket, items in zip(by_file, (c_list, x_list), strict=True):
+        for f in items:
+            if f["file"] != audit_publication.REDACTED_PATH and int(f["line"]) > 0:
+                bucket.setdefault(str(f["file"]), []).append(int(f["line"]))
+    both = 0
+    for path, cl in by_file[0].items():
+        cl, xl, i, j = sorted(cl), sorted(by_file[1].get(path, ())), 0, 0
+        while i < len(cl) and j < len(xl):
+            if abs(cl[i] - xl[j]) <= LINE_TOLERANCE:
+                both, i, j = both + 1, i + 1, j + 1
+            else:
+                i, j = (i + 1, j) if cl[i] < xl[j] else (i, j + 1)
+    return both, len(c_list) - both, len(x_list) - both
+
+
+def run_replay(
+    repo_root: Path | str, *, last: int = DEFAULT_LAST, ref: str = DEFAULT_REF, lanes: Sequence[str] = DEFAULT_LANES,
+    dry_run: bool = False, max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES, timeout_seconds: int = preflight.DEFAULT_TIMEOUT_SECONDS,
+    runner: preflight.RunnerCallable | None = None,
+) -> ReplayReport:
+    """Run read-only retroactive replay across recent local commits."""
+    selected = _normalize_lanes(lanes)
+    if type(dry_run) is not bool:
+        raise ReplayError("INVALID_ARGS", "dry_run must be a boolean")
+    _check_int(timeout_seconds, "timeout", 1, preflight.MAX_TIMEOUT_SECONDS, "INVALID_TIMEOUT")
+    top, safe_ref, commits = _collect_commits_with_root(repo_root, last=last, ref=ref, max_diff_bytes=max_diff_bytes)
+    invoke, sev_counts = (preflight.default_lane_runner if runner is None else runner), {s: 0 for s in audit_publication.FINDING_SEVERITIES}
+    ok_n = err_n = skip_n = both_n = claude_n = codex_n = comp_n = 0
+    rows: list[dict[str, Any]] = []
+    for c in commits:
+        base = {"sha": c.sha, "parents": list(c.parents), "subject": c.subject, "files": list(c.files), "diff_bytes": c.diff_bytes, "truncated": c.truncated}
+        if c.truncated or dry_run:
+            skip_n += int(c.truncated)
+            rows.append({**base, "status": "skipped_oversized" if c.truncated else "planned", **({} if c.truncated else {"planned_lanes": list(selected)}), "lanes": [], "findings_total": 0})
+            continue
+        if not c.diff_text.strip():
+            ok_n, comp_n = ok_n + 1, comp_n + int("claude" in selected and "codex" in selected)
+            rows.append({**base, "status": "ok", "lanes": [{"lane": ln, "vendor_family": preflight.LANE_VENDOR_FAMILY[ln], "status": "ok", "verdict": "pass", "findings_total": 0, "findings": []} for ln in selected], "findings_total": 0})
+            continue
+        lane_rows, succeeded, had_err, c_total = [], {}, False, 0
+        for ln in selected:
+            req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds)
+            try:
+                payload, _ = preflight.normalize_lane_result(ln, invoke(req), fail_on="P2")
+            except Exception as exc:
+                had_err = True
+                code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")
+                lane_rows.append({"lane": ln, "vendor_family": preflight.LANE_VENDOR_FAMILY[ln], "status": "error", "error_code": code, "message": msg, "findings_total": 0, "findings": []})
+                continue
+            sanitized = list(payload["findings"])
+            succeeded[ln], c_total = sanitized, c_total + len(sanitized)
+            for f in sanitized:
+                sev_counts[f["severity"]] += 1
+            lane_rows.append({"status": "ok", **payload})
+        err_n, ok_n, status = (err_n + 1, ok_n, "error") if had_err else (err_n, ok_n + 1, "ok")
+        if "claude" in succeeded and "codex" in succeeded:
+            b, co, xo = _match_cross_vendor(succeeded["claude"], succeeded["codex"])
+            comp_n, both_n, claude_n, codex_n = comp_n + 1, both_n + b, claude_n + co, codex_n + xo
+        rows.append({**base, "status": status, "lanes": lane_rows, "findings_total": c_total})
+    return ReplayReport(REPLAY_SCHEMA, safe_ref, selected, dry_run, True, last, len(commits), ok_n, err_n, skip_n, sev_counts, sum(sev_counts.values()), {"comparable_commits": comp_n, "both": both_n, "claude_only": claude_n, "codex_only": codex_n}, tuple(rows))
+
+
+def render_replay_text(report: ReplayReport) -> str:
+    """Render a concise human-readable local replay summary."""
+    mode = "DRY-RUN PLAN" if report.dry_run else "LIVE REPLAY"
+    lines = [f"Code Mower Local Replay [{mode}] (read-only; zero repo mutations, zero code egress)", f"Ref: {report.ref} | Lanes: {', '.join(report.lanes)} | Commits: {report.commits_total} (ok={report.commits_ok}, error={report.commits_errored}, skipped_oversized={report.commits_skipped_oversized})", ""]
+    for c in report.commits:
+        lines.append(f"- {c['sha'][:10]} [{c['status']}] {len(c['files'])} file(s), {c['diff_bytes']}B — {c['subject']}")
+        for ln in c["lanes"]:
+            if ln["status"] == "error":
+                lines.append(f"    [{ln['lane']}] ERROR [{ln['error_code']}]: {ln['message']}")
+            lines.extend(f"    [{ln['lane']}] [{f['severity']}] {f['title']} -- {f['file']}:{f['line']}" if f["line"] else f"    [{ln['lane']}] [{f['severity']}] {f['title']} -- {f['file']}" for f in ln["findings"])
+    sc, cv = report.severity_counts, report.cross_vendor
+    lines.extend(["", f"Findings: P0={sc['P0']}, P1={sc['P1']}, P2={sc['P2']}, P3={sc['P3']} (total={report.findings_total})", f"Cross-vendor unique catches ({cv['comparable_commits']} comparable commit(s)): both={cv['both']}, claude_only={cv['claude_only']}, codex_only={cv['codex_only']}"])
+    return "\n".join(lines) + "\n"
+
+
+class _ReplayArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise ReplayError("INVALID_ARGS", "invalid replay CLI arguments; run 'code-mower replay --help' for usage")
+
+def main(argv: list[str] | None = None, *, runner: preflight.RunnerCallable | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    want_json = "--json" in raw_argv
+    p = _ReplayArgumentParser(prog="code-mower replay", description="Run read-only local retroactive PR replay.")
+    for flag, kw in (("--repo", {"default": "."}), ("--last", {"type": int, "default": DEFAULT_LAST}), ("--ref", {"default": DEFAULT_REF}), ("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--max-diff-bytes", {"type": int, "default": DEFAULT_MAX_DIFF_BYTES}), ("--timeout", {"type": int, "default": preflight.DEFAULT_TIMEOUT_SECONDS}), ("--dry-run", {"action": "store_true"}), ("--json", {"action": "store_true"})):
+        p.add_argument(flag, **kw)
+    try:
+        args = p.parse_args(raw_argv)
+        want_json = bool(args.json)
+        report = run_replay(args.repo, last=args.last, ref=args.ref, lanes=[x.strip() for x in args.lanes.split(",")], dry_run=args.dry_run, max_diff_bytes=args.max_diff_bytes, timeout_seconds=args.timeout, runner=runner)
+    except Exception as exc:
+        code, msg = (exc.code, exc.message) if isinstance(exc, ReplayError) else ("INTERNAL_ERROR", "unexpected internal error during replay execution")
+        print(json.dumps({"schema": REPLAY_ERROR_SCHEMA, "read_only": True, "error_code": code, "message": msg, "exit_code": EXIT_ERROR}, indent=2, sort_keys=True)) if want_json else print(f"replay error [{code}]: {msg}", file=sys.stderr)
+        return EXIT_ERROR
+    print(report.to_json() if want_json else render_replay_text(report), end="\n" if want_json else "")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

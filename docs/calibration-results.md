@@ -1,0 +1,65 @@
+# Cross-Vendor Calibration Benchmark & Local Day-1 Replay
+
+Code Mower provides two zero-egress verification workflows so teams can validate
+independent cross-vendor review before wiring GitHub workflows, secrets, or a
+GitHub App:
+
+1. **Zero-setup Day-1 local replay** (`code-mower replay --last 5`) — read-only
+   analysis of recent commits in any local git checkout.
+2. **Offline calibration benchmark** (`src/code_mower/calibration_benchmark.py`)
+   — deterministic recall, clean-control false-positive rate (FPR), Wilson 95%
+   confidence intervals, and cross-vendor orthogonality.
+
+## Day-1 Zero-Setup Local Replay
+
+Preview commit scope, diff budgets, and reviewer lanes without invoking CLIs:
+
+```bash
+code-mower replay --last 5 --dry-run
+code-mower replay --last 5 --lanes claude,codex --json
+```
+
+Safety guarantees: strictly read-only (zero repo mutations or code egress),
+`--last` capped at `25`, oversized diffs (`> --max-diff-bytes`, default
+`120000`) marked `skipped_oversized`, and per-commit errors isolated cleanly.
+
+## Calibration Methodology (`code_mower.calibrationBenchmark.v1`)
+
+- **Corpus (`default_seeded_benchmark_cases()`)**: 8 synthetic sanitized cases
+  covering 6 defect classes (`deadlock`, `bundle_leak`, `readonly_container`,
+  `fail_open_validation`, `snapshot_race`, `rate_limit_starvation`) plus 2
+  clean controls (0 defects; target clean-control FPR `<5%`).
+- **Matching**: exact max-cardinality min-cost bipartite matching within
+  `line_tolerance=5`; duplicates, `line=0`, and `[redacted-path]` never inflate recall.
+- **Statistics**: `wilson_95_interval(tp, total_defects)` for 95% CIs (`None`
+  on zero denominator) and pairwise orthogonality (`both_caught`, `only_vendor_a`,
+  `only_vendor_b`, `combined_recall`, `unique_catch_rate`, `jaccard_agreement`).
+
+## Synthetic Reference Baseline
+
+Deterministic offline output on the 8 synthetic cases (each vendor catches 4/6
+defects with 2 shared, 2 unique catches each, and 0 clean-control false positives):
+
+| Reviewer / Pair | Recall | Wilson 95% CI | Precision | Clean-Control FPR | Orthogonality / Combined |
+| --- | --- | --- | --- | --- | --- |
+| `claude` (synthetic) | `66.7%` (4/6) | `[0.300, 0.903]` | `100.0%` | `0.0%` (0/2) | 2 unique (`33.3%` of union) |
+| `codex` (synthetic) | `66.7%` (4/6) | `[0.300, 0.903]` | `100.0%` | `0.0%` (0/2) | 2 unique (`33.3%` of union) |
+| `claude` + `codex` | — | — | — | `0.0%` | Combined `100.0%` (6/6), Jaccard `0.333` |
+
+## Reproduce Locally For Any Reviewer Pair
+
+```bash
+python3 -c "
+from code_mower.calibration_benchmark import (
+    VendorRunInput, default_seeded_benchmark_cases, evaluate_calibration_benchmark,
+)
+cases = default_seeded_benchmark_cases()
+d = [c.defects[0] for c in cases[:6]]
+def mk(v, hits):
+    return [VendorRunInput(v, c.case_id, 'BLOCKED' if i in hits else 'PASS',
+            [{'file': d[i].file_path, 'line': d[i].line_start + hits[i], 'severity': d[i].expected_severity, 'title': f'{v} finding {i}'}] if i in hits else ())
+            for i, c in enumerate(cases)]
+runs = mk('claude', {0: 2, 1: 0, 3: 3, 5: 1}) + mk('codex', {0: 4, 2: 2, 3: 4, 4: 4})
+print(evaluate_calibration_benchmark(cases, runs, line_tolerance=5).to_json())
+"
+```
