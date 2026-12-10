@@ -155,7 +155,7 @@ class AgentRulesTests(unittest.TestCase):
             with self.subTest(info_ref=info_ref), self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg, profile_id="privacy", package_mode=True, repo_root=ROOT, reusable_gate_ref=info_ref)
 
-        # setup-drift must detect and preserve thin reusable gate selection without false drift
+        # setup-drift & init --apply must preserve thin reusable gate selection; explicit --profile recommended wins
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             code_mower_init.apply_init_plan(plan, repo, source_root=ROOT)
@@ -165,6 +165,27 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(report["profile"], "deep_review")
             gate_row = next(f for f in report["files"] if f["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertEqual(gate_row["classification"], "same")
+            explicit_rec = code_mower_migration.render_setup_drift_report(repo_path=repo, profile="recommended")
+            self.assertEqual(explicit_rec["profile"], "recommended")
+            rec_gate = next(f for f in explicit_rec["files"] if f["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(rec_gate["classification"], "differs")
+            # init --apply without --reusable-gate-ref preserves existing thin caller & App token setting
+            staged_dir = Path(tmp) / "staged"
+            prev_cwd, regen_buf = Path.cwd(), io.StringIO()
+            try:
+                os.chdir(repo)
+                with contextlib.redirect_stdout(regen_buf):
+                    regen_rc = code_mower_cli.main([
+                        "init", "code-mower.yml", "--profile", "deep_review",
+                        "--apply", "--output-dir", str(staged_dir), "--skip-actionlint", "--json",
+                    ])
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(regen_rc, 0)
+            self.assertEqual(
+                (staged_dir / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"),
+                (repo / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"),
+            )
 
     def test_reusable_gate_workflow_schema_actionlint_and_runtime_behaviors(self) -> None:
         text = REUSABLE_WORKFLOW_PATH.read_text(encoding="utf-8")

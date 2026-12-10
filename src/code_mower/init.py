@@ -2781,6 +2781,18 @@ def implicit_starter_apply_error(*, profile_id: str, output_dir: str) -> str:
     )
 
 
+def _detect_existing_reusable_gate(repo_root: str | Path | None) -> dict[str, Any] | None:
+    if repo_root is None:
+        return None
+    gate_path = Path(repo_root) / GATE_WORKFLOW_PATH
+    try:
+        if gate_path.is_symlink() or not gate_path.is_file():
+            return None
+        return code_mower_agent_rules.detect_thin_gate_caller(gate_path.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+
+
 def render_init_plan(
     config: Mapping[str, Any],
     profile_id: str = "recommended",
@@ -3189,6 +3201,14 @@ def render_init_plan(
             f"--reusable-gate-ref requires a profile with at least one merge-authority lane; profile {profile.profile_id!r} has none"
         )
 
+    effective_reusable_ref = reusable_gate_ref
+    effective_use_app_token = use_github_app_token
+    if effective_reusable_ref is None and not effective_use_app_token and merge_authority_lanes:
+        detected_gate = _detect_existing_reusable_gate(repo_root)
+        if detected_gate is not None:
+            effective_reusable_ref = str(detected_gate["reusable_gate_ref"])
+            effective_use_app_token = bool(detected_gate["use_github_app_token"])
+
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:
         workflow_targets.add(GATE_WORKFLOW_PATH)
         workflows.append(
@@ -3199,23 +3219,23 @@ def render_init_plan(
             }
         )
         generated_paths.add(GATE_WORKFLOW_PATH)
-        if reusable_gate_ref is not None:
+        if effective_reusable_ref is not None:
             gate_author_vars = tuple(dict.fromkeys(
                 _authors_env_for_lane(lid, lane) for lid, lane in selected_lanes.items()
                 if lane.get("merge_authority") and _authors_env_for_lane(lid, lane)
             ))
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
-                    reusable_ref=reusable_gate_ref, use_github_app_token=use_github_app_token,
+                    reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
                     policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars,
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
-            if use_github_app_token:
+            if effective_use_app_token:
                 required_secrets.update(("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"))
             gate_entry: dict[str, Any] = {
                 "path": GATE_WORKFLOW_PATH, "source": "thin-reusable-gate-caller",
-                "reusable_ref": reusable_gate_ref, "use_github_app_token": use_github_app_token, "rendered_text": thin_text,
+                "reusable_ref": effective_reusable_ref, "use_github_app_token": effective_use_app_token, "rendered_text": thin_text,
             }
         else:
             gate_entry = _gate_workflow_entry(

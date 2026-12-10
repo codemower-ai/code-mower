@@ -913,7 +913,7 @@ def render_setup_drift_report(
     *,
     repo_path: Path,
     config: str | None = None,
-    profile: str = "recommended",
+    profile: str | None = None,
     builders: str = "",
     add_repositories: Sequence[str] = (),
 ) -> dict[str, Any]:
@@ -934,7 +934,7 @@ def render_setup_drift_report(
     )
     reusable_gate_ref: str | None = None
     use_github_app_token = False
-    effective_profile = profile
+    effective_profile = profile or "recommended"
     existing_gate = repo_path / ".github/workflows/code-mower-gate.yml"
     if not existing_gate.is_symlink() and existing_gate.is_file():
         from .agent_rules import detect_thin_gate_caller
@@ -947,7 +947,7 @@ def render_setup_drift_report(
             profiles_map = loaded_config.get("profiles") if isinstance(loaded_config, Mapping) else None
             detected_profile = detected.get("lane_profile")
             if (
-                effective_profile == "recommended"
+                profile is None
                 and isinstance(detected_profile, str)
                 and isinstance(profiles_map, Mapping)
                 and detected_profile in profiles_map
@@ -1291,7 +1291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Code Mower config to render; defaults to repo code-mower.yml or packaged starter config",
     )
     setup_drift.add_argument("--repo-path", type=Path, default=Path.cwd())
-    setup_drift.add_argument("--profile", default="recommended")
+    setup_drift.add_argument("--profile", default=None)
     setup_drift.add_argument(
         "--builders",
         metavar="LANES",
