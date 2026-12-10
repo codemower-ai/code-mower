@@ -1785,6 +1785,7 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, 0)
             self.assertIn("--replace-wrappers", help_buf.getvalue())
             self.assertIn("--replace-docs", help_buf.getvalue())
+            self.assertIn("--replace-workflows", help_buf.getvalue())
             with redirect_stdout(out):
                 self.assertEqual(cli.main(["upgrade", "--repo", str(r3), "--profile", "recommended", "--check", "--json", "--no-actionlint"]), 0)
             self.assertEqual(json.loads(out.getvalue())["schema"], upgrade.UPGRADE_REPORT_SCHEMA)
@@ -2275,6 +2276,50 @@ class UpgradeTests(unittest.TestCase):
                     with self.assertRaises(upgrade.UpgradeError, msg=f"{expected_run_tok}-noyaml") as rn_ny_ctx:
                         upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
                     self.assertIn(expected_run_tok, str(rn_ny_ctx.exception))
+
+            # Modifying commands inside an existing named `run:` step (keeping its name and
+            # support paths) fails closed by default (with and without PyYAML) and succeeds when
+            # explicit `--replace-workflows` (`replace_workflows=True`) is passed.
+            weekly_mod_body = weekly_base.replace(
+                "        run: |\n",
+                '        run: |\n          echo "custom pre-report hook"\n',
+                1,
+            )
+            self.assertNotEqual(weekly_mod_body, weekly_base)
+            weekly_orig.write_text(weekly_mod_body, encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as mb_ctx:
+                upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertIn("Generate and post", str(mb_ctx.exception))
+            self.assertIn("--replace-workflows", str(mb_ctx.exception))
+            with patch.dict(sys.modules, {"yaml": None}):
+                with self.assertRaises(upgrade.UpgradeError) as mb_ny_ctx:
+                    upgrade.run_upgrade(repo=sup_repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("Generate and post", str(mb_ny_ctx.exception))
+                self.assertIn("--replace-workflows", str(mb_ny_ctx.exception))
+            mb_rep_r, mb_rep_c = upgrade.run_upgrade(
+                repo=sup_repo, profile="recommended", replace_workflows=True, no_actionlint=True,
+            )
+            self.assertEqual(mb_rep_c, 0)
+            self.assertNotIn("custom pre-report hook", weekly_orig.read_text(encoding="utf-8"))
+
+            # Upgrading an older unmodified workflow that lacks a brand-new path/report env var
+            # introduced only in the newer upstream template succeeds cleanly (both with PyYAML
+            # and under pure-stdlib fallback).
+            weekly_older = re.sub(
+                r"(?m)^[ \t]+REVIEWER_VALUE_REPORT_PATH:.*\n",
+                "",
+                weekly_base,
+                count=1,
+            )
+            self.assertNotEqual(weekly_older, weekly_base)
+            weekly_orig.write_text(weekly_older, encoding="utf-8")
+            old_r, old_c = upgrade.run_upgrade(repo=sup_repo, profile="recommended", dry_run=True, no_actionlint=True)
+            self.assertEqual(old_c, 0)
+            self.assertEqual(next(f["status"] for f in old_r["files"] if f["path"] == ".github/workflows/weekly-status.yml"), "update")
+            with patch.dict(sys.modules, {"yaml": None}):
+                old_ny_r, old_ny_c = upgrade.run_upgrade(repo=sup_repo, profile="recommended", dry_run=True, no_actionlint=True)
+                self.assertEqual(old_ny_c, 0)
+                self.assertEqual(next(f["status"] for f in old_ny_r["files"] if f["path"] == ".github/workflows/weekly-status.yml"), "update")
             weekly_orig.write_text(weekly_base, encoding="utf-8")
 
             # Scoped path env comparison: removing `CODE_MOWER_REVIEWER_SPEND_PATH` from ONE of

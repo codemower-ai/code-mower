@@ -12,6 +12,7 @@ import shlex
 import stat
 import sys
 import tempfile
+import textwrap
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -103,8 +104,6 @@ STEP_USES_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:"uses"|'uses'|uses)\s*:\s*(.+)
 FLOW_STEP_USES_RE = re.compile(r"""\{[^}\n]*(?:["']?uses["']?)\s*:\s*([^,}]+)""")
 JOB_USES_KEY_RE = re.compile(r"""^(?:"uses"|'uses'|uses)\s*:\s*(.+)$""")
 STEP_WITH_KEY_RE = re.compile(r"""^(?:-\s+)?(?:"with"|'with'|with)\s*:(.*)$""")
-STEP_RUN_KEY_RE = re.compile(r"""^(?:-\s+)?(?:"run"|'run'|run)\s*:""")
-FLOW_STEP_RUN_RE = re.compile(r"""\{[^}\n]*(?:["']?run["']?)\s*:""")
 
 
 def _load_yaml_module() -> Any | None:
@@ -565,35 +564,91 @@ def _step_scalar_prop_stdlib(step_lines: Sequence[str], prop: str) -> str:
     return ""
 
 
-def _extract_workflow_run_steps(text: str) -> dict[str, dict[str, int]]:
-    yaml_mod = _load_yaml_module()
-    out: dict[str, dict[str, int]] = {}
-    if yaml_mod is not None:
-        try:
-            wf = yaml_mod.safe_load(text)
-        except yaml_mod.YAMLError:
-            wf = None
-        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
-            for jid, job in wf["jobs"].items():
-                if not isinstance(job, Mapping) or not isinstance(job.get("steps"), list):
-                    continue
-                counts: dict[str, int] = {}
-                for st in job["steps"]:
-                    if not isinstance(st, Mapping) or "run" not in st or "uses" in st:
-                        continue
-                    raw_id = str(st.get("id") or "").strip()
-                    raw_name = str(st.get("name") or "").strip()
-                    step_blob = f"{raw_id}\n{raw_name}\n{st.get('run') or ''}\n{st.get('env') or ''}"
-                    if raw_id == "app-token-check" or any(mk in step_blob for mk in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION)):
-                        continue
-                    ident = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else "<unnamed>")
-                    counts[ident] = counts.get(ident, 0) + 1
-                out[str(jid)] = counts
-        return out
+def _normalize_run_script_body(
+    body: str,
+    *,
+    migrated_pin_vals: Mapping[str, str] | None = None,
+    pin: str | None = None,
+) -> str:
+    dedented = textwrap.dedent(body.replace("\r\n", "\n"))
+    out_lines: list[str] = []
+    for raw_ln in dedented.splitlines():
+        ln = raw_ln.rstrip()
+        if (migrated_pin_vals or pin is not None) and (
+            m := re.fullmatch(
+                r"""\s*(?:export[ \t]+)?(CODE_MOWER_STANDALONE_(?:REF|REPO_URL|SOURCE_DIR))=(?!=)("[^"\n]*"|'[^'\n]*'|[^\s#;|&]*)""",
+                ln,
+            )
+        ):
+            k, raw_v = m.group(1), m.group(2).strip()
+            unq_v = _unquote_yaml_value(raw_v).strip()
+            if migrated_pin_vals and k in migrated_pin_vals and unq_v == migrated_pin_vals[k]:
+                continue
+            if k == STANDALONE_REF_KEY and pin is not None and "$" not in unq_v:
+                continue
+        out_lines.append(ln)
+    while out_lines and not out_lines[0]:
+        out_lines.pop(0)
+    while out_lines and not out_lines[-1]:
+        out_lines.pop()
+    return "\n".join(out_lines)
+
+
+def _extract_step_run_body_stdlib(blk: Sequence[str]) -> tuple[bool, str]:
+    if not blk:
+        return False, ""
+    first_raw = blk[0]
+    first_clean = _strip_yaml_comment(first_raw)
+    if fm := re.search(r"""\{[^}\n]*(?:["']?run["']?)\s*:\s*([^,}]+)""", first_clean):
+        return True, _unquote_yaml_value(fm.group(1))
+    run_line_re = re.compile(r"""^(?:-\s+)?(?:"run"|'run'|run)\s*:(.*)$""")
+    run_idx, run_ind, run_rhs = -1, -1, ""
+    if m0 := run_line_re.match(first_raw.strip()):
+        run_idx = 0
+        run_ind = len(first_raw) - len(first_raw.lstrip(" "))
+        run_rhs = m0.group(1).strip()
+    else:
+        m_dash = re.match(r"^(\s*-\s+)", first_raw)
+        key_ind = len(m_dash.group(1)) if m_dash else -1
+        for idx, ln in enumerate(blk[1:], start=1):
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            ln_ind = len(ln) - len(ln.lstrip(" "))
+            if key_ind < 0:
+                key_ind = ln_ind
+            if ln_ind == key_ind:
+                if mr := run_line_re.match(stripped):
+                    run_idx, run_ind, run_rhs = idx, ln_ind, mr.group(1).strip()
+                    break
+    if run_idx < 0:
+        return False, ""
+    rhs_clean = _strip_yaml_comment(run_rhs).strip()
+    if re.fullmatch(r"[|>][0-9]*[+-]?", rhs_clean):
+        body_lines: list[str] = []
+        for ln in blk[run_idx + 1 :]:
+            if not ln.strip():
+                body_lines.append("")
+                continue
+            ln_ind = len(ln) - len(ln.lstrip(" "))
+            if ln_ind <= run_ind:
+                break
+            body_lines.append(ln)
+        return True, textwrap.dedent("\n".join(body_lines))
+    return True, _unquote_yaml_value(run_rhs)
+
+
+def _extract_workflow_run_steps_stdlib(
+    text: str,
+    *,
+    migrated_pin_vals: Mapping[str, str] | None = None,
+    pin: str | None = None,
+) -> dict[tuple[str, str, int], str]:
+    out: dict[tuple[str, str, int], str] = {}
     lines = text.splitlines()
     jobs, _, _, _, _ = _parse_job_steps(lines)
     for jid, spans in jobs.items():
-        counts = {}
+        occ: dict[str, int] = {}
         for _, _, s, e in spans:
             blk = lines[s:e]
             if not blk or _is_app_token_step(blk):
@@ -601,7 +656,6 @@ def _extract_workflow_run_steps(text: str) -> dict[str, dict[str, int]]:
             first_raw = blk[0]
             first_clean = _strip_yaml_comment(first_raw)
             has_uses = bool(FLOW_STEP_USES_RE.search(first_clean) or STEP_USES_KEY_RE.match(first_clean))
-            has_run = bool(FLOW_STEP_RUN_RE.search(first_clean) or STEP_RUN_KEY_RE.match(first_clean.strip()))
             m_dash = re.match(r"^(\s*-\s+)", first_raw)
             key_ind = len(m_dash.group(1)) if m_dash else -1
             for ln in blk[1:]:
@@ -611,20 +665,99 @@ def _extract_workflow_run_steps(text: str) -> dict[str, dict[str, int]]:
                 ln_ind = len(ln) - len(ln.lstrip(" "))
                 if key_ind < 0:
                     key_ind = ln_ind
-                if ln_ind == key_ind:
-                    cleaned = _strip_yaml_comment(stripped)
-                    if STEP_USES_KEY_RE.match(cleaned):
-                        has_uses = True
-                    elif STEP_RUN_KEY_RE.match(cleaned):
-                        has_run = True
+                if ln_ind == key_ind and STEP_USES_KEY_RE.match(_strip_yaml_comment(stripped)):
+                    has_uses = True
+            has_run, raw_run = _extract_step_run_body_stdlib(blk)
             if not has_run or has_uses:
                 continue
             raw_id = _step_scalar_prop_stdlib(blk, "id")
             raw_name = _step_scalar_prop_stdlib(blk, "name")
             ident = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else "<unnamed>")
-            counts[ident] = counts.get(ident, 0) + 1
-        out[jid] = counts
+            idx = occ.get(ident, 0)
+            occ[ident] = idx + 1
+            out[(jid, ident, idx)] = _normalize_run_script_body(
+                raw_run,
+                migrated_pin_vals=migrated_pin_vals,
+                pin=pin,
+            )
     return out
+
+
+def _extract_workflow_run_steps(
+    text: str,
+    *,
+    migrated_pin_vals: Mapping[str, str] | None = None,
+    pin: str | None = None,
+) -> dict[tuple[str, str, int], str]:
+    yaml_mod = _load_yaml_module()
+    out: dict[tuple[str, str, int], str] = {}
+    if yaml_mod is not None:
+        try:
+            wf = yaml_mod.safe_load(text)
+        except yaml_mod.YAMLError:
+            wf = None
+        if isinstance(wf, Mapping) and isinstance(wf.get("jobs"), Mapping):
+            for jid, job in wf["jobs"].items():
+                if not isinstance(job, Mapping) or not isinstance(job.get("steps"), list):
+                    continue
+                jkey = str(jid)
+                occ: dict[str, int] = {}
+                for st in job["steps"]:
+                    if not isinstance(st, Mapping) or "run" not in st or "uses" in st:
+                        continue
+                    raw_id = str(st.get("id") or "").strip()
+                    raw_name = str(st.get("name") or "").strip()
+                    raw_run = "" if st.get("run") is None else str(st.get("run"))
+                    step_blob = f"{raw_id}\n{raw_name}\n{raw_run}\n{st.get('env') or ''}"
+                    if raw_id == "app-token-check" or any(mk in step_blob for mk in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION)):
+                        continue
+                    ident = f"id:{raw_id}" if raw_id else (f"name:{raw_name}" if raw_name else "<unnamed>")
+                    idx = occ.get(ident, 0)
+                    occ[ident] = idx + 1
+                    out[(jkey, ident, idx)] = _normalize_run_script_body(
+                        raw_run,
+                        migrated_pin_vals=migrated_pin_vals,
+                        pin=pin,
+                    )
+        return out
+    return _extract_workflow_run_steps_stdlib(text, migrated_pin_vals=migrated_pin_vals, pin=pin)
+
+
+def _template_text_matches(template_text: str, candidate: str) -> bool:
+    if "__" not in template_text:
+        return template_text == candidate
+    parts = re.split(r"__[A-Z][A-Z0-9_]*__", template_text)
+    if len(parts) == 1:
+        return template_text == candidate
+    pattern = r"[^\n]*".join(re.escape(p) for p in parts)
+    return bool(re.fullmatch(pattern, candidate))
+
+
+def _load_template_run_steps(
+    source_root: Path,
+    pkg_root: Path,
+    entry: Mapping[str, Any],
+    *,
+    migrated_pin_vals: Mapping[str, str] | None = None,
+    pin: str | None = None,
+) -> dict[tuple[str, str, int], str]:
+    candidates: list[Path] = []
+    for key in ("package_copy_from", "copy_from"):
+        rel = str(entry.get(key) or "").strip()
+        if rel:
+            candidates.append(pkg_root / rel)
+            candidates.append(source_root / rel)
+    tmpl_path = next((p for p in candidates if p.is_file()), None)
+    if tmpl_path is None:
+        return {}
+    try:
+        raw_text = tmpl_path.read_text(encoding="utf-8").replace("{% raw %}", "").replace("{% endraw %}", "")
+    except OSError:
+        return {}
+    parsed = _extract_workflow_run_steps(raw_text, migrated_pin_vals=migrated_pin_vals, pin=pin)
+    if not parsed:
+        parsed = _extract_workflow_run_steps_stdlib(raw_text, migrated_pin_vals=migrated_pin_vals, pin=pin)
+    return parsed
 
 
 def _normalize_step_uses(raw: str) -> str:
@@ -2668,7 +2801,7 @@ def _count_diff_lines(existing: str, rendered: str) -> tuple[int, int]:
 def run_upgrade(
     *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
     builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
-    replace_wrappers: bool = False, replace_docs: bool = False,
+    replace_wrappers: bool = False, replace_docs: bool = False, replace_workflows: bool = False,
 ) -> tuple[dict[str, Any], int]:
     mode, raw_repo = ("check" if check else ("dry-run" if dry_run else "apply")), Path(repo).expanduser()
     if raw_repo.is_symlink() or not raw_repo.is_dir():
@@ -2822,19 +2955,6 @@ def run_upgrade(
                     f"cannot overwrite custom step with: input(s) ({', '.join(custom_with_diffs)}) in {rel_path}; reconcile manually",
                     config_valid=True,
                 )
-            ex_run_steps = _extract_workflow_run_steps(existing)
-            gen_run_steps = _extract_workflow_run_steps(rendered)
-            extra_run_steps: list[str] = []
-            for jid, ex_counts in sorted(ex_run_steps.items()):
-                gen_counts = gen_run_steps.get(jid, {})
-                for ident, ex_n in sorted(ex_counts.items()):
-                    if ex_n > gen_counts.get(ident, 0):
-                        extra_run_steps.append(f"{jid}:{ident}")
-            if extra_run_steps:
-                raise UpgradeError(
-                    f"cannot overwrite custom inline run step(s) ({', '.join(extra_run_steps)}) in {rel_path}; reconcile manually",
-                    config_valid=True,
-                )
             custom_support_paths = sorted(_extract_workflow_support_paths(existing) - _extract_workflow_support_paths(rendered))
             if custom_support_paths:
                 raise UpgradeError(
@@ -2843,11 +2963,11 @@ def run_upgrade(
                 )
             ex_path_env = _extract_workflow_path_env_map(existing)
             gen_path_env = _extract_workflow_path_env_map(rendered)
+            ex_path_keys = {sk[3] for sk in ex_path_env}
             if custom_path_env := sorted(
                 {
-                    sk[3]
-                    for sk in (set(ex_path_env) | set(gen_path_env))
-                    if ex_path_env.get(sk) != gen_path_env.get(sk)
+                    *(sk[3] for sk, ex_val in ex_path_env.items() if gen_path_env.get(sk) != ex_val),
+                    *(sk[3] for sk in gen_path_env if sk not in ex_path_env and sk[3] in ex_path_keys),
                 }
             ):
                 raise UpgradeError(
@@ -2889,6 +3009,37 @@ def run_upgrade(
                     f"cannot preserve workflow-local standalone setting(s) ({', '.join(sorted(custom_sa_keys))}) in {rel_path}; reconcile manually",
                     config_valid=True,
                 )
+            if not replace_workflows:
+                ex_run_steps = _extract_workflow_run_steps(existing, migrated_pin_vals=migrated_pin_vals, pin=pin)
+                gen_run_steps = _extract_workflow_run_steps(rendered, migrated_pin_vals=migrated_pin_vals, pin=pin)
+                tmpl_run_steps: dict[tuple[str, str, int], str] | None = None
+                modified_run_steps: list[str] = []
+                for (jid, ident, occ), ex_body in sorted(ex_run_steps.items()):
+                    if (jid, ident, occ) in gen_run_steps and gen_run_steps[(jid, ident, occ)] == ex_body:
+                        continue
+                    if (jid, ident, occ) in gen_run_steps:
+                        if tmpl_run_steps is None:
+                            tmpl_run_steps = _load_template_run_steps(
+                                source_root,
+                                Path(init_mod.__file__).resolve().parent,
+                                entry,
+                                migrated_pin_vals=migrated_pin_vals,
+                                pin=pin,
+                            )
+                        tmpl_body = tmpl_run_steps.get((jid, ident, occ))
+                        if tmpl_body is None:
+                            for (tj, tid, tocc), tb in tmpl_run_steps.items():
+                                if tj == jid and tocc == occ and _template_text_matches(tid, ident):
+                                    tmpl_body = tb
+                                    break
+                        if tmpl_body is not None and _template_text_matches(tmpl_body, ex_body):
+                            continue
+                    modified_run_steps.append(f"{jid}:{ident}")
+                if modified_run_steps := sorted(set(modified_run_steps)):
+                    raise UpgradeError(
+                        f"cannot overwrite custom or modified run step(s) ({', '.join(modified_run_steps)}) in {rel_path}; reconcile manually or pass --replace-workflows",
+                        config_valid=True,
+                    )
         if _is_github_workflow_path(rel_path):
             workflows.append((rel_path, rendered))
         file_extra: dict[str, Any] = {}
@@ -3092,10 +3243,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--no-actionlint", action="store_true", help="Skip actionlint validation")
     p.add_argument("--replace-wrappers", action="store_true", help="Overwrite customized tools/ wrapper scripts")
     p.add_argument("--replace-docs", action="store_true", help="Overwrite customized docs/lanes/*.md standing instructions")
+    p.add_argument("--replace-workflows", action="store_true", help="Overwrite managed workflows with custom or modified run: step bodies")
     args = p.parse_args(argv)
     mode = "check" if args.check else ("dry-run" if args.dry_run else "apply")
     try:
-        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers, replace_docs=args.replace_docs)
+        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers, replace_docs=args.replace_docs, replace_workflows=args.replace_workflows)
     except (UpgradeError, OSError) as exc:
         cfg_ok, lint_st = (exc.config_valid, exc.actionlint) if isinstance(exc, UpgradeError) else (False, "skipped")
         if args.json:
