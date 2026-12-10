@@ -56,12 +56,13 @@ class AgentRulesTests(unittest.TestCase):
                 rendered = agent_rules.render_thin_gate_caller_workflow(reusable_ref=ref)
                 self.assertIn(f"uses: {agent_rules.REUSABLE_GATE_WORKFLOW}@{ref}", rendered)
                 self.assertIn(f'runtime_ref: "{ref}"', rendered)
+                self.assertIn("head_sha: ${{ github.event.pull_request.head.sha || github.event.inputs.head_sha || '' }}", rendered)
                 self.assertIn('lane_profile: "recommended"', rendered)
                 self.assertIn("claude_audit_bot_authors: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}", rendered)
                 self.assertIn("codex_audit_bot_authors: ${{ vars.CODEX_BOT_AUTHORS || '' }}", rendered)
                 self.assertIn("use_github_app_token: false", rendered)
                 self.assertNotIn("secrets:", rendered)
-                self.assertLessEqual(len(rendered.splitlines()), 40)
+                self.assertLessEqual(len(rendered.splitlines()), 42)
 
         with_app = agent_rules.render_thin_gate_caller_workflow(
             reusable_ref=VALID_SHA, use_github_app_token=True, policy_profile="solo", lane_profile="deep_review"
@@ -111,12 +112,13 @@ class AgentRulesTests(unittest.TestCase):
         parsed = yaml.safe_load(text)
         wf_call = (parsed.get("on") or parsed.get(True))["workflow_call"]
         self.assertTrue(wf_call["inputs"]["runtime_ref"]["required"])
+        self.assertEqual(wf_call["inputs"]["head_sha"]["type"], "string")
         self.assertEqual(wf_call["inputs"]["lane_profile"]["default"], "recommended")
         self.assertEqual(wf_call["inputs"]["use_github_app_token"]["type"], "boolean")
         for key in ("claude_audit_bot_authors", "codex_audit_bot_authors", "audit_bot_authors_json"):
             self.assertEqual(wf_call["inputs"][key]["type"], "string")
-        self.assertIn("CODE_MOWER_APP_ID", wf_call["secrets"])
-        self.assertIn("CODE_MOWER_APP_PRIVATE_KEY", wf_call["secrets"])
+        for sec in ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "CODE_MOWER_GATE_AUTOMERGE_TOKEN"):
+            self.assertIn(sec, wf_call["secrets"])
 
         validate_step = parsed["jobs"]["gate"]["steps"][0]["run"]
         for ref, expect_rc in (("v1.8.0", 0), (VALID_SHA, 0), ("main", 1), ("v1.8.0\nevil", 1)):
@@ -128,16 +130,25 @@ class AgentRulesTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
-            bin_dir, posted = td / "bin", td / "posted.json"
+            bin_dir, posted, merges = td / "bin", td / "posted.json", td / "merges.json"
             bin_dir.mkdir()
             sha = VALID_SHA
             gh_bin = bin_dir / "gh"
             gh_bin.write_text(
                 f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\nargs = sys.argv[1:]\n"
+                f"if args[:2] == ['pr', 'merge']: Path({str(merges)!r}).write_text(json.dumps(args)); sys.exit(0)\n"
                 f"if '-X' in args and 'POST' in args: Path({str(posted)!r}).write_text(json.dumps(args)); sys.exit(0)\n"
-                f"ep = args[-1]\n"
-                f"if ep.endswith('/pulls/42'): print(json.dumps({{'number':42,'state':'open','commits':1,'base':{{'repo':{{'full_name':'owner/repo'}}}},'head':{{'sha':{sha!r},'ref':'feat/x','repo':{{'full_name':'owner/repo'}}}},'user':{{'login':'dev'}},'labels':[{{'name':'claude-audit-done'}}]}}))\n"
-                f"elif '/labels' in ep: print(json.dumps([[{{'name':'claude-audit-done'}}]]))\n"
+                f"ep = next((a for a in args if a.startswith('repos/')), '')\n"
+                f"lbls = [n for n in os.environ.get('MOCK_LABELS', 'claude-audit-done').split(',') if n]\n"
+                f"if ep.endswith('/pulls/42'): print(json.dumps({{'number':42,'state':'open','commits':1,'auto_merge':{{'merge_method':'squash'}} if os.environ.get('MOCK_AUTOMERGE') == '1' else None,'base':{{'repo':{{'full_name':'owner/repo'}}}},'head':{{'sha':{sha!r},'ref':'feat/x','repo':{{'full_name':'owner/repo'}}}},'user':{{'login':'dev'}},'labels':[{{'name':n}} for n in lbls]}}))\n"
+                f"elif ep.endswith('/pulls') and 'head=owner:feat/x' in args: print(json.dumps([{{'number':42}}]))\n"
+                f"elif '/labels' in ep: print(json.dumps([[{{'name':n}} for n in lbls]]))\n"
+                f"elif '/timeline' in ep:\n"
+                f"  mode = os.environ.get('MOCK_OVERRIDE', '')\n"
+                f"  if mode == 'owner': print(json.dumps([[{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:00:00Z'}},{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}}]]))\n"
+                f"  elif mode == 'stale': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:00:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}},{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:01:00Z'}}]]))\n"
+                f"  elif mode == 'nonowner': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'rando'}},'label':{{'name':'gate:override'}}}}]]))\n"
+                f"  else: print('[]')\n"
                 f"elif '/comments' in ep: print(json.dumps([{{'id':101,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}}]))\n"
                 f"elif '/commits?' in ep: print(json.dumps([{{'sha':{sha!r},'commit':{{'message':'feat: x\\n\\nCODE_MOWER_BUILDER:codex'}}}}]))\n"
                 f"elif '/actions/runs?' in ep and 'status=in_progress' in ep and os.environ.get('MOCK_INFLIGHT') == '1': print(json.dumps([{{'workflow_runs':[{{'id':77,'status':'in_progress','path':'.github/workflows/local-cli-audit.yml','head_sha':{sha!r},'created_at':'2026-01-01T00:05:00Z','pull_requests':[{{'number':42,'head':{{'sha':{sha!r}}}}}]}}]}}]))\n"
@@ -149,19 +160,40 @@ class AgentRulesTests(unittest.TestCase):
             base_env = {
                 **os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "PYTHONPATH": str(ROOT / "src"),
                 "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "99", "GH_TOKEN": "tok",
-                "INPUT_PR_NUMBER": "42", "INPUT_LANE_PROFILE": "recommended", "INPUT_POLICY_PROFILE": "team",
-                "INPUT_CLAUDE_AUDIT_BOT_AUTHORS": "custom-claude-bot", "EVENT_HEAD_SHA": sha,
-                "CALLER_CONFIG_PATH": str(ROOT / "code-mower.yml"),
+                "INPUT_PR_NUMBER": "42", "INPUT_HEAD_SHA": sha, "INPUT_LANE_PROFILE": "recommended", "INPUT_POLICY_PROFILE": "team",
+                "INPUT_CLAUDE_AUDIT_BOT_AUTHORS": "custom-claude-bot", "CALLER_CONFIG_PATH": str(ROOT / "code-mower.yml"),
             }
-            ok = subprocess.run([sys.executable, "-c", py_src], env=base_env, text=True, capture_output=True, check=False)
+            # 1) Custom bot author + auto-merge label queues head-pinned merge
+            ok = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "claude-audit-done,code-mower:auto-merge"}, text=True, capture_output=True, check=False)
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("state=success", posted.read_text(encoding="utf-8"))
-
+            self.assertIn("--match-head-commit", merges.read_text(encoding="utf-8"))
+            # 2) Queued auto-merge without label revokes auto-merge
+            merges.unlink()
+            rev = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_AUTOMERGE": "1"}, text=True, capture_output=True, check=False)
+            self.assertEqual(rev.returncode, 0, rev.stderr)
+            self.assertIn("--disable-auto", merges.read_text(encoding="utf-8"))
+            # 3) Branch-based workflow_run fallback resolves PR #42 when pr_number is empty
+            br_env = {**base_env, "INPUT_PR_NUMBER": "", "INPUT_HEAD_SHA": "", "WORKFLOW_RUN_HEAD_SHA": "b" * 40, "WORKFLOW_RUN_HEAD_BRANCH": "feat/x", "WORKFLOW_RUN_HEAD_REPOSITORY": "owner/repo"}
+            br = subprocess.run([sys.executable, "-c", py_src], env=br_env, text=True, capture_output=True, check=False)
+            self.assertEqual(br.returncode, 0, br.stderr)
+            self.assertIn("state=success", posted.read_text(encoding="utf-8"))
+            # 4) Stale dispatched head_sha fails closed on expected SHA
+            stale_sha = "f" * 40
+            sh = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "INPUT_HEAD_SHA": stale_sha}, text=True, capture_output=True, check=False)
+            self.assertEqual(sh.returncode, 0, sh.stderr)
+            self.assertIn(f"statuses/{stale_sha}", posted.read_text(encoding="utf-8"))
+            self.assertIn("state=failure", posted.read_text(encoding="utf-8"))
+            # 5) Owner-authorized revision-bound gate:override (owner passes; stale & non-owner fail closed)
+            for mode, expect in (("owner", "state=success"), ("stale", "state=failure"), ("nonowner", "state=failure")):
+                ov = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "gate:override", "MOCK_OVERRIDE": mode}, text=True, capture_output=True, check=False)
+                self.assertEqual(ov.returncode, 0, ov.stderr)
+                self.assertIn(expect, posted.read_text(encoding="utf-8"), msg=mode)
+            # 6) In-flight replacement audit run keeps gate pending; unknown lane_profile fails closed
             inflight = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_INFLIGHT": "1"}, text=True, capture_output=True, check=False)
             self.assertEqual(inflight.returncode, 0, inflight.stderr)
             self.assertIn("state=pending", posted.read_text(encoding="utf-8"))
             self.assertIn("audit in flight: Claude", inflight.stdout)
-
             bad_prof = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "INPUT_LANE_PROFILE": "nonexistent"}, text=True, capture_output=True, check=False)
             self.assertEqual(bad_prof.returncode, 0, bad_prof.stderr)
             self.assertIn("state=failure", posted.read_text(encoding="utf-8"))
