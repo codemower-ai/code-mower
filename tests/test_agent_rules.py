@@ -770,6 +770,32 @@ class AgentRulesTests(unittest.TestCase):
             extra_lane_gate = next(e for e in extra_lane_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertIn("GEMINI_AUDIT_BOT_AUTHORS", extra_lane_gate["rendered_text"])
             self.assertIn("toJSON('my-gemini-bot')", extra_lane_gate["rendered_text"])
+            # Switching a thin caller with custom claude_audit_bot_authors to a 3-lane profile retains audit_bot_authors_json for extra lanes
+            custom_3lane_dir = td / "custom-claude-3lane-thin"
+            (custom_3lane_dir / ".github/workflows").mkdir(parents=True)
+            (custom_3lane_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                agent_rules.render_thin_gate_caller_workflow(
+                    reusable_ref="v1.8.0",
+                    author_inputs={"claude_audit_bot_authors": "my-claude-only"},
+                ),
+                encoding="utf-8",
+            )
+            custom_3lane_plan = code_mower_init.render_init_plan(cfg_3m, profile_id="deep_review", package_mode=True, repo_root=custom_3lane_dir, reusable_gate_ref="v1.8.1")
+            custom_3lane_gate = next(e for e in custom_3lane_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn('claude_audit_bot_authors: "my-claude-only"', custom_3lane_gate["rendered_text"])
+            self.assertIn("toJSON(vars.GREPTILE_BOT_AUTHORS || '')", custom_3lane_gate["rendered_text"])
+            self.assertIn("toJSON(vars.CODEX_BOT_AUTHORS || '')", custom_3lane_gate["rendered_text"])
+            # Conflicting auto-merge token bindings across steps in standalone gate fail closed
+            conflict_tok_dir = td / "conflict-tokens-standalone"
+            (conflict_tok_dir / ".github/workflows").mkdir(parents=True)
+            (conflict_tok_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Step1\n        env:\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.TOKEN_A }}\n        run: gh pr merge 1 --auto\n"
+                "      - name: Step2\n        env:\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.TOKEN_B }}\n        run: gh pr merge 1 --disable-auto\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=conflict_tok_dir, reusable_gate_ref="v1.8.0")
             # Unportable standalone author override expression fails closed
             (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
@@ -815,7 +841,9 @@ class AgentRulesTests(unittest.TestCase):
                 c7.write_text(no_sec_gate["rendered_text"], encoding="utf-8")
                 c8.write_text(mig_custom_gate["rendered_text"], encoding="utf-8")
                 c9.write_text(extra_lane_gate["rendered_text"], encoding="utf-8")
-                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8), str(c9)], text=True, capture_output=True, check=False)
+                c10 = td / "caller-custom-3lane.yml"
+                c10.write_text(custom_3lane_gate["rendered_text"], encoding="utf-8")
+                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8), str(c9), str(c10)], text=True, capture_output=True, check=False)
                 self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
 
 

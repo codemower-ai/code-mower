@@ -298,15 +298,30 @@ def render_thin_gate_caller_workflow(
     preserved_secrets = _validate_secrets_map(secrets_map) if secrets_map is not None else None
     preserved_authors = _validate_author_inputs(author_inputs) if author_inputs is not None else None
     authors_expr = _render_default_authors_expr(env_vars)
-    if preserved_authors and not (
-        set(preserved_authors) == {"audit_bot_authors_json"}
-        and _is_standard_generated_authors_expr(preserved_authors["audit_bot_authors_json"])
-    ):
-        author_lines = "".join(
-            f"      {key}: {_format_author_input_yaml(preserved_authors[key])}\n"
-            for key in ALLOWED_AUTHOR_INPUT_KEYS
-            if key in preserved_authors
-        )
+    if preserved_authors:
+        covered_envs: set[str] = set()
+        if "claude_audit_bot_authors" in preserved_authors:
+            covered_envs.add("CLAUDE_AUDIT_BOT_AUTHORS")
+        if "codex_audit_bot_authors" in preserved_authors:
+            covered_envs.update(("CODEX_BOT_AUTHORS", "CODEX_AUDIT_BOT_AUTHORS"))
+        remaining_env_vars = tuple(name for name in env_vars if name not in covered_envs)
+        rendered_author_lines: list[str] = []
+        for key in ("claude_audit_bot_authors", "codex_audit_bot_authors"):
+            if key in preserved_authors:
+                rendered_author_lines.append(f"      {key}: {_format_author_input_yaml(preserved_authors[key])}\n")
+        if "audit_bot_authors_json" in preserved_authors and not _is_standard_generated_authors_expr(
+            preserved_authors["audit_bot_authors_json"]
+        ):
+            rendered_author_lines.append(
+                f"      audit_bot_authors_json: {_format_author_input_yaml(preserved_authors['audit_bot_authors_json'])}\n"
+            )
+        elif remaining_env_vars:
+            rendered_author_lines.append(
+                f"      audit_bot_authors_json: {_render_default_authors_expr(remaining_env_vars)}\n"
+            )
+        elif not rendered_author_lines:
+            rendered_author_lines.append(f"      audit_bot_authors_json: {authors_expr}\n")
+        author_lines = "".join(rendered_author_lines)
     else:
         author_lines = f"      audit_bot_authors_json: {authors_expr}\n"
     if preserved_secrets is not None:
@@ -626,14 +641,16 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
             step_if = str(step.get("if") or "")
             if any(f"steps.{sid}.outputs." in step_if for sid in disabled_ids):
                 continue
-            if not app_secrets and _is_standalone_app_token_step(step):
+            if _is_standalone_app_token_step(step):
                 with_map = step["with"]
-                app_secrets["CODE_MOWER_APP_ID"] = _extract_standalone_secret_expr(
-                    with_map.get("app-id"), field="CODE_MOWER_APP_ID"
-                )
-                app_secrets["CODE_MOWER_APP_PRIVATE_KEY"] = _extract_standalone_secret_expr(
-                    with_map.get("private-key"), field="CODE_MOWER_APP_PRIVATE_KEY"
-                )
+                for sec_key, with_key in (
+                    ("CODE_MOWER_APP_ID", "app-id"),
+                    ("CODE_MOWER_APP_PRIVATE_KEY", "private-key"),
+                ):
+                    expr = _extract_standalone_secret_expr(with_map.get(with_key), field=sec_key)
+                    if sec_key in app_secrets and app_secrets[sec_key] != expr:
+                        raise ValueError(f"conflicting {sec_key} bindings in standalone gate; reconcile manually")
+                    app_secrets[sec_key] = expr
             step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
             run_text = str(step.get("run") or "")
             is_gate_step = (
@@ -649,7 +666,10 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
                 )
                 if raw_am is not None:
                     saw_token_binding = True
-                    token_secrets.update(_parse_standalone_automerge_token_expr(raw_am))
+                    for sec_key, expr in _parse_standalone_automerge_token_expr(raw_am).items():
+                        if sec_key in token_secrets and token_secrets[sec_key] != expr:
+                            raise ValueError(f"conflicting {sec_key} bindings in standalone gate; reconcile manually")
+                        token_secrets[sec_key] = expr
                 raw_disp = step_env.get(
                     "DISPATCH_TOKEN",
                     job_env.get("DISPATCH_TOKEN", wf_env.get("DISPATCH_TOKEN")),
