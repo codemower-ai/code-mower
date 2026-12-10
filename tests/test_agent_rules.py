@@ -506,6 +506,12 @@ class AgentRulesTests(unittest.TestCase):
             self.assertFalse(merges.exists())
             # 13) Migrating standalone or thin gate with auto-merge disabled preserves enable_auto_merge: false
             cfg_obj = load_config(STARTER_CONFIG)
+            std_gate_run = next(
+                s["run"]
+                for s in yaml.safe_load((ROOT / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))["jobs"]["gate"]["steps"]
+                if s.get("name") == "Publish Code Mower gate status"
+            )
+            std_gate_run_json = json.dumps(std_gate_run)
             no_am_standalone = td / "no-am-standalone"
             (no_am_standalone / ".github/workflows").mkdir(parents=True)
             (no_am_standalone / ".github/workflows/code-mower-gate.yml").write_text(
@@ -532,7 +538,7 @@ class AgentRulesTests(unittest.TestCase):
                 ),
                 (
                     "step_disables",
-                    'name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Eval\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n        run: echo "${CODE_MOWER_GATE_ENABLE_AUTO_MERGE}"\n',
+                    f'name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Eval\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n        run: {std_gate_run_json}\n',
                     False,
                 ),
                 (
@@ -772,7 +778,7 @@ class AgentRulesTests(unittest.TestCase):
             no_sec_std_dir = td / "no-secrets-standalone"
             (no_sec_std_dir / ".github/workflows").mkdir(parents=True)
             (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n",
+                f"name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n",
                 encoding="utf-8",
             )
             self.assertEqual(agent_rules.existing_gate_secret_mappings(no_sec_std_dir), {})
@@ -781,47 +787,51 @@ class AgentRulesTests(unittest.TestCase):
             self.assertNotIn("secrets:", no_sec_std_gate["rendered_text"])
             self.assertNotIn("CODE_MOWER_GATE_AUTOMERGE_TOKEN", no_sec_std_gate["rendered_text"])
             self.assertNotIn("DISPATCH_TOKEN", no_sec_std_gate["rendered_text"])
-            # Custom standalone steps (run:/uses:) and custom CODE_MOWER_GATE_* env overrides fail closed during migration
+            # Custom standalone steps (run:/uses:, even mentioning code-mower/gate or gh pr merge, or modified gate script) and custom CODE_MOWER_* env overrides fail closed
+            modified_gate_run_json = json.dumps(std_gate_run + '\necho "custom hook"\n')
             for bad_std_extra in (
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n      - name: Notify\n        run: ./scripts/notify.sh\n",
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: slackapi/slack-github-action@v1\n      - run: echo code-mower/gate\n",
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS: "10"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
-                'name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY: "30"\n    steps:\n      - run: echo code-mower/gate\n',
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: custom/gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_AUTO_MERGE_LABEL: "custom-automerge"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_OVERRIDE_LABEL: "custom:override"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_CONFIG_PATH: "custom/code-mower.yml"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_LABEL: "custom-owner"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_SITTING_LABEL: "custom-sitting"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_LOGIN: "custom-owner-login"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_CONTEXT_REQUIRED: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
-                'name: Code Mower gate\nenv:\n  CODE_MOWER_CUSTOM_FLAG: "1"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n',
+                f"name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n      - name: Notify\n        run: ./scripts/notify.sh\n",
+                f'name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n      - name: Notify mentioning gate\n        run: "echo checking code-mower/gate && ./scripts/notify.sh"\n',
+                f'name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n      - name: Custom merge wrapper\n        run: "gh pr merge 1 --auto && ./scripts/notify.sh"\n',
+                f"name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Modified gate step\n        run: {modified_gate_run_json}\n",
+                f"name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: slackapi/slack-github-action@v1\n      - run: {std_gate_run_json}\n",
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS: "10"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY: "30"\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: custom/gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_AUTO_MERGE_LABEL: "custom-automerge"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_OVERRIDE_LABEL: "custom:override"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_CONFIG_PATH: "custom/code-mower.yml"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_LABEL: "custom-owner"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_SITTING_LABEL: "custom-sitting"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_OWNER_LOGIN: "custom-owner-login"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_CONTEXT_REQUIRED: "true"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
+                f'name: Code Mower gate\nenv:\n  CODE_MOWER_CUSTOM_FLAG: "1"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - id: app-token\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
-                "      - name: Eval\n        env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token }}\n        run: echo code-mower/gate\n",
+                f"      - name: Eval\n        env:\n          GH_TOKEN: ${{{{ steps.app-token.outputs.token }}}}\n        run: {std_gate_run_json}\n",
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
-                "      - name: Eval\n        if: vars.ENABLE_MERGE == 'true'\n        run: gh pr merge 1 --auto\n",
+                f"      - name: Eval\n        if: vars.ENABLE_MERGE == 'true'\n        run: {std_gate_run_json}\n",
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Checkout\n        if: github.ref == 'refs/heads/main'\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
-                "      - run: echo code-mower/gate\n",
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n      - run: echo code-mower/gate\n",
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: self-hosted\n    steps:\n      - run: echo code-mower/gate\n",
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n    steps:\n      - run: echo code-mower/gate\n",
-                "name: Code Mower gate\ndefaults:\n  run:\n    shell: bash\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n",
-                "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - working-directory: sub\n        run: echo code-mower/gate\n",
+                f"      - run: {std_gate_run_json}\n",
+                f"name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n      - run: {std_gate_run_json}\n",
+                f"name: Code Mower gate\njobs:\n  gate:\n    runs-on: self-hosted\n    steps:\n      - run: {std_gate_run_json}\n",
+                f"name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n    steps:\n      - run: {std_gate_run_json}\n",
+                f"name: Code Mower gate\ndefaults:\n  run:\n    shell: bash\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n",
+                f"name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - working-directory: sub\n        run: {std_gate_run_json}\n",
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          path: custom-dir\n"
-                "      - run: echo code-mower/gate\n",
+                f"      - run: {std_gate_run_json}\n",
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          ref: custom-branch\n"
-                "      - run: echo code-mower/gate\n",
+                f"      - run: {std_gate_run_json}\n",
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          persist-credentials: true\n"
-                "      - run: echo code-mower/gate\n",
+                f"      - run: {std_gate_run_json}\n",
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n        with:\n          python-version: '3.12'\n          cache: pip\n"
-                "      - run: echo code-mower/gate\n",
+                f"      - run: {std_gate_run_json}\n",
             ):
                 (no_sec_std_dir / ".github/workflows/code-mower-gate.yml").write_text(bad_std_extra, encoding="utf-8")
                 with self.subTest(bad_std_extra=bad_std_extra[:70]), self.assertRaises(ConfigError):
@@ -874,7 +884,7 @@ class AgentRulesTests(unittest.TestCase):
                 "          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CUSTOM_AUTOMERGE || '' }}\n"
                 "          CLAUDE_AUDIT_BOT_AUTHORS: my-org-claude-bot\n"
                 "          CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}\n"
-                "        run: gh pr merge 1 --auto\n",
+                f"        run: {std_gate_run_json}\n",
                 encoding="utf-8",
             )
             mig_custom_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=custom_std_dir, reusable_gate_ref="v1.8.0")
@@ -898,7 +908,7 @@ class AgentRulesTests(unittest.TestCase):
                 "          CLAUDE_AUDIT_BOT_AUTHORS: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}\n"
                 "          CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}\n"
                 "          GEMINI_AUDIT_BOT_AUTHORS: my-gemini-bot\n"
-                "        run: echo code-mower/gate\n",
+                f"        run: {std_gate_run_json}\n",
                 encoding="utf-8",
             )
             extra_lane_plan = code_mower_init.render_init_plan(cfg_obj, profile_id="deep_review", package_mode=True, repo_root=extra_lane_dir, reusable_gate_ref="v1.8.0")
@@ -955,7 +965,7 @@ class AgentRulesTests(unittest.TestCase):
             (wf_run_dir / ".github/workflows").mkdir(parents=True)
             (wf_run_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 f'name: Code Mower gate\non:\n{std_prt_ic}  workflow_run:\n    workflows: ["Code Mower Local CLI Audits", "Custom Security Audit"]\n    types: [completed]\n{std_wd}'
-                "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower/gate\n",
+                f"jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n",
                 encoding="utf-8",
             )
             wf_run_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=wf_run_dir, reusable_gate_ref="v1.8.0")
@@ -1032,7 +1042,7 @@ class AgentRulesTests(unittest.TestCase):
                 '  legacy_disabled:\n    if: false\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n'
                 '  gate:\n    runs-on: ubuntu-latest\n    steps:\n'
                 '      - name: Disabled legacy merge\n        if: false\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n        run: gh pr merge 1 --auto\n'
-                '      - name: Active merge\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: gh pr merge 1 --auto\n',
+                f'      - name: Active merge\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: {std_gate_run_json}\n',
                 encoding="utf-8",
             )
             self.assertIs(agent_rules.existing_gate_enables_auto_merge(disabled_am_dir), True)
@@ -1044,7 +1054,7 @@ class AgentRulesTests(unittest.TestCase):
                 'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\njobs:\n'
                 '  gate:\n    runs-on: ubuntu-latest\n    steps:\n'
                 '      - name: Disabled legacy merge\n        if: false\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "false"\n        run: gh pr merge 1 --auto\n'
-                '      - name: Active merge\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: gh pr merge 1 --auto\n',
+                f'      - name: Active merge\n        env:\n          CODE_MOWER_GATE_ENABLE_AUTO_MERGE: "true"\n        run: {std_gate_run_json}\n',
                 encoding="utf-8",
             )
             disabled_am_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=disabled_am_dir, reusable_gate_ref="v1.8.0")

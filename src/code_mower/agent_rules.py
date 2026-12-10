@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import subprocess
@@ -1026,6 +1027,50 @@ def _validate_standalone_gate_env(
         )
 
 
+def _normalize_run_script(text: str) -> str:
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+@functools.lru_cache(maxsize=1)
+def _canonical_standalone_gate_run_scripts() -> frozenset[str]:
+    import yaml
+
+    template_path = Path(__file__).resolve().parent / "templates" / "workflows" / "code-mower-gate.yml.j2"
+    try:
+        raw = template_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return frozenset()
+    cleaned = (
+        raw.replace("{% raw %}", "")
+        .replace("{% endraw %}", "")
+        .replace("__GATE_AUTHOR_ENV_ASSIGNMENTS__", '          CLAUDE_AUDIT_BOT_AUTHORS: ""')
+    )
+    try:
+        parsed = yaml.safe_load(cleaned)
+    except yaml.YAMLError:
+        return frozenset()
+    if not isinstance(parsed, Mapping):
+        return frozenset()
+    jobs = parsed.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return frozenset()
+    scripts: set[str] = set()
+    for job in jobs.values():
+        if not isinstance(job, Mapping) or not isinstance(job.get("steps"), list):
+            continue
+        for step in job["steps"]:
+            if isinstance(step, Mapping) and isinstance(step.get("run"), str):
+                norm = _normalize_run_script(step["run"])
+                if norm:
+                    scripts.add(norm)
+    return frozenset(scripts)
+
+
 def _is_standard_standalone_gate_step(step: Mapping[str, Any]) -> bool:
     uses = step.get("uses")
     has_run = "run" in step and step["run"] is not None
@@ -1038,27 +1083,10 @@ def _is_standard_standalone_gate_step(step: Mapping[str, Any]) -> bool:
             or stripped.startswith("actions/setup-python@")
             or _is_standalone_app_token_step(step)
         )
-    if not has_run:
+    if not has_run or not isinstance(step.get("run"), str):
         return False
-    run_text = str(step.get("run") or "")
-    step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
-    if str(step.get("id") or "") == "app-token-check" or (
-        "HAS_APP_ID" in step_env and "HAS_APP_PRIVATE_KEY" in step_env and "GITHUB_OUTPUT" in run_text
-    ):
-        return True
-    if "CODE_MOWER_GATE_OVERRIDE_LABEL" in run_text or "CODE_MOWER_GATE_OVERRIDE_CLEAR_FAILED" in run_text:
-        return True
-    return any(
-        marker in run_text
-        for marker in (
-            "code-mower/gate",
-            "audit_labeler_lib",
-            "CODE_MOWER_GATE_ENABLE_AUTO_MERGE",
-            "CODE_MOWER_GATE_CONTEXT",
-            "CODE_MOWER_GATE_LANES_JSON",
-            "gh pr merge",
-        )
-    )
+    norm_run = _normalize_run_script(step["run"])
+    return bool(norm_run) and norm_run in _canonical_standalone_gate_run_scripts()
 
 
 def _is_standard_standalone_step_if(step: Mapping[str, Any]) -> bool:
