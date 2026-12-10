@@ -120,11 +120,29 @@ class LiveDeltaPolicyTests(unittest.TestCase):
                 delta_audit.extract_prior_findings_from_comments([{"user": {"login": f"{lane}-audit-bot[bot]"}, "body": tampered_p1}], lane=lane, current_head_sha="b" * 40).prior_verdict,
                 "BLOCKED",
             )
+            # Legacy and team P2 comments stay BLOCKED even with a stray PASS trailer.
+            team_v = parse_fn(_verdict_payload(schema, verdict="blocked", severity="P2"), policy_profile="team")
+            for non_solo_body in (
+                mod.format_comment(legacy, SHA).replace(mod.BLOCKED_TRAILER, mod.DONE_TRAILER),
+                mod.format_comment(team_v, SHA).replace(mod.BLOCKED_TRAILER, mod.DONE_TRAILER),
+            ):
+                self.assertEqual(
+                    delta_audit.extract_prior_findings_from_comments([{"user": {"login": f"{lane}-audit-bot[bot]"}, "body": non_solo_body}], lane=lane, current_head_sha="b" * 40).prior_verdict,
+                    "BLOCKED",
+                )
             with mock.patch.dict(os.environ, {"CODE_MOWER_POLICY_PROFILE": "solo", "CODE_MOWER_PATH_PROFILE_RULES": "docs/=solo"}, clear=False):
                 args = mod._parse_args(["--repo", "o/r", "--pr", "1"])
                 self.assertEqual((args.policy_profile, args.path_profile_rules), ("solo", "docs/=solo"))
-            with self.assertRaises(ValueError):
-                parse_fn(_verdict_payload(schema, verdict="pass", severity="P3"), policy_profile="invalid")
+            custom_prof = policy_profiles.PolicyProfile(name="custom", blocking_severities=("P0",), advisory_severities=("P1", "P2", "P3"), default_fail_on="P0", require_independent_peers=1)
+            mismatched_solo = policy_profiles.PolicyProfile(name="solo", blocking_severities=("P0",), advisory_severities=("P1", "P2", "P3"), default_fail_on="P0", require_independent_peers=1)
+            for bad_obj in ("invalid", custom_prof, mismatched_solo):
+                with self.assertRaises(ValueError):
+                    parse_fn(_verdict_payload(schema, verdict="pass", severity="P3"), policy_profile=bad_obj)
+            for bad_prof_obj in (custom_prof, mismatched_solo):
+                with self.assertRaises(ValueError):
+                    policy_profiles.apply_policy_profile_to_verdict(legacy, bad_prof_obj)
+                with self.assertRaises(ValueError):
+                    policy_profiles.format_policy_profile_summary(bad_prof_obj)
 
     def test_live_audit_pr_applies_path_aware_profile_for_claude_and_codex(self) -> None:
         rules = {"docs/": "solo", "src/code_mower/builder_lineage": "regulated"}

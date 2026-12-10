@@ -287,8 +287,11 @@ def parse_path_profile_rules(spec: str | Mapping[str, str] | None) -> dict[str, 
 
 
 def format_policy_profile_summary(profile: PolicyProfile) -> str:
-    blocking, advisory = "/".join(profile.blocking_severities), "/".join(profile.advisory_severities)
-    return f"(policy profile: {profile.name} \u2014 {blocking} block{f'; {advisory} advisory' if advisory else ''})"
+    canonical = coerce_optional_policy_profile(profile)
+    if canonical is None:
+        raise ValueError(f"policy profile must be a canonical PolicyProfile; valid profiles: {_VALID_PROFILES_TEXT}")
+    blocking, advisory = "/".join(canonical.blocking_severities), "/".join(canonical.advisory_severities)
+    return f"(policy profile: {canonical.name} \u2014 {blocking} block{f'; {advisory} advisory' if advisory else ''})"
 
 
 def format_comment_policy_note(policy_profile: str | None, *, arrow: str = "->") -> str:
@@ -333,7 +336,15 @@ def add_live_delta_policy_args(parser: argparse.ArgumentParser, env_text: Callab
 def coerce_optional_policy_profile(policy_profile: str | PolicyProfile | None) -> PolicyProfile | None:
     if policy_profile is None:
         return None
-    return policy_profile if isinstance(policy_profile, PolicyProfile) else resolve_policy_profile(policy_profile)
+    if isinstance(policy_profile, PolicyProfile):
+        registered = POLICY_PROFILES.get(policy_profile.name)
+        if registered is None or policy_profile != registered:
+            raise ValueError(
+                f"unregistered or mismatched policy profile {policy_profile.name!r}; "
+                f"valid profiles: {_VALID_PROFILES_TEXT}"
+            )
+        return registered
+    return resolve_policy_profile(policy_profile)
 
 
 def blocker_count_for_severities(p0: int, p1: int, p2: int, p3: int, *, policy_profile: str | PolicyProfile | None = None) -> int:
@@ -358,11 +369,12 @@ def evaluate_verdict_counts(
 
 
 def apply_policy_profile_to_verdict(parsed: Any, profile: PolicyProfile | None) -> Any:
-    if profile is None or parsed.verdict == "UNKNOWN":
+    active = coerce_optional_policy_profile(profile)
+    if active is None or parsed.verdict == "UNKNOWN":
         return parsed
     verdict, _, profile_name = evaluate_verdict_counts(
         parsed.p0_count, parsed.p1_count, parsed.p2_count, parsed.p3_count,
-        declared_verdict="pass" if parsed.verdict == "PASS" else "blocked", policy_profile=profile,
+        declared_verdict="pass" if parsed.verdict == "PASS" else "blocked", policy_profile=active,
     )
     return replace(parsed, verdict=verdict or parsed.verdict, policy_profile=profile_name)
 
