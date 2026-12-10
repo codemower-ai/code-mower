@@ -1,6 +1,7 @@
 """Tests for execution-capable read-only audit sandbox helpers."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -27,8 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def _make_fake_venv(venv_dir: Path) -> Path:
     (venv_dir / "bin").mkdir(parents=True)
     os.symlink(sys.executable, venv_dir / "bin" / "python")
-    pkg_dir = venv_dir / "lib" / "python3.12" / "site-packages"
-    pkg_dir.mkdir(parents=True)
+    (pkg_dir := venv_dir / "lib" / "python3.12" / "site-packages").mkdir(parents=True)
     (pkg_dir / "pkg.py").write_text("x = 1\n", encoding="utf-8")
     return venv_dir
 
@@ -69,11 +69,9 @@ class ExecutionSandboxTests(unittest.TestCase):
                 d.mkdir()
             venv = _make_fake_venv(base / "audit-venv")
             secret_env = {
-                "GITHUB_TOKEN": "tok-gh", "GH_TOKEN": "tok-cli", "ANTHROPIC_API_KEY": "tok-ant",
-                "OPENAI_API_KEY": "tok-oai", "SSH_AUTH_SOCK": "/tmp/agent.sock",
-                "AWS_SECRET_ACCESS_KEY": "tok-aws", "AWS_ACCESS_KEY_ID": "key-aws",
-                "PATH": "/untrusted/bin:/usr/bin", "LANG": "en_US.UTF-8",
-                "LC_ALL": "C.UTF-8", "TZ": "UTC", "TERM": "xterm-256color",
+                "GITHUB_TOKEN": "tok-gh", "GH_TOKEN": "tok-cli", "ANTHROPIC_API_KEY": "tok-ant", "OPENAI_API_KEY": "tok-oai",
+                "SSH_AUTH_SOCK": "/tmp/agent.sock", "AWS_SECRET_ACCESS_KEY": "tok-aws", "AWS_ACCESS_KEY_ID": "key-aws",
+                "PATH": "/untrusted/bin:/usr/bin", "LANG": "en_US.UTF-8", "LC_ALL": "C.UTF-8", "TZ": "UTC", "TERM": "xterm-256color",
             }
             with mock.patch.dict(os.environ, secret_env, clear=True):
                 plan = build_sandbox_env(worktree, readonly_venv=venv, tmp_root=tmp_root, extra_bin_dirs=[extra_bin])
@@ -82,10 +80,9 @@ class ExecutionSandboxTests(unittest.TestCase):
                     self.assertNotIn(forbidden, plan.env)
                 for key, value in {
                     "LANG": "en_US.UTF-8", "LC_ALL": "C.UTF-8", "TZ": "UTC", "TERM": "xterm-256color",
-                    "VIRTUAL_ENV": str(venv), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1",
-                    "PIP_NO_INDEX": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "UV_OFFLINE": "1",
-                    "npm_config_offline": "true", "TMPDIR": str(plan.tmp_dir), "TEMP": str(plan.tmp_dir),
-                    "TMP": str(plan.tmp_dir), "HOME": str(plan.home_dir),
+                    "VIRTUAL_ENV": str(venv), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PIP_NO_INDEX": "1",
+                    "PIP_DISABLE_PIP_VERSION_CHECK": "1", "UV_OFFLINE": "1", "npm_config_offline": "true",
+                    "TMPDIR": str(plan.tmp_dir), "TEMP": str(plan.tmp_dir), "TMP": str(plan.tmp_dir), "HOME": str(plan.home_dir),
                 }.items():
                     self.assertEqual(plan.env[key], value)
                 path_entries = plan.env["PATH"].split(os.pathsep)
@@ -122,44 +119,36 @@ class ExecutionSandboxTests(unittest.TestCase):
                 (base / f"{name}-link").symlink_to(target)
             (bad_venv_bin := base / "bad-venv").mkdir()
             (bad_venv_bin / "bin").symlink_to(venv / "bin")
-            for fn in (
-                lambda: build_sandbox_env(base / "wt-link", tmp_root=tmp_dir),
-                lambda: build_sandbox_env(worktree, readonly_venv=base / "venv-link", tmp_root=tmp_dir),
-                lambda: build_sandbox_env(worktree, readonly_venv=bad_venv_bin, tmp_root=tmp_dir),
-                lambda: build_sandbox_env(worktree, readonly_venv=venv, tmp_root=base / "tmp-link"),
-                lambda: build_sandbox_env(base / "parent-link" / "wt", tmp_root=tmp_dir),
-                lambda: build_sandbox_env(Path("relative/wt"), tmp_root=tmp_dir),
-                lambda: build_sandbox_env(worktree / ".." / "wt", tmp_root=tmp_dir),
-                lambda: build_sandbox_env(worktree, tmp_root=inside_tmp),
-                lambda: build_sandbox_env(worktree, readonly_venv=inside_venv, tmp_root=tmp_dir),
+            for args in (
+                (base / "wt-link", None, tmp_dir), (worktree, base / "venv-link", tmp_dir),
+                (worktree, bad_venv_bin, tmp_dir), (worktree, venv, base / "tmp-link"),
+                (base / "parent-link" / "wt", None, tmp_dir), (Path("relative/wt"), None, tmp_dir),
+                (worktree / ".." / "wt", None, tmp_dir), (worktree, None, inside_tmp),
+                (worktree, inside_venv, tmp_dir),
             ):
                 with self.assertRaises(ExecutionSandboxError):
-                    fn()
+                    build_sandbox_env(args[0], readonly_venv=args[1], tmp_root=args[2])
 
     def test_verify_readonly_sandbox_permissions_ownership_and_probe_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
             venv = _make_fake_venv(base / "audit-venv")
-            euid = os.geteuid() if hasattr(os, "geteuid") else 10001
             real_run, seen_argv = subprocess.run, []
 
-            # Unmocked writable/same-UID temp venv fails closed without running probe
+            def _run_verify(fake_stat, *, euid: int = 1000, run_patch=None, walk_patch=None):
+                with mock.patch.object(execution_sandbox, "_stat_result", fake_stat), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.os.geteuid", return_value=euid, create=True), mock.patch("code_mower.execution_sandbox.os.walk", side_effect=walk_patch) if walk_patch else nullcontext(), mock.patch("code_mower.execution_sandbox.subprocess.run", **(run_patch or {})) as run_mock:
+                    return verify_readonly_sandbox(venv), run_mock
+
             with mock.patch("code_mower.execution_sandbox.subprocess.run") as unmocked_run:
                 raw_report = verify_readonly_sandbox(venv)
             unmocked_run.assert_not_called()
             self.assertFalse(raw_report.healthy or raw_report.readonly_permissions_ok)
 
-            # Healthy root-owned a-w venv with symlink bin/python (Linux 0o777 symlink lstat)
             def _capture_run(cmd, *args, **kwargs):
                 seen_argv.append(list(cmd))
                 return real_run(cmd, *args, **kwargs)
 
-            with (
-                mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(venv, uid=0, target_mode=0o755, target_uid=0)),
-                mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False),
-                mock.patch("code_mower.execution_sandbox.subprocess.run", side_effect=_capture_run),
-            ):
-                healthy = verify_readonly_sandbox(venv)
+            healthy, _ = _run_verify(_mock_stat_result(venv, uid=0, target_mode=0o755, target_uid=0), run_patch={"side_effect": _capture_run})
             self.assertEqual(healthy.schema, SANDBOX_HEALTH_SCHEMA)
             self.assertTrue(healthy.healthy and healthy.python_version_ok and healthy.readonly_permissions_ok and healthy.unittest_available, healthy.issues)
             self.assertEqual(healthy.to_dict()["schema"], SANDBOX_HEALTH_SCHEMA)
@@ -167,49 +156,62 @@ class ExecutionSandboxTests(unittest.TestCase):
             self.assertFalse(verify_readonly_sandbox(base / "does-not-exist").healthy)
 
             pkg_rel = "lib/python3.12/site-packages/pkg.py"
-            for label, fake_stat, expected_msg in (
-                ("owner-writable site-packages file", _mock_stat_result(venv, uid=0, overrides={pkg_rel: (0o644, 0)}), "writable file"),
-                ("group-writable dir", _mock_stat_result(venv, uid=0, overrides={"lib": (0o575, 0)}), "writable directory"),
-                ("world-writable file", _mock_stat_result(venv, uid=0, overrides={pkg_rel: (0o446, 0)}), "writable file"),
-                ("same-uid ownership", _mock_stat_result(venv, uid=euid), "owned by current user"),
-                ("writable symlink target", _mock_stat_result(venv, uid=0, target_mode=0o777, target_uid=0), "writable symlink target"),
+            for label, fake_stat, fake_euid, expected_msg in (
+                ("owner-writable site-packages file", _mock_stat_result(venv, uid=0, overrides={pkg_rel: (0o644, 0)}), 1000, "writable file"),
+                ("group-writable dir", _mock_stat_result(venv, uid=0, overrides={"lib": (0o575, 0)}), 1000, "writable directory"),
+                ("world-writable file", _mock_stat_result(venv, uid=0, overrides={pkg_rel: (0o446, 0)}), 1000, "writable file"),
+                ("same-uid ownership", _mock_stat_result(venv, uid=1000), 1000, "owned by current user"),
+                ("root euid on writable mount", _mock_stat_result(venv, uid=0), 0, "owned by current user"),
+                ("writable symlink target", _mock_stat_result(venv, uid=0, target_mode=0o777, target_uid=0), 1000, "writable symlink target"),
             ):
                 with self.subTest(case=label):
-                    with mock.patch.object(execution_sandbox, "_stat_result", fake_stat), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.subprocess.run") as run_mock:
-                        report = verify_readonly_sandbox(venv)
+                    report, run_mock = _run_verify(fake_stat, euid=fake_euid)
                     run_mock.assert_not_called()
                     self.assertFalse(report.healthy or report.readonly_permissions_ok)
                     self.assertTrue(any(expected_msg in issue for issue in report.issues), report.issues)
 
+            def _walk_err(_root, *, followlinks=False, onerror=None):
+                if onerror:
+                    onerror(PermissionError(13, "denied", str(venv / "lib")))
+                return iter([(str(venv), [], [])])
+
+            walk_report, walk_mock = _run_verify(_mock_stat_result(venv, uid=0), walk_patch=_walk_err)
+            walk_mock.assert_not_called()
+            self.assertFalse(walk_report.healthy or walk_report.readonly_permissions_ok)
+            self.assertTrue(any("unreadable directory" in issue for issue in walk_report.issues), walk_report.issues)
+
+            loop_a, loop_b = venv / "lib" / "loop-a", venv / "lib" / "loop-b"
+            loop_a.symlink_to(loop_b)
+            loop_b.symlink_to(loop_a)
+            try:
+                loop_report, loop_mock = _run_verify(_mock_stat_result(venv, uid=0))
+                loop_mock.assert_not_called()
+                self.assertFalse(loop_report.healthy or loop_report.readonly_permissions_ok)
+                self.assertTrue(any("broken symlink" in issue for issue in loop_report.issues), loop_report.issues)
+            finally:
+                for p in (loop_a, loop_b):
+                    p.unlink(missing_ok=True)
+
             old_probe = subprocess.CompletedProcess(["python"], 0, stdout=json.dumps({"version": [3, 11, 9], "pytest": True, "unittest": True}), stderr="")
-            with mock.patch.object(execution_sandbox, "_stat_result", _mock_stat_result(venv, uid=0)), mock.patch.object(execution_sandbox, "_is_readonly_mount", return_value=False), mock.patch("code_mower.execution_sandbox.subprocess.run", return_value=old_probe):
-                old_report = verify_readonly_sandbox(venv)
+            old_report, _ = _run_verify(_mock_stat_result(venv, uid=0), run_patch={"return_value": old_probe})
             self.assertFalse(old_report.healthy or old_report.python_version_ok)
             self.assertEqual(old_report.python_version, "3.11.9")
 
     def test_render_sandbox_dockerfile_snippet_validation_and_injection_rejection(self) -> None:
         py_only = render_sandbox_dockerfile_snippet(python_version="3.12", requirements_file="deps/audit.txt")
-        self.assertIn("FROM python:3.12-slim-bookworm AS audit-sandbox", py_only)
-        self.assertIn("COPY deps/audit.txt /tmp/requirements-audit.txt", py_only)
-        self.assertIn("uv pip compile pyproject.toml --extra test -o deps/audit.txt", py_only)
-        self.assertIn("chmod -R a-w /opt/audit-venv", py_only)
-        self.assertIn("USER ${CODE_MOWER_UID}:${CODE_MOWER_GID}", py_only)
+        for expected in ("FROM python:3.12-slim-bookworm AS audit-sandbox", "COPY deps/audit.txt /tmp/requirements-audit.txt", "uv pip compile pyproject.toml --extra test -o deps/audit.txt", "chmod -R a-w /opt/audit-venv", "USER ${CODE_MOWER_UID}:${CODE_MOWER_GID}"):
+            self.assertIn(expected, py_only)
         self.assertNotIn("node-toolchain", py_only)
-
         with_node = render_sandbox_dockerfile_snippet(python_version="3.14", node_major=22)
-        self.assertIn("FROM node:22-bookworm-slim AS node-toolchain", with_node)
-        self.assertIn("FROM python:3.14-slim-bookworm AS audit-sandbox", with_node)
-        self.assertIn("npm_config_offline=true", with_node)
-
-        for bad_py in ("3.11", "3.12\nRUN bad", "3.12; rm -rf /", "", 312):
+        for expected in ("FROM node:22-bookworm-slim AS node-toolchain", "FROM python:3.14-slim-bookworm AS audit-sandbox", "npm_config_offline=true"):
+            self.assertIn(expected, with_node)
+        for kwargs in (
+            *({"python_version": v} for v in ("3.11", "3.12\nRUN bad", "3.12; rm -rf /", "", 312)),
+            *({"node_major": v} for v in (18, 24, "20", True)),
+            *({"requirements_file": v} for v in ("req.txt\nRUN bad", "../escape.txt", "/etc/passwd", ".", "req file.txt", "")),
+        ):
             with self.assertRaises(ExecutionSandboxError):
-                render_sandbox_dockerfile_snippet(python_version=bad_py)  # type: ignore[arg-type]
-        for bad_node in (18, 24, "20", True):
-            with self.assertRaises(ExecutionSandboxError):
-                render_sandbox_dockerfile_snippet(node_major=bad_node)  # type: ignore[arg-type]
-        for bad_req in ("req.txt\nRUN bad", "../escape.txt", "/etc/passwd", ".", "req file.txt", ""):
-            with self.assertRaises(ExecutionSandboxError):
-                render_sandbox_dockerfile_snippet(requirements_file=bad_req)
+                render_sandbox_dockerfile_snippet(**kwargs)  # type: ignore[arg-type]
 
     def test_execution_sandbox_registered_in_package_manifest(self) -> None:
         targets = {target for _, target, _ in PACKAGE_FILES}

@@ -85,15 +85,23 @@ def _is_readonly_mount(path: Path) -> bool:
         return False
 
 
+def _resolve_strict(path: Path) -> Path | None:
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+
 def _validate_dir(raw_path: Path, label: str, *, reject_inside: Path | None = None) -> Path:
     if not isinstance(raw_path, Path) or not str(raw_path) or "\x00" in str(raw_path) or not raw_path.is_absolute() or ".." in raw_path.parts:
         raise ExecutionSandboxError(f"{label} must be an absolute resolved Path")
     if (st := _stat_result(raw_path)) is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise ExecutionSandboxError(f"{label} must be a non-symlink existing directory")
     for cur in raw_path.parents:
-        if cur.is_symlink() and not (cur.parent == Path("/") and cur.resolve() == Path("/private") / cur.name):
+        if cur.is_symlink() and not (cur.parent == Path("/") and _resolve_strict(cur) == Path("/private") / cur.name):
             raise ExecutionSandboxError(f"{label} traverses a symlinked ancestor")
-    resolved = raw_path.resolve(strict=True)
+    if (resolved := _resolve_strict(raw_path)) is None:
+        raise ExecutionSandboxError(f"{label} cannot be resolved safely")
     if reject_inside is not None and (resolved == reject_inside or resolved.is_relative_to(reject_inside)):
         raise ExecutionSandboxError(f"{label} must not reside inside worktree_root")
     return resolved
@@ -106,7 +114,7 @@ def _locate_venv_python(venv_root: Path) -> tuple[Path, Path]:
             continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise ExecutionSandboxError("readonly_venv bin directory must not be a symlink")
-        if not (resolved_bin := bin_dir.resolve(strict=True)).is_relative_to(venv_root):
+        if (resolved_bin := _resolve_strict(bin_dir)) is None or not resolved_bin.is_relative_to(venv_root):
             raise ExecutionSandboxError("readonly_venv bin directory escapes venv root")
         if (py_exe := resolved_bin / exe_name).is_file() and os.access(py_exe, os.X_OK):
             return resolved_bin, py_exe
@@ -125,7 +133,7 @@ def build_sandbox_env(
     if readonly_venv is not None:
         venv_root = _validate_dir(readonly_venv, "readonly_venv", reject_inside=worktree)
         venv_bin, py_exe = _locate_venv_python(venv_root)
-        if py_exe.resolve(strict=True).is_relative_to(worktree):
+        if (resolved_py := _resolve_strict(py_exe)) is None or resolved_py.is_relative_to(worktree):
             raise ExecutionSandboxError("readonly_venv python must not reside inside worktree_root")
     extra_bins = [_validate_dir(p, f"extra_bin_dirs[{i}]", reject_inside=worktree) for i, p in enumerate(extra_bin_dirs)]
     resolved_tmp = _validate_dir(tmp_root, "tmp_root", reject_inside=worktree) if tmp_root is not None else Path(tempfile.gettempdir()).resolve(strict=True)
@@ -171,7 +179,12 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
     issues: list[str] = []
     euid = os.geteuid() if hasattr(os, "geteuid") else None
     ro_mount = _is_readonly_mount(venv_root)
-    for dirpath, dirnames, filenames in os.walk(venv_root, followlinks=False):
+
+    def _on_walk_error(exc: OSError) -> None:
+        if len(issues) < 20:
+            issues.append(f"unreadable directory: {exc.filename or exc}")
+
+    for dirpath, dirnames, filenames in os.walk(venv_root, followlinks=False, onerror=_on_walk_error):
         cur = Path(dirpath)
         rel_dir = str(cur.relative_to(venv_root))
         if (st := _stat_result(cur)) is None:
@@ -179,11 +192,10 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
             continue
         issues.extend(_check_entry_readonly(st, rel_dir, "directory", euid=euid, ro_mount=ro_mount))
         for cand in (cur / n for n in dirnames if (cur / n).is_symlink()):
-            try:
-                if not cand.resolve(strict=True).is_relative_to(venv_root):
-                    issues.append(f"symlinked directory escapes venv: {cand.relative_to(venv_root)}")
-            except OSError:
+            if (resolved_dir := _resolve_strict(cand)) is None:
                 issues.append(f"broken symlink directory: {cand.relative_to(venv_root)}")
+            elif not resolved_dir.is_relative_to(venv_root):
+                issues.append(f"symlinked directory escapes venv: {cand.relative_to(venv_root)}")
         if len(issues) >= 20:
             return issues[:20]
         for fpath in (cur / n for n in filenames):
@@ -191,12 +203,7 @@ def _check_venv_permissions(venv_root: Path) -> list[str]:
             if (lst := _stat_result(fpath)) is None:
                 issues.append(f"unreadable file: {rel_file}")
             elif stat.S_ISLNK(lst.st_mode):
-                tst = _stat_result(fpath, follow=True)
-                try:
-                    resolved = fpath.resolve(strict=True)
-                except OSError:
-                    resolved = None
-                if tst is None or resolved is None:
+                if (tst := _stat_result(fpath, follow=True)) is None or (resolved := _resolve_strict(fpath)) is None:
                     issues.append(f"broken symlink: {rel_file}")
                 else:
                     ext = not resolved.is_relative_to(venv_root)
