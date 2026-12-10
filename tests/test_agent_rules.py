@@ -248,6 +248,11 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(json.loads(fresh_buf.getvalue())["profile"]["id"], "recommended")
             self.assertEqual(seen_picker_profiles, ["deep_review"])
             self.assertEqual(json.loads(interactive_buf.getvalue())["profile"]["id"], "deep_review")
+            # Invalid UTF-8 in legacy gate workflow must not crash thin-caller detection
+            bad_utf8_repo = Path(tmp) / "bad-utf8"
+            (bad_utf8_repo / ".github/workflows").mkdir(parents=True)
+            (bad_utf8_repo / ".github/workflows/code-mower-gate.yml").write_bytes(b"\xff\xfeinvalid-utf8")
+            self.assertIsNone(code_mower_init._detect_existing_reusable_gate(bad_utf8_repo))
 
     def test_reusable_gate_workflow_schema_actionlint_and_runtime_behaviors(self) -> None:
         text = REUSABLE_WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -274,25 +279,41 @@ class AgentRulesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             bin_dir, posted, merges = td / "bin", td / "posted.json", td / "merges.json"
+            comment_post, merge_count = td / "comment_post.json", td / "merge_count.txt"
             bin_dir.mkdir()
-            sha = VALID_SHA
+            sha, prev_sha = VALID_SHA, "a" * 40
             gh_bin = bin_dir / "gh"
             gh_bin.write_text(
                 f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\nargs = sys.argv[1:]\n"
-                f"if args[:2] == ['pr', 'merge']: Path({str(merges)!r}).write_text(json.dumps(args)); sys.exit(0)\n"
-                f"if '-X' in args and 'POST' in args: Path({str(posted)!r}).write_text(json.dumps(args)); sys.exit(0)\n"
+                f"if args[:2] == ['pr', 'merge']:\n"
+                f"  cnt_p = Path({str(merge_count)!r})\n"
+                f"  n = (int(cnt_p.read_text()) if cnt_p.exists() else 0) + 1; cnt_p.write_text(str(n))\n"
+                f"  Path({str(merges)!r}).write_text(json.dumps(args))\n"
+                f"  fail_mode = os.environ.get('MOCK_MERGE_FAIL_ONCE', '')\n"
+                f"  if fail_mode == 'transient' and n == 1: print('Pull request is unstable', file=sys.stderr); sys.exit(1)\n"
+                f"  if fail_mode == 'permanent': print('branch protection refused', file=sys.stderr); sys.exit(1)\n"
+                f"  sys.exit(0)\n"
+                f"if '-X' in args and 'POST' in args:\n"
+                f"  ep_post = next((a for a in args if a.startswith('repos/')), '')\n"
+                f"  if '/comments' in ep_post: Path({str(comment_post)!r}).write_text(sys.stdin.read()); sys.exit(0)\n"
+                f"  Path({str(posted)!r}).write_text(json.dumps(args)); sys.exit(0)\n"
                 f"ep = next((a for a in args if a.startswith('repos/')), '')\n"
                 f"lbls = [n for n in os.environ.get('MOCK_LABELS', 'claude-audit-done').split(',') if n]\n"
-                f"if ep.endswith('/pulls/42'): print(json.dumps({{'number':42,'state':'open','commits':1,'auto_merge':{{'merge_method':'squash'}} if os.environ.get('MOCK_AUTOMERGE') == '1' else None,'base':{{'repo':{{'full_name':'owner/repo'}}}},'head':{{'sha':{sha!r},'ref':'feat/x','repo':{{'full_name':'owner/repo'}}}},'user':{{'login':'dev'}},'labels':[{{'name':n}} for n in lbls]}}))\n"
+                f"if '/compare/' in ep: print(os.environ.get('MOCK_HISTORY_REWRITE', 'ahead'))\n"
+                f"elif ep.endswith('/pulls/42'): print(json.dumps({{'number':42,'state':'open','commits':1,'auto_merge':{{'merge_method':'squash'}} if os.environ.get('MOCK_AUTOMERGE') == '1' else None,'base':{{'repo':{{'full_name':'owner/repo'}}}},'head':{{'sha':{sha!r},'ref':'feat/x','repo':{{'full_name':'owner/repo'}}}},'user':{{'login':'dev'}},'labels':[{{'name':n}} for n in lbls]}}))\n"
                 f"elif ep.endswith('/pulls') and 'head=owner:feat/x' in args: print(json.dumps([{{'number':42}}]))\n"
                 f"elif '/labels' in ep: print(json.dumps([[{{'name':n}} for n in lbls]]))\n"
                 f"elif '/timeline' in ep:\n"
                 f"  mode = os.environ.get('MOCK_OVERRIDE', '')\n"
-                f"  if mode == 'owner': print(json.dumps([[{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:00:00Z'}},{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}}]]))\n"
+                f"  if os.environ.get('MOCK_HISTORY_REWRITE'): print(json.dumps([[{{'event':'head_ref_force_pushed','commit_id':{sha!r},'created_at':'2026-01-01T00:02:00Z'}}]]))\n"
+                f"  elif mode == 'owner': print(json.dumps([[{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:00:00Z'}},{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}}]]))\n"
                 f"  elif mode == 'stale': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:00:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}},{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:01:00Z'}}]]))\n"
                 f"  elif mode == 'nonowner': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'rando'}},'label':{{'name':'gate:override'}}}}]]))\n"
                 f"  else: print('[]')\n"
-                f"elif '/comments' in ep: print(json.dumps([{{'id':101,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}}]))\n"
+                f"elif '/comments' in ep:\n"
+                f"  cs = [{{'id':101,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}}]\n"
+                f"  if os.environ.get('MOCK_HISTORY_REWRITE'): cs.insert(0, {{'id':100,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{prev_sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}})\n"
+                f"  print(json.dumps(cs))\n"
                 f"elif '/commits?' in ep: print(json.dumps([{{'sha':{sha!r},'commit':{{'message':'feat: x\\n\\nCODE_MOWER_BUILDER:codex'}}}}]))\n"
                 f"elif '/actions/runs?' in ep and 'status=in_progress' in ep and os.environ.get('MOCK_INFLIGHT') == '1': print(json.dumps([{{'workflow_runs':[{{'id':77,'status':'in_progress','path':'.github/workflows/local-cli-audit.yml','head_sha':{sha!r},'created_at':'2026-01-01T00:05:00Z','pull_requests':[{{'number':42,'head':{{'sha':{sha!r}}}}}]}}]}}]))\n"
                 f"elif '/actions/runs/77/jobs' in ep: print(json.dumps({{'jobs':[{{'name':'Claude audit','status':'in_progress','created_at':'2026-01-01T00:05:00Z'}}]}}))\n"
@@ -354,6 +375,25 @@ class AgentRulesTests(unittest.TestCase):
             bad_prof = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "INPUT_LANE_PROFILE": "nonexistent"}, text=True, capture_output=True, check=False)
             self.assertEqual(bad_prof.returncode, 0, bad_prof.stderr)
             self.assertIn("state=failure", posted.read_text(encoding="utf-8"))
+            # 7) Bounded auto-merge retry: transient failure retries & succeeds; permanent refusal stops after 1 attempt
+            merge_count.unlink(missing_ok=True)
+            tr = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "claude-audit-done,code-mower:auto-merge", "MOCK_MERGE_FAIL_ONCE": "transient", "CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY": "0"}, text=True, capture_output=True, check=False)
+            self.assertEqual(tr.returncode, 0, tr.stderr)
+            self.assertEqual(merge_count.read_text(encoding="utf-8"), "2")
+            self.assertIn("merge request accepted", tr.stdout)
+            merge_count.unlink(missing_ok=True)
+            perm = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "claude-audit-done,code-mower:auto-merge", "MOCK_MERGE_FAIL_ONCE": "permanent", "CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY": "0"}, text=True, capture_output=True, check=False)
+            self.assertEqual(perm.returncode, 0, perm.stderr)
+            self.assertEqual(merge_count.read_text(encoding="utf-8"), "1")
+            self.assertIn("auto-merge was refused", perm.stdout)
+            # 8) History-rewrite notice posted only when previously audited head diverged (not when ahead)
+            comment_post.unlink(missing_ok=True)
+            hw_ahead = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_HISTORY_REWRITE": "ahead"}, text=True, capture_output=True, check=False)
+            self.assertEqual(hw_ahead.returncode, 0, hw_ahead.stderr)
+            self.assertFalse(comment_post.exists())
+            hw_div = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_HISTORY_REWRITE": "diverged"}, text=True, capture_output=True, check=False)
+            self.assertEqual(hw_div.returncode, 0, hw_div.stderr)
+            self.assertIn(f"CODE_MOWER_HISTORY_REWRITE_WARNING previous={prev_sha} current={sha}", comment_post.read_text(encoding="utf-8"))
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:

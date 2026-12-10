@@ -143,7 +143,7 @@ jobs:
           CALLER_CONFIG_PATH: ${{ github.workspace }}/caller/code-mower.yml
         run: |
           python3 - <<'PY'
-          import json, os, re, subprocess, sys
+          import json, os, re, subprocess, sys, time
           from pathlib import Path
           from code_mower import audit_labeler_lib as lib, config as cm_config, context_review, decisions, init as cm_init, lane_configs, policy_profiles
 
@@ -264,6 +264,18 @@ jobs:
               _, lineage = lib.lineage_decision(target, exclusion, lib.lineage_core.Authorities(authorities), lib.lineage_core.History.from_pages([comments]), author=obs_author, labels=obs_labels, commit_messages=commit_msgs)
           except Exception as exc: publish(head_sha, "failure", f"Code Mower gate evaluation error: {exc}")
 
+          try: events = lib.flatten_paginated_items(gh_json(f"repos/{repo}/issues/{pr_num}/timeline?per_page=100", paginate=True))
+          except Exception: events = []
+          tokens = (lib.GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")),)
+          cache = lib.GitHubActionsAttestationCache(repo=repo, tokens=tokens)
+          def trusted_author(lane, author, body, cid, expected_head_sha=None):
+              merged = str(lane.get("bot_authors") or "") + "," + str(author_overrides.get(str(lane.get("authors_env") or ""), ""))
+              login = author.strip().lower()
+              if login not in {a.strip().lower() for a in merged.split(",") if a.strip()}: return False
+              if login != "github-actions[bot]": return True
+              wfs = {w.strip() for w in str(lane.get("github_actions_workflows") or "").split(",") if w.strip()}
+              return lib.github_actions_comment_attested(repo=repo, body=body, comment_id=cid, issue_number=pr_num, head_sha=expected_head_sha or head_sha, workflow_paths=wfs, tokens=tokens, **cache.lookup_kwargs())
+
           gate_state, gate_desc = "", ""
           if lineage.status != "ready":
               gate_state, gate_desc = ("failure" if lineage.status == "conflict" else "pending"), "lineage " + lineage.reason
@@ -273,8 +285,6 @@ jobs:
               owner_login = os.environ.get("OWNER_LOGIN_OVERRIDE", "").strip() or owner_surface["owner_login"]
               override_owner = (owner_login if owner_login and owner_login.lower() != "todo_owner_login" else repo.split("/", 1)[0]).lower()
               override_actor, override_key, head_move_key = "", None, None
-              try: events = lib.flatten_paginated_items(gh_json(f"repos/{repo}/issues/{pr_num}/timeline?per_page=100", paginate=True))
-              except Exception: events = []
               for idx, ev in enumerate(events):
                   if not isinstance(ev, dict): continue
                   ev_name, key = str(ev.get("event") or ""), (str(ev.get("created_at") or ""), idx)
@@ -308,15 +318,7 @@ jobs:
                               except Exception: j_fail = True
                           audit_runs.append({"run": run, "jobs": jobs, "jobs_fetch_failed": j_fail})
                   except Exception: audit_runs = []
-              tokens, ctx_req = (lib.GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")),), context_review.required_for_checkout(str(cfg_path), fallback=False)
-              cache = lib.GitHubActionsAttestationCache(repo=repo, tokens=tokens)
-              def trusted_author(lane, author, body, cid, expected_head_sha=None):
-                  merged = str(lane.get("bot_authors") or "") + "," + str(author_overrides.get(str(lane.get("authors_env") or ""), ""))
-                  login = author.strip().lower()
-                  if login not in {a.strip().lower() for a in merged.split(",") if a.strip()}: return False
-                  if login != "github-actions[bot]": return True
-                  wfs = {w.strip() for w in str(lane.get("github_actions_workflows") or "").split(",") if w.strip()}
-                  return lib.github_actions_comment_attested(repo=repo, body=body, comment_id=cid, issue_number=pr_num, head_sha=expected_head_sha or head_sha, workflow_paths=wfs, tokens=tokens, **cache.lookup_kwargs())
+              ctx_req = context_review.required_for_checkout(str(cfg_path), fallback=False)
               v_details = {ln["id"]: lib.latest_current_audit_verdict_detail(ln, comments, head_sha=head_sha, trusted_comment_author=trusted_author, decision_authorities=tuple(authorities), context_required=ctx_req) for ln in gate_lanes}
               verdicts = {lid: (d.verdict if d else "") for lid, d in v_details.items()}
               blocked = [ln["display_name"] for ln in gate_lanes if verdicts[ln["id"]] == "blocked"]
@@ -334,20 +336,72 @@ jobs:
               elif missing: gate_state, gate_desc = "pending", "waiting for audit: " + ", ".join(missing)
               else: gate_state, gate_desc = "success", f"Code Mower merge gate passed ({profile.name})"
 
+          if any(isinstance(ev, dict) and str(ev.get("event") or "") in {"head_ref_force_pushed", "head_ref_restored"} for ev in events):
+              for prev_head in lib.attested_non_current_audit_heads(gate_lanes, comments, head_sha=head_sha, trusted_comment_author=trusted_author):
+                  marker = f"<!-- CODE_MOWER_HISTORY_REWRITE_WARNING previous={prev_head} current={head_sha} -->"
+                  if any(marker in str(c.get("body") or "") for c in comments): continue
+                  cmp_res = subprocess.run(["gh", "api", f"repos/{repo}/compare/{prev_head}...{head_sha}", "--jq", ".status"], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                  if cmp_res.returncode != 0 or cmp_res.stdout.strip() in {"ahead", "identical"}: continue
+                  warn_body = f"{marker}\nCode Mower notice: previously audited head `{prev_head[:12]}` is no longer an ancestor of current head `{head_sha[:12]}`; commits may have been dropped. Only current-head audit verdicts count."
+                  warn_post = subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/issues/{pr_num}/comments", "--input", "-"], input=json.dumps({"body": warn_body}), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+                  if warn_post.returncode != 0: print("::notice::Could not post Code Mower history-rewrite warning.")
+                  break
+
           auto_merge_label = owner_surface["auto_merge_label"]
+          automerge_revoke_attempted = False
           if isinstance(pr_payload, dict) and pr_payload.get("auto_merge"):
               try: cur_labels = live_label_names(pr_num)
               except Exception: gate_state, gate_desc = "failure", "Could not verify auto-merge authorization label while auto-merge is queued"
               else:
                   if not auto_merge_label or auto_merge_label not in cur_labels:
+                      automerge_revoke_attempted = True
                       dis = subprocess.run(["gh", "pr", "merge", str(pr_num), "--repo", repo, "--disable-auto"], env=am_env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                       if dis.returncode != 0: gate_state, gate_desc = "failure", "Failed to revoke queued auto-merge after authorization label was removed"
           post_status(head_sha, gate_state, gate_desc)
           if gate_state == "success" and auto_merge_label:
-              try: final_labels = live_label_names(pr_num)
-              except Exception: final_labels = set()
-              if auto_merge_label in final_labels:
+              def revoke_or_fail(reason, fail_desc):
+                  dis = subprocess.run(["gh", "pr", "merge", str(pr_num), "--repo", repo, "--disable-auto"], env=am_env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                  if dis.returncode == 0: print(f"::notice::Disabled queued auto-merge ({reason})."); return
+                  err = ((dis.stderr or "").splitlines() or ["unknown error"])[0][:200]
+                  print(f"::warning::Could not disable queued auto-merge ({reason}): {err}; republishing gate failure.")
+                  post_status(head_sha, "failure", fail_desc); raise SystemExit(0)
+              def live_queued_state():
+                  try: live_pr = gh_json(f"repos/{repo}/pulls/{pr_num}")
+                  except Exception: return 2
+                  if not isinstance(live_pr, dict) or "auto_merge" not in live_pr: return 2
+                  return 0 if live_pr.get("auto_merge") else 1
+              transient_re = re.compile(r"unstable|rate limit|try again|timed out|timeout|deadline exceeded|http 50[234]|bad gateway|service unavailable", re.I)
+              raw_max = os.environ.get("CODE_MOWER_GATE_AUTOMERGE_MAX_ATTEMPTS", "5").strip()
+              raw_delay = os.environ.get("CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY", "5").strip()
+              max_attempts = int(raw_max) if raw_max.isdigit() and int(raw_max) >= 1 else 5
+              delay = int(raw_delay) if raw_delay.isdigit() else 5
+              had_queued = isinstance(pr_payload, dict) and bool(pr_payload.get("auto_merge"))
+              for attempt in range(1, max_attempts + 1):
+                  try: final_labels = live_label_names(pr_num)
+                  except Exception:
+                      if attempt > 1:
+                          lv = live_queued_state()
+                          if lv == 0: revoke_or_fail("authorization label could not be verified on retry", "Failed to revoke queued auto-merge after retry label check failed")
+                          elif lv != 1: revoke_or_fail("PR auto-merge state could not be verified on retry", "Failed to verify or revoke auto-merge state on retry")
+                      elif not automerge_revoke_attempted and had_queued:
+                          post_status(head_sha, "failure", "Could not verify auto-merge authorization label while auto-merge is queued"); raise SystemExit(0)
+                      print("::notice::Code Mower gate is green, but current auto-merge authorization could not be read."); break
+                  if auto_merge_label not in final_labels:
+                      if attempt > 1:
+                          lv = live_queued_state()
+                          if lv == 0: revoke_or_fail(f"label {auto_merge_label} is absent", "Failed to revoke queued auto-merge after authorization label was removed")
+                          elif lv != 1: revoke_or_fail("PR auto-merge state could not be verified after label removal", "Failed to verify or revoke auto-merge state on retry")
+                      elif not automerge_revoke_attempted and had_queued:
+                          revoke_or_fail(f"label {auto_merge_label} is absent", "Failed to revoke queued auto-merge after authorization label was removed")
+                      print(f"::notice::Code Mower gate is green. Auto-merge remains off until label {auto_merge_label} is added."); break
                   res = subprocess.run(["gh", "pr", "merge", str(pr_num), "--repo", repo, "--auto", "--squash", "--match-head-commit", head_sha], env=am_env, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                  if res.returncode == 0: print(f"::notice::Code Mower gate merge request accepted for head {head_sha}.")
-                  else: print(f"::notice::Code Mower gate is green, but auto-merge was refused: {(res.stderr or '').strip()[:200]}")
+                  if res.returncode == 0:
+                      out = ((res.stdout or "").splitlines() or ["merged or queued"])[0]
+                      print(f"::notice::Code Mower gate merge request accepted for head {head_sha}: {out}"); break
+                  err = ((res.stderr or "").splitlines() or ["unknown error"])[0]
+                  if not transient_re.search(err):
+                      print(f"::notice::Code Mower gate is green, but auto-merge was refused: {err[:200]}"); break
+                  if attempt >= max_attempts:
+                      print(f"::notice::Code Mower gate is green, but auto-merge stayed transiently unavailable after {attempt} attempts: {err[:200]}"); break
+                  time.sleep(delay); delay *= 2
           PY

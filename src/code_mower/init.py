@@ -2789,7 +2789,7 @@ def _detect_existing_reusable_gate(repo_root: str | Path | None) -> dict[str, An
         if gate_path.is_symlink() or not gate_path.is_file():
             return None
         return code_mower_agent_rules.detect_thin_gate_caller(gate_path.read_text(encoding="utf-8"))
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
