@@ -587,14 +587,15 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(upgrade.UpgradeError):
                     upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
 
-            # Recover reviewed pin ref (and CODE_MOWER_STANDALONE_SOURCE_DIR) from workflow YAML `env:`
-            # when the pin file is missing or contains a placeholder, both with and without PyYAML.
+            # Recover reviewed pin ref, CODE_MOWER_STANDALONE_REPO_URL, and CODE_MOWER_STANDALONE_SOURCE_DIR
+            # from workflow YAML `env:` when the pin file is missing or contains placeholders, without PyYAML.
             pin_file.unlink()
             shadow_wf = repo / ".github/workflows/standalone-shadow.yml"
             shadow_wf.write_text(
                 "name: Shadow\n"
                 "on: workflow_dispatch\n"
                 "env:\n"
+                '  CODE_MOWER_STANDALONE_REPO_URL: "ssh://git@github.com/org/code-mower-mirror.git"\n'
                 '  CODE_MOWER_STANDALONE_REF: "v1.9.0+build.2"\n'
                 '  CODE_MOWER_STANDALONE_SOURCE_DIR: "/opt/recovered-src"\n'
                 "jobs:\n"
@@ -609,6 +610,7 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((rec_c, rec_r["pin_ref"]), (0, "v1.9.0+build.2"))
             self.assertIn("standalone_pin", rec_r["preserved_customizations"])
             recovered_pin = pin_file.read_text(encoding="utf-8")
+            self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/org/code-mower-mirror.git"', recovered_pin)
             self.assertIn('CODE_MOWER_STANDALONE_REF="v1.9.0+build.2"', recovered_pin)
             self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"', recovered_pin)
 
@@ -625,10 +627,27 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn('CODE_MOWER_STANDALONE_REF="v1.9.1"', pin_after_arg)
             self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"', pin_after_arg)
 
-            # Conflicting concrete CODE_MOWER_STANDALONE_REF values across workflows fail closed
-            # requiring explicit --pin when pin file is missing/placeholder.
+            # Conflicting concrete CODE_MOWER_STANDALONE_REF or CODE_MOWER_STANDALONE_REPO_URL values
+            # across workflows fail closed.
             pin_file.unlink()
             conflict_wf = repo / ".github/workflows/standalone-shadow-b.yml"
+            conflict_wf.write_text(
+                "name: Shadow B\n"
+                "on: workflow_dispatch\n"
+                "env:\n"
+                '  CODE_MOWER_STANDALONE_REPO_URL: "https://github.com/other/code-mower.git"\n'
+                '  CODE_MOWER_STANDALONE_REF: "v1.9.0+build.2"\n'
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as conf_url_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("CODE_MOWER_STANDALONE_REPO_URL", str(conf_url_ctx.exception))
+
             conflict_wf.write_text(
                 "name: Shadow B\n"
                 "on: workflow_dispatch\n"
@@ -644,9 +663,10 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as conf_ctx:
                 upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             self.assertIn("--pin", str(conf_ctx.exception))
-            # Explicit --pin resolves ref conflict cleanly.
+            # Explicit --pin resolves ref conflict cleanly (while still preserving non-conflicting URL).
             res_r, res_c = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v2.0.0", no_actionlint=True)
             self.assertEqual((res_c, res_r["pin_ref"]), (0, "v2.0.0"))
+            self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/org/code-mower-mirror.git"', pin_file.read_text(encoding="utf-8"))
 
     def test_workflow_permissions_preserved_and_unmatched_or_malformed_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

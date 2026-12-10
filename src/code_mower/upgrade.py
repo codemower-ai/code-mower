@@ -431,6 +431,7 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
         extra_settings = _parse_standalone_extra_settings(pin_text)
         existing_ref = _parse_standalone_pin_ref_strict(pin_text)
     has_extra = bool(existing_url or extra_settings)
+    recovered_url: str | None = None
     recovered_ref: str | None = None
     recovered_src: str | None = None
     wf_dir = repo_root / ".github" / "workflows"
@@ -440,6 +441,16 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
             if wf.is_symlink() or not wf.is_file():
                 continue
             wf_text = _read_utf8(wf, wf.name)
+            if existing_url is None:
+                cand_url = _extract_workflow_env_scalar(wf_text, STANDALONE_REPO_URL_KEY)
+                if cand_url and cand_url != STANDALONE_REPO_URL_PLACEHOLDER and not cm_migration._is_standalone_pin_placeholder(cand_url):
+                    validated_url = _validate_standalone_repo_url(cand_url)
+                    if recovered_url is not None and recovered_url != validated_url:
+                        raise UpgradeError(
+                            f"conflicting {STANDALONE_REPO_URL_KEY} values across workflows; set it explicitly in {pin_rel}",
+                            config_valid=True,
+                        )
+                    recovered_url = validated_url
             if "CODE_MOWER_STANDALONE_SOURCE_DIR" not in extra_keys:
                 src_dir = _extract_workflow_env_scalar(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR")
                 if src_dir and not cm_migration._is_standalone_pin_placeholder(src_dir):
@@ -461,6 +472,9 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
                             config_valid=True,
                         )
                     recovered_ref = validated_ref
+        if existing_url is None and recovered_url is not None:
+            existing_url = recovered_url
+            has_extra = True
         if recovered_src is not None:
             extra_settings.append(("CODE_MOWER_STANDALONE_SOURCE_DIR", recovered_src))
             has_extra = True
