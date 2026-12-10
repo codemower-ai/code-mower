@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 1.7.0
-previous_version: 1.6.2
-previous_wheel_sha256: a3ac43a0f4a6c86fdbbf8a28f2de4b2052b203e4fdc796274aca8b6af204ad8a
-tag: v1.7.0
-package_spec: code-mower==1.7.0
+version: 1.8.0
+previous_version: 1.7.0
+previous_wheel_sha256: be2aa3b1726dc2483b5cd7a2f3c94d2ae6d2972b11872b1291d626b7c8262705
+tag: v1.8.0
+package_spec: code-mower==1.8.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v170-release-notes.md
-  qualification: docs/v170-qualification.md
-  runbook: docs/v170-release-runbook.md
+  notes: docs/v180-release-notes.md
+  qualification: docs/v180-qualification.md
+  runbook: docs/v180-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -27,10 +27,22 @@ required_modules:
   - doctor_checks/share_safe.py
   - doctor_checks/container.py
   - preflight.py
+  - upgrade.py
+  - agent_rules.py
+  - delta_audit.py
+  - policy_profiles.py
+  - execution_sandbox.py
+  - replay.py
+  - calibration_benchmark.py
+  - pr_budget.py
+  - operator_store.py
+  - operator_store_ops.py
+  - shadow_operator.py
   - container_entrypoint.py
   - github_app/cli.py
   - github_app/reconciler.py
   - acp/client.py
+  - acp/registry.py
   - acp/validation.py
   - acp/telemetry.py
   - cloud_client/operations.py
@@ -45,10 +57,11 @@ required_modules:
   - slack_readiness.py
   - supervisor_contract_v2.py
   - templates/slack/hosted-app-manifest.json
+  - templates/upgrade_workflow_baselines.json
 required_docs:
-  - docs/v170-release-notes.md
-  - docs/v170-qualification.md
-  - docs/v170-release-runbook.md
+  - docs/v180-release-notes.md
+  - docs/v180-qualification.md
+  - docs/v180-release-runbook.md
   - docs/linux-container-runtime.md
   - docs/github-app-setup.md
   - docs/slack-setup.md
