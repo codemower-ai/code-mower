@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -443,6 +444,27 @@ class UpgradeTests(unittest.TestCase):
                 gen_both_app.replace("name: Clear stale", "name: Renamed clear", 1),
                 ".github/workflows/dual.yml",
             )
+
+        # Custom CODE_MOWER_GATE_AUTOMERGE_TOKEN (and DISPATCH_TOKEN) bindings alongside GH_TOKEN
+        # are preserved verbatim without reverting to the template default expression.
+        gen_automerge = gen_both_app.replace(
+            "        run: echo publish\n",
+            "          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n"
+            "        run: echo publish\n",
+            1,
+        )
+        ex_automerge = gen_automerge.replace(
+            "CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}",
+            "CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.ORG_AUTOMERGE_PAT }}",
+            1,
+        )
+        merged_am, ok_am = upgrade._preserve_github_app_token_step(ex_automerge, gen_automerge, ".github/workflows/dual.yml")
+        self.assertTrue(ok_am)
+        parsed_am = yaml.safe_load(merged_am)
+        self.assertEqual(parsed_am["jobs"]["gate"]["steps"][2]["env"]["CODE_MOWER_GATE_AUTOMERGE_TOKEN"], "${{ secrets.ORG_AUTOMERGE_PAT }}")
+        self.assertEqual(parsed_am["jobs"]["gate"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
+        merged_am_again, _ = upgrade._preserve_github_app_token_step(merged_am, gen_automerge, ".github/workflows/dual.yml")
+        self.assertEqual(merged_am_again, merged_am)
         with self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_github_app_token_step(
                 ex_both_app,
@@ -602,6 +624,29 @@ class UpgradeTests(unittest.TestCase):
             pin_after_arg = pin_file.read_text(encoding="utf-8")
             self.assertIn('CODE_MOWER_STANDALONE_REF="v1.9.1"', pin_after_arg)
             self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"', pin_after_arg)
+
+            # Conflicting concrete CODE_MOWER_STANDALONE_REF values across workflows fail closed
+            # requiring explicit --pin when pin file is missing/placeholder.
+            pin_file.unlink()
+            conflict_wf = repo / ".github/workflows/standalone-shadow-b.yml"
+            conflict_wf.write_text(
+                "name: Shadow B\n"
+                "on: workflow_dispatch\n"
+                "env:\n"
+                '  CODE_MOWER_STANDALONE_REF: "v2.0.0"\n'
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as conf_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("--pin", str(conf_ctx.exception))
+            # Explicit --pin resolves ref conflict cleanly.
+            res_r, res_c = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v2.0.0", no_actionlint=True)
+            self.assertEqual((res_c, res_r["pin_ref"]), (0, "v2.0.0"))
 
     def test_workflow_permissions_preserved_and_unmatched_or_malformed_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -855,6 +900,24 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn("--builders", str(ambig_ctx.exception))
             exp_r, exp_c = upgrade.run_upgrade(repo=ambig_b, profile="recommended", builders="codex", replace_wrappers=True, no_actionlint=True)
             self.assertEqual((exp_c, exp_r["builders"]), (0, ["codex"]))
+
+            # Malformed or invalid CODE_MOWER_BUILDER_LANES_JSON in dispatch-lanes.yml fails closed
+            # requiring explicit --builders instead of returning partial/empty builders.
+            bad_disp = _make_repo(root, "bad_dispatch", builders=("codex",))
+            disp_wf = bad_disp / ".github/workflows/dispatch-lanes.yml"
+            disp_orig = disp_wf.read_text(encoding="utf-8")
+            for bad_json in (
+                '[{"lane": "../invalid"}]',
+                '[{"not_lane": "codex"}]',
+                'not-valid-json',
+            ):
+                disp_wf.write_text(
+                    re.sub(r"(CODE_MOWER_BUILDER_LANES_JSON:\s*).*", lambda m, j=bad_json: f"{m.group(1)}'{j}'", disp_orig),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(upgrade.UpgradeError, msg=bad_json) as bad_b_ctx:
+                    upgrade.run_upgrade(repo=bad_disp, profile="recommended", check=True, no_actionlint=True)
+                self.assertIn("--builders", str(bad_b_ctx.exception))
 
     def test_profile_resolution_builders_precedence_and_placeholder_rejection(self) -> None:
         base_cfg = config.load_config(EXAMPLE_CONFIG)

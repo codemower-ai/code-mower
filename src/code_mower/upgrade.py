@@ -46,6 +46,7 @@ PERMISSION_SCOPE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 PERMISSIONS_KEY_RE = re.compile(r"""^(?:permissions|"permissions"|'permissions')\s*:(.*)$""")
 TOKEN_BIND_RE = re.compile(r"(?m)^\s+(GH_TOKEN|GITHUB_TOKEN):\s*([^\n#]+)")
 TOKEN_BIND_SUB_RE = re.compile(r"(?m)^(\s+(?:GH_TOKEN|GITHUB_TOKEN):)\s*([^\n#]*?)(?=[ \t]*(?:#|$))")
+EXTRA_TOKEN_BIND_RE = re.compile(r"(?m)^\s+(CODE_MOWER_GATE_AUTOMERGE_TOKEN|DISPATCH_TOKEN):\s*([^\n#]+)")
 GITHUB_TOKEN_ONLY_RE = re.compile(r"""^\s*(?:'\s*\$\{\{\s*github\.token\s*\}\}\s*'|"\s*\$\{\{\s*github\.token\s*\}\}\s*"|\$\{\{\s*github\.token\s*\}\})\s*$""")
 GITHUB_TOKEN_BIND_SUB_RE = re.compile(r"""(?m)^(\s+(?:GH_TOKEN|GITHUB_TOKEN):)\s*(?:'\s*\$\{\{\s*github\.token\s*\}\}\s*'|"\s*\$\{\{\s*github\.token\s*\}\}\s*"|\$\{\{\s*github\.token\s*\}\})""")
 MAC_RUNNER_ALLOWED_CASE_RE = re.compile(r"""(?m)^\s*case\s+["']?\$\{?LANE\}?["']?\s+in\s+([^)\n]+)\)""")
@@ -294,10 +295,16 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
     dispatch_path = _validate_managed_path(repo_root, dispatch_rel)
     if dispatch_path.is_file():
         found_lanes, parsed = _extract_workflow_env_json(_read_utf8(dispatch_path, dispatch_rel), "CODE_MOWER_BUILDER_LANES_JSON")
-        if found_lanes and isinstance(parsed, list):
+        if found_lanes:
+            if not isinstance(parsed, list):
+                raise UpgradeError(f"invalid CODE_MOWER_BUILDER_LANES_JSON in {dispatch_rel}; pass --builders <lanes>", config_valid=True)
             for item in parsed:
-                if isinstance(item, Mapping) and isinstance(item.get("lane"), str) and item["lane"].strip():
-                    _add_lane(item["lane"])
+                if not isinstance(item, Mapping) or not isinstance(item.get("lane"), str) or not item["lane"].strip():
+                    raise UpgradeError(f"malformed builder lane entry in {dispatch_rel}; pass --builders <lanes>", config_valid=True)
+                try:
+                    detected.append(init_mod._canonical_builder_lane(item["lane"]))
+                except cm_config.ConfigError as exc:
+                    raise UpgradeError(f"invalid builder lane in {dispatch_rel}: {exc}; pass --builders <lanes>", config_valid=True) from exc
             return tuple(dict.fromkeys(detected))
 
     docs_dir, lanes_dir = repo_root / "docs", repo_root / "docs" / "lanes"
@@ -425,6 +432,7 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
         existing_ref = _parse_standalone_pin_ref_strict(pin_text)
     has_extra = bool(existing_url or extra_settings)
     recovered_ref: str | None = None
+    recovered_src: str | None = None
     wf_dir = repo_root / ".github" / "workflows"
     if not (repo_root / ".github").is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
         extra_keys = {k for k, _ in extra_settings}
@@ -437,13 +445,25 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
                 if src_dir and not cm_migration._is_standalone_pin_placeholder(src_dir):
                     if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in src_dir):
                         raise UpgradeError(f"unsupported or invalid CODE_MOWER_STANDALONE_SOURCE_DIR value in {wf.name}", config_valid=True)
-                    extra_settings.append(("CODE_MOWER_STANDALONE_SOURCE_DIR", src_dir))
-                    extra_keys.add("CODE_MOWER_STANDALONE_SOURCE_DIR")
-                    has_extra = True
-            if pin_arg is None and not existing_ref and recovered_ref is None:
+                    if recovered_src is not None and recovered_src != src_dir:
+                        raise UpgradeError(
+                            "conflicting CODE_MOWER_STANDALONE_SOURCE_DIR values across workflows; set it explicitly in tools/code_mower_standalone_pin.env",
+                            config_valid=True,
+                        )
+                    recovered_src = src_dir
+            if pin_arg is None and not existing_ref:
                 cand_ref = _extract_workflow_env_scalar(wf_text, STANDALONE_REF_KEY) or cm_migration._parse_standalone_pin_ref(wf_text)
                 if cand_ref and not cm_migration._is_standalone_pin_placeholder(cand_ref):
-                    recovered_ref = _validate_pin_ref(cand_ref)
+                    validated_ref = _validate_pin_ref(cand_ref)
+                    if recovered_ref is not None and recovered_ref != validated_ref:
+                        raise UpgradeError(
+                            f"conflicting {STANDALONE_REF_KEY} values across workflows ({recovered_ref!r} vs {validated_ref!r}); pass --pin <ref>",
+                            config_valid=True,
+                        )
+                    recovered_ref = validated_ref
+        if recovered_src is not None:
+            extra_settings.append(("CODE_MOWER_STANDALONE_SOURCE_DIR", recovered_src))
+            has_extra = True
     if pin_arg is not None:
         return _validate_pin_ref(pin_arg), existing_url, extra_settings, has_extra
     if existing_ref:
@@ -688,68 +708,80 @@ def _preserve_existing_app_job_token_bindings(
     app_pat = "|".join(re.escape(aid) for aid in app_ids)
     app_ref_re = re.compile(rf"steps\.({app_pat})\.outputs\.token\b")
 
-    def _classify(blk: Sequence[str]) -> tuple[str, str]:
+    def _extra_binds(blk: Sequence[str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for m in EXTRA_TOKEN_BIND_RE.finditer("\n".join(blk)):
+            var, val = m.group(1), m.group(2).strip()
+            if var in out and out[var] != val:
+                raise UpgradeError(f"conflicting {var} bindings in step of job {job_id!r} in {rel_path}; review manually", config_valid=True)
+            out[var] = val
+        return out
+
+    def _classify(blk: Sequence[str]) -> tuple[str, str, dict[str, str]]:
+        extras = _extra_binds(blk)
         matches = list(TOKEN_BIND_RE.finditer("\n".join(blk)))
         if not matches:
-            return "", ""
+            return ("extra" if extras else ""), "", extras
         vals = [m.group(2).strip() for m in matches]
         app_vals = [v for v in vals if app_ref_re.search(v)]
         gh_vals = [v for v in vals if GITHUB_TOKEN_ONLY_RE.fullmatch(v)]
         other_vals = [v for v in vals if not app_ref_re.search(v) and not GITHUB_TOKEN_ONLY_RE.fullmatch(v)]
         modes_present = bool(app_vals) + bool(gh_vals) + bool(other_vals)
         if modes_present > 1 or len(set(vals)) > 1:
-            return "mixed", ""
+            return "mixed", "", extras
         if app_vals:
-            return "app", app_vals[0]
+            return "app", app_vals[0], extras
         if gh_vals:
-            return "github", gh_vals[0]
+            return "github", gh_vals[0], extras
         if other_vals:
-            return "custom", other_vals[0]
-        return "", ""
+            return "custom", other_vals[0], extras
+        return ("extra" if extras else ""), "", extras
 
-    ex_items: list[tuple[str, str, str, str]] = []
+    ex_items: list[tuple[str, str, str, str, dict[str, str]]] = []
     for blk in ex_blks:
-        mode, expr = _classify(blk)
+        mode, expr, extras = _classify(blk)
         if mode == "mixed":
             raise UpgradeError(f"cannot cleanly preserve mixed GH_TOKEN/GITHUB_TOKEN bindings in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         if mode:
-            ex_items.append((_step_id(blk), _step_name(blk), mode, expr))
+            ex_items.append((_step_id(blk), _step_name(blk), mode, expr, extras))
 
-    gen_items: list[tuple[int, int, str, str, str, str]] = []
+    gen_items: list[tuple[int, int, str, str, str, str, dict[str, str]]] = []
     for _, _, s, e in gen_spans:
         blk = gen_lines[s:e]
-        mode, expr = _classify(blk)
+        mode, expr, extras = _classify(blk)
         if mode == "mixed":
             raise UpgradeError(f"cannot cleanly preserve mixed GH_TOKEN/GITHUB_TOKEN bindings in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
         if mode:
-            gen_items.append((s, e, _step_id(blk), _step_name(blk), mode, expr))
+            gen_items.append((s, e, _step_id(blk), _step_name(blk), mode, expr, extras))
 
-    ex_sigs = {(m, expr) for _, _, m, expr in ex_items}
-    gen_sigs = {(m, expr) for _, _, _, _, m, expr in gen_items}
-    if not ex_items or not gen_items or (len(ex_sigs) == 1 and ex_sigs == gen_sigs):
+    ex_sigs = {(m, expr) for _, _, m, expr, _ in ex_items if m != "extra"}
+    gen_sigs = {(m, expr) for _, _, _, _, m, expr, _ in gen_items if m != "extra"}
+    ex_extra_sigs = {tuple(sorted(ex.items())) for _, _, _, _, ex in ex_items if ex}
+    gen_extra_sigs = {tuple(sorted(ex.items())) for _, _, _, _, _, _, ex in gen_items if ex}
+    if not ex_items or not gen_items or (len(ex_sigs) <= 1 and ex_sigs == gen_sigs and ex_extra_sigs == gen_extra_sigs):
         return []
 
-    ex_by_id: dict[str, tuple[int, str, str]] = {}
-    ex_by_name: dict[str, tuple[int, str, str, str]] = {}
+    ex_by_id: dict[str, tuple[int, str, str, dict[str, str]]] = {}
+    ex_by_name: dict[str, tuple[int, str, str, str, dict[str, str]]] = {}
     dup_names: set[str] = set()
-    for idx_ex, (sid, sname, mode, expr) in enumerate(ex_items):
+    for idx_ex, (sid, sname, mode, expr, extras) in enumerate(ex_items):
         if not sid and not sname:
             raise UpgradeError(f"cannot unambiguously match token-binding steps in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         if sid:
             if sid in ex_by_id:
                 raise UpgradeError(f"ambiguous duplicate step id {sid!r} in job {job_id!r} of {rel_path}; review manually", config_valid=True)
-            ex_by_id[sid] = (idx_ex, mode, expr)
+            ex_by_id[sid] = (idx_ex, mode, expr, extras)
         if sname:
             if sname in ex_by_name:
                 dup_names.add(sname)
             else:
-                ex_by_name[sname] = (idx_ex, sid, mode, expr)
+                ex_by_name[sname] = (idx_ex, sid, mode, expr, extras)
 
     rewrites: list[tuple[int, int, list[str]]] = []
     matched_ex: set[int] = set()
     seen_gen_ids: set[str] = set()
     seen_gen_names: set[str] = set()
-    for s, e, sid, sname, gen_mode, gen_expr in gen_items:
+    for s, e, sid, sname, gen_mode, gen_expr, gen_extras in gen_items:
         if not sid and not sname:
             raise UpgradeError(f"cannot unambiguously match token-binding step in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
         if sid:
@@ -761,17 +793,25 @@ def _preserve_existing_app_job_token_bindings(
                 raise UpgradeError(f"ambiguous duplicate step name {sname!r} in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
             seen_gen_names.add(sname)
         if sid and sid in ex_by_id:
-            idx_ex, ex_mode, ex_expr = ex_by_id[sid]
+            idx_ex, ex_mode, ex_expr, ex_extras = ex_by_id[sid]
         elif sname and sname in ex_by_name and sname not in dup_names and (not sid or not ex_by_name[sname][1]):
-            idx_ex, _, ex_mode, ex_expr = ex_by_name[sname]
+            idx_ex, _, ex_mode, ex_expr, ex_extras = ex_by_name[sname]
         else:
             raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         if idx_ex in matched_ex:
             raise UpgradeError(f"ambiguous step match in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         matched_ex.add(idx_ex)
-        if ex_mode == gen_mode and ex_expr == gen_expr:
+        if any(var not in gen_extras for var in ex_extras):
+            raise UpgradeError(f"unmatched custom token variable in job {job_id!r} of {rel_path}; review manually", config_valid=True)
+        if ex_mode == gen_mode and ex_expr == gen_expr and ex_extras == gen_extras:
             continue
-        blk = [TOKEN_BIND_SUB_RE.sub(lambda m_b, expr=ex_expr: f"{m_b.group(1)} {expr}", ln) for ln in gen_lines[s:e]]
+        blk = list(gen_lines[s:e])
+        if ex_expr and (ex_mode != gen_mode or ex_expr != gen_expr):
+            blk = [TOKEN_BIND_SUB_RE.sub(lambda m_b, expr=ex_expr: f"{m_b.group(1)} {expr}", ln) for ln in blk]
+        for var, ex_v in ex_extras.items():
+            if ex_v != gen_extras.get(var):
+                var_sub_re = re.compile(rf"(?m)^(\s+{re.escape(var)}:)\s*([^\n#]*?)(?=[ \t]*(?:#|$))")
+                blk = [var_sub_re.sub(lambda m_b, expr=ex_v: f"{m_b.group(1)} {expr}", ln) for ln in blk]
         rewrites.append((s, e, blk))
     if len(matched_ex) != len(ex_items):
         raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
