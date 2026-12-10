@@ -616,7 +616,7 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(cond_gate["use_github_app_token"], "${{ !!(vars.USE_APP_TOKEN == 'true') }}")
             self.assertIn("use_github_app_token: ${{ !!(vars.USE_APP_TOKEN == 'true') }}", cond_gate["rendered_text"])
             self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}", cond_gate["rendered_text"])
-            # Custom job-level if on App-token job fails closed unless explicit flag is passed
+            # Custom job-level if on standalone gate fails closed (even when --no-use-github-app-token is passed or no App step exists)
             job_if_dir = td / "standalone-job-if-app"
             (job_if_dir / ".github/workflows").mkdir(parents=True)
             (job_if_dir / ".github/workflows/code-mower-gate.yml").write_text(
@@ -627,8 +627,32 @@ class AgentRulesTests(unittest.TestCase):
             )
             with self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=job_if_dir, reusable_gate_ref="v1.8.0")
-            explicit_job_if = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=job_if_dir, reusable_gate_ref="v1.8.0", use_github_app_token=False)
-            self.assertIs(next(e for e in explicit_job_if.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")["use_github_app_token"], False)
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=job_if_dir, reusable_gate_ref="v1.8.0", use_github_app_token=False)
+            # Non-App standalone gate with custom job-level if: fails closed
+            (job_if_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Gate\njobs:\n  gate:\n    if: github.event.pull_request.base.ref == 'main'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=job_if_dir, reusable_gate_ref="v1.8.0")
+            # Standalone gate with custom create-github-app-token scope or permission inputs fails closed
+            for bad_app_with in (
+                "          permission-statuses: write\n",
+                "          repositories: other-repo\n",
+                "          owner: other-org\n",
+                "          skip-token-revoke: true\n",
+                "          permission-actions: read\n          permission-contents: write\n          permission-issues: write\n          permission-pull-requests: write\n          permission-statuses: write\n",
+            ):
+                (job_if_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                    "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                    "      - name: Mint\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                    "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+                    f"{bad_app_with}",
+                    encoding="utf-8",
+                )
+                with self.subTest(bad_app_with=bad_app_with.strip()), self.assertRaises(ConfigError):
+                    code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=job_if_dir, reusable_gate_ref="v1.8.0")
             (cond_app_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ false }}\njobs:\n  gate:\n    runs-on: ubuntu-latest\n"
                 "    steps:\n      - name: Mint\n        if: steps.custom.outputs.ok == 'true'\n"

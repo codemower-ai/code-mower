@@ -26,6 +26,13 @@ ALLOWED_REUSABLE_GATE_SECRETS: tuple[str, ...] = (
 )
 _APP_SECRET_KEYS: tuple[str, ...] = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
 _NON_APP_SECRET_KEYS: tuple[str, ...] = ("CODE_MOWER_GATE_AUTOMERGE_TOKEN", "DISPATCH_TOKEN")
+_STANDARD_APP_TOKEN_PERMISSIONS: dict[str, str] = {
+    "permission-actions": "read",
+    "permission-contents": "read",
+    "permission-issues": "write",
+    "permission-pull-requests": "write",
+    "permission-statuses": "write",
+}
 ALLOWED_AUTHOR_INPUT_KEYS: tuple[str, ...] = (
     "claude_audit_bot_authors",
     "codex_audit_bot_authors",
@@ -802,6 +809,21 @@ def existing_gate_workflow_run_workflows(repo_root: str | Path | None) -> tuple[
     return _extract_workflow_run_workflows(parsed, is_thin_caller=is_thin)
 
 
+def _validate_standalone_app_token_with(with_map: Mapping[str, Any]) -> None:
+    extra_keys = set(with_map) - {"app-id", "private-key", *_STANDARD_APP_TOKEN_PERMISSIONS}
+    if extra_keys:
+        raise ValueError(
+            "existing standalone gate sets custom create-github-app-token inputs "
+            f"({', '.join(sorted(map(str, extra_keys)))}); reconcile manually"
+        )
+    perm_keys = {k for k in with_map if k in _STANDARD_APP_TOKEN_PERMISSIONS}
+    if perm_keys and {k: with_map[k] for k in perm_keys} != _STANDARD_APP_TOKEN_PERMISSIONS:
+        raise ValueError(
+            "existing standalone gate sets custom create-github-app-token permissions "
+            "that differ from the reusable gate; reconcile manually"
+        )
+
+
 def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str] | None:
     """Return preserved `secrets:` mappings for an existing thin or standalone gate workflow."""
     if repo_root is None:
@@ -838,9 +860,15 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
     app_secrets: dict[str, str] = {}
     token_secrets: dict[str, str] = {}
     saw_token_binding = False
+    active_jobs = 0
     for job in jobs.values():
         if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
             continue
+        active_jobs += 1
+        if not _is_standard_gate_job_if(job.get("if")):
+            raise ValueError(
+                "existing standalone gate job uses a custom if: condition that cannot be preserved in a thin caller; reconcile manually"
+            )
         job_env = job.get("env") if isinstance(job.get("env"), Mapping) else {}
         steps = job.get("steps")
         if not isinstance(steps, list):
@@ -869,6 +897,7 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
                 continue
             if _is_standalone_app_token_step(step):
                 with_map = step["with"]
+                _validate_standalone_app_token_with(with_map)
                 for sec_key, with_key in (
                     ("CODE_MOWER_APP_ID", "app-id"),
                     ("CODE_MOWER_APP_PRIVATE_KEY", "private-key"),
@@ -911,6 +940,8 @@ def existing_gate_secret_mappings(repo_root: str | Path | None) -> dict[str, str
                     if "DISPATCH_TOKEN" in token_secrets and token_secrets["DISPATCH_TOKEN"] != disp_expr:
                         raise ValueError("conflicting DISPATCH_TOKEN bindings in standalone gate; reconcile manually")
                     token_secrets["DISPATCH_TOKEN"] = disp_expr
+    if jobs and active_jobs == 0:
+        raise ValueError("existing standalone gate has all jobs statically disabled; reconcile manually")
     if not app_secrets and not saw_token_binding:
         return None
     result: dict[str, str] = {}
@@ -1090,9 +1121,15 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | 
     jobs = parsed.get("jobs")
     if not isinstance(jobs, Mapping):
         return False
+    active_jobs = 0
     for job in jobs.values():
         if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
             continue
+        active_jobs += 1
+        if not _is_standard_gate_job_if(job.get("if")):
+            raise ValueError(
+                "existing standalone gate job uses a custom if: condition that cannot be preserved in a thin caller; reconcile manually"
+            )
         steps = job.get("steps")
         if not isinstance(steps, list):
             continue
@@ -1109,12 +1146,10 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | 
             if any(f"steps.{sid}.outputs." in step_if for sid in disabled_ids):
                 continue
             if _is_standalone_app_token_step(step):
-                if not _is_standard_gate_job_if(job.get("if")):
-                    raise ValueError(
-                        "existing standalone gate job uses a custom if condition on GitHub App token minting; "
-                        "pass --use-github-app-token or --no-use-github-app-token explicitly"
-                    )
+                _validate_standalone_app_token_with(step["with"])
                 return _resolve_standalone_app_step_if(step.get("if"), step_by_id=step_by_id)
+    if jobs and active_jobs == 0:
+        raise ValueError("existing standalone gate has all jobs statically disabled; reconcile manually")
     return False
 
 
