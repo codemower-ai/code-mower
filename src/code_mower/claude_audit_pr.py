@@ -330,6 +330,11 @@ class DiffContext:
     # constructions keep working; an empty value means "not recorded", not
     # "the working tree".
     fetched_base_ref: str = ""
+    changed_files_decodable: bool = True
+
+    @property
+    def policy_changed_files(self) -> Optional[Tuple[str, ...]]:
+        return self.changed_files if self.changed_files_decodable else None
 
     def __iter__(self):
         """Preserve the historical `(stat, diff, truncated)` unpacking API."""
@@ -822,6 +827,16 @@ def _run_git(local_repo: Path, args: List[str], *, timeout: int = 60) -> str:
     return _shared_run_git_text(local_repo, args, timeout=timeout)
 
 
+def _run_git_bytes(local_repo: Path, args: List[str], *, timeout: int = 60) -> bytes:
+    return subprocess.run(
+        ["git", "-C", str(local_repo), *args],
+        capture_output=True,
+        text=False,
+        check=True,
+        timeout=timeout,
+    ).stdout
+
+
 def _fetch_base_sha_for_diff(
     local_repo: Path,
     base_ref: str,
@@ -1011,11 +1026,11 @@ def _build_diff_context(
         )
     diff_range = f"{fetched_base_ref}...{fetched_head_ref}"
     stat = _run_git(local_repo, ["diff", "--stat", "--find-renames", diff_range])
-    changed_files_text = _run_git(
+    changed_files_raw = _run_git_bytes(
         local_repo,
         ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", diff_range],
     )
-    changed_files = tuple(path for path in changed_files_text.split("\x00") if path)
+    changed_files, changed_files_decodable = code_mower_policy_profiles.decode_nul_git_paths(changed_files_raw)
     included_diff, full_diff_bytes, was_truncated = _run_git_limited(
         local_repo,
         ["diff", "--find-renames", "--unified=80", diff_range],
@@ -1037,6 +1052,7 @@ def _build_diff_context(
         included_diff_bytes=len(included_diff.encode("utf-8")),
         adaptive_expanded=adaptive_expanded,
         fetched_base_ref=fetched_base_ref,
+        changed_files_decodable=changed_files_decodable,
     )
 
 
@@ -1648,7 +1664,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         )
     config = replace(config, max_budget_usd=effective_budget_usd)
     policy_res = code_mower_policy_profiles.resolve_live_audit_profile(
-        config.policy_profile, config.path_profile_rules, diff_context.changed_files
+        config.policy_profile, config.path_profile_rules, diff_context.policy_changed_files
     )
     effective_policy_profile = policy_res.profile if policy_res is not None else None
     if policy_res is not None:

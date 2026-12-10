@@ -383,6 +383,11 @@ class ReviewContextDiagnostics:
     included_diff_bytes: int = DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES
     effective_budget_usd: str = DEFAULT_MAX_BUDGET_USD
     changed_files: Tuple[str, ...] = ()
+    changed_files_decodable: bool = True
+
+    @property
+    def policy_changed_files(self) -> Optional[Tuple[str, ...]]:
+        return self.changed_files if self.changed_files_decodable else None
 
     @property
     def was_truncated(self) -> bool:
@@ -1108,6 +1113,16 @@ def _resolve_codex_diff_hard_limit(
     return hard_limit
 
 
+def _run_git_bytes(local_repo: Path, args: List[str], *, timeout: int = 60) -> bytes:
+    return subprocess.run(
+        ["git", "-C", str(local_repo), *args],
+        capture_output=True,
+        text=False,
+        check=True,
+        timeout=timeout,
+    ).stdout
+
+
 def _build_review_context_diagnostics(
     local_repo: Path,
     *,
@@ -1122,7 +1137,7 @@ def _build_review_context_diagnostics(
         max_diff_hard_limit_bytes,
     )
     diff_range = f"{base_ref}...{head_sha}"
-    names = _run_git_text(
+    raw_names = _run_git_bytes(
         local_repo,
         ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", diff_range],
     )
@@ -1148,7 +1163,7 @@ def _build_review_context_diagnostics(
         explicit_budget_usd=max_budget_usd,
         target_diff_bytes=max_diff_bytes,
     )
-    changed_files = tuple(path for path in names.split("\x00") if path)
+    changed_files, changed_files_decodable = code_mower_policy_profiles.decode_nul_git_paths(raw_names)
     return ReviewContextDiagnostics(
         base_ref=base_ref,
         head_sha=head_sha,
@@ -1159,6 +1174,7 @@ def _build_review_context_diagnostics(
         included_diff_bytes=included_diff_bytes,
         effective_budget_usd=effective_budget_usd,
         changed_files=changed_files,
+        changed_files_decodable=changed_files_decodable,
     )
 
 
@@ -2367,7 +2383,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         )
     policy_res = code_mower_policy_profiles.resolve_live_audit_profile(
         config.policy_profile, config.path_profile_rules,
-        review_context.changed_files if review_context is not None else None,
+        review_context.policy_changed_files if review_context is not None else None,
     )
     effective_policy_profile = policy_res.profile if policy_res is not None else None
     if policy_res is not None:

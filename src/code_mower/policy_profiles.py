@@ -305,6 +305,21 @@ def parse_live_policy_args(policy_profile: str | None, path_profile_rules: str |
     )
 
 
+def decode_nul_git_paths(raw: bytes) -> tuple[tuple[str, ...], bool]:
+    """Decode NUL-delimited Git path bytes; returns `(paths, all_utf8_valid)`."""
+    paths: list[str] = []
+    all_valid = True
+    for entry in raw.split(b"\x00"):
+        if not entry:
+            continue
+        try:
+            paths.append(entry.decode("utf-8", errors="strict"))
+        except UnicodeDecodeError:
+            all_valid = False
+            paths.append(entry.decode("utf-8", errors="replace"))
+    return tuple(paths), all_valid
+
+
 def resolve_live_audit_profile(
     policy_profile: str | None, path_profile_rules: Mapping[str, str] | None, changed_paths: Sequence[str] | None
 ) -> PathProfileResolution | None:

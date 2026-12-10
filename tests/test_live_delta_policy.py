@@ -248,10 +248,27 @@ class LiveDeltaPolicyTests(unittest.TestCase):
             cx_nl = codex_audit_pr._build_review_context_diagnostics(repo, base_ref=ls_sha, head_sha=nl_sha)
             self.assertEqual(cl_nl.changed_files, (nl_name,))
             self.assertEqual(cx_nl.changed_files, (nl_name,))
-            nl_res = policy_profiles.resolve_live_audit_profile("team", rules, cl_nl.changed_files)
+            nl_res = policy_profiles.resolve_live_audit_profile("team", rules, cl_nl.policy_changed_files)
             self.assertIsNotNone(nl_res)
             assert nl_res is not None
             self.assertEqual((nl_res.profile.name, nl_res.failed_closed), ("regulated", True))
+
+            # Undecodable non-UTF-8 git -z bytes never crash and fail closed to regulated for both runners.
+            with (
+                mock.patch.object(claude_audit_pr, "_fetch_base_sha_for_diff", return_value=ls_sha),
+                mock.patch.object(claude_audit_pr, "_fetch_pr_head_sha_for_diff", return_value=nl_sha),
+                mock.patch.object(claude_audit_pr, "_run_git_bytes", return_value=b"docs/\xff.md\x00"),
+                mock.patch.object(codex_audit_pr, "_run_git_bytes", return_value=b"docs/\xff.md\x00"),
+            ):
+                cl_raw = claude_audit_pr._build_diff_context(repo, 12, ls_sha, 10_000, nl_sha)
+                cx_raw = codex_audit_pr._build_review_context_diagnostics(repo, base_ref=ls_sha, head_sha=nl_sha)
+            for ctx_obj in (cl_raw, cx_raw):
+                self.assertFalse(ctx_obj.changed_files_decodable)
+                self.assertIsNone(ctx_obj.policy_changed_files)
+                raw_res = policy_profiles.resolve_live_audit_profile("solo", rules, ctx_obj.policy_changed_files)
+                self.assertIsNotNone(raw_res)
+                assert raw_res is not None
+                self.assertEqual((raw_res.profile.name, raw_res.failed_closed), ("regulated", True))
 
     def test_live_audit_auto_applies_default_critical_regulated_paths(self) -> None:
         self.assertIsNone(policy_profiles.resolve_live_audit_profile(None, None, ["auth/jwt.py"]))
