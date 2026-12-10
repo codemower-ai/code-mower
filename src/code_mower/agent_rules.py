@@ -102,8 +102,8 @@ ALLOWED_AUTHOR_INPUT_KEYS: tuple[str, ...] = (
     "audit_bot_authors_json",
 )
 
-_BUILDER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
-_LANE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+_BUILDER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*\Z")
+_LANE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 _ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}\Z")
 _AUTHORITY_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38})(?:\[bot\])?\Z")
 _GHA_EXPR_RE = re.compile(r"^\$\{\{[^\r\n]+\}\}\Z")

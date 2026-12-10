@@ -937,6 +937,21 @@ class AgentRulesTests(unittest.TestCase):
             self.assertNotIn(agent_rules.AGENT_RULES_PATH, {f["path"] for f in no_rules_drift["files"]})
             self.assertEqual(no_rules_drift["counts"]["differs"], 0)
             self.assertEqual(no_rules_drift["counts"]["new"], 0)
+            # 40+ char custom builder name accepted by _canonical_builder_lane works in init and setup-drift
+            long_builder = "custom-enterprise-internal-builder-lane-01"
+            self.assertEqual(code_mower_init._canonical_builder_lane(long_builder), long_builder)
+            long_builder_dir = td / "long-builder-repo"
+            long_builder_plan = code_mower_init.render_init_plan(
+                cfg_obj, profile_id="recommended", package_mode=True, repo_root=None, builders=(long_builder,)
+            )
+            code_mower_init.apply_init_plan(long_builder_plan, long_builder_dir, source_root=ROOT)
+            self.assertIn(f"`{long_builder}`", (long_builder_dir / agent_rules.AGENT_RULES_PATH).read_text(encoding="utf-8"))
+            (long_builder_dir / "code-mower.yml").write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            subprocess.run(["git", "init"], cwd=long_builder_dir, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=long_builder_dir, check=True, capture_output=True)
+            long_drift = cm_mig_drift.render_setup_drift_report(repo_path=long_builder_dir, builders=long_builder)
+            self.assertEqual(long_drift["counts"]["differs"], 0)
+            self.assertEqual(long_drift["counts"]["new"], 0)
             # Switching profile refreshes standard generated audit_bot_authors_json for newly added merge-authority lanes
             cfg_3m = {**cfg_obj, "lanes": {**cfg_obj["lanes"], "greptile": {**cfg_obj["lanes"]["greptile"], "merge_authority": True, "informational": False}}}
             prof_switch_dir = td / "profile-switch-thin"
