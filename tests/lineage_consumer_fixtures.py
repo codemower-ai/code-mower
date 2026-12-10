@@ -48,9 +48,9 @@ def policy(prefixes=None):
             'branch_prefixes': {'codex/': 'codex', 'claude/': 'claude', 'feature/cx-': 'codex'} if prefixes is None else prefixes}}
 
 
-def complete_pr(payload=None, *, number=42, branch='human/fix', head=HEAD, author='human', labels=()):
+def complete_pr(payload=None, *, number=42, branch='human/fix', head=HEAD, author='human', labels=(), base_sha=BASE):
     raw = {'number': number, 'state': 'open', 'head': {'ref': branch, 'sha': head},
-           'base': {'repo': {'full_name': REPO}, 'sha': BASE},
+           'base': {'repo': {'full_name': REPO}, 'sha': base_sha},
            'user': {'login': author}, 'labels': [{'name': item} for item in labels]}
     if payload:
         raw.update(deepcopy(payload))
@@ -138,6 +138,8 @@ def wrapper_boundary(root, lane, config, pr, history):
     symbolic = pr['head']['sha']
     actual = git(root, 'rev-parse', 'HEAD')
     pr['head']['sha'] = actual
+    if isinstance(pr.get('base'), dict) and pr['base'].get('sha') == BASE:
+        pr['base']['sha'] = base
     if isinstance(history, list):
         history = json.loads(json.dumps(history).replace(symbolic, actual))
     with ExitStack() as stack:

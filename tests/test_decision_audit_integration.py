@@ -20,7 +20,7 @@ class DecisionAuditIntegrationTests(unittest.TestCase):
             worktree = tmp_path / "worktree"
             worktree.mkdir()
             pr_payload = {"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}
-            pr_payload = complete_pr(pr_payload)
+            pr_payload = complete_pr(pr_payload, base_sha=head_sha)
             marker_body = decisions.render_decision_comment(
                 decisions.DecisionRecord(
                     id="ADR-007",

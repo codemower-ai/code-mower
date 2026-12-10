@@ -215,7 +215,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             repo.mkdir()
             head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}
-            pr_payload = complete_pr(pr_payload)
+            pr_payload = complete_pr(pr_payload, base_sha=head_sha)
             placeholder = cap.parse_structured_claude_verdict(
                 _payload(summary="test", findings=[_finding(title="test")])
             )
@@ -313,7 +313,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             repo.mkdir()
             head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}
-            pr_payload = complete_pr(pr_payload)
+            pr_payload = complete_pr(pr_payload, base_sha=head_sha)
             clean = cap.parse_structured_claude_verdict(
                 {
                     "schema": cap.CLAUDE_AUDIT_SCHEMA_ID,
@@ -388,7 +388,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             repo.mkdir()
             head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}
-            pr_payload = complete_pr(pr_payload)
+            pr_payload = complete_pr(pr_payload, base_sha=head_sha)
             placeholder = cap.parse_structured_claude_verdict(
                 _payload(summary="test", findings=[_finding(title="test", file="a.py")])
             )
@@ -476,7 +476,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             repo.mkdir()
             head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}
-            pr_payload = complete_pr(pr_payload)
+            pr_payload = complete_pr(pr_payload, base_sha=head_sha)
             diff_context = cap.DiffContext(
                 "src/app.py | 1 +",
                 "diff --git a/src/app.py b/src/app.py",
@@ -553,7 +553,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             repo.mkdir()
             head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/large"}, "title": "Fix"}
-            pr_payload = complete_pr(pr_payload)
+            pr_payload = complete_pr(pr_payload, base_sha=head_sha)
             clean = cap.parse_structured_claude_verdict(
                 {
                     "schema": cap.CLAUDE_AUDIT_SCHEMA_ID,
@@ -628,7 +628,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             repo.mkdir()
             head_sha = pinned_repo(repo)
             pr_payload = {"head": {"sha": head_sha, "ref": "human/huge"}, "title": "Fix"}
-            pr_payload = complete_pr(pr_payload)
+            pr_payload = complete_pr(pr_payload, base_sha=head_sha)
             diff_context = cap.DiffContext(
                 "src/huge.py | 2000 +",
                 "diff --git a/src/huge.py b/src/huge.py\n[diff truncated]",

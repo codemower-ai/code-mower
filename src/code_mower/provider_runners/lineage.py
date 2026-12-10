@@ -97,13 +97,19 @@ def acquire(repo, number, payload, *, checkout, base_sha, fetch_comments,
         identity = identity.with_reviewer_floor(reviewer, reviewer_accounts)
     target, author, labels = lineage_snapshot(repo, number, payload)
     history = History(fetch_comments())
+    base_obj = payload.get("base") if isinstance(payload, Mapping) else None
+    commit_base_sha = (
+        base_obj["sha"]
+        if isinstance(base_obj, Mapping) and "sha" in base_obj
+        else base_sha
+    )
     expected_commits = (
         payload["commits"] if isinstance(payload, Mapping) and "commits" in payload else None
     )
     messages = (
         (
             _git_commit_messages(
-                checkout, base_sha, target.head_sha, expected_count=expected_commits
+                checkout, commit_base_sha, target.head_sha, expected_count=expected_commits
             )
             if identity.enabled
             else ()

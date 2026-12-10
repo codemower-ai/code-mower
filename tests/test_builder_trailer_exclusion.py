@@ -116,13 +116,15 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
             git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                 "-c", "commit.gpgsign=false", "commit", "-qm", "Iter change\n\nCODE_MOWER_BUILDER:claude")
             head = git(repo, "rev-parse", "HEAD")
-            pr = complete_pr(branch="iter/test", head=head, labels=[])
+            pr = complete_pr({"base": {"repo": {"full_name": REPO}, "sha": base}},
+                             branch="iter/test", head=head, labels=[])
             with self.assertRaises(ContractError):
                 acquire(REPO, 42, pr, checkout=repo, base_sha=base, fetch_comments=lambda: [], reviewer="claude")
             _, decision = acquire(REPO, 42, pr, checkout=repo, base_sha=base, fetch_comments=lambda: [], reviewer="codex")
             self.assertEqual((decision.status, decision.contributors), ("ready", ("claude",)))
             with self.assertRaises(ContractError):
-                acquire(REPO, 42, complete_pr(branch="iter/test", head="f" * 40, labels=[]),
+                acquire(REPO, 42, complete_pr({"base": {"repo": {"full_name": REPO}, "sha": base}},
+                                              branch="iter/test", head="f" * 40, labels=[]),
                         checkout=repo, base_sha=base, fetch_comments=lambda: [], reviewer="codex")
 
     def test_lineage_commit_messages_pagination_and_gate_workflow(self) -> None:
@@ -402,9 +404,10 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
             head = git(src, "rev-parse", "HEAD")
 
             # Matching commit count succeeds and attributes the claude trailer.
+            pr_base = {"base": {"repo": {"full_name": REPO}, "sha": base}}
             _, decision = acquire(
                 REPO, 42,
-                complete_pr(branch="iter/count-check", head=head, labels=[]) | {"commits": 1},
+                complete_pr(pr_base, branch="iter/count-check", head=head, labels=[]) | {"commits": 1},
                 checkout=src, base_sha=base, fetch_comments=lambda: [], reviewer="codex",
             )
             self.assertEqual((decision.status, decision.contributors), ("ready", ("claude",)))
@@ -413,7 +416,7 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, "count"):
                 acquire(
                     REPO, 42,
-                    complete_pr(branch="iter/count-check", head=head, labels=[]) | {"commits": 2},
+                    complete_pr(pr_base, branch="iter/count-check", head=head, labels=[]) | {"commits": 2},
                     checkout=src, base_sha=base, fetch_comments=lambda: [], reviewer="codex",
                 )
 
@@ -426,7 +429,8 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, "Shallow"):
                 acquire(
                     REPO, 42,
-                    complete_pr(branch="iter/count-check", head=head, labels=[]),
+                    complete_pr({"base": {"repo": {"full_name": REPO}, "sha": head}},
+                                branch="iter/count-check", head=head, labels=[]),
                     checkout=shallow, base_sha=head, fetch_comments=lambda: [], reviewer="codex",
                 )
 
@@ -603,6 +607,42 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
             any("conflicts with normalized trailer alias" in issue.message for issue in issues),
             issues,
         )
+
+    def test_acquire_uses_pr_base_sha_when_policy_base_differs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            policy_base = pinned_repo(repo, policy())
+            git(repo, "checkout", "-qb", "release/2.0")
+            (repo / "release.txt").write_text("release base\n", encoding="utf-8")
+            git(repo, "add", "release.txt")
+            # Commit on release/2.0 ahead of policy_base carries an unrelated codex trailer.
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Release prep\n\nCODE_MOWER_BUILDER:codex")
+            release_base = git(repo, "rev-parse", "HEAD")
+
+            git(repo, "checkout", "-qb", "iter/release-fix")
+            (repo / "fix.txt").write_text("fix\n", encoding="utf-8")
+            git(repo, "add", "fix.txt")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "PR fix\n\nCODE_MOWER_BUILDER:claude")
+            head = git(repo, "rev-parse", "HEAD")
+
+            pr = complete_pr(
+                {"base": {"repo": {"full_name": REPO}, "sha": release_base}},
+                branch="iter/release-fix", head=head, labels=[],
+            ) | {"commits": 1}
+            # Codex is admitted (only claude is in release_base..head) and commits==1 matches.
+            _, decision = acquire(
+                REPO, 42, pr, checkout=repo, base_sha=policy_base,
+                fetch_comments=lambda: [], reviewer="codex",
+            )
+            self.assertEqual((decision.status, decision.contributors), ("ready", ("claude",)))
+            # Claude is excluded because the PR commit carries CODE_MOWER_BUILDER:claude.
+            with self.assertRaises(ContractError):
+                acquire(
+                    REPO, 42, pr, checkout=repo, base_sha=policy_base,
+                    fetch_comments=lambda: [], reviewer="claude",
+                )
 
 
 if __name__ == "__main__":
