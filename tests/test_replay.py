@@ -210,6 +210,16 @@ class ReplayTests(unittest.TestCase):
                 replay.collect_recent_commits(partial_repo, last=1)
             self.assertEqual(ctx.exception.code, "PARTIAL_CLONE")
 
+            other_repo, _ = _init_repo(tmp_path / "other_wrap")
+            (other_repo / "other.py").write_text("OTHER = 1\n", encoding="utf-8")
+            _git(other_repo, "add", "other.py")
+            _git(other_repo, "commit", "-m", "feat: distinct other repo")
+            repo_head, other_head = _git(repo, "rev-parse", "HEAD"), _git(other_repo, "rev-parse", "HEAD")
+            self.assertNotEqual(repo_head, other_head)
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(other_repo / ".git"), "GIT_WORK_TREE": str(other_repo)}):
+                isolated = replay.collect_recent_commits(repo, last=1)
+            self.assertEqual([c.sha for c in isolated], [repo_head])
+
             sha256_repo = tmp_path / "repo256"
             sha256_repo.mkdir()
             init_proc = subprocess.run(["git", "init", "--object-format=sha256", "-b", "main"], cwd=sha256_repo, capture_output=True, text=True)
