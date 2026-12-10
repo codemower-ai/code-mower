@@ -1002,8 +1002,9 @@ class UpgradeTests(unittest.TestCase):
                         upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
             wf_a.write_text(wf_a_clean, encoding="utf-8")
 
-            # Shell `export KEY=value` syntax in tools/code_mower_standalone_pin.env preserves
-            # both values AND `export ` prefixes for child-process inheritance.
+            # Shell `export KEY=value` syntax in tools/code_mower_standalone_pin.env emits plain
+            # `KEY="value"` assignments (compatible with migration.py / sed readers) PLUS separate
+            # `export KEY` lines for child-process inheritance.
             pin_file.write_text(
                 'export CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/example/code-mower.git"\n'
                 'export CODE_MOWER_STANDALONE_REF="v1.7.5"\n'
@@ -1016,11 +1017,14 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((exp_c, exp_r["pin_ref"]), (0, "v1.7.5"))
             self.assertIn("standalone_pin", exp_r["preserved_customizations"])
             exp_pin_text = pin_file.read_text(encoding="utf-8")
-            self.assertIn('export CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/example/code-mower.git"', exp_pin_text)
-            self.assertIn('export CODE_MOWER_STANDALONE_REF="v1.7.5"', exp_pin_text)
-            self.assertIn('export CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"', exp_pin_text)
-            self.assertIn('export CODE_MOWER_STANDALONE_VENV="/opt/custom-venv"', exp_pin_text)
-            self.assertIn('\nCODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS="60"\n', exp_pin_text)
+            self.assertIn('\nCODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/example/code-mower.git"\n', exp_pin_text)
+            self.assertIn('\nCODE_MOWER_STANDALONE_REF="v1.7.5"\n', exp_pin_text)
+            self.assertEqual(upgrade.cm_migration._parse_standalone_pin_ref(exp_pin_text), "v1.7.5")
+            self.assertIn('\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/export-src"\n', exp_pin_text)
+            self.assertIn('\nCODE_MOWER_STANDALONE_VENV="/opt/custom-venv"\n', exp_pin_text)
+            self.assertIn("\nexport CODE_MOWER_STANDALONE_VENV\n", exp_pin_text)
+            self.assertIn("\nexport CODE_MOWER_STANDALONE_REF\n", exp_pin_text)
+            self.assertNotIn("export CODE_MOWER_STANDALONE_CHECKOUT_LOCK_STALE_SECONDS", exp_pin_text)
             exp_chk, exp_chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
             self.assertEqual((exp_chk_c, exp_chk["summary"]["updated"]), (0, 0))
             pin_file.write_text(
@@ -1846,6 +1850,9 @@ class UpgradeTests(unittest.TestCase):
             for root_cmd, expected_tok in (
                 ("bash custom-status.sh", "custom-status.sh"),
                 ("python3 custom_report.py", "custom_report.py"),
+                ('python3 "custom_report.py"', "custom_report.py"),
+                ("bash 'custom-status.sh'", "custom-status.sh"),
+                ('python3 ".github/scripts/custom_quoted.py"', ".github/scripts/custom_quoted.py"),
                 ("bash -e custom-status.sh", "custom-status.sh"),
             ):
                 weekly.write_text(weekly_custom.replace("python3 tools/custom_status_report.py", root_cmd, 1), encoding="utf-8")

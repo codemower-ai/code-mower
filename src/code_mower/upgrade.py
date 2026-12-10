@@ -80,10 +80,10 @@ WORKFLOW_REPO_SCRIPT_PATH_RE = re.compile(
     r"""(?:(?<![A-Za-z0-9_./:-])(?:\./)?|(?<=\}/))((?:\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|sh|bash|zsh|rb|pl|js|mjs|cjs|ts))(?![A-Za-z0-9_./-])"""
 )
 WORKFLOW_INVOKED_REL_PATH_RE = re.compile(
-    r"""(?:(?:^|[;&|]\s*|\b(?:python3?|bash|sh|zsh|env|exec)\s+)(?:\./)?|(?<=\s)\./)((?:\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)(?![A-Za-z0-9_./-])"""
+    r"""(?:(?:^|[;&|]\s*|\b(?:python3?|bash|sh|zsh|env|exec)\s+(?:-o\s+[A-Za-z]+\s+|-(?!c\b|m\b|o\b)[A-Za-z0-9]+\s+)*)["']?(?:\./)?|(?<=\s)["']?\./)((?:\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)["']?(?![A-Za-z0-9_./-])"""
 )
 WORKFLOW_INVOKED_ROOT_SCRIPT_RE = re.compile(
-    r"""(?:\b(?:python3?|bash|sh|zsh|exec)\s+(?:-o\s+[A-Za-z]+\s+|-(?!c\b|m\b|o\b)[A-Za-z0-9]+\s+)*(?:\./)?|(?<=\s)\./)([A-Za-z0-9_][A-Za-z0-9_.-]*)(?![A-Za-z0-9_./-])"""
+    r"""(?:\b(?:python3?|bash|sh|zsh|exec)\s+(?:-o\s+[A-Za-z]+\s+|-(?!c\b|m\b|o\b)[A-Za-z0-9]+\s+)*["']?(?:\./)?|(?<=\s)["']?\./)([A-Za-z0-9_][A-Za-z0-9_.-]*)["']?(?![A-Za-z0-9_./-])"""
 )
 GHA_SECRET_REF_RE = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b")
 GHA_VAR_REF_RE = re.compile(r"\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -1851,20 +1851,25 @@ def run_upgrade(
         rendered, target_mode = mat.text, (0o755 if entry.get("mode") == "0755" else 0o644)
         if rel_path == cm_migration.STANDALONE_PIN_RELATIVE_PATH:
             exported_keys = _parse_exported_pin_keys(existing) if existing is not None else set()
+            rendered_keys: set[str] = set()
             if existing_url:
-                url_pfx = "export " if STANDALONE_REPO_URL_KEY in exported_keys else ""
-                rendered = re.sub(rf"(?m)^{STANDALONE_REPO_URL_KEY}=.*$", lambda _m, pfx=url_pfx: f'{pfx}{STANDALONE_REPO_URL_KEY}="{existing_url}"', rendered)
+                rendered = re.sub(rf"(?m)^{STANDALONE_REPO_URL_KEY}=.*$", lambda _m: f'{STANDALONE_REPO_URL_KEY}="{existing_url}"', rendered)
+                rendered_keys.add(STANDALONE_REPO_URL_KEY)
             if pin_ref:
-                ref_pfx = "export " if STANDALONE_REF_KEY in exported_keys else ""
-                rendered = re.sub(rf"(?m)^{STANDALONE_REF_KEY}=.*$", lambda _m, pfx=ref_pfx: f'{pfx}{STANDALONE_REF_KEY}="{pin_ref}"', rendered)
+                rendered = re.sub(rf"(?m)^{STANDALONE_REF_KEY}=.*$", lambda _m: f'{STANDALONE_REF_KEY}="{pin_ref}"', rendered)
+                rendered_keys.add(STANDALONE_REF_KEY)
             for extra_k, extra_v in extra_pin_settings:
-                ex_pfx = "export " if extra_k in exported_keys else ""
                 if re.search(rf"(?m)^{re.escape(extra_k)}=", rendered):
-                    rendered = re.sub(rf"(?m)^{re.escape(extra_k)}=.*$", lambda _m, pfx=ex_pfx, k=extra_k, v=extra_v: f'{pfx}{k}="{v}"', rendered)
+                    rendered = re.sub(rf"(?m)^{re.escape(extra_k)}=.*$", lambda _m, k=extra_k, v=extra_v: f'{k}="{v}"', rendered)
                 else:
                     if rendered and not rendered.endswith("\n"):
                         rendered += "\n"
-                    rendered += f'{ex_pfx}{extra_k}="{extra_v}"\n'
+                    rendered += f'{extra_k}="{extra_v}"\n'
+                rendered_keys.add(extra_k)
+            for exp_k in sorted(exported_keys & rendered_keys):
+                if rendered and not rendered.endswith("\n"):
+                    rendered += "\n"
+                rendered += f"export {exp_k}\n"
         if existing is not None and _is_github_workflow_path(rel_path):
             base_secrets = set(GHA_SECRET_REF_RE.findall(rendered))
             base_vars = set(GHA_VAR_REF_RE.findall(rendered))
