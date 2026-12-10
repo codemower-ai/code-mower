@@ -145,7 +145,7 @@ jobs:
           python3 - <<'PY'
           import json, os, re, subprocess, sys
           from pathlib import Path
-          from code_mower import audit_labeler_lib as lib, config as cm_config, context_review, decisions, lane_configs, policy_profiles
+          from code_mower import audit_labeler_lib as lib, config as cm_config, context_review, decisions, init as cm_init, lane_configs, policy_profiles
 
           repo, ctx = os.environ["GITHUB_REPOSITORY"], os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate")
           target_url = f"https://github.com/{repo}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
@@ -198,9 +198,9 @@ jobs:
           if not cfg_path.is_symlink() and cfg_path.is_file():
               try:
                   cfg = cm_config.load_config(cfg_path)
-                  owner_surface = cfg.get("owner_surface") if isinstance(cfg.get("owner_surface"), dict) else {}
+                  owner_surface = cm_init._owner_surface_config(cfg)
               except Exception: cfg = None
-          gate_override_label = str(owner_surface.get("gate_override_label", "gate:override") or "")
+          gate_override_label = owner_surface.get("gate_override_label", "gate:override")
           if os.environ.get("EVENT_NAME") == "pull_request_target" and os.environ.get("EVENT_ACTION") == "synchronize" and gate_override_label:
               rm = subprocess.run(["gh", "issue", "edit", str(pr_num), "--repo", repo, "--remove-label", gate_override_label], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               if rm.returncode != 0:
@@ -267,10 +267,10 @@ jobs:
           gate_state, gate_desc = "", ""
           if lineage.status != "ready":
               gate_state, gate_desc = ("failure" if lineage.status == "conflict" else "pending"), "lineage " + lineage.reason
-          for hold_lbl in (str(owner_surface.get("needs_owner_label", "needs-owner") or ""), str(owner_surface.get("owner_sitting_label", "owner-sitting") or "")):
+          for hold_lbl in (owner_surface["needs_owner_label"], owner_surface["owner_sitting_label"]):
               if not gate_state and hold_lbl and hold_lbl in labels: gate_state, gate_desc = "pending", f"{hold_lbl}: waiting on owner"
           if not gate_state and gate_override_label and gate_override_label in labels:
-              owner_login = os.environ.get("OWNER_LOGIN_OVERRIDE", "").strip() or str(owner_surface.get("owner_login") or "").strip()
+              owner_login = os.environ.get("OWNER_LOGIN_OVERRIDE", "").strip() or owner_surface["owner_login"]
               override_owner = (owner_login if owner_login and owner_login.lower() != "todo_owner_login" else repo.split("/", 1)[0]).lower()
               override_actor, override_key, head_move_key = "", None, None
               try: events = lib.flatten_paginated_items(gh_json(f"repos/{repo}/issues/{pr_num}/timeline?per_page=100", paginate=True))
@@ -334,7 +334,7 @@ jobs:
               elif missing: gate_state, gate_desc = "pending", "waiting for audit: " + ", ".join(missing)
               else: gate_state, gate_desc = "success", f"Code Mower merge gate passed ({profile.name})"
 
-          auto_merge_label = str(owner_surface.get("auto_merge_label", "code-mower:auto-merge") or "")
+          auto_merge_label = owner_surface["auto_merge_label"]
           if isinstance(pr_payload, dict) and pr_payload.get("auto_merge"):
               try: cur_labels = live_label_names(pr_num)
               except Exception: gate_state, gate_desc = "failure", "Could not verify auto-merge authorization label while auto-merge is queued"

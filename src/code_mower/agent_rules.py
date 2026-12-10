@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from .policy_profiles import DEFAULT_POLICY_PROFILE, POLICY_PROFILE_NAMES, POLICY_PROFILES
 
@@ -178,3 +179,44 @@ def render_thin_gate_caller_workflow(
         "      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n"
         f"{app_secrets}"
     )
+
+
+def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
+    """Return reusable-gate caller settings if `workflow_text` delegates to the Code Mower reusable gate."""
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(workflow_text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    jobs = parsed.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return None
+    prefix = f"{REUSABLE_GATE_WORKFLOW}@"
+    for job in jobs.values():
+        if not isinstance(job, Mapping):
+            continue
+        uses = job.get("uses")
+        if not isinstance(uses, str) or not uses.startswith(prefix):
+            continue
+        try:
+            reusable_ref = validate_reusable_ref(uses[len(prefix) :].strip())
+        except ValueError:
+            return None
+        with_block = job.get("with") if isinstance(job.get("with"), Mapping) else {}
+        raw_app = with_block.get("use_github_app_token", False)
+        raw_profile = with_block.get("lane_profile")
+        lane_profile: str | None = None
+        if isinstance(raw_profile, str):
+            try:
+                lane_profile = _validate_lane_profile(raw_profile)
+            except ValueError:
+                lane_profile = None
+        return {
+            "reusable_gate_ref": reusable_ref,
+            "use_github_app_token": raw_app if type(raw_app) is bool else False,
+            "lane_profile": lane_profile,
+        }
+    return None

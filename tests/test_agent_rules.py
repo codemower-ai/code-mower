@@ -13,7 +13,7 @@ from pathlib import Path
 
 import yaml
 
-from code_mower import agent_rules, cli as code_mower_cli, init as code_mower_init
+from code_mower import agent_rules, cli as code_mower_cli, init as code_mower_init, migration as code_mower_migration
 from code_mower.config import ConfigError, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,6 +155,17 @@ class AgentRulesTests(unittest.TestCase):
             with self.subTest(info_ref=info_ref), self.assertRaises(ConfigError):
                 code_mower_init.render_init_plan(cfg, profile_id="privacy", package_mode=True, repo_root=ROOT, reusable_gate_ref=info_ref)
 
+        # setup-drift must detect and preserve thin reusable gate selection without false drift
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            code_mower_init.apply_init_plan(plan, repo, source_root=ROOT)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            report = code_mower_migration.render_setup_drift_report(repo_path=repo)
+            self.assertEqual(report["profile"], "deep_review")
+            gate_row = next(f for f in report["files"] if f["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(gate_row["classification"], "same")
+
     def test_reusable_gate_workflow_schema_actionlint_and_runtime_behaviors(self) -> None:
         text = REUSABLE_WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertNotIn("github.workflow_sha", text)
@@ -238,6 +249,20 @@ class AgentRulesTests(unittest.TestCase):
                 ov = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "gate:override", "MOCK_OVERRIDE": mode}, text=True, capture_output=True, check=False)
                 self.assertEqual(ov.returncode, 0, ov.stderr)
                 self.assertIn(expect, posted.read_text(encoding="utf-8"), msg=mode)
+            # 5b) _owner_surface_config parity: gate_override_label: null / auto_merge_label: "" restore defaults; gate_override_label: "" disables override
+            base_cfg_txt = (ROOT / "code-mower.yml").read_text(encoding="utf-8")
+            null_cfg = td / "null-cfg.yml"
+            null_cfg.write_text(base_cfg_txt.replace('gate_override_label: "gate:override"', 'gate_override_label: null\n  auto_merge_label: ""', 1), encoding="utf-8")
+            merges.unlink(missing_ok=True)
+            ov_null = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "CALLER_CONFIG_PATH": str(null_cfg), "MOCK_LABELS": "gate:override,code-mower:auto-merge", "MOCK_OVERRIDE": "owner"}, text=True, capture_output=True, check=False)
+            self.assertEqual(ov_null.returncode, 0, ov_null.stderr)
+            self.assertIn("state=success", posted.read_text(encoding="utf-8"))
+            self.assertIn("--match-head-commit", merges.read_text(encoding="utf-8"))
+            empty_cfg = td / "empty-cfg.yml"
+            empty_cfg.write_text(base_cfg_txt.replace('gate_override_label: "gate:override"', 'gate_override_label: ""', 1), encoding="utf-8")
+            ov_disabled = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "CALLER_CONFIG_PATH": str(empty_cfg), "MOCK_LABELS": "gate:override", "MOCK_OVERRIDE": "owner"}, text=True, capture_output=True, check=False)
+            self.assertEqual(ov_disabled.returncode, 0, ov_disabled.stderr)
+            self.assertIn("state=pending", posted.read_text(encoding="utf-8"))
             # 6) In-flight replacement audit run keeps gate pending; unknown lane_profile fails closed
             inflight = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_INFLIGHT": "1"}, text=True, capture_output=True, check=False)
             self.assertEqual(inflight.returncode, 0, inflight.stderr)

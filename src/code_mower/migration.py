@@ -932,14 +932,51 @@ def render_setup_drift_report(
         code_mower_init.load_config(config_path),
         tuple(add_repositories),
     )
+    reusable_gate_ref: str | None = None
+    use_github_app_token = False
+    effective_profile = profile
+    existing_gate = repo_path / ".github/workflows/code-mower-gate.yml"
+    if not existing_gate.is_symlink() and existing_gate.is_file():
+        from .agent_rules import detect_thin_gate_caller
+
+        try:
+            detected = detect_thin_gate_caller(existing_gate.read_text(encoding="utf-8"))
+        except OSError:
+            detected = None
+        if detected is not None:
+            profiles_map = loaded_config.get("profiles") if isinstance(loaded_config, Mapping) else None
+            detected_profile = detected.get("lane_profile")
+            if (
+                effective_profile == "recommended"
+                and isinstance(detected_profile, str)
+                and isinstance(profiles_map, Mapping)
+                and detected_profile in profiles_map
+            ):
+                effective_profile = detected_profile
+            lanes_map = loaded_config.get("lanes") if isinstance(loaded_config, Mapping) else None
+            selected_prof = profiles_map.get(effective_profile) if isinstance(profiles_map, Mapping) else None
+            selected_lane_ids = selected_prof.get("lanes", []) if isinstance(selected_prof, Mapping) else []
+            has_merge_authority = isinstance(lanes_map, Mapping) and any(
+                isinstance(lanes_map.get(lid), Mapping) and lanes_map[lid].get("merge_authority")
+                for lid in selected_lane_ids
+            )
+            if has_merge_authority:
+                reusable_gate_ref = str(detected["reusable_gate_ref"])
+                use_github_app_token = bool(detected["use_github_app_token"])
+    extra_plan_kwargs: dict[str, Any] = (
+        {"reusable_gate_ref": reusable_gate_ref, "use_github_app_token": use_github_app_token}
+        if reusable_gate_ref is not None
+        else {}
+    )
     plan = code_mower_init.render_init_plan(
         loaded_config,
-        profile_id=profile,
+        profile_id=effective_profile,
         config_path=str(config_path),
         add_repositories=added_repos,
         builders=builder_lanes,
         repo_root=repo_path,
         source_kind=source_kind,
+        **extra_plan_kwargs,
     )
     generated = _generated_setup_files_from_plan(
         plan,
@@ -991,10 +1028,10 @@ def render_setup_drift_report(
             repo_path=repo_path,
             config=str(config_path),
             config_source=source_kind,
-            profile=profile,
+            profile=effective_profile,
             tracked_available=tracked_available,
         ),
-        "profile": profile,
+        "profile": effective_profile,
         "builders": list(builder_lanes),
         "additional_repositories": list(added_repos),
         "tracked_source": "git" if tracked_available else "unavailable",
