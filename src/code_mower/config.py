@@ -46,6 +46,13 @@ BUILDER_IDENTITY_SECTIONS = {
     "branch_prefixes",
     "fix_round_mentions",
 }
+_BUILDER_TRAILER_KEY_RE = re.compile(r"^CODE_MOWER_BUILDER\s*:\s*(.*?)\s*$", re.IGNORECASE)
+_BUILDER_TRAILER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_BUILDER_TRAILER_LANE_ALIASES = {
+    "grok-bot": "cursor",
+    "claude_audit": "claude",
+    "devin_cli": "devin",
+}
 SELF_HOSTED_ACTIONS_JOB_TIMEOUT_MAX_MINUTES = 5 * 24 * 60
 LANE_MAC_RUNNER_TIMEOUT_GRACE_MINUTES = 15
 LANE_MAC_RUNNER_MAX_MINUTES_LIMIT = (
@@ -592,6 +599,40 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 for lane_name, mention in _as_mapping(values, section_path, issues).items():
                     _require_identifier(lane_name, f"{section_path}.{lane_name}", issues)
                     _require_string(mention, f"{section_path}.{lane_name}", issues)
+                continue
+            if section == "trailers":
+                seen_trailers: dict[str, str] = {}
+                for key, lane_name in _as_mapping(values, section_path, issues).items():
+                    item_path = f"{section_path}.{key}"
+                    token: str | None = None
+                    if not isinstance(key, str):
+                        issues.append(ConfigIssue(item_path, "must be a CODE_MOWER_BUILDER:<token> string"))
+                    else:
+                        match = _BUILDER_TRAILER_KEY_RE.match(key.strip())
+                        raw_token = match.group(1) if match is not None else ""
+                        normalized = re.sub(r"[\s_]+", "-", raw_token.strip().lower()) if raw_token else ""
+                        if not normalized or not _BUILDER_TRAILER_TOKEN_RE.fullmatch(normalized):
+                            issues.append(
+                                ConfigIssue(
+                                    item_path,
+                                    "must match CODE_MOWER_BUILDER:<token> with alphanumeric/hyphen/underscore token",
+                                )
+                            )
+                        else:
+                            token = normalized
+                    valid_lane = _require_identifier(lane_name, item_path, issues)
+                    if token is not None and valid_lane is not None:
+                        target_lane = _BUILDER_TRAILER_LANE_ALIASES.get(valid_lane, valid_lane)
+                        previous = seen_trailers.get(token)
+                        if previous is not None and previous != target_lane:
+                            issues.append(
+                                ConfigIssue(
+                                    item_path,
+                                    f"conflicts with normalized trailer alias {token!r} -> {previous!r}",
+                                )
+                            )
+                        else:
+                            seen_trailers[token] = target_lane
                 continue
             for key, lane_name in _as_mapping(values, section_path, issues).items():
                 if section == "labels":
