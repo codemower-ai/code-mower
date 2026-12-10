@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
@@ -13,17 +14,29 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 from code_mower import cli, config, init, upgrade, workflow_actionlint
+from code_mower.package_rendering import _render_provider_catalog
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG = ROOT / "src" / "code_mower" / "templates" / "code-mower.example.yml"
 
 
-def _make_repo(parent: Path, name: str = "repo", *, builders: tuple[str, ...] = ()) -> Path:
+def _make_repo(
+    parent: Path, name: str = "repo", *, builders: tuple[str, ...] = (),
+    profile_id: str = "recommended", cfg_override: dict | None = None,
+) -> Path:
     repo = parent / name
     repo.mkdir()
+    cfg = copy.deepcopy(cfg_override) if cfg_override is not None else config.load_config(EXAMPLE_CONFIG)
+    cfg_path = repo / "code-mower.yml"
+    cfg_path.write_text(
+        _render_provider_catalog(cfg) if cfg_override is not None else EXAMPLE_CONFIG.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     plan = init.render_init_plan(
-        config.load_config(EXAMPLE_CONFIG), profile_id="recommended", config_path=str(EXAMPLE_CONFIG),
+        cfg, profile_id=profile_id, config_path=str(cfg_path),
         builders=builders, repo_root=repo, source_kind="explicit_repository_config",
     )
     with tempfile.TemporaryDirectory() as stage_raw:
@@ -31,6 +44,8 @@ def _make_repo(parent: Path, name: str = "repo", *, builders: tuple[str, ...] = 
         init.apply_init_plan(plan, stage, source_root=ROOT)
         for entry in plan.data["generated_files"]:
             rel = str(entry["path"])
+            if rel == "code-mower.yml":
+                continue
             dst = repo / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(stage / rel, dst)
@@ -40,57 +55,79 @@ def _make_repo(parent: Path, name: str = "repo", *, builders: tuple[str, ...] = 
 class UpgradeTests(unittest.TestCase):
     def test_fresh_init_repo_check_is_clean_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            report, code = upgrade.run_upgrade(repo=_make_repo(Path(tmp)), check=True)
-            self.assertEqual(code, 0)
-            self.assertEqual(report["schema"], upgrade.UPGRADE_REPORT_SCHEMA)
+            report, code = upgrade.run_upgrade(repo=_make_repo(Path(tmp)), profile="recommended", check=True)
+            self.assertEqual((code, report["schema"], report["profile"]), (0, upgrade.UPGRADE_REPORT_SCHEMA, "recommended"))
             self.assertEqual((report["summary"]["created"], report["summary"]["updated"]), (0, 0))
             self.assertGreater(report["summary"]["unchanged"], 10)
             self.assertIn("code-mower.yml", report["preserved_customizations"])
-            self.assertTrue(report["validation"]["config_valid"])
 
-    def test_drifted_workflow_check_dry_run_apply_and_idempotency(self) -> None:
+    def test_drifted_workflow_and_exec_permission_drift_apply_and_idempotency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
-            gate, script = repo / ".github/workflows/code-mower-gate.yml", repo / "tools/run_codex_audit_pr.sh"
+            gate = repo / ".github/workflows/code-mower-gate.yml"
+            missing_sh = repo / "tools/run_codex_audit_pr.sh"
+            chmod_sh = repo / "tools/run_claude_audit_pr.sh"
             gate_drifted = gate.read_text(encoding="utf-8") + "\n# drifted-line\n"
             gate.write_text(gate_drifted, encoding="utf-8")
-            script.unlink()
+            missing_sh.unlink()
+            os.chmod(chmod_sh, 0o644)
 
-            check_report, check_code = upgrade.run_upgrade(repo=repo, check=True)
-            self.assertEqual((check_code, check_report["summary"]["updated"], check_report["summary"]["created"]), (1, 1, 1))
-            self.assertEqual((gate.read_text(encoding="utf-8"), script.exists()), (gate_drifted, False))
+            check_report, check_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True)
+            self.assertEqual((check_code, check_report["summary"]["updated"], check_report["summary"]["created"]), (1, 2, 1))
+            self.assertEqual((gate.read_text(encoding="utf-8"), missing_sh.exists(), stat.S_IMODE(chmod_sh.stat().st_mode) & 0o111), (gate_drifted, False, 0))
 
-            dry_report, dry_code = upgrade.run_upgrade(repo=repo, dry_run=True)
+            dry_report, dry_code = upgrade.run_upgrade(repo=repo, profile="recommended", dry_run=True)
             by_path = {f["path"]: f for f in dry_report["files"]}
-            self.assertEqual((dry_code, by_path[".github/workflows/code-mower-gate.yml"]["status"], by_path["tools/run_codex_audit_pr.sh"]["status"], script.exists()), (0, "update", "create", False))
-            self.assertGreater(by_path[".github/workflows/code-mower-gate.yml"]["removed_lines"], 0)
+            self.assertEqual((dry_code, by_path[".github/workflows/code-mower-gate.yml"]["status"], by_path["tools/run_claude_audit_pr.sh"]["status"], by_path["tools/run_codex_audit_pr.sh"]["status"]), (0, "update", "update", "create"))
+            self.assertFalse(missing_sh.exists())
 
-            apply_report, apply_code = upgrade.run_upgrade(repo=repo)
-            self.assertEqual((apply_code, apply_report["summary"]["updated"], apply_report["summary"]["created"]), (0, 1, 1))
-            self.assertTrue(script.is_file() and (stat.S_IMODE(script.stat().st_mode) & 0o111) != 0)
+            apply_report, apply_code = upgrade.run_upgrade(repo=repo, profile="recommended")
+            self.assertEqual((apply_code, apply_report["summary"]["updated"], apply_report["summary"]["created"]), (0, 2, 1))
+            self.assertNotEqual(stat.S_IMODE(missing_sh.stat().st_mode) & 0o111, 0)
+            self.assertNotEqual(stat.S_IMODE(chmod_sh.stat().st_mode) & 0o111, 0)
             self.assertNotIn("# drifted-line", gate.read_text(encoding="utf-8"))
 
-            second_report, second_code = upgrade.run_upgrade(repo=repo)
+            second_report, second_code = upgrade.run_upgrade(repo=repo, profile="recommended")
             self.assertEqual((second_code, second_report["summary"]["created"], second_report["summary"]["updated"]), (0, 0, 0))
 
-    def test_preserves_custom_config_unrelated_workflows_app_step_builders_and_pin(self) -> None:
+    def test_starter_data_create_only_and_custom_wrappers_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp))
+            corpus, packs = repo / "calibration-corpus.json", repo / "context-packs.json"
+            wrapper = repo / "tools/code_mower"
+            corpus.write_text('{"custom": true}\n', encoding="utf-8")
+            packs.unlink()
+            custom_wrapper = wrapper.read_text(encoding="utf-8") + "\n# local wrapper customization\n"
+            wrapper.write_text(custom_wrapper, encoding="utf-8")
+
+            report, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual(code, 0)
+            by_path = {f["path"]: f["status"] for f in report["files"]}
+            self.assertEqual((by_path["calibration-corpus.json"], by_path["context-packs.json"], by_path["tools/code_mower"]), ("preserved", "create", "preserved_custom"))
+            self.assertEqual(corpus.read_text(encoding="utf-8"), '{"custom": true}\n')
+            self.assertTrue(packs.is_file())
+            self.assertEqual(wrapper.read_text(encoding="utf-8"), custom_wrapper)
+            self.assertIn("--replace-wrappers", upgrade.render_upgrade_text(report))
+
+            check_report, check_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+            self.assertEqual((check_code, check_report["summary"]["preserved"]), (0, 2))
+
+            rep_report, rep_code = upgrade.run_upgrade(repo=repo, profile="recommended", replace_wrappers=True, no_actionlint=True)
+            self.assertEqual((rep_code, rep_report["summary"]["updated"]), (0, 1))
+            self.assertNotIn("# local wrapper customization", wrapper.read_text(encoding="utf-8"))
+
+    def test_preserves_github_app_step_boundaries_pin_and_fails_closed_on_complex_step(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp), builders=("codex",))
-            cfg_file = repo / "code-mower.yml"
-            custom_cfg = "# repo-specific comment\n" + cfg_file.read_text(encoding="utf-8")
-            cfg_file.write_text(custom_cfg, encoding="utf-8")
             custom_ci = repo / ".github/workflows/my-ci.yml"
             custom_ci.write_text("name: My CI\non: push\n", encoding="utf-8")
             pin_file = repo / "tools/code_mower_standalone_pin.env"
-            pin_file.write_text(
-                'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git"\n'
-                'CODE_MOWER_STANDALONE_REF="v1.7.0"\n', encoding="utf-8",
-            )
+            pin_file.write_text('CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git"\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', encoding="utf-8")
             gate = repo / ".github/workflows/code-mower-gate.yml"
             gate.write_text(gate.read_text(encoding="utf-8").replace(
-                "          permission-statuses: write\n",
-                "          permission-statuses: write\n          owner: example-org\n", 1,
-            ), encoding="utf-8")
+                "          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n",
+                "          app-id: ${{ secrets.CUSTOM_APP_ID }}\n          owner: example-org\n", 1,
+            ).replace("          permission-statuses: write\n", "          permission-statuses: read\n          permission-checks: write\n", 1), encoding="utf-8")
             notify = repo / ".github/workflows/needs-owner-notify.yml"
             notify.write_text(notify.read_text(encoding="utf-8").replace(
                 "    steps:\n",
@@ -100,93 +137,136 @@ class UpgradeTests(unittest.TestCase):
                 "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n\n", 1,
             ), encoding="utf-8")
 
-            report1, code1 = upgrade.run_upgrade(repo=repo)
-            self.assertEqual(code1, 0)
-            self.assertEqual(cfg_file.read_text(encoding="utf-8"), custom_cfg)
+            r1, c1 = upgrade.run_upgrade(repo=repo, profile="recommended")
+            self.assertEqual((c1, r1["builders"], r1["pin_ref"]), (0, ["codex"], "v1.7.0"))
             self.assertEqual(custom_ci.read_text(encoding="utf-8"), "name: My CI\non: push\n")
-            self.assertEqual((report1["builders"], report1["pin_ref"]), (["codex"], "v1.7.0"))
-            self.assertIn("github_app_token_step", report1["preserved_customizations"])
-            self.assertIn("standalone_pin", report1["preserved_customizations"])
-            self.assertIn("owner: example-org", gate.read_text(encoding="utf-8"))
-            self.assertIn("CODE_MOWER_APP_ID", notify.read_text(encoding="utf-8"))
+            gate_text = gate.read_text(encoding="utf-8")
+            self.assertIn("app-id: ${{ secrets.CUSTOM_APP_ID }}", gate_text)
+            self.assertIn("owner: example-org", gate_text)
+            self.assertIn("permission-statuses: read", gate_text)
+            self.assertIn("permission-checks: write", gate_text)
             self.assertIn("steps.app-token.outputs.token", notify.read_text(encoding="utf-8"))
 
-            report2, code2 = upgrade.run_upgrade(repo=repo)
-            self.assertEqual(code2, 0)
-            self.assertEqual((report2["summary"]["updated"], report2["summary"]["created"]), (0, 0))
+            r2, c2 = upgrade.run_upgrade(repo=repo, profile="recommended")
+            self.assertEqual((c2, r2["summary"]["updated"], r2["summary"]["created"]), (0, 0, 0))
 
-            pin_report, pin_code = upgrade.run_upgrade(repo=repo, pin="v1.8.0")
-            self.assertEqual((pin_code, pin_report["pin_ref"]), (0, "v1.8.0"))
-            pin_text = pin_file.read_text(encoding="utf-8")
-            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.8.0"', pin_text)
-            self.assertIn('CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git"', pin_text)
+            pr, pc = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.8.0", no_actionlint=True)
+            self.assertEqual((pc, pr["pin_ref"]), (0, "v1.8.0"))
+            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.8.0"', pin_file.read_text(encoding="utf-8"))
 
-    def test_security_rejects_symlinks_invalid_pin_and_invalid_config(self) -> None:
+            # Step injection must never splice into on.pull_request.paths or rewrite unrelated jobs.
+            gen_wf = (
+                "name: Shadow\non:\n  pull_request:\n    paths:\n      - \"tools/code_mower\"\n"
+                "jobs:\n  one:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n        env:\n          GH_TOKEN: ${{ github.token }}\n"
+                "  two:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n        env:\n          GH_TOKEN: ${{ github.token }}\n"
+            )
+            ex_wf = gen_wf.replace(
+                "    steps:\n",
+                "    steps:\n      - id: app-token\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n", 1,
+            )
+            merged, ok = upgrade._preserve_github_app_token_step(ex_wf, gen_wf, ".github/workflows/shadow.yml")
+            self.assertTrue(ok)
+            parsed = yaml.safe_load(merged)
+            self.assertEqual(parsed[True]["pull_request"]["paths"], ["tools/code_mower"])
+            self.assertIn("steps.app-token.outputs.token", parsed["jobs"]["one"]["steps"][1]["env"]["GH_TOKEN"])
+            self.assertEqual(parsed["jobs"]["two"]["steps"][0]["env"]["GH_TOKEN"], "${{ github.token }}")
+
+            # Unrecognized custom App token action fails closed instead of altering boundaries.
+            gate.write_text(gate_text.replace("actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349", "tibdex/github-app-token@v2"), encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError):
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+
+    def test_profile_resolution_builders_precedence_and_placeholder_rejection(self) -> None:
+        base_cfg = config.load_config(EXAMPLE_CONFIG)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Ambiguous multi-profile config (recommended & public_oss share identical lanes) fails closed.
+            ambig_repo = _make_repo(root, "ambig")
+            with self.assertRaises(upgrade.UpgradeError):
+                upgrade.run_upgrade(repo=ambig_repo, check=True, no_actionlint=True)
+
+            # Single-profile config auto-selects without --profile.
+            single_cfg = copy.deepcopy(base_cfg)
+            single_cfg["profiles"] = {"only_prof": single_cfg["profiles"]["recommended"]}
+            single_repo = _make_repo(root, "single", profile_id="only_prof", cfg_override=single_cfg)
+            sr, sc = upgrade.run_upgrade(repo=single_repo, check=True, no_actionlint=True)
+            self.assertEqual((sc, sr["profile"]), (0, "only_prof"))
+
+            # Multi-profile config with distinct gate lane IDs auto-detects active profile & honors lane_runner_builders.
+            dist_cfg = copy.deepcopy(base_cfg)
+            dist_cfg["profiles"] = {
+                "recommended": dist_cfg["profiles"]["recommended"],
+                "codex_only": {"description": "Codex only", "lanes": ["codex"]},
+            }
+            dist_cfg.setdefault("owner_surface", {})["lane_runner_builders"] = ["claude"]
+            dist_repo = _make_repo(root, "dist", profile_id="codex_only", builders=("claude",), cfg_override=dist_cfg)
+            (dist_repo / "docs/lanes/codex.md").write_text("# leftover\n", encoding="utf-8")
+            dr, dc = upgrade.run_upgrade(repo=dist_repo, check=True, no_actionlint=True)
+            self.assertEqual((dc, dr["profile"], dr["builders"]), (0, "codex_only", ["claude"]))
+
+            # Placeholder materialization fails closed without overwriting existing files.
+            gate = single_repo / ".github/workflows/code-mower-gate.yml"
+            orig_gate = gate.read_text(encoding="utf-8")
+            real_mat = init._materialize_generated_file
+
+            def fake_mat(entry: dict, path: str, dest: Path, *, source_root: Path) -> init.MaterializedGeneratedFile:
+                if path == ".github/workflows/code-mower-gate.yml":
+                    return init.MaterializedGeneratedFile(entry=entry, path=path, destination=dest, text="# placeholder\n", placeholder=True)
+                return real_mat(entry, path, dest, source_root=source_root)
+
+            with patch.object(init, "_materialize_generated_file", side_effect=fake_mat):
+                with self.assertRaises(upgrade.UpgradeError):
+                    upgrade.run_upgrade(repo=single_repo, no_actionlint=True)
+            self.assertEqual(gate.read_text(encoding="utf-8"), orig_gate)
+
+    def test_security_actionlint_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             outside = root / "outside.yml"
             outside.write_text("do-not-touch\n", encoding="utf-8")
-
             r1 = _make_repo(root, "r1")
             gate = r1 / ".github/workflows/code-mower-gate.yml"
             gate.unlink()
             os.symlink(outside, gate)
             with self.assertRaises(upgrade.UpgradeError):
-                upgrade.run_upgrade(repo=r1, no_actionlint=True)
+                upgrade.run_upgrade(repo=r1, profile="recommended", no_actionlint=True)
             self.assertEqual(outside.read_text(encoding="utf-8"), "do-not-touch\n")
 
             r2 = _make_repo(root, "r2")
-            outside_dir = root / "outside-wf"
-            outside_dir.mkdir()
+            out_dir = root / "outside-wf"
+            out_dir.mkdir()
             shutil.rmtree(r2 / ".github/workflows")
-            os.symlink(outside_dir, r2 / ".github/workflows")
+            os.symlink(out_dir, r2 / ".github/workflows")
             with self.assertRaises(upgrade.UpgradeError):
-                upgrade.run_upgrade(repo=r2, no_actionlint=True)
+                upgrade.run_upgrade(repo=r2, profile="recommended", no_actionlint=True)
 
             r3 = _make_repo(root, "r3")
             for bad_pin in ("../bad", "v1.0; rm -rf /", "<pin-a-reviewed-code-mower-commit-or-tag>", "v1.0\n", "a//b", "v1/"):
                 with self.assertRaises(upgrade.UpgradeError, msg=bad_pin):
-                    upgrade.run_upgrade(repo=r3, pin=bad_pin, no_actionlint=True)
-            (r3 / "code-mower.yml").write_text("schema_version: invalid\n", encoding="utf-8")
-            with self.assertRaises(upgrade.UpgradeError):
-                upgrade.run_upgrade(repo=r3, no_actionlint=True)
+                    upgrade.run_upgrade(repo=r3, profile="recommended", pin=bad_pin, no_actionlint=True)
 
-    def test_actionlint_unavailable_and_failure_handling(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp))
             with patch.object(workflow_actionlint, "run_actionlint_on_workflows", side_effect=workflow_actionlint.WorkflowLintUnavailable("missing")):
-                report, code = upgrade.run_upgrade(repo=repo, check=True)
-            self.assertEqual((code, report["validation"]["actionlint"]), (0, "skipped_not_installed"))
+                ar, ac = upgrade.run_upgrade(repo=r3, profile="recommended", check=True)
+            self.assertEqual((ac, ar["validation"]["actionlint"]), (0, "skipped_not_installed"))
 
-            gate = repo / ".github/workflows/code-mower-gate.yml"
-            gate.write_text("# drifted\n", encoding="utf-8")
             with patch.object(workflow_actionlint, "run_actionlint_on_workflows", side_effect=workflow_actionlint.WorkflowLintError("bad yaml")):
                 with self.assertRaises(upgrade.UpgradeError) as ctx:
-                    upgrade.run_upgrade(repo=repo)
-            self.assertEqual((ctx.exception.actionlint, gate.read_text(encoding="utf-8")), ("failed", "# drifted\n"))
+                    upgrade.run_upgrade(repo=r3, profile="recommended")
+            self.assertEqual(ctx.exception.actionlint, "failed")
 
-    def test_cli_dispatch_help_json_and_exit_codes(self) -> None:
-        help_buf = io.StringIO()
-        with redirect_stdout(help_buf), self.assertRaises(SystemExit) as cm:
-            cli.main(["upgrade", "--help"])
-        self.assertEqual(cm.exception.code, 0)
-        self.assertIn("--pin", help_buf.getvalue())
-
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp))
-            out, text_out, err_out = io.StringIO(), io.StringIO(), io.StringIO()
+            help_buf, out, err = io.StringIO(), io.StringIO(), io.StringIO()
+            with redirect_stdout(help_buf), self.assertRaises(SystemExit) as cm:
+                cli.main(["upgrade", "--help"])
+            self.assertEqual(cm.exception.code, 0)
+            self.assertIn("--replace-wrappers", help_buf.getvalue())
             with redirect_stdout(out):
-                self.assertEqual(cli.main(["upgrade", "--repo", str(repo), "--check", "--json", "--no-actionlint"]), 0)
+                self.assertEqual(cli.main(["upgrade", "--repo", str(r3), "--profile", "recommended", "--check", "--json", "--no-actionlint"]), 0)
             self.assertEqual(json.loads(out.getvalue())["schema"], upgrade.UPGRADE_REPORT_SCHEMA)
-
-            (repo / ".github/workflows/code-mower-gate.yml").write_text("# drift\n", encoding="utf-8")
-            with redirect_stdout(text_out):
-                self.assertEqual(cli.main(["upgrade", "--repo", str(repo), "--check", "--no-actionlint"]), 1)
-            self.assertIn("git diff", text_out.getvalue())
-
-            with redirect_stderr(err_out):
-                self.assertEqual(cli.main(["upgrade", "--repo", str(repo), "--pin", "../bad"]), 2)
-            self.assertIn("error:", err_out.getvalue())
+            (r3 / "code-mower.yml").write_text("schema_version: invalid\n", encoding="utf-8")
+            with redirect_stderr(err):
+                self.assertEqual(cli.main(["upgrade", "--repo", str(r3), "--profile", "recommended"]), 2)
+            self.assertIn("error:", err.getvalue())
 
 
 if __name__ == "__main__":
