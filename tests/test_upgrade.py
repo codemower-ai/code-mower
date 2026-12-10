@@ -806,23 +806,86 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn('CODE_MOWER_STANDALONE_REF="v1.9.0+build.2"', recovered_pin)
             self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"', recovered_pin)
 
-            # CODE_MOWER_STANDALONE_SOURCE_DIR from an existing workflow is still recovered even
-            # when `--pin` is explicitly supplied or the pin file already has a valid ref.
+            # Conflicting workflow vs pin-file settings (REPO_URL, REF, SOURCE_DIR) fail closed
+            # even when pin_file has concrete values or --pin is supplied.
             pin_file.write_text(
                 'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git"\n'
-                'CODE_MOWER_STANDALONE_REF="v1.7.0"\n',
+                'CODE_MOWER_STANDALONE_REF="v1.9.0+build.2"\n'
+                'CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"\n',
                 encoding="utf-8",
             )
-            pin_arg_r, pin_arg_c = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.9.1", no_actionlint=True)
-            self.assertEqual((pin_arg_c, pin_arg_r["pin_ref"]), (0, "v1.9.1"))
-            pin_after_arg = pin_file.read_text(encoding="utf-8")
-            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.9.1"', pin_after_arg)
-            self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"', pin_after_arg)
+            with self.assertRaises(upgrade.UpgradeError) as wf_pin_url_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.9.1", no_actionlint=True)
+            self.assertIn("CODE_MOWER_STANDALONE_REPO_URL", str(wf_pin_url_ctx.exception))
+
+            pin_file.write_text(
+                'CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/org/code-mower-mirror.git"\n'
+                'CODE_MOWER_STANDALONE_REF="v1.7.0"\n'
+                'CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as wf_pin_ref_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("CODE_MOWER_STANDALONE_REF", str(wf_pin_ref_ctx.exception))
+            with self.assertRaises(upgrade.UpgradeError) as wf_pin_ref_arg_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.9.1", no_actionlint=True)
+            self.assertIn("CODE_MOWER_STANDALONE_REF", str(wf_pin_ref_arg_ctx.exception))
+
+            pin_file.write_text(
+                'CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/org/code-mower-mirror.git"\n'
+                'CODE_MOWER_STANDALONE_REF="v1.9.0+build.2"\n'
+                'CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/other-src"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as wf_pin_src_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("CODE_MOWER_STANDALONE_SOURCE_DIR", str(wf_pin_src_ctx.exception))
+
+            # A workflow-local CODE_MOWER_STANDALONE_SOURCE_DIR is NOT silently promoted to the
+            # repo-wide pin file when the pin file already exists without it.
+            pin_file.write_text(
+                'CODE_MOWER_STANDALONE_REPO_URL="ssh://git@github.com/org/code-mower-mirror.git"\n'
+                'CODE_MOWER_STANDALONE_REF="v1.9.0+build.2"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as promo_pin_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("cannot be promoted", str(promo_pin_ctx.exception))
+
+            # Nor is CODE_MOWER_STANDALONE_SOURCE_DIR promoted when only a subset of workflows sets it.
+            pin_file.unlink()
+            conflict_wf = repo / ".github/workflows/standalone-shadow-b.yml"
+            conflict_wf.write_text(
+                "name: Shadow B\n"
+                "on: workflow_dispatch\n"
+                "env:\n"
+                '  CODE_MOWER_STANDALONE_REF: "v1.9.0+build.2"\n'
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(upgrade.UpgradeError) as promo_sub_ctx:
+                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertIn("cannot be promoted", str(promo_sub_ctx.exception))
 
             # Conflicting concrete CODE_MOWER_STANDALONE_REF or CODE_MOWER_STANDALONE_REPO_URL values
             # across workflows fail closed.
-            pin_file.unlink()
-            conflict_wf = repo / ".github/workflows/standalone-shadow-b.yml"
+            shadow_wf.write_text(
+                "name: Shadow\n"
+                "on: workflow_dispatch\n"
+                "env:\n"
+                '  CODE_MOWER_STANDALONE_REPO_URL: "ssh://git@github.com/org/code-mower-mirror.git"\n'
+                '  CODE_MOWER_STANDALONE_REF: "v1.9.0+build.2"\n'
+                "jobs:\n"
+                "  run:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n",
+                encoding="utf-8",
+            )
             conflict_wf.write_text(
                 "name: Shadow B\n"
                 "on: workflow_dispatch\n"

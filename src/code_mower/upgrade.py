@@ -509,61 +509,85 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
     existing_url, existing_ref, extra_settings = None, None, []
     pin_rel = cm_migration.STANDALONE_PIN_RELATIVE_PATH
     pin_path = _validate_managed_path(repo_root, pin_rel)
-    if pin_path.is_file():
+    pin_exists = pin_path.is_file()
+    if pin_exists:
         pin_text = _read_utf8(pin_path, pin_rel)
         existing_url = _parse_standalone_repo_url(pin_text)
         extra_settings = _parse_standalone_extra_settings(pin_text)
         existing_ref = _parse_standalone_pin_ref_strict(pin_text)
+    existing_src = dict(extra_settings).get("CODE_MOWER_STANDALONE_SOURCE_DIR")
     has_extra = bool(existing_url or extra_settings)
     recovered_url: str | None = None
     recovered_ref: str | None = None
     recovered_src: str | None = None
+    standalone_wfs: set[str] = set()
+    src_wfs: set[str] = set()
     wf_dir = repo_root / ".github" / "workflows"
     if not (repo_root / ".github").is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
-        extra_keys = {k for k, _ in extra_settings}
         for wf in sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"}):
             if wf.is_symlink() or not wf.is_file():
                 continue
             wf_text = _read_utf8(wf, wf.name)
-            if existing_url is None:
-                for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY):
-                    if cand_url != STANDALONE_REPO_URL_PLACEHOLDER and not cm_migration._is_standalone_pin_placeholder(cand_url):
-                        validated_url = _validate_standalone_repo_url(cand_url)
-                        if recovered_url is not None and recovered_url != validated_url:
-                            raise UpgradeError(
-                                f"conflicting {STANDALONE_REPO_URL_KEY} values across workflows; set it explicitly in {pin_rel}",
-                                config_valid=True,
-                            )
-                        recovered_url = validated_url
-            if "CODE_MOWER_STANDALONE_SOURCE_DIR" not in extra_keys:
-                for src_dir in _extract_workflow_env_scalars(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR"):
-                    if not cm_migration._is_standalone_pin_placeholder(src_dir):
-                        if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in src_dir):
-                            raise UpgradeError(f"unsupported or invalid CODE_MOWER_STANDALONE_SOURCE_DIR value in {wf.name}", config_valid=True)
-                        if recovered_src is not None and recovered_src != src_dir:
-                            raise UpgradeError(
-                                "conflicting CODE_MOWER_STANDALONE_SOURCE_DIR values across workflows; set it explicitly in tools/code_mower_standalone_pin.env",
-                                config_valid=True,
-                            )
-                        recovered_src = src_dir
-            if pin_arg is None and not existing_ref:
-                cand_refs = [
-                    *_extract_workflow_env_scalars(wf_text, STANDALONE_REF_KEY),
-                    *_extract_workflow_shell_refs(wf_text),
-                ]
-                for cand_ref in cand_refs:
-                    if not cm_migration._is_standalone_pin_placeholder(cand_ref):
-                        validated_ref = _validate_pin_ref(cand_ref)
-                        if recovered_ref is not None and recovered_ref != validated_ref:
-                            raise UpgradeError(
-                                f"conflicting {STANDALONE_REF_KEY} values across workflows ({recovered_ref!r} vs {validated_ref!r}); pass --pin <ref>",
-                                config_valid=True,
-                            )
-                        recovered_ref = validated_ref
+            for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY):
+                if cand_url != STANDALONE_REPO_URL_PLACEHOLDER and not cm_migration._is_standalone_pin_placeholder(cand_url):
+                    validated_url = _validate_standalone_repo_url(cand_url)
+                    standalone_wfs.add(wf.name)
+                    if existing_url is not None and validated_url != existing_url:
+                        raise UpgradeError(
+                            f"conflicting {STANDALONE_REPO_URL_KEY} between {wf.name} and {pin_rel}; reconcile manually",
+                            config_valid=True,
+                        )
+                    if recovered_url is not None and recovered_url != validated_url:
+                        raise UpgradeError(
+                            f"conflicting {STANDALONE_REPO_URL_KEY} values across workflows; set it explicitly in {pin_rel}",
+                            config_valid=True,
+                        )
+                    recovered_url = validated_url
+            for src_dir in _extract_workflow_env_scalars(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR"):
+                if not cm_migration._is_standalone_pin_placeholder(src_dir):
+                    if any(ord(c) < 32 or ord(c) == 127 or c in STANDALONE_UNSAFE_VAL_CHARS for c in src_dir):
+                        raise UpgradeError(f"unsupported or invalid CODE_MOWER_STANDALONE_SOURCE_DIR value in {wf.name}", config_valid=True)
+                    standalone_wfs.add(wf.name)
+                    src_wfs.add(wf.name)
+                    if existing_src is not None and src_dir != existing_src:
+                        raise UpgradeError(
+                            f"conflicting CODE_MOWER_STANDALONE_SOURCE_DIR between {wf.name} and {pin_rel}; reconcile manually",
+                            config_valid=True,
+                        )
+                    if recovered_src is not None and recovered_src != src_dir:
+                        raise UpgradeError(
+                            "conflicting CODE_MOWER_STANDALONE_SOURCE_DIR values across workflows; set it explicitly in tools/code_mower_standalone_pin.env",
+                            config_valid=True,
+                        )
+                    recovered_src = src_dir
+            cand_refs = [
+                *_extract_workflow_env_scalars(wf_text, STANDALONE_REF_KEY),
+                *_extract_workflow_shell_refs(wf_text),
+            ]
+            for cand_ref in cand_refs:
+                if not cm_migration._is_standalone_pin_placeholder(cand_ref):
+                    validated_ref = _validate_pin_ref(cand_ref)
+                    standalone_wfs.add(wf.name)
+                    if existing_ref is not None and validated_ref != existing_ref:
+                        raise UpgradeError(
+                            f"conflicting {STANDALONE_REF_KEY} between {wf.name} ({validated_ref!r}) and {pin_rel} ({existing_ref!r}); reconcile manually",
+                            config_valid=True,
+                        )
+                    if pin_arg is None and recovered_ref is not None and recovered_ref != validated_ref:
+                        raise UpgradeError(
+                            f"conflicting {STANDALONE_REF_KEY} values across workflows ({recovered_ref!r} vs {validated_ref!r}); pass --pin <ref>",
+                            config_valid=True,
+                        )
+                    recovered_ref = validated_ref
         if existing_url is None and recovered_url is not None:
             existing_url = recovered_url
             has_extra = True
-        if recovered_src is not None:
+        if recovered_src is not None and existing_src is None:
+            if pin_exists or src_wfs != standalone_wfs:
+                raise UpgradeError(
+                    f"workflow-local CODE_MOWER_STANDALONE_SOURCE_DIR in {', '.join(sorted(src_wfs))} cannot be promoted to repo-wide {pin_rel}; move it into {pin_rel} or remove the workflow override",
+                    config_valid=True,
+                )
             extra_settings.append(("CODE_MOWER_STANDALONE_SOURCE_DIR", recovered_src))
             has_extra = True
     if pin_arg is not None:
