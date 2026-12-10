@@ -12,9 +12,11 @@ AGENT_RULES_POINTER = "See .code-mower/AGENT_RULES.md for Code Mower provenance,
 REUSABLE_GATE_WORKFLOW = "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml"
 MIN_PR_LINES, MAX_PR_LINES, DEFAULT_MAX_PR_LINES = 100, 5000, 600
 DEFAULT_LANE_PROFILE = "recommended"
+DEFAULT_AUTHOR_ENV_VARS: tuple[str, ...] = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS")
 
 _BUILDER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 _LANE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SEMVER_TAG_RE = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 
@@ -39,6 +41,18 @@ def _validate_lane_profile(lane_profile: str) -> str:
     if not isinstance(lane_profile, str) or _has_control_chars(lane_profile) or _LANE_PROFILE_RE.fullmatch(lane_profile) is None:
         raise ValueError("lane_profile must be a safe ASCII identifier (letters, digits, '-' or '_')")
     return lane_profile
+
+
+def _validate_author_env_vars(author_env_vars: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(author_env_vars, (str, bytes, bytearray)) or not isinstance(author_env_vars, Sequence):
+        raise ValueError("author_env_vars must be a sequence of uppercase environment variable names")
+    out: list[str] = []
+    for raw in author_env_vars:
+        if not isinstance(raw, str) or _has_control_chars(raw) or _ENV_VAR_RE.fullmatch(raw) is None:
+            raise ValueError(f"invalid author env variable name {raw!r}; expected uppercase ASCII identifier")
+        if raw not in out:
+            out.append(raw)
+    return tuple(out)
 
 
 def _validate_builders(builders: Sequence[str]) -> tuple[str, ...]:
@@ -107,7 +121,7 @@ Single canonical ruleset managed by Code Mower. Point `AGENTS.md` / `CLAUDE.md` 
 - Do not hand-roll complex parsers; prefer standard library modules or existing repository helpers.
 
 ## Repository-Level Workflow Upgrades
-- Run `code-mower upgrade` once at the repository level; never open duplicate per-agent PRs for workflow or rules upgrades.
+- Follow `docs/upgrade-existing-repo.md` (and inspect drift with `code-mower migration setup-drift`) in a single repository-level upgrade PR; never open duplicate per-agent PRs for workflow or rules upgrades.
 - Review staged workflow diffs and validate regenerated workflows with `actionlint` before merging.
 """
 
@@ -118,15 +132,24 @@ def render_thin_gate_caller_workflow(
     use_github_app_token: bool = False,
     policy_profile: str = DEFAULT_POLICY_PROFILE,
     lane_profile: str = DEFAULT_LANE_PROFILE,
+    author_env_vars: Sequence[str] = DEFAULT_AUTHOR_ENV_VARS,
 ) -> str:
     """Render a compact caller `.github/workflows/code-mower-gate.yml` delegating to `workflow_call`."""
     pinned_ref = validate_reusable_ref(reusable_ref)
     profile_name = _validate_policy_profile(policy_profile)
     selected_lane_profile = _validate_lane_profile(lane_profile)
+    env_vars = _validate_author_env_vars(author_env_vars)
     if type(use_github_app_token) is not bool:
         raise ValueError("use_github_app_token must be a boolean")
-    secrets_block = (
-        "    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+    if env_vars:
+        pairs = ",".join(f'"{name}":{{{idx}}}' for idx, name in enumerate(env_vars))
+        args = ", ".join(f"toJSON(vars.{name} || '')" for name in env_vars)
+        authors_expr = f"${{{{ format('{{{{{pairs}}}}}', {args}) }}}}"
+    else:
+        authors_expr = '"{}"'
+    app_secrets = (
+        "      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n"
+        "      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
         if use_github_app_token
         else ""
     )
@@ -149,8 +172,9 @@ def render_thin_gate_caller_workflow(
         f"      lane_profile: \"{selected_lane_profile}\"\n"
         f"      policy_profile: \"{profile_name}\"\n"
         f"      use_github_app_token: {'true' if use_github_app_token else 'false'}\n"
-        "      claude_audit_bot_authors: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}\n"
-        "      codex_audit_bot_authors: ${{ vars.CODEX_BOT_AUTHORS || '' }}\n"
-        "      audit_bot_authors_json: ${{ vars.CODE_MOWER_AUDIT_BOT_AUTHORS_JSON || '' }}\n"
-        f"{secrets_block}"
+        f"      audit_bot_authors_json: {authors_expr}\n"
+        "    secrets:\n"
+        "      CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n"
+        "      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n"
+        f"{app_secrets}"
     )

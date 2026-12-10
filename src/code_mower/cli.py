@@ -521,7 +521,7 @@ def _init_main(argv: list[str]) -> int:
         return code_mower_work_orders.project_context_main(["init", *argv[1:]])
     options_with_values = {
         "--profile", "--output-dir", "--with", "--builders", "--repo", "--add-repo",
-        "--actionlint-bin",
+        "--actionlint-bin", "--reusable-gate-ref",
     }
     if (
         argv[:1] == ["auth"]

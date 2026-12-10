@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 import shutil
 import subprocess
@@ -10,7 +13,7 @@ from pathlib import Path
 
 import yaml
 
-from code_mower import agent_rules, init as code_mower_init
+from code_mower import agent_rules, cli as code_mower_cli, init as code_mower_init
 from code_mower.config import ConfigError, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,9 +32,10 @@ class AgentRulesTests(unittest.TestCase):
         self.assertEqual(first, agent_rules.render_agent_rules_markdown())
         for expected in (
             "CODE_MOWER_BUILDER:<vendor>", "code-mower preflight --builder <vendor>", "<= 600",
-            "Do not hand-roll complex parsers", "focused local tests", "code-mower upgrade", "Never self-audit", "`team`",
+            "Do not hand-roll complex parsers", "focused local tests", "docs/upgrade-existing-repo.md", "setup-drift", "Never self-audit", "`team`",
         ):
             self.assertIn(expected, first)
+        self.assertNotIn("code-mower upgrade", first)
 
         custom = agent_rules.render_agent_rules_markdown(max_pr_lines=450, builders=("Codex", "claude", "codex"), policy_profile="regulated")
         for expected in ("<= 450", "`regulated`", "Configured builders:** `codex`, `claude`", "CODE_MOWER_BUILDER:<vendor>", "code-mower preflight --builder <vendor>"):
@@ -58,22 +62,33 @@ class AgentRulesTests(unittest.TestCase):
                 self.assertIn(f'runtime_ref: "{ref}"', rendered)
                 self.assertIn("head_sha: ${{ github.event.pull_request.head.sha || github.event.inputs.head_sha || '' }}", rendered)
                 self.assertIn('lane_profile: "recommended"', rendered)
-                self.assertIn("claude_audit_bot_authors: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}", rendered)
-                self.assertIn("codex_audit_bot_authors: ${{ vars.CODEX_BOT_AUTHORS || '' }}", rendered)
+                self.assertIn("toJSON(vars.CLAUDE_AUDIT_BOT_AUTHORS || '')", rendered)
+                self.assertIn("toJSON(vars.CODEX_BOT_AUTHORS || '')", rendered)
                 self.assertIn("use_github_app_token: false", rendered)
-                self.assertNotIn("secrets:", rendered)
+                self.assertIn("CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}", rendered)
+                self.assertIn("DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}", rendered)
+                self.assertNotIn("CODE_MOWER_APP_ID:", rendered)
+                self.assertNotIn("secrets: inherit", rendered)
                 self.assertLessEqual(len(rendered.splitlines()), 42)
 
         with_app = agent_rules.render_thin_gate_caller_workflow(
-            reusable_ref=VALID_SHA, use_github_app_token=True, policy_profile="solo", lane_profile="deep_review"
+            reusable_ref=VALID_SHA, use_github_app_token=True, policy_profile="solo", lane_profile="deep_review",
+            author_env_vars=("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS", "GITAR_BOT_AUTHORS"),
         )
         for expected in (
             'lane_profile: "deep_review"', 'policy_profile: "solo"', "use_github_app_token: true",
+            "toJSON(vars.GITAR_BOT_AUTHORS || '')",
             "CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}",
             "CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}",
+            "CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}",
+            "DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}",
         ):
             self.assertIn(expected, with_app)
         self.assertNotIn("secrets: inherit", with_app)
+
+        for bad_vars in ("CODEX_BOT_AUTHORS", ["bad-var"], ["lower_var"], ["CODEX\nEVIL"], [123]):
+            with self.subTest(author_env_vars=bad_vars), self.assertRaises(ValueError):
+                agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", author_env_vars=bad_vars)  # type: ignore[arg-type]
 
         for bad_ref in ("main", "master", "HEAD", "v1", "v1.8", "v01.0.0", "../bad", "v1.8.0\nrun: pwn", "v1.8.0 # c", "v1.8.0; echo hi", "v1.8.0\x00", "A" * 40, "a" * 39, "", None, 123):
             with self.subTest(bad_ref=bad_ref), self.assertRaises(ValueError):
@@ -97,8 +112,33 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual((out / agent_rules.AGENT_RULES_PATH).read_text(encoding="utf-8"), agent_rules.render_agent_rules_markdown())
             self.assertEqual(
                 (out / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"),
-                agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", use_github_app_token=True, lane_profile="deep_review"),
+                agent_rules.render_thin_gate_caller_workflow(
+                    reusable_ref="v1.8.0", use_github_app_token=True, lane_profile="deep_review",
+                    author_env_vars=("CODEX_BOT_AUTHORS", "CLAUDE_AUDIT_BOT_AUTHORS"),
+                ),
             )
+            # Dynamic lane author vars: a 3rd merge-authority lane's *_BOT_AUTHORS var is forwarded automatically
+            cfg_3lane = {**cfg, "lanes": {**cfg["lanes"], "greptile": {**cfg["lanes"]["greptile"], "merge_authority": True, "informational": False}}}
+            plan_3lane = code_mower_init.render_init_plan(
+                cfg_3lane, profile_id="deep_review", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0"
+            )
+            gate_3lane = next(e for e in plan_3lane.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn("toJSON(vars.GREPTILE_BOT_AUTHORS || '')", gate_3lane["rendered_text"])
+            # CLI regression: --reusable-gate-ref value must not be mistaken for a positional config path
+            (out / "code-mower.yml").write_text((ROOT / "code-mower.yml").read_text(encoding="utf-8"), encoding="utf-8")
+            prev_cwd, buf = Path.cwd(), io.StringIO()
+            try:
+                os.chdir(out)
+                with contextlib.redirect_stdout(buf):
+                    rc = code_mower_cli.main(["init", "--reusable-gate-ref", "v1.8.0", "--dry-run", "--json"])
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(rc, 0)
+            cli_plan = json.loads(buf.getvalue())
+            self.assertEqual(cli_plan["config_source"]["kind"], "explicit_repository_config")
+            gate_entries = [e for e in cli_plan["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml"]
+            self.assertEqual(gate_entries[0]["source"], "thin-reusable-gate-caller")
+            self.assertEqual(gate_entries[0]["reusable_ref"], "v1.8.0")
         no_rules = code_mower_init.render_init_plan(cfg, package_mode=True, repo_root=ROOT, include_agent_rules=False)
         self.assertNotIn(agent_rules.AGENT_RULES_PATH, {e["path"] for e in no_rules.data["generated_files"]})
         with self.assertRaises(ConfigError):
@@ -117,7 +157,7 @@ class AgentRulesTests(unittest.TestCase):
         self.assertEqual(wf_call["inputs"]["use_github_app_token"]["type"], "boolean")
         for key in ("claude_audit_bot_authors", "codex_audit_bot_authors", "audit_bot_authors_json"):
             self.assertEqual(wf_call["inputs"][key]["type"], "string")
-        for sec in ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "CODE_MOWER_GATE_AUTOMERGE_TOKEN"):
+        for sec in ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "CODE_MOWER_GATE_AUTOMERGE_TOKEN", "DISPATCH_TOKEN"):
             self.assertIn(sec, wf_call["secrets"])
 
         validate_step = parsed["jobs"]["gate"]["steps"][0]["run"]

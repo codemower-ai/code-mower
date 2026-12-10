@@ -57,6 +57,9 @@ on:
       CODE_MOWER_GATE_AUTOMERGE_TOKEN:
         description: "Optional token for head-pinned auto-merge queue/revocation"
         required: false
+      DISPATCH_TOKEN:
+        description: "Optional fallback human automation token for auto-merge"
+        required: false
 permissions:
   actions: read
   contents: read
@@ -120,7 +123,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/runtime/src
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
-          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || '' }}
+          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
           INPUT_HEAD_SHA: ${{ inputs.head_sha }}
           INPUT_LANE_PROFILE: ${{ inputs.lane_profile }}
