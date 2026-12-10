@@ -45,6 +45,7 @@ VALID_PERMISSION_SCALARS = frozenset({"read-all", "write-all"})
 PERMISSION_SCOPE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 PERMISSIONS_KEY_RE = re.compile(r"""^(?:permissions|"permissions"|'permissions')\s*:(.*)$""")
 TOKEN_BIND_RE = re.compile(r"(?m)^\s+(GH_TOKEN|GITHUB_TOKEN):\s*([^\n#]+)")
+TOKEN_BIND_SUB_RE = re.compile(r"(?m)^(\s+(?:GH_TOKEN|GITHUB_TOKEN):)\s*([^\n#]*?)(?=[ \t]*(?:#|$))")
 GITHUB_TOKEN_ONLY_RE = re.compile(r"""^\s*(?:'\s*\$\{\{\s*github\.token\s*\}\}\s*'|"\s*\$\{\{\s*github\.token\s*\}\}\s*"|\$\{\{\s*github\.token\s*\}\})\s*$""")
 GITHUB_TOKEN_BIND_SUB_RE = re.compile(r"""(?m)^(\s+(?:GH_TOKEN|GITHUB_TOKEN):)\s*(?:'\s*\$\{\{\s*github\.token\s*\}\}\s*'|"\s*\$\{\{\s*github\.token\s*\}\}\s*"|\$\{\{\s*github\.token\s*\}\})""")
 MAC_RUNNER_ALLOWED_CASE_RE = re.compile(r"""(?m)^\s*case\s+["']?\$\{?LANE\}?["']?\s+in\s+([^)\n]+)\)""")
@@ -423,14 +424,10 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
         extra_settings = _parse_standalone_extra_settings(pin_text)
         existing_ref = _parse_standalone_pin_ref_strict(pin_text)
     has_extra = bool(existing_url or extra_settings)
-    if pin_arg is not None:
-        return _validate_pin_ref(pin_arg), existing_url, extra_settings, has_extra
-    if existing_ref:
-        return existing_ref, existing_url, extra_settings, True
+    recovered_ref: str | None = None
     wf_dir = repo_root / ".github" / "workflows"
     if not (repo_root / ".github").is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
         extra_keys = {k for k, _ in extra_settings}
-        recovered_ref: str | None = None
         for wf in sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"}):
             if wf.is_symlink() or not wf.is_file():
                 continue
@@ -443,12 +440,16 @@ def _detect_standalone_pin(repo_root: Path, pin_arg: str | None) -> tuple[str | 
                     extra_settings.append(("CODE_MOWER_STANDALONE_SOURCE_DIR", src_dir))
                     extra_keys.add("CODE_MOWER_STANDALONE_SOURCE_DIR")
                     has_extra = True
-            if recovered_ref is None:
+            if pin_arg is None and not existing_ref and recovered_ref is None:
                 cand_ref = _extract_workflow_env_scalar(wf_text, STANDALONE_REF_KEY) or cm_migration._parse_standalone_pin_ref(wf_text)
                 if cand_ref and not cm_migration._is_standalone_pin_placeholder(cand_ref):
                     recovered_ref = _validate_pin_ref(cand_ref)
-        if recovered_ref is not None:
-            return recovered_ref, existing_url, extra_settings, True
+    if pin_arg is not None:
+        return _validate_pin_ref(pin_arg), existing_url, extra_settings, has_extra
+    if existing_ref:
+        return existing_ref, existing_url, extra_settings, True
+    if recovered_ref is not None:
+        return recovered_ref, existing_url, extra_settings, True
     return None, existing_url, extra_settings, has_extra
 
 
@@ -592,46 +593,51 @@ def _select_mixed_token_spans(
     """Return (per-step (start, end, expr) rewrites or None, default_app_expr)."""
     app_ref_re = re.compile(rf"steps\.{re.escape(app_id)}\.outputs\.token\b")
     default_expr = f"${{{{ steps.{app_id}.outputs.token || github.token }}}}"
-    ex_classified: list[tuple[str, str, bool, str]] = []
-    has_app, has_gh_only = False, False
+    ex_classified: list[tuple[str, str, str, str]] = []
+    has_app, has_gh_only, has_custom = False, False, False
     app_exprs: set[str] = set()
     for blk in ex_blks:
         matches = list(TOKEN_BIND_RE.finditer("\n".join(blk)))
         if not matches:
             continue
-        app_vals = [m.group(2).strip() for m in matches if app_ref_re.search(m.group(2))]
-        uses_app = bool(app_vals)
-        uses_gh_only = any(GITHUB_TOKEN_ONLY_RE.fullmatch(m.group(2).strip()) for m in matches)
-        if (uses_app and uses_gh_only) or len(set(app_vals)) > 1:
+        vals = [m.group(2).strip() for m in matches]
+        app_vals = [v for v in vals if app_ref_re.search(v)]
+        gh_vals = [v for v in vals if GITHUB_TOKEN_ONLY_RE.fullmatch(v)]
+        custom_vals = [v for v in vals if not app_ref_re.search(v) and not GITHUB_TOKEN_ONLY_RE.fullmatch(v)]
+        modes_present = bool(app_vals) + bool(gh_vals) + bool(custom_vals)
+        if modes_present > 1 or len(set(vals)) > 1:
             raise UpgradeError(f"cannot cleanly preserve mixed GH_TOKEN/GITHUB_TOKEN bindings in job {job_id!r} of {rel_path}; review manually", config_valid=True)
-        if uses_app or uses_gh_only:
-            has_app = has_app or uses_app
-            has_gh_only = has_gh_only or uses_gh_only
-            expr = app_vals[0] if uses_app else ""
-            if uses_app:
-                app_exprs.add(expr)
-            ex_classified.append((_step_id(blk), _step_name(blk), uses_app, expr))
-    if not (has_app and has_gh_only) and len(app_exprs) <= 1:
+        if app_vals:
+            has_app = True
+            app_exprs.add(app_vals[0])
+            ex_classified.append((_step_id(blk), _step_name(blk), "app", app_vals[0]))
+        elif gh_vals:
+            has_gh_only = True
+            ex_classified.append((_step_id(blk), _step_name(blk), "github", gh_vals[0]))
+        elif custom_vals:
+            has_custom = True
+            ex_classified.append((_step_id(blk), _step_name(blk), "custom", custom_vals[0]))
+    if not has_custom and not (has_app and has_gh_only) and len(app_exprs) <= 1:
         return None, (next(iter(app_exprs)) if app_exprs else default_expr)
 
-    ex_by_id: dict[str, tuple[int, bool, str]] = {}
-    ex_by_name: dict[str, tuple[int, str, bool, str]] = {}
+    ex_by_id: dict[str, tuple[int, str, str]] = {}
+    ex_by_name: dict[str, tuple[int, str, str, str]] = {}
     dup_names: set[str] = set()
-    ex_app_indices: set[int] = set()
-    for idx_ex, (sid, sname, uses_app, expr) in enumerate(ex_classified):
+    ex_must_match_indices: set[int] = set()
+    for idx_ex, (sid, sname, mode, expr) in enumerate(ex_classified):
         if not sid and not sname:
             raise UpgradeError(f"cannot unambiguously match mixed-token steps in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         if sid:
             if sid in ex_by_id:
                 raise UpgradeError(f"ambiguous duplicate step id {sid!r} in job {job_id!r} of {rel_path}; review manually", config_valid=True)
-            ex_by_id[sid] = (idx_ex, uses_app, expr)
+            ex_by_id[sid] = (idx_ex, mode, expr)
         if sname:
             if sname in ex_by_name:
                 dup_names.add(sname)
             else:
-                ex_by_name[sname] = (idx_ex, sid, uses_app, expr)
-        if uses_app:
-            ex_app_indices.add(idx_ex)
+                ex_by_name[sname] = (idx_ex, sid, mode, expr)
+        if mode in {"app", "custom"}:
+            ex_must_match_indices.add(idx_ex)
 
     rewrite_spans: list[tuple[int, int, str]] = []
     matched_ex_indices: set[int] = set()
@@ -653,17 +659,17 @@ def _select_mixed_token_spans(
                 raise UpgradeError(f"ambiguous duplicate step name {sname!r} in generated job {job_id!r} of {rel_path}; review manually", config_valid=True)
             seen_gen_names.add(sname)
         if sid and sid in ex_by_id:
-            idx_ex, use_app, expr = ex_by_id[sid]
+            idx_ex, mode, expr = ex_by_id[sid]
         elif sname and sname in ex_by_name and sname not in dup_names and (not sid or not ex_by_name[sname][1]):
-            idx_ex, _, use_app, expr = ex_by_name[sname]
+            idx_ex, _, mode, expr = ex_by_name[sname]
         else:
             raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         if idx_ex in matched_ex_indices:
             raise UpgradeError(f"ambiguous step match in job {job_id!r} of {rel_path}; review manually", config_valid=True)
         matched_ex_indices.add(idx_ex)
-        if use_app:
+        if mode in {"app", "custom"}:
             rewrite_spans.append((s, e, expr))
-    if not ex_app_indices.issubset(matched_ex_indices):
+    if not ex_must_match_indices.issubset(matched_ex_indices):
         raise UpgradeError(f"unmatched App-token step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
     return rewrite_spans, default_expr
 
@@ -676,7 +682,7 @@ def _preserve_existing_app_job_token_bindings(
     rel_path: str,
     job_id: str,
 ) -> list[tuple[int, int, list[str]]]:
-    """Preserve per-step github.token and explicit App-token expressions when both jobs mint an App token."""
+    """Preserve per-step github.token, custom secret, and explicit App-token expressions when both jobs mint an App token."""
     if not app_ids:
         return []
     app_pat = "|".join(re.escape(aid) for aid in app_ids)
@@ -686,14 +692,19 @@ def _preserve_existing_app_job_token_bindings(
         matches = list(TOKEN_BIND_RE.finditer("\n".join(blk)))
         if not matches:
             return "", ""
-        app_vals = [m.group(2).strip() for m in matches if app_ref_re.search(m.group(2))]
-        gh_vals = [m.group(2).strip() for m in matches if GITHUB_TOKEN_ONLY_RE.fullmatch(m.group(2).strip())]
-        if (app_vals and gh_vals) or len(set(app_vals)) > 1:
+        vals = [m.group(2).strip() for m in matches]
+        app_vals = [v for v in vals if app_ref_re.search(v)]
+        gh_vals = [v for v in vals if GITHUB_TOKEN_ONLY_RE.fullmatch(v)]
+        other_vals = [v for v in vals if not app_ref_re.search(v) and not GITHUB_TOKEN_ONLY_RE.fullmatch(v)]
+        modes_present = bool(app_vals) + bool(gh_vals) + bool(other_vals)
+        if modes_present > 1 or len(set(vals)) > 1:
             return "mixed", ""
         if app_vals:
             return "app", app_vals[0]
         if gh_vals:
             return "github", gh_vals[0]
+        if other_vals:
+            return "custom", other_vals[0]
         return "", ""
 
     ex_items: list[tuple[str, str, str, str]] = []
@@ -734,9 +745,6 @@ def _preserve_existing_app_job_token_bindings(
             else:
                 ex_by_name[sname] = (idx_ex, sid, mode, expr)
 
-    app_bind_re = re.compile(
-        rf"""(?m)^(\s+(?:GH_TOKEN|GITHUB_TOKEN):)\s*(?:'[^'\n]*steps\.(?:{app_pat})\.outputs\.token[^'\n]*'|"[^"\n]*steps\.(?:{app_pat})\.outputs\.token[^"\n]*"|\$\{{\{{[^}}\n]*steps\.(?:{app_pat})\.outputs\.token[^}}\n]*\}}\}})"""
-    )
     rewrites: list[tuple[int, int, list[str]]] = []
     matched_ex: set[int] = set()
     seen_gen_ids: set[str] = set()
@@ -763,13 +771,7 @@ def _preserve_existing_app_job_token_bindings(
         matched_ex.add(idx_ex)
         if ex_mode == gen_mode and ex_expr == gen_expr:
             continue
-        blk = list(gen_lines[s:e])
-        if ex_mode == "github" and gen_mode == "app":
-            blk = [app_bind_re.sub(r"\1 ${{ github.token }}", ln) for ln in blk]
-        elif ex_mode == "app" and gen_mode == "github":
-            blk = [GITHUB_TOKEN_BIND_SUB_RE.sub(lambda m_b, expr=ex_expr: f"{m_b.group(1)} {expr}", ln) for ln in blk]
-        elif ex_mode == "app" and gen_mode == "app":
-            blk = [app_bind_re.sub(lambda m_b, expr=ex_expr: f"{m_b.group(1)} {expr}", ln) for ln in blk]
+        blk = [TOKEN_BIND_SUB_RE.sub(lambda m_b, expr=ex_expr: f"{m_b.group(1)} {expr}", ln) for ln in gen_lines[s:e]]
         rewrites.append((s, e, blk))
     if len(matched_ex) != len(ex_items):
         raise UpgradeError(f"unmatched token-binding step in job {job_id!r} of {rel_path}; review manually", config_valid=True)
@@ -1112,7 +1114,16 @@ def _preserve_workflow_permissions(existing: str, generated: str, rel_path: str)
 
 
 def _is_wrapper_path(rel_path: str, entry: Mapping[str, Any]) -> bool:
-    return rel_path.startswith("tools/") and rel_path != cm_migration.STANDALONE_PIN_RELATIVE_PATH and (entry.get("source") == "product-support-wrapper" or rel_path.endswith((".sh", ".py")) or rel_path.startswith("tools/lanes/"))
+    return (
+        rel_path.startswith("tools/")
+        and rel_path != cm_migration.STANDALONE_PIN_RELATIVE_PATH
+        and entry.get("source") != "product-support-helper"
+        and (
+            entry.get("source") in {"product-support-wrapper", "lane-mac-runner-script-template", "lineage-producer"}
+            or rel_path.endswith(".sh")
+            or rel_path.startswith("tools/lanes/")
+        )
+    )
 
 
 def _is_lane_doc_path(rel_path: str) -> bool:

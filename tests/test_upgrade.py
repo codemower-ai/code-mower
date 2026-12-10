@@ -148,17 +148,17 @@ class UpgradeTests(unittest.TestCase):
             after_by_path = {f["path"]: f["status"] for f in after_chk["files"]}
             self.assertEqual((after_chk_code, after_by_path["tools/run_codex_audit_pr.sh"]), (0, "preserved_custom"))
 
-            # Python support wrappers under tools/ (e.g. tools/safe_gh_comment.py) are also preserved by default.
-            py_helper = repo / "tools/safe_gh_comment.py"
-            custom_py_helper = py_helper.read_text(encoding="utf-8") + "\n# local python wrapper edit\n"
-            py_helper.write_text(custom_py_helper, encoding="utf-8")
-            py_r, py_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
-            py_by_path = {f["path"]: f["status"] for f in py_r["files"]}
-            self.assertEqual((py_c, py_by_path["tools/safe_gh_comment.py"]), (0, "preserved_custom"))
-            self.assertEqual(py_helper.read_text(encoding="utf-8"), custom_py_helper)
-            py_rep_r, py_rep_c = upgrade.run_upgrade(repo=repo, profile="recommended", replace_wrappers=True, no_actionlint=True)
-            self.assertEqual(py_rep_c, 0)
-            self.assertNotIn("# local python wrapper edit", py_helper.read_text(encoding="utf-8"))
+            # Packaged Python runtime helpers under tools/ (e.g. tools/audit_labeler_lib.py,
+            # tools/builder_lineage.py) ARE updated cleanly on upgrade rather than retained stale.
+            for helper_rel in ("tools/audit_labeler_lib.py", "tools/builder_lineage.py"):
+                helper_path = repo / helper_rel
+                helper_path.write_text(helper_path.read_text(encoding="utf-8") + "\n# outdated helper\n", encoding="utf-8")
+            helper_r, helper_c = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            helper_by_path = {f["path"]: f["status"] for f in helper_r["files"]}
+            self.assertEqual((helper_c, helper_by_path["tools/audit_labeler_lib.py"], helper_by_path["tools/builder_lineage.py"]), (0, "update", "update"))
+            self.assertNotIn("# outdated helper", (repo / "tools/audit_labeler_lib.py").read_text(encoding="utf-8"))
+            self.assertNotIn("# outdated helper", (repo / "tools/builder_lineage.py").read_text(encoding="utf-8"))
+            self.assertEqual(codex_sh.read_text(encoding="utf-8"), custom_codex_sh)
 
     def test_preserves_github_app_step_boundaries_pin_and_fails_closed_on_complex_step(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -422,6 +422,27 @@ class UpgradeTests(unittest.TestCase):
         parsed_nfm = yaml.safe_load(merged_nfm)
         self.assertEqual(parsed_nfm["jobs"]["deploy"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token }}")
         self.assertEqual(parsed_nfm["jobs"]["deploy"]["steps"][3]["env"]["GH_TOKEN"], "${{ github.token }}")
+
+        # Custom repository-specific secret token expressions (e.g. secrets.CUSTOM_BOT_TOKEN)
+        # are preserved verbatim instead of silently overwritten by the generated App token.
+        ex_custom_secret = gen_both_app.replace(
+            "GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}",
+            "GH_TOKEN: ${{ secrets.CUSTOM_BOT_TOKEN }}",
+            1,
+        )
+        merged_cs, ok_cs = upgrade._preserve_github_app_token_step(ex_custom_secret, gen_both_app, ".github/workflows/dual.yml")
+        self.assertTrue(ok_cs)
+        parsed_cs = yaml.safe_load(merged_cs)
+        self.assertEqual(parsed_cs["jobs"]["gate"]["steps"][1]["env"]["GH_TOKEN"], "${{ secrets.CUSTOM_BOT_TOKEN }}")
+        self.assertEqual(parsed_cs["jobs"]["gate"]["steps"][2]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
+        merged_cs_again, _ = upgrade._preserve_github_app_token_step(merged_cs, gen_both_app, ".github/workflows/dual.yml")
+        self.assertEqual(merged_cs_again, merged_cs)
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(
+                ex_custom_secret,
+                gen_both_app.replace("name: Clear stale", "name: Renamed clear", 1),
+                ".github/workflows/dual.yml",
+            )
         with self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_github_app_token_step(
                 ex_both_app,
@@ -568,6 +589,19 @@ class UpgradeTests(unittest.TestCase):
             recovered_pin = pin_file.read_text(encoding="utf-8")
             self.assertIn('CODE_MOWER_STANDALONE_REF="v1.9.0+build.2"', recovered_pin)
             self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"', recovered_pin)
+
+            # CODE_MOWER_STANDALONE_SOURCE_DIR from an existing workflow is still recovered even
+            # when `--pin` is explicitly supplied or the pin file already has a valid ref.
+            pin_file.write_text(
+                'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git"\n'
+                'CODE_MOWER_STANDALONE_REF="v1.7.0"\n',
+                encoding="utf-8",
+            )
+            pin_arg_r, pin_arg_c = upgrade.run_upgrade(repo=repo, profile="recommended", pin="v1.9.1", no_actionlint=True)
+            self.assertEqual((pin_arg_c, pin_arg_r["pin_ref"]), (0, "v1.9.1"))
+            pin_after_arg = pin_file.read_text(encoding="utf-8")
+            self.assertIn('CODE_MOWER_STANDALONE_REF="v1.9.1"', pin_after_arg)
+            self.assertIn('CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/recovered-src"', pin_after_arg)
 
     def test_workflow_permissions_preserved_and_unmatched_or_malformed_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
