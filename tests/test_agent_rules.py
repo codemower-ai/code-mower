@@ -358,11 +358,15 @@ class AgentRulesTests(unittest.TestCase):
                 f"  elif mode == 'nonowner': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'rando'}},'label':{{'name':'gate:override'}}}}]]))\n"
                 f"  else: print('[]')\n"
                 f"elif '/comments' in ep:\n"
+                f"  if os.environ.get('MOCK_COMMENTS_FAIL') == '1': sys.exit(1)\n"
                 f"  cs = [{{'id':101,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}}]\n"
                 f"  if os.environ.get('MOCK_HISTORY_REWRITE'): cs.insert(0, {{'id':100,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{prev_sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}})\n"
                 f"  print(json.dumps(cs))\n"
                 f"elif '/commits?' in ep: print(json.dumps([{{'sha':{sha!r},'commit':{{'message':'feat: x' if os.environ.get('MOCK_NO_TRAILER') == '1' else 'feat: x\\n\\nCODE_MOWER_BUILDER:codex'}}}}]))\n"
-                f"elif '/actions/runs?' in ep and 'status=in_progress' in ep and os.environ.get('MOCK_INFLIGHT') == '1': print(json.dumps([{{'workflow_runs':[{{'id':77,'status':'in_progress','path':'.github/workflows/local-cli-audit.yml','head_sha':{sha!r},'created_at':'2026-01-01T00:05:00Z','pull_requests':[{{'number':42,'head':{{'sha':{sha!r}}}}}]}}]}}]))\n"
+                f"elif '/actions/runs?' in ep:\n"
+                f"  if os.environ.get('MOCK_RUNS_FAIL') == '1': sys.exit(1)\n"
+                f"  if 'status=in_progress' in ep and os.environ.get('MOCK_INFLIGHT') == '1': print(json.dumps({{'total_count':1,'workflow_runs':[{{'id':77,'status':'in_progress','path':'.github/workflows/local-cli-audit.yml','head_sha':{sha!r},'created_at':'2026-01-01T00:05:00Z','pull_requests':[{{'number':42,'head':{{'sha':{sha!r}}}}}]}}]}}))\n"
+                f"  else: print(json.dumps({{'total_count':0,'workflow_runs':[]}}))\n"
                 f"elif '/actions/runs/77/jobs' in ep: print(json.dumps({{'jobs':[{{'name':'Claude audit','status':'in_progress','created_at':'2026-01-01T00:05:00Z'}}]}}))\n"
                 f"else: print('[]')\n",
                 encoding="utf-8",
@@ -451,6 +455,17 @@ class AgentRulesTests(unittest.TestCase):
             )
             self.assertEqual(proj_run.returncode, 0, proj_run.stderr)
             self.assertIn("state=success", posted.read_text(encoding="utf-8"))
+            # 10) Active audit-run check failure fails closed to pending instead of letting prior verdict pass
+            runs_fail = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_RUNS_FAIL": "1"}, text=True, capture_output=True, check=False)
+            self.assertEqual(runs_fail.returncode, 0, runs_fail.stderr)
+            self.assertIn("state=pending", posted.read_text(encoding="utf-8"))
+            self.assertIn("unable to verify in-flight audit runs", runs_fail.stdout)
+            # 11) Evaluation failure still revokes unauthorized queued auto-merge before publishing failure
+            merges.unlink(missing_ok=True)
+            eval_fail = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_COMMENTS_FAIL": "1", "MOCK_AUTOMERGE": "1"}, text=True, capture_output=True, check=False)
+            self.assertEqual(eval_fail.returncode, 0, eval_fail.stderr)
+            self.assertIn("state=failure", posted.read_text(encoding="utf-8"))
+            self.assertIn("--disable-auto", merges.read_text(encoding="utf-8"))
 
             actionlint_bin = shutil.which("actionlint")
             if actionlint_bin is not None:

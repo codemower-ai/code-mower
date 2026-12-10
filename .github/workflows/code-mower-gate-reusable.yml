@@ -170,7 +170,21 @@ jobs:
                   if proc.returncode != 0: print(f"::error::Failed to publish gate status: {proc.stderr.strip()}", file=sys.stderr); raise SystemExit(1)
               print(f"Code Mower gate: {state} - {short}")
 
+          pr_payload, auto_merge_label, automerge_revoke_attempted = None, "code-mower:auto-merge", False
+
+          def check_and_revoke_automerge(cur_state, cur_desc):
+              global automerge_revoke_attempted
+              if isinstance(pr_payload, dict) and pr_payload.get("auto_merge"):
+                  try: cur_labels = live_label_names(pr_num)
+                  except Exception: return "failure", "Could not verify auto-merge authorization label while auto-merge is queued"
+                  if not auto_merge_label or auto_merge_label not in cur_labels:
+                      automerge_revoke_attempted = True
+                      dis = subprocess.run(["gh", "pr", "merge", str(pr_num), "--repo", repo, "--disable-auto"], env=am_env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                      if dis.returncode != 0: return "failure", "Failed to revoke queued auto-merge after authorization label was removed"
+              return cur_state, cur_desc
+
           def publish(head_sha, state, desc, code=0):
+              state, desc = check_and_revoke_automerge(state, desc)
               post_status(head_sha, state, desc); raise SystemExit(code)
 
           def live_label_names(pr_num):
@@ -204,6 +218,7 @@ jobs:
                   owner_surface = cm_init._owner_surface_config(cfg)
               except Exception: cfg = None
           gate_override_label = owner_surface.get("gate_override_label", "gate:override")
+          auto_merge_label = owner_surface.get("auto_merge_label", "code-mower:auto-merge")
           if os.environ.get("EVENT_NAME") == "pull_request_target" and os.environ.get("EVENT_ACTION") == "synchronize" and gate_override_label:
               rm = subprocess.run(["gh", "issue", "edit", str(pr_num), "--repo", repo, "--remove-label", gate_override_label], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               if rm.returncode != 0:
@@ -307,24 +322,33 @@ jobs:
               elif not override_current: gate_state, gate_desc = "failure", f"{gate_override_label} is stale for current head"
               else: gate_state, gate_desc = "success", "owner gate override"
           if not gate_state:
-              audit_runs = []
+              audit_runs, audit_runs_failed = [], False
               trusted_wfs = {w.strip() for ln in gate_lanes for w in str(ln.get("github_actions_workflows") or "").split(",") if w.strip()}
               if trusted_wfs:
                   try:
-                      pages = []
+                      max_pages = 10
                       for st in sorted(lib.AUDIT_RUN_NON_TERMINAL_STATUSES):
-                          pl = gh_json(f"repos/{repo}/actions/runs?event=pull_request_target&status={st}&per_page=100", paginate=True)
-                          pages.extend(pl if isinstance(pl, list) else ([pl] if isinstance(pl, dict) else []))
-                      for run in (r for pg in pages if isinstance(pg, dict) for r in (pg.get("workflow_runs") or []) if isinstance(r, dict)):
-                          if str(run.get("status") or "") not in lib.AUDIT_RUN_NON_TERMINAL_STATUSES or not lib.workflow_path_matches(lib.audit_run_workflow_path(run), trusted_wfs) or not lib.audit_run_matches_pr_head(run, head_sha=head_sha, pr_number=str(pr_num)): continue
-                          rid, jobs, j_fail = str(run.get("id") or ""), [], False
-                          if rid:
-                              try:
-                                  jp = gh_json(f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100")
-                                  jobs = [j for j in (jp.get("jobs") or []) if isinstance(j, dict)] if isinstance(jp, dict) else []
-                              except Exception: j_fail = True
-                          audit_runs.append({"run": run, "jobs": jobs, "jobs_fetch_failed": j_fail})
-                  except Exception: audit_runs = []
+                          for page in range(1, max_pages + 1):
+                              pl = json.loads(gh_raw(f"repos/{repo}/actions/runs?event=pull_request_target&status={st}&per_page=100&page={page}").decode("utf-8"))
+                              if not isinstance(pl, dict) or not isinstance(pl.get("workflow_runs"), list):
+                                  raise ValueError(f"malformed actions runs response for status={st} page={page}")
+                              runs_page = pl["workflow_runs"]
+                              for run in runs_page:
+                                  if not isinstance(run, dict): continue
+                                  if str(run.get("status") or "") not in lib.AUDIT_RUN_NON_TERMINAL_STATUSES or not lib.workflow_path_matches(lib.audit_run_workflow_path(run), trusted_wfs) or not lib.audit_run_matches_pr_head(run, head_sha=head_sha, pr_number=str(pr_num)): continue
+                                  rid, jobs, j_fail = str(run.get("id") or ""), [], False
+                                  if rid:
+                                      try:
+                                          jp = json.loads(gh_raw(f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100").decode("utf-8"))
+                                          jobs = [j for j in (jp.get("jobs") or []) if isinstance(j, dict)] if isinstance(jp, dict) else []
+                                      except Exception: j_fail = True
+                                  audit_runs.append({"run": run, "jobs": jobs, "jobs_fetch_failed": j_fail})
+                              total_count = pl.get("total_count")
+                              if len(runs_page) < 100 or (isinstance(total_count, int) and page * 100 >= total_count):
+                                  break
+                              if page == max_pages:
+                                  audit_runs_failed = True
+                  except Exception: audit_runs_failed = True
               ctx_req = context_review.required_for_checkout(str(cfg_path), fallback=False)
               v_details = {ln["id"]: lib.latest_current_audit_verdict_detail(ln, comments, head_sha=head_sha, trusted_comment_author=trusted_author, decision_authorities=tuple(authorities), context_required=ctx_req) for ln in gate_lanes}
               verdicts = {lid: (d.verdict if d else "") for lid, d in v_details.items()}
@@ -340,6 +364,7 @@ jobs:
               if blocked: gate_state, gate_desc = "failure", "blocked audit: " + ", ".join(blocked)
               elif not required: gate_state, gate_desc = "failure", "no independent Code Mower audit lane remains"
               elif in_flight: gate_state, gate_desc = "pending", "audit in flight: " + ", ".join(in_flight)
+              elif audit_runs_failed: gate_state, gate_desc = "pending", "unable to verify in-flight audit runs"
               elif missing: gate_state, gate_desc = "pending", "waiting for audit: " + ", ".join(missing)
               else: gate_state, gate_desc = "success", f"Code Mower merge gate passed ({profile.name})"
 
@@ -354,16 +379,7 @@ jobs:
                   if warn_post.returncode != 0: print("::notice::Could not post Code Mower history-rewrite warning.")
                   break
 
-          auto_merge_label = owner_surface["auto_merge_label"]
-          automerge_revoke_attempted = False
-          if isinstance(pr_payload, dict) and pr_payload.get("auto_merge"):
-              try: cur_labels = live_label_names(pr_num)
-              except Exception: gate_state, gate_desc = "failure", "Could not verify auto-merge authorization label while auto-merge is queued"
-              else:
-                  if not auto_merge_label or auto_merge_label not in cur_labels:
-                      automerge_revoke_attempted = True
-                      dis = subprocess.run(["gh", "pr", "merge", str(pr_num), "--repo", repo, "--disable-auto"], env=am_env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-                      if dis.returncode != 0: gate_state, gate_desc = "failure", "Failed to revoke queued auto-merge after authorization label was removed"
+          gate_state, gate_desc = check_and_revoke_automerge(gate_state, gate_desc)
           post_status(head_sha, gate_state, gate_desc)
           if gate_state == "success" and auto_merge_label:
               def revoke_or_fail(reason, fail_desc):
