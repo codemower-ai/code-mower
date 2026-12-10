@@ -3216,19 +3216,17 @@ def render_init_plan(
     effective_reusable_ref = reusable_gate_ref
     if effective_reusable_ref is None and merge_authority_lanes and detected_gate is not None:
         effective_reusable_ref = str(detected_gate["reusable_gate_ref"])
-    effective_use_app_token: bool | str = (
-        use_github_app_token
-        if use_github_app_token is not None
-        else (
-            detected_gate["use_github_app_token"]
-            if detected_gate is not None
-            else (
-                code_mower_agent_rules.existing_gate_uses_github_app_token(repo_root)
-                if effective_reusable_ref is not None
-                else False
-            )
-        )
-    )
+    if use_github_app_token is not None:
+        effective_use_app_token: bool | str = use_github_app_token
+    elif detected_gate is not None:
+        effective_use_app_token = detected_gate["use_github_app_token"]
+    elif effective_reusable_ref is not None:
+        try:
+            effective_use_app_token = code_mower_agent_rules.existing_gate_uses_github_app_token(repo_root)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+    else:
+        effective_use_app_token = False
     effective_enable_auto_merge: bool | str = (
         detected_gate["enable_auto_merge"]
         if detected_gate is not None

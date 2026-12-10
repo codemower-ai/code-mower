@@ -580,6 +580,41 @@ class AgentRulesTests(unittest.TestCase):
             self.assertIn("enable_auto_merge: ${{ (vars.ENABLE_AUTO_MERGE) == 'true' }}", mig_str_gate["rendered_text"])
             self.assertIs(mig_str_gate["use_github_app_token"], False)
             self.assertNotIn("CODE_MOWER_APP_ID", mig_str_gate["rendered_text"])
+            # Standalone migration: boolean expression literals (${{ true }}/${{ false }}) & conditional App-token if
+            cond_app_dir = td / "standalone-cond-app"
+            (cond_app_dir / ".github/workflows").mkdir(parents=True)
+            (cond_app_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Code Mower gate\n"
+                "env:\n"
+                "  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ true }}\n"
+                "jobs:\n"
+                "  gate:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - name: Mint App token\n"
+                "        if: ${{ vars.USE_APP_TOKEN == 'true' }}\n"
+                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        with:\n"
+                "          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n"
+                "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+                encoding="utf-8",
+            )
+            cond_plan = code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=cond_app_dir, reusable_gate_ref="v1.8.0")
+            cond_gate = next(e for e in cond_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIs(cond_gate["enable_auto_merge"], True)
+            self.assertIn("enable_auto_merge: true", cond_gate["rendered_text"])
+            self.assertEqual(cond_gate["use_github_app_token"], "${{ vars.USE_APP_TOKEN == 'true' }}")
+            self.assertIn("use_github_app_token: ${{ vars.USE_APP_TOKEN == 'true' }}", cond_gate["rendered_text"])
+            self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}", cond_gate["rendered_text"])
+            (cond_app_dir / ".github/workflows/code-mower-gate.yml").write_text(
+                "name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ false }}\njobs:\n  gate:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - name: Mint\n        if: steps.custom.outputs.ok == 'true'\n"
+                "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+                encoding="utf-8",
+            )
+            self.assertIs(agent_rules.existing_gate_enables_auto_merge(cond_app_dir), False)
+            with self.assertRaises(ConfigError):
+                code_mower_init.render_init_plan(cfg_obj, package_mode=True, repo_root=cond_app_dir, reusable_gate_ref="v1.8.0")
             # .gitignore keeps .code-mower/AGENT_RULES.md trackable while ignoring runtime state
             ign_rules = subprocess.run(["git", "check-ignore", agent_rules.AGENT_RULES_PATH], cwd=ROOT, capture_output=True, text=True, check=False)
             ign_state = subprocess.run(["git", "check-ignore", ".code-mower/runtime-state.json"], cwd=ROOT, capture_output=True, text=True, check=False)

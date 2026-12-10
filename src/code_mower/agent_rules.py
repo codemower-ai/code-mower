@@ -24,6 +24,13 @@ _AUTHORITY_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38})(?:\[bot\
 _GHA_EXPR_RE = re.compile(r"^\$\{\{[^\r\n]+\}\}\Z")
 _BOOL_EXPR_OP_RE = re.compile(r"==|!=|<=|>=|<|>")
 _BOOL_EXPR_FN_RE = re.compile(r"^(?:contains|startsWith|endsWith|always|success|failure|cancelled)\s*\(")
+_NON_CALLER_CTX_RE = re.compile(r"\b(?:steps|needs|job|runner|env|matrix|strategy|secrets)\.")
+_STD_APP_SECRETS_IF_RE = re.compile(
+    r"^(?:"
+    r"secrets\.CODE_MOWER_APP_ID\s*!=\s*['\"]{2}\s*&&\s*secrets\.CODE_MOWER_APP_PRIVATE_KEY\s*!=\s*['\"]{2}"
+    r"|secrets\.CODE_MOWER_APP_PRIVATE_KEY\s*!=\s*['\"]{2}\s*&&\s*secrets\.CODE_MOWER_APP_ID\s*!=\s*['\"]{2}"
+    r")\Z"
+)
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SEMVER_TAG_RE = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 
@@ -309,11 +316,46 @@ def _is_disabled_gha_if(raw_if: Any) -> bool:
     return False
 
 
-def _standalone_expr_to_bool_expr(expr: str) -> str:
+def _standalone_expr_to_bool_expr(expr: str) -> bool | str:
     inner = expr[3:-2].strip()
+    lower = inner.lower()
+    if lower in {"true", "'true'", '"true"'}:
+        return True
+    if lower in {"false", "'false'", '"false"'}:
+        return False
     if _BOOL_EXPR_OP_RE.search(inner) or inner.startswith("!") or _BOOL_EXPR_FN_RE.match(inner):
         return expr
     return f"${{{{ ({inner}) == 'true' }}}}"
+
+
+def _resolve_standalone_app_step_if(raw_if: Any, *, step_by_id: Mapping[str, Mapping[str, Any]]) -> bool | str:
+    if raw_if is None or raw_if is True:
+        return True
+    if not isinstance(raw_if, str):
+        raise ValueError(
+            "existing gate workflow uses an unsupported GitHub App token condition; "
+            "pass --use-github-app-token or --no-use-github-app-token explicitly"
+        )
+    inner = raw_if.strip()
+    if inner.startswith("${{") and inner.endswith("}}"):
+        inner = inner[3:-2].strip()
+    if not inner or inner.lower() == "true" or _STD_APP_SECRETS_IF_RE.fullmatch(inner):
+        return True
+    if inner in {
+        "steps.app-token-check.outputs.enabled == 'true'",
+        'steps.app-token-check.outputs.enabled == "true"',
+    }:
+        check_step = step_by_id.get("app-token-check")
+        if check_step is None or check_step.get("if") is None:
+            return True
+        return _resolve_standalone_app_step_if(check_step.get("if"), step_by_id={})
+    if _NON_CALLER_CTX_RE.search(inner):
+        raise ValueError(
+            "existing gate workflow uses a step-scoped GitHub App token condition; "
+            "pass --use-github-app-token or --no-use-github-app-token explicitly"
+        )
+    expr = _validate_bool_or_expr(f"${{{{ {inner} }}}}", field="use_github_app_token")
+    return _standalone_expr_to_bool_expr(expr) if isinstance(expr, str) else expr
 
 
 def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | str:
@@ -347,10 +389,11 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | 
         steps = job.get("steps")
         if not isinstance(steps, list):
             continue
+        step_by_id = {
+            str(s["id"]): s for s in steps if isinstance(s, Mapping) and s.get("id")
+        }
         disabled_ids = {
-            str(s["id"])
-            for s in steps
-            if isinstance(s, Mapping) and s.get("id") and _is_disabled_gha_if(s.get("if"))
+            sid for sid, s in step_by_id.items() if _is_disabled_gha_if(s.get("if"))
         }
         for step in steps:
             if not isinstance(step, Mapping) or _is_disabled_gha_if(step.get("if")):
@@ -363,7 +406,7 @@ def existing_gate_uses_github_app_token(repo_root: str | Path | None) -> bool | 
                 continue
             vals = " ".join(str(v) for v in with_map.values())
             if "secrets.CODE_MOWER_APP_ID" in vals and "secrets.CODE_MOWER_APP_PRIVATE_KEY" in vals:
-                return True
+                return _resolve_standalone_app_step_if(step.get("if"), step_by_id=step_by_id)
     return False
 
 
