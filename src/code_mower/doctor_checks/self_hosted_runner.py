@@ -89,9 +89,12 @@ def load_runner_environment(
     except ImportError:  # pragma: no cover - extracted tools shim.
         from tools.provider_credentials import parse_env_file
 
+    parsed = parse_env_file(path)
     merged = dict(os.environ if environ is None else environ)
-    merged.update(parse_env_file(path))
-    if not any(str(merged.get(name, "")).strip() for name in RUNNER_ROOT_ENV_NAMES):
+    merged.update(parsed)
+    if not any(str(parsed.get(name, "")).strip() for name in RUNNER_ROOT_ENV_NAMES):
+        for name in RUNNER_ROOT_ENV_NAMES:
+            merged.pop(name, None)
         merged["CODE_MOWER_RUNNER_ROOT"] = str(path.resolve().parent)
     return merged
 

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import plistlib
+import shlex
 import stat
 import subprocess
 import unittest
@@ -14,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from code_mower import cli, runners
+from code_mower import cli, doctor, runners
 
 
 def _make_venv(root: Path, rel: str = ".local/share/code-mower/audit-runner-venv") -> Path:
@@ -275,7 +276,13 @@ class RunnersTests(unittest.TestCase):
             self.assertTrue(abs_dir in mfu[0] and "./svc.sh install" in mfu[0] and "sudo " not in mfu[0] and "./svc.sh start" not in mfu[0])
             self.assertTrue("SessionCreate" in mfu[1] and "PlistBuddy -c 'Print :WorkingDirectory'" in mfu[1] and abs_dir in mfu[1] and "grep -Fq" not in mfu[1])
             self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and "owner_surface.local_audit_runner_labels" in mfu[3] and "owner_surface.local_audit_runner_label" in mfu[3] and "local_audit_runner_enabled_var" not in mfu[3])
-            self.assertTrue(f"{abs_dir}/.env" in mfu[4] and f"--runners-dir {abs_root}" in mfu[4] and f"--venv-path {abs_venv}" in mfu[4] and "runners status" in mfu[4] and "get('healthy') is True" in mfu[4] and "doctor --runner --config /path/to/code-mower.yml" in mfu[4] and "--packaged-starter" not in mfu[4] and "gh api --paginate repos/owner/demo/actions/runners" in mfu[4] and '.status == "online"' in mfu[4] and "ascii_downcase" in mfu[4] and "| grep -qx ok" in mfu[4] and "gh variable set" in mfu[5])
+            self.assertTrue(f"{abs_dir}/.env" in mfu[4] and f"--runners-dir {abs_root}" in mfu[4] and f"--venv-path {abs_venv}" in mfu[4] and "runners status" in mfu[4] and "get('healthy') is True" in mfu[4] and "doctor /path/to/code-mower.yml --runner --runner-env-file" in mfu[4] and "--config" not in mfu[4] and "--packaged-starter" not in mfu[4] and "gh api --paginate repos/owner/demo/actions/runners" in mfu[4] and '.status == "online"' in mfu[4] and "ascii_downcase" in mfu[4] and "| grep -qx ok" in mfu[4] and "gh variable set" in mfu[5])
+            # Verify the emitted `code-mower doctor ...` segment parses cleanly through doctor.main()'s CLI parser (positional config path)
+            doc_cmd = next(part.strip() for part in mfu[4].split("&&") if part.strip().startswith("code-mower doctor "))
+            doc_argv = shlex.split(doc_cmd)[2:]
+            with mock.patch.object(doctor, "run_doctor", return_value=mock.Mock(checks=(), failures=(), warnings=(), as_dict=lambda: {"ok": True})) as mock_run_doc, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(doctor.main([*doc_argv, "--json"]), 0)
+            self.assertEqual((mock_run_doc.call_args.kwargs["config_path"], mock_run_doc.call_args.kwargs["runner"]), (Path("/path/to/code-mower.yml"), True))
             # Verify the emitted status gate snippet exits 0 only on healthy=True and exits 1 on healthy=False
             status_py = mfu[4].split('python3 -c "', 1)[1].split('"', 1)[0]
             self.assertEqual((subprocess.run([runners.sys.executable, "-c", status_py], input='{"healthy": true}', text=True, check=False).returncode, subprocess.run([runners.sys.executable, "-c", status_py], input='{"healthy": false}', text=True, check=False).returncode), (0, 1))
@@ -288,13 +295,13 @@ class RunnersTests(unittest.TestCase):
             self.assertTrue("PlistBuddy -c 'Print :WorkingDirectory'" in amp_plan["manual_follow_up"][1] and f"'{amp_abs}'" in amp_plan["manual_follow_up"][1] and "<string>" not in amp_plan["manual_follow_up"][1] and "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in amp_plan["manual_follow_up"][5])
             # Custom macOS labels use repo config; `--labels custom-audit` automatically prepends `self-hosted`
             cm_mfu = custom_mac_plan["manual_follow_up"]
-            self.assertEqual(("owner_surface.local_audit_runner_labels" in cm_mfu[3], "doctor --runner --config /path/to/code-mower.yml" in cm_mfu[4] and "--packaged-starter" not in cm_mfu[4]), (True, True))
+            self.assertEqual(("owner_surface.local_audit_runner_labels" in cm_mfu[3], "doctor /path/to/code-mower.yml --runner --runner-env-file" in cm_mfu[4] and "--packaged-starter" not in cm_mfu[4]), (True, True))
             bare_lbl_plan = runners.run_runners_add(repo="owner/demo", name="bare-lbl", labels="custom-audit", runners_dir=amp_dir, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             self.assertEqual((bare_lbl_plan["labels"], any('["self-hosted", "custom-audit"]' in s for s in bare_lbl_plan["manual_follow_up"])), (["self-hosted", "custom-audit"], True))
             with mock.patch.object(runners.sys, "platform", "linux"), mock.patch.object(runners.platform, "machine", return_value="x86_64"):
                 lin_plan = runners.run_runners_add(repo="owner/demo", name="lin-demo", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             lin_mfu = lin_plan["manual_follow_up"]
-            self.assertEqual((lin_plan["labels"], len(lin_mfu), "sudo ./svc.sh install" in lin_mfu[0], "sudo ./svc.sh start" in lin_mfu[1], any("PlistBuddy" in s for s in lin_mfu), "owner_surface.local_audit_runner_labels" in lin_mfu[2] and "owner_surface.local_audit_runner_label" in lin_mfu[2] and "owner_surface.local_audit_runner_enabled_var: CUSTOM_AUDIT_RUNNER_ENABLED" in lin_mfu[2] and "code-mower init --apply" in lin_mfu[2], "doctor --runner --config /path/to/code-mower.yml" in lin_mfu[3] and "--packaged-starter" not in lin_mfu[3] and "| grep -qx ok" in lin_mfu[3], "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in lin_mfu[4]), (["self-hosted", "Linux", "X64", "code-mower-audit"], 5, True, True, False, True, True, True))
+            self.assertEqual((lin_plan["labels"], len(lin_mfu), "sudo ./svc.sh install" in lin_mfu[0], "sudo ./svc.sh start" in lin_mfu[1], any("PlistBuddy" in s for s in lin_mfu), "owner_surface.local_audit_runner_labels" in lin_mfu[2] and "owner_surface.local_audit_runner_label" in lin_mfu[2] and "owner_surface.local_audit_runner_enabled_var: CUSTOM_AUDIT_RUNNER_ENABLED" in lin_mfu[2] and "code-mower init --apply" in lin_mfu[2], "doctor /path/to/code-mower.yml --runner --runner-env-file" in lin_mfu[3] and "--packaged-starter" not in lin_mfu[3] and "| grep -qx ok" in lin_mfu[3], "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in lin_mfu[4]), (["self-hosted", "Linux", "X64", "code-mower-audit"], 5, True, True, False, True, True, True))
             self.assertIn("Next manual steps:", runners.render_runners_text(res))
             self.assertEqual(("--version" in seen_calls[0][0], seen_calls[1][0], seen_calls[2][0][0], seen_calls[2][3], seen_calls[2][2], (seen_calls[2][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (True, ["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[2][0]) + json.dumps(res) + runners.render_runners_text(res))

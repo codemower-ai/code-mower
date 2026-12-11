@@ -95,11 +95,13 @@ class RunnerEnvironmentTests(unittest.TestCase):
             env_file.write_text("PATH=/service/bin\nCLAUDE_CODE_OAUTH_TOKEN=secret\n", encoding="utf-8")
             env_file.chmod(0o600)
 
-            loaded = load_runner_environment(env_file, environ={"LANG": "en_US.UTF-8"})
+            loaded = load_runner_environment(env_file, environ={"LANG": "en_US.UTF-8", "CODE_MOWER_RUNNER_ROOT": "/ambient/other-runner", "RUNNER_ROOT": "/ambient/other-runner"})
 
         self.assertEqual(loaded["LANG"], "en_US.UTF-8")
         self.assertEqual(loaded["PATH"], "/service/bin")
         self.assertEqual(loaded["CLAUDE_CODE_OAUTH_TOKEN"], "secret")
+        self.assertEqual(loaded["CODE_MOWER_RUNNER_ROOT"], str(Path(tmp).resolve()))
+        self.assertNotIn("RUNNER_ROOT", loaded)
 
     def test_load_runner_environment_rejects_broad_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
