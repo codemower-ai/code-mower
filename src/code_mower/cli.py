@@ -86,6 +86,7 @@ from . import prompts as code_mower_prompts
 from . import release_qualify as code_mower_release_qualify
 from . import replay as code_mower_replay
 from . import reviewer_metrics
+from . import self_update as code_mower_self_update
 from . import session as code_mower_session
 from . import slack_setup as code_mower_slack
 from . import saas_reviewer_labeler
@@ -497,6 +498,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "replay": "Run read-only local retroactive PR replay on recent commits.",
     "reviewer-metrics": "Compute reviewer metrics and value reports.",
     "saas-reviewer-labeler": "Apply labels from hosted reviewer comments.",
+    "self-update": "Check for or install updates to the packaged code-mower CLI.",
     "telemetry": "Inspect benchmark telemetry/event helpers.",
     "trailer-comment-labeler": "Apply labels from structured audit trailers.",
     "tracker": "Plan or apply guarded, idempotent Jira Cloud work-tracker mutations.",
@@ -508,6 +510,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
 FIRST_USER_COMMANDS = (
     "init",
     "upgrade",
+    "self-update",
     "session",
     "doctor",
     "checks",
@@ -657,6 +660,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "replay": code_mower_replay.main,
     "reviewer-metrics": reviewer_metrics.main,
     "saas-reviewer-labeler": saas_reviewer_labeler.main,
+    "self-update": code_mower_self_update.main,
     "session": code_mower_session.main,
     "slack": code_mower_slack.main,
     "telemetry": code_mower_telemetry.main,
