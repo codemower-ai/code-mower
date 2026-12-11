@@ -272,3 +272,7 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertEqual((conflict["ok"], conflict["status"], "conflicting runner venv" in conflict["error"]), (False, "runner_venv_failed", True))
             chk_conflict = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
             self.assertEqual((chk_conflict["ok"], chk_conflict["status"]), (False, "runner_venv_failed"))
+            # Invalid CODE_MOWER_PYTHON in runner .env fails closed in self-update instead of silently falling back to default venv
+            (r2 / ".env").write_text(f"CODE_MOWER_PYTHON={root / 'deleted-venv/bin/python'}\n", encoding="utf-8")
+            bad_py = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
+            self.assertEqual((bad_py["ok"], bad_py["status"], "invalid CODE_MOWER_PYTHON" in bad_py["error"]), (False, "runner_venv_failed", True))

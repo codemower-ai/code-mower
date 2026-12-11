@@ -131,11 +131,11 @@ class RunnersTests(unittest.TestCase):
             res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n", ""))[1])
             self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
             self.assertTrue(len(res["executed_steps"]) >= 3 and any("gh variable set" in s for s in res["manual_follow_up"]) and not any("gh variable set" in s for s in res["executed_steps"]))
-            # Manual follow-up splits install, runner-scoped SessionCreate removal, start, readiness check, and variable enablement
+            # Manual follow-up splits install, runner-scoped SessionCreate removal, start, local+GitHub online/labels readiness check, and variable enablement
             mfu = res["manual_follow_up"]
             self.assertTrue("./svc.sh install" in mfu[0] and "./svc.sh start" not in mfu[0])
             self.assertTrue("SessionCreate" in mfu[1] and f"<string>{existing.resolve()}</string>" in mfu[1] and "grep -Fq" in mfu[1])
-            self.assertTrue("./svc.sh start" in mfu[2] and "runners status" in mfu[3] and "doctor --runner" in mfu[3] and "gh variable set" in mfu[4])
+            self.assertTrue("./svc.sh start" in mfu[2] and "runners status" in mfu[3] and "doctor --runner" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
             self.assertIn("Next manual steps:", runners.render_runners_text(res))
             self.assertEqual((seen_calls[0][0], seen_calls[1][0][0], seen_calls[1][3], seen_calls[1][2], (seen_calls[1][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[1][0]) + json.dumps(res) + runners.render_runners_text(res))
@@ -146,24 +146,36 @@ class RunnersTests(unittest.TestCase):
             inv = runners.run_runners_status(home=home, runners_dir=existing.parent, venv_path=venv, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
             onboarded = next(r for r in inv["runners"] if r["directory"] == str(existing))
             self.assertEqual((onboarded["labels"], onboarded["missing_required_env"], onboarded["python_path"]), (runners.DEFAULT_LABELS.split(","), [], expected_py))
-            # Shared venv discovery recognizes CODE_MOWER_PYTHON, documented audit-venv fallback, rejects non-venv prefixes, and filters affected_runners
+            # Shared venv discovery recognizes CODE_MOWER_PYTHON, documented audit-venv fallback, rejects invalid CODE_MOWER_PYTHON without fallback, filters affected_runners, and reuses discovered venv on add
             custom_v1, custom_v2 = _make_venv(home, "venv-custom-1"), _make_venv(home, "venv-custom-2")
             fake_sys_prefix = home / "fake-homebrew"
             (fake_sys_prefix / "bin").mkdir(parents=True)
             (fake_sys_prefix / "bin/python3").write_text("", encoding="utf-8")
             with self.assertRaisesRegex(runners.RunnerError, "pyvenv.cfg"):
                 runners.upgrade_runner_venv(venv_path=fake_sys_prefix, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
-            self.assertEqual(runners.resolve_runner_venv_path(home=home, env={"HOME": str(home), "CODE_MOWER_PYTHON": str(fake_sys_prefix / "bin/python3")}), venv)
-            (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\n", encoding="utf-8")
+            with self.assertRaisesRegex(runners.RunnerError, "invalid CODE_MOWER_PYTHON"):
+                runners.resolve_runner_venv_path(home=home, env={"HOME": str(home), "CODE_MOWER_PYTHON": str(fake_sys_prefix / "bin/python3")})
+            # Runner .env with invalid CODE_MOWER_PYTHON fails closed in status/upgrade/add (never falls back silently)
+            (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={fake_sys_prefix / 'bin/python3'}\n", encoding="utf-8")
             (existing / ".env").write_text("USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\n", encoding="utf-8")
+            bad_py_status = runners.run_runners_status(home=home, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
+            self.assertEqual((bad_py_status["healthy"], any("invalid CODE_MOWER_PYTHON" in i for i in bad_py_status["issues"])), (False, True))
+            with self.assertRaisesRegex(runners.RunnerError, "invalid CODE_MOWER_PYTHON"):
+                runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
+            (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\n", encoding="utf-8")
             with self.assertRaisesRegex(runners.RunnerError, "conflicting runner venv"):
                 runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
+            with self.assertRaisesRegex(runners.RunnerError, "conflicting runner venv"):
+                runners.run_runners_add(repo="owner/demo2", name="mac-demo-2", dry_run=True, home=home, env={"HOME": str(home)})
             # Explicit --venv-path filters affected_runners strictly to runners using that venv
             scoped_up = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             self.assertEqual(scoped_up["affected_runners"], ["r1"])
             (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\n", encoding="utf-8")
             disc_up = runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             self.assertEqual((disc_up["venv_path"], disc_up["affected_runners"]), (os.path.abspath(str(custom_v1)), ["mac-demo", "r1"]))
+            # runners add without --venv-path reuses discovered shared custom_v1
+            disc_add = runners.run_runners_add(repo="owner/demo2", name="mac-demo-2", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
+            self.assertEqual(disc_add["venv_path"], os.path.abspath(str(custom_v1)))
             # Intra-runner conflict: CODEX_AUDIT_VENV_PATH != CODE_MOWER_PYTHON
             (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODEX_AUDIT_VENV_PATH={custom_v1}\nCODE_MOWER_PYTHON={custom_v2 / 'bin/python'}\n", encoding="utf-8")
             with self.assertRaisesRegex(runners.RunnerError, "conflicting runner venv"):
