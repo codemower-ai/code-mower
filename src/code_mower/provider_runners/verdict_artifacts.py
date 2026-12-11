@@ -24,6 +24,7 @@ except ImportError:
         from decisions import stable_finding_id  # type: ignore
 from .comments import AUDIT_RUN_TRAILER_RE, bind_actions_run_comment_id
 from .github_pr import edit_pr_comment, post_pr_comment
+from .text_schema import one_line
 
 VERDICT_ARTIFACT_SCHEMA = "code_mower.auditVerdictArtifact.v1"
 VERDICT_ARTIFACT_DIR_ENV = "CODE_MOWER_VERDICT_ARTIFACT_DIR"
@@ -319,8 +320,8 @@ def normalize_structured_finding(
 ) -> dict[str, Any]:
     raw_file = item.get("file")
     normalized_file = normalize_finding_file_path(raw_file, roots=roots)
-    title_text = " ".join(str(item.get("title") or "").split())[:title_max]
-    file_text = " ".join(normalized_file.split())[:file_max]
+    title_text = one_line(str(item.get("title") or ""), title_max)
+    file_text = one_line(normalized_file, file_max)
     finding_id = item.get("finding_id")
     if not finding_id or normalized_file != str(raw_file or ""):
         finding_id = stable_finding_id(lane, title_text, file_text) or finding_id
@@ -398,7 +399,11 @@ def write_audit_verdict_artifact(
                 finding_id = raw_id.strip()
             else:
                 finding_id = (
-                    stable_finding_id(lane_for_id, title_text, file_text)
+                    stable_finding_id(
+                        lane_for_id,
+                        one_line(title_text, MAX_ARTIFACT_FINDING_TITLE_CHARS),
+                        one_line(file_text, MAX_ARTIFACT_FINDING_FILE_CHARS),
+                    )
                     or (raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else "")
                     or f"F{idx}"
                 )

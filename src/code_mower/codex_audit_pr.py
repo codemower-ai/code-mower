@@ -313,6 +313,7 @@ class AuditConfig:
     context_revision: Optional[str] = None
     context_state_dir: Optional[Path] = None
     private_evidence: str = field(default="", repr=False)
+    worktree_roots: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -706,18 +707,26 @@ def parse_structured_codex_verdict(
 
 
 def parse_structured_codex_verdict_text(
-    text: str, *, policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None
+    text: str,
+    *,
+    policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
+    worktree_roots: Tuple[str, ...] = (),
 ) -> CodexVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         return _unknown_structured_verdict(f"invalid JSON: {exc}")
-    return parse_structured_codex_verdict(data, policy_profile=active_profile)
+    return parse_structured_codex_verdict(
+        data, policy_profile=active_profile, worktree_roots=worktree_roots
+    )
 
 
 def load_structured_codex_verdict(
-    path: Path, *, policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None
+    path: Path,
+    *,
+    policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
+    worktree_roots: Tuple[str, ...] = (),
 ) -> CodexVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     if not path.exists():
@@ -740,7 +749,9 @@ def load_structured_codex_verdict(
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         return _unknown_structured_verdict(f"could not read verdict file: {exc}")
-    return parse_structured_codex_verdict_text(text, policy_profile=active_profile)
+    return parse_structured_codex_verdict_text(
+        text, policy_profile=active_profile, worktree_roots=worktree_roots
+    )
 
 
 # ----- CLI diagnostic capture -----
@@ -1973,6 +1984,8 @@ def run_codex_verdict_structuring(
     config: AuditConfig,
     review_text: str,
     trusted_context: str = "",
+    *,
+    worktree_roots: Tuple[str, ...] = (),
 ) -> Tuple[CodexVerdict, str, str]:
     """Convert review prose to a schema-validated verdict JSON artifact."""
     config.codex_cli_path = _resolve_executable_path(
@@ -2022,7 +2035,11 @@ def run_codex_verdict_structuring(
                 result.stderr,
             )
         return (
-            load_structured_codex_verdict(verdict_path, policy_profile=config.policy_profile),
+            load_structured_codex_verdict(
+                verdict_path,
+                policy_profile=config.policy_profile,
+                worktree_roots=worktree_roots or config.worktree_roots,
+            ),
             result.stdout,
             result.stderr,
         )
@@ -2429,6 +2446,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         raise
     from code_mower.provider_runners.verdict_artifacts import collect_path_roots
     worktree_roots = collect_path_roots(worktree_path, local_repo)
+    config = replace(config, worktree_roots=worktree_roots)
 
     try:
         rendered_plan_context = None
