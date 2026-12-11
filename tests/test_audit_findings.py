@@ -193,20 +193,24 @@ class AuditFindingsTests(unittest.TestCase):
                 rc_cap, out_cap, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--verdicts-dir", str(root4), "--local-only", "--json"])
                 self.assertEqual((rc_cap, sorted(e["lane"] for e in json.loads(out_cap)["lanes"])), (0, ["claude", "codex"]))
 
-            # Same-run local artifact written 10s before direct PR comment supplements via run_id; different run_id is rejected.
+            # Same-run local artifact written 10s before direct PR comment supplements when bound body matches; earlier rerun attempt or edited comment without body match is rejected.
             with tempfile.TemporaryDirectory() as tmp5:
                 root5 = Path(tmp5)
-                _write_local(root5, "20261211T000010Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:10Z", [{"finding_id": "F8", "severity": "P1", "file": "src/run.py", "line": 9, "title": "Fix bug"}], comment_body="<!-- CODE_MOWER_AUDIT_RUN: run_id=55555 -->")
+                base_direct_body = f"## Codex audit\n\nHead SHA: `{SHA_CURR}`\n<!-- CODE_MOWER_AUDIT_RUN: run_id=55555 -->\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n"
+                bound_direct_body = audit_findings.pr_comments.bind_actions_run_comment_id(base_direct_body, 88)
+                _write_local(root5, "20261211T000010Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:10Z", [{"finding_id": "F8", "severity": "P1", "file": "src/run.py", "line": 9, "title": "Fix bug"}], comment_body=base_direct_body)
                 _write_local(root5, "20261211T000030Z-codex-audit-pass.json", "codex-audit", "PASS", "2026-12-11T00:00:30Z", [], comment_body="<!-- CODE_MOWER_AUDIT_RUN: run_id=66666 -->")
                 _write_local(root5, "20261211T000035Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:35Z", [{"finding_id": "F9", "severity": "P2", "file": "src/other.py", "line": 4, "title": "Other run"}], comment_body="<!-- CODE_MOWER_AUDIT_RUN: run_id=77777 -->")
-                direct_same = {"id": 88, "user": {"login": "codex-audit-bot[bot]"}, "created_at": "2026-12-11T00:00:20Z", "body": f"## Codex audit\n\nHead SHA: `{SHA_CURR}`\n<!-- CODE_MOWER_AUDIT_RUN: run_id=55555 comment_id=88 -->\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n"}
-                direct_other = {**direct_same, "body": direct_same["body"].replace("run_id=55555", "run_id=44444")}
+                direct_same = {"id": 88, "user": {"login": "codex-audit-bot[bot]"}, "created_at": "2026-12-11T00:00:20Z", "body": bound_direct_body}
+                direct_rerun_diff_body = {"id": 89, "user": {"login": "codex-audit-bot[bot]"}, "created_at": "2026-12-11T00:00:20Z", "body": f"## Codex audit rerun\n\nHead SHA: `{SHA_CURR}`\n<!-- CODE_MOWER_AUDIT_RUN: run_id=55555 comment_id=89 -->\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n"}
+                direct_edited = {"id": 90, "user": {"login": "codex-audit-bot[bot]"}, "created_at": "2026-12-11T00:00:05Z", "updated_at": "2026-12-11T00:00:50Z", "body": f"## Codex audit edited\n\nHead SHA: `{SHA_CURR}`\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n"}
                 rc_sr, out_sr, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a: [direct_same])
                 data_sr = json.loads(out_sr)
                 self.assertEqual((rc_sr, data_sr["source"], [f["finding_id"] for f in data_sr["findings"]]), (0, "local_verdicts", ["F8"]))
-                rc_dr, out_dr, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a: [direct_other])
-                data_dr = json.loads(out_dr)
-                self.assertEqual((rc_dr, data_dr["source"], data_dr["lanes"][0]["findings_available"]), (0, "pr_comment", False))
+                for stale_comment in (direct_rerun_diff_body, direct_edited):
+                    rc_dr, out_dr, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a, c=stale_comment: [c])
+                    data_dr = json.loads(out_dr)
+                    self.assertEqual((rc_dr, data_dr["source"], data_dr["lanes"][0]["findings_available"]), (0, "pr_comment", False))
 
                 # Workflow rerun attempts: mismatched run_attempt or older attempt without run_attempt must NOT supplement publication.
                 pub_r1 = {"verdict": "BLOCKED", "created_at": "2026-12-11T00:00:20Z", "findings_available": False}
