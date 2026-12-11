@@ -156,6 +156,31 @@ class RunnersTests(unittest.TestCase):
             with mock.patch.object(runners.os, "lstat", side_effect=_deny_r3):
                 with self.assertRaisesRegex(runners.RunnerError, "runner dir denied"):
                     runners.run_runners_status(home=home, current_version="1.8.0", env={"HOME": str(home)})
+            # Another OS user's /etc/systemd/system unit is skipped when running non-root (no PermissionError or status pollution)
+            other_dir = home / "other-user-runner"
+            other_dir.mkdir(parents=True)
+            (sys_sd / "actions.runner.other-user.service").write_text(f"[Service]\nUser=other-svc-acct\nWorkingDirectory={other_dir}\n", encoding="utf-8")
+
+            def _deny_other(path, *a, **kw):
+                if str(other_dir) in str(path):
+                    raise PermissionError("other user denied")
+                return orig_lstat(path, *a, **kw)
+
+            with mock.patch.object(runners.os, "lstat", side_effect=_deny_other), mock.patch.object(runners.os, "geteuid", return_value=1000, create=True), mock.patch.object(runners, "_current_username", return_value="runner-owner"):
+                other_rep = runners.run_runners_status(home=home, current_version="1.8.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
+                self.assertFalse(any(r["directory"] == str(other_dir) for r in other_rep["runners"]))
+                self.assertEqual(runners.detect_local_runner_venv(home=home, env={"HOME": str(home)}), Path(os.path.abspath(str(venv))))
+            # Unrelated generic GitHub Actions runner (outside code-mower-audit-runners, no CODE_MOWER_PYTHON or code-mower-audit label) is ignored by self-update's detect_local_runner_venv()
+            generic_home = home / "generic-runner-home"
+            generic_runner = generic_home / "actions-runner"
+            (generic_home / "Library/LaunchAgents").mkdir(parents=True)
+            generic_runner.mkdir(parents=True)
+            (generic_runner / ".runner").write_text(json.dumps({"agentName": "generic-ci"}), encoding="utf-8")
+            (generic_runner / ".env").write_bytes(b"\xff\xfeUNRELATED=1\n")
+            (generic_home / "Library/LaunchAgents/actions.runner.generic-ci.plist").write_bytes(plistlib.dumps({"Label": "actions.runner.generic-ci", "WorkingDirectory": str(generic_runner)}))
+            self.assertEqual(runners.detect_local_runner_venv(home=generic_home, env={"HOME": str(generic_home)}), Path(os.path.abspath(str(venv))))
+            with mock.patch.object(runners, "SYSTEM_SYSTEMD_DIR", generic_home / "empty-etc-systemd"):
+                self.assertIsNone(runners.detect_local_runner_venv(home=generic_home, env={"HOME": str(generic_home)}))
 
     def test_upgrade_and_add_flows_token_isolation_and_cli_dispatch(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -277,6 +302,12 @@ class RunnersTests(unittest.TestCase):
             probed_bins: list[str] = []
             py312_rep = runners.run_runners_status(home=home, venv_path=custom_v1, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: (probed_bins.append(argv[0]), subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n" if argv[0].endswith("python3.12") else "code-mower 1.9.0\n", ""))[1])
             self.assertEqual((str(py312) in probed_bins, py312_rep["healthy"], py312_rep["version_drift"], any("python3.12" in i and "1.8.0" in i for i in py312_rep["issues"])), (True, False, True, True))
+            # `runners upgrade` probes, upgrades via `<interpreter> -m pip`, and verifies the exact configured interpreter (e.g. bin/python3.12 at 1.8.0 even when bin/python is already 1.9.0)
+            py312_cmds, py312_state = [], {"upgraded": False}
+            py312_fail = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: (py312_cmds.append(list(argv)), subprocess.CompletedProcess(argv, 0, ("code-mower 1.8.0\n" if argv[0].endswith("python3.12") else "code-mower 1.9.0\n") if "--version" in argv else "ok\n", ""))[1])
+            self.assertEqual((py312_fail["ok"], py312_fail["status"], [str(py312), "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"] in py312_cmds), (False, "verification_failed", True))
+            py312_ok = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, ("code-mower 1.9.0\n" if (py312_state["upgraded"] or not argv[0].endswith("python3.12")) else "code-mower 1.8.0\n"), "") if "--version" in argv else (py312_state.update(upgraded=True) or subprocess.CompletedProcess(argv, 0, "ok\n", "")))
+            self.assertEqual((py312_ok["ok"], py312_ok["status"], py312_ok["before_version"], py312_ok["after_version"]), (True, "updated", "1.8.0", "1.9.0"))
             # Missing specific Python executable inside a valid venv (e.g. bin/python3.11) is rejected
             (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python3.11'}\n", encoding="utf-8")
             (existing / ".env").write_text("USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\n", encoding="utf-8")
