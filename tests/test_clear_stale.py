@@ -733,6 +733,7 @@ class ClearStaleTests(unittest.TestCase):
             "--dispatch-input", "pr_number={pr}", "--json",
         ]
         wf_calls: list[tuple[str, str, dict[str, str]]] = []
+        ordered_ops: list[tuple[str, object]] = []
         applied.clear()
         requests.clear()
         with mock.patch.dict(os.environ, env, clear=False), \
@@ -740,14 +741,52 @@ class ClearStaleTests(unittest.TestCase):
                 mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["devin-audit-done"]), \
                 mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
                 mock.patch.object(clear_stale, "fetch_pr_commit_messages", side_effect=OSError("timed out")), \
-                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
-                mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=lambda m, p, **kw: requests.append((m, p, kw.get("body")))), \
+                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: (applied.append(d.add_label), ordered_ops.append(("apply", d.add_label)))), \
+                mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=lambda m, p, **kw: (requests.append((m, p, kw.get("body"))), ordered_ops.append((m, p, kw.get("body"))))), \
                 mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
             out = io.StringIO()
             with redirect_stdout(out):
                 rc1 = clear_stale.main(wf_argv)
         self.assertEqual((rc1, json.loads(out.getvalue())["dispatch_requested"], applied, wf_calls), (1, False, ["needs-devin-audit"], []))
-        self.assertEqual(requests, [("POST", "/repos/owner/repo/issues/42/labels", {"labels": ["devin-audit-dispatch-pending"]})])
+        # Recovery marker is persisted strictly BEFORE apply_label_decision removes terminal labels.
+        self.assertEqual(ordered_ops, [
+            ("POST", "/repos/owner/repo/issues/42/labels", {"labels": ["devin-audit-dispatch-pending"]}),
+            ("apply", "needs-devin-audit"),
+        ])
+
+        # When both stale terminal label and recovery marker exist, marker is retained if dispatch_workflow raises
+        # and deleted ONLY AFTER dispatch_workflow succeeds.
+        ordered_ops.clear()
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["devin-audit-done", "devin-audit-dispatch-pending"]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
+                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: ordered_ops.append(("apply", d.remove_labels))), \
+                mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=lambda m, p, **_: ordered_ops.append((m, p))), \
+                mock.patch.object(clear_stale, "dispatch_workflow", side_effect=RuntimeError("dispatch failed")):
+            with self.assertRaises(RuntimeError):
+                clear_stale.main(wf_argv)
+        self.assertEqual(ordered_ops, [("apply", ("devin-audit-done", "devin-audit-blocked"))])
+
+        ordered_ops.clear()
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["devin-audit-done", "devin-audit-dispatch-pending"]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
+                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: ordered_ops.append(("apply", d.remove_labels))), \
+                mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=lambda m, p, **_: ordered_ops.append((m, p))), \
+                mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: ordered_ops.append(("dispatch", w))):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc_both = clear_stale.main(wf_argv)
+        self.assertEqual(rc_both, 0)
+        self.assertEqual(ordered_ops, [
+            ("apply", ("devin-audit-done", "devin-audit-blocked")),
+            ("dispatch", "devin-audit-bridge.yml"),
+            ("DELETE", "/repos/owner/repo/issues/42/labels/devin-audit-dispatch-pending"),
+        ])
 
         requests.clear()
         wf_calls.clear()

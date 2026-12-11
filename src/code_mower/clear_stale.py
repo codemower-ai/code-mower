@@ -114,6 +114,7 @@ class StaleClearResult:
     lineage_history_incomplete: bool = False
     dispatch_recovery: bool = False
     extra_add_labels: tuple[str, ...] = ()
+    post_dispatch_remove_labels: tuple[str, ...] = ()
 
 
 def _normalize_lane_name(lane_name: str) -> str:
@@ -289,6 +290,11 @@ def _apply_clear_decision(
     tokens: Sequence[GitHubToken],
     extra_add_labels: Sequence[str] = (),
 ) -> None:
+    if extra_add_labels:
+        github_request_with_fallback(
+            "POST", f"/repos/{repo}/issues/{decision.issue_number}/labels",
+            tokens=tokens, body={"labels": list(extra_add_labels)},
+        )
     if decision.add_label:
         apply_label_decision(repo, decision, tokens=tokens)
     else:
@@ -297,11 +303,6 @@ def _apply_clear_decision(
                 "DELETE", f"/repos/{repo}/issues/{decision.issue_number}/labels/{quote(label, safe='')}",
                 tokens=tokens, allow_missing=True,
             )
-    if extra_add_labels:
-        github_request_with_fallback(
-            "POST", f"/repos/{repo}/issues/{decision.issue_number}/labels",
-            tokens=tokens, body={"labels": list(extra_add_labels)},
-        )
 
 
 def _comment_created_at(comment: dict[str, Any]) -> str:
@@ -552,9 +553,10 @@ def resolve_stale_clear_decision(
             trusted_terminal_author=current_comment.author,
         )
 
+    defer_marker_removal = direct_workflow_dispatch and dispatch_pending_present
     stale_remove = (
         (config.done_label, config.blocked_label, pending_marker)
-        if dispatch_pending_present
+        if dispatch_pending_present and not defer_marker_removal
         else (config.done_label, config.blocked_label)
     )
     decision = LabelDecision(
@@ -573,7 +575,8 @@ def resolve_stale_clear_decision(
         trusted_terminal_status=current_comment.status if current_comment else None,
         trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
         trusted_terminal_author=current_comment.author if current_comment else None,
-        dispatch_recovery=direct_workflow_dispatch and dispatch_pending_present,
+        dispatch_recovery=defer_marker_removal,
+        post_dispatch_remove_labels=(pending_marker,) if defer_marker_removal else (),
     )
 
 
@@ -834,6 +837,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 tokens=tokens,
             )
             dispatch_requested = True
+            for label in result.post_dispatch_remove_labels:
+                github_request_with_fallback(
+                    "DELETE",
+                    f"/repos/{repo}/issues/{issue_number}/labels/{quote(label, safe='')}",
+                    tokens=tokens,
+                    allow_missing=True,
+                )
 
     should_repo_dispatch = (
         bool(args.repository_dispatch_event)
