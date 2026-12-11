@@ -80,7 +80,7 @@ _EXTRA_PROVIDER_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("gemini", "google", ("gemini", "gemini-cli", "gemini-audit", "google-gemini")),
     ("cursor", "cursor", ("cursor-agent",)),
     ("devin", "cognition", ("devin-audit", "cognition")),
-    ("grok-bot", "xai", ("grok-bot", "xai")),
+    ("grok-bot", "xai", ("xai",)),
     ("muse", "muse", ("muse-audit",)),
     ("hermes", "hermes", ("hermes", "hermes-cli", "hermes-audit")),
     ("human", "human", ("human", "operator")),
