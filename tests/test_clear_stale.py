@@ -960,6 +960,30 @@ class ClearStaleTests(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(exc_cfg, {"enabled": True, "labels": {"builder:devin": "devin"}})
 
+            # Malformed code-mower.yml propagates policy_error when authorities still depend on config,
+            # even when CODE_MOWER_AUTHOR_EXCLUSION_JSON is supplied via env; an explicit authority override clears it.
+            bad_cfg_path = Path(tmp) / "bad-code-mower.yml"
+            bad_cfg_path.write_text("- not-a-mapping\n", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {**base_clear, "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": True})},
+                clear=False,
+            ):
+                _, auths, err = clear_stale._load_clear_stale_policy(bad_cfg_path)
+            self.assertEqual(auths, ())
+            self.assertIsNotNone(err)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **base_clear,
+                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": True}),
+                    "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "override-auth",
+                },
+                clear=False,
+            ):
+                _, auths, err = clear_stale._load_clear_stale_policy(bad_cfg_path)
+            self.assertEqual((err, auths), (None, ("override-auth",)))
+
             # Generated clear-stale workflows embed configured exclusion & authority defaults alongside *_OVERRIDE vars
             # so repos initialized from external config without committed code-mower.yml preserve their policy.
             starter = Path(__file__).resolve().parents[1] / "src/code_mower/templates/code-mower.example.yml"

@@ -247,12 +247,21 @@ def _load_clear_stale_policy(
     else:
         exclusion_cfg = {"enabled": False}
 
-    try:
-        authorities = _resolve_lineage_authorities(parsed_cfg)
-    except (TypeError, ValueError) as exc:
-        authorities = ()
+    needs_config_authorities = not (
+        _split_authorities(os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE") or "")
+        or _split_authorities(os.environ.get("CODE_MOWER_DECISION_AUTHORITIES") or "")
+    )
+    if config_error is not None and needs_config_authorities:
+        authorities: tuple[str, ...] = ()
         if policy_error is None:
-            policy_error = f"invalid decision authorities in {candidate}: {exc}"
+            policy_error = config_error
+    else:
+        try:
+            authorities = _resolve_lineage_authorities(parsed_cfg)
+        except (TypeError, ValueError) as exc:
+            authorities = ()
+            if policy_error is None:
+                policy_error = f"invalid decision authorities in {candidate}: {exc}"
     return exclusion_cfg, authorities, policy_error
 
 
