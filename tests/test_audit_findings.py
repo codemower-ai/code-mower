@@ -218,17 +218,18 @@ class AuditFindingsTests(unittest.TestCase):
                 direct_edited = {"id": 90, "user": {"login": "codex-audit-bot[bot]"}, "created_at": "2026-12-11T00:00:05Z", "updated_at": "2026-12-11T00:00:50Z", "body": f"## Codex audit edited\n\nHead SHA: `{SHA_CURR}`\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n"}
                 rc_sr, out_sr, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a: [direct_same])
                 data_sr = json.loads(out_sr)
-                self.assertEqual((rc_sr, data_sr["source"], [f["finding_id"] for f in data_sr["findings"]]), (0, "local_verdicts", ["F8"]))
+                self.assertEqual((rc_sr, data_sr["source"], [f["finding_id"] for f in data_sr["findings"]], data_sr["lanes"][0]["created_at"]), (0, "local_verdicts", ["F8"], "2026-12-11T00:00:20Z"))
                 for stale_comment in (direct_rerun_diff_body, direct_edited):
                     rc_dr, out_dr, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a, c=stale_comment: [c])
                     data_dr = json.loads(out_dr)
                     self.assertEqual((rc_dr, data_dr["source"], data_dr["lanes"][0]["findings_available"]), (0, "pr_comment", False))
 
-                # Workflow rerun attempts: mismatched run_attempt or older attempt without run_attempt must NOT supplement publication.
+                # Workflow rerun attempts: mismatched or missing local run_attempt (even with newer timestamp) must NOT supplement a published source_run_attempt.
                 pub_r1 = {"verdict": "BLOCKED", "created_at": "2026-12-11T00:00:20Z", "findings_available": False}
                 loc_old = {"verdict": "BLOCKED", "created_at": "2026-12-11T00:00:10Z", "findings_available": True}
+                loc_new = {"verdict": "BLOCKED", "created_at": "2026-12-11T00:00:30Z", "findings_available": True}
                 self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_old, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=1))
-                self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_old, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=None))
+                self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_new, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=None))
                 self.assertTrue(audit_findings._can_supplement_published(pub_r1, loc_old, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=2))
                 _write_local(root5, "20261211T000040Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:40Z", [{"finding_id": "F10", "severity": "P1", "file": "src/r2.py", "line": 1, "title": "Rerun"}], extra={"source_run_id": 100, "source_run_attempt": 2})
                 meta_att1 = _pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=None, created_at=1_796_947_220)

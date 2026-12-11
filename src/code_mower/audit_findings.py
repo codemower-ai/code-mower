@@ -392,8 +392,8 @@ def _can_supplement_published(
     if pub_run_id is not None and local_run_id is not None:
         if pub_run_id != local_run_id:
             return False
-        if pub_run_attempt is not None and local_run_attempt is not None:
-            return pub_run_attempt == local_run_attempt
+        if pub_run_attempt is not None:
+            return local_run_attempt == pub_run_attempt
     if exact_comment_match:
         return True
     parsed_pub = None if pub_epoch is not None else _parse_utc_timestamp(pub.get("created_at"))
@@ -493,6 +493,8 @@ def extract_findings_from_local_verdicts(
 
 def _merge_supplemented_lane(pub: Mapping[str, Any], local: Mapping[str, Any]) -> dict[str, Any]:
     merged = dict(local)
+    if pub.get("created_at"):
+        merged["created_at"] = pub["created_at"]
     pub_total = pub.get("finding_count") if type(pub.get("finding_count")) is int else 0
     loc_total = local.get("finding_count") if type(local.get("finding_count")) is int else 0
     findings = local.get("findings") or []
