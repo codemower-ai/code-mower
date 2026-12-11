@@ -308,7 +308,33 @@ def extract_findings_from_pr_comments(
     return by_lane
 
 
-def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str, target_lanes: Sequence[str], verdicts_dir: Path | str | None = None, env: Mapping[str, str] | None = None, run_ids_out: dict[str, int] | None = None) -> dict[str, dict[str, Any]]:
+def _can_supplement_published(
+    pub: Mapping[str, Any], local: Mapping[str, Any], *, pub_epoch: int | None = None, pub_run_id: int | None = None, local_run_id: int | None = None
+) -> bool:
+    if not local.get("findings_available") or local["verdict"] != pub["verdict"]:
+        return False
+    if pub_run_id is not None and local_run_id is not None:
+        return pub_run_id == local_run_id
+    parsed_pub = None if pub_epoch is not None else mcp_server._parse_utc_timestamp(pub.get("created_at"))
+    pub_ts = float(pub_epoch) if pub_epoch is not None else (parsed_pub[0] if parsed_pub is not None else None)
+    if pub_ts is None:
+        return True
+    loc_ts = mcp_server._parse_utc_timestamp(local.get("created_at"))
+    return loc_ts is not None and loc_ts[0] >= pub_ts
+
+
+def extract_findings_from_local_verdicts(
+    *,
+    repo: str,
+    pr: int,
+    target_sha: str,
+    target_lanes: Sequence[str],
+    verdicts_dir: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    published_lanes: Mapping[str, Mapping[str, Any]] | None = None,
+    published_epochs: Mapping[str, int] | None = None,
+    published_run_ids: Mapping[str, int] | None = None,
+) -> dict[str, dict[str, Any]]:
     eff = os.environ if env is None else env
     cfg = str(eff.get(VERDICTS_DIR_ENV) or eff.get("CODE_MOWER_VERDICT_ARTIFACT_DIR") or "").strip()
     raw = Path(verdicts_dir).expanduser() if verdicts_dir is not None else (Path(cfg).expanduser() if cfg else va._verdict_artifact_root(quarantine=False))
@@ -332,8 +358,11 @@ def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str,
     except OSError as exc:
         raise AuditFindingsError("INVALID_ARTIFACT", "unable to inspect verdicts directory") from exc
     sorted_candidates = sorted(candidates, key=lambda item: (item[1].name, str(item[0])), reverse=True)
-    best: dict[str, tuple[tuple[int, float, str], dict[str, Any], str | None, str]] = {}
+    best: dict[str, tuple[tuple[int, int, float, str], dict[str, Any], dict[str, Any] | None, str | None, str]] = {}
     for target_lane in sorted(set(target_lanes)):
+        pub = published_lanes.get(target_lane) if published_lanes else None
+        pub_epoch = published_epochs.get(target_lane) if published_epochs else None
+        pub_rid = published_run_ids.get(target_lane) if published_run_ids else None
         lane_entries = [item for item in sorted_candidates if f"{target_lane}-audit-" in item[1].name]
         for hdir, entry in (lane_entries or sorted_candidates)[:MAX_SCAN_FILES]:
             try:
@@ -348,32 +377,27 @@ def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str,
             parsed_ts = mcp_server._parse_utc_timestamp(raw_ts) if raw_ts else None
             if lane != target_lane or not verdict or (raw_ts and parsed_ts is None) or not isinstance(payload.get("repo"), str) or payload["repo"].casefold() != repo.casefold() or mcp_server._normalize_stored_pr_number(payload.get("pr_number")) != pr or payload.get("head_sha_start") != target_sha or payload.get("head_sha_end") != target_sha or payload.get("quarantined") is True or payload.get("quarantine_reason") or va.is_fixture_verdict_artifact(payload):
                 continue
-            sort_key, iso_ts = ((1, parsed_ts[0], entry.name), parsed_ts[1]) if parsed_ts else ((0, 0.0, entry.name), None)
-            if target_lane not in best or sort_key > best[target_lane][0]:
-                best[target_lane] = (sort_key, payload, iso_ts, verdict)
+            ts_rank, ts_val, iso_ts = (1, parsed_ts[0], parsed_ts[1]) if parsed_ts else (0, 0.0, None)
+            cand_entry: dict[str, Any] | None = None
+            exact_run = 0
+            if pub is not None:
+                try:
+                    cand_entry = _lane_entry(target_lane, verdict, iso_ts, payload)
+                except AuditFindingsError:
+                    continue
+                cand_rid = _extract_local_run_id(payload)
+                if not _can_supplement_published(pub, cand_entry, pub_epoch=pub_epoch, pub_run_id=pub_rid, local_run_id=cand_rid):
+                    continue
+                exact_run = 1 if (pub_rid is not None and cand_rid == pub_rid) else 0
+            rank_key = (exact_run, ts_rank, ts_val, entry.name)
+            if target_lane not in best or rank_key > best[target_lane][0]:
+                best[target_lane] = (rank_key, payload, cand_entry, iso_ts, verdict)
     results: dict[str, dict[str, Any]] = {}
-    for lane, (_, payload, iso_ts, verdict) in best.items():
+    for lane, (_, payload, cand_entry, iso_ts, verdict) in best.items():
         if "CODE_MOWER_CONTEXT_REVIEW:" in str(payload.get("comment_body") or ""):
             raise AuditFindingsError("CONTEXT_BOUND_ARTIFACT", "context-bound verdict artifacts require the authorized context path")
-        if run_ids_out is not None and (rid := _extract_local_run_id(payload)) is not None:
-            run_ids_out[lane] = rid
-        results[lane] = _lane_entry(lane, verdict, iso_ts, payload)
+        results[lane] = cand_entry if cand_entry is not None else _lane_entry(lane, verdict, iso_ts, payload)
     return results
-
-
-def _can_supplement_published(
-    pub: Mapping[str, Any], local: Mapping[str, Any], *, pub_epoch: int | None = None, pub_run_id: int | None = None, local_run_id: int | None = None
-) -> bool:
-    if not local.get("findings_available") or local["verdict"] != pub["verdict"]:
-        return False
-    if pub_run_id is not None and local_run_id is not None:
-        return pub_run_id == local_run_id
-    parsed_pub = None if pub_epoch is not None else mcp_server._parse_utc_timestamp(pub.get("created_at"))
-    pub_ts = float(pub_epoch) if pub_epoch is not None else (parsed_pub[0] if parsed_pub is not None else None)
-    if pub_ts is None:
-        return True
-    loc_ts = mcp_server._parse_utc_timestamp(local.get("created_at"))
-    return loc_ts is not None and loc_ts[0] >= pub_ts
 
 
 def fetch_audit_findings(*, repo: str, pr: object, sha: str | None = None, lane: str = "all", verdicts_dir: Path | str | None = None, local_only: bool = False, gh_api: Callable[[Sequence[str]], Any] | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -383,15 +407,17 @@ def fetch_audit_findings(*, repo: str, pr: object, sha: str | None = None, lane:
     else:
         _require(not local_only, "INVALID_INPUT", "--sha is required when --local-only is set")
         target_sha = _resolve_pr_head_sha(repo_slug, pr_num, gh_api=runner)
-    pr_epochs, pr_run_ids, local_run_ids = {}, {}, {}
+    pr_epochs, pr_run_ids = {}, {}
     pr_lanes = {} if local_only else extract_findings_from_pr_comments(_flatten_comments(runner(["--paginate", "--slurp", f"repos/{repo_slug}/issues/{pr_num}/comments?per_page=100"])), pr=pr_num, target_sha=target_sha, target_lanes=target_lanes, env=env, epochs_out=pr_epochs, run_ids_out=pr_run_ids)
     needed_lanes = tuple(name for name in target_lanes if name not in pr_lanes or not pr_lanes[name]["findings_available"])
     if not needed_lanes:
         lanes_map, source = pr_lanes, "pr_comment"
     else:
-        local_lanes = extract_findings_from_local_verdicts(repo=repo_slug, pr=pr_num, target_sha=target_sha, target_lanes=needed_lanes, verdicts_dir=verdicts_dir, env=env, run_ids_out=local_run_ids)
-        upgraded = {k: v for k, v in local_lanes.items() if k not in pr_lanes or _can_supplement_published(pr_lanes[k], v, pub_epoch=pr_epochs.get(k), pub_run_id=pr_run_ids.get(k), local_run_id=local_run_ids.get(k))}
-        lanes_map, source = ({**pr_lanes, **upgraded}, "local_verdicts") if upgraded else (pr_lanes, "pr_comment")
+        local_lanes = extract_findings_from_local_verdicts(
+            repo=repo_slug, pr=pr_num, target_sha=target_sha, target_lanes=needed_lanes, verdicts_dir=verdicts_dir, env=env,
+            published_lanes=pr_lanes, published_epochs=pr_epochs, published_run_ids=pr_run_ids,
+        )
+        lanes_map, source = ({**pr_lanes, **local_lanes}, "local_verdicts") if local_lanes else (pr_lanes, "pr_comment")
         _require(bool(lanes_map), "NO_VERDICTS_FOUND", "no audit verdicts found for target PR head SHA")
     ordered = [lanes_map[name] for name in sorted(lanes_map)]
     flat = sorted(({"lane": e["lane"], **f} for e in ordered for f in e["findings"]), key=lambda x: (SEVERITY_RANK.get(x["severity"], 4), x["lane"], x["finding_id"]))
