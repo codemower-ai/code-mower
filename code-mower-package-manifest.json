@@ -603,6 +603,11 @@
       "target": "src/code_mower/agent_rules.py"
     },
     {
+      "kind": "core",
+      "source": "src/code_mower/agent_setup.py",
+      "target": "src/code_mower/agent_setup.py"
+    },
+    {
       "kind": "reviewer",
       "source": "src/code_mower/antigravity_cli_audit_pr.py",
       "target": "src/code_mower/antigravity_cli_audit_pr.py"

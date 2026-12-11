@@ -36,6 +36,7 @@ if __package__ in {None, ""}:
     )
 
 from . import __version__
+from . import agent_setup as code_mower_agent_setup
 from . import antigravity_cli_audit_pr
 from . import antigravity_sdk_probe
 from . import blind_review_coordinator
@@ -447,6 +448,7 @@ CommandHandler = Callable[[list[str]], int]
 
 
 COMMAND_DESCRIPTIONS: dict[str, str] = {
+    "agent": "Configure default AI builder identity and commit-trailer hook.",
     "session": "Prepare session briefs and manage private remote work.",
     "slack": "Prepare optional private Slack setup and inspect redacted readiness.",
     "antigravity-cli": "Run an Antigravity/Gemini CLI structured audit lane.",
@@ -611,6 +613,7 @@ def _top_level_help(show_all: bool) -> str:
 
 
 COMMAND_HANDLERS: dict[str, CommandHandler] = {
+    "agent": code_mower_agent_setup.main,
     "antigravity-cli": antigravity_cli_audit_pr.main,
     "blind-review": blind_review_coordinator.main,
     "board": code_mower_board.main,
