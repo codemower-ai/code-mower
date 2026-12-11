@@ -50,7 +50,31 @@ def _iter_strings(obj: Any, *, key: str = "") -> Sequence[tuple[str, str]]:
     return out
 
 
+_APP_IF_ENABLED_RE = re.compile(
+    r"^(?:true|steps\.[\w-]+\.outputs\.enabled\s*==\s*['\"]true['\"]|"
+    r"secrets\.CODE_MOWER_APP_ID\s*!=\s*['\"]{2}\s*&&\s*secrets\.CODE_MOWER_APP_PRIVATE_KEY\s*!=\s*['\"]{2}|"
+    r"secrets\.CODE_MOWER_APP_PRIVATE_KEY\s*!=\s*['\"]{2}\s*&&\s*secrets\.CODE_MOWER_APP_ID\s*!=\s*['\"]{2})$",
+    flags=re.IGNORECASE,
+)
+
+
+def _step_if_allows_app_token(step: Mapping[str, Any]) -> bool:
+    if "if" not in step or step["if"] is None or step["if"] is True:
+        return True
+    if step["if"] is False or not isinstance(step["if"], str):
+        return False
+    expr = step["if"].strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    return bool(_APP_IF_ENABLED_RE.fullmatch(expr))
+
+
 def _step_app_token_id(step: Mapping[str, Any]) -> str | None:
+    uses = str(step.get("uses") or "").strip().casefold()
+    if not uses.startswith("actions/create-github-app-token@"):
+        return None
+    if not _step_if_allows_app_token(step):
+        return None
     with_block = step.get("with")
     if not isinstance(with_block, Mapping) or not step.get("id"):
         return None

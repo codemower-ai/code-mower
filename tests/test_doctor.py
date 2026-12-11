@@ -107,7 +107,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             wf_dir.mkdir(parents=True)
             # Standard gate workflow with permission-contents: read cannot perform auto-merge via App token.
             (wf_dir / "code-mower-gate.yml").write_text(
-                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: read\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
+                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        if: steps.app-token-check.outputs.enabled == 'true'\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: read\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
                 encoding="utf-8",
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json") as api_mock:
@@ -119,13 +119,21 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             self.assertEqual(automerge_ro.status, "fail")
             # Write-capable App token (permission-contents: write + permission-pull-requests: write) satisfies promoted auto-merge fallback with caveat.
             (wf_dir / "code-mower-gate.yml").write_text(
-                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: write\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
+                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: write\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
                 encoding="utf-8",
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[(None, {"returncode": 1}), (None, {"returncode": 1})]):
                 automerge_app = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp))
             self.assertEqual((automerge_app.status, automerge_app.detail["credential_source"], automerge_app.detail["capability_verified"]), ("pass", "github_app_fallback", False))
             self.assertIn("Contents:write", automerge_app.detail["verification_note"])
+            # Disabled (`if: false`) or non-`actions/create-github-app-token@` step does NOT satisfy App coverage.
+            for bad_step in (
+                "      - id: app-token\n        if: false\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+                "      - id: app-token\n        uses: custom/not-app-token@v1\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+            ):
+                (wf_dir / "code-mower-gate.yml").write_text(f"jobs:\n  gate:\n    steps:\n{bad_step}      - env:\n          GH_TOKEN: ${{{{ steps.app-token.outputs.token || secrets.DISPATCH_TOKEN }}}}\n        run: 'automerge_token=\"${{CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${{GH_TOKEN:-}}}}\"'\n", encoding="utf-8")
+                with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
+                    self.assertEqual(check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp)).status, "warn")
             # Unrelated workflow with write-capable App token does NOT satisfy gate automerge when gate workflow lacks it.
             (wf_dir / "code-mower-gate.yml").write_text(
                 "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: read\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
@@ -202,9 +210,15 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertNotIn("Alice", str(user_fail.as_dict()))
         org_fail = check_trusted_bot_authors_human_owner(
             gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}},
-            config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1, variable_values={"CLAUDE_AUDIT_BOT_AUTHORS": "@Bob", "CODEX_BOT_AUTHORS": "github-actions[bot]"},
+            config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1, variable_values={"CLAUDE_AUDIT_BOT_AUTHORS": "Bob", "CODEX_BOT_AUTHORS": "github-actions[bot]"},
         )
         self.assertEqual((org_fail.status, org_fail.detail["conflicting_variables"]), ("fail", ["CLAUDE_AUDIT_BOT_AUTHORS"]))
+        # Exact comma-only CSV parity with audit_labeler_lib._author_csv_set (no @ stripping or whitespace split).
+        csv_parity = check_trusted_bot_authors_human_owner(
+            gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}},
+            config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1, variable_values={"CLAUDE_AUDIT_BOT_AUTHORS": "@Bob, alice bob", "CODEX_BOT_AUTHORS": "github-actions[bot]"},
+        )
+        self.assertEqual(csv_parity.status, "pass")
         org_unknown = check_trusted_bot_authors_human_owner(
             gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}},
             config={"owner_surface": {"owner_login": "TODO_OWNER_LOGIN"}}, http_timeout=1, variable_values={"CODEX_BOT_AUTHORS": "acme-org, github-actions[bot]", "CLAUDE_AUDIT_BOT_AUTHORS": "github-actions[bot]"},

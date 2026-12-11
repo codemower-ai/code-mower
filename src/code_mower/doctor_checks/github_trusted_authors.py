@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-import re
 from typing import Any, Mapping
 
 from .common import DoctorCheck, STATUS_FAIL, STATUS_PASS, STATUS_SKIP
@@ -12,11 +11,10 @@ from .github_api import _github_api_json
 BOT_AUTHOR_VARIABLES = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS")
 OWNER_LOGIN_VARIABLE = "CODE_MOWER_OWNER_LOGIN"
 _OWNER_LOGIN_PLACEHOLDER = "todo_owner_login"
-_AUTHOR_SPLIT_RE = re.compile(r"[\s,]+")
 
 
 def parse_author_list(raw_value: str) -> tuple[str, ...]:
-    return tuple(item.lstrip("@") for item in _AUTHOR_SPLIT_RE.split(raw_value.strip()) if item.lstrip("@"))
+    return tuple(author.strip() for author in raw_value.split(",") if author.strip())
 
 
 def extract_human_owner_logins(
@@ -24,7 +22,7 @@ def extract_human_owner_logins(
 ) -> frozenset[str]:
     candidates: list[str] = []
     owner = repo_payload.get("owner") if isinstance(repo_payload, Mapping) else None
-    if isinstance(owner, Mapping) and str(owner.get("type") or "").strip().casefold() == "user" and owner.get("login"):
+    if isinstance(owner, Mapping) and str(owner.get("type") or "").strip().lower() == "user" and owner.get("login"):
         candidates.append(str(owner["login"]))
     surface = config.get("owner_surface") if isinstance(config, Mapping) else None
     if isinstance(surface, Mapping) and surface.get("owner_login"):
@@ -32,17 +30,17 @@ def extract_human_owner_logins(
     if owner_login_var_value.strip():
         candidates.append(owner_login_var_value)
     return frozenset(
-        login.casefold()
+        login.lower()
         for raw in candidates
-        if (login := raw.strip().lstrip("@")) and login.casefold() != _OWNER_LOGIN_PLACEHOLDER and not login.casefold().endswith("[bot]")
+        if (login := raw.strip()) and login.lower() != _OWNER_LOGIN_PLACEHOLDER and not login.lower().endswith("[bot]")
     )
 
 
 def find_human_owner_in_bot_authors(variable_values: Mapping[str, str], human_owner_logins: Iterable[str]) -> list[str]:
-    owners = {login.strip().lstrip("@").casefold() for login in human_owner_logins if login.strip()}
+    owners = {login.strip().lower() for login in human_owner_logins if login.strip()}
     return sorted(
         name for name in BOT_AUTHOR_VARIABLES
-        if owners and ({entry.casefold() for entry in parse_author_list(str(variable_values.get(name) or ""))} & owners)
+        if owners and ({entry.lower() for entry in parse_author_list(str(variable_values.get(name) or ""))} & owners)
     )
 
 
