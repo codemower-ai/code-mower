@@ -115,22 +115,21 @@ def manual_update_guidance(info: InstallInfo) -> str:
 
 
 def build_update_command(
-    info: InstallInfo, version: str | None = None, *, which: Callable[[str], str | None] | None = None
+    info: InstallInfo, version: str, *, which: Callable[[str], str | None] | None = None
 ) -> list[str]:
-    """Return the exact subprocess argv list (`shell=False`) for the detected installer."""
+    """Return the exact version-pinned subprocess argv (`shell=False`) for the detected installer."""
     resolve = shutil.which if which is None else which
-    validated = validate_version(version) if version is not None else None
-    spec = f"{PACKAGE_NAME}=={validated}" if validated else PACKAGE_NAME
+    spec = f"{PACKAGE_NAME}=={validate_version(version)}"
     if info.method == "uv":
         if not resolve("uv"):
             raise SelfUpdateError("`uv` executable not found on PATH")
-        return ["uv", "tool", "install", "--reinstall", "--refresh-package", PACKAGE_NAME, spec] if validated else ["uv", "tool", "upgrade", PACKAGE_NAME]
+        return ["uv", "tool", "install", "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
     if info.method == "pipx":
         if not resolve("pipx"):
             raise SelfUpdateError("`pipx` executable not found on PATH")
-        return ["pipx", "install", "--force", spec] if validated else ["pipx", "upgrade", PACKAGE_NAME]
+        return ["pipx", "install", "--force", spec]
     if info.method == "pip":
-        return [info.executable, "-m", "pip", "install", "-U", spec]
+        return [info.executable, "-m", "pip", "install", "--upgrade", spec]
     raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
 
 
@@ -179,16 +178,21 @@ def _verify_installed_version(
 
 
 def _build_report(
-    *, status: str, info: InstallInfo, current_version: str, new_version: str, check_only: bool,
-    command: list[str] | None = None, update_available: bool | None = None, verified: bool | None = None, cwd: Path | None = None,
+    *, status: str, ok: bool, info: InstallInfo, current_version: str, target_version: str, new_version: str | None,
+    check_only: bool, command: list[str] | None = None, update_available: bool | None = None,
+    verified: bool | None = None, error: str | None = None, cwd: Path | None = None,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION, "status": status, "check_only": check_only, "current_version": current_version,
-        "new_version": new_version, "installer": info.method, "installer_reason": info.reason, "command": command,
+        "schema_version": SCHEMA_VERSION, "ok": ok, "status": status, "check_only": check_only,
+        "current_version": current_version, "target_version": target_version, "new_version": new_version,
+        "installer": info.method, "installer_reason": info.reason, "command": command,
         "agent_rules_path": AGENT_RULES_PATH, "agent_rules_present": ((cwd or Path.cwd()) / AGENT_RULES_PATH).is_file(),
-        "agent_update_summary": {"old_version": current_version, "new_version": new_version, "installer": info.method, "repo_workflows_note": REPO_WORKFLOWS_NOTE, "agent_rules": AGENT_RULES_PATH},
+        "agent_update_summary": {
+            "old_version": current_version, "new_version": new_version, "installer": info.method,
+            "repo_workflows_note": REPO_WORKFLOWS_NOTE, "agent_rules": AGENT_RULES_PATH,
+        },
     }
-    for key, val in (("update_available", update_available), ("verified", verified)):
+    for key, val in (("update_available", update_available), ("verified", verified), ("error", error)):
         if val is not None:
             report[key] = val
     if info.method in {"editable", "unmanaged"}:
@@ -199,8 +203,15 @@ def _build_report(
 def render_update_summary(report: Mapping[str, Any]) -> str:
     s = report["agent_update_summary"]
     rules = f"{AGENT_RULES_PATH} ({'present in repo' if report['agent_rules_present'] else 'see this file in Code Mower repos'})"
-    lines = ["AGENT_UPDATE_SUMMARY", f"status: {report['status']}", f"version: {s['old_version']} -> {s['new_version']}", f"installer: {s['installer']}", f"repo_workflows: {s['repo_workflows_note']}", f"agent_rules: {rules}"]
-    return "\n".join([*lines, f"guidance: {report['guidance']}"] if report.get("guidance") else lines) + "\n"
+    lines = [
+        "AGENT_UPDATE_SUMMARY", f"status: {report['status']}",
+        f"version: {s['old_version']} -> {s['new_version'] or 'unknown'}",
+        f"installer: {s['installer']}", f"repo_workflows: {s['repo_workflows_note']}", f"agent_rules: {rules}",
+    ]
+    for key in ("guidance", "error"):
+        if report.get(key):
+            lines.append(f"{key}: {report[key]}")
+    return "\n".join(lines) + "\n"
 
 
 def run_self_update(
@@ -216,10 +227,19 @@ def run_self_update(
         cur_v, tgt_v = Version(current_version), Version(target)
         avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
         status = "unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if avail else "up_to_date")
-        return _build_report(status=status, info=info, current_version=current_version, new_version=target, check_only=True, update_available=avail, cwd=cwd)
+        return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=target, check_only=True, update_available=avail, cwd=cwd)
+
+    if info.method in {"editable", "unmanaged"}:
+        raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
+    if validated is None:
+        target = fetch_pypi_version(None, opener=opener)
+        if Version(current_version) >= Version(target):
+            return _build_report(status="up_to_date", ok=True, info=info, current_version=current_version, target_version=target, new_version=current_version, check_only=False, verified=True, cwd=cwd)
+    else:
+        target = validated
 
     runner, resolver = (subprocess.run if run is None else run), (shutil.which if which is None else which)
-    argv = build_update_command(info, validated, which=resolver)
+    argv = build_update_command(info, target, which=resolver)
     try:
         proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -227,12 +247,19 @@ def run_self_update(
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise SelfUpdateError(f"installer failed ({' '.join(argv)}): {detail[-1] if detail else f'exit code {proc.returncode}'}")
+
     verified_version = _verify_installed_version(info, run=runner, which=resolver)
-    if validated is not None and verified_version is not None and Version(verified_version) != Version(validated):
-        raise SelfUpdateError(f"requested version {validated}, but verified binary reported {verified_version}")
-    new_version = verified_version or validated or current_version
-    status = "updated" if new_version != current_version else "up_to_date"
-    return _build_report(status=status, info=info, current_version=current_version, new_version=new_version, check_only=False, command=argv, verified=verified_version is not None, cwd=cwd)
+    if verified_version is None or Version(verified_version) != Version(target):
+        if verified_version is None:
+            msg = f"installer succeeded, but post-install version verification failed (expected {target})"
+        elif Version(verified_version) == Version(current_version):
+            msg = f"installer succeeded, but post-install verification still reported old version {verified_version} instead of target {target}"
+        else:
+            msg = f"installer succeeded, but post-install verification reported {verified_version} instead of target {target}"
+        return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target, new_version=verified_version, check_only=False, command=argv, verified=False, error=msg, cwd=cwd)
+
+    status = "updated" if Version(verified_version) != Version(current_version) else "up_to_date"
+    return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=verified_version, check_only=False, command=argv, verified=True, cwd=cwd)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -245,9 +272,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = run_self_update(version=args.version, check=args.check)
     except (ValueError, SelfUpdateError) as exc:
         if args.json:
-            print(json.dumps({"schema_version": SCHEMA_VERSION, "status": "error", "error": str(exc)}, indent=2, sort_keys=True))
+            print(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True))
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_update_summary(report), end="\n" if args.json else "")
-    return 0
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(render_update_summary(report), end="", file=sys.stdout if report["ok"] else sys.stderr)
+    return 0 if report["ok"] else 1
