@@ -474,7 +474,10 @@ def _resolve_discovered_venv(runners: Sequence[Mapping[str, Any]], *, venv_path:
             collected.append(default_abs)
     if not collected:
         return resolve_runner_venv_path(env=env_map, home=base_home), [], invalid_py
-    unique = list(dict.fromkeys(collected))
+    by_real: dict[str, str] = {}
+    for p in collected:
+        by_real.setdefault(os.path.realpath(p), p)
+    unique = list(by_real.values())
     if len(unique) > 1:
         return Path(unique[0]), unique, invalid_py
     return Path(unique[0]), [], invalid_py

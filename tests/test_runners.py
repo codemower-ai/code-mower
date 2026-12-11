@@ -394,6 +394,13 @@ class RunnersTests(unittest.TestCase):
             (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\nCODEX_AUDIT_VENV_PATH={custom_v2}\n", encoding="utf-8")
             disc_up = runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             self.assertEqual((disc_up["venv_path"], disc_up["affected_runners"]), (os.path.abspath(str(custom_v1)), ["mac-demo", "r1"]))
+            # Two runners referencing the same venv via a symlinked parent directory alias (equivalent realpath) do NOT conflict
+            alias_parent = home / "venv-parent-alias"
+            alias_parent.symlink_to(custom_v1.parent)
+            (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={alias_parent / custom_v1.name / 'bin/python'}\n", encoding="utf-8")
+            alias_up = runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
+            self.assertEqual((os.path.realpath(alias_up["venv_path"]), alias_up["affected_runners"]), (os.path.realpath(str(custom_v1)), ["mac-demo", "r1"]))
+            (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\nCODEX_AUDIT_VENV_PATH={custom_v2}\n", encoding="utf-8")
             # Unconfigured unpacked target dir (has config.sh, no .runner/.env) AND unrelated generic CI runner (outside code-mower-audit-runners, no CODE_MOWER_PYTHON or code-mower-audit label) are excluded from conflict detection and affected_runners
             unpacked = home / "code-mower-audit-runners/mac-demo-2"
             unpacked.mkdir(parents=True)
