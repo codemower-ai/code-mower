@@ -38,8 +38,8 @@ SEVERITY_RANK = audit_publication.FINDING_SEVERITY_RANK
 
 def _trusted_lane_authors(lane: str, env: Mapping[str, str] | None) -> frozenset[str]:
     eff = os.environ if env is None else env
-    extra = {tok.strip().casefold() for var in LANE_AUTHOR_ENV_VARS.get(lane, ()) for tok in str(eff.get(var) or "").split(",") if tok.strip()}
-    return frozenset(a.casefold() for a in LANE_DEFAULT_AUTHORS.get(lane, ())) | extra
+    configured = frozenset(tok.strip().casefold() for var in LANE_AUTHOR_ENV_VARS.get(lane, ()) for tok in str(eff.get(var) or "").split(",") if tok.strip())
+    return configured if configured else frozenset(a.casefold() for a in LANE_DEFAULT_AUTHORS.get(lane, ()))
 
 
 def _comment_author_login(comment: Mapping[str, Any]) -> str:

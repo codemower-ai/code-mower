@@ -93,6 +93,17 @@ class AuditFindingsTests(unittest.TestCase):
         data_p = json.loads(out_p)
         self.assertEqual((rc_p, data_p["source"], data_p["lanes"][0]["verdict"], data_p["lanes"][0]["findings"], data_p["lanes"][0]["findings_available"]), (0, "pr_comment", "PASS", [], True))
 
+        # Configured CODEX_BOT_AUTHORS replaces default authors (accepts custom bot, rejects default codex-audit-bot).
+        custom_ok = _marker(sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=[f1], author="custom-codex-bot")
+        default_pass = _marker(sha=SHA_CURR, lane="codex", verdict="PASS", findings=[], author="codex-audit-bot")
+        rc_ov, out_ov, _ = self._run(
+            ["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--json"],
+            gh_api=lambda _a: [custom_ok, default_pass],
+            env={"CODEX_BOT_AUTHORS": "custom-codex-bot"},
+        )
+        data_ov = json.loads(out_ov)
+        self.assertEqual((rc_ov, data_ov["lanes"][0]["verdict"], [f["finding_id"] for f in data_ov["findings"]]), (0, "BLOCKED", ["F1"]))
+
     def test_local_verdicts_fallback_missing_lane_and_preserve_newer_published(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
