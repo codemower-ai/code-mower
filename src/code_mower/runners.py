@@ -6,6 +6,7 @@ import argparse
 import getpass
 import json
 import os
+import platform
 import plistlib
 import re
 import shlex
@@ -30,7 +31,6 @@ from .self_update import PACKAGE_NAME, VERSION_TOKEN_RE, _parse_version, validat
 
 SCHEMA_VERSION, DEFAULT_RUNNERS_DIR = "code_mower.runners.v1", "code-mower-audit-runners"
 DEFAULT_VENV_REL, LEGACY_VENV_REL = Path(".local/share/code-mower/audit-runner-venv"), Path(".local/share/code-mower/audit-venv")
-DEFAULT_LABELS = "self-hosted,macOS,ARM64,code-mower-audit"
 DEFAULT_ENABLED_VAR = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
 RUNNER_VENV_ENV_KEY, RUNNER_PYTHON_ENV_KEY = "CODE_MOWER_RUNNER_VENV", "CODE_MOWER_PYTHON"
 SYSTEM_SYSTEMD_DIR = Path("/etc/systemd/system")
@@ -68,6 +68,13 @@ def validate_runner_name(raw: str) -> str:
     if not isinstance(raw, str) or not _NAME_RE.fullmatch(raw) or ".." in raw:
         raise RunnerError(f"invalid runner name: {raw!r}")
     return raw
+
+
+def default_runner_labels() -> str:
+    os_label = "macOS" if sys.platform == "darwin" else ("Linux" if sys.platform.startswith("linux") else ("Windows" if sys.platform in {"win32", "cygwin"} else None))
+    mach = platform.machine().strip().lower()
+    arch_label = "ARM64" if mach in {"arm64", "aarch64"} else ("X64" if mach in {"x86_64", "amd64", "x64"} else ("ARM" if mach in {"arm", "armv7l", "armv6l"} else None))
+    return ",".join(p for p in ("self-hosted", os_label, arch_label, "code-mower-audit") if p)
 
 
 def validate_labels(raw: str) -> list[str]:
@@ -540,13 +547,16 @@ def _annotate_remote_add_report(payload: dict[str, Any], host: str) -> dict[str,
     return out
 
 
-def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, enabled_var: str = DEFAULT_ENABLED_VAR, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, replace: bool = False, dry_run: bool = False, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
-    valid_repo, valid_name, valid_labels, valid_enabled_var = validate_repo(repo), validate_runner_name(name), validate_labels(labels), validate_env_var(enabled_var)
+def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_var: str = DEFAULT_ENABLED_VAR, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, replace: bool = False, dry_run: bool = False, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    valid_repo, valid_name, valid_enabled_var = validate_repo(repo), validate_runner_name(name), validate_env_var(enabled_var)
+    explicit_labels = validate_labels(labels) if labels is not None else None
     runner = subprocess.run if run is None else run
     if host is not None:
         validated_host = validate_host(host)
-        payload = _run_ssh_json(validated_host, ["code-mower", "runners", "add", "--repo", valid_repo, "--name", valid_name, "--labels", ",".join(valid_labels), "--json", *(["--replace"] if replace else []), *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path, "--enabled-var": valid_enabled_var if valid_enabled_var != DEFAULT_ENABLED_VAR else None}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
+        remote_argv = ["code-mower", "runners", "add", "--repo", valid_repo, "--name", valid_name, "--json", *(["--labels", ",".join(explicit_labels)] if explicit_labels is not None else []), *(["--replace"] if replace else []), *(["--dry-run"] if dry_run else [])]
+        payload = _run_ssh_json(validated_host, remote_argv, run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path, "--enabled-var": valid_enabled_var if valid_enabled_var != DEFAULT_ENABLED_VAR else None}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
         return _annotate_remote_add_report(payload, validated_host)
+    valid_labels = explicit_labels if explicit_labels is not None else validate_labels(default_runner_labels())
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     root_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home else Path(DEFAULT_RUNNERS_DIR))
     runner_dir = root_dir / valid_name
@@ -669,7 +679,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="code-mower runners", description="Inspect, upgrade, and onboard self-hosted audit runners.")
     sub = parser.add_subparsers(dest="command", required=True)
     p_s, p_u, p_a = sub.add_parser("status"), sub.add_parser("upgrade"), sub.add_parser("add")
-    for p, specs in ((p_s, ()), (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}))), (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": DEFAULT_LABELS}), ("--enabled-var", {"default": DEFAULT_ENABLED_VAR, "help": "Repository Actions variable name to enable after runner onboarding"}), ("--replace", {"action": "store_true", "help": "Pass --replace to config.sh to replace an existing server-side runner name from an unconfigured directory"}), ("--dry-run", {"action": "store_true"})))):
+    for p, specs in ((p_s, ()), (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}))), (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": None, "help": "Comma-separated runner labels (default: derived from target host OS/arch plus self-hosted,code-mower-audit)"}), ("--enabled-var", {"default": DEFAULT_ENABLED_VAR, "help": "Repository Actions variable name to enable after runner onboarding"}), ("--replace", {"action": "store_true", "help": "Pass --replace to config.sh to replace an existing server-side runner name from an unconfigured directory"}), ("--dry-run", {"action": "store_true"})))):
         for flag, kw in (("--host", {}), ("--runners-dir", {}), ("--venv-path", {}), ("--json", {"action": "store_true"}), *specs):
             p.add_argument(flag, **kw)
     args = parser.parse_args(argv)

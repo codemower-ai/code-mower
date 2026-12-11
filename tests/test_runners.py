@@ -59,16 +59,23 @@ class RunnersTests(unittest.TestCase):
         remote_err = runners.run_runners_add(repo="owner/demo", name="mac-demo", host="ops@mac-mini.local", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "add", "ok": False, "status": "error", "error": "RUNNER_BINARIES_MISSING: config.sh missing"}), ""))
         self.assertEqual((remote_err["ok"], remote_err["status"], remote_err["host"], "RUNNER_BINARIES_MISSING" in remote_err["error"]), (False, "error", "ops@mac-mini.local", True))
         self.assertIn("RUNNER_BINARIES_MISSING", runners.render_runners_text(remote_err))
-        # Remote `runners add --host mac-studio --dry-run` explicitly identifies the remote host on follow-up commands and forwards --enabled-var
-        with TemporaryDirectory() as rem_tmp, mock.patch.object(runners.sys, "platform", "darwin"):
+        # Remote `runners add --host mac-studio --dry-run` explicitly identifies the remote host on follow-up commands, forwards --enabled-var, and omits --labels when unset so the remote host derives its own platform/arch defaults
+        with TemporaryDirectory() as rem_tmp, mock.patch.object(runners.sys, "platform", "darwin"), mock.patch.object(runners.platform, "machine", return_value="arm64"):
             local_plan = runners.run_runners_add(repo="owner/demo", name="mac-demo", enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=Path(rem_tmp), env={"HOME": rem_tmp})
         rem_ssh_cmds: list[list[str]] = []
         remote_add = runners.run_runners_add(repo="owner/demo", name="mac-demo", enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", host="mac-studio", dry_run=True, run=lambda argv, **_kw: (rem_ssh_cmds.append(list(argv)), subprocess.CompletedProcess(argv, 0, json.dumps(local_plan), ""))[1])
-        self.assertEqual((remote_add["host"], remote_add["enabled_var"], "--enabled-var CUSTOM_AUDIT_RUNNER_ENABLED" in rem_ssh_cmds[0][7]), ("mac-studio", "CUSTOM_AUDIT_RUNNER_ENABLED", True))
+        self.assertEqual((remote_add["host"], remote_add["enabled_var"], "--enabled-var CUSTOM_AUDIT_RUNNER_ENABLED" in rem_ssh_cmds[0][7], "--labels" in rem_ssh_cmds[0][7]), ("mac-studio", "CUSTOM_AUDIT_RUNNER_ENABLED", True, False))
+        # Explicit --labels IS forwarded over SSH when provided by caller
+        runners.run_runners_add(repo="owner/demo", name="mac-demo", labels="self-hosted,custom", host="mac-studio", dry_run=True, run=lambda argv, **_kw: (rem_ssh_cmds.append(list(argv)), subprocess.CompletedProcess(argv, 0, json.dumps(local_plan), ""))[1])
+        self.assertIn("--labels self-hosted,custom", rem_ssh_cmds[1][7])
         self.assertTrue(all(s.startswith("On mac-studio: ") for s in remote_add["manual_follow_up"][:4]))
         self.assertTrue(remote_add["manual_follow_up"][4].startswith("Local (or any host with gh auth): gh variable set CUSTOM_AUDIT_RUNNER_ENABLED "))
         rem_text = runners.render_runners_text(remote_add)
         self.assertTrue("Next manual steps (remote host: mac-studio):" in rem_text and "On mac-studio: cd " in rem_text)
+        # Default runner labels derive dynamically from target host OS + arch
+        for plat, mach, exp_lbl in (("darwin", "arm64", "self-hosted,macOS,ARM64,code-mower-audit"), ("darwin", "x86_64", "self-hosted,macOS,X64,code-mower-audit"), ("linux", "x86_64", "self-hosted,Linux,X64,code-mower-audit"), ("linux", "aarch64", "self-hosted,Linux,ARM64,code-mower-audit")):
+            with mock.patch.object(runners.sys, "platform", plat), mock.patch.object(runners.platform, "machine", return_value=mach):
+                self.assertEqual(runners.default_runner_labels(), exp_lbl)
 
     def test_status_discovers_launchd_systemd_dirs_drift_and_redacts_secrets(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -213,7 +220,7 @@ class RunnersTests(unittest.TestCase):
             with mock.patch.object(runners.tempfile, "mkstemp", side_effect=OSError("No space left on device")):
                 with self.assertRaisesRegex(runners.RunnerError, "No space left on device"):
                     runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else (json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n"), ""))
-            with mock.patch.object(runners.sys, "platform", "darwin"):
+            with mock.patch.object(runners.sys, "platform", "darwin"), mock.patch.object(runners.platform, "machine", return_value="arm64"):
                 res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else (json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n"), ""))[1])
             self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
             self.assertTrue(len(res["executed_steps"]) >= 3 and any("gh variable set" in s for s in res["manual_follow_up"]) and not any("gh variable set" in s for s in res["executed_steps"]))
@@ -222,26 +229,26 @@ class RunnersTests(unittest.TestCase):
             self.assertTrue(abs_dir in mfu[0] and "./svc.sh install" in mfu[0] and "sudo " not in mfu[0] and "./svc.sh start" not in mfu[0])
             self.assertTrue("SessionCreate" in mfu[1] and "PlistBuddy -c 'Print :WorkingDirectory'" in mfu[1] and abs_dir in mfu[1] and "grep -Fq" not in mfu[1])
             self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status" in mfu[3] and "doctor --runner" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
-            # Runner directory containing XML-special '&' uses parsed PlistBuddy WorkingDirectory comparison on macOS, while Linux emits sudo ./svc.sh install/start without PlistBuddy
+            # Runner directory containing XML-special '&' uses parsed PlistBuddy WorkingDirectory comparison on macOS, while Linux emits sudo ./svc.sh install/start + Linux/X64 labels without PlistBuddy
             amp_dir = home / "runners&ops"
-            with mock.patch.object(runners.sys, "platform", "darwin"):
+            with mock.patch.object(runners.sys, "platform", "darwin"), mock.patch.object(runners.platform, "machine", return_value="arm64"):
                 amp_plan = runners.run_runners_add(repo="owner/demo", name="mac-amp", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             amp_abs = str((amp_dir / "mac-amp").resolve())
             self.assertTrue("PlistBuddy -c 'Print :WorkingDirectory'" in amp_plan["manual_follow_up"][1] and f"'{amp_abs}'" in amp_plan["manual_follow_up"][1] and "<string>" not in amp_plan["manual_follow_up"][1] and "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in amp_plan["manual_follow_up"][4])
-            with mock.patch.object(runners.sys, "platform", "linux"):
+            with mock.patch.object(runners.sys, "platform", "linux"), mock.patch.object(runners.platform, "machine", return_value="x86_64"):
                 lin_plan = runners.run_runners_add(repo="owner/demo", name="lin-demo", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             lin_mfu = lin_plan["manual_follow_up"]
-            self.assertEqual((len(lin_mfu), "sudo ./svc.sh install" in lin_mfu[0], "sudo ./svc.sh start" in lin_mfu[1], any("PlistBuddy" in s for s in lin_mfu), "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in lin_mfu[3]), (4, True, True, False, True))
+            self.assertEqual((lin_plan["labels"], len(lin_mfu), "sudo ./svc.sh install" in lin_mfu[0], "sudo ./svc.sh start" in lin_mfu[1], any("PlistBuddy" in s for s in lin_mfu), "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in lin_mfu[3]), (["self-hosted", "Linux", "X64", "code-mower-audit"], 4, True, True, False, True))
             self.assertIn("Next manual steps:", runners.render_runners_text(res))
             self.assertEqual(("--version" in seen_calls[0][0], seen_calls[1][0], seen_calls[2][0][0], seen_calls[2][3], seen_calls[2][2], (seen_calls[2][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (True, ["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[2][0]) + json.dumps(res) + runners.render_runners_text(res))
             env_text = (existing / ".env").read_text(encoding="utf-8")
-            expected_py = os.path.abspath(str(venv / "bin/python"))
-            self.assertEqual((f"CODEX_AUDIT_VENV_PATH={project_dep_venv}" in env_text, f"CODEX_AUDIT_VENV_PATH={os.path.abspath(str(venv))}" in env_text, f"CODE_MOWER_PYTHON={expected_py}" in env_text, f"CODE_MOWER_RUNNER_LABELS={runners.DEFAULT_LABELS}" in env_text, stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, False, True, True, 0o600, False))
+            expected_py, mac_labels = os.path.abspath(str(venv / "bin/python")), "self-hosted,macOS,ARM64,code-mower-audit"
+            self.assertEqual((f"CODEX_AUDIT_VENV_PATH={project_dep_venv}" in env_text, f"CODEX_AUDIT_VENV_PATH={os.path.abspath(str(venv))}" in env_text, f"CODE_MOWER_PYTHON={expected_py}" in env_text, f"CODE_MOWER_RUNNER_LABELS={mac_labels}" in env_text, stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, False, True, True, 0o600, False))
             # Persisted labels + required service env vars make the newly onboarded runner immediately healthy; distinct CODEX_AUDIT_VENV_PATH does not cause a conflict
             inv = runners.run_runners_status(home=home, runners_dir=existing.parent, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
             onboarded = next(r for r in inv["runners"] if r["directory"] == str(existing))
-            self.assertEqual((inv["venv_path"], onboarded["venv_path"], onboarded["labels"], onboarded["missing_required_env"], onboarded["python_path"]), (os.path.abspath(str(venv)), os.path.abspath(str(venv)), runners.DEFAULT_LABELS.split(","), [], expected_py))
+            self.assertEqual((inv["venv_path"], onboarded["venv_path"], onboarded["labels"], onboarded["missing_required_env"], onboarded["python_path"]), (os.path.abspath(str(venv)), os.path.abspath(str(venv)), mac_labels.split(","), [], expected_py))
             # Shared venv discovery recognizes CODE_MOWER_PYTHON (validating exact executable), ignores ambient shell CODE_MOWER_PYTHON and CODEX_AUDIT_VENV_PATH, honors CODE_MOWER_RUNNER_VENV, rejects invalid runner CODE_MOWER_PYTHON, excludes unconfigured onboarding dir from conflict checks, filters affected_runners, and reuses discovered venv on add
             custom_v1, custom_v2 = _make_venv(home, "venv-custom-1"), _make_venv(home, "venv-custom-2")
             fake_sys_prefix = home / "fake-homebrew"
