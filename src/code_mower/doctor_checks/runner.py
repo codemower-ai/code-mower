@@ -152,6 +152,8 @@ def run_doctor(
     fix_branch_protection: bool = False,
     fix_branch_protection_dry_run: bool = False,
 ) -> DoctorReport:
+    if fix_branch_protection or gate_app_id is not None:
+        github = True
     config, templates, checks = load_inputs(config_path, provider_templates_path)
     # Devin is an explicit addition to the Claude + Codex default, so its stage
     # only runs for a repository that selected it or a caller that asked.

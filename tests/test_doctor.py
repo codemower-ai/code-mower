@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import subprocess
 import unittest
 from unittest import mock
@@ -52,9 +53,9 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual((fixed.status, fixed.detail["fixed"]), ("pass", True))
 
     def test_fix_branch_protection_dry_run_patch_verify_and_fail_closed_cases(self) -> None:
-        payload = {"required_status_checks": {"strict": True, "contexts": ["ci", "legacy-ctx"], "checks": [{"context": "ci", "app_id": 15368}, {"context": "existing-any", "app_id": None}, {"context": "code-mower/gate", "app_id": 15368}]}}
-        expected_patch = {"strict": True, "checks": [{"context": "ci", "app_id": 15368}, {"context": "existing-any", "app_id": ANY_SOURCE_PATCH_APP_ID}, {"context": "code-mower/gate", "app_id": ANY_SOURCE_PATCH_APP_ID}, {"context": "legacy-ctx", "app_id": ANY_SOURCE_PATCH_APP_ID}]}
-        verified_resp = {"strict": True, "checks": [{"context": "ci", "app_id": 15368}, {"context": "existing-any", "app_id": None}, {"context": "code-mower/gate", "app_id": None}, {"context": "legacy-ctx", "app_id": None}]}
+        payload = {"required_status_checks": {"strict": True, "contexts": ["ci", "legacy-ctx"], "checks": [{"context": "ci", "app_id": 15368}, {"context": "ci/test", "app_id": 15368}, {"context": "ci/test", "app_id": 2990123}, {"context": "existing-any", "app_id": None}, {"context": "code-mower/gate", "app_id": 15368}]}}
+        expected_patch = {"strict": True, "checks": [{"context": "ci", "app_id": 15368}, {"context": "ci/test", "app_id": 15368}, {"context": "ci/test", "app_id": 2990123}, {"context": "existing-any", "app_id": ANY_SOURCE_PATCH_APP_ID}, {"context": "code-mower/gate", "app_id": ANY_SOURCE_PATCH_APP_ID}, {"context": "legacy-ctx", "app_id": ANY_SOURCE_PATCH_APP_ID}]}
+        verified_resp = {"strict": True, "checks": [{"context": "ci", "app_id": 15368}, {"context": "ci/test", "app_id": 15368}, {"context": "ci/test", "app_id": 2990123}, {"context": "existing-any", "app_id": None}, {"context": "code-mower/gate", "app_id": None}, {"context": "legacy-ctx", "app_id": None}]}
         self.assertEqual(build_required_status_checks_patch(payload["required_status_checks"], required_status_context="code-mower/gate"), expected_patch)
         with (
             mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(payload, {})),
@@ -221,6 +222,23 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         with mock.patch("code_mower.doctor.run_doctor", return_value=fake_report) as run_mock:
             rc2 = doctor.main(["--packaged-starter", "--repo", "owner/repo", "--gate-app-id", "6160505", "--json"])
         self.assertEqual((rc2, run_mock.call_args.kwargs["github"], run_mock.call_args.kwargs["gate_app_id"]), (0, True, 6160505))
+        # Programmatic run_doctor() callers passing fix_branch_protection or gate_app_id also execute the GitHub stage.
+        minimal_cfg = {"repositories": [{"slug": "owner/repo", "default_branch": "main"}], "lanes": {"codex": {"type": "audit", "driver": "local_cli", "provider_template": "codex"}}}
+        minimal_tpl = {"provider_templates": {"codex": {}}}
+        for extra_kwargs in ({"fix_branch_protection": True}, {"gate_app_id": 6160505}):
+            with (
+                mock.patch("code_mower.doctor_checks.runner.load_inputs", return_value=(minimal_cfg, minimal_tpl, [])),
+                mock.patch("code_mower.doctor_checks.runner.shutil.which", return_value=None),
+                mock.patch("code_mower.doctor_checks.runner.check_adoption_setup", return_value=[]),
+                mock.patch("code_mower.doctor_checks.runner.selected_lanes", return_value=["codex"]),
+                mock.patch("code_mower.doctor_checks.runner._global_runtime_checks", return_value=[]),
+                mock.patch("code_mower.doctor_checks.runner.check_lane_runtime", return_value=[]),
+                mock.patch("code_mower.doctor_checks.runner.check_github_setup", return_value=[]) as gh_mock,
+            ):
+                doctor.run_doctor(config_path=Path("code-mower.yml"), provider_templates_path=Path("providers.yml"), profile=None, github=False, checkout_present=False, **extra_kwargs)
+            gh_mock.assert_called_once()
+            for key, value in extra_kwargs.items():
+                self.assertEqual(gh_mock.call_args.kwargs[key], value)
 
 
 if __name__ == "__main__":

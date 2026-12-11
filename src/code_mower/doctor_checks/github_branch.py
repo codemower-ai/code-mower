@@ -21,17 +21,24 @@ def build_required_status_checks_patch(
 ) -> dict[str, Any]:
     effective_target = ANY_SOURCE_PATCH_APP_ID if target_app_id is None else target_app_id
     patched: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen_pairs: set[tuple[str, Any]] = set()
+    seen_contexts: set[str] = set()
     for check in required_checks.get("checks") or []:
-        if isinstance(check, Mapping) and (ctx := str(check.get("context") or "")) and ctx not in seen:
-            seen.add(ctx)
+        if isinstance(check, Mapping) and (ctx := str(check.get("context") or "")):
             raw_app_id = check.get("app_id")
             preserved_app_id = ANY_SOURCE_PATCH_APP_ID if raw_app_id is None else raw_app_id
-            patched.append({"context": ctx, "app_id": effective_target if ctx == required_status_context else preserved_app_id})
+            app_id = effective_target if ctx == required_status_context else preserved_app_id
+            pair = (ctx, app_id)
+            seen_contexts.add(ctx)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                patched.append({"context": ctx, "app_id": app_id})
     for item in required_checks.get("contexts") or []:
-        if (ctx := str(item)) and ctx not in seen:
-            seen.add(ctx)
-            patched.append({"context": ctx, "app_id": effective_target if ctx == required_status_context else ANY_SOURCE_PATCH_APP_ID})
+        if (ctx := str(item)) and ctx not in seen_contexts:
+            app_id = effective_target if ctx == required_status_context else ANY_SOURCE_PATCH_APP_ID
+            seen_contexts.add(ctx)
+            seen_pairs.add((ctx, app_id))
+            patched.append({"context": ctx, "app_id": app_id})
     return {"strict": bool(required_checks.get("strict", False)), "checks": patched}
 
 
