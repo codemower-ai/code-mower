@@ -188,10 +188,10 @@ quarantined, informational and context-bound artifacts cannot be promoted by
 this transport. Context-bound reviews retain their context-aware direct path;
 publication does not strip a context requirement into an unbound PASS.
 
-### Opt-in sanitized structured findings summary (public repositories only)
+### Opt-in sanitized structured findings summary (private and public repositories)
 
 By default, `local-audit-publication.yml` publishes metadata only (`publication.include_structured_findings: false`).
-On **verified public repositories** (`private == false`), repository owners may opt in to a bounded,
+On **private or public repositories**, repository owners may opt in to a bounded,
 sanitized finding table inside the attested PR comment by adding this block to default-branch `code-mower.yml`:
 
 ```yaml
@@ -199,7 +199,7 @@ publication:
   include_structured_findings: true
 ```
 
-When enabled on a verified public repository:
+When enabled in trusted default-branch `code-mower.yml`:
 
 - Full review details remain local on the audit host; only a strictly bounded list (at most 10 entries,
   sorted `P0` through `P3` before truncation) of minimized fields leaves the runner:
@@ -209,12 +209,12 @@ When enabled on a verified public repository:
   raw diffs, code-like excerpts, quoted literals, backtick snippets, high-entropy token-like strings,
   prompts, transcripts, stdout/stderr, absolute filesystem paths, markdown links/images, HTML tags,
   `@mentions`, workflow commands, and known secret patterns). Pattern-based redaction is defense-in-depth,
-  not a cryptographic guarantee against all model-generated prose, so enable this flag only on public
-  repositories where concise minimized titles are acceptable.
+  not a cryptographic guarantee against all model-generated prose, so enable this flag only when concise
+  minimized titles are acceptable in PR comments.
 - The canonical JSON payload (including `findings`) is covered by the exact `Code Mower reviewer seal <digest>`
   step and publication receipt, so finding summaries cannot be tampered with in transit or by editing the comment.
-- Requesting or submitting structured findings on a private repository (or any repository whose visibility
-  is not explicitly verified as `private == false`) fails closed (`STRUCTURED_FINDINGS_PRIVATE_REPO`).
+- Requesting or submitting structured findings when `publication.include_structured_findings` is disabled or unset
+  on the trusted default branch fails closed (`STRUCTURED_FINDINGS_NOT_ENABLED`).
 
 ### Read-only MCP `audit_verdict_get` lookup (private and public repositories)
 

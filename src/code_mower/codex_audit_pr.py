@@ -552,8 +552,25 @@ def _render_structured_prose(
     return "\n".join(lines)
 
 
+def _normalize_finding_file_path(raw_file: Any, *, roots: Tuple[str, ...] = ()) -> str:
+    from code_mower.provider_runners.verdict_artifacts import normalize_finding_file_path
+    return normalize_finding_file_path(raw_file, roots=roots)
+
+
+def _normalize_structured_finding(
+    item: Dict[str, Any], *, lane: str, roots: Tuple[str, ...] = ()
+) -> Dict[str, Any]:
+    from code_mower.provider_runners.verdict_artifacts import normalize_structured_finding
+    return normalize_structured_finding(
+        item, lane=lane, roots=roots, title_max=MAX_FINDING_TITLE_CHARS, file_max=MAX_FINDING_FILE_CHARS
+    )
+
+
 def parse_structured_codex_verdict(
-    data: Any, *, policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None
+    data: Any,
+    *,
+    policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
+    worktree_roots: Tuple[str, ...] = (),
 ) -> CodexVerdict:
     """Validate and classify a structured Codex audit verdict.
 
@@ -594,6 +611,7 @@ def parse_structured_codex_verdict(
 
     p_counts = {0: 0, 1: 0, 2: 0, 3: 0}
     rendered_findings: List[Dict[str, Any]] = []
+    normalized_findings: List[Dict[str, Any]] = []
     finding_lines: List[str] = []
 
     for idx, raw_finding in enumerate(raw_findings):
@@ -638,15 +656,18 @@ def parse_structured_codex_verdict(
                 f"{where}.line must be >= 0 (got {line})"
             )
 
+        normalized_file = _normalize_finding_file_path(file_path, roots=worktree_roots)
+        normalized_finding = {**raw_finding, "file": normalized_file}
         p_counts[int(severity[1])] += 1
         finding_lines.append(
             f"- [{severity}] {_one_line(raw_finding['title'], MAX_FINDING_TITLE_CHARS)} "
-            f"-- {_one_line(file_path, MAX_FINDING_FILE_CHARS)}:{line}"
+            f"-- {_one_line(normalized_file, MAX_FINDING_FILE_CHARS)}:{line}"
         )
+        normalized_findings.append(normalized_finding)
         if len(rendered_findings) < MAX_RENDERED_FINDINGS:
-            rendered_findings.append(raw_finding)
+            rendered_findings.append(normalized_finding)
 
-    if _is_fixture_structured_verdict(summary, raw_findings):
+    if _is_fixture_structured_verdict(summary, normalized_findings):
         return CodexVerdict(
             verdict="UNKNOWN",
             prose=(
@@ -678,7 +699,7 @@ def parse_structured_codex_verdict(
         p2_count=p_counts[2],
         p3_count=p_counts[3],
         findings=finding_lines,
-        structured_findings=tuple(dict(finding) for finding in raw_findings),
+        structured_findings=tuple(dict(finding) for finding in normalized_findings),
         mismatch_note=mismatch_note,
         policy_profile=profile_name,
     )
@@ -2406,6 +2427,8 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         # Same head; the worktree failure is for some other reason.
         # Re-raise so the outer error path runs.
         raise
+    from code_mower.provider_runners.verdict_artifacts import collect_path_roots
+    worktree_roots = collect_path_roots(worktree_path, local_repo)
 
     try:
         rendered_plan_context = None
@@ -2664,15 +2687,9 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             if private_context_active
             else (
                 tuple(
-                    {
-                        **item,
-                        "finding_id": item.get("finding_id")
-                        or code_mower_decisions.stable_finding_id(
-                            "codex",
-                            _one_line(str(item.get("title") or ""), MAX_FINDING_TITLE_CHARS),
-                            _one_line(str(item.get("file") or ""), MAX_FINDING_FILE_CHARS),
-                        ),
-                    }
+                    _normalize_structured_finding(
+                        item, lane="codex", roots=worktree_roots
+                    )
                     for item in parsed.structured_findings
                     if isinstance(item, dict)
                 )

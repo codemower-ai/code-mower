@@ -13,11 +13,14 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from ..audit_publication import strip_temp_worktree_prefix
     from ..decisions import stable_finding_id
 except ImportError:
     try:
+        from code_mower.audit_publication import strip_temp_worktree_prefix
         from code_mower.decisions import stable_finding_id
     except ImportError:  # pragma: no cover - direct script execution fallback
+        from audit_publication import strip_temp_worktree_prefix  # type: ignore
         from decisions import stable_finding_id  # type: ignore
 from .comments import AUDIT_RUN_TRAILER_RE, bind_actions_run_comment_id
 from .github_pr import edit_pr_comment, post_pr_comment
@@ -271,6 +274,59 @@ def validate_audit_verdict_artifact_payload(payload: Any) -> dict[str, Any]:
     return payload
 
 
+def collect_path_roots(*paths: Path | None) -> tuple[str, ...]:
+    """Collect deduplicated POSIX root strings (unresolved and resolved), longest first."""
+    roots: set[str] = set()
+    for candidate in paths:
+        if candidate is None:
+            continue
+        variants = [str(candidate)]
+        try:
+            variants.append(str(candidate.resolve()))
+        except OSError:
+            pass
+        for raw in variants:
+            normalized = raw.replace("\\", "/").rstrip("/")
+            if normalized:
+                roots.add(normalized)
+    return tuple(sorted(roots, key=len, reverse=True))
+
+
+def normalize_finding_file_path(raw_file: Any, *, roots: Sequence[str] = ()) -> str:
+    """Strip active worktree/repo root or Code Mower temp-worktree prefixes to repo-relative."""
+    if not isinstance(raw_file, str):
+        return ""
+    text = raw_file.strip()
+    if not text or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text):
+        return text
+    if ".." in text.replace("\\", "/").split("/"):
+        return text
+    candidates = [text[len(p) :] for r in roots for p in (str(r).replace("\\", "/").rstrip("/") + "/",) if text.startswith(p)]
+    stripped = strip_temp_worktree_prefix(text)
+    if stripped != text:
+        candidates.append(stripped)
+    for rel in candidates:
+        while rel.startswith("./"):
+            rel = rel[2:]
+        if rel and not rel.startswith("/") and ".." not in rel.split("/"):
+            return rel
+    return text
+
+
+def normalize_structured_finding(
+    item: Mapping[str, Any], *, lane: str, roots: Sequence[str] = (),
+    title_max: int = MAX_ARTIFACT_FINDING_TITLE_CHARS, file_max: int = MAX_ARTIFACT_FINDING_FILE_CHARS,
+) -> dict[str, Any]:
+    raw_file = item.get("file")
+    normalized_file = normalize_finding_file_path(raw_file, roots=roots)
+    title_text = " ".join(str(item.get("title") or "").split())[:title_max]
+    file_text = " ".join(normalized_file.split())[:file_max]
+    finding_id = item.get("finding_id")
+    if not finding_id or normalized_file != str(raw_file or ""):
+        finding_id = stable_finding_id(lane, title_text, file_text) or finding_id
+    return {**item, "file": normalized_file, "finding_id": finding_id}
+
+
 def write_audit_verdict_artifact(
     *,
     lane_id: str,
@@ -335,13 +391,15 @@ def write_audit_verdict_artifact(
         normalized_findings: list[dict[str, Any]] = []
         for idx, item in mapping_items[:MAX_ARTIFACT_FINDINGS]:
             title_text = str(item.get("title") or "")
-            file_text = str(item.get("file") or "")
+            raw_file_text = str(item.get("file") or "")
+            file_text = normalize_finding_file_path(raw_file_text)
             raw_id = item.get("finding_id")
-            if isinstance(raw_id, str) and raw_id.strip():
+            if isinstance(raw_id, str) and raw_id.strip() and file_text == raw_file_text:
                 finding_id = raw_id.strip()
             else:
                 finding_id = (
                     stable_finding_id(lane_for_id, title_text, file_text)
+                    or (raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else "")
                     or f"F{idx}"
                 )
             bounded_file = " ".join(file_text.split())[:MAX_ARTIFACT_FINDING_FILE_CHARS]

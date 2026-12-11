@@ -1435,6 +1435,26 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertIn("BEGIN PRIOR ROUND DELTA CONTEXT", prompts[0])
         self.assertIn("- [P1] F1", prompts[0])
 
+    def test_structured_codex_findings_strip_temp_worktree_and_active_root_paths(self) -> None:
+        parsed = cap.parse_structured_codex_verdict({
+            "schema": cap.CODEX_AUDIT_SCHEMA_ID, "verdict": "blocked", "summary": "One blocker.",
+            "findings": [{
+                "severity": "P1", "title": "Missing guard", "line": 42, "detail": "Guard input.",
+                "file": "/private/var/folders/69/abc/T/codex-audit-13iepit5/wt/two_arm/bench/models.py",
+            }],
+        })
+        self.assertEqual(parsed.structured_findings[0]["file"], "two_arm/bench/models.py")
+        self.assertIn("`two_arm/bench/models.py:42`", parsed.prose)
+        self.assertNotIn("codex-audit-13iepit5", parsed.prose)
+
+        normalized = cap._normalize_structured_finding(
+            {"severity": "P2", "title": "Custom root", "file": "/custom/wt/src/app.py", "line": 12},
+            lane="codex", roots=("/custom/wt",),
+        )
+        self.assertEqual(normalized["file"], "src/app.py")
+        self.assertEqual(normalized["finding_id"], cap.code_mower_decisions.stable_finding_id("codex", "Custom root", "src/app.py"))
+        self.assertEqual(cap._normalize_finding_file_path("/custom/wt/../../etc/passwd", roots=("/custom/wt",)), "/custom/wt/../../etc/passwd")
+
 
 if __name__ == "__main__":
     unittest.main()

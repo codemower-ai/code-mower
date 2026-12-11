@@ -6099,7 +6099,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
         self.assertEqual(pub_res.status, "published")
         self.assertEqual(pub_res.verdict.state, "success")
 
-        # 2. Private repo (base.repo.private is True): structured-findings publication REJECTED!
+        # 2. Private repo (base.repo.private is True): attested structured-findings publication PASSES!
         priv_server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
         priv_server.set_pr(
             "acme/widget",
@@ -6128,17 +6128,17 @@ class ReconciliationFixturesTests(unittest.TestCase):
             priv_server, profile_name="active", allow_actions_read=True
         )
         priv_res = priv_rec.reconcile_pr("acme/widget", 42, source="poll")
-        self.assertEqual(priv_res.verdict.state, "pending")
-        self.assertEqual(priv_res.verdict.reasons, ("independent_review_required",))
+        self.assertEqual(priv_res.status, "published")
+        self.assertEqual(priv_res.verdict.state, "success")
 
-        # 3. Unknown visibility (private omitted / None): fail closed -> REJECTED!
+        # 3. Private repo with UNATTESTED structured-findings publication: still REJECTED!
         unk_server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
         unk_server.set_pr(
             "acme/widget",
             43,
             head_sha=SHA_C,
             labels=("builder:codex",),
-            repo_private=None,
+            repo_private=True,
         )
         unk_server.set_checks(
             "acme/widget",
@@ -6153,7 +6153,7 @@ class ReconciliationFixturesTests(unittest.TestCase):
             verdict="PASS",
             comment_id=4301,
             run_id=94301,
-            attested=True,
+            attested=False,
             findings=structured_findings,
         )
         unk_rec = self._make_reconciler(

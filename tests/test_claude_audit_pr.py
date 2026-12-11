@@ -892,6 +892,22 @@ class ClaudeAuditPrTests(unittest.TestCase):
         self.assertIn("Missing guard", inside_data)
         self.assertIn("+guard()", inside_data)
 
+    def test_structured_claude_findings_strip_temp_worktree_and_repo_root_paths(self) -> None:
+        parsed = cap.parse_structured_claude_verdict(_payload(
+            verdict="blocked", summary="One blocking issue.",
+            findings=[_finding(severity="P1", file="/tmp/claude-audit-xyz/wt/src/app.py", line=19, title="Unchecked error")],
+        ))
+        self.assertEqual(parsed.findings[0]["file"], "src/app.py")
+        self.assertIn("`src/app.py:19`", parsed.prose)
+        self.assertNotIn("claude-audit-xyz", parsed.prose)
+
+        normalized = cap._normalize_structured_finding(
+            {"severity": "P2", "title": "Repo root", "file": "/srv/repo/src/handler.py", "line": 7},
+            lane="claude", roots=("/srv/repo",),
+        )
+        self.assertEqual(normalized["file"], "src/handler.py")
+        self.assertEqual(normalized["finding_id"], cap.code_mower_decisions.stable_finding_id("claude", "Repo root", "src/handler.py"))
+
 
 if __name__ == "__main__":
     unittest.main()
