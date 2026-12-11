@@ -206,16 +206,18 @@ def check_branch_protection(
     if required_status_context and required_status_context not in contexts:
         return DoctorCheck(
             name="github.branch_protection",
-            status=STATUS_WARN,
+            status=STATUS_FAIL if fix_branch_protection else STATUS_WARN,
             message=(
                 f"{slug}@{default_branch} does not require {required_status_context}"
+                + (" (aborted --fix-branch-protection)" if fix_branch_protection else "")
             ),
             detail={
                 "repo": slug,
                 "default_branch": default_branch,
-                "promotion_todo": adoption,
+                "promotion_todo": adoption and not fix_branch_protection,
                 "promotion_todo_kind": "branch_protection_gate_requirement",
                 "owner_action_kind": "branch_protection_gate_requirement",
+                **({"fix_aborted": True} if fix_branch_protection else {}),
                 "required_status_context": required_status_context,
                 "required_status_check_count": len(contexts),
                 "required_status_contexts": contexts,

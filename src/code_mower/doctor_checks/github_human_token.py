@@ -145,7 +145,7 @@ def _step_binds_gh_token_app_env(step: Mapping[str, Any], *, app_step_ids: froze
     step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
     tok_re = re.compile(rf"^\s*\$\{{\{{\s*steps\.(?:{step_alt})\.outputs\.token\b", flags=re.IGNORECASE)
     return any(
-        isinstance(val, str) and str(k).casefold() == "gh_token" and tok_re.search(val)
+        isinstance(val, str) and str(k) == "GH_TOKEN" and tok_re.search(val)
         for k, val in env_block.items()
     )
 
@@ -157,7 +157,7 @@ def _step_binds_automerge_token_to_app(step: Mapping[str, Any], *, app_step_ids:
     step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
     tok_re = re.compile(rf"^\s*\$\{{\{{\s*steps\.(?:{step_alt})\.outputs\.token\b", flags=re.IGNORECASE)
     return any(
-        isinstance(val, str) and str(k).casefold() == "code_mower_gate_automerge_token" and tok_re.search(val)
+        isinstance(val, str) and str(k) == "CODE_MOWER_GATE_AUTOMERGE_TOKEN" and tok_re.search(val)
         for k, val in env_block.items()
     )
 
@@ -167,11 +167,10 @@ def _step_has_automerge_gh_token_fallback(step: Mapping[str, Any], *, app_step_i
         return False
     run_text = str(step.get("run") or "")
     return bool(
-        re.search(r"CODE_MOWER_GATE_AUTOMERGE_TOKEN\s*:-\s*\$\{?\s*GH_TOKEN\b", run_text, flags=re.IGNORECASE)
+        re.search(r"CODE_MOWER_GATE_AUTOMERGE_TOKEN\s*:-\s*\$\{?\s*GH_TOKEN\b", run_text)
         or re.search(
             r"""os\.environ\.get\(\s*['"]CODE_MOWER_GATE_AUTOMERGE_TOKEN['"]\s*\)\s*or\s*os\.environ\.get\(\s*['"]GH_TOKEN['"]\s*\)""",
             run_text,
-            flags=re.IGNORECASE,
         )
     )
 
@@ -190,9 +189,10 @@ def _secret_expr_covered_by_app(
     ci_dot = re.IGNORECASE | re.DOTALL
     sec_re = re.compile(rf"\b{sec}", flags=ci_dot)
     step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
-    app_fallback_re = re.compile(rf"\bsteps\.(?:{step_alt})\.outputs\.token\b[^|]*\|\|.*\b{sec}", flags=ci_dot)
+    tail = r"(?:\s*\|\|\s*(?:github\.token|''|\"\"))*"
+    app_fallback_re = re.compile(rf"^\s*steps\.(?:{step_alt})\.outputs\.token\s*\|\|\s*{sec}{tail}\s*$", flags=ci_dot)
     automerge_sec = _secret_ref_pattern("CODE_MOWER_GATE_AUTOMERGE_TOKEN")
-    automerge_re = re.compile(rf"\b{automerge_sec}.*\|\|.*\b{sec}", flags=ci_dot)
+    automerge_re = re.compile(rf"^\s*{automerge_sec}\s*\|\|\s*{sec}{tail}\s*$", flags=ci_dot)
     remainder = re.sub(r"\$\{\{.*?\}\}", "", text, flags=re.DOTALL)
     exprs = [e for e in re.findall(r"\$\{\{(.*?)\}\}", text, flags=re.DOTALL) if sec_re.search(e)]
     if sec_re.search(remainder):
@@ -200,8 +200,8 @@ def _secret_expr_covered_by_app(
             return False
         exprs.append(remainder)
     return bool(exprs) and all(
-        app_fallback_re.search(expr)
-        or (step_automerge_fallback and key.casefold() == "code_mower_gate_automerge_token" and automerge_re.search(expr))
+        app_fallback_re.fullmatch(expr)
+        or (step_automerge_fallback and key == "CODE_MOWER_GATE_AUTOMERGE_TOKEN" and automerge_re.fullmatch(expr))
         for expr in exprs
     )
 
@@ -346,7 +346,7 @@ def _job_has_write_app_automerge_fallback(job: Mapping[str, Any]) -> bool:
             automerge_steps += 1
             frozen = frozenset(write_app_ids)
             uses_automerge_var = any(
-                "code_mower_gate_automerge_token" in k.casefold() or "code_mower_gate_automerge_token" in val.casefold()
+                k == "CODE_MOWER_GATE_AUTOMERGE_TOKEN" or "CODE_MOWER_GATE_AUTOMERGE_TOKEN" in val
                 for k, val in step_entries
             )
             covered = (
