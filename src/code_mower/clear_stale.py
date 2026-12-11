@@ -136,7 +136,7 @@ def _normalize_trailer_map(raw_trailers: Any) -> dict[str, str]:
 
 def _env_lineage_authorities() -> tuple[str, ...]:
     authorities = list(_lib.code_mower_decisions.decision_authorities_from_env())
-    if owner := (os.environ.get("CODE_MOWER_OWNER_LOGIN") or "").strip():
+    if owner := (os.environ.get("CODE_MOWER_OWNER_LOGIN_OVERRIDE") or os.environ.get("CODE_MOWER_OWNER_LOGIN") or "").strip():
         authorities.append(owner)
     return tuple(dict.fromkeys(authorities))
 
@@ -673,22 +673,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dispatch_requested = False
     if result.decision is not None and not args.dry_run:
         _apply_clear_decision(repo, result.decision, tokens=tokens)
-        if args.dispatch_workflow and result.requeue_added and not result.dispatch_blocked:
-            dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
-            dispatch_inputs = _parse_dispatch_inputs(
-                args.dispatch_input,
-                issue_number=issue_number,
-                head_sha=current_head_sha,
-                lane=config.name,
+    if (
+        args.dispatch_workflow
+        and not args.dry_run
+        and not result.dispatch_blocked
+        and (
+            result.requeue_added
+            or _lane_is_pending_needs_audit(
+                labels=labels,
+                decision=result.decision,
+                config=config,
             )
-            dispatch_workflow(
-                repo,
-                args.dispatch_workflow,
-                ref=dispatch_ref,
-                inputs=dispatch_inputs,
-                tokens=tokens,
-            )
-            dispatch_requested = True
+        )
+    ):
+        dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
+        dispatch_inputs = _parse_dispatch_inputs(
+            args.dispatch_input,
+            issue_number=issue_number,
+            head_sha=current_head_sha,
+            lane=config.name,
+        )
+        dispatch_workflow(
+            repo,
+            args.dispatch_workflow,
+            ref=dispatch_ref,
+            inputs=dispatch_inputs,
+            tokens=tokens,
+        )
+        dispatch_requested = True
 
     should_repo_dispatch = (
         bool(args.repository_dispatch_event)

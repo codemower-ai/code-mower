@@ -55,6 +55,9 @@ jobs:
       - name: Clear stale Code Mower audit labels
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CODE_MOWER_DECISION_AUTHORITIES: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}
+          CODE_MOWER_OWNER_LOGIN: ${{ vars.CODE_MOWER_OWNER_LOGIN || '' }}
+          CODE_MOWER_AUTHOR_EXCLUSION_JSON: ${{ vars.CODE_MOWER_AUTHOR_EXCLUSION_JSON || '' }}
           PYTHONPATH: src
         run: |
           set -euo pipefail

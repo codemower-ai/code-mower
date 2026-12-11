@@ -447,6 +447,9 @@ class ClearStaleTests(unittest.TestCase):
             self.assertIn("vars.CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED == 'true'", text, rel_path)
             self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: "code-mower-local-review"', text, rel_path)
             self.assertIn('--repository-dispatch-event "${CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT}"', text, rel_path)
+            for env_var in ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN", "CODE_MOWER_AUTHOR_EXCLUSION_JSON"):
+                self.assertIn(f"{env_var}: ${{{{ vars.{env_var} || '' }}}}", text, rel_path)
+                self.assertIn(f"{env_var}: ${{{{ vars.{env_var} || '' }}}}", rendered_local, env_var)
 
         # Per-(PR, head_sha, lane) local audits must not cancel an in-flight audit of the same head
         # when multiple independent clear-stale lanes dispatch concurrently on the same push.
@@ -677,6 +680,39 @@ class ClearStaleTests(unittest.TestCase):
             self.assertTrue(payload["policy_error"])
             self.assertEqual(applied, ["needs-codex-audit"])
             dispatch_mock.assert_not_called()
+
+        # Direct --dispatch-workflow suppresses dispatch during transient failure and dispatches on retry once pending needs-* is verified.
+        wf_argv = [
+            "--lane", "devin", "--repo", "owner/repo", "--pr", "42", "--head-sha", CURRENT_SHA,
+            "--dispatch-workflow", "devin-audit-bridge.yml", "--dispatch-ref", "main",
+            "--dispatch-input", "pr_number={pr}", "--json",
+        ]
+        wf_calls: list[tuple[str, str, dict[str, str]]] = []
+        applied.clear()
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["devin-audit-done"]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                mock.patch.object(clear_stale, "fetch_pr_commit_messages", side_effect=OSError("timed out")), \
+                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
+                mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc1 = clear_stale.main(wf_argv)
+        self.assertEqual((rc1, json.loads(out.getvalue())["dispatch_requested"], applied, wf_calls), (1, False, ["needs-devin-audit"], []))
+
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["needs-devin-audit"]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
+                mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc2 = clear_stale.main(wf_argv)
+        self.assertEqual(rc2, 0)
+        self.assertTrue(json.loads(out.getvalue())["dispatch_requested"])
+        self.assertEqual(wf_calls, [("owner/repo", "devin-audit-bridge.yml", {"pr_number": "42"})])
 
 
 if __name__ == "__main__":

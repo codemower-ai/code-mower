@@ -420,6 +420,18 @@
     ],
     "review-clear-stale.yml.j2": [
       {
+        "version": "v1.8.0",
+        "base_sha256": "addd6ba8e47999657c67b2eba277b13574e6733d787f8e5538fcffe88538e3ab",
+        "target_sha256": "1832ed5185da87ae6867c3b26c34f24733dc81c855af0275d52f6bce7895021e",
+        "hunks": [
+          [
+            56,
+            59,
+            []
+          ]
+        ]
+      },
+      {
         "version": "v1.6.1",
         "base_sha256": "1832ed5185da87ae6867c3b26c34f24733dc81c855af0275d52f6bce7895021e",
         "target_sha256": "9db8b94ba5ef43c971e2638d98bab8d2218d3011f32f7af5205891104efb5ff2",
