@@ -195,6 +195,10 @@ def _lane_entry(lane: str, verdict: str, created_at: str | None, artifact: Mappi
         audit_publication.validate_findings(sanitized)
     except audit_publication.Refused as exc:
         raise AuditFindingsError("INVALID_ARTIFACT", "sanitized findings failed validation") from exc
+    for key in ("findings", "structured_findings"):
+        raw = artifact.get(key)
+        if (isinstance(raw, list) and len(sanitized) < len(raw)) or (raw is not None and not isinstance(raw, list)):
+            truncated, explicit_zero_findings = True, False
     available = bool(sanitized) or (verdict == "PASS" and explicit_zero_findings and not truncated and total == 0)
     return {"lane": lane, "verdict": verdict, "created_at": created_at, "findings_available": available, "finding_count": total, "findings_truncated": truncated, "findings": sanitized}
 
@@ -512,6 +516,7 @@ def _merge_supplemented_lane(pub: Mapping[str, Any], local: Mapping[str, Any]) -
     merged_total = max(pub_total, loc_total, len(findings))
     merged["finding_count"] = merged_total
     merged["findings_truncated"] = bool(pub.get("findings_truncated") or local.get("findings_truncated") or len(findings) < merged_total)
+    merged["findings_available"] = bool(findings) or (bool(local.get("findings_available")) and merged.get("verdict") == "PASS" and not merged["findings_truncated"] and merged_total == 0)
     if pub.get("severity_counts") and (not local.get("severity_counts") or pub_total > loc_total):
         merged["severity_counts"] = dict(pub["severity_counts"])
     return merged

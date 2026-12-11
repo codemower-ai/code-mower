@@ -265,6 +265,20 @@ class AuditFindingsTests(unittest.TestCase):
                 lane_uk = json.loads(out_uk)["lanes"][0]
                 self.assertEqual((rc_uk, lane_uk["verdict"], lane_uk["findings_available"]), (0, "UNKNOWN", False))
 
+            # Malformed local findings must not report false zero-finding PASS, and supplementing a published count>0 PASS with an empty local PASS must keep findings_available=False.
+            with tempfile.TemporaryDirectory() as tmp7:
+                root7 = Path(tmp7)
+                _write_local(root7, "20261211T000020Z-codex-audit-pass.json", "codex-audit", "PASS", "2026-12-11T00:00:20Z", [{"severity": "INVALID", "title": "bad"}])
+                rc_bad_loc, out_bad_loc, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root7), "--local-only", "--json"])
+                lane_bad_loc = json.loads(out_bad_loc)["lanes"][0]
+                self.assertEqual((rc_bad_loc, lane_bad_loc["verdict"], lane_bad_loc["findings"], lane_bad_loc["findings_truncated"], lane_bad_loc["findings_available"]), (0, "PASS", [], True, False))
+
+                _write_local(root7, "20261211T000020Z-claude-audit-pass.json", "claude-audit", "PASS", "2026-12-11T00:00:20Z", [], extra={"source_run_id": 100, "source_run_attempt": 1})
+                pub_count_pass = _pub(pr=1225, sha=SHA_CURR, lane="claude", verdict="PASS", findings=[], findings_total=2, findings_truncated=True, created_at=1_796_947_220)
+                rc_ep, out_ep, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", str(root7), "--json"], gh_api=lambda _a: [pub_count_pass])
+                lane_ep = json.loads(out_ep)["lanes"][0]
+                self.assertEqual((rc_ep, lane_ep["verdict"], lane_ep["finding_count"], lane_ep["findings_truncated"], lane_ep["findings_available"]), (0, "PASS", 2, True, False))
+
     def test_validation_gh_failures_and_cli_dispatch(self) -> None:
         for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "9" * 5000, "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):
             rc, out, err = self._run(argv)
