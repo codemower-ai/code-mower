@@ -88,6 +88,7 @@ from . import prompts as code_mower_prompts
 from . import release_qualify as code_mower_release_qualify
 from . import replay as code_mower_replay
 from . import reviewer_metrics
+from . import runners as code_mower_runners
 from . import self_update as code_mower_self_update
 from . import session as code_mower_session
 from . import slack_setup as code_mower_slack
@@ -501,6 +502,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "release": "Run release qualification with adoption-result output.",
     "replay": "Run read-only local retroactive PR replay on recent commits.",
     "reviewer-metrics": "Compute reviewer metrics and value reports.",
+    "runners": "Inspect, upgrade, and onboard self-hosted audit runners.",
     "saas-reviewer-labeler": "Apply labels from hosted reviewer comments.",
     "self-update": "Check for or install updates to the packaged code-mower CLI.",
     "telemetry": "Inspect benchmark telemetry/event helpers.",
@@ -665,6 +667,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "release": code_mower_release_qualify.main,
     "replay": code_mower_replay.main,
     "reviewer-metrics": reviewer_metrics.main,
+    "runners": code_mower_runners.main,
     "saas-reviewer-labeler": saas_reviewer_labeler.main,
     "self-update": code_mower_self_update.main,
     "session": code_mower_session.main,

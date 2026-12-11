@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
 import ssl
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from code_mower import cli, self_update
+from code_mower import cli, runners, self_update
 
 _FILE = [{"url": "https://files.pythonhosted.org/packages/code_mower.whl", "yanked": False}]
 
@@ -33,6 +34,19 @@ def _fake_resp(payload: dict) -> mock.MagicMock:
 
 
 class SelfUpdateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp_home = TemporaryDirectory()
+        self.addCleanup(self._tmp_home.cleanup)
+        p = mock.patch.dict(os.environ, {"HOME": self._tmp_home.name}, clear=False)
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop("CODE_MOWER_RUNNER_VENV", None)
+        os.environ.pop("CODEX_AUDIT_VENV_PATH", None)
+        os.environ.pop("CODE_MOWER_PYTHON", None)
+        sp = mock.patch.object(runners, "SYSTEM_SYSTEMD_DIR", Path(self._tmp_home.name) / "etc-systemd")
+        sp.start()
+        self.addCleanup(sp.stop)
+
     def test_detect_installation_methods_and_markers(self) -> None:
         det = self_update.detect_installation
         self.assertEqual((det(executable="/opt/tools/uv/tools/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "uv\n"}), env={}).method, det(executable="/opt/local/pipx/venvs/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "pip\n"}), env={}).method, det(executable="/opt/work/.venv/bin/python", dist=_FakeDist({"INSTALLER": "pip\n"}), env={}).method), ("uv", "pipx", "pip"))
@@ -199,3 +213,95 @@ class SelfUpdateTests(unittest.TestCase):
         with mock.patch.object(self_update, "detect_installation", return_value=self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")), mock.patch.object(self_update.urllib.request, "urlopen", return_value=_fake_resp({"info": {"version": "9.9.0"}, "releases": {"9.9.0": _FILE}})), redirect_stdout(out):
             self.assertEqual(cli.main(["self-update", "--check", "--version", "9.9.0", "--json"]), 0)
         self.assertEqual(json.loads(out.getvalue())["status"], "update_available")
+
+    def test_self_update_auto_upgrades_runner_venv_and_honors_skip_flag(self) -> None:
+        pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli_venv, rv, alt_rv = root / "cli-venv", root / ".local/share/code-mower/audit-runner-venv", root / "custom-audit-venv"
+            for d in (cli_venv / "bin", rv / "bin", alt_rv / "bin"):
+                d.mkdir(parents=True)
+            for d in (rv, alt_rv):
+                (d / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+                for b in ("python", "pip"):
+                    p = d / "bin" / b
+                    p.write_text("", encoding="utf-8")
+                    os.chmod(p, 0o755)
+            pip_info, state, calls = self_update.InstallInfo("pip", str(cli_venv / "bin/python"), "pip"), {"rv": False, "alt": False}, []
+
+            def fake_run(argv, **_kw):
+                calls.append(list(argv))
+                for key, path, old in (("rv", str(rv), "1.8.0"), ("alt", str(alt_rv), "1.7.0")):
+                    if path in argv[0]:
+                        if "--version" in argv:
+                            return subprocess.CompletedProcess(argv, 0, f"code-mower {'1.9.0' if state[key] else old}\n", "")
+                        state[key] = True
+                        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+                return subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", "")
+
+            rep = self_update.run_self_update(version="1.9.0", current_version="1.8.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
+            self.assertEqual((rep["ok"], rep["status"], rep["runner_venv"]["status"], rep["runner_venv"]["after_version"]), (True, "updated", "updated", "1.9.0"))
+            self.assertIn("runner_venv: 1.8.0 -> 1.9.0 (updated)", self_update.render_update_summary(rep))
+            self.assertTrue(any(c[:4] == [str(rv / "bin/python"), "-P", "-m", "pip"] and "code-mower==1.9.0" in c for c in calls))
+            skip_calls: list[list[str]] = []
+            skipped = self_update.run_self_update(version="1.9.0", current_version="1.8.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: (skip_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", ""))[1], env={"HOME": str(root)}, home=root)
+            self.assertEqual((skipped["ok"], skipped["runner_venv"]["status"], any(str(rv) in c[0] for c in skip_calls)), (True, "skipped", False))
+            self.assertIn("runner_venv: skipped", self_update.render_update_summary(skipped))
+            env_ov = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root), "CODE_MOWER_RUNNER_VENV": str(alt_rv)})
+            self.assertEqual((env_ov["ok"], env_ov["status"], env_ov["runner_venv"]["venv_path"], env_ov["runner_venv"]["status"]), (True, "updated", str(alt_rv), "updated"))
+            rv_fail = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0 if "--version" in argv else 1, "code-mower 1.8.0\n" if "--version" in argv else "", "pip boom\n"), env={"HOME": str(root)}, home=root)
+            self.assertEqual((rv_fail["ok"], rv_fail["status"]), (False, "runner_venv_failed"))
+            # Ahead-of-PyPI CLI + runner venv must NOT downgrade when no explicit --version is given
+            no_down_calls: list[list[str]] = []
+            no_down = self_update.run_self_update(current_version="2.0.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: (no_down_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", ""))[1], env={"HOME": str(root)}, home=root)
+            self.assertEqual((no_down["ok"], no_down["status"], no_down["runner_venv"]["status"], no_down["runner_venv"]["after_version"], any("install" in c for c in no_down_calls)), (True, "up_to_date", "up_to_date", "2.0.0", False))
+            chk_ahead = self_update.run_self_update(check=True, current_version="2.0.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", ""), env={"HOME": str(root)}, home=root)
+            self.assertEqual((chk_ahead["status"], chk_ahead["update_available"], chk_ahead["runner_venv"]["status"], chk_ahead["runner_venv"]["update_available"]), ("up_to_date", False, "up_to_date", False))
+            # Ahead-of-PyPI CLI (2.0.0) with older runner venv (1.8.0) while PyPI latest is 1.9.0 reports explicit version_mismatch without installing 1.9.0
+            mm_calls: list[list[str]] = []
+            mm_up = self_update.run_self_update(current_version="2.0.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: (mm_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))[1], env={"HOME": str(root)}, home=root)
+            mm_chk = self_update.run_self_update(check=True, current_version="2.0.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""), env={"HOME": str(root)}, home=root)
+            self.assertEqual((mm_up["ok"], mm_up["status"], mm_up["runner_venv"]["status"], any("install" in c for c in mm_calls), mm_chk["ok"], mm_chk["status"], mm_chk["runner_venv"]["status"]), (False, "runner_venv_failed", "version_mismatch", False, False, "runner_venv_failed", "version_mismatch"))
+            self.assertIn("ahead of PyPI latest", mm_up["error"])
+            # Runner venv ahead of CLI/PyPI (CLI 1.9.0, PyPI 1.9.0, runner venv 2.0.0) refuses implicit downgrade and reports ahead_of_target version_drift in both update and --check modes
+            rv_ahead_calls: list[list[str]] = []
+            rv_ahead_up = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: (rv_ahead_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", ""))[1], env={"HOME": str(root)}, home=root)
+            rv_ahead_chk = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", ""), env={"HOME": str(root)}, home=root)
+            self.assertEqual((rv_ahead_up["ok"], rv_ahead_up["status"], rv_ahead_up["runner_venv"]["status"], rv_ahead_up["runner_venv"]["version_drift"], any("install" in c for c in rv_ahead_calls), rv_ahead_chk["ok"], rv_ahead_chk["status"], rv_ahead_chk["runner_venv"]["status"], rv_ahead_chk["runner_venv"]["version_drift"]), (False, "runner_venv_failed", "ahead_of_target", True, False, False, "runner_venv_failed", "ahead_of_target", True))
+            # Runner-only update must surface update_available at top level in --check mode
+            chk_rv_only = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""), env={"HOME": str(root)}, home=root)
+            self.assertEqual((chk_rv_only["ok"], chk_rv_only["status"], chk_rv_only["update_available"], chk_rv_only["runner_venv"]["status"]), (True, "update_available", True, "update_available"))
+            self.assertIn("runner_venv: 1.8.0 -> 1.9.0 (update_available)", self_update.render_update_summary(chk_rv_only))
+            # Discover custom runner venv configured via CODE_MOWER_PYTHON in runner .env (leaving CODEX_AUDIT_VENV_PATH untouched), and fail closed on conflicting venvs
+            r1, r2 = root / "code-mower-audit-runners/r1", root / "code-mower-audit-runners/r2"
+            r1.mkdir(parents=True)
+            (r1 / ".runner").write_text(json.dumps({"agentName": "r1", "gitHubUrl": "https://[invalid-ipv6"}), encoding="utf-8")
+            (r1 / ".env").write_text(f"CODE_MOWER_PYTHON={alt_rv / 'bin/python'}\nCODEX_AUDIT_VENV_PATH={rv}\n", encoding="utf-8")
+            state["alt"] = False
+            disc = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
+            self.assertEqual((disc["ok"], disc["status"], disc["runner_venv"]["venv_path"], disc["runner_venv"]["status"]), (True, "updated", os.path.abspath(str(alt_rv)), "updated"))
+            # `self-update --check` checks the runner's exact configured CODE_MOWER_PYTHON interpreter (e.g. bin/python3.12 at 1.8.0 even when bin/python is already 1.9.0)
+            alt_py312 = alt_rv / "bin/python3.12"
+            alt_py312.write_text("", encoding="utf-8")
+            os.chmod(alt_py312, 0o755)
+            (r1 / ".env").write_text(f"CODE_MOWER_PYTHON={alt_py312}\n", encoding="utf-8")
+            chk_py312 = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n" if argv[0].endswith("python3.12") else "code-mower 1.9.0\n", ""), env={"HOME": str(root)}, home=root)
+            self.assertEqual((chk_py312["ok"], chk_py312["status"], chk_py312["update_available"], chk_py312["runner_venv"]["status"], chk_py312["runner_venv"]["current_version"]), (True, "update_available", True, "update_available", "1.8.0"))
+            (r1 / ".env").write_text(f"CODE_MOWER_PYTHON={alt_rv / 'bin/python'}\nCODEX_AUDIT_VENV_PATH={rv}\n", encoding="utf-8")
+            r2.mkdir(parents=True)
+            (r2 / ".env").write_text(f"CODE_MOWER_PYTHON={rv / 'bin/python'}\n", encoding="utf-8")
+            conflict = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
+            self.assertEqual((conflict["ok"], conflict["status"], "conflicting runner venv" in conflict["error"]), (False, "runner_venv_failed", True))
+            chk_conflict = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
+            self.assertEqual((chk_conflict["ok"], chk_conflict["status"]), (False, "runner_venv_failed"))
+            # Invalid CODE_MOWER_PYTHON in runner .env fails closed in self-update instead of silently falling back to default venv
+            (r2 / ".env").write_text(f"CODE_MOWER_PYTHON={root / 'deleted-venv/bin/python'}\n", encoding="utf-8")
+            bad_py = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
+            self.assertEqual((bad_py["ok"], bad_py["status"], "invalid CODE_MOWER_PYTHON" in bad_py["error"]), (False, "runner_venv_failed", True))
+            # Ambient shell CODE_MOWER_PYTHON=/usr/bin/python3 on a host with NO runners does NOT break self-update or --check
+            clean_home = root / "no-runners-home"
+            clean_home.mkdir()
+            sys_py_env = {"HOME": str(clean_home), "CODE_MOWER_PYTHON": "/usr/bin/python3"}
+            sys_chk = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, env=sys_py_env, home=clean_home)
+            sys_up = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, env=sys_py_env, home=clean_home)
+            self.assertEqual((sys_chk["ok"], sys_chk["status"], sys_up["ok"], sys_up["status"], sys_up.get("runner_venv")), (True, "up_to_date", True, "up_to_date", None))

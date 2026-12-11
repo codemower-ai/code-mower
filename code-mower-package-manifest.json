@@ -2013,6 +2013,11 @@
       "target": "src/code_mower/role_eligibility.schema.json"
     },
     {
+      "kind": "core",
+      "source": "src/code_mower/runners.py",
+      "target": "src/code_mower/runners.py"
+    },
+    {
       "kind": "labeler",
       "source": "src/code_mower/saas_reviewer_labeler.py",
       "target": "src/code_mower/saas_reviewer_labeler.py"

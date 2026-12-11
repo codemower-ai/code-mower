@@ -95,11 +95,22 @@ class RunnerEnvironmentTests(unittest.TestCase):
             env_file.write_text("PATH=/service/bin\nCLAUDE_CODE_OAUTH_TOKEN=secret\n", encoding="utf-8")
             env_file.chmod(0o600)
 
-            loaded = load_runner_environment(env_file, environ={"LANG": "en_US.UTF-8"})
+            loaded = load_runner_environment(env_file, environ={"LANG": "en_US.UTF-8", "CODE_MOWER_RUNNER_ROOT": "/ambient/other-runner", "RUNNER_ROOT": "/ambient/other-runner"})
 
         self.assertEqual(loaded["LANG"], "en_US.UTF-8")
         self.assertEqual(loaded["PATH"], "/service/bin")
         self.assertEqual(loaded["CLAUDE_CODE_OAUTH_TOKEN"], "secret")
+        self.assertEqual(loaded["CODE_MOWER_RUNNER_ROOT"], str(Path(tmp).resolve()))
+        self.assertNotIn("RUNNER_ROOT", loaded)
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            env_file2 = Path(tmp2) / ".env"
+            env_file2.write_text("ACTIONS_RUNNER_ROOT=/target/runner-b\n", encoding="utf-8")
+            env_file2.chmod(0o600)
+            loaded2 = load_runner_environment(env_file2, environ={"CODE_MOWER_RUNNER_ROOT": "/ambient/runner-a"})
+
+        self.assertNotIn("CODE_MOWER_RUNNER_ROOT", loaded2)
+        self.assertEqual(loaded2["ACTIONS_RUNNER_ROOT"], "/target/runner-b")
 
     def test_load_runner_environment_rejects_broad_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +142,25 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
         self.assertEqual(check.status, "fail")
         self.assertIn("SessionCreate=true", check.message)
         self.assertEqual(check.detail["session_create_plists"], [str(plist_path)])
+
+    def test_runner_launchagent_scopes_to_targeted_runner_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            audit_dir, other_dir = home / "audit-runner", home / "other-ci-runner"
+            audit_dir.mkdir()
+            other_dir.mkdir()
+            launch_agents = home / "Library" / "LaunchAgents"
+            launch_agents.mkdir(parents=True)
+            with (launch_agents / "actions.runner.audit.plist").open("wb") as fh:
+                plistlib.dump({"WorkingDirectory": str(audit_dir)}, fh)
+            with (launch_agents / "actions.runner.other.plist").open("wb") as fh:
+                plistlib.dump({"WorkingDirectory": str(other_dir), "SessionCreate": True}, fh)
+
+            scoped = check_runner_launchagent(home=home, platform="darwin", runner_root=audit_dir)
+            unscoped = check_runner_launchagent(home=home, platform="darwin")
+
+        self.assertEqual(scoped.status, "pass")
+        self.assertEqual(unscoped.status, "fail")
 
     def test_runner_required_env_fails_when_launchd_env_is_missing(self) -> None:
         check = check_runner_required_env(
