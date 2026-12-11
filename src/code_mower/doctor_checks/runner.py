@@ -148,6 +148,9 @@ def run_doctor(
     board_startup_grace: Any = None,
     checkout_present: bool | None = None,
     runner_environ: Mapping[str, str] | None = None,
+    gate_app_id: int | None = None,
+    fix_branch_protection: bool = False,
+    fix_branch_protection_dry_run: bool = False,
 ) -> DoctorReport:
     config, templates, checks = load_inputs(config_path, provider_templates_path)
     # Devin is an explicit addition to the Claude + Codex default, so its stage
@@ -451,6 +454,9 @@ def run_doctor(
                     if (not packaged_observer_plan or bool(checkout_present))
                     else None
                 ),
+                gate_app_id=gate_app_id,
+                fix_branch_protection=fix_branch_protection,
+                fix_branch_protection_dry_run=fix_branch_protection_dry_run,
             )
         )
 

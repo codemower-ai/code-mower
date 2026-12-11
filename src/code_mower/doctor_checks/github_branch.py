@@ -3,12 +3,31 @@
 from __future__ import annotations
 
 import urllib.parse
-from typing import Mapping
+from typing import Any, Mapping
 
 from .common import DoctorCheck, STATUS_FAIL, STATUS_PASS, STATUS_WARN
-from .github_api import _github_api_json
+from .github_api import _github_api_json, _github_api_patch_json
 
 GITHUB_ACTIONS_APP_ID = 15368
+
+
+def build_required_status_checks_patch(
+    required_checks: Mapping[str, Any],
+    *,
+    required_status_context: str,
+    target_app_id: int | None = None,
+) -> dict[str, Any]:
+    patched: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for check in required_checks.get("checks") or []:
+        if isinstance(check, Mapping) and (ctx := str(check.get("context") or "")) and ctx not in seen:
+            seen.add(ctx)
+            patched.append({"context": ctx, "app_id": target_app_id if ctx == required_status_context else check.get("app_id")})
+    for item in required_checks.get("contexts") or []:
+        if (ctx := str(item)) and ctx not in seen:
+            seen.add(ctx)
+            patched.append({"context": ctx, "app_id": target_app_id if ctx == required_status_context else None})
+    return {"strict": bool(required_checks.get("strict", False)), "checks": patched}
 
 
 def check_branch_protection(
@@ -19,6 +38,10 @@ def check_branch_protection(
     http_timeout: int,
     required_status_context: str | None = None,
     adoption: bool = False,
+    github_app_configured: bool = False,
+    gate_app_id: int | None = None,
+    fix_branch_protection: bool = False,
+    dry_run: bool = False,
 ) -> DoctorCheck:
     encoded_branch = urllib.parse.quote(default_branch, safe="")
     protection_payload, protection_detail = _github_api_json(
@@ -63,47 +86,76 @@ def check_branch_protection(
         binding
         for binding in check_bindings
         if binding.get("context") == required_status_context
-        and binding.get("app_id") is not None
+        and (
+            binding.get("app_id") == GITHUB_ACTIONS_APP_ID
+            or (binding.get("app_id") is not None and (gate_app_id is None or binding.get("app_id") != gate_app_id))
+            or (fix_branch_protection and gate_app_id is not None and binding.get("app_id") != gate_app_id)
+        )
     ]
     if required_status_context and wrong_gate_bindings:
-        app_ids = sorted(
-            {
-                str(binding.get("app_id"))
-                for binding in wrong_gate_bindings
-                if binding.get("app_id") is not None
-            }
+        app_ids = sorted({str(b.get("app_id")) for b in wrong_gate_bindings if b.get("app_id") is not None})
+        actions_locked = str(GITHUB_ACTIONS_APP_ID) in app_ids
+        github_app_deadlock = actions_locked and github_app_configured
+        source_description = "GitHub Actions" if actions_locked else "a specific GitHub App"
+        patch_endpoint = f"repos/{slug}/branches/{encoded_branch}/protection/required_status_checks"
+        target_label = "Any source (app_id: null)" if gate_app_id is None else f"GitHub App {gate_app_id}"
+        if fix_branch_protection and isinstance(required_checks, Mapping):
+            patch_payload = build_required_status_checks_patch(required_checks, required_status_context=required_status_context, target_app_id=gate_app_id)
+            base_detail = {"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "required_status_context": required_status_context}
+            if dry_run:
+                return DoctorCheck(
+                    name="github.branch_protection",
+                    status=STATUS_FAIL if (github_app_deadlock or not adoption) else STATUS_WARN,
+                    message=f"dry-run: would rebind {required_status_context} on {slug}@{default_branch} to {target_label}",
+                    detail={**base_detail, "dry_run": True, "planned_patch": patch_payload, "github_app_deadlock": github_app_deadlock},
+                    remediation=f"Rerun with `--fix-branch-protection` without `--dry-run` to PATCH `{patch_endpoint}`.",
+                )
+            patched, patch_detail = _github_api_patch_json(gh_path, patch_endpoint, payload=patch_payload, http_timeout=http_timeout)
+            if patched is not None:
+                return DoctorCheck(
+                    name="github.branch_protection",
+                    status=STATUS_PASS,
+                    message=f"{slug}@{default_branch} updated {required_status_context} binding to {target_label}",
+                    detail={**base_detail, "fixed": True, "strict": patch_payload["strict"], "required_status_contexts": [str(c["context"]) for c in patch_payload["checks"]], "required_status_check_count": len(patch_payload["checks"]), "required_status_check_bindings": patch_payload["checks"]},
+                )
+            return DoctorCheck(
+                name="github.branch_protection",
+                status=STATUS_FAIL,
+                message=f"failed to patch {required_status_context} branch protection binding for {slug}@{default_branch}",
+                detail={**base_detail, "fix_attempted": True, "fix_error": patch_detail, "planned_patch": patch_payload},
+                remediation=f"Ensure `gh auth` has admin permission, then PATCH `{patch_endpoint}` so `{required_status_context}` uses {target_label}.",
+            )
+
+        status = STATUS_FAIL if github_app_deadlock else (STATUS_WARN if adoption else STATUS_FAIL)
+        promotion_todo = adoption and not github_app_deadlock
+        message = (
+            f"{slug}@{default_branch} locks {required_status_context} to GitHub Actions (app_id={GITHUB_ACTIONS_APP_ID}), deadlocking commit statuses posted by the configured GitHub App"
+            if github_app_deadlock
+            else f"{slug}@{default_branch} requires {required_status_context} from {source_description} instead of Any source"
         )
-        source_description = (
-            "GitHub Actions"
-            if str(GITHUB_ACTIONS_APP_ID) in app_ids
-            else "a specific GitHub App"
+        remediation = (
+            f"`app_id={GITHUB_ACTIONS_APP_ID}` deadlocks commit statuses posted by the GitHub App; `{required_status_context}` requires Any source (`app_id: null`) or the exact Gate App ID. Run `code-mower doctor --adoption --repo {slug} --fix-branch-protection` or PATCH `{patch_endpoint}`."
+            if github_app_deadlock
+            else f"Rebind `{required_status_context}` in branch protection to Any source, not {source_description}. In the API response, the `checks[]` entry for `{required_status_context}` should have `app_id: null`; `app_id: 15368` means GitHub is evaluating the Actions job check-run instead of the Code Mower commit status."
         )
-        status = STATUS_WARN if adoption else STATUS_FAIL
         return DoctorCheck(
             name="github.branch_protection",
             status=status,
-            message=(
-                f"{slug}@{default_branch} requires {required_status_context} "
-                f"from {source_description} instead of Any source"
-            ),
+            message=message,
             detail={
                 "repo": slug,
                 "default_branch": default_branch,
-                "promotion_todo": adoption,
+                "promotion_todo": promotion_todo,
                 "promotion_todo_kind": "branch_protection_gate_binding",
                 "owner_action_kind": "branch_protection_gate_binding",
+                "github_app_configured": github_app_configured,
+                "github_app_deadlock": github_app_deadlock,
                 "required_status_context": required_status_context,
                 "required_status_contexts": contexts,
                 "required_status_check_count": len(contexts),
                 "required_status_check_bindings": check_bindings,
             },
-            remediation=(
-                f"Rebind `{required_status_context}` in branch protection to "
-                f"Any source, not {source_description}. In the API response, the "
-                f"`checks[]` entry for `{required_status_context}` should have "
-                "`app_id: null`; `app_id: 15368` means GitHub is evaluating "
-                "the Actions job check-run instead of the Code Mower commit status."
-            ),
+            remediation=remediation,
         )
     if required_status_context and required_status_context not in contexts:
         return DoctorCheck(

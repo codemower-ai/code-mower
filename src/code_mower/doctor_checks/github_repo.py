@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Mapping
+import urllib.parse
 
 from .common import DoctorCheck, OBSERVER_ADOPTION_POSTURES, STATUS_FAIL, STATUS_PASS, STATUS_WARN
 from .github_api import _github_api_json
@@ -179,4 +180,28 @@ def check_repo_auto_merge(
                 f"Promotion command: `gh api -X PATCH repos/{slug} -f allow_auto_merge=true`."
             )
         ),
+    )
+
+
+def check_commit_statuses_read(*, gh_path: str, slug: str, default_branch: str, http_timeout: int) -> DoctorCheck:
+    encoded_branch = urllib.parse.quote(default_branch, safe="")
+    payload, detail = _github_api_json(gh_path, f"repos/{slug}/commits/{encoded_branch}/status", http_timeout=http_timeout)
+    if payload is not None:
+        return DoctorCheck(
+            name="github.repo.commit_statuses", status=STATUS_PASS,
+            message=f"{slug}@{default_branch} commit statuses are readable",
+            detail={"repo": slug, "default_branch": default_branch, "state": str(payload.get("state") or ""), "total_count": int(payload.get("total_count") or 0)},
+        )
+    if detail.get("http_status") == 403:
+        return DoctorCheck(
+            name="github.repo.commit_statuses", status=STATUS_WARN,
+            message=f"{slug}@{default_branch} commit statuses returned HTTP 403 (missing Commit statuses: Read-only permission)",
+            detail={"repo": slug, "default_branch": default_branch, "owner_action": True, "owner_action_kind": "commit_statuses_permission", "missing_permission": "Commit statuses: Read-only", **detail},
+            remediation="Grant `Commit statuses: Read-only` repository permission on the active fine-grained PAT (`GH_TOKEN` / `CODE_MOWER_GITHUB_TOKEN`) so agents and Code Mower can inspect `code-mower/gate` commit statuses without HTTP 403.",
+        )
+    return DoctorCheck(
+        name="github.repo.commit_statuses", status=STATUS_WARN,
+        message=f"could not read commit statuses for {slug}@{default_branch}",
+        detail={"repo": slug, "default_branch": default_branch, **detail},
+        remediation=f"Verify the active GitHub token can read `repos/{slug}/commits/{encoded_branch}/status`.",
     )

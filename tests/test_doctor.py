@@ -1,0 +1,134 @@
+import json
+import subprocess
+import unittest
+from unittest import mock
+
+from code_mower import doctor
+from code_mower.doctor_checks.github import check_github_setup
+from code_mower.doctor_checks.github_api import _github_api_patch_json
+from code_mower.doctor_checks.github_branch import (
+    GITHUB_ACTIONS_APP_ID,
+    build_required_status_checks_patch,
+    check_branch_protection,
+)
+from code_mower.doctor_checks.github_human_token import (
+    check_human_automation_token,
+    probe_github_app_secrets,
+)
+from code_mower.doctor_checks.github_repo import GitHubRepoMetadata, check_commit_statuses_read
+from code_mower.doctor_checks.github_trusted_authors import check_trusted_bot_authors_human_owner
+
+
+class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
+    def test_branch_protection_15368_fails_hard_when_github_app_configured(self) -> None:
+        payload = {"required_status_checks": {"strict": True, "checks": [{"context": "ci", "app_id": 15368}, {"context": "code-mower/gate", "app_id": 15368}]}}
+        with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(payload, {})):
+            fail_check = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, github_app_configured=True)
+            todo_check = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, github_app_configured=False)
+        self.assertEqual(fail_check.status, "fail")
+        self.assertFalse(fail_check.detail["promotion_todo"])
+        self.assertTrue(fail_check.detail["github_app_deadlock"])
+        self.assertIn("--fix-branch-protection", str(fail_check.remediation))
+        self.assertEqual(todo_check.status, "warn")
+        self.assertTrue(todo_check.detail["promotion_todo"])
+
+    def test_branch_protection_passes_for_null_and_matching_gate_app_id(self) -> None:
+        for app_id, gate_app_id in ((None, None), (2990123, 2990123)):
+            payload = {"required_status_checks": {"checks": [{"context": "code-mower/gate", "app_id": app_id}]}}
+            with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(payload, {})):
+                check = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, github_app_configured=True, gate_app_id=gate_app_id)
+            self.assertEqual(check.status, "pass")
+
+    def test_fix_branch_protection_dry_run_and_patch_preserve_contexts_and_strict(self) -> None:
+        payload = {"required_status_checks": {"strict": True, "contexts": ["ci", "legacy-ctx"], "checks": [{"context": "ci", "app_id": 15368}, {"context": "code-mower/gate", "app_id": 15368}]}}
+        expected = {"strict": True, "checks": [{"context": "ci", "app_id": 15368}, {"context": "code-mower/gate", "app_id": None}, {"context": "legacy-ctx", "app_id": None}]}
+        self.assertEqual(build_required_status_checks_patch(payload["required_status_checks"], required_status_context="code-mower/gate"), expected)
+        with (
+            mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(payload, {})),
+            mock.patch("code_mower.doctor_checks.github_branch._github_api_patch_json", return_value=(expected, {})) as patch_mock,
+        ):
+            preview = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, github_app_configured=True, fix_branch_protection=True, dry_run=True)
+            patch_mock.assert_not_called()
+            self.assertEqual((preview.status, preview.detail["planned_patch"]), ("fail", expected))
+            applied = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, github_app_configured=True, fix_branch_protection=True)
+        patch_mock.assert_called_once_with("/usr/bin/gh", "repos/owner/repo/branches/main/protection/required_status_checks", payload=expected, http_timeout=1)
+        self.assertEqual((applied.status, applied.detail["fixed"]), ("pass", True))
+
+    def test_github_api_patch_json_uses_shell_false_and_stdin_json(self) -> None:
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout='{"strict": true}', stderr="")
+        with mock.patch("code_mower.doctor_checks.github_api.subprocess.run", return_value=completed) as run_mock:
+            parsed, detail = _github_api_patch_json("/usr/bin/gh", "repos/owner/repo/branches/main/protection/required_status_checks", payload={"strict": True, "checks": [{"context": "code-mower/gate", "app_id": None}]}, http_timeout=5)
+        self.assertEqual((parsed, detail["method"]), ({"strict": True}, "PATCH"))
+        self.assertEqual(run_mock.call_args.args[0], ["/usr/bin/gh", "api", "-X", "PATCH", "repos/owner/repo/branches/main/protection/required_status_checks", "--input", "-"])
+        self.assertNotIn("shell", run_mock.call_args.kwargs)
+        self.assertIsNone(json.loads(run_mock.call_args.kwargs["input"])["checks"][0]["app_id"])
+
+    def test_github_app_secrets_skip_legacy_dispatch_token_nag(self) -> None:
+        with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[({"name": "CODE_MOWER_APP_ID"}, {}), ({"name": "CODE_MOWER_APP_PRIVATE_KEY"}, {})]):
+            self.assertEqual(probe_github_app_secrets(gh_path="/usr/bin/gh", slug="owner/repo", http_timeout=1), {"app_id_present": True, "private_key_present": True, "configured": True})
+        with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json") as api_mock:
+            check = check_human_automation_token(
+                gh_path="/usr/bin/gh", slug="owner/repo", config={"owner_surface": {"dispatch_token_env": "DISPATCH_TOKEN"}},
+                lanes=[("codex", {"type": "audit", "driver": "local_cli", "trigger_policy": "label", "token_env": ["DISPATCH_TOKEN"]})],
+                http_timeout=1, adoption=True, github_app_secrets_present=True,
+            )
+        api_mock.assert_not_called()
+        self.assertEqual((check.status, check.detail["owner_action"], check.detail["auth_mode"]), ("pass", False, "github_app"))
+
+    def test_commit_statuses_read_probe_pass_and_403_actionable_warning(self) -> None:
+        with mock.patch("code_mower.doctor_checks.github_repo._github_api_json", return_value=({"state": "success", "total_count": 2}, {})):
+            self.assertEqual(check_commit_statuses_read(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1).status, "pass")
+        with mock.patch("code_mower.doctor_checks.github_repo._github_api_json", return_value=(None, {"returncode": 1, "http_status": 403, "output_redacted": True})):
+            denied = check_commit_statuses_read(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1)
+        self.assertEqual((denied.status, denied.detail["owner_action"], denied.detail["missing_permission"]), ("warn", True, "Commit statuses: Read-only"))
+        self.assertIn("Commit statuses: Read-only", str(denied.remediation))
+
+    def test_human_owner_in_bot_authors_fails_without_leaking_login(self) -> None:
+        user_fail = check_trusted_bot_authors_human_owner(
+            gh_path="/usr/bin/gh", slug="alice/repo", repo_payload={"owner": {"login": "alice", "type": "User"}},
+            config={}, http_timeout=1, variable_values={"CODEX_BOT_AUTHORS": "Alice, github-actions[bot]", "CLAUDE_AUDIT_BOT_AUTHORS": "github-actions[bot]"},
+        )
+        self.assertEqual((user_fail.status, user_fail.detail["conflicting_variables"]), ("fail", ["CODEX_BOT_AUTHORS"]))
+        self.assertIn("local-audit-publication.yml", str(user_fail.remediation))
+        self.assertNotIn("Alice", str(user_fail.as_dict()))
+        org_fail = check_trusted_bot_authors_human_owner(
+            gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}},
+            config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1, variable_values={"CLAUDE_AUDIT_BOT_AUTHORS": "@Bob", "CODEX_BOT_AUTHORS": "github-actions[bot]"},
+        )
+        self.assertEqual((org_fail.status, org_fail.detail["conflicting_variables"]), ("fail", ["CLAUDE_AUDIT_BOT_AUTHORS"]))
+        org_pass = check_trusted_bot_authors_human_owner(
+            gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}},
+            config={"owner_surface": {"owner_login": "TODO_OWNER_LOGIN"}}, http_timeout=1, variable_values={"CODEX_BOT_AUTHORS": "acme-org, github-actions[bot]", "CLAUDE_AUDIT_BOT_AUTHORS": "github-actions[bot]"},
+        )
+        self.assertEqual(org_pass.status, "pass")
+
+    def test_check_github_setup_wires_app_secrets_and_cli_flags(self) -> None:
+        metadata = GitHubRepoMetadata(slug="alice/repo", is_private=False, default_branch="main", payload={"owner": {"login": "alice", "type": "User"}, "permissions": {"admin": True}, "allow_auto_merge": True})
+        dummy = doctor.DoctorCheck(name="github.dummy", status="pass", message="ok")
+        with (
+            mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_gate_automerge_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={"app_id_present": True, "private_key_present": True, "configured": True})),
+            mock.patch("code_mower.doctor_checks.github_repo._github_api_json", return_value=(None, {"http_status": 403})),
+            mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, {})),
+            mock.patch("code_mower.doctor_checks.github_trusted_authors._github_api_json", side_effect=[({"value": "alice"}, {}), ({"value": "github-actions[bot]"}, {}), (None, {})]),
+        ):
+            checks = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "alice/repo", "default_branch": "main"}]}, lanes=[("codex", {"type": "audit", "driver": "local_cli", "trigger_policy": "label", "merge_authority": True})], http_timeout=1, adoption=True)}
+        self.assertEqual(checks["github.branch_protection"].status, "fail")
+        self.assertEqual(checks["github.human_automation_token"].status, "pass")
+        self.assertTrue(checks["github.repo.commit_statuses"].detail["owner_action"])
+        self.assertEqual(checks["github.trusted_authors.human_owner"].status, "fail")
+
+    def test_doctor_cli_branch_protection_flag_validation_and_forwarding(self) -> None:
+        for bad_args in (["--dry-run"], ["--gate-app-id", str(GITHUB_ACTIONS_APP_ID)]):
+            with self.assertRaises(SystemExit) as raised:
+                doctor.main(bad_args)
+            self.assertEqual(raised.exception.code, 2)
+        fake_report = doctor.DoctorReport(config_path="code-mower.yml", provider_templates_path="providers.yml", profile="recommended", checks=())
+        with mock.patch("code_mower.doctor.run_doctor", return_value=fake_report) as run_mock:
+            rc = doctor.main(["--packaged-starter", "--repo", "owner/repo", "--fix-branch-protection", "--dry-run", "--gate-app-id", "2990123", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual({k: run_mock.call_args.kwargs[k] for k in ("github", "fix_branch_protection", "fix_branch_protection_dry_run", "gate_app_id")}, {"github": True, "fix_branch_protection": True, "fix_branch_protection_dry_run": True, "gate_app_id": 2990123})
+
+
+if __name__ == "__main__":
+    unittest.main()

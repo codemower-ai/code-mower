@@ -24,15 +24,21 @@ from .github_actions import (
 )
 from .github_actions_permissions import check_actions_permissions
 from .github_actions_policies import check_pull_request_target_policy
-from .github_branch import check_branch_protection
+from .github_branch import GITHUB_ACTIONS_APP_ID, check_branch_protection
 from .github_config import configured_repositories, selected_saas_or_hosted_lanes
-from .github_human_token import check_gate_automerge_token, check_human_automation_token
+from .github_human_token import (
+    check_gate_automerge_token,
+    check_human_automation_token,
+    probe_github_app_secrets,
+)
 from .github_provider import check_private_repo_provider_surface
 from .github_repo import (
+    check_commit_statuses_read,
     check_repo_auto_merge,
     check_repo_metadata,
     check_repo_permissions,
 )
+from .github_trusted_authors import check_trusted_bot_authors_human_owner
 
 
 def _resolve_git_toplevel(path: Path) -> Path:
@@ -104,6 +110,23 @@ def _resolve_repo_checkout(
     return None
 
 
+def _configured_gate_app_id(
+    config: Mapping[str, Any],
+    explicit_gate_app_id: int | None,
+) -> int | None:
+    if explicit_gate_app_id is not None:
+        return explicit_gate_app_id
+    surface = config.get("owner_surface")
+    if isinstance(surface, Mapping) and surface.get("gate_app_id") is not None:
+        try:
+            parsed = int(surface["gate_app_id"])
+        except (TypeError, ValueError):
+            return None
+        if parsed > 0 and parsed != GITHUB_ACTIONS_APP_ID:
+            return parsed
+    return None
+
+
 def check_github_setup(
     *,
     config: Mapping[str, Any],
@@ -118,6 +141,9 @@ def check_github_setup(
     repo_source: str = "",
     checkout_repo_slug: str | None = None,
     fallback_checkout_root: Path | None = None,
+    gate_app_id: int | None = None,
+    fix_branch_protection: bool = False,
+    fix_branch_protection_dry_run: bool = False,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     gh_path = shutil.which("gh")
@@ -207,9 +233,13 @@ def check_github_setup(
             fallback_checkout_root=fallback_checkout_root,
             fallback_checkout_slug=resolved_fallback_slug,
         )
+        effective_gate_app_id = _configured_gate_app_id(config, gate_app_id)
+        app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
+        github_app_configured = bool(app_secrets.get("app_id_present")) or effective_gate_app_id is not None
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),
+                check_commit_statuses_read(gh_path=gh_path, slug=slug, default_branch=metadata.default_branch, http_timeout=http_timeout),
                 check_actions_permissions(
                     gh_path=gh_path,
                     slug=slug,
@@ -245,6 +275,10 @@ def check_github_setup(
                         "code-mower/gate" if has_merge_authority else None
                     ),
                     adoption=adoption,
+                    github_app_configured=github_app_configured,
+                    gate_app_id=effective_gate_app_id,
+                    fix_branch_protection=fix_branch_protection,
+                    dry_run=fix_branch_protection_dry_run,
                 ),
                 check_recent_pr_diff_median(
                     gh_path=gh_path,
@@ -252,6 +286,7 @@ def check_github_setup(
                     hard_limit_bytes=audit_limit_settings.max_diff_hard_limit_bytes,
                     http_timeout=http_timeout,
                 ),
+                check_trusted_bot_authors_human_owner(gh_path=gh_path, slug=slug, repo_payload=metadata.payload, config=config, http_timeout=http_timeout),
             ]
         )
         checks.append(
@@ -263,6 +298,7 @@ def check_github_setup(
                 http_timeout=http_timeout,
                 adoption=adoption,
                 adoption_posture=adoption_posture,
+                github_app_secrets_present=bool(app_secrets.get("configured")),
             )
         )
         if has_merge_authority:

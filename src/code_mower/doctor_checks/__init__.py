@@ -61,7 +61,13 @@ from .container import (
 from .devin import check_devin_readiness, devin_readiness_selected
 from .github import check_github_setup
 from .github_actions_policies import check_pull_request_target_policy
+from .github_branch import (
+    GITHUB_ACTIONS_APP_ID,
+    build_required_status_checks_patch,
+    check_branch_protection,
+)
 from .github_config import check_repository_posture
+from .github_repo import check_commit_statuses_read
 from .jira import (
     JIRA_CONFIG_CHECK,
     JIRA_CREDENTIALS_CHECK,
@@ -75,8 +81,10 @@ from .github_human_token import (
     gate_automerge_token_config,
     human_automation_token_config,
     human_automation_token_required,
+    probe_github_app_secrets,
 )
 from .github_trusted_authors import (
+    check_trusted_bot_authors_human_owner,
     trusted_author_variable_probe,
     trusted_author_variable_statuses,
 )
@@ -213,8 +221,14 @@ __all__ = [
     "JIRA_MUTATIONS_CHECK",
     "JIRA_READ_CHECK",
     "check_jira_tracker_readiness",
+    "GITHUB_ACTIONS_APP_ID",
+    "build_required_status_checks_patch",
+    "check_branch_protection",
+    "check_commit_statuses_read",
     "check_gate_automerge_token",
     "check_human_automation_token",
+    "check_trusted_bot_authors_human_owner",
+    "probe_github_app_secrets",
     "trusted_author_variable_probe",
     "trusted_author_variable_statuses",
     "check_repository_posture",

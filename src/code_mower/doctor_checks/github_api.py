@@ -44,10 +44,14 @@ def _github_api_payload(
     endpoint: str,
     *,
     http_timeout: int,
+    method: str | None = None,
+    json_body: Mapping[str, Any] | None = None,
 ) -> tuple[Any | None, dict[str, Any]]:
+    cmd = [gh_path, "api", *(["-X", method] if method else ()), endpoint, *(["--input", "-"] if json_body is not None else ())]
     try:
         completed = subprocess.run(
-            [gh_path, "api", endpoint],
+            cmd,
+            input=json.dumps(json_body) if json_body is not None else None,
             capture_output=True,
             text=True,
             check=False,
@@ -58,6 +62,7 @@ def _github_api_payload(
     output = (completed.stdout or completed.stderr or "").strip()
     detail: dict[str, Any] = {
         "endpoint": endpoint,
+        **({"method": method} if method else {}),
         "returncode": completed.returncode,
         **auth_probe_output_detail(output),
     }
@@ -79,11 +84,15 @@ def _github_api_json(
     endpoint: str,
     *,
     http_timeout: int,
+    method: str | None = None,
+    json_body: Mapping[str, Any] | None = None,
 ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
     payload, detail = _github_api_payload(
         gh_path,
         endpoint,
         http_timeout=http_timeout,
+        method=method,
+        json_body=json_body,
     )
     if payload is None:
         return None, detail
@@ -91,6 +100,16 @@ def _github_api_json(
         detail["parse_error"] = "not_object"
         return None, detail
     return payload, detail
+
+
+def _github_api_patch_json(
+    gh_path: str,
+    endpoint: str,
+    *,
+    payload: Mapping[str, Any],
+    http_timeout: int,
+) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
+    return _github_api_json(gh_path, endpoint, http_timeout=http_timeout, method="PATCH", json_body=payload)
 
 
 def _github_api_list(
