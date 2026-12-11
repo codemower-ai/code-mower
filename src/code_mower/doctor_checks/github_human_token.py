@@ -223,14 +223,6 @@ def _reusable_gate_job_uses_app(job: Mapping[str, Any]) -> bool:
 
 def _workflow_dispatch_token_status(text: str, *, secret_name: str) -> str:
     secret_re = re.compile(rf"\b{_secret_ref_pattern(secret_name)}", flags=re.IGNORECASE)
-    active = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    if (
-        not secret_re.search(active)
-        and "code-mower-gate-reusable.yml" not in active
-        and not re.search(r"\bsecrets\s*:\s*inherit\b", active, flags=re.IGNORECASE)
-        and not _DYNAMIC_SECRET_BRACKET_RE.search(active)
-    ):
-        return "ok"
     try:
         doc = yaml.safe_load(text)
     except yaml.YAMLError:

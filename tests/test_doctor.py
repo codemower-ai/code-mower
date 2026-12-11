@@ -76,6 +76,11 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         patch_mock.assert_called_once_with("/usr/bin/gh", "repos/owner/repo/branches/main/protection/required_status_checks", payload=expected_patch, http_timeout=1)
         self.assertEqual((applied.status, applied.detail["fixed"]), ("pass", True))
         self.assertEqual(applied.detail["required_status_check_bindings"][2], {"context": "code-mower/gate", "app_id": None})
+        with (
+            mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(None, {"http_status": 403})),
+        ):
+            inspect_fail = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", fix_branch_protection=True)
+        self.assertEqual((inspect_fail.status, inspect_fail.detail["fix_aborted"]), ("fail", True))
         relocked = {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 15368}]}
         with (
             mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(payload, {})),
@@ -195,9 +200,9 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 reusable_inherit = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
             self.assertEqual(reusable_inherit.detail["dispatch_token_workflows"], [".github/workflows/reusable-caller.yml"])
             (wf_dir / "reusable-caller.yml").unlink()
-            # Any other reusable workflow call with secrets: inherit marks workflow inspection uninspectable and retains PAT check.
+            # Any other reusable workflow call with quoted or unquoted secrets: inherit marks workflow inspection uninspectable.
             (wf_dir / "other-reusable.yml").write_text(
-                "jobs:\n  helper:\n    uses: owner/repo/.github/workflows/shared-dispatch.yml@main\n    secrets: inherit\n",
+                "jobs:\n  helper:\n    uses: owner/repo/.github/workflows/shared-dispatch.yml@main\n    secrets: 'inherit'\n",
                 encoding="utf-8",
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
@@ -277,6 +282,12 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1, variable_values={"CODEX_BOT_AUTHORS": "acme-org, github-actions[bot]", "CLAUDE_AUDIT_BOT_AUTHORS": "github-actions[bot]"},
         )
         self.assertEqual(org_pass.status, "pass")
+        # Non-404 API error reading CODEX_BOT_AUTHORS warns instead of reporting PASS.
+        with mock.patch("code_mower.doctor_checks.github_trusted_authors._github_api_json", side_effect=[({"value": "github-actions[bot]"}, {}), (None, {"http_status": 403}), (None, {"http_status": 404})]):
+            unreadable = check_trusted_bot_authors_human_owner(
+                gh_path="/usr/bin/gh", slug="alice/repo", repo_payload={"owner": {"login": "alice", "type": "User"}}, config={}, http_timeout=1
+            )
+        self.assertEqual((unreadable.status, unreadable.detail["unreadable_variables"]), ("warn", ["CODEX_BOT_AUTHORS"]))
 
     def test_check_github_setup_wires_app_secrets_and_cli_flags(self) -> None:
         metadata = GitHubRepoMetadata(slug="alice/repo", is_private=False, default_branch="main", payload={"owner": {"login": "alice", "type": "User"}, "permissions": {"admin": True}, "allow_auto_merge": True})

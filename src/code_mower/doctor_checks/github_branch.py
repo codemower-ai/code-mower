@@ -57,11 +57,12 @@ def check_branch_protection(
     if protection_payload is None:
         return DoctorCheck(
             name="github.branch_protection",
-            status=STATUS_WARN,
+            status=STATUS_FAIL if fix_branch_protection else STATUS_WARN,
             message=f"could not confirm branch protection for {slug}@{default_branch}",
             detail={
                 "repo": slug,
                 "default_branch": default_branch,
+                **({"fix_aborted": True} if fix_branch_protection else {}),
                 **protection_detail,
             },
             remediation=(

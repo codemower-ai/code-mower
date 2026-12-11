@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any, Mapping
 
-from .common import DoctorCheck, STATUS_FAIL, STATUS_PASS, STATUS_SKIP
+from .common import DoctorCheck, STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
 from .github_api import _github_api_json
 
 BOT_AUTHOR_VARIABLES = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS")
@@ -50,29 +50,23 @@ def check_trusted_bot_authors_human_owner(
 ) -> DoctorCheck:
     values: dict[str, str] = {}
     checked: list[str] = []
+    unreadable: list[str] = []
     for name in (*BOT_AUTHOR_VARIABLES, OWNER_LOGIN_VARIABLE):
         if variable_values is not None:
             if name not in variable_values:
                 continue
             values[name] = str(variable_values[name] or "")
         else:
-            payload, _ = _github_api_json(gh_path, f"repos/{slug}/actions/variables/{name}", http_timeout=http_timeout)
+            payload, detail = _github_api_json(gh_path, f"repos/{slug}/actions/variables/{name}", http_timeout=http_timeout)
             if payload is None:
+                if detail.get("http_status") != 404:
+                    unreadable.append(name)
                 continue
             values[name] = str(payload.get("value") or "")
         if name in BOT_AUTHOR_VARIABLES:
             checked.append(name)
-    if not checked:
-        return DoctorCheck(name="github.trusted_authors.human_owner", status=STATUS_SKIP, message=f"{slug} bot author variables were not present to inspect for human owner logins", detail={"repo": slug, "checked_variables": [], "value_hidden": True})
     owners = extract_human_owner_logins(config=config, repo_payload=repo_payload, owner_login_var_value=values.get(OWNER_LOGIN_VARIABLE, ""))
-    if not owners:
-        return DoctorCheck(
-            name="github.trusted_authors.human_owner",
-            status=STATUS_SKIP,
-            message=f"{slug} human owner login could not be established; configure owner_surface.owner_login or CODE_MOWER_OWNER_LOGIN to verify bot author variables",
-            detail={"repo": slug, "checked_variables": checked, "reason": "human_owner_unknown", "value_hidden": True},
-        )
-    conflicts = find_human_owner_in_bot_authors(values, owners)
+    conflicts = find_human_owner_in_bot_authors(values, owners) if checked else []
     if conflicts:
         joined = ", ".join(conflicts)
         return DoctorCheck(
@@ -81,6 +75,25 @@ def check_trusted_bot_authors_human_owner(
             message=f"{slug} lists a human repository owner login in {joined}; v1.8+ author exclusion will treat human-opened PRs as self-audits",
             detail={"repo": slug, "checked_variables": checked, "conflicting_variables": conflicts, "human_owner_in_bot_authors": True, "value_hidden": True},
             remediation=f"Remove the human owner login from {joined}: v1.8+ author exclusion treats every PR opened by that human as a self-audit and silently skips applying terminal audit labels. Use `github-actions[bot]` or dedicated bot accounts via `local-audit-publication.yml`.",
+        )
+    unreadable_bot = [name for name in unreadable if name in BOT_AUTHOR_VARIABLES]
+    if unreadable_bot or (not owners and OWNER_LOGIN_VARIABLE in unreadable):
+        failed_vars = unreadable_bot or [OWNER_LOGIN_VARIABLE]
+        return DoctorCheck(
+            name="github.trusted_authors.human_owner",
+            status=STATUS_WARN,
+            message=f"{slug} could not inspect {', '.join(failed_vars)} to verify human owner exclusion",
+            detail={"repo": slug, "checked_variables": checked, "unreadable_variables": failed_vars, "value_hidden": True},
+            remediation="Verify `gh auth` can read repository Actions variables and rerun `code-mower doctor --adoption`.",
+        )
+    if not checked:
+        return DoctorCheck(name="github.trusted_authors.human_owner", status=STATUS_SKIP, message=f"{slug} bot author variables were not present to inspect for human owner logins", detail={"repo": slug, "checked_variables": [], "value_hidden": True})
+    if not owners:
+        return DoctorCheck(
+            name="github.trusted_authors.human_owner",
+            status=STATUS_SKIP,
+            message=f"{slug} human owner login could not be established; configure owner_surface.owner_login or CODE_MOWER_OWNER_LOGIN to verify bot author variables",
+            detail={"repo": slug, "checked_variables": checked, "reason": "human_owner_unknown", "value_hidden": True},
         )
     return DoctorCheck(name="github.trusted_authors.human_owner", status=STATUS_PASS, message=f"{slug} bot author variables do not include a human owner login", detail={"repo": slug, "checked_variables": checked, "conflicting_variables": [], "value_hidden": True})
 
