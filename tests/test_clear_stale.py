@@ -448,11 +448,16 @@ class ClearStaleTests(unittest.TestCase):
             self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: "code-mower-local-review"', text, rel_path)
             self.assertIn('--repository-dispatch-event "${CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT}"', text, rel_path)
             self.assertIn(f"{authors_env}: ${{{{ vars.{authors_env} || '' }}}}", text, rel_path)
-            for env_var in ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN", "CODE_MOWER_AUTHOR_EXCLUSION_JSON"):
-                self.assertIn(f"{env_var}: ", text, rel_path)
-                self.assertIn(f"{env_var}_OVERRIDE: ${{{{ vars.{env_var} || '' }}}}", text, rel_path)
-                self.assertIn(f"{env_var}: ", rendered_local, env_var)
-                self.assertIn(f"{env_var}_OVERRIDE: ${{{{ vars.{env_var} || '' }}}}", rendered_local, env_var)
+            self.assertIn("CODE_MOWER_DECISION_AUTHORITIES: ", text, rel_path)
+            self.assertIn("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}", text, rel_path)
+            self.assertIn("CODE_MOWER_AUTHOR_EXCLUSION_JSON: ", text, rel_path)
+            self.assertNotIn("CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE", text, rel_path)
+            self.assertNotIn("CODE_MOWER_OWNER_LOGIN", text, rel_path)
+            self.assertIn("CODE_MOWER_DECISION_AUTHORITIES: ", rendered_local)
+            self.assertIn("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}", rendered_local)
+            self.assertIn("CODE_MOWER_AUTHOR_EXCLUSION_JSON: ", rendered_local)
+            self.assertNotIn("CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE", rendered_local)
+            self.assertNotIn("CODE_MOWER_OWNER_LOGIN", rendered_local)
             self.assertIn("CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}", rendered_local)
             self.assertIn('\\"enabled\\":true', text, rel_path)
 
@@ -913,13 +918,15 @@ class ClearStaleTests(unittest.TestCase):
                 _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
             self.assertEqual((err, auths), (None, ("env-auth",)))
 
-            # CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE replaces baked-in authorities AND baked-in owner login.
+            # CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE replaces baked-in authorities (matching code-mower-gate.yml.j2:473-481)
+            # and CODE_MOWER_OWNER_LOGIN / CODE_MOWER_OWNER_LOGIN_OVERRIDE do NOT alter lineage authorities (matching gate:588).
             with mock.patch.dict(
                 os.environ,
                 {
                     **base_clear,
                     "CODE_MOWER_DECISION_AUTHORITIES": "baked-owner,baked-auth",
                     "CODE_MOWER_OWNER_LOGIN": "baked-owner",
+                    "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "other-owner",
                     "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "override-auth",
                 },
                 clear=False,
@@ -927,26 +934,19 @@ class ClearStaleTests(unittest.TestCase):
                 _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
             self.assertEqual((err, auths), (None, ("override-auth",)))
 
-            # CODE_MOWER_OWNER_LOGIN_OVERRIDE replaces baked-in owner while retaining other baked authorities.
             with mock.patch.dict(
                 os.environ,
                 {
                     **base_clear,
                     "CODE_MOWER_DECISION_AUTHORITIES": "baked-owner,baked-auth",
-                    "CODE_MOWER_OWNER_LOGIN": "baked-owner",
                     "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "new-owner",
                 },
                 clear=False,
             ):
                 _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
-            self.assertEqual((err, auths), (None, ("new-owner", "baked-auth")))
+            self.assertEqual((err, auths), (None, ("baked-owner", "baked-auth")))
 
-            # CODE_MOWER_OWNER_LOGIN replaces code-mower.yml owner_login without unioning the old owner.
-            with mock.patch.dict(os.environ, {**base_clear, "CODE_MOWER_OWNER_LOGIN": "env-owner"}, clear=False):
-                _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
-            self.assertEqual((err, auths), (None, ("env-owner", "yaml-auth")))
-
-            # CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE takes precedence over CODE_MOWER_AUTHOR_EXCLUSION_JSON.
+            # CODE_MOWER_AUTHOR_EXCLUSION_JSON matches code-mower-gate.yml.j2 verbatim (no *_OVERRIDE divergence).
             with mock.patch.dict(
                 os.environ,
                 {
@@ -958,7 +958,7 @@ class ClearStaleTests(unittest.TestCase):
             ):
                 exc_cfg, _, err = clear_stale._load_clear_stale_policy(cfg_path)
             self.assertIsNone(err)
-            self.assertEqual(exc_cfg, {"enabled": True, "labels": {"builder:devin": "devin"}})
+            self.assertEqual(exc_cfg, {"enabled": False})
 
             # Malformed code-mower.yml propagates policy_error when authorities still depend on config,
             # even when CODE_MOWER_AUTHOR_EXCLUSION_JSON is supplied via env; an explicit authority override clears it.
@@ -1016,10 +1016,9 @@ class ClearStaleTests(unittest.TestCase):
             self.assertIn("CLAUDE_AUDIT_BOT_AUTHORS: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}", generated_claude_wf)
             self.assertIn('CODE_MOWER_DECISION_AUTHORITIES: "repo-owner,release-lead"', generated_wf)
             self.assertIn("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}", generated_wf)
-            self.assertIn('CODE_MOWER_OWNER_LOGIN: "repo-owner"', generated_wf)
-            self.assertIn("CODE_MOWER_OWNER_LOGIN_OVERRIDE: ${{ vars.CODE_MOWER_OWNER_LOGIN || '' }}", generated_wf)
             self.assertIn('\\"enabled\\":true', generated_wf)
-            self.assertIn("CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE: ${{ vars.CODE_MOWER_AUTHOR_EXCLUSION_JSON || '' }}", generated_wf)
+            self.assertNotIn("CODE_MOWER_OWNER_LOGIN", generated_wf)
+            self.assertNotIn("CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE", generated_wf)
 
 
 if __name__ == "__main__":

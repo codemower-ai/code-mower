@@ -2074,14 +2074,12 @@ def _render_stale_workflow_template(
     authors_env: str = "",
     author_exclusion_json: str = '{"enabled":false}',
     decision_authorities: str = "",
-    owner_login: str = "",
 ) -> str:
     """Render the shared stale-label workflow without requiring Jinja at runtime."""
 
     display_name = _display_name(lane)
     enabled_var = local_audit_runner_enabled_var or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
     resolved_authors_env = authors_env.strip() or _authors_env_for_trailer_lane(lane)
-    clean_owner = "" if owner_login.strip().lower() == "todo_owner_login" else owner_login.strip()
     rendered = (
         text.replace("{% raw %}", "")
         .replace("{% endraw %}", "")
@@ -2099,7 +2097,6 @@ def _render_stale_workflow_template(
             _yaml_scalar(author_exclusion_json or '{"enabled":false}'),
         )
         .replace("__DECISION_AUTHORITIES__", _yaml_scalar(decision_authorities or ""))
-        .replace("__OWNER_LOGIN_JSON__", _yaml_scalar(clean_owner))
     )
     if local_review_dispatch:
         rendered = rendered.replace(
@@ -2405,7 +2402,6 @@ def _materialize_generated_file(
             authors_env=str(entry.get("authors_env") or ""),
             author_exclusion_json=str(entry.get("author_exclusion_json") or '{"enabled":false}'),
             decision_authorities=str(entry.get("decision_authorities") or ""),
-            owner_login=str(entry.get("owner_login") or ""),
         )
     elif _workflow_template_needs_render(str(entry.get("source"))):
         text = _render_workflow_template(source.read_text(encoding="utf-8"), entry)
@@ -3520,7 +3516,6 @@ def render_init_plan(
                     "authors_env": _authors_env_for_lane(lane_id, lane),
                     "author_exclusion_json": author_exclusion_json,
                     "decision_authorities": decision_authorities,
-                    "owner_login": owner_surface["owner_login"],
                 }
             )
     for target, copy_from, source_name in OWNER_SURFACE_WORKFLOW_FILES:
