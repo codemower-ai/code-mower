@@ -37,6 +37,7 @@ _PEP440_RE = re.compile(
 )
 _PRE_RANK = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "pre": 2, "preview": 2, "rc": 2}
 _EXTRA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_SUFFIX_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 _REQ_EXTRA_RE = re.compile(r"""\bextra\s*==\s*['"]([A-Za-z0-9._-]+)['"]""")
 _REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _SPEC_EXTRAS_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\[([^\]]+)\]")
@@ -153,13 +154,8 @@ def _detect_installed_extras(info: InstallInfo, *, dist: metadata.Distribution |
             elif isinstance(req, str) and (m := _SPEC_EXTRAS_RE.match(req)) and _norm_pkg(m.group(1)) == PACKAGE_NAME:
                 found.extend(p.strip() for p in m.group(2).split(","))
     elif info.method == "pipx":
-        try:
-            main_pkg = json.loads((venv_root / "pipx_metadata.json").read_text(encoding="utf-8")).get("main_package")
-        except (OSError, json.JSONDecodeError, AttributeError):
-            main_pkg = None
+        main_pkg = _read_pipx_main_package(info)
         if isinstance(main_pkg, dict):
-            if isinstance(main_pkg.get("suffix"), str):
-                found.extend(p.strip() for c in re.findall(r"\[([^\]]+)\]", main_pkg["suffix"]) for p in c.split(","))
             if isinstance(main_pkg.get("package_or_url"), str) and (m := _SPEC_EXTRAS_RE.match(main_pkg["package_or_url"])) and _norm_pkg(m.group(1)) == PACKAGE_NAME:
                 found.extend(p.strip() for p in m.group(2).split(","))
             if isinstance(main_pkg.get("extras"), list):
@@ -175,6 +171,26 @@ def _detect_installed_extras(info: InstallInfo, *, dist: metadata.Distribution |
                 by_extra.setdefault(em.group(1).strip(), set()).add(nm.group(1))
         found.extend(ex for ex, pkgs in by_extra.items() if pkgs and all(_dist_installed(p) for p in pkgs))
     return tuple(sorted({e.lower() for e in found if _EXTRA_RE.fullmatch(e)}))
+
+
+def _read_pipx_main_package(info: InstallInfo) -> dict[str, Any] | None:
+    try:
+        main_pkg = json.loads((Path(info.executable).parent.parent / "pipx_metadata.json").read_text(encoding="utf-8")).get("main_package")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return None
+    return main_pkg if isinstance(main_pkg, dict) else None
+
+
+def _detect_pipx_suffix(info: InstallInfo) -> str | None:
+    if info.method != "pipx":
+        return None
+    main_pkg = _read_pipx_main_package(info)
+    raw = main_pkg.get("suffix") if main_pkg else None
+    if not isinstance(raw, str) or not raw:
+        return None
+    if not _SUFFIX_RE.fullmatch(raw):
+        raise SelfUpdateError(f"unsupported pipx suffix in metadata: {raw!r}")
+    return raw
 
 
 def manual_update_guidance(info: InstallInfo) -> str:
@@ -212,7 +228,10 @@ def build_update_command(
     if info.method == "pipx":
         if not resolve("pipx"):
             raise SelfUpdateError("`pipx` executable not found on PATH")
-        return ["pipx", "install", "--force", "--python", _tool_python(info, which=resolve), spec]
+        cmd = ["pipx", "install", "--force", "--python", _tool_python(info, which=resolve)]
+        if (suffix := _detect_pipx_suffix(info)):
+            cmd.append(f"--suffix={suffix}")
+        return [*cmd, spec]
     if info.method == "pip":
         return [info.executable, "-m", "pip", "install", "--upgrade", spec]
     raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
@@ -264,7 +283,8 @@ def _verify_installed_version(
     sibling = Path(info.executable).parent / ("code-mower.exe" if os.name == "nt" else "code-mower")
     argv = [info.executable, "-m", "code_mower.cli", "--version"]
     if info.method != "pip":
-        resolved = str(sibling) if sibling.is_file() else which("code-mower")
+        suffix = _detect_pipx_suffix(info) or ""
+        resolved = str(sibling) if sibling.is_file() else which(f"code-mower{suffix}")
         if resolved:
             argv = [resolved, "--version"]
     try:
@@ -320,12 +340,9 @@ def run_self_update(
 
     if info.method in {"editable", "unmanaged"}:
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
-    if validated is None:
-        target = fetch_pypi_version(None, opener=opener)
-        if _parse_version(current_version) >= _parse_version(target):
-            return _build_report(status="up_to_date", ok=True, info=info, current_version=current_version, target_version=target, new_version=current_version, check_only=False, verified=True, cwd=cwd)
-    else:
-        target = validated
+    target = fetch_pypi_version(validated, opener=opener)
+    if validated is None and _parse_version(current_version) >= _parse_version(target):
+        return _build_report(status="up_to_date", ok=True, info=info, current_version=current_version, target_version=target, new_version=current_version, check_only=False, verified=True, cwd=cwd)
 
     runner, resolver = (subprocess.run if run is None else run), (shutil.which if which is None else which)
     argv = build_update_command(info, target, which=resolver)
