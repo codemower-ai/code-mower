@@ -58,12 +58,9 @@ class AgentSetupTests(unittest.TestCase):
             ):
                 self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, key: "1"}), (expected, "heuristic"))
             agent_setup.write_agent_config("claude-code", env=env_base)
-            # Multi-vendor exact sentinels fail closed even if agent.json exists.
             with self.assertRaises(agent_setup.AgentSetupError) as amb:
                 agent_setup.resolve_default_builder(env={**env_base, "CLAUDECODE": "1", "CODEX_SANDBOX": "seatbelt"})
-            self.assertEqual(amb.exception.code, "AMBIGUOUS_BUILDER")
-            self.assertNotIn("seatbelt", amb.exception.message)
-            # Priority: CODE_MOWER_BUILDER env > live exact session sentinel > saved agent.json.
+            self.assertEqual((amb.exception.code, "seatbelt" not in amb.exception.message), ("AMBIGUOUS_BUILDER", True))
             self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "DEVIN_API_KEY": "key"}), ("claude", "config"))
             self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "CODEX_SANDBOX": "1"}), ("codex", "heuristic"))
             self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "CODE_MOWER_BUILDER": "agy", "CODEX_SANDBOX": "1"}), ("antigravity", "env"))
@@ -99,21 +96,17 @@ class AgentSetupTests(unittest.TestCase):
     def test_setup_atomic_write_status_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            cfg_dir, repo = tmp_path / "cfg", _init_repo(tmp_path / "r")
-            env = {"CODE_MOWER_CONFIG_DIR": str(cfg_dir)}
+            cfg_dir, repo, env = tmp_path / "cfg", _init_repo(tmp_path / "r"), {"CODE_MOWER_CONFIG_DIR": str(tmp_path / "cfg")}
             rc_miss, out_miss, _ = _run_agent(["setup", "--json"], env=env)
-            self.assertEqual((rc_miss, json.loads(out_miss)["error_code"]), (2, "MISSING_BUILDER"))
             rc_ok, out_ok, _ = _run_agent(["setup", "--json"], env={**env, "AGY_SESSION_ID": "1"})
             payload = json.loads(out_ok)
             cfg_file = Path(payload["config_path"])
-            self.assertEqual((rc_ok, payload["builder"], payload["detected_source"]), (0, "antigravity", "heuristic"))
-            self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8")), {"schema": agent_setup.AGENT_CONFIG_SCHEMA, "builder": "antigravity"})
-            self.assertEqual((stat.S_IMODE(cfg_file.stat().st_mode), [p.name for p in cfg_dir.iterdir()]), (0o600, ["agent.json"]))
+            self.assertEqual((rc_miss, json.loads(out_miss)["error_code"], rc_ok, payload["builder"], payload["detected_source"]), (2, "MISSING_BUILDER", 0, "antigravity", "heuristic"))
+            self.assertEqual((json.loads(cfg_file.read_text(encoding="utf-8")), stat.S_IMODE(cfg_file.stat().st_mode), [p.name for p in cfg_dir.iterdir()]), ({"schema": agent_setup.AGENT_CONFIG_SCHEMA, "builder": "antigravity"}, 0o600, ["agent.json"]))
             rc_st, out_st, _ = _run_agent(["status", "--repo-root", str(repo), "--json"], env=env)
-            st = json.loads(out_st)
-            self.assertEqual((rc_st, st["builder"], st["source"], st["hook_status"]), (0, "antigravity", "config", "not_installed"))
             rc_txt, txt_out, _ = _run_agent(["status", "--repo-root", str(repo)], env=env)
-            self.assertEqual((rc_txt, "Builder: antigravity (source: config)" in txt_out), (0, True))
+            st = json.loads(out_st)
+            self.assertEqual((rc_st, st["builder"], st["source"], st["hook_status"], rc_txt, "Builder: antigravity (source: config)" in txt_out), (0, "antigravity", "config", "not_installed", 0, True))
             with self.assertRaises(SystemExit) as help_exc, redirect_stdout(StringIO()):
                 cli.main(["agent", "--help"])
             self.assertEqual(help_exc.exception.code, 0)
@@ -140,14 +133,19 @@ class AgentSetupTests(unittest.TestCase):
                 _git(repo, "commit", "-m", message, env={**git_env, **(extra_env or {})})
                 return _git(repo, "log", "-1", "--format=%B", env=git_env)
 
-            # Normal commit, same-vendor amend (idempotent), and dynamic cross-vendor commit/amend (retains BOTH!).
+            # Normal commit, interactive & `--no-edit` same/cross-vendor amends, dynamic builder, and comma-separated CODE_MOWER_BUILDER.
             self.assertEqual(builder_lineage.extract_commit_builder_trailers(_commit_msg("x = 3\n", "feat: via hook")), ("claude",))
-            _git(repo, "commit", "--amend", "--no-edit", env=git_env)
-            self.assertEqual(builder_lineage.extract_commit_builder_trailers(_git(repo, "log", "-1", "--format=%B")), ("claude",))
-            _git(repo, "commit", "--amend", "--no-edit", env={**git_env, "CODEX_THREAD_ID": "t-1"})
-            both = _git(repo, "log", "-1", "--format=%B")
-            self.assertEqual(("CODE_MOWER_BUILDER:claude\nCODE_MOWER_BUILDER:codex" in both, builder_lineage.extract_commit_builder_trailers(both)), (True, ("claude", "codex")))
+            for amend_args, extra, want in (
+                (["commit", "--amend", "--no-edit"], {}, ("claude",)),
+                (["commit", "--amend"], {"GIT_EDITOR": "true"}, ("claude",)),
+                (["commit", "--amend"], {"GIT_EDITOR": "true", "CODEX_THREAD_ID": "t-1"}, ("claude", "codex")),
+            ):
+                _git(repo, *amend_args, env={**git_env, **extra})
+                got_amend = _git(repo, "log", "-1", "--format=%B")
+                self.assertEqual((builder_lineage.extract_commit_builder_trailers(got_amend), got_amend.count("CODE_MOWER_BUILDER:")), (want, len(want)))
             self.assertEqual(builder_lineage.extract_commit_builder_trailers(_commit_msg("x = 3.2\n", "feat: codex in claude hook repo", extra_env={"CODEX_THREAD_ID": "t-2"})), ("codex",))
+            pair_msg = _commit_msg("x = 3.3\n", "feat: pair", extra_env={"CODE_MOWER_BUILDER": "claude,codex"})
+            self.assertEqual((builder_lineage.extract_commit_builder_trailers(pair_msg), "CODE_MOWER_BUILDER:claude\nCODE_MOWER_BUILDER:codex" in pair_msg), (("claude", "codex"), True))
             # Empty commit, unchanged `commit.template`, `--cleanup=strip -m '# comment'`, and localized empty comments abort cleanly.
             head_before = _git(repo, "rev-parse", "HEAD")
             (repo / "app.py").write_text("x = 3.5\n", encoding="utf-8")
@@ -181,7 +179,10 @@ class AgentSetupTests(unittest.TestCase):
             _git(repo, "commit", "--amend", "--no-edit", env=git_env)
             note_msg = _git(repo, "log", "-1", "--format=%B")
             self.assertEqual((note_msg.rstrip().endswith("#note\n\nCODE_MOWER_BUILDER:claude"), builder_lineage.extract_commit_builder_trailers(note_msg)), (True, ("claude",)))
-            # Non-UTF-8 `i18n.commitEncoding=ISO-8859-1` with `-F` preserves raw Latin-1 bytes untouched.
+            # UTF-8 `ń` (0x85 NEL byte), `core.commentChar=auto` with blank lines, and ISO-8859-1 raw bytes survive untouched.
+            _git(repo, "config", "core.commentChar", "auto")
+            self.assertEqual(_commit_msg("x = 9.5\n", "Fix koń\n\nBody").rstrip(), "Fix koń\n\nBody\n\nCODE_MOWER_BUILDER:claude")
+            _git(repo, "config", "--unset", "core.commentChar")
             _git(repo, "config", "i18n.commitEncoding", "ISO-8859-1")
             (latin1 := tmp_path / "latin1.txt").write_bytes(b"Fix caf\xe9\n\n# note 1\n# note 2\n")
             (repo / "app.py").write_text("x = 10\n", encoding="utf-8")

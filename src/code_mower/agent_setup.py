@@ -139,15 +139,24 @@ def render_commit_msg_hook(builder: str, *, python_executable: str | None = None
     return f"#!/bin/sh\n{MANAGED_HOOK_MARKER}\n# Managed by `code-mower agent setup --install-hook`.\nset -eu\nBUILDER=\"{canonical}\"\nexec {py_bin} -m code_mower.cli agent apply-commit-msg \"${{1:-}}\" --fallback-builder \"$BUILDER\"\n"
 
 
+def _split_raw_lines(raw: bytes) -> list[str]:
+    parts = raw.split(b"\n") if raw else []
+    return [p.rstrip(b"\r").decode("latin-1") for p in (parts[:-1] if parts and parts[-1] == b"" else parts)]
+
+
 def _norm_body(lines: list[str], *, strip_comments: bool, comment_char: str) -> str:
     kept = [raw.rstrip(" \t") for raw in lines if not (strip_comments and raw.startswith(comment_char))]
-    out = [ln for i, ln in enumerate(kept) if ln or (i > 0 and kept[i - 1])]
-    return "\n".join(out).strip("\n")
+    return "\n".join(ln for i, ln in enumerate(kept) if ln or (i > 0 and kept[i - 1])).strip("\n")
 
 
 def _inspect_final_trailer_block(body_lines: list[str]) -> tuple[bool, set[str]]:
-    paras = [p.splitlines() for p in re.split(r"\n(?:[ \t]*\n)+", "\n".join(body_lines).strip("\n")) if p.strip()]
-    if len(paras) < 2:
+    paras: list[list[str]] = []
+    for ln in body_lines:
+        if ln.strip():
+            paras[-1].append(ln) if paras and paras[-1] else paras.append([ln])
+        elif paras and paras[-1]:
+            paras.append([])
+    if len(paras := [p for p in paras if p]) < 2:
         return False, set()
     unfolded: list[str] = []
     for ln in paras[-1]:
@@ -160,7 +169,7 @@ def _inspect_final_trailer_block(body_lines: list[str]) -> tuple[bool, set[str]]
     if any(not builder_lineage._BUILDER_TRAILER_RE.match(e) and not builder_lineage._TRAILER_LINE_RE.match(e) for e in unfolded):
         return False, set()
     builders: set[str] = set()
-    for raw in builder_lineage.extract_commit_builder_trailers("\n".join(body_lines)):
+    for raw in builder_lineage.extract_commit_builder_trailers("subject\n\n" + "\n".join(paras[-1])):
         for part in raw.split(","):
             if tok := re.sub(r"[\s_]+", "-", part.strip().lower()):
                 builders.add(tok)
@@ -175,66 +184,76 @@ def _detect_comment_char(lines: list[str], raw_cc: str) -> str:
     if raw_cc != "auto":
         return raw_cc or "#"
     for ln in lines:
-        if ln[:1] in "#;@!$%^&|:" and ln.startswith(f"{ln[0]} ") and _SCISSOR_RE.search(ln):
+        if ln and ln[0] in "#;@!$%^&|:" and ln.startswith(f"{ln[0]} ") and _SCISSOR_RE.search(ln):
             return ln[0]
     nb = [ln for ln in lines if ln.strip()]
-    return nb[-1][0] if nb and nb[-1][:1] in "#;@!$%^&|:" and (all(ln.startswith(nb[-1][0]) for ln in nb) or (len(nb) >= 2 and nb[-2].startswith(nb[-1][0]))) else "#"
+    if nb and nb[-1] and (c := nb[-1][0]) in "#;@!$%^&|:" and (all(ln.startswith(c) for ln in nb) or (len(nb) >= 2 and nb[-2].startswith(c))):
+        return c
+    return "#"
+
+
+def _resolve_hook_builders(fallback_builder: str | None, env: Mapping[str, str] | None) -> list[str]:
+    effective = os.environ if env is None else env
+    try:
+        if (env_builder := effective.get("CODE_MOWER_BUILDER")) is not None and env_builder.strip():
+            from . import preflight
+            return [canonicalize_builder(p) for p in preflight._parse_builder_list(env_builder)[0]]
+        resolved, _ = resolve_default_builder(env=env)
+    except Exception as exc:
+        if (code := getattr(exc, "code", None)) in {"AMBIGUOUS_BUILDER", "UNKNOWN_BUILDER", "INVALID_CONFIG", "CONFIG_ERROR"}:
+            print(f"code-mower commit-msg: skipped ({code}): {exc}", file=sys.stderr)
+            return []
+        raise
+    return [resolved] if resolved is not None else ([canonicalize_builder(fallback_builder)] if fallback_builder else [])
 
 
 def apply_commit_msg_hook(msg_file: Path | str, *, fallback_builder: str | None = None, repo_root: Path | str = ".", env: Mapping[str, str] | None = None) -> bool:
-    """Apply `CODE_MOWER_BUILDER` trailer to `msg_file` at commit time; returns True if modified."""
-    msg_path = Path(msg_file)
-    if not str(msg_file).strip() or not msg_path.is_file():
+    """Apply `CODE_MOWER_BUILDER` trailer(s) to `msg_file` at commit time; returns True if modified."""
+    msg_path, cwd = Path(msg_file), Path(repo_root).expanduser().resolve()
+    if not str(msg_file).strip() or not msg_path.is_file() or not (builders := _resolve_hook_builders(fallback_builder, env)):
         return False
-    cwd = Path(repo_root).expanduser().resolve()
     if (gd_raw := _git_stdout(cwd, "rev-parse", "--git-dir")) and any(((Path(gd_raw) if Path(gd_raw).is_absolute() else cwd / gd_raw) / f).exists() for f in ("MERGE_HEAD", "SQUASH_MSG")):
         return False
-    try:
-        builder, _ = resolve_default_builder(env=env)
-    except AgentSetupError as exc:
-        print(f"code-mower commit-msg: skipped ({exc.code}): {exc.message}", file=sys.stderr)
-        return False
-    if (builder := canonicalize_builder(fallback_builder) if builder is None and fallback_builder else builder) is None:
-        return False
-
-    lines = [ln.rstrip("\r") for ln in msg_path.read_bytes().decode("latin-1").splitlines()]
-    non_blank = [ln for ln in lines if ln.strip()]
-    if not non_blank:
+    lines = _split_raw_lines(msg_path.read_bytes())
+    if not (non_blank := [ln for ln in lines if ln.strip()]):
         return False
     cleanup = (_git_stdout(cwd, "config", "--get", "commit.cleanup") or "default").lower()
-    raw_cc = _git_stdout(cwd, "config", "--get", "core.commentString") or _git_stdout(cwd, "config", "--get", "core.commentChar") or "#"
-    cc = _detect_comment_char(lines, raw_cc).encode("utf-8").decode("latin-1")
+    cc = _detect_comment_char(lines, _git_stdout(cwd, "config", "--get", "core.commentString") or _git_stdout(cwd, "config", "--get", "core.commentChar") or "#").encode("utf-8").decode("latin-1")
     if all(ln.startswith(cc) for ln in non_blank) and (cleanup == "strip" or (cleanup == "default" and (len(non_blank) >= 2 or all(ln == cc or ln.startswith(f"{cc} ") for ln in non_blank)))):
         return False
 
     cut = len(lines)
     if cleanup in {"scissors", "default", "strip"}:
-        sc = next((i for i, ln in enumerate(lines) if ln.startswith(f"{cc} ") and _SCISSOR_RE.search(ln)), len(lines))
-        cut = sc
-        if cleanup == "strip":
-            idx = sc - 1
+        cut = sc = next((i for i, ln in enumerate(lines) if ln.startswith(f"{cc} ") and _SCISSOR_RE.search(ln)), len(lines))
+        if cleanup in {"strip", "default"}:
+            cand_cut, idx = sc, sc - 1
             while idx >= 0 and (not lines[idx].strip() or lines[idx].startswith(cc)):
                 if lines[idx].startswith(cc):
-                    cut = idx
+                    cand_cut = idx
                 idx -= 1
+            if cleanup == "strip":
+                cut = cand_cut
+            elif 0 < cand_cut < sc and not lines[cand_cut - 1].strip():
+                pre = lines[:cand_cut]
+                while pre and not pre[-1].strip():
+                    pre.pop()
+                if all(_inspect_final_trailer_block(pre)):
+                    cut = cand_cut
 
     body_lines = lines[:cut]
     while body_lines and not body_lines[-1].strip():
         body_lines.pop()
     if not body_lines or _AUTOSQUASH_RE.match(next(ln for ln in body_lines if ln.strip())):
         return False
-    if tmpl_raw := _git_stdout(cwd, "config", "--path", "--get", "commit.template"):
-        tp = Path(tmpl_raw) if Path(tmpl_raw).is_absolute() else (cwd / tmpl_raw)
-        if tp.is_file():
-            ts = cleanup in {"strip", "default"}
-            tn = _norm_body([ln.rstrip("\r") for ln in tp.read_bytes().decode("latin-1").splitlines()], strip_comments=ts, comment_char=cc)
-            if tn and _norm_body(body_lines, strip_comments=ts, comment_char=cc) == tn:
-                return False
+    if (tmpl_raw := _git_stdout(cwd, "config", "--path", "--get", "commit.template")) and (tp := Path(tmpl_raw) if Path(tmpl_raw).is_absolute() else (cwd / tmpl_raw)).is_file():
+        ts = cleanup in {"strip", "default"}
+        if (tn := _norm_body(_split_raw_lines(tp.read_bytes()), strip_comments=ts, comment_char=cc)) and _norm_body(body_lines, strip_comments=ts, comment_char=cc) == tn:
+            return False
 
     is_trailer, existing = _inspect_final_trailer_block(body_lines)
-    if is_trailer and builder in existing:
+    if not (missing := [b for b in builders if not (is_trailer and b in existing)]):
         return False
-    msg_path.write_bytes(("\n".join([*body_lines, *([] if is_trailer else [""]), f"CODE_MOWER_BUILDER:{builder}", *lines[cut:]]) + "\n").encode("latin-1"))
+    msg_path.write_bytes(("\n".join([*body_lines, *([] if is_trailer else [""]), *(f"CODE_MOWER_BUILDER:{b}" for b in missing), *lines[cut:]]) + "\n").encode("latin-1"))
     return True
 
 
