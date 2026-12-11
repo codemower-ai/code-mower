@@ -187,15 +187,15 @@ def _parse_utc_timestamp(raw: Any) -> tuple[float, str] | None:
         return None
 
 
-def _lane_entry(lane: str, verdict: str, created_at: str | None, artifact: Mapping[str, Any] | None) -> dict[str, Any]:
+def _lane_entry(lane: str, verdict: str, created_at: str | None, artifact: Mapping[str, Any] | None, *, explicit_zero_findings: bool = True) -> dict[str, Any]:
     if artifact is None:
-        return {"lane": lane, "verdict": verdict, "created_at": created_at, "findings_available": verdict == "PASS", "finding_count": 0, "findings_truncated": False, "findings": []}
+        return {"lane": lane, "verdict": verdict, "created_at": created_at, "findings_available": False, "finding_count": 0, "findings_truncated": False, "findings": []}
     sanitized, total, truncated = audit_publication.extract_sanitized_findings_with_metadata(artifact)
     try:
         audit_publication.validate_findings(sanitized)
     except audit_publication.Refused as exc:
         raise AuditFindingsError("INVALID_ARTIFACT", "sanitized findings failed validation") from exc
-    available = bool(sanitized) or (verdict == "PASS" and not truncated and total == 0)
+    available = bool(sanitized) or (verdict == "PASS" and explicit_zero_findings and not truncated and total == 0)
     return {"lane": lane, "verdict": verdict, "created_at": created_at, "findings_available": available, "finding_count": total, "findings_truncated": truncated, "findings": sanitized}
 
 
@@ -264,10 +264,11 @@ def _parse_markerless_comment(
     if has_findings_marker:
         legacy_total, body_truncated = audit_publication._extract_legacy_comment_totals(body, 0)
         return {"lane": lane, "verdict": verdict, "created_at": iso_ts, "findings_available": False, "finding_count": legacy_total, "findings_truncated": body_truncated, "findings": []}
-    entry = _lane_entry(lane, verdict, iso_ts, {"comment_body": body, "verdict": verdict})
+    hdr = audit_publication.FINDING_COUNTS_HEADER_RE.search(body)
+    entry = _lane_entry(lane, verdict, iso_ts, {"comment_body": body, "verdict": verdict}, explicit_zero_findings=(hdr is not None))
     if entry["finding_count"] > 0 and not entry["findings"]:
         entry["findings_available"] = False
-        if (hdr := audit_publication.FINDING_COUNTS_HEADER_RE.search(body)) is not None:
+        if hdr is not None:
             counts = {sev: int(val) for sev, val in zip(audit_publication.FINDING_SEVERITIES, hdr.groups(), strict=True) if int(val) > 0}
             if counts:
                 entry["severity_counts"] = counts
@@ -464,9 +465,10 @@ def extract_findings_from_local_verdicts(
             ts_rank, ts_val, iso_ts = (1, parsed_ts[0], parsed_ts[1]) if parsed_ts else (0, 0.0, None)
             cand_entry: dict[str, Any] | None = None
             exact_run = 0
+            explicit_zero = isinstance(payload.get("findings"), list) or (audit_publication.FINDING_COUNTS_HEADER_RE.search(str(payload.get("comment_body") or "")) is not None)
             if pub is not None:
                 try:
-                    cand_entry = _lane_entry(target_lane, verdict, iso_ts, payload)
+                    cand_entry = _lane_entry(target_lane, verdict, iso_ts, payload, explicit_zero_findings=explicit_zero)
                 except AuditFindingsError:
                     continue
                 cand_rid, cand_att = _extract_local_run_id(payload), _extract_local_run_attempt(payload)
@@ -484,8 +486,22 @@ def extract_findings_from_local_verdicts(
     for lane, (_, payload, cand_entry, iso_ts, verdict) in best.items():
         if "CODE_MOWER_CONTEXT_REVIEW:" in str(payload.get("comment_body") or ""):
             raise AuditFindingsError("CONTEXT_BOUND_ARTIFACT", "context-bound verdict artifacts require the authorized context path")
-        results[lane] = cand_entry if cand_entry is not None else _lane_entry(lane, verdict, iso_ts, payload)
+        explicit_zero = isinstance(payload.get("findings"), list) or (audit_publication.FINDING_COUNTS_HEADER_RE.search(str(payload.get("comment_body") or "")) is not None)
+        results[lane] = cand_entry if cand_entry is not None else _lane_entry(lane, verdict, iso_ts, payload, explicit_zero_findings=explicit_zero)
     return results
+
+
+def _merge_supplemented_lane(pub: Mapping[str, Any], local: Mapping[str, Any]) -> dict[str, Any]:
+    merged = dict(local)
+    pub_total = pub.get("finding_count") if type(pub.get("finding_count")) is int else 0
+    loc_total = local.get("finding_count") if type(local.get("finding_count")) is int else 0
+    findings = local.get("findings") or []
+    merged_total = max(pub_total, loc_total, len(findings))
+    merged["finding_count"] = merged_total
+    merged["findings_truncated"] = bool(pub.get("findings_truncated") or local.get("findings_truncated") or len(findings) < merged_total)
+    if pub.get("severity_counts") and (not local.get("severity_counts") or pub_total > loc_total):
+        merged["severity_counts"] = dict(pub["severity_counts"])
+    return merged
 
 
 def fetch_audit_findings(*, repo: str, pr: object, sha: str | None = None, lane: str = "all", verdicts_dir: Path | str | None = None, local_only: bool = False, gh_api: Callable[[Sequence[str]], Any] | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -505,7 +521,8 @@ def fetch_audit_findings(*, repo: str, pr: object, sha: str | None = None, lane:
             repo=repo_slug, pr=pr_num, target_sha=target_sha, target_lanes=needed_lanes, verdicts_dir=verdicts_dir, env=env,
             published_lanes=pr_lanes, published_epochs=pr_epochs, published_run_ids=pr_run_ids, published_run_attempts=pr_run_attempts, published_comment_meta=pr_comment_meta,
         )
-        lanes_map, source = ({**pr_lanes, **local_lanes}, "local_verdicts") if local_lanes else (pr_lanes, "pr_comment")
+        merged_local = {k: (_merge_supplemented_lane(pr_lanes[k], v) if k in pr_lanes else v) for k, v in local_lanes.items()}
+        lanes_map, source = ({**pr_lanes, **merged_local}, "local_verdicts") if merged_local else (pr_lanes, "pr_comment")
         _require(bool(lanes_map), "NO_VERDICTS_FOUND", "no audit verdicts found for target PR head SHA")
     ordered = [lanes_map[name] for name in sorted(lanes_map)]
     flat = sorted(({"lane": e["lane"], **f} for e in ordered for f in e["findings"]), key=lambda x: (SEVERITY_RANK.get(x["severity"], 4), x["lane"], x["finding_id"]))

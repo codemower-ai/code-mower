@@ -88,7 +88,7 @@ class AuditFindingsTests(unittest.TestCase):
         # Markerless trusted PASS supersedes earlier BLOCKED on same SHA; unhashable schema is skipped safely.
         bad_schema_tok = base64.urlsafe_b64encode(json.dumps({"schema": {"bad": 1}, "lane": "codex", "findings": []}).encode()).decode("ascii")
         bad_schema_comment = {"id": 60, "user": {"login": "codex-audit-bot[bot]"}, "body": f"Head SHA: `{SHA_CURR}`\n<!-- CODE_MOWER_AUDIT_FINDINGS: {bad_schema_tok} -->\n"}
-        markerless_pass = {"id": 61, "user": {"login": "codex-audit-bot[bot]"}, "created_at": "2026-12-11T02:00:00Z", "body": f"## Codex audit\n\nHead SHA: `{SHA_CURR}`\n\nCodex Audit: PASS\n\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n"}
+        markerless_pass = {"id": 61, "user": {"login": "codex-audit-bot[bot]"}, "created_at": "2026-12-11T02:00:00Z", "body": f"## Codex audit\n\nHead SHA: `{SHA_CURR}`\nFindings: P0=0, P1=0, P2=0, P3=0\n\nCodex Audit: PASS\n\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n"}
         rc_p, out_p, _ = self._run(
             ["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--json"],
             gh_api=lambda _a: [_pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=[f1]), markerless_pass, bad_schema_comment],
@@ -235,14 +235,19 @@ class AuditFindingsTests(unittest.TestCase):
                 rc_att, out_att, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a: [meta_att1])
                 self.assertEqual((rc_att, json.loads(out_att)["source"], json.loads(out_att)["lanes"][0]["findings_available"]), (0, "pr_comment", False))
 
-            # Truncated empty published PASS (finding_count=2, findings=[]) falls back to local verdicts for detailed findings.
+            # Truncated empty published PASS (finding_count=2, findings=[]) falls back to local verdicts and preserves published total=2 + truncated=True; metadata-only published PASS also consults local advisory findings.
             with tempfile.TemporaryDirectory() as tmp6:
                 root6 = Path(tmp6)
                 _write_local(root6, "20261211T000020Z-claude-audit-pass.json", "claude-audit", "PASS", "2026-12-11T00:00:20Z", [{"finding_id": "F11", "severity": "P3", "file": "src/note.py", "line": 3, "title": "Advisory note"}], extra={"source_run_id": 100, "source_run_attempt": 1})
                 pub_trunc_pass = _pub(pr=1225, sha=SHA_CURR, lane="claude", verdict="PASS", findings=[], findings_total=2, findings_truncated=True, created_at=1_796_947_220)
                 rc_tp, out_tp, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", str(root6), "--json"], gh_api=lambda _a: [pub_trunc_pass])
                 data_tp = json.loads(out_tp)
-                self.assertEqual((rc_tp, data_tp["source"], [f["finding_id"] for f in data_tp["findings"]]), (0, "local_verdicts", ["F11"]))
+                self.assertEqual((rc_tp, data_tp["source"], [f["finding_id"] for f in data_tp["findings"]], data_tp["lanes"][0]["finding_count"], data_tp["lanes"][0]["findings_truncated"]), (0, "local_verdicts", ["F11"], 2, True))
+
+                pub_meta_pass = _pub(pr=1225, sha=SHA_CURR, lane="claude", verdict="PASS", findings=None, created_at=1_796_947_220)
+                rc_mp, out_mp, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", str(root6), "--json"], gh_api=lambda _a: [pub_meta_pass])
+                data_mp = json.loads(out_mp)
+                self.assertEqual((rc_mp, data_mp["source"], [f["finding_id"] for f in data_mp["findings"]]), (0, "local_verdicts", ["F11"]))
 
     def test_validation_gh_failures_and_cli_dispatch(self) -> None:
         for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "9" * 5000, "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):
