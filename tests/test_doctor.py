@@ -76,7 +76,15 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual((inspect_fail.status, inspect_fail.detail["fix_aborted"]), ("fail", True))
         with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"strict": True, "contexts": ["ci"]}}, {})):
             absent_fail = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, fix_branch_protection=True)
+            absent_app = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, gate_app_id=6160505)
         self.assertEqual((absent_fail.status, absent_fail.detail["fix_aborted"]), ("fail", True))
+        self.assertIn("GitHub App 6160505 (`app_id: 6160505`)", str(absent_app.remediation))
+        self.assertNotIn("Any source", str(absent_app.remediation))
+        with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 999999}]}}, {})):
+            non_actions_preview = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, gate_app_id=6160505, fix_branch_protection=True, dry_run=True)
+        self.assertEqual((non_actions_preview.status, non_actions_preview.detail["owner_action"]), ("warn", True))
+        concise_out = render_doctor_summary(doctor.DoctorReport(config_path="code-mower.yml", provider_templates_path="providers.yml", profile="recommended", checks=(non_actions_preview,)))
+        self.assertIn('"app_id": 6160505', concise_out)
         for bad_resp in (
             {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 15368}]},
             {"strict": False, "checks": verified_resp["checks"]},

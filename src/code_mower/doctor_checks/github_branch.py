@@ -120,11 +120,19 @@ def check_branch_protection(
             base_detail = {"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "required_status_context": required_status_context}
             if dry_run:
                 payload_preview = json.dumps(patch_payload, sort_keys=True)
+                dry_run_status = STATUS_FAIL if (github_app_deadlock or not adoption) else STATUS_WARN
                 return DoctorCheck(
                     name="github.branch_protection",
-                    status=STATUS_FAIL if (github_app_deadlock or not adoption) else STATUS_WARN,
+                    status=dry_run_status,
                     message=f"dry-run: would PATCH {patch_endpoint} to rebind {required_status_context} to {target_label}: {payload_preview}",
-                    detail={**base_detail, "dry_run": True, "planned_patch": patch_payload, "github_app_deadlock": github_app_deadlock},
+                    detail={
+                        **base_detail,
+                        "dry_run": True,
+                        "owner_action": dry_run_status == STATUS_WARN,
+                        "owner_action_kind": "branch_protection_gate_binding",
+                        "planned_patch": patch_payload,
+                        "github_app_deadlock": github_app_deadlock,
+                    },
                     remediation=f"Rerun with `{fix_flag}` without `--dry-run` to apply PATCH `{patch_endpoint}`.",
                 )
             patched, patch_detail = _github_api_patch_json(gh_path, patch_endpoint, payload=patch_payload, http_timeout=http_timeout)
@@ -217,6 +225,11 @@ def check_branch_protection(
             remediation=remediation,
         )
     if required_status_context and required_status_context not in contexts:
+        expected_source = (
+            f"GitHub App {gate_app_id} (`app_id: {gate_app_id}`)"
+            if gate_app_id is not None
+            else "Any source"
+        )
         return DoctorCheck(
             name="github.branch_protection",
             status=STATUS_FAIL if fix_branch_protection else STATUS_WARN,
@@ -240,7 +253,7 @@ def check_branch_protection(
                 "unattended merge. Inspect existing checks with "
                 f"`gh api repos/{slug}/branches/{encoded_branch}/protection/required_status_checks`, "
                 "then PATCH that endpoint with all existing contexts plus "
-                f"`{required_status_context}` from Any source."
+                f"`{required_status_context}` from {expected_source}."
             ),
         )
     return DoctorCheck(
