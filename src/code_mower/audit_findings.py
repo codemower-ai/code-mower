@@ -26,7 +26,25 @@ VERDICTS_DIR_ENV = "CODE_MOWER_AUDIT_VERDICTS_DIR"
 MAX_GH_RESPONSE_BYTES, MAX_MARKER_BYTES, MAX_SCAN_FILES, MAX_COMMENT_PAGES, GH_TIMEOUT_SECONDS = 8 * 1024 * 1024, 64 * 1024, 200, 50, 30.0
 PR_INT_RE, CANONICAL_LANES = re.compile(r"^[1-9][0-9]*$"), ("claude", "codex")
 LANE_ID_MAP = {"claude": "claude", "claude-audit": "claude", "codex": "codex", "codex-audit": "codex"}
+PUBLICATION_AUTHORS = frozenset({"github-actions[bot]"})
+LANE_DEFAULT_AUTHORS = {
+    "claude": frozenset({"claude-audit-bot", "claude-audit-bot[bot]", "github-actions[bot]"}),
+    "codex": frozenset({"codex-audit-bot", "codex-audit-bot[bot]", "github-actions[bot]"}),
+}
+LANE_AUTHOR_ENV_VARS = {"claude": ("CLAUDE_AUDIT_BOT_AUTHORS",), "codex": ("CODEX_BOT_AUTHORS", "CODEX_AUDIT_BOT_AUTHORS")}
 SEVERITY_RANK = audit_publication.FINDING_SEVERITY_RANK
+
+
+def _trusted_lane_authors(lane: str, env: Mapping[str, str] | None) -> frozenset[str]:
+    eff = os.environ if env is None else env
+    extra = {tok.strip().casefold() for var in LANE_AUTHOR_ENV_VARS.get(lane, ()) for tok in str(eff.get(var) or "").split(",") if tok.strip()}
+    return frozenset(a.casefold() for a in LANE_DEFAULT_AUTHORS.get(lane, ())) | extra
+
+
+def _comment_author_login(comment: Mapping[str, Any]) -> str:
+    user = comment.get("user")
+    login = user.get("login") if isinstance(user, Mapping) else None
+    return login.strip().casefold() if isinstance(login, str) else ""
 
 
 class AuditFindingsError(ValueError):
@@ -159,20 +177,39 @@ def _parse_marker_comment(body: str, *, target_sha: str, wanted: set[str], creat
     if not has_blk and not has_ok:
         return None
     ts = mcp_server._parse_utc_timestamp(created_at)
-    entry = _lane_entry(lane, "BLOCKED" if has_blk else "PASS", ts[1] if ts else None, {"findings": payload["findings"], "findings_truncated": payload.get("complete") is False})
+    valid_count = sum(1 for item in payload["findings"] if isinstance(item, Mapping) and str(item.get("severity") or "").strip().upper() in audit_publication.FINDING_SEVERITIES)
+    legacy_total, body_truncated = audit_publication._extract_legacy_comment_totals(body, valid_count)
+    raw_total = payload.get("findings_total")
+    if type(raw_total) is int and 0 <= raw_total <= audit_publication.MAX_FINDING_LINE:
+        legacy_total = max(legacy_total, raw_total)
+    entry = _lane_entry(
+        lane,
+        "BLOCKED" if has_blk else "PASS",
+        ts[1] if ts else None,
+        {"findings": payload["findings"], "findings_total": legacy_total, "findings_truncated": (payload.get("complete") is False) or body_truncated},
+    )
     entry["verdict"] = "BLOCKED" if (has_blk or any(f["severity"] in {"P0", "P1"} for f in entry["findings"])) else "PASS"
     return entry
 
 
-def extract_findings_from_pr_comments(comments: Sequence[Mapping[str, Any]], *, pr: int, target_sha: str, target_lanes: Sequence[str]) -> dict[str, dict[str, Any]]:
+def extract_findings_from_pr_comments(
+    comments: Sequence[Mapping[str, Any]], *, pr: int, target_sha: str, target_lanes: Sequence[str], env: Mapping[str, str] | None = None
+) -> dict[str, dict[str, Any]]:
     wanted, by_lane = set(target_lanes), {}
+    trusted_by_lane = {lane: _trusted_lane_authors(lane, env) for lane in wanted}
+    any_trusted_marker_author = frozenset().union(*trusted_by_lane.values())
     for comment in reversed(list(comments)):
         if len(by_lane) == len(wanted):
             break
         body = comment.get("body") if isinstance(comment, Mapping) else None
         if not isinstance(body, str) or not body:
             continue
+        author = _comment_author_login(comment)
+        if not author:
+            continue
         if audit_publication.MARKER in body:
+            if author not in PUBLICATION_AUTHORS:
+                continue
             try:
                 meta = audit_publication.metadata(body)
             except audit_publication.Refused:
@@ -182,9 +219,9 @@ def extract_findings_from_pr_comments(comments: Sequence[Mapping[str, Any]], *, 
                 ep = meta.get("created_at")
                 ts = datetime.fromtimestamp(ep, tz=timezone.utc).isoformat().replace("+00:00", "Z") if type(ep) is int and ep > 0 else None
                 by_lane[lane] = _lane_entry(lane, meta["verdict"], ts, meta if "findings" in meta else None)
-        elif "CODE_MOWER_AUDIT_FINDINGS" in body:
+        elif "CODE_MOWER_AUDIT_FINDINGS" in body and author in any_trusted_marker_author:
             entry = _parse_marker_comment(body, target_sha=target_sha, wanted=wanted, created_at=comment.get("created_at"))
-            if entry is not None and entry["lane"] not in by_lane:
+            if entry is not None and entry["lane"] not in by_lane and author in trusted_by_lane.get(entry["lane"], frozenset()):
                 by_lane[entry["lane"]] = entry
     return by_lane
 
@@ -232,6 +269,14 @@ def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str,
     return {lane: _lane_entry(lane, verdict, iso_ts, payload) for lane, (_, payload, iso_ts, verdict) in best.items()}
 
 
+def _can_supplement_published(pub: Mapping[str, Any], local: Mapping[str, Any]) -> bool:
+    if local["verdict"] != pub["verdict"]:
+        return False
+    pub_ts = mcp_server._parse_utc_timestamp(pub.get("created_at"))
+    loc_ts = mcp_server._parse_utc_timestamp(local.get("created_at"))
+    return not (pub_ts is not None and loc_ts is not None and loc_ts[0] < pub_ts[0])
+
+
 def fetch_audit_findings(*, repo: str, pr: object, sha: str | None = None, lane: str = "all", verdicts_dir: Path | str | None = None, local_only: bool = False, gh_api: Callable[[Sequence[str]], Any] | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     repo_slug, pr_num, (lane_filter, target_lanes), runner = validate_repo(repo), validate_pr(pr), validate_lane(lane), (_run_gh_api if gh_api is None else gh_api)
     if sha is not None:
@@ -239,12 +284,13 @@ def fetch_audit_findings(*, repo: str, pr: object, sha: str | None = None, lane:
     else:
         _require(not local_only, "INVALID_INPUT", "--sha is required when --local-only is set")
         target_sha = _resolve_pr_head_sha(repo_slug, pr_num, gh_api=runner)
-    pr_lanes = {} if local_only else extract_findings_from_pr_comments(_flatten_comments(runner(["--paginate", "--slurp", f"repos/{repo_slug}/issues/{pr_num}/comments?per_page=100"])), pr=pr_num, target_sha=target_sha, target_lanes=target_lanes)
-    if pr_lanes and all(e["findings_available"] for e in pr_lanes.values()):
+    pr_lanes = {} if local_only else extract_findings_from_pr_comments(_flatten_comments(runner(["--paginate", "--slurp", f"repos/{repo_slug}/issues/{pr_num}/comments?per_page=100"])), pr=pr_num, target_sha=target_sha, target_lanes=target_lanes, env=env)
+    needed_lanes = tuple(name for name in target_lanes if name not in pr_lanes or not pr_lanes[name]["findings_available"])
+    if not needed_lanes:
         lanes_map, source = pr_lanes, "pr_comment"
     else:
-        local_lanes = extract_findings_from_local_verdicts(repo=repo_slug, pr=pr_num, target_sha=target_sha, target_lanes=target_lanes, verdicts_dir=verdicts_dir, env=env)
-        upgraded = {k: v for k, v in local_lanes.items() if k not in pr_lanes or not pr_lanes[k]["findings_available"]}
+        local_lanes = extract_findings_from_local_verdicts(repo=repo_slug, pr=pr_num, target_sha=target_sha, target_lanes=needed_lanes, verdicts_dir=verdicts_dir, env=env)
+        upgraded = {k: v for k, v in local_lanes.items() if k not in pr_lanes or _can_supplement_published(pr_lanes[k], v)}
         lanes_map, source = ({**pr_lanes, **upgraded}, "local_verdicts") if upgraded else (pr_lanes, "pr_comment")
         _require(bool(lanes_map), "NO_VERDICTS_FOUND", "no audit verdicts found for target PR head SHA")
     ordered = [lanes_map[name] for name in sorted(lanes_map)]
