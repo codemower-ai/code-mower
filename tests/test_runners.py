@@ -267,7 +267,10 @@ class RunnersTests(unittest.TestCase):
             mfu, abs_dir = res["manual_follow_up"], str(existing.resolve())
             self.assertTrue(abs_dir in mfu[0] and "./svc.sh install" in mfu[0] and "sudo " not in mfu[0] and "./svc.sh start" not in mfu[0])
             self.assertTrue("SessionCreate" in mfu[1] and "PlistBuddy -c 'Print :WorkingDirectory'" in mfu[1] and abs_dir in mfu[1] and "grep -Fq" not in mfu[1])
-            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status" in mfu[3] and "doctor --runner --packaged-starter" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
+            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status --json |" in mfu[3] and "get('healthy') is True" in mfu[3] and "doctor --runner --packaged-starter" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and '.status == "online"' in mfu[3] and "| grep -qx ok" in mfu[3] and "gh variable set" in mfu[4])
+            # Verify the emitted status gate snippet exits 0 only on healthy=True and exits 1 on healthy=False
+            status_py = mfu[3].split('python3 -c "', 1)[1].split('"', 1)[0]
+            self.assertEqual((subprocess.run([runners.sys.executable, "-c", status_py], input='{"healthy": true}', text=True, check=False).returncode, subprocess.run([runners.sys.executable, "-c", status_py], input='{"healthy": false}', text=True, check=False).returncode), (0, 1))
             # Runner directory containing XML-special '&' uses parsed PlistBuddy WorkingDirectory comparison on macOS, while Linux emits sudo ./svc.sh install/start + Linux/X64 labels without PlistBuddy
             amp_dir = home / "runners&ops"
             with mock.patch.object(runners.sys, "platform", "darwin"), mock.patch.object(runners.platform, "machine", return_value="arm64"):
@@ -277,7 +280,7 @@ class RunnersTests(unittest.TestCase):
             with mock.patch.object(runners.sys, "platform", "linux"), mock.patch.object(runners.platform, "machine", return_value="x86_64"):
                 lin_plan = runners.run_runners_add(repo="owner/demo", name="lin-demo", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             lin_mfu = lin_plan["manual_follow_up"]
-            self.assertEqual((lin_plan["labels"], len(lin_mfu), "sudo ./svc.sh install" in lin_mfu[0], "sudo ./svc.sh start" in lin_mfu[1], any("PlistBuddy" in s for s in lin_mfu), "owner_surface.local_audit_runner_labels" in lin_mfu[3] and "code-mower init --apply" in lin_mfu[3], "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in lin_mfu[4]), (["self-hosted", "Linux", "X64", "code-mower-audit"], 5, True, True, False, True, True))
+            self.assertEqual((lin_plan["labels"], len(lin_mfu), "sudo ./svc.sh install" in lin_mfu[0], "sudo ./svc.sh start" in lin_mfu[1], any("PlistBuddy" in s for s in lin_mfu), "owner_surface.local_audit_runner_labels" in lin_mfu[2] and "code-mower init --apply" in lin_mfu[2], "doctor --runner --config /path/to/code-mower.yml" in lin_mfu[3] and "--packaged-starter" not in lin_mfu[3] and "| grep -qx ok" in lin_mfu[3], "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in lin_mfu[4]), (["self-hosted", "Linux", "X64", "code-mower-audit"], 5, True, True, False, True, True, True))
             self.assertIn("Next manual steps:", runners.render_runners_text(res))
             self.assertEqual(("--version" in seen_calls[0][0], seen_calls[1][0], seen_calls[2][0][0], seen_calls[2][3], seen_calls[2][2], (seen_calls[2][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (True, ["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[2][0]) + json.dumps(res) + runners.render_runners_text(res))

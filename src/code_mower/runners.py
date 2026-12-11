@@ -732,12 +732,17 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     ]
     quoted_runner_dir = shlex.quote(runner_dir_abs)
     svc_prefix = "" if is_macos else "sudo "
+    is_macos_labels = "macOS" in valid_labels
+    doctor_cfg = "--packaged-starter" if is_macos_labels else "--config /path/to/code-mower.yml"
+    expected_labels_jq = json.dumps(valid_labels)
+    gh_jq = f'any(.runners[]; .name == "{valid_name}" and .status == "online" and ((.labels | map(.name)) as $l | {expected_labels_jq} | all(. as $e | $l | index($e) != null))) | if . then "ok" else empty end'
+    status_gate = "code-mower runners status --json | python3 -c \"import json,sys; sys.exit(0 if json.load(sys.stdin).get('healthy') is True else 1)\""
     manual_follow_up = [
         f"cd {quoted_runner_dir} && {svc_prefix}./svc.sh install",
         *([f"for plist in ~/Library/LaunchAgents/actions.runner.*.plist; do [ \"$(/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' \"$plist\" 2>/dev/null)\" = {quoted_runner_dir} ] && /usr/libexec/PlistBuddy -c 'Delete :SessionCreate' \"$plist\" 2>/dev/null || true; done  # macOS: remove SessionCreate from this runner's plist only before starting"] if is_macos else []),
         f"cd {quoted_runner_dir} && {svc_prefix}./svc.sh start",
-        f"code-mower runners status && code-mower doctor --runner --packaged-starter --runner-env-file {shlex.quote(env_file_abs)} && gh api repos/{valid_repo}/actions/runners --jq '.runners[] | select(.name == \"{valid_name}\" and .status == \"online\") | {{name, status, labels: [.labels[].name]}}'  # confirm runner online with expected labels and healthy auth before enabling dispatch",
-        *([f"Ensure owner_surface.local_audit_runner_labels in code-mower.yml matches {json.dumps(valid_labels)} and regenerate workflows (`code-mower init --apply` or `code-mower upgrade`) so workflow runs-on matches non-macOS runner labels"] if "macOS" not in valid_labels else []),
+        *([f"Ensure owner_surface.local_audit_runner_labels in code-mower.yml matches {expected_labels_jq} and regenerate workflows (`code-mower init --apply` or `code-mower upgrade`) so workflow runs-on matches non-macOS runner labels"] if not is_macos_labels else []),
+        f"{status_gate} && code-mower doctor --runner {doctor_cfg} --runner-env-file {shlex.quote(env_file_abs)} && gh api repos/{valid_repo}/actions/runners --jq {shlex.quote(gh_jq)} | grep -qx ok  # fails non-zero unless healthy, online, and all expected labels are present",
         f"gh variable set {valid_enabled_var} --body true --repo {valid_repo}",
     ]
     base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "enabled_var": valid_enabled_var, "runner_dir": runner_dir_abs, "venv_path": str(resolved_venv), "python_path": venv_python, "venv_valid": venv_ok, "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "config_executed": False, "session_create_stripped": [], "executed_steps": [], "manual_follow_up": manual_follow_up, "steps": [*auto_steps, *manual_follow_up]}
