@@ -84,12 +84,35 @@ def _step_app_token_id(step: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _secret_ref_pattern(secret_name: str) -> str:
+    return rf"secrets(?:\.{re.escape(secret_name)}\b|\s*\[\s*['\"]{re.escape(secret_name)}['\"]\s*\])"
+
+
+_DYNAMIC_SECRET_BRACKET_RE = re.compile(
+    r"\bsecrets\s*\[(?!\s*(?:'[A-Za-z0-9_]+'|\"[A-Za-z0-9_]+\")\s*\])",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_workflow_call_only(doc: Mapping[str, Any]) -> bool:
+    triggers = doc.get("on") if "on" in doc else doc.get(True)
+    if isinstance(triggers, str):
+        return triggers.strip().casefold() == "workflow_call"
+    if isinstance(triggers, list):
+        items = [str(item).strip().casefold() for item in triggers if str(item).strip()]
+        return items == ["workflow_call"]
+    if isinstance(triggers, Mapping):
+        keys = [str(k).strip().casefold() for k in triggers]
+        return keys == ["workflow_call"]
+    return False
+
+
 def _step_binds_gh_token_app_env(step: Mapping[str, Any], *, app_step_ids: frozenset[str]) -> bool:
     env_block = step.get("env")
     if not isinstance(env_block, Mapping) or not app_step_ids:
         return False
     step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
-    tok_re = re.compile(rf"\bsteps\.(?:{step_alt})\.outputs\.token\b", flags=re.IGNORECASE)
+    tok_re = re.compile(rf"^\s*\$\{{\{{\s*steps\.(?:{step_alt})\.outputs\.token\b", flags=re.IGNORECASE)
     return any(
         isinstance(val, str) and str(k).casefold() == "gh_token" and tok_re.search(val)
         for k, val in env_block.items()
@@ -101,7 +124,7 @@ def _step_binds_automerge_token_to_app(step: Mapping[str, Any], *, app_step_ids:
     if not isinstance(env_block, Mapping) or not app_step_ids:
         return False
     step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
-    tok_re = re.compile(rf"\bsteps\.(?:{step_alt})\.outputs\.token\b", flags=re.IGNORECASE)
+    tok_re = re.compile(rf"^\s*\$\{{\{{\s*steps\.(?:{step_alt})\.outputs\.token\b", flags=re.IGNORECASE)
     return any(
         isinstance(val, str) and str(k).casefold() == "code_mower_gate_automerge_token" and tok_re.search(val)
         for k, val in env_block.items()
@@ -132,12 +155,13 @@ def _secret_expr_covered_by_app(
 ) -> bool:
     if not app_step_ids:
         return False
-    sec = rf"secrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])"
+    sec = _secret_ref_pattern(secret_name)
     ci_dot = re.IGNORECASE | re.DOTALL
     sec_re = re.compile(rf"\b{sec}", flags=ci_dot)
     step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
     app_fallback_re = re.compile(rf"\bsteps\.(?:{step_alt})\.outputs\.token\b[^|]*\|\|.*\b{sec}", flags=ci_dot)
-    automerge_re = re.compile(rf"\bsecrets\.CODE_MOWER_GATE_AUTOMERGE_TOKEN\b.*\|\|.*\b{sec}", flags=ci_dot)
+    automerge_sec = _secret_ref_pattern("CODE_MOWER_GATE_AUTOMERGE_TOKEN")
+    automerge_re = re.compile(rf"\b{automerge_sec}.*\|\|.*\b{sec}", flags=ci_dot)
     remainder = re.sub(r"\$\{\{.*?\}\}", "", text, flags=re.DOTALL)
     exprs = [e for e in re.findall(r"\$\{\{(.*?)\}\}", text, flags=re.DOTALL) if sec_re.search(e)]
     if sec_re.search(remainder):
@@ -165,7 +189,7 @@ def _step_app_token_dispatch_capable(step: Mapping[str, Any]) -> bool:
     return (
         perms.get("permission-issues") == "write"
         and perms.get("permission-pull-requests") == "write"
-        and perms.get("permission-contents") != "none"
+        and perms.get("permission-contents") in {"read", "write"}
     )
 
 
@@ -198,20 +222,27 @@ def _reusable_gate_job_uses_app(job: Mapping[str, Any]) -> bool:
 
 
 def _workflow_dispatch_token_status(text: str, *, secret_name: str) -> str:
-    secret_re = re.compile(rf"\bsecrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])", flags=re.IGNORECASE)
+    secret_re = re.compile(rf"\b{_secret_ref_pattern(secret_name)}", flags=re.IGNORECASE)
     active = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     if (
         not secret_re.search(active)
         and "code-mower-gate-reusable.yml" not in active
         and not re.search(r"\bsecrets\s*:\s*inherit\b", active, flags=re.IGNORECASE)
+        and not _DYNAMIC_SECRET_BRACKET_RE.search(active)
     ):
         return "ok"
     try:
         doc = yaml.safe_load(text)
     except yaml.YAMLError:
         return "required"
-    if not isinstance(doc, Mapping) or not isinstance(doc.get("jobs"), Mapping):
+    if not isinstance(doc, Mapping):
         return "required"
+    if _is_workflow_call_only(doc):
+        return "ok"
+    if not isinstance(doc.get("jobs"), Mapping):
+        return "required"
+    if any(_DYNAMIC_SECRET_BRACKET_RE.search(val) for _k, val in _iter_strings(doc)):
+        return "uninspectable"
     if any(secret_re.search(val) for _k, val in _iter_strings({k: v for k, v in doc.items() if k != "jobs"})):
         return "required"
     uninspectable = False
@@ -276,13 +307,20 @@ def _job_has_write_app_automerge_fallback(job: Mapping[str, Any]) -> bool:
     for step in job.get("steps") or []:
         if not isinstance(step, Mapping):
             continue
-        if any(_AUTOMERGE_STEP_RE.search(val) for _k, val in _iter_strings(step)):
+        step_entries = _iter_strings(step)
+        if any(_AUTOMERGE_STEP_RE.search(val) for _k, val in step_entries):
             automerge_steps += 1
             frozen = frozenset(write_app_ids)
-            if not (
+            uses_automerge_var = any(
+                "code_mower_gate_automerge_token" in k.casefold() or "code_mower_gate_automerge_token" in val.casefold()
+                for k, val in step_entries
+            )
+            covered = (
                 _step_has_automerge_gh_token_fallback(step, app_step_ids=frozen)
                 or _step_binds_automerge_token_to_app(step, app_step_ids=frozen)
-            ):
+                or (not uses_automerge_var and _step_binds_gh_token_app_env(step, app_step_ids=frozen))
+            )
+            if not covered:
                 return False
         if (minted_id := _step_app_token_id(step)) and _step_app_token_write_capable(step):
             write_app_ids.add(minted_id)
@@ -327,8 +365,10 @@ def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
             if path.name in {"code-mower-gate.yml", "code-mower-gate.yaml"} or _AUTOMERGE_STEP_RE.search(raw):
                 return False
             continue
-        if not isinstance(doc, Mapping) or not _is_gate_automerge_workflow(path, doc):
+        if not isinstance(doc, Mapping) or _is_workflow_call_only(doc) or not _is_gate_automerge_workflow(path, doc):
             continue
+        if any(_DYNAMIC_SECRET_BRACKET_RE.search(val) for _k, val in _iter_strings(doc)):
+            return False
         gate_workflows += 1
         automerge_jobs = [
             job
