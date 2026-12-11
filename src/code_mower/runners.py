@@ -240,13 +240,22 @@ def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", se
                     with suppress(ValueError):
                         parts = [p for p in urlsplit(data["gitHubUrl"].strip()).path.split("/") if p]
                         repo = "/".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else None)
-    if _lstat(runner_dir / ".env", "reg"):
-        with suppress(OSError, UnicodeDecodeError):
-            for k, v in ((p.strip() for p in ln.split("=", 1)) for ln in (x.strip() for x in (runner_dir / ".env").read_text(encoding="utf-8").splitlines()) if ln and not ln.startswith("#") and "=" in ln):
-                if v := v.strip("\"'"):
-                    py_val = v if k == RUNNER_PYTHON_ENV_KEY else py_val
-                    labels = [p.strip() for p in v.split(",") if p.strip()] if (k in _ENV_LABEL_KEYS and not labels) else labels
-                    present.add(k) if k in _REQUIRED_ENV_KEYS else None
+    env_read_err: str | None = None
+    env_file = runner_dir / ".env"
+    if _lstat(env_file) is not None:
+        if not _lstat(env_file, "reg"):
+            env_read_err = f"unreadable .env file ({env_file}): not a regular file"
+        else:
+            try:
+                env_lines = env_file.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError) as exc:
+                env_read_err = f"unreadable .env file ({env_file}): {exc}"
+            else:
+                for k, v in ((p.strip() for p in ln.split("=", 1)) for ln in (x.strip() for x in env_lines) if ln and not ln.startswith("#") and "=" in ln):
+                    if v := v.strip("\"'"):
+                        py_val = v if k == RUNNER_PYTHON_ENV_KEY else py_val
+                        labels = [p.strip() for p in v.split(",") if p.strip()] if (k in _ENV_LABEL_KEYS and not labels) else labels
+                        present.add(k) if k in _REQUIRED_ENV_KEYS else None
     venv_paths: list[str] = []
     invalid_py_err: str | None = None
     if py_val:
@@ -256,7 +265,7 @@ def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", se
         elif py_err is not None:
             invalid_py_err = py_err
     configured = bool(_lstat(runner_dir / ".runner", "reg") or _lstat(runner_dir / ".credentials", "reg"))
-    return {"name": r_name or runner_dir.name, "directory": str(runner_dir), "repo": repo, "labels": labels, "service_type": service_type, "service_name": service_name, "session_create": session_create, "configured": configured, "venv_path": venv_paths[0] if venv_paths else None, "venv_paths": venv_paths, "python_path": py_val, "invalid_code_mower_python": invalid_py_err, "missing_required_env": [k for k in _REQUIRED_ENV_KEYS if k not in present]}
+    return {"name": r_name or runner_dir.name, "directory": str(runner_dir), "repo": repo, "labels": labels, "service_type": service_type, "service_name": service_name, "session_create": session_create, "configured": configured, "venv_path": venv_paths[0] if venv_paths else None, "venv_paths": venv_paths, "python_path": py_val, "invalid_code_mower_python": invalid_py_err, "env_read_error": env_read_err, "missing_required_env": [] if env_read_err else [k for k in _REQUIRED_ENV_KEYS if k not in present]}
 
 
 def _parse_systemd_working_dir(raw: str) -> str:
@@ -361,18 +370,21 @@ def _resolve_discovered_venv(runners: Sequence[Mapping[str, Any]], *, venv_path:
         return _expand_path(venv_path, home=base_home), [], []
     if raw_env_venv := str(env_map.get(RUNNER_VENV_ENV_KEY, "")).strip():
         return _expand_path(raw_env_venv, home=base_home), [], []
-    active = [r for r in runners if r.get("configured", True) or r.get("venv_paths") or r.get("venv_path") or r.get("invalid_code_mower_python")]
+    active = [r for r in runners if r.get("configured", True) or r.get("venv_paths") or r.get("venv_path") or r.get("invalid_code_mower_python") or r.get("env_read_error")]
     if not active:
         return resolve_runner_venv_path(env=env_map, home=base_home), [], []
-    invalid_py = [f"runner {r['name']}: {r['invalid_code_mower_python']}" for r in active if r.get("invalid_code_mower_python")]
-    needs_default = any(not (r.get("venv_paths") or r.get("venv_path") or r.get("invalid_code_mower_python")) for r in active)
+    invalid_py = [
+        *(f"runner {r['name']}: {r['env_read_error']}" for r in active if r.get("env_read_error")),
+        *(f"runner {r['name']}: {r['invalid_code_mower_python']}" for r in active if r.get("invalid_code_mower_python")),
+    ]
+    needs_default = any(not (r.get("venv_paths") or r.get("venv_path") or r.get("invalid_code_mower_python") or r.get("env_read_error")) for r in active)
     default_abs = os.path.abspath(str(resolve_runner_venv_path(env=env_map, home=base_home))) if needs_default else ""
     collected: list[str] = []
     for r in active:
         r_paths = [os.path.abspath(str(_expand_path(p, home=base_home))) for p in (r.get("venv_paths") or ([r["venv_path"]] if r.get("venv_path") else []))]
         if r_paths:
             collected.extend(r_paths)
-        elif not r.get("invalid_code_mower_python"):
+        elif not (r.get("invalid_code_mower_python") or r.get("env_read_error")):
             collected.append(default_abs)
     if not collected:
         return resolve_runner_venv_path(env=env_map, home=base_home), [], invalid_py
@@ -383,15 +395,22 @@ def _resolve_discovered_venv(runners: Sequence[Mapping[str, Any]], *, venv_path:
 
 
 def _atomic_write(path: Path, data: bytes, mode: int) -> None:
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
+    fd: int | None = None
+    tmp: str | None = None
     try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as fh:
+            fd = None
             fh.write(data)
         os.replace(tmp, path)
     except OSError as exc:
-        with suppress(OSError):
-            os.unlink(tmp)
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+        if tmp is not None:
+            with suppress(OSError):
+                os.unlink(tmp)
         raise RunnerError(f"failed to write {path}: {exc}") from exc
 
 
@@ -402,7 +421,10 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     runners, sc_plists = _discover_local_runners(home=base_home, runners_dir=_expand_path(runners_dir, home=base_home) if runners_dir is not None else None, systemd_dir=systemd_dir)
     resolved_venv, conflicting_venvs, _ = _resolve_discovered_venv(runners, venv_path=venv_path, env_map=env_map, base_home=base_home)
-    invalid_py_issues = [f"runner {r['name']}: {r['invalid_code_mower_python']}" for r in runners if r.get("invalid_code_mower_python")]
+    invalid_py_issues = [
+        *(f"runner {r['name']}: {r['env_read_error']}" for r in runners if r.get("env_read_error")),
+        *(f"runner {r['name']}: {r['invalid_code_mower_python']}" for r in runners if r.get("invalid_code_mower_python")),
+    ]
     venv_ok, _, venv_err = _validate_venv_dir(resolved_venv)
     venv_version = probe_venv_version(resolved_venv, run=runner, env=env_map) if venv_ok else None
     drift = bool(venv_version and _parse_version(venv_version) != _parse_version(current_version))
@@ -433,7 +455,7 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
         *([f"SessionCreate=true detected in {len(sc_plists)} LaunchAgent plist(s) (blocks macOS Keychain)"] if sc_plists else []),
         *invalid_py_issues,
         *([f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)}); pass --venv-path explicitly"] if conflicting_venvs else []),
-        *(f"runner {r['name']} .env is missing {RUNNER_PYTHON_ENV_KEY}" for r in runners if (r.get("configured") or r.get("service_type") != "directory") and not r.get("python_path")),
+        *(f"runner {r['name']} .env is missing {RUNNER_PYTHON_ENV_KEY}" for r in runners if (r.get("configured") or r.get("service_type") != "directory") and not r.get("python_path") and not r.get("env_read_error")),
         *(f"runner {r['name']} .env is missing required service variables: {', '.join(r['missing_required_env'])}" for r in runners if r.get("missing_required_env")),
         *([venv_err or f"shared runner venv missing: {resolved_venv}"] if not venv_ok else ([f"code-mower not installed in runner venv: {resolved_venv}"] if venv_version is None else ([f"runner venv version ({venv_version}) differs from CLI version ({current_version})"] if _parse_version(venv_version) != _parse_version(current_version) else []))),
         *other_venv_issues,
@@ -517,7 +539,7 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, enabl
     env_file_abs = str(runner_dir.resolve() / ".env")
     existing_runners = [
         r for r in (_discover_local_runners(home=base_home, runners_dir=root_dir)[0] if venv_path is None else [])
-        if os.path.realpath(r["directory"]) != runner_dir_abs and (r.get("configured") or r.get("venv_paths") or r.get("invalid_code_mower_python"))
+        if os.path.realpath(r["directory"]) != runner_dir_abs and (r.get("configured") or r.get("venv_paths") or r.get("invalid_code_mower_python") or r.get("env_read_error"))
     ]
     resolved_venv_raw, conflicting_venvs, invalid_py = _resolve_discovered_venv(existing_runners, venv_path=venv_path, env_map=env_map, base_home=base_home)
     if invalid_py:
@@ -571,7 +593,10 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, enabl
         raise RunnerError(f"config.sh failed with exit code {proc.returncode}")
     if _lstat(env_path) is not None and not _lstat(env_path, "reg"):
         raise RunnerError(f"refusing to write non-regular or symlink runner .env: {env_path}")
-    existing_lines = env_path.read_text(encoding="utf-8").splitlines() if _lstat(env_path, "reg") else []
+    try:
+        existing_lines = env_path.read_text(encoding="utf-8").splitlines() if _lstat(env_path, "reg") else []
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RunnerError(f"failed to read {env_path}: {exc}") from exc
     present_req: set[str] = set()
     kept: list[str] = []
     for ln in existing_lines:

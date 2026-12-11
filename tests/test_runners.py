@@ -126,6 +126,17 @@ class RunnersTests(unittest.TestCase):
                     runners.run_runners_status(home=no_py_home, current_version="1.8.0", env={"HOME": str(no_py_home)})
                 with self.assertRaisesRegex(runners.RunnerError, "cannot inspect runners directory"):
                     runners.detect_local_runner_venv(home=no_py_home, env={"HOME": str(no_py_home)})
+            # Unreadable / invalid-UTF-8 .env fails closed across status, upgrade, add, and self-update discovery
+            (no_py_dir / ".env").write_bytes(b"\xff\xfeCODE_MOWER_PYTHON=/opt/venv/bin/python\n")
+            bad_env_st = runners.run_runners_status(home=no_py_home, current_version="1.8.0", env={"HOME": str(no_py_home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
+            bad_env_ov = runners.run_runners_status(home=no_py_home, venv_path=no_py_home / ".local/share/code-mower/audit-runner-venv", current_version="1.8.0", env={"HOME": str(no_py_home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
+            self.assertEqual((bad_env_st["healthy"], any("unreadable .env file" in i for i in bad_env_st["issues"]), bad_env_ov["healthy"], any("unreadable .env file" in i for i in bad_env_ov["issues"])), (False, True, False, True))
+            with self.assertRaisesRegex(runners.RunnerError, "unreadable .env file"):
+                runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=no_py_home, env={"HOME": str(no_py_home)})
+            with self.assertRaisesRegex(runners.RunnerError, "unreadable .env file"):
+                runners.run_runners_add(repo="owner/demo", name="r-new", dry_run=True, home=no_py_home, env={"HOME": str(no_py_home)})
+            with self.assertRaisesRegex(runners.RunnerError, "unreadable .env file"):
+                runners.detect_local_runner_venv(home=no_py_home, env={"HOME": str(no_py_home)})
 
     def test_upgrade_and_add_flows_token_isolation_and_cli_dispatch(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -181,6 +192,10 @@ class RunnersTests(unittest.TestCase):
             rel_venv_path = os.path.relpath(venv, Path.cwd())
             dry_rel = runners.run_runners_add(repo="owner/demo", name="mac-demo", venv_path=rel_venv_path, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             self.assertEqual((os.path.isabs(dry_rel["venv_path"]), dry_rel["venv_path"], dry_rel["executed_steps"]), (True, os.path.abspath(str(venv)), []))
+            # Atomic write failure (e.g. disk full in tempfile.mkstemp) after config.sh converts cleanly into RunnerError
+            with mock.patch.object(runners.tempfile, "mkstemp", side_effect=OSError("No space left on device")):
+                with self.assertRaisesRegex(runners.RunnerError, "No space left on device"):
+                    runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else (json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n"), ""))
             res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else (json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n"), ""))[1])
             self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
             self.assertTrue(len(res["executed_steps"]) >= 3 and any("gh variable set" in s for s in res["manual_follow_up"]) and not any("gh variable set" in s for s in res["executed_steps"]))
