@@ -19,6 +19,9 @@ def build_required_status_checks_patch(
     required_status_context: str,
     target_app_id: int | None = None,
 ) -> dict[str, Any]:
+    strict = required_checks.get("strict")
+    if not isinstance(strict, bool):
+        raise ValueError("required_status_checks.strict must be a boolean")
     effective_target = ANY_SOURCE_PATCH_APP_ID if target_app_id is None else target_app_id
     patched: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, Any]] = set()
@@ -39,7 +42,7 @@ def build_required_status_checks_patch(
             seen_contexts.add(ctx)
             seen_pairs.add((ctx, app_id))
             patched.append({"context": ctx, "app_id": app_id})
-    return {"strict": bool(required_checks.get("strict", False)), "checks": patched}
+    return {"strict": strict, "checks": patched}
 
 
 def check_branch_protection(
@@ -116,8 +119,16 @@ def check_branch_protection(
         target_label = "Any source (app_id: null)" if gate_app_id is None else f"GitHub App {gate_app_id}"
         fix_flag = f"--fix-branch-protection --gate-app-id {gate_app_id}" if gate_app_id is not None else "--fix-branch-protection"
         if fix_branch_protection and isinstance(required_checks, Mapping):
-            patch_payload = build_required_status_checks_patch(required_checks, required_status_context=required_status_context, target_app_id=gate_app_id)
             base_detail = {"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "required_status_context": required_status_context}
+            if not isinstance(required_checks.get("strict"), bool):
+                return DoctorCheck(
+                    name="github.branch_protection",
+                    status=STATUS_FAIL,
+                    message=f"{slug}@{default_branch} aborted branch protection repair: required_status_checks.strict is missing or not a boolean",
+                    detail={**base_detail, "fix_aborted": True, "reason": "strict_mode_unknown"},
+                    remediation=f"Inspect `{patch_endpoint}` to confirm the `strict` setting before patching `{required_status_context}`.",
+                )
+            patch_payload = build_required_status_checks_patch(required_checks, required_status_context=required_status_context, target_app_id=gate_app_id)
             if dry_run:
                 payload_preview = json.dumps(patch_payload, sort_keys=True)
                 dry_run_status = STATUS_FAIL if (github_app_deadlock or not adoption) else STATUS_WARN

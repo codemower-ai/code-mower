@@ -74,6 +74,12 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(None, {"http_status": 403})):
             inspect_fail = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", fix_branch_protection=True)
         self.assertEqual((inspect_fail.status, inspect_fail.detail["fix_aborted"]), ("fail", True))
+        with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, {})), mock.patch("code_mower.doctor_checks.github_branch._github_api_patch_json") as strict_patch_mock:
+            missing_strict = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, fix_branch_protection=True)
+        strict_patch_mock.assert_not_called()
+        self.assertEqual((missing_strict.status, missing_strict.detail["fix_aborted"], missing_strict.detail["reason"]), ("fail", True, "strict_mode_unknown"))
+        with self.assertRaises(ValueError):
+            build_required_status_checks_patch({"checks": [{"context": "code-mower/gate", "app_id": 15368}]}, required_status_context="code-mower/gate")
         with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"strict": True, "contexts": ["ci"]}}, {})):
             absent_fail = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, fix_branch_protection=True)
             absent_app = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, gate_app_id=6160505)
@@ -179,6 +185,16 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 gh_path="/usr/bin/gh", slug="alice/repo", repo_payload={"owner": {"login": "alice", "type": "User"}}, config={}, http_timeout=1
             )
         self.assertEqual((unreadable_owner.status, unreadable_owner.detail["unreadable_variables"]), ("warn", ["CODE_MOWER_OWNER_LOGIN"]))
+        with mock.patch("code_mower.doctor_checks.github_trusted_authors._github_api_json", side_effect=[(None, {"http_status": 404}), (None, {"http_status": 404}), (None, {"http_status": 404}), (None, {"http_status": 404})]):
+            unconfirmed_404 = check_trusted_bot_authors_human_owner(
+                gh_path="/usr/bin/gh", slug="alice/repo", repo_payload={"owner": {"login": "alice", "type": "User"}}, config={}, http_timeout=1
+            )
+        self.assertEqual((unconfirmed_404.status, unconfirmed_404.detail["unreadable_variables"]), ("warn", ["CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS", "CODE_MOWER_OWNER_LOGIN"]))
+        with mock.patch("code_mower.doctor_checks.github_trusted_authors._github_api_json", side_effect=[(None, {"http_status": 404}), (None, {"http_status": 404}), (None, {"http_status": 404}), ({"total_count": 0, "variables": []}, {})]):
+            confirmed_absent = check_trusted_bot_authors_human_owner(
+                gh_path="/usr/bin/gh", slug="alice/repo", repo_payload={"owner": {"login": "alice", "type": "User"}}, config={}, http_timeout=1
+            )
+        self.assertEqual(confirmed_absent.status, "skip")
 
     def test_check_github_setup_wires_app_checks_and_invalid_config_guards(self) -> None:
         metadata = GitHubRepoMetadata(slug="alice/repo", is_private=False, default_branch="main", payload={"owner": {"login": "alice", "type": "User"}, "permissions": {"admin": True}, "allow_auto_merge": True})

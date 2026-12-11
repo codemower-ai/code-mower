@@ -51,6 +51,7 @@ def check_trusted_bot_authors_human_owner(
     values: dict[str, str] = {}
     checked: list[str] = []
     unreadable: list[str] = []
+    not_found: list[str] = []
     for name in (*BOT_AUTHOR_VARIABLES, OWNER_LOGIN_VARIABLE):
         if variable_values is not None:
             if name not in variable_values:
@@ -59,12 +60,18 @@ def check_trusted_bot_authors_human_owner(
         else:
             payload, detail = _github_api_json(gh_path, f"repos/{slug}/actions/variables/{name}", http_timeout=http_timeout)
             if payload is None:
-                if detail.get("http_status") != 404:
+                if detail.get("http_status") == 404:
+                    not_found.append(name)
+                else:
                     unreadable.append(name)
                 continue
             values[name] = str(payload.get("value") or "")
         if name in BOT_AUTHOR_VARIABLES:
             checked.append(name)
+    if variable_values is None and not_found and not values:
+        list_payload, _ = _github_api_json(gh_path, f"repos/{slug}/actions/variables?per_page=1", http_timeout=http_timeout)
+        if list_payload is None:
+            unreadable.extend(not_found)
     owners = extract_human_owner_logins(config=config, repo_payload=repo_payload, owner_login_var_value=values.get(OWNER_LOGIN_VARIABLE, ""))
     conflicts = find_human_owner_in_bot_authors(values, owners) if checked else []
     if conflicts:
