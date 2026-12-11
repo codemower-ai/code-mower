@@ -475,7 +475,7 @@ def resolve_stale_clear_decision(
                 dispatch_blocked=True, commit_inspection_error=commit_inspection_error,
                 policy_error=policy_error, lineage_history_incomplete=lineage_history_incomplete,
             )
-        extra_add = (pending_marker,) if direct_workflow_dispatch and not dispatch_pending_present else ()
+        extra_add = (pending_marker,) if direct_workflow_dispatch and not needs_present and not dispatch_pending_present else ()
         decision = LabelDecision(
             issue_number=issue_number, add_label=config.needs_label,
             remove_labels=(config.done_label, config.blocked_label),
@@ -497,7 +497,7 @@ def resolve_stale_clear_decision(
             return StaleClearResult(
                 None, reason, dispatch_blocked=True, lineage_history_incomplete=True,
             )
-        extra_add = (pending_marker,) if direct_workflow_dispatch and not dispatch_pending_present else ()
+        extra_add = (pending_marker,) if direct_workflow_dispatch and not needs_present and not dispatch_pending_present else ()
         decision = LabelDecision(
             issue_number=issue_number, add_label=config.needs_label,
             remove_labels=(config.done_label, config.blocked_label),
@@ -513,7 +513,7 @@ def resolve_stale_clear_decision(
             return StaleClearResult(
                 None, f"pending audit label retained ({lineage_reason})", dispatch_blocked=True,
             )
-        extra_add = (pending_marker,) if direct_workflow_dispatch and not dispatch_pending_present else ()
+        extra_add = (pending_marker,) if direct_workflow_dispatch and not needs_present and not dispatch_pending_present else ()
         decision = LabelDecision(
             issue_number=issue_number, add_label=config.needs_label,
             remove_labels=(config.done_label, config.blocked_label),

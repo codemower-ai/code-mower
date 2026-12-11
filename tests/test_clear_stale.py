@@ -520,6 +520,24 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertEqual(res.decision.add_label, "needs-devin-audit")
                 self.assertEqual(res.extra_add_labels, ("devin-audit-dispatch-pending",))
 
+        # When needs-* is ALREADY present alongside a stale terminal label on a moved head under any
+        # deferred-dispatch branch, do NOT add <lane>-audit-dispatch-pending (avoid duplicate paid dispatches).
+        codex_cfg = load_lane_config("codex")
+        for case_name, extra_kw in (
+            ("commit_inspection_error", {"commit_inspection_error": "timed out"}),
+            ("lineage_history_incomplete", {"lineage_history_incomplete": True}),
+            ("lineage_conflict", {"commit_messages": ("C1\n\nCODE_MOWER_BUILDER:devin", "C2\n\nCODE_MOWER_BUILDER:claude")}),
+        ):
+            with self.subTest(already_pending=case_name):
+                res = resolve_stale_clear_decision(
+                    issue_number=123, current_head_sha=CURRENT_SHA,
+                    labels=["codex-audit-done", "needs-codex-audit"], comments=[], config=codex_cfg,
+                    author_exclusion_config=cfg, direct_workflow_dispatch=True, **extra_kw,
+                )
+                self.assertFalse(res.requeue_added)
+                self.assertTrue(res.dispatch_blocked)
+                self.assertEqual(res.extra_add_labels, ())
+
         # Temporarily unresolved lineage_head_pending on synchronize does NOT suppress requeue/dispatch for
         # non-excluded reviewers (since commit trailers, branch, labels, and author were already verified), while
         # still excluding actual handoff contributors.
