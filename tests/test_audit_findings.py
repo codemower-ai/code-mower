@@ -173,6 +173,19 @@ class AuditFindingsTests(unittest.TestCase):
                 rc_cap, out_cap, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--verdicts-dir", str(root4), "--local-only", "--json"])
                 self.assertEqual((rc_cap, sorted(e["lane"] for e in json.loads(out_cap)["lanes"])), (0, ["claude", "codex"]))
 
+            # Same-run local artifact written 10s before direct PR comment supplements via run_id; different run_id is rejected.
+            with tempfile.TemporaryDirectory() as tmp5:
+                root5 = Path(tmp5)
+                _write_local(root5, "20261211T000010Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:10Z", [{"finding_id": "F8", "severity": "P1", "file": "src/run.py", "line": 9, "title": "Fix bug"}], comment_body="<!-- CODE_MOWER_AUDIT_RUN: run_id=55555 -->")
+                direct_same = {"id": 88, "user": {"login": "codex-audit-bot[bot]"}, "created_at": "2026-12-11T00:00:20Z", "body": f"## Codex audit\n\nHead SHA: `{SHA_CURR}`\n<!-- CODE_MOWER_AUDIT_RUN: run_id=55555 comment_id=88 -->\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n"}
+                direct_other = {**direct_same, "body": direct_same["body"].replace("run_id=55555", "run_id=44444")}
+                rc_sr, out_sr, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a: [direct_same])
+                data_sr = json.loads(out_sr)
+                self.assertEqual((rc_sr, data_sr["source"], [f["finding_id"] for f in data_sr["findings"]]), (0, "local_verdicts", ["F8"]))
+                rc_dr, out_dr, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a: [direct_other])
+                data_dr = json.loads(out_dr)
+                self.assertEqual((rc_dr, data_dr["source"], data_dr["lanes"][0]["findings_available"]), (0, "pr_comment", False))
+
     def test_validation_gh_failures_and_cli_dispatch(self) -> None:
         for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "9" * 5000, "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):
             rc, out, err = self._run(argv)

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import audit_publication, delta_audit, mcp_server
+from .provider_runners import comments as pr_comments
 from .provider_runners import verdict_artifacts as va
 
 AUDIT_FINDINGS_SCHEMA, AUDIT_FINDINGS_ERROR_SCHEMA = "code_mower.audit_findings.v1", "code_mower.audit_findings_error.v1"
@@ -152,6 +153,33 @@ def _epoch_to_iso(ep: Any) -> str | None:
         return None
 
 
+def _parse_positive_id(value: Any) -> int | None:
+    if type(value) is int:
+        return value if 1 <= value < 2**53 else None
+    if isinstance(value, str) and PR_INT_RE.fullmatch(value):
+        parsed = int(value)
+        return parsed if 1 <= parsed < 2**53 else None
+    return None
+
+
+def _extract_run_id_from_body(body: str) -> int | None:
+    matches = list(pr_comments.AUDIT_RUN_TRAILER_RE.finditer(body))
+    return _parse_positive_id(matches[0].group(1)) if len(matches) == 1 else None
+
+
+def _extract_local_run_id(payload: Mapping[str, Any]) -> int | None:
+    ids = {
+        rid
+        for rid in (
+            _parse_positive_id(payload.get("source_run_id")),
+            _parse_positive_id(payload.get("run_id")),
+            _extract_run_id_from_body(str(payload.get("comment_body") or "")),
+        )
+        if rid is not None
+    }
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
 def _lane_entry(lane: str, verdict: str, created_at: str | None, artifact: Mapping[str, Any] | None) -> dict[str, Any]:
     if artifact is None:
         return {"lane": lane, "verdict": verdict, "created_at": created_at, "findings_available": verdict == "PASS", "finding_count": 0, "findings_truncated": False, "findings": []}
@@ -237,7 +265,7 @@ def _parse_markerless_comment(
 
 
 def extract_findings_from_pr_comments(
-    comments: Sequence[Mapping[str, Any]], *, pr: int, target_sha: str, target_lanes: Sequence[str], env: Mapping[str, str] | None = None, epochs_out: dict[str, int] | None = None
+    comments: Sequence[Mapping[str, Any]], *, pr: int, target_sha: str, target_lanes: Sequence[str], env: Mapping[str, str] | None = None, epochs_out: dict[str, int] | None = None, run_ids_out: dict[str, int] | None = None
 ) -> dict[str, dict[str, Any]]:
     wanted, by_lane = set(target_lanes), {}
     trusted_by_lane = {lane: _trusted_lane_authors(lane, env) for lane in wanted}
@@ -263,6 +291,8 @@ def extract_findings_from_pr_comments(
                 ep = meta.get("created_at")
                 if epochs_out is not None and type(ep) is int and ep > 0:
                     epochs_out[lane] = ep
+                if run_ids_out is not None and (rid := _parse_positive_id(meta.get("source_run_id"))) is not None:
+                    run_ids_out[lane] = rid
                 by_lane[lane] = _lane_entry(lane, meta["verdict"], _epoch_to_iso(ep), meta if "findings" in meta else None)
         elif author in any_trusted_marker_author:
             has_marker = delta_audit.ANY_FINDINGS_MARKER_RE.search(body) is not None or "CODE_MOWER_AUDIT_FINDINGS" in body
@@ -272,11 +302,13 @@ def extract_findings_from_pr_comments(
             if entry is None:
                 entry = _parse_markerless_comment(body, target_sha=target_sha, wanted=wanted, author=author, trusted_by_lane=trusted_by_lane, created_at=comment.get("created_at"), has_findings_marker=has_marker)
             if entry is not None and entry["lane"] not in by_lane:
+                if run_ids_out is not None and (rid := _extract_run_id_from_body(body)) is not None:
+                    run_ids_out[entry["lane"]] = rid
                 by_lane[entry["lane"]] = entry
     return by_lane
 
 
-def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str, target_lanes: Sequence[str], verdicts_dir: Path | str | None = None, env: Mapping[str, str] | None = None) -> dict[str, dict[str, Any]]:
+def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str, target_lanes: Sequence[str], verdicts_dir: Path | str | None = None, env: Mapping[str, str] | None = None, run_ids_out: dict[str, int] | None = None) -> dict[str, dict[str, Any]]:
     eff = os.environ if env is None else env
     cfg = str(eff.get(VERDICTS_DIR_ENV) or eff.get("CODE_MOWER_VERDICT_ARTIFACT_DIR") or "").strip()
     raw = Path(verdicts_dir).expanduser() if verdicts_dir is not None else (Path(cfg).expanduser() if cfg else va._verdict_artifact_root(quarantine=False))
@@ -323,13 +355,19 @@ def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str,
     for lane, (_, payload, iso_ts, verdict) in best.items():
         if "CODE_MOWER_CONTEXT_REVIEW:" in str(payload.get("comment_body") or ""):
             raise AuditFindingsError("CONTEXT_BOUND_ARTIFACT", "context-bound verdict artifacts require the authorized context path")
+        if run_ids_out is not None and (rid := _extract_local_run_id(payload)) is not None:
+            run_ids_out[lane] = rid
         results[lane] = _lane_entry(lane, verdict, iso_ts, payload)
     return results
 
 
-def _can_supplement_published(pub: Mapping[str, Any], local: Mapping[str, Any], *, pub_epoch: int | None = None) -> bool:
+def _can_supplement_published(
+    pub: Mapping[str, Any], local: Mapping[str, Any], *, pub_epoch: int | None = None, pub_run_id: int | None = None, local_run_id: int | None = None
+) -> bool:
     if not local.get("findings_available") or local["verdict"] != pub["verdict"]:
         return False
+    if pub_run_id is not None and local_run_id is not None:
+        return pub_run_id == local_run_id
     parsed_pub = None if pub_epoch is not None else mcp_server._parse_utc_timestamp(pub.get("created_at"))
     pub_ts = float(pub_epoch) if pub_epoch is not None else (parsed_pub[0] if parsed_pub is not None else None)
     if pub_ts is None:
@@ -345,14 +383,14 @@ def fetch_audit_findings(*, repo: str, pr: object, sha: str | None = None, lane:
     else:
         _require(not local_only, "INVALID_INPUT", "--sha is required when --local-only is set")
         target_sha = _resolve_pr_head_sha(repo_slug, pr_num, gh_api=runner)
-    pr_epochs: dict[str, int] = {}
-    pr_lanes = {} if local_only else extract_findings_from_pr_comments(_flatten_comments(runner(["--paginate", "--slurp", f"repos/{repo_slug}/issues/{pr_num}/comments?per_page=100"])), pr=pr_num, target_sha=target_sha, target_lanes=target_lanes, env=env, epochs_out=pr_epochs)
+    pr_epochs, pr_run_ids, local_run_ids = {}, {}, {}
+    pr_lanes = {} if local_only else extract_findings_from_pr_comments(_flatten_comments(runner(["--paginate", "--slurp", f"repos/{repo_slug}/issues/{pr_num}/comments?per_page=100"])), pr=pr_num, target_sha=target_sha, target_lanes=target_lanes, env=env, epochs_out=pr_epochs, run_ids_out=pr_run_ids)
     needed_lanes = tuple(name for name in target_lanes if name not in pr_lanes or not pr_lanes[name]["findings_available"])
     if not needed_lanes:
         lanes_map, source = pr_lanes, "pr_comment"
     else:
-        local_lanes = extract_findings_from_local_verdicts(repo=repo_slug, pr=pr_num, target_sha=target_sha, target_lanes=needed_lanes, verdicts_dir=verdicts_dir, env=env)
-        upgraded = {k: v for k, v in local_lanes.items() if k not in pr_lanes or _can_supplement_published(pr_lanes[k], v, pub_epoch=pr_epochs.get(k))}
+        local_lanes = extract_findings_from_local_verdicts(repo=repo_slug, pr=pr_num, target_sha=target_sha, target_lanes=needed_lanes, verdicts_dir=verdicts_dir, env=env, run_ids_out=local_run_ids)
+        upgraded = {k: v for k, v in local_lanes.items() if k not in pr_lanes or _can_supplement_published(pr_lanes[k], v, pub_epoch=pr_epochs.get(k), pub_run_id=pr_run_ids.get(k), local_run_id=local_run_ids.get(k))}
         lanes_map, source = ({**pr_lanes, **upgraded}, "local_verdicts") if upgraded else (pr_lanes, "pr_comment")
         _require(bool(lanes_map), "NO_VERDICTS_FOUND", "no audit verdicts found for target PR head SHA")
     ordered = [lanes_map[name] for name in sorted(lanes_map)]
