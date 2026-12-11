@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
+import yaml
 
 from .common import (
     OBSERVER_ADOPTION_POSTURES,
@@ -36,28 +37,98 @@ def probe_github_app_secrets(*, gh_path: str, slug: str, http_timeout: int) -> d
     return {"app_id_present": True, "private_key_present": has_key, "configured": has_key}
 
 
-def workflows_requiring_dispatch_token(repo_root: Path | None, *, secret_name: str = DEFAULT_HUMAN_TOKEN_SECRET) -> tuple[str, ...]:
-    """Return local workflow paths that require ``secrets.<secret_name>`` without a GitHub App fallback."""
+def _iter_strings(obj: Any, *, key: str = "") -> Sequence[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if isinstance(obj, str):
+        out.append((key, obj))
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            out.extend(_iter_strings(v, key=str(k)))
+    elif isinstance(obj, list):
+        for item in obj:
+            out.extend(_iter_strings(item, key=key))
+    return out
+
+
+def _step_app_token_id(step: Mapping[str, Any]) -> str | None:
+    with_block = step.get("with")
+    if not isinstance(with_block, Mapping) or not step.get("id"):
+        return None
+    with_text = "\n".join(text for _k, text in _iter_strings(with_block))
+    if GITHUB_APP_ID_SECRET in with_text and GITHUB_APP_PRIVATE_KEY_SECRET in with_text:
+        return str(step["id"]).strip()
+    return None
+
+
+def _secret_expr_covered_by_app(key: str, text: str, *, secret_name: str, app_step_ids: frozenset[str]) -> bool:
+    if not app_step_ids:
+        return False
+    sec = rf"secrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])"
+    sec_re = re.compile(rf"\b{sec}")
+    step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
+    app_fallback_re = re.compile(rf"\bsteps\.(?:{step_alt})\.outputs\.token\b[^|]*\|\|.*\b{sec}", flags=re.DOTALL)
+    automerge_re = re.compile(rf"\bsecrets\.CODE_MOWER_GATE_AUTOMERGE_TOKEN\b.*\|\|.*\b{sec}", flags=re.DOTALL)
+    remainder = re.sub(r"\$\{\{.*?\}\}", "", text, flags=re.DOTALL)
+    exprs = [e for e in re.findall(r"\$\{\{(.*?)\}\}", text, flags=re.DOTALL) if sec_re.search(e)]
+    if sec_re.search(remainder):
+        if key != "if":
+            return False
+        exprs.append(remainder)
+    return bool(exprs) and all(
+        app_fallback_re.search(expr) or (key == "CODE_MOWER_GATE_AUTOMERGE_TOKEN" and automerge_re.search(expr))
+        for expr in exprs
+    )
+
+
+def _workflow_requires_dispatch_token(text: str, *, secret_name: str) -> bool:
+    secret_re = re.compile(rf"\bsecrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])")
+    active = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    if not secret_re.search(active):
+        return False
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return True
+    if not isinstance(doc, Mapping) or not isinstance(doc.get("jobs"), Mapping):
+        return True
+    if any(secret_re.search(val) for _k, val in _iter_strings({k: v for k, v in doc.items() if k != "jobs"})):
+        return True
+    for job in doc["jobs"].values():
+        if not isinstance(job, Mapping):
+            continue
+        if any(secret_re.search(val) for _k, val in _iter_strings({k: v for k, v in job.items() if k != "steps"})):
+            return True
+        app_ids: set[str] = set()
+        for step in job.get("steps") or []:
+            if not isinstance(step, Mapping):
+                continue
+            if any(
+                secret_re.search(val) and not _secret_expr_covered_by_app(key, val, secret_name=secret_name, app_step_ids=frozenset(app_ids))
+                for key, val in _iter_strings(step)
+            ):
+                return True
+            if (minted_id := _step_app_token_id(step)):
+                app_ids.add(minted_id)
+    return False
+
+
+def workflows_requiring_dispatch_token(repo_root: Path | None, *, secret_name: str = DEFAULT_HUMAN_TOKEN_SECRET) -> tuple[str, ...] | None:
+    """Return local workflow paths requiring ``secrets.<secret_name>``, or ``None`` if uninspectable."""
 
     if repo_root is None:
-        return ()
+        return None
     workflows_dir = repo_root / ".github" / "workflows"
     if not workflows_dir.is_dir():
-        return ()
-    secret_re = re.compile(rf"\bsecrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])")
+        return None
     requiring: list[str] = []
     for path in sorted(workflows_dir.iterdir()):
         if path.suffix not in {".yml", ".yaml"} or not path.is_file():
             continue
         try:
-            active_lines = [line for line in path.read_text(encoding="utf-8", errors="ignore").splitlines() if not line.lstrip().startswith("#")]
+            text = path.read_text(encoding="utf-8")
         except OSError:
-            continue
-        body = "\n".join(active_lines)
-        if not secret_re.search(body):
-            continue
-        has_app_fallback = GITHUB_APP_ID_SECRET in body and GITHUB_APP_PRIVATE_KEY_SECRET in body
-        if not has_app_fallback:
+            return None
+        if _workflow_requires_dispatch_token(text, secret_name=secret_name):
             requiring.append(f".github/workflows/{path.name}")
     return tuple(requiring)
 
@@ -194,8 +265,8 @@ def check_human_automation_token(
             detail=detail,
         )
 
-    dispatch_workflows = workflows_requiring_dispatch_token(repo_root, secret_name=secret_name) if github_app_secrets_present else ()
-    if github_app_secrets_present and not dispatch_workflows:
+    dispatch_workflows = workflows_requiring_dispatch_token(repo_root, secret_name=secret_name) if github_app_secrets_present else None
+    if github_app_secrets_present and dispatch_workflows == ():
         return DoctorCheck(
             name="github.human_automation_token",
             status=STATUS_PASS,
@@ -207,11 +278,17 @@ def check_human_automation_token(
                 **detail,
                 "auth_mode": "github_app",
                 "github_app_secrets_present": True,
+                "workflows_inspected": True,
                 "owner_action": False,
             },
         )
-    if github_app_secrets_present and dispatch_workflows:
-        detail = {**detail, "github_app_secrets_present": True, "dispatch_token_workflows": list(dispatch_workflows)}
+    if github_app_secrets_present:
+        detail = {
+            **detail,
+            "github_app_secrets_present": True,
+            "workflows_inspected": dispatch_workflows is not None,
+            **({"dispatch_token_workflows": list(dispatch_workflows)} if dispatch_workflows else {}),
+        }
 
     secret_payload, secret_detail = _github_api_json(
         gh_path,
@@ -221,7 +298,15 @@ def check_human_automation_token(
     if secret_payload is None:
         status = STATUS_WARN if adoption else _blocking_status_for_posture(adoption_posture)
         owner_action = status == STATUS_WARN
-        workflow_note = f" (required by {', '.join(dispatch_workflows)}; GitHub App secrets cover gate/audit workflows)" if dispatch_workflows else ""
+        if dispatch_workflows:
+            workflow_note = f" (required by {', '.join(dispatch_workflows)}; GitHub App secrets cover gate/audit workflows)"
+            workflow_remediation = f" Workflows requiring {secret_name}: {', '.join(dispatch_workflows)}."
+        elif github_app_secrets_present:
+            workflow_note = " (GitHub App secrets are present, but local .github/workflows could not be inspected)"
+            workflow_remediation = " Rerun from a local repository checkout to confirm whether any workflow still requires this PAT."
+        else:
+            workflow_note = ""
+            workflow_remediation = ""
         return DoctorCheck(
             name="github.human_automation_token",
             status=status,
@@ -245,7 +330,7 @@ def check_human_automation_token(
                 f"`gh secret set {secret_name}`. Grant repository Contents read, "
                 "Issues read/write, and Pull requests read/write before relying "
                 "on unattended dispatch, labels, or fix-round mentions."
-                + (f" Workflows requiring {secret_name}: {', '.join(dispatch_workflows)}." if dispatch_workflows else "")
+                + workflow_remediation
             ),
         )
 

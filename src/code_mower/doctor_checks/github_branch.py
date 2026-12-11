@@ -87,21 +87,22 @@ def check_branch_protection(
                         {"context": context, "app_id": check.get("app_id")}
                     )
     contexts = list(dict.fromkeys(contexts))
+    gate_bindings = [b for b in check_bindings if b.get("context") == required_status_context]
     wrong_gate_bindings = [
         binding
-        for binding in check_bindings
-        if binding.get("context") == required_status_context
-        and (
-            binding.get("app_id") == GITHUB_ACTIONS_APP_ID
-            or (binding.get("app_id") is not None and (gate_app_id is None or binding.get("app_id") != gate_app_id))
-            or (fix_branch_protection and gate_app_id is not None and binding.get("app_id") != gate_app_id)
-        )
+        for binding in gate_bindings
+        if binding.get("app_id") == GITHUB_ACTIONS_APP_ID
+        or (gate_app_id is None and binding.get("app_id") is not None)
+        or (gate_app_id is not None and binding.get("app_id") != gate_app_id)
     ]
+    if required_status_context and gate_app_id is not None and required_status_context in contexts and not gate_bindings:
+        wrong_gate_bindings.append({"context": required_status_context, "app_id": None})
     if required_status_context and wrong_gate_bindings:
         app_ids = sorted({str(b.get("app_id")) for b in wrong_gate_bindings if b.get("app_id") is not None})
         actions_locked = str(GITHUB_ACTIONS_APP_ID) in app_ids
         github_app_deadlock = actions_locked and github_app_configured
-        source_description = "GitHub Actions" if actions_locked else "a specific GitHub App"
+        source_description = "GitHub Actions" if actions_locked else ("a specific GitHub App" if app_ids else "Any source")
+        expected_label = "Any source" if gate_app_id is None else f"GitHub App {gate_app_id}"
         patch_endpoint = f"repos/{slug}/branches/{encoded_branch}/protection/required_status_checks"
         target_label = "Any source (app_id: null)" if gate_app_id is None else f"GitHub App {gate_app_id}"
         if fix_branch_protection and isinstance(required_checks, Mapping):
@@ -155,7 +156,7 @@ def check_branch_protection(
         message = (
             f"{slug}@{default_branch} locks {required_status_context} to GitHub Actions (app_id={GITHUB_ACTIONS_APP_ID}), deadlocking commit statuses posted by the configured GitHub App"
             if github_app_deadlock
-            else f"{slug}@{default_branch} requires {required_status_context} from {source_description} instead of Any source"
+            else f"{slug}@{default_branch} requires {required_status_context} from {source_description} instead of {expected_label}"
         )
         remediation = (
             f"`app_id={GITHUB_ACTIONS_APP_ID}` deadlocks commit statuses posted by the GitHub App; `{required_status_context}` requires Any source (`app_id: null`) or the exact Gate App ID. Run `code-mower doctor --adoption --repo {slug} --fix-branch-protection` or PATCH `{patch_endpoint}`."
