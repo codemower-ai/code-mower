@@ -164,8 +164,17 @@ class AuditFindingsTests(unittest.TestCase):
                 rc_cb, out_cb, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", str(root3), "--local-only", "--json"])
                 self.assertEqual((rc_cb, json.loads(out_cb)["error"]), (1, "CONTEXT_BOUND_ARTIFACT"))
 
+            # Per-lane scan cap: >200 newer codex artifacts must not crowd out an older claude artifact.
+            with tempfile.TemporaryDirectory() as tmp4:
+                root4 = Path(tmp4)
+                _write_local(root4, "20261211T000001Z-claude-audit-pass.json", "claude-audit", "PASS", "2026-12-11T00:00:01Z", [])
+                for i in range(audit_findings.MAX_SCAN_FILES + 5):
+                    _write_local(root4, f"20261211T01{i:04d}Z-codex-audit-pass.json", "codex-audit", "PASS", "2026-12-11T01:00:00Z", [])
+                rc_cap, out_cap, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--verdicts-dir", str(root4), "--local-only", "--json"])
+                self.assertEqual((rc_cap, sorted(e["lane"] for e in json.loads(out_cap)["lanes"])), (0, ["claude", "codex"]))
+
     def test_validation_gh_failures_and_cli_dispatch(self) -> None:
-        for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):
+        for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "9" * 5000, "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):
             rc, out, err = self._run(argv)
             self.assertEqual((rc, err, json.loads(out)["error"]), (1, "", "INVALID_INPUT"), msg=argv)
 

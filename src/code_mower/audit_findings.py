@@ -24,7 +24,7 @@ from .provider_runners import verdict_artifacts as va
 AUDIT_FINDINGS_SCHEMA, AUDIT_FINDINGS_ERROR_SCHEMA = "code_mower.audit_findings.v1", "code_mower.audit_findings_error.v1"
 VERDICTS_DIR_ENV = "CODE_MOWER_AUDIT_VERDICTS_DIR"
 MAX_GH_RESPONSE_BYTES, MAX_MARKER_BYTES, MAX_SCAN_FILES, MAX_COMMENT_PAGES, GH_TIMEOUT_SECONDS = 8 * 1024 * 1024, 64 * 1024, 200, 50, 30.0
-PR_INT_RE, CANONICAL_LANES = re.compile(r"^[1-9][0-9]*$"), ("claude", "codex")
+PR_INT_RE, CANONICAL_LANES = re.compile(r"^[1-9][0-9]{0,15}$"), ("claude", "codex")
 LANE_ID_MAP = {"claude": "claude", "claude-audit": "claude", "codex": "codex", "codex-audit": "codex"}
 PUBLICATION_AUTHORS = frozenset({"github-actions[bot]"})
 LANE_DEFAULT_AUTHORS = {
@@ -299,23 +299,26 @@ def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str,
         raise AuditFindingsError(exc.code, exc.public_message) from exc
     except OSError as exc:
         raise AuditFindingsError("INVALID_ARTIFACT", "unable to inspect verdicts directory") from exc
-    wanted, best = set(target_lanes), {}
-    for hdir, entry in sorted(candidates, key=lambda item: (item[1].name, str(item[0])), reverse=True)[:MAX_SCAN_FILES]:
-        try:
-            mcp_server._ensure_contained_segment(hdir, entry.name, resolved_root=root)
-            payload = mcp_server._read_contained_json_file(entry, resolved_root=root)
-        except mcp_server.VerdictLookupError as exc:
-            if exc.code in {"PATH_CONTAINMENT", "PATH_TRAVERSAL"}:
-                raise AuditFindingsError(exc.code, exc.public_message) from exc
-            continue
-        lane, raw_v, raw_ts = LANE_ID_MAP.get(str(payload.get("lane_id") or "").strip().lower()), str(payload.get("verdict") or "").strip().lower(), str(payload.get("created_at") or "").strip()
-        verdict = "PASS" if raw_v in va.AUDIT_PASS_VERDICT_VALUES else ("BLOCKED" if raw_v in va.AUDIT_BLOCKED_VERDICT_VALUES else "")
-        parsed_ts = mcp_server._parse_utc_timestamp(raw_ts) if raw_ts else None
-        if lane not in wanted or not verdict or (raw_ts and parsed_ts is None) or not isinstance(payload.get("repo"), str) or payload["repo"].casefold() != repo.casefold() or mcp_server._normalize_stored_pr_number(payload.get("pr_number")) != pr or payload.get("head_sha_start") != target_sha or payload.get("head_sha_end") != target_sha or payload.get("quarantined") is True or payload.get("quarantine_reason") or va.is_fixture_verdict_artifact(payload):
-            continue
-        sort_key, iso_ts = ((1, parsed_ts[0], entry.name), parsed_ts[1]) if parsed_ts else ((0, 0.0, entry.name), None)
-        if lane not in best or sort_key > best[lane][0]:
-            best[lane] = (sort_key, payload, iso_ts, verdict)
+    sorted_candidates = sorted(candidates, key=lambda item: (item[1].name, str(item[0])), reverse=True)
+    best: dict[str, tuple[tuple[int, float, str], dict[str, Any], str | None, str]] = {}
+    for target_lane in sorted(set(target_lanes)):
+        lane_entries = [item for item in sorted_candidates if f"{target_lane}-audit-" in item[1].name]
+        for hdir, entry in (lane_entries or sorted_candidates)[:MAX_SCAN_FILES]:
+            try:
+                mcp_server._ensure_contained_segment(hdir, entry.name, resolved_root=root)
+                payload = mcp_server._read_contained_json_file(entry, resolved_root=root)
+            except mcp_server.VerdictLookupError as exc:
+                if exc.code in {"PATH_CONTAINMENT", "PATH_TRAVERSAL"}:
+                    raise AuditFindingsError(exc.code, exc.public_message) from exc
+                continue
+            lane, raw_v, raw_ts = LANE_ID_MAP.get(str(payload.get("lane_id") or "").strip().lower()), str(payload.get("verdict") or "").strip().lower(), str(payload.get("created_at") or "").strip()
+            verdict = "PASS" if raw_v in va.AUDIT_PASS_VERDICT_VALUES else ("BLOCKED" if raw_v in va.AUDIT_BLOCKED_VERDICT_VALUES else "")
+            parsed_ts = mcp_server._parse_utc_timestamp(raw_ts) if raw_ts else None
+            if lane != target_lane or not verdict or (raw_ts and parsed_ts is None) or not isinstance(payload.get("repo"), str) or payload["repo"].casefold() != repo.casefold() or mcp_server._normalize_stored_pr_number(payload.get("pr_number")) != pr or payload.get("head_sha_start") != target_sha or payload.get("head_sha_end") != target_sha or payload.get("quarantined") is True or payload.get("quarantine_reason") or va.is_fixture_verdict_artifact(payload):
+                continue
+            sort_key, iso_ts = ((1, parsed_ts[0], entry.name), parsed_ts[1]) if parsed_ts else ((0, 0.0, entry.name), None)
+            if target_lane not in best or sort_key > best[target_lane][0]:
+                best[target_lane] = (sort_key, payload, iso_ts, verdict)
     results: dict[str, dict[str, Any]] = {}
     for lane, (_, payload, iso_ts, verdict) in best.items():
         if "CODE_MOWER_CONTEXT_REVIEW:" in str(payload.get("comment_body") or ""):
