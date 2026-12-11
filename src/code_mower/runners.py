@@ -174,8 +174,10 @@ def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", se
         with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             if isinstance(data := json.loads((runner_dir / ".runner").read_text(encoding="utf-8-sig")), dict):
                 r_name = data["agentName"].strip() if isinstance(data.get("agentName"), str) and data["agentName"].strip() else None
-                parts = [p for p in urlsplit(data["gitHubUrl"].strip()).path.split("/") if p] if isinstance(data.get("gitHubUrl"), str) and data["gitHubUrl"].strip() else []
-                repo = "/".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else None)
+                if isinstance(data.get("gitHubUrl"), str) and data["gitHubUrl"].strip():
+                    with suppress(ValueError):
+                        parts = [p for p in urlsplit(data["gitHubUrl"].strip()).path.split("/") if p]
+                        repo = "/".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else None)
     if _lstat(runner_dir / ".env", "reg"):
         with suppress(OSError, UnicodeDecodeError):
             for k, v in ((p.strip() for p in ln.split("=", 1)) for ln in (x.strip() for x in (runner_dir / ".env").read_text(encoding="utf-8").splitlines()) if ln and not ln.startswith("#") and "=" in ln):
@@ -321,15 +323,18 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, host:
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     root_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home else Path(DEFAULT_RUNNERS_DIR))
     runner_dir, resolved_venv = root_dir / valid_name, Path(os.path.abspath(str(resolve_runner_venv_path(venv_path=venv_path, env=env_map, home=base_home))))
-    config_argv = ["./config.sh", "--unattended", "--url", f"https://github.com/{valid_repo}", "--name", valid_name, "--labels", ",".join(valid_labels), *(["--replace"] if replace else [])]
+    labels_csv = ",".join(valid_labels)
+    config_argv = ["./config.sh", "--unattended", "--url", f"https://github.com/{valid_repo}", "--name", valid_name, "--labels", labels_csv, *(["--replace"] if replace else [])]
     auto_steps = [
         f"gh api -X POST repos/{valid_repo}/actions/runners/registration-token  # ACTIONS_RUNNER_INPUT_TOKEN env, never argv",
         f"cd {shlex.quote(str(runner_dir))} && {shlex.join(config_argv)}",
-        f"set {RUNNER_VENV_ENV_KEY}={resolved_venv} in {runner_dir / '.env'} (mode 0600)",
+        f"set {RUNNER_VENV_ENV_KEY}={resolved_venv} and CODE_MOWER_RUNNER_LABELS={labels_csv} in {runner_dir / '.env'} (mode 0600)",
         "strip SessionCreate=true from matching macOS LaunchAgent plist if present",
     ]
     manual_follow_up = [
-        f"cd {shlex.quote(str(runner_dir))} && ./svc.sh install && ./svc.sh start  # remove SessionCreate=true from LaunchAgent plist on macOS before start",
+        f"cd {shlex.quote(str(runner_dir))} && ./svc.sh install",
+        "for plist in ~/Library/LaunchAgents/actions.runner.*.plist; do /usr/libexec/PlistBuddy -c 'Delete :SessionCreate' \"$plist\" 2>/dev/null || true; done  # macOS: remove SessionCreate before starting",
+        f"cd {shlex.quote(str(runner_dir))} && ./svc.sh start",
         f"gh variable set CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED --body true --repo {valid_repo}",
     ]
     venv_ok, _, venv_err = _validate_venv_dir(resolved_venv)
@@ -359,8 +364,8 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, host:
         raise RunnerError(f"config.sh failed with exit code {proc.returncode}")
     if _lstat(env_path) is not None and not _lstat(env_path, "reg"):
         raise RunnerError(f"refusing to write non-regular or symlink runner .env: {env_path}")
-    kept = [ln for ln in (env_path.read_text(encoding="utf-8").splitlines() if _lstat(env_path, "reg") else []) if not ln.strip().startswith(f"{RUNNER_VENV_ENV_KEY}=")]
-    _atomic_write(env_path, ("\n".join([*kept, f"{RUNNER_VENV_ENV_KEY}={resolved_venv}"]) + "\n").encode("utf-8"), 0o600)
+    kept = [ln for ln in (env_path.read_text(encoding="utf-8").splitlines() if _lstat(env_path, "reg") else []) if not ln.strip().startswith((f"{RUNNER_VENV_ENV_KEY}=", "CODE_MOWER_RUNNER_LABELS="))]
+    _atomic_write(env_path, ("\n".join([*kept, f"{RUNNER_VENV_ENV_KEY}={resolved_venv}", f"CODE_MOWER_RUNNER_LABELS={labels_csv}"]) + "\n").encode("utf-8"), 0o600)
     stripped: list[str] = []
     for p in sorted((base_home / "Library/LaunchAgents").glob("actions.runner.*.plist")) if (base_home and (base_home / "Library/LaunchAgents").is_dir()) else ():
         if (loaded := _load_plist(p)) and loaded[1].get("SessionCreate") is True and isinstance(loaded[1].get("WorkingDirectory"), str) and os.path.realpath(loaded[1]["WorkingDirectory"]) == runner_dir_abs:

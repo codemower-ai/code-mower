@@ -256,6 +256,7 @@ class SelfUpdateTests(unittest.TestCase):
             # Discover custom runner venv configured in runner .env without exported CODEX_AUDIT_VENV_PATH, and fail closed on conflicting venvs
             r1, r2 = root / "code-mower-audit-runners/r1", root / "code-mower-audit-runners/r2"
             r1.mkdir(parents=True)
+            (r1 / ".runner").write_text(json.dumps({"agentName": "r1", "gitHubUrl": "https://[invalid-ipv6"}), encoding="utf-8")
             (r1 / ".env").write_text(f"CODEX_AUDIT_VENV_PATH={alt_rv}\n", encoding="utf-8")
             state["alt"] = False
             disc = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)

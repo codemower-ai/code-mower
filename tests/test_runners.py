@@ -63,13 +63,13 @@ class RunnersTests(unittest.TestCase):
             self.assertNotIn("fixture-secret-val", json.dumps(rep) + runners.render_runners_text(rep))
             self.assertIn("SessionCreate=true", runners.render_runners_text(rep))
             self.assertTrue(any("beta-runner" in i and "missing required service variables" in i for i in rep["issues"]))
-            # Even with matching venv and no SessionCreate, missing_required_env marks status unhealthy
+            # Even with matching venv and no SessionCreate, missing_required_env marks status unhealthy; malformed gitHubUrl does not crash
             only_env = home / "env-check-runners/r-missing-lang"
             only_env.mkdir(parents=True)
-            (only_env / ".runner").write_text(json.dumps({"agentName": "lang-miss"}), encoding="utf-8")
+            (only_env / ".runner").write_text(json.dumps({"agentName": "lang-miss", "gitHubUrl": "https://[invalid-ipv6"}), encoding="utf-8")
             (only_env / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nCODEX_AUDIT_VENV_PATH={venv}\n", encoding="utf-8")
             env_rep = runners.run_runners_status(home=home / "clean-home", runners_dir=home / "env-check-runners", current_version="1.8.0", env={"HOME": str(home / "clean-home")}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
-            self.assertEqual((env_rep["ok"], env_rep["healthy"], any("LANG" in i for i in env_rep["issues"])), (True, False, True))
+            self.assertEqual((env_rep["ok"], env_rep["healthy"], env_rep["runners"][0]["name"], env_rep["runners"][0]["repo"], any("LANG" in i for i in env_rep["issues"])), (True, False, "lang-miss", None, True))
 
     def test_upgrade_and_add_flows_token_isolation_and_cli_dispatch(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -114,10 +114,17 @@ class RunnersTests(unittest.TestCase):
             res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n", ""))[1])
             self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
             self.assertTrue(len(res["executed_steps"]) >= 3 and any("gh variable set" in s for s in res["manual_follow_up"]) and not any("gh variable set" in s for s in res["executed_steps"]))
+            # Manual follow-up splits install, SessionCreate removal, and start in order (never install && start)
+            mfu = res["manual_follow_up"]
+            self.assertTrue("./svc.sh install" in mfu[0] and "./svc.sh start" not in mfu[0] and "SessionCreate" in mfu[1] and "./svc.sh start" in mfu[2])
             self.assertIn("Next manual steps:", runners.render_runners_text(res))
             self.assertEqual((seen_calls[0][0], seen_calls[1][0][0], seen_calls[1][3], seen_calls[1][2], (seen_calls[1][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[1][0]) + json.dumps(res) + runners.render_runners_text(res))
-            self.assertEqual((f"CODEX_AUDIT_VENV_PATH={os.path.abspath(str(venv))}" in (existing / ".env").read_text(encoding="utf-8"), stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, 0o600, False))
+            env_text = (existing / ".env").read_text(encoding="utf-8")
+            self.assertEqual((f"CODEX_AUDIT_VENV_PATH={os.path.abspath(str(venv))}" in env_text, f"CODE_MOWER_RUNNER_LABELS={runners.DEFAULT_LABELS}" in env_text, stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, True, 0o600, False))
+            # Persisted CODE_MOWER_RUNNER_LABELS is discovered by runners status
+            inv = runners.run_runners_status(home=home, runners_dir=existing.parent, venv_path=venv, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
+            self.assertEqual(next(r["labels"] for r in inv["runners"] if r["directory"] == str(existing)), runners.DEFAULT_LABELS.split(","))
             # Shared venv discovery in upgrade matches status and detects conflicts (including custom vs implicit default)
             custom_v1, custom_v2 = home / "venv-custom-1", home / "venv-custom-2"
             for cv in (custom_v1, custom_v2):
