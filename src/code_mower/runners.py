@@ -218,15 +218,18 @@ def _current_username() -> str:
     return ""
 
 
-def _is_code_mower_runner(runner: Mapping[str, Any], *, home: Path | None) -> bool:
+def _is_code_mower_runner(runner: Mapping[str, Any], *, home: Path | None, runners_dir: Path | None = None) -> bool:
     if runner.get("python_path") or runner.get("invalid_code_mower_python") or runner.get("venv_path") or runner.get("venv_paths"):
         return True
     if "code-mower-audit" in (runner.get("labels") or ()):
         return True
-    if home is not None and (r_dir := runner.get("directory")):
-        with suppress(OSError, ValueError):
-            if Path(os.path.realpath(str(r_dir))).is_relative_to(Path(os.path.realpath(str(home / DEFAULT_RUNNERS_DIR)))):
-                return True
+    if r_dir := runner.get("directory"):
+        r_real = Path(os.path.realpath(str(r_dir)))
+        for root in (runners_dir, home / DEFAULT_RUNNERS_DIR if home is not None else None):
+            if root is not None:
+                with suppress(OSError, ValueError):
+                    if r_real.is_relative_to(Path(os.path.realpath(str(root)))):
+                        return True
     return False
 
 
@@ -429,12 +432,16 @@ def _run_ssh_json(host: str, remote_argv: Sequence[str], *, run: RunFn, extras: 
     raise RunnerError(f"invalid JSON returned from SSH host {validated}")
 
 
-def _resolve_discovered_venv(runners: Sequence[Mapping[str, Any]], *, venv_path: str | Path | None, env_map: Mapping[str, str], base_home: Path | None) -> tuple[Path, list[str], list[str]]:
+def _resolve_discovered_venv(runners: Sequence[Mapping[str, Any]], *, venv_path: str | Path | None, env_map: Mapping[str, str], base_home: Path | None, runners_dir: Path | None = None) -> tuple[Path, list[str], list[str]]:
     if venv_path is not None:
         return _expand_path(venv_path, home=base_home), [], []
     if raw_env_venv := str(env_map.get(RUNNER_VENV_ENV_KEY, "")).strip():
         return _expand_path(raw_env_venv, home=base_home), [], []
-    active = [r for r in runners if r.get("configured", True) or r.get("venv_paths") or r.get("venv_path") or r.get("invalid_code_mower_python") or r.get("env_read_error")]
+    active = [
+        r for r in runners
+        if _is_code_mower_runner(r, home=base_home, runners_dir=runners_dir)
+        and (r.get("configured", True) or r.get("venv_paths") or r.get("venv_path") or r.get("invalid_code_mower_python") or r.get("env_read_error"))
+    ]
     if not active:
         return resolve_runner_venv_path(env=env_map, home=base_home), [], []
     invalid_py = [
@@ -483,8 +490,9 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
     if host is not None:
         return _run_ssh_json(host, ["code-mower", "runners", "status", "--json"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_STATUS_SSH_TIMEOUT)
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
-    runners, sc_plists = _discover_local_runners(home=base_home, runners_dir=_expand_path(runners_dir, home=base_home) if runners_dir is not None else None, systemd_dir=systemd_dir)
-    resolved_venv, conflicting_venvs, _ = _resolve_discovered_venv(runners, venv_path=venv_path, env_map=env_map, base_home=base_home)
+    exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
+    runners, sc_plists = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
+    resolved_venv, conflicting_venvs, _ = _resolve_discovered_venv(runners, venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=exp_runners_dir)
     invalid_py_issues = [
         *(f"runner {r['name']}: {r['env_read_error']}" for r in runners if r.get("env_read_error")),
         *(f"runner {r['name']}: {r['invalid_code_mower_python']}" for r in runners if r.get("invalid_code_mower_python")),
@@ -533,7 +541,7 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
     return {"schema_version": SCHEMA_VERSION, "action": "status", "ok": True, "healthy": not issues, "host": "local", "cli_version": current_version, "venv_path": str(resolved_venv), "venv_exists": venv_ok, "venv_version": venv_version, "version_drift": drift, "runner_count": len(runners), "runners": runners, "session_create_plists": sc_plists, "issues": issues}
 
 
-def _collect_venv_interpreters(resolved_venv: Path, py_bin: Path, discovered: Sequence[Mapping[str, Any]], *, env_map: Mapping[str, str], base_home: Path | None, include_runners: bool) -> tuple[list[str], list[Path], list[Path]]:
+def _collect_venv_interpreters(resolved_venv: Path, py_bin: Path, discovered: Sequence[Mapping[str, Any]], *, env_map: Mapping[str, str], base_home: Path | None, include_runners: bool, runners_dir: Path | None = None) -> tuple[list[str], list[Path], list[Path]]:
     affected: list[str] = []
     configured_pys: list[Path] = []
     seen_py_keys: set[str] = set()
@@ -543,6 +551,8 @@ def _collect_venv_interpreters(resolved_venv: Path, py_bin: Path, discovered: Se
         d_venv = resolve_runner_venv_path(env={k: v for k, v in env_map.items() if k != RUNNER_VENV_ENV_KEY}, home=base_home)
         default_keys = {os.path.abspath(str(d_venv)), os.path.realpath(str(d_venv))}
     for r in discovered:
+        if not _is_code_mower_runner(r, home=base_home, runners_dir=runners_dir):
+            continue
         r_raw = r.get("venv_paths") or ([r["venv_path"]] if r.get("venv_path") else [])
         r_keys = {k for p in r_raw for k in (os.path.abspath(str(_expand_path(p, home=base_home))), os.path.realpath(str(_expand_path(p, home=base_home))))} if r_raw else default_keys
         if target_keys & r_keys:
@@ -586,9 +596,10 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
     if host is not None:
         return _run_ssh_json(host, ["code-mower", "runners", "upgrade", "--target", validated_target or "latest", "--json", *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
-    raw_discovered = _discover_local_runners(home=base_home, runners_dir=_expand_path(runners_dir, home=base_home) if runners_dir is not None else None)[0] if (include_runners or venv_path is None or base_home is not None or runners_dir is not None) else []
-    discovered = raw_discovered if include_runners else [r for r in raw_discovered if _is_code_mower_runner(r, home=base_home)]
-    resolved_venv, conflicting_venvs, invalid_py = _resolve_discovered_venv(discovered, venv_path=venv_path, env_map=env_map, base_home=base_home)
+    exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
+    raw_discovered = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir)[0] if (include_runners or venv_path is None or base_home is not None or runners_dir is not None) else []
+    discovered = raw_discovered if include_runners else [r for r in raw_discovered if _is_code_mower_runner(r, home=base_home, runners_dir=exp_runners_dir)]
+    resolved_venv, conflicting_venvs, invalid_py = _resolve_discovered_venv(discovered, venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=exp_runners_dir)
     if invalid_py:
         raise RunnerError(f"{'; '.join(invalid_py)}; fix the runner .env or pass --venv-path explicitly")
     if conflicting_venvs:
@@ -596,7 +607,7 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
     venv_ok, py_bin, venv_err = _validate_venv_dir(resolved_venv)
     if not venv_ok or py_bin is None:
         raise RunnerError(venv_err or f"invalid runner venv: {resolved_venv}")
-    affected, configured_pys, target_pys = _collect_venv_interpreters(resolved_venv, py_bin, discovered, env_map=env_map, base_home=base_home, include_runners=include_runners)
+    affected, configured_pys, target_pys = _collect_venv_interpreters(resolved_venv, py_bin, discovered, env_map=env_map, base_home=base_home, include_runners=include_runners, runners_dir=exp_runners_dir)
     before_versions = {str(p): _probe_python_version(p, run=runner, env=env_map) for p in target_pys}
     non_null_before = [v for v in before_versions.values() if v is not None]
     before_version = min(non_null_before, key=_parse_version) if (len(non_null_before) == len(target_pys) and non_null_before) else None
@@ -666,9 +677,9 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     env_file_abs = str(runner_dir.resolve() / ".env")
     existing_runners = [
         r for r in (_discover_local_runners(home=base_home, runners_dir=root_dir)[0] if venv_path is None else [])
-        if os.path.realpath(r["directory"]) != runner_dir_abs and (r.get("configured") or r.get("venv_paths") or r.get("invalid_code_mower_python") or r.get("env_read_error"))
+        if os.path.realpath(r["directory"]) != runner_dir_abs and _is_code_mower_runner(r, home=base_home, runners_dir=root_dir) and (r.get("configured") or r.get("venv_paths") or r.get("invalid_code_mower_python") or r.get("env_read_error"))
     ]
-    resolved_venv_raw, conflicting_venvs, invalid_py = _resolve_discovered_venv(existing_runners, venv_path=venv_path, env_map=env_map, base_home=base_home)
+    resolved_venv_raw, conflicting_venvs, invalid_py = _resolve_discovered_venv(existing_runners, venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=root_dir)
     if invalid_py:
         raise RunnerError(f"{'; '.join(invalid_py)}; pass --venv-path explicitly")
     if conflicting_venvs:

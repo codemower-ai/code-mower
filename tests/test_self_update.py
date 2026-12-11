@@ -257,6 +257,12 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertEqual((no_down["ok"], no_down["status"], no_down["runner_venv"]["status"], no_down["runner_venv"]["after_version"], any("install" in c for c in no_down_calls)), (True, "up_to_date", "up_to_date", "2.0.0", False))
             chk_ahead = self_update.run_self_update(check=True, current_version="2.0.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", ""), env={"HOME": str(root)}, home=root)
             self.assertEqual((chk_ahead["status"], chk_ahead["update_available"], chk_ahead["runner_venv"]["status"], chk_ahead["runner_venv"]["update_available"]), ("up_to_date", False, "up_to_date", False))
+            # Ahead-of-PyPI CLI (2.0.0) with older runner venv (1.8.0) while PyPI latest is 1.9.0 reports explicit version_mismatch without installing 1.9.0
+            mm_calls: list[list[str]] = []
+            mm_up = self_update.run_self_update(current_version="2.0.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: (mm_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))[1], env={"HOME": str(root)}, home=root)
+            mm_chk = self_update.run_self_update(check=True, current_version="2.0.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""), env={"HOME": str(root)}, home=root)
+            self.assertEqual((mm_up["ok"], mm_up["status"], mm_up["runner_venv"]["status"], any("install" in c for c in mm_calls), mm_chk["ok"], mm_chk["status"], mm_chk["runner_venv"]["status"]), (False, "runner_venv_failed", "version_mismatch", False, False, "runner_venv_failed", "version_mismatch"))
+            self.assertIn("ahead of PyPI latest", mm_up["error"])
             # Runner-only update must surface update_available at top level in --check mode
             chk_rv_only = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""), env={"HOME": str(root)}, home=root)
             self.assertEqual((chk_rv_only["ok"], chk_rv_only["status"], chk_rv_only["update_available"], chk_rv_only["runner_venv"]["status"]), (True, "update_available", True, "update_available"))

@@ -340,12 +340,18 @@ class RunnersTests(unittest.TestCase):
             (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\nCODEX_AUDIT_VENV_PATH={custom_v2}\n", encoding="utf-8")
             disc_up = runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             self.assertEqual((disc_up["venv_path"], disc_up["affected_runners"]), (os.path.abspath(str(custom_v1)), ["mac-demo", "r1"]))
-            # Unconfigured unpacked target dir (has config.sh, no .runner/.env) is excluded from conflict detection and inherits custom_v1
+            # Unconfigured unpacked target dir (has config.sh, no .runner/.env) AND unrelated generic CI runner (outside code-mower-audit-runners, no CODE_MOWER_PYTHON or code-mower-audit label) are excluded from conflict detection and affected_runners
             unpacked = home / "code-mower-audit-runners/mac-demo-2"
             unpacked.mkdir(parents=True)
             (unpacked / "config.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            unrelated = home / "actions-runner-generic"
+            unrelated.mkdir(parents=True)
+            (unrelated / ".runner").write_text(json.dumps({"agentName": "generic-ci"}), encoding="utf-8")
+            (home / "Library/LaunchAgents/actions.runner.generic-ci.plist").write_bytes(plistlib.dumps({"Label": "actions.runner.generic-ci", "WorkingDirectory": str(unrelated)}))
+            disc_up_gen = runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             disc_add = runners.run_runners_add(repo="owner/demo2", name="mac-demo-2", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
-            self.assertEqual(disc_add["venv_path"], os.path.abspath(str(custom_v1)))
+            self.assertEqual((disc_up_gen["venv_path"], disc_up_gen["affected_runners"], disc_add["venv_path"]), (os.path.abspath(str(custom_v1)), ["mac-demo", "r1"], os.path.abspath(str(custom_v1))))
+            (home / "Library/LaunchAgents/actions.runner.generic-ci.plist").unlink()
             # Inter-runner conflict: two configured runners with distinct CODE_MOWER_PYTHON venvs
             (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v2 / 'bin/python'}\n", encoding="utf-8")
             with self.assertRaisesRegex(runners.RunnerError, "conflicting runner venv"):

@@ -372,7 +372,7 @@ def _verify_installed_version(
         return None
 
 
-def _maybe_runner_venv(*, target: str, check: bool, skip_runner_venv: bool, allow_downgrade: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None) -> dict[str, Any] | None:
+def _maybe_runner_venv(*, target: str, check: bool, skip_runner_venv: bool, allow_downgrade: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None) -> dict[str, Any] | None:
     if skip_runner_venv:
         return {"status": "skipped", "reason": "--skip-runner-venv"}
     from . import runners as _runners
@@ -380,6 +380,14 @@ def _maybe_runner_venv(*, target: str, check: bool, skip_runner_venv: bool, allo
     try:
         if (venv_path := _runners.detect_local_runner_venv(env=env, home=home)) is None:
             return None
+        if not allow_downgrade and cli_version is not None and _parse_version(cli_version) > _parse_version(target):
+            chk = _runners.check_runner_venv_update(venv_path, target=cli_version, allow_downgrade=False, run=run, env=env, home=home)
+            if not chk["update_available"]:
+                if check:
+                    return {**chk, "target_version": target}
+                return {"schema_version": _runners.SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(venv_path), "target": target, "dry_run": False, "before_version": chk["current_version"], "after_version": chk["current_version"], "command": None, "affected_runners": [], "ok": True, "status": "up_to_date"}
+            msg = f"installed CLI ({cli_version}) is ahead of PyPI latest ({target}) while runner venv ({venv_path}) is at {chk['current_version'] or 'missing'}; PyPI cannot synchronize runner venv to {cli_version} — install {cli_version} from your wheel/source checkout, pass `--version {target}`, or pass --skip-runner-venv"
+            return {"ok": False, "status": "version_mismatch", "venv_path": str(venv_path), "current_version": chk["current_version"], "target_version": cli_version, "pypi_version": target, "update_available": True, "error": msg}
         if check:
             return _runners.check_runner_venv_update(venv_path, target=target, allow_downgrade=allow_downgrade, run=run, env=env, home=home)
         return _runners.upgrade_runner_venv(venv_path=venv_path, target=target, run=run, env=env, home=home, include_runners=False, allow_downgrade=allow_downgrade)
@@ -432,7 +440,7 @@ def run_self_update(
         target = fetch_pypi_version(validated, opener=opener)
         cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
         cli_avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
-        rv = _maybe_runner_venv(target=target, check=True, skip_runner_venv=skip_runner_venv, allow_downgrade=validated is not None, run=runner, env=env, home=home)
+        rv = _maybe_runner_venv(target=target, check=True, skip_runner_venv=skip_runner_venv, allow_downgrade=validated is not None, run=runner, env=env, home=home, cli_version=current_version)
         rv_failed = isinstance(rv, Mapping) and rv.get("ok") is False
         avail = cli_avail or bool(isinstance(rv, Mapping) and rv.get("update_available"))
         status = "runner_venv_failed" if rv_failed else ("unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if avail else "up_to_date"))
@@ -442,7 +450,7 @@ def run_self_update(
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
     target = fetch_pypi_version(validated, opener=opener)
     if validated is None and _parse_version(current_version) >= _parse_version(target):
-        rv = _maybe_runner_venv(target=target, check=False, skip_runner_venv=skip_runner_venv, allow_downgrade=False, run=runner, env=env, home=home)
+        rv = _maybe_runner_venv(target=target, check=False, skip_runner_venv=skip_runner_venv, allow_downgrade=False, run=runner, env=env, home=home, cli_version=current_version)
         rv_failed = isinstance(rv, Mapping) and rv.get("ok") is False
         return _build_report(status="runner_venv_failed" if rv_failed else ("updated" if isinstance(rv, Mapping) and rv.get("status") == "updated" else "up_to_date"), ok=not rv_failed, info=info, current_version=current_version, target_version=target, new_version=current_version, check_only=False, verified=not rv_failed, error=str(rv.get("error") or "runner venv upgrade failed") if rv_failed else None, cwd=cwd, runner_venv=rv)
 
