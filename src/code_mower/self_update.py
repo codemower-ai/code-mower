@@ -372,7 +372,7 @@ def _verify_installed_version(
         return None
 
 
-def _maybe_runner_venv(*, target: str, check: bool, skip_runner_venv: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None) -> dict[str, Any] | None:
+def _maybe_runner_venv(*, target: str, check: bool, skip_runner_venv: bool, allow_downgrade: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None) -> dict[str, Any] | None:
     if skip_runner_venv:
         return {"status": "skipped", "reason": "--skip-runner-venv"}
     from . import runners as _runners
@@ -381,10 +381,10 @@ def _maybe_runner_venv(*, target: str, check: bool, skip_runner_venv: bool, run:
         return None
     if check:
         rv_ver = _runners.probe_venv_version(venv_path, run=run, env=env)
-        avail = rv_ver is None or _parse_version(rv_ver) != _parse_version(target)
+        avail = rv_ver is None or (_parse_version(rv_ver) != _parse_version(target) if allow_downgrade else _parse_version(target) > _parse_version(rv_ver))
         return {"venv_path": str(venv_path), "status": "update_available" if avail else "up_to_date", "current_version": rv_ver, "target_version": target, "update_available": avail}
     try:
-        return _runners.upgrade_runner_venv(venv_path=venv_path, target=target, run=run, env=env, home=home, include_runners=False)
+        return _runners.upgrade_runner_venv(venv_path=venv_path, target=target, run=run, env=env, home=home, include_runners=False, allow_downgrade=allow_downgrade)
     except _runners.RunnerError as exc:
         return {"ok": False, "status": "error", "venv_path": str(venv_path), "error": str(exc)}
 
@@ -435,14 +435,14 @@ def run_self_update(
         cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
         avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
         status = "unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if avail else "up_to_date")
-        rv = _maybe_runner_venv(target=target, check=True, skip_runner_venv=skip_runner_venv, run=runner, env=env, home=home)
+        rv = _maybe_runner_venv(target=target, check=True, skip_runner_venv=skip_runner_venv, allow_downgrade=validated is not None, run=runner, env=env, home=home)
         return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=target if avail else current_version, check_only=True, update_available=avail, cwd=cwd, runner_venv=rv)
 
     if info.method in {"editable", "unmanaged"}:
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
     target = fetch_pypi_version(validated, opener=opener)
     if validated is None and _parse_version(current_version) >= _parse_version(target):
-        rv = _maybe_runner_venv(target=target, check=False, skip_runner_venv=skip_runner_venv, run=runner, env=env, home=home)
+        rv = _maybe_runner_venv(target=target, check=False, skip_runner_venv=skip_runner_venv, allow_downgrade=False, run=runner, env=env, home=home)
         rv_failed = isinstance(rv, Mapping) and rv.get("ok") is False
         return _build_report(status="runner_venv_failed" if rv_failed else ("updated" if isinstance(rv, Mapping) and rv.get("status") == "updated" else "up_to_date"), ok=not rv_failed, info=info, current_version=current_version, target_version=target, new_version=current_version, check_only=False, verified=not rv_failed, error=str(rv.get("error") or "runner venv upgrade failed") if rv_failed else None, cwd=cwd, runner_venv=rv)
 
@@ -466,7 +466,7 @@ def run_self_update(
     if verified is None or _parse_version(verified) != _parse_version(target):
         msg = f"installer succeeded, but post-install version verification failed (expected {target})" if verified is None else f"installer succeeded, but post-install verification {'still reported old version ' if _parse_version(verified) == _parse_version(current_version) else 'reported '}{verified} instead of target {target}"
         return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=False, error=msg, cwd=cwd)
-    rv = _maybe_runner_venv(target=target, check=False, skip_runner_venv=skip_runner_venv, run=runner, env=env, home=home)
+    rv = _maybe_runner_venv(target=target, check=False, skip_runner_venv=skip_runner_venv, allow_downgrade=validated is not None, run=runner, env=env, home=home)
     rv_failed = isinstance(rv, Mapping) and rv.get("ok") is False
     status = "runner_venv_failed" if rv_failed else ("updated" if (_parse_version(verified) != _parse_version(current_version) or (isinstance(rv, Mapping) and rv.get("status") == "updated")) else "up_to_date")
     return _build_report(status=status, ok=not rv_failed, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=not rv_failed, error=str(rv.get("error") or "runner venv upgrade failed") if rv_failed else None, cwd=cwd, runner_venv=rv)
