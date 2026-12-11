@@ -320,6 +320,8 @@ def check_github_setup(
                     config=config,
                     http_timeout=http_timeout,
                     promoted=pilot_mode == "promoted",
+                    github_app_secrets_present=bool(app_secrets.get("configured")),
+                    repo_root=target_repo_root,
                 )
             )
 

@@ -15,6 +15,7 @@ from code_mower.doctor_checks.github_branch import (
     check_branch_protection,
 )
 from code_mower.doctor_checks.github_human_token import (
+    check_gate_automerge_token,
     check_human_automation_token,
     probe_github_app_secrets,
 )
@@ -105,13 +106,30 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             wf_dir = Path(tmp) / ".github" / "workflows"
             wf_dir.mkdir(parents=True)
             (wf_dir / "code-mower-gate.yml").write_text(
-                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: echo ok\n",
+                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
                 encoding="utf-8",
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json") as api_mock:
                 app_ok = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
             api_mock.assert_not_called()
             self.assertEqual((app_ok.status, app_ok.detail["owner_action"], app_ok.detail["auth_mode"], app_ok.detail["workflows_inspected"]), ("pass", False, "github_app", True))
+            # Promoted gate_automerge_token accepts confirmed App-backed GH_TOKEN fallback with capability caveat.
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[(None, {"returncode": 1}), (None, {"returncode": 1})]):
+                automerge_app = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual((automerge_app.status, automerge_app.detail["credential_source"], automerge_app.detail["capability_verified"]), ("pass", "github_app_fallback", False))
+            self.assertIn("Contents:write", automerge_app.detail["verification_note"])
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[(None, {"returncode": 1}), (None, {"returncode": 1})]):
+                automerge_no_wf = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=None)
+            self.assertEqual(automerge_no_wf.status, "fail")
+            # Custom automerge step without GH_TOKEN/App fallback retains PAT check.
+            (wf_dir / "custom-automerge.yml").write_text(
+                "jobs:\n  merge:\n    steps:\n      - id: app-token\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      - env:\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: echo merge-only-with-pat\n",
+                encoding="utf-8",
+            )
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
+                custom_pat = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual(custom_pat.detail["dispatch_token_workflows"], [".github/workflows/custom-automerge.yml"])
+            (wf_dir / "custom-automerge.yml").unlink()
             # Multi-job workflow: job 1 mints App token, job 2 requires lowercase secrets.dispatch_token exclusively.
             (wf_dir / "multi-job.yml").write_text(
                 "jobs:\n  app:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n        run: echo covered\n  dispatch:\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets.dispatch_token || '' }}\n        run: echo dispatch\n",
@@ -143,9 +161,14 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1, variable_values={"CLAUDE_AUDIT_BOT_AUTHORS": "@Bob", "CODEX_BOT_AUTHORS": "github-actions[bot]"},
         )
         self.assertEqual((org_fail.status, org_fail.detail["conflicting_variables"]), ("fail", ["CLAUDE_AUDIT_BOT_AUTHORS"]))
-        org_pass = check_trusted_bot_authors_human_owner(
+        org_unknown = check_trusted_bot_authors_human_owner(
             gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}},
             config={"owner_surface": {"owner_login": "TODO_OWNER_LOGIN"}}, http_timeout=1, variable_values={"CODEX_BOT_AUTHORS": "acme-org, github-actions[bot]", "CLAUDE_AUDIT_BOT_AUTHORS": "github-actions[bot]"},
+        )
+        self.assertEqual((org_unknown.status, org_unknown.detail["reason"]), ("skip", "human_owner_unknown"))
+        org_pass = check_trusted_bot_authors_human_owner(
+            gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}},
+            config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1, variable_values={"CODEX_BOT_AUTHORS": "acme-org, github-actions[bot]", "CLAUDE_AUDIT_BOT_AUTHORS": "github-actions[bot]"},
         )
         self.assertEqual(org_pass.status, "pass")
 

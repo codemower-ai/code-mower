@@ -60,7 +60,40 @@ def _step_app_token_id(step: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _secret_expr_covered_by_app(key: str, text: str, *, secret_name: str, app_step_ids: frozenset[str]) -> bool:
+def _step_binds_app_token_env(step: Mapping[str, Any], *, app_step_ids: frozenset[str]) -> bool:
+    env_block = step.get("env")
+    if not isinstance(env_block, Mapping) or not app_step_ids:
+        return False
+    step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
+    tok_re = re.compile(rf"\bsteps\.(?:{step_alt})\.outputs\.token\b", flags=re.IGNORECASE)
+    return any(
+        isinstance(val, str) and str(k).casefold() in {"gh_token", "auto_merge_token"} and tok_re.search(val)
+        for k, val in env_block.items()
+    )
+
+
+def _step_has_automerge_gh_token_fallback(step: Mapping[str, Any], *, app_step_ids: frozenset[str]) -> bool:
+    if not _step_binds_app_token_env(step, app_step_ids=app_step_ids):
+        return False
+    run_text = str(step.get("run") or "")
+    return bool(
+        re.search(r"CODE_MOWER_GATE_AUTOMERGE_TOKEN\s*:-\s*\$\{?\s*GH_TOKEN\b", run_text, flags=re.IGNORECASE)
+        or re.search(
+            r"""os\.environ\.get\(\s*['"]CODE_MOWER_GATE_AUTOMERGE_TOKEN['"]\s*\)\s*or\s*os\.environ\.get\(\s*['"]GH_TOKEN['"]\s*\)""",
+            run_text,
+            flags=re.IGNORECASE,
+        )
+    )
+
+
+def _secret_expr_covered_by_app(
+    key: str,
+    text: str,
+    *,
+    secret_name: str,
+    app_step_ids: frozenset[str],
+    step_automerge_fallback: bool = False,
+) -> bool:
     if not app_step_ids:
         return False
     sec = rf"secrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])"
@@ -76,8 +109,22 @@ def _secret_expr_covered_by_app(key: str, text: str, *, secret_name: str, app_st
             return False
         exprs.append(remainder)
     return bool(exprs) and all(
-        app_fallback_re.search(expr) or (key.casefold() == "code_mower_gate_automerge_token" and automerge_re.search(expr))
+        app_fallback_re.search(expr)
+        or (step_automerge_fallback and key.casefold() == "code_mower_gate_automerge_token" and automerge_re.search(expr))
         for expr in exprs
+    )
+
+
+def _reusable_gate_job_uses_app(job: Mapping[str, Any]) -> bool:
+    if "code-mower-gate-reusable.yml" not in str(job.get("uses") or ""):
+        return False
+    with_cfg = job.get("with") if isinstance(job.get("with"), Mapping) else {}
+    sec_cfg = job.get("secrets") if isinstance(job.get("secrets"), Mapping) else {}
+    sec_text = "\n".join(text for _k, text in _iter_strings(sec_cfg)).casefold()
+    return (
+        with_cfg.get("use_github_app_token") is not False
+        and GITHUB_APP_ID_SECRET.casefold() in sec_text
+        and GITHUB_APP_PRIVATE_KEY_SECRET.casefold() in sec_text
     )
 
 
@@ -97,19 +144,59 @@ def _workflow_requires_dispatch_token(text: str, *, secret_name: str) -> bool:
     for job in doc["jobs"].values():
         if not isinstance(job, Mapping):
             continue
+        if _reusable_gate_job_uses_app(job):
+            continue
         if any(secret_re.search(val) for _k, val in _iter_strings({k: v for k, v in job.items() if k != "steps"})):
             return True
         app_ids: set[str] = set()
         for step in job.get("steps") or []:
             if not isinstance(step, Mapping):
                 continue
+            frozen_ids = frozenset(app_ids)
+            step_automerge_fallback = _step_has_automerge_gh_token_fallback(step, app_step_ids=frozen_ids)
             if any(
-                secret_re.search(val) and not _secret_expr_covered_by_app(key, val, secret_name=secret_name, app_step_ids=frozenset(app_ids))
+                secret_re.search(val)
+                and not _secret_expr_covered_by_app(
+                    key, val, secret_name=secret_name, app_step_ids=frozen_ids, step_automerge_fallback=step_automerge_fallback
+                )
                 for key, val in _iter_strings(step)
             ):
                 return True
             if (minted_id := _step_app_token_id(step)):
                 app_ids.add(minted_id)
+    return False
+
+
+def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
+    """Return true when a local gate workflow confirms App-backed GH_TOKEN fallback for auto-merge."""
+
+    if repo_root is None:
+        return False
+    workflows_dir = repo_root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return False
+    for path in sorted(workflows_dir.iterdir()):
+        if path.suffix not in {".yml", ".yaml"} or not path.is_file():
+            continue
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(doc, Mapping) or not isinstance(doc.get("jobs"), Mapping):
+            continue
+        for job in doc["jobs"].values():
+            if not isinstance(job, Mapping):
+                continue
+            if _reusable_gate_job_uses_app(job):
+                return True
+            app_ids: set[str] = set()
+            for step in job.get("steps") or []:
+                if not isinstance(step, Mapping):
+                    continue
+                if _step_has_automerge_gh_token_fallback(step, app_step_ids=frozenset(app_ids)):
+                    return True
+                if (minted_id := _step_app_token_id(step)):
+                    app_ids.add(minted_id)
     return False
 
 
@@ -450,6 +537,8 @@ def check_gate_automerge_token(
     config: Mapping[str, Any],
     http_timeout: int,
     promoted: bool = False,
+    github_app_secrets_present: bool = False,
+    repo_root: Path | None = None,
 ) -> DoctorCheck:
     token = gate_automerge_token_config(config)
     secret_name = token["secret"]
@@ -505,6 +594,27 @@ def check_gate_automerge_token(
             },
         )
 
+    if github_app_secrets_present and gate_workflow_has_app_automerge_fallback(repo_root):
+        return DoctorCheck(
+            name="github.gate_automerge_token",
+            status=STATUS_PASS,
+            message=f"{slug} can use GitHub App credentials ({GITHUB_APP_ID_SECRET} + {GITHUB_APP_PRIVATE_KEY_SECRET}) via GH_TOKEN auto-merge fallback",
+            detail={
+                **detail,
+                "credential_source": "github_app_fallback",
+                "github_app_secrets_present": True,
+                "dedicated_secret_check": secret_detail,
+                "fallback_secret_check": fallback_detail,
+                "capability_verified": False,
+                "verification_note": (
+                    "Secret presence alone cannot verify Contents:write / Pull requests:write "
+                    "on the GitHub App installation; GitHub verifies merge capability when the "
+                    "green gate calls enablePullRequestAutoMerge."
+                ),
+                "recommendation": f"Confirm the GitHub App installation grants merge permissions or configure a dedicated {secret_name} secret for promoted pilots.",
+            },
+        )
+
     status = STATUS_FAIL if promoted else STATUS_WARN
     return DoctorCheck(
         name="github.gate_automerge_token",
@@ -533,6 +643,7 @@ __all__ = (
     "check_gate_automerge_token",
     "check_human_automation_token",
     "gate_automerge_token_config",
+    "gate_workflow_has_app_automerge_fallback",
     "human_automation_token_config",
     "human_automation_token_required",
     "probe_github_app_secrets",

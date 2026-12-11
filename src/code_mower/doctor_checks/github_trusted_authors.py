@@ -67,6 +67,13 @@ def check_trusted_bot_authors_human_owner(
     if not checked:
         return DoctorCheck(name="github.trusted_authors.human_owner", status=STATUS_SKIP, message=f"{slug} bot author variables were not present to inspect for human owner logins", detail={"repo": slug, "checked_variables": [], "value_hidden": True})
     owners = extract_human_owner_logins(config=config, repo_payload=repo_payload, owner_login_var_value=values.get(OWNER_LOGIN_VARIABLE, ""))
+    if not owners:
+        return DoctorCheck(
+            name="github.trusted_authors.human_owner",
+            status=STATUS_SKIP,
+            message=f"{slug} human owner login could not be established; configure owner_surface.owner_login or CODE_MOWER_OWNER_LOGIN to verify bot author variables",
+            detail={"repo": slug, "checked_variables": checked, "reason": "human_owner_unknown", "value_hidden": True},
+        )
     conflicts = find_human_owner_in_bot_authors(values, owners)
     if conflicts:
         joined = ", ".join(conflicts)
