@@ -273,13 +273,28 @@ def _extract_local_run_attempt(payload: Mapping[str, Any]) -> int | None:
     return next(iter(attempts)) if len(attempts) == 1 else None
 
 
+def _norm_ts(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    parsed = mcp_server._parse_utc_timestamp(raw)
+    return parsed[1] if parsed is not None else raw.strip()
+
+
+def _comment_sort_key(index: int, comment: Any) -> tuple[str, str, int, int]:
+    if not isinstance(comment, Mapping):
+        return ("", "", 0, index)
+    created, updated = _norm_ts(comment.get("created_at")), _norm_ts(comment.get("updated_at"))
+    return (updated or created, created, _parse_positive_id(comment.get("id")) or 0, index)
+
+
 def extract_findings_from_pr_comments(
     comments: Sequence[Mapping[str, Any]], *, pr: int, target_sha: str, target_lanes: Sequence[str], env: Mapping[str, str] | None = None, epochs_out: dict[str, int] | None = None, run_ids_out: dict[str, int] | None = None, run_attempts_out: dict[str, int] | None = None
 ) -> dict[str, dict[str, Any]]:
     wanted, by_lane = set(target_lanes), {}
     trusted_by_lane = {lane: _trusted_lane_authors(lane, env) for lane in wanted}
     any_trusted_marker_author = frozenset().union(*trusted_by_lane.values())
-    for comment in reversed(list(comments)):
+    ordered_comments = [c for _, c in sorted(enumerate(comments), key=lambda pair: _comment_sort_key(pair[0], pair[1]), reverse=True)]
+    for comment in ordered_comments:
         if len(by_lane) == len(wanted):
             break
         body = comment.get("body") if isinstance(comment, Mapping) else None

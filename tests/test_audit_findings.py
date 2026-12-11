@@ -107,6 +107,12 @@ class AuditFindingsTests(unittest.TestCase):
         data_ov = json.loads(out_ov)
         self.assertEqual((rc_ov, data_ov["lanes"][0]["verdict"], [f["finding_id"] for f in data_ov["findings"]]), (0, "BLOCKED", ["F1"]))
 
+        # Older-created comment edited later (newer updated_at) wins over newer-created comment finalized earlier.
+        edited_later = {**_pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="PASS", findings=[], created_at=1_796_947_201), "id": 10, "created_at": "2026-12-11T00:00:01Z", "updated_at": "2026-12-11T00:05:00Z"}
+        created_later = {**_pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=[f1], created_at=1_796_947_320), "id": 20, "created_at": "2026-12-11T00:02:00Z", "updated_at": "2026-12-11T00:02:00Z"}
+        rc_ed, out_ed, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--json"], gh_api=lambda _a: [edited_later, created_later])
+        self.assertEqual((rc_ed, json.loads(out_ed)["lanes"][0]["verdict"]), (0, "PASS"))
+
     def test_local_verdicts_fallback_missing_lane_and_preserve_newer_published(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
