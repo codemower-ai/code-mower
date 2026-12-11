@@ -144,28 +144,27 @@ def check_trusted_bot_authors_human_owner(
     conflicts = find_human_owner_in_bot_authors(values, owners) if checked else []
     if conflicts:
         joined = ", ".join(conflicts)
-        if _author_exclusion_disabled(config, variable_values):
-            return DoctorCheck(
-                name="github.trusted_authors.human_owner",
-                status=STATUS_WARN,
-                message=f"{slug} lists a human repository owner login in {joined} (author exclusion is currently disabled via merge_authority_excludes_author: false)",
-                detail={
-                    "repo": slug,
-                    "checked_variables": checked,
-                    "conflicting_variables": conflicts,
-                    "human_owner_in_bot_authors": True,
-                    "author_exclusion_enabled": False,
-                    "owner_action": False,
-                    "value_hidden": True,
-                },
-                remediation=f"Author exclusion is currently disabled so human-opened PRs are not blocked as self-audits right now, but removing the human owner login from {joined} and using `github-actions[bot]` or dedicated bot accounts via `local-audit-publication.yml` is still recommended.",
-            )
+        exclusion_disabled = _author_exclusion_disabled(config, variable_values)
+        floor_note = (
+            " (even with merge_authority_excludes_author: false, mandatory reviewer-floor exclusion still blocks self-audits for reviewer lane accounts)"
+            if exclusion_disabled
+            else ""
+        )
         return DoctorCheck(
             name="github.trusted_authors.human_owner",
             status=STATUS_FAIL,
-            message=f"{slug} lists a human repository owner login in {joined}; v1.8+ author exclusion will treat human-opened PRs as self-audits",
-            detail={"repo": slug, "checked_variables": checked, "conflicting_variables": conflicts, "human_owner_in_bot_authors": True, "author_exclusion_enabled": True, "value_hidden": True},
-            remediation=f"Remove the human owner login from {joined}: v1.8+ author exclusion treats every PR opened by that human as a self-audit and silently skips applying terminal audit labels. Use `github-actions[bot]` or dedicated bot accounts via `local-audit-publication.yml`.",
+            message=f"{slug} lists a human repository owner login in {joined}; v1.8+ author exclusion will treat human-opened PRs as self-audits{floor_note}",
+            detail={
+                "repo": slug,
+                "checked_variables": checked,
+                "conflicting_variables": conflicts,
+                "human_owner_in_bot_authors": True,
+                "author_exclusion_enabled": not exclusion_disabled,
+                "reviewer_floor_enforced": True,
+                "owner_action": True,
+                "value_hidden": True,
+            },
+            remediation=f"Remove the human owner login from {joined}: v1.8+ author exclusion (including the mandatory reviewer floor enforced regardless of `merge_authority_excludes_author`) treats every PR opened by that human as a self-audit and silently skips applying terminal audit labels. Use `github-actions[bot]` or dedicated bot accounts via `local-audit-publication.yml`.",
         )
     if unreadable:
         return DoctorCheck(

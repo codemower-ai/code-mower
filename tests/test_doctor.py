@@ -223,11 +223,12 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual((user_fail.status, user_fail.detail["conflicting_variables"]), ("fail", ["CODEX_BOT_AUTHORS"]))
         self.assertIn("local-audit-publication.yml", str(user_fail.remediation))
         self.assertNotIn("Alice", str(user_fail.as_dict()))
-        disabled_warn = check_trusted_bot_authors_human_owner(
+        disabled_fail = check_trusted_bot_authors_human_owner(
             gh_path="/usr/bin/gh", slug="alice/repo", repo_payload={"owner": {"login": "alice", "type": "User"}},
             config={"merge_authority_excludes_author": False}, http_timeout=1, variable_values={"CODEX_BOT_AUTHORS": "Alice, github-actions[bot]", "CLAUDE_AUDIT_BOT_AUTHORS": "github-actions[bot]"},
         )
-        self.assertEqual((disabled_warn.status, disabled_warn.detail["owner_action"], disabled_warn.detail["author_exclusion_enabled"]), ("warn", False, False))
+        self.assertEqual((disabled_fail.status, disabled_fail.detail["owner_action"], disabled_fail.detail["author_exclusion_enabled"], disabled_fail.detail["reviewer_floor_enforced"]), ("fail", True, False, True))
+        self.assertIn("reviewer-floor", disabled_fail.message)
         org_fail = check_trusted_bot_authors_human_owner(
             gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}},
             config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1, variable_values={"CLAUDE_AUDIT_BOT_AUTHORS": "Bob", "CODEX_BOT_AUTHORS": "github-actions[bot]"},
