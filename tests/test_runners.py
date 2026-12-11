@@ -195,6 +195,8 @@ class RunnersTests(unittest.TestCase):
                 mixed_st = runners.run_runners_status(home=generic_home, current_version="1.8.0", env={"HOME": str(generic_home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
                 mixed_by_name = {r["name"]: r for r in mixed_st["runners"]}
                 self.assertEqual((mixed_st["healthy"], mixed_st["runner_count"], mixed_by_name["r-healthy"]["code_mower_runner"], mixed_by_name["generic-ci"]["code_mower_runner"], mixed_st["issues"]), (True, 2, True, False, []))
+                # Case-insensitive audit runner label (`Code-Mower-Audit`) is recognized during discovery
+                self.assertTrue(runners._is_code_mower_runner({"directory": str(generic_runner), "labels": ["self-hosted", "Code-Mower-Audit"]}, home=generic_home))
 
     def test_upgrade_and_add_flows_token_isolation_and_cli_dispatch(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -278,9 +280,11 @@ class RunnersTests(unittest.TestCase):
                 custom_mac_plan = runners.run_runners_add(repo="owner/demo", name="mac-custom", labels="self-hosted,macOS,custom-audit", runners_dir=amp_dir, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             amp_abs = str((amp_dir / "mac-amp").resolve())
             self.assertTrue("PlistBuddy -c 'Print :WorkingDirectory'" in amp_plan["manual_follow_up"][1] and f"'{amp_abs}'" in amp_plan["manual_follow_up"][1] and "<string>" not in amp_plan["manual_follow_up"][1] and "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in amp_plan["manual_follow_up"][4])
-            # Custom macOS labels lacking `code-mower-audit` use repo config instead of `--packaged-starter`
+            # Custom macOS labels lacking `code-mower-audit` use repo config instead of `--packaged-starter`; `--labels custom-audit` automatically prepends `self-hosted`
             cm_mfu = custom_mac_plan["manual_follow_up"]
             self.assertEqual(("owner_surface.local_audit_runner_labels" in cm_mfu[3], "doctor --runner --config /path/to/code-mower.yml" in cm_mfu[4] and "--packaged-starter" not in cm_mfu[4]), (True, True))
+            bare_lbl_plan = runners.run_runners_add(repo="owner/demo", name="bare-lbl", labels="custom-audit", runners_dir=amp_dir, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
+            self.assertEqual((bare_lbl_plan["labels"], any('["self-hosted", "custom-audit"]' in s for s in bare_lbl_plan["manual_follow_up"])), (["self-hosted", "custom-audit"], True))
             with mock.patch.object(runners.sys, "platform", "linux"), mock.patch.object(runners.platform, "machine", return_value="x86_64"):
                 lin_plan = runners.run_runners_add(repo="owner/demo", name="lin-demo", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             lin_mfu = lin_plan["manual_follow_up"]

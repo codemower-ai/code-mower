@@ -223,7 +223,7 @@ def _current_username() -> str:
 def _is_code_mower_runner(runner: Mapping[str, Any], *, home: Path | None, runners_dir: Path | None = None) -> bool:
     if runner.get("python_path") or runner.get("invalid_code_mower_python") or runner.get("venv_path") or runner.get("venv_paths"):
         return True
-    if "code-mower-audit" in (runner.get("labels") or ()):
+    if any(isinstance(lbl, str) and lbl.lower() == "code-mower-audit" for lbl in (runner.get("labels") or ())):
         return True
     if r_dir := runner.get("directory"):
         r_real = Path(os.path.realpath(str(r_dir)))
@@ -704,6 +704,8 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
         payload = _run_ssh_json(validated_host, remote_argv, run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path, "--enabled-var": valid_enabled_var if valid_enabled_var != DEFAULT_ENABLED_VAR else None}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
         return _annotate_remote_add_report(payload, validated_host)
     valid_labels = explicit_labels if explicit_labels is not None else validate_labels(default_runner_labels())
+    if not any(lbl.lower() == "self-hosted" for lbl in valid_labels):
+        valid_labels = ["self-hosted", *valid_labels]
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     root_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home else Path(DEFAULT_RUNNERS_DIR))
     runner_dir = root_dir / valid_name
