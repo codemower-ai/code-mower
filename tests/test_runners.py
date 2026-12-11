@@ -58,6 +58,15 @@ class RunnersTests(unittest.TestCase):
         remote_err = runners.run_runners_add(repo="owner/demo", name="mac-demo", host="ops@mac-mini.local", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "add", "ok": False, "status": "error", "error": "RUNNER_BINARIES_MISSING: config.sh missing"}), ""))
         self.assertEqual((remote_err["ok"], remote_err["status"], remote_err["host"], "RUNNER_BINARIES_MISSING" in remote_err["error"]), (False, "error", "ops@mac-mini.local", True))
         self.assertIn("RUNNER_BINARIES_MISSING", runners.render_runners_text(remote_err))
+        # Remote `runners add --host mac-studio --dry-run` explicitly identifies the remote host on follow-up commands
+        with TemporaryDirectory() as rem_tmp:
+            local_plan = runners.run_runners_add(repo="owner/demo", name="mac-demo", dry_run=True, home=Path(rem_tmp), env={"HOME": rem_tmp})
+        remote_add = runners.run_runners_add(repo="owner/demo", name="mac-demo", host="mac-studio", dry_run=True, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps(local_plan), ""))
+        self.assertEqual(remote_add["host"], "mac-studio")
+        self.assertTrue(all(s.startswith("On mac-studio: ") for s in remote_add["manual_follow_up"][:4]))
+        self.assertTrue(remote_add["manual_follow_up"][4].startswith("Local (or any host with gh auth): gh variable set "))
+        rem_text = runners.render_runners_text(remote_add)
+        self.assertTrue("Next manual steps (remote host: mac-studio):" in rem_text and "On mac-studio: cd " in rem_text)
 
     def test_status_discovers_launchd_systemd_dirs_drift_and_redacts_secrets(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -72,14 +81,14 @@ class RunnersTests(unittest.TestCase):
             # Corrupted/partial XML LaunchAgent plist must be ignored without crashing status or self-update discovery
             (home / "Library/LaunchAgents/actions.runner.corrupted.plist").write_text("<plist><dict><key>Broken", encoding="utf-8")
             (home / ".config/systemd/user/actions.runner.owner-beta.service").write_text(f"[Service]\nWorkingDirectory={r2}\n", encoding="utf-8")
-            # System-level /etc/systemd/system unit is also discovered alongside user systemd units
-            r3 = home / "opt-runners/repo-gamma"
+            # System-level /etc/systemd/system unit (including quoted WorkingDirectory with spaces and optional '-' prefix) is also discovered alongside user systemd units
+            r3 = home / "opt runners/repo gamma"
             r3.mkdir(parents=True)
             (r3 / ".runner").write_text(json.dumps({"agentName": "gamma-runner", "gitHubUrl": "https://github.com/owner/repo-gamma"}), encoding="utf-8")
             (r3 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/bash\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\n", encoding="utf-8")
             sys_sd = Path(self._tmp_sys.name) / "etc-systemd"
             sys_sd.mkdir(parents=True)
-            (sys_sd / "actions.runner.owner-gamma.service").write_text(f"[Service]\nWorkingDirectory={r3}\n", encoding="utf-8")
+            (sys_sd / "actions.runner.owner-gamma.service").write_text(f'[Service]\nWorkingDirectory=-"{r3}"\n', encoding="utf-8")
             calls: list[tuple[list[str], bool]] = []
             rep = runners.run_runners_status(home=home, current_version="1.8.0", env={"HOME": str(home)}, run=lambda argv, shell=True, **_kw: (calls.append((list(argv), shell)), subprocess.CompletedProcess(argv, 0, "code-mower 1.7.0\n", ""))[1])
             by_name = {r["name"]: r for r in rep["runners"]}
@@ -234,6 +243,10 @@ class RunnersTests(unittest.TestCase):
             (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v2 / 'bin/python'}\n", encoding="utf-8")
             with self.assertRaisesRegex(runners.RunnerError, "conflicting runner venv"):
                 runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
+            # Out-of-override venv drift: --venv-path selects up-to-date custom_v2 (1.9.0) while r1 uses outdated custom_v1 (1.7.0)
+            drift_rep = runners.run_runners_status(home=home, venv_path=custom_v2, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.7.0\n" if str(custom_v1) in argv[0] else "code-mower 1.9.0\n", ""))
+            r1_drift = next(r for r in drift_rep["runners"] if r["name"] == "r1")
+            self.assertEqual((drift_rep["healthy"], drift_rep["version_drift"], r1_drift.get("uses_different_venv"), r1_drift.get("venv_version"), any("r1" in i and "1.7.0" in i for i in drift_rep["issues"])), (False, True, True, "1.7.0", True))
             # Documented legacy ~/.local/share/code-mower/audit-venv fallback when audit-runner-venv is absent
             leg_home = home / "legacy-home"
             leg_venv = _make_venv(leg_home, ".local/share/code-mower/audit-venv")

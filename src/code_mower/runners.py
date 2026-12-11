@@ -251,6 +251,22 @@ def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", se
     return {"name": r_name or runner_dir.name, "directory": str(runner_dir), "repo": repo, "labels": labels, "service_type": service_type, "service_name": service_name, "session_create": session_create, "configured": configured, "venv_path": venv_paths[0] if venv_paths else None, "venv_paths": venv_paths, "python_path": py_val, "invalid_code_mower_python": invalid_py_err, "missing_required_env": [k for k in _REQUIRED_ENV_KEYS if k not in present]}
 
 
+def _parse_systemd_working_dir(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("-"):
+        text = text[1:].lstrip()
+    if not text:
+        return ""
+    if text[0] in {"'", '"'}:
+        try:
+            parts = shlex.split(text)
+            if len(parts) == 1:
+                text = parts[0]
+        except ValueError:
+            text = text.strip("\"'")
+    return text[1:].lstrip() if text.startswith("-/") else text
+
+
 def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, systemd_dir: Path | None = None, system_systemd_dir: Path | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     by_dir, sc_plists = {}, []
     if (scan_dir := runners_dir if runners_dir is not None else (home / DEFAULT_RUNNERS_DIR if home else None)) is not None:
@@ -304,8 +320,9 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
             raise RunnerError(f"cannot inspect systemd directory {sd_dir}: {exc}") from exc
         for unit in units:
             with suppress(OSError, UnicodeDecodeError, RunnerError):
-                if _lstat(unit, "reg") and (wd := next((ln.split("=", 1)[1].strip() for ln in unit.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("WorkingDirectory=")), "")):
-                    _merge(wd, "systemd", unit.name)
+                if _lstat(unit, "reg") and (raw_wd := next((ln.split("=", 1)[1].strip() for ln in unit.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("WorkingDirectory=")), "")):
+                    if wd := _parse_systemd_working_dir(raw_wd):
+                        _merge(wd, "systemd", unit.name)
     return sorted(by_dir.values(), key=lambda r: (r["name"], r["directory"])), sc_plists
 
 
@@ -381,13 +398,37 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
     venv_ok, _, venv_err = _validate_venv_dir(resolved_venv)
     venv_version = probe_venv_version(resolved_venv, run=runner, env=env_map) if venv_ok else None
     drift = bool(venv_version and _parse_version(venv_version) != _parse_version(current_version))
+    resolved_real = os.path.realpath(str(resolved_venv))
+    probe_cache: dict[str, tuple[bool, str | None, str | None]] = {resolved_real: (venv_ok, venv_version, venv_err)}
+    other_venv_issues: list[str] = []
+    for r in runners:
+        r_venv_str = r.get("venv_path")
+        if not r_venv_str:
+            continue
+        r_real = os.path.realpath(r_venv_str)
+        if r_real not in probe_cache:
+            r_ok, _, r_err = _validate_venv_dir(Path(r_venv_str))
+            r_ver = probe_venv_version(Path(r_venv_str), run=runner, env=env_map) if r_ok else None
+            probe_cache[r_real] = (r_ok, r_ver, r_err)
+        r_ok, r_ver, r_err = probe_cache[r_real]
+        r["venv_version"] = r_ver
+        if r_real != resolved_real:
+            r["uses_different_venv"] = True
+            if not r_ok:
+                other_venv_issues.append(f"runner {r['name']} venv ({r_venv_str}) is invalid: {r_err or 'missing'}")
+            elif r_ver is None:
+                other_venv_issues.append(f"runner {r['name']} venv ({r_venv_str}) does not have code-mower installed")
+            elif _parse_version(r_ver) != _parse_version(current_version):
+                drift = True
+                other_venv_issues.append(f"runner {r['name']} venv ({r_venv_str}) version ({r_ver}) differs from CLI version ({current_version})")
     issues = [
         *([f"SessionCreate=true detected in {len(sc_plists)} LaunchAgent plist(s) (blocks macOS Keychain)"] if sc_plists else []),
         *invalid_py_issues,
         *([f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)}); pass --venv-path explicitly"] if conflicting_venvs else []),
         *(f"runner {r['name']} .env is missing {RUNNER_PYTHON_ENV_KEY}" for r in runners if (r.get("configured") or r.get("service_type") != "directory") and not r.get("python_path")),
         *(f"runner {r['name']} .env is missing required service variables: {', '.join(r['missing_required_env'])}" for r in runners if r.get("missing_required_env")),
-        *([venv_err or f"shared runner venv missing: {resolved_venv}"] if not venv_ok else ([f"code-mower not installed in runner venv: {resolved_venv}"] if venv_version is None else ([f"runner venv version ({venv_version}) differs from CLI version ({current_version})"] if drift else []))),
+        *([venv_err or f"shared runner venv missing: {resolved_venv}"] if not venv_ok else ([f"code-mower not installed in runner venv: {resolved_venv}"] if venv_version is None else ([f"runner venv version ({venv_version}) differs from CLI version ({current_version})"] if _parse_version(venv_version) != _parse_version(current_version) else []))),
+        *other_venv_issues,
     ]
     return {"schema_version": SCHEMA_VERSION, "action": "status", "ok": True, "healthy": not issues, "host": "local", "cli_version": current_version, "venv_path": str(resolved_venv), "venv_exists": venv_ok, "venv_version": venv_version, "version_drift": drift, "runner_count": len(runners), "runners": runners, "session_create_plists": sc_plists, "issues": issues}
 
@@ -438,11 +479,29 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
     return {**base, "ok": True, "status": "updated" if before_version != after_version else "up_to_date", "after_version": after_version}
 
 
+def _annotate_remote_step(step: str, host: str) -> str:
+    if step.startswith((f"On {host}:", "Local (or any host with gh auth):")):
+        return step
+    if step.startswith("gh variable set "):
+        return f"Local (or any host with gh auth): {step}"
+    return f"On {host}: {step}"
+
+
+def _annotate_remote_add_report(payload: dict[str, Any], host: str) -> dict[str, Any]:
+    out = {**payload, "host": host}
+    for key in ("manual_follow_up", "steps", "executed_steps"):
+        if isinstance(vals := out.get(key), list):
+            out[key] = [_annotate_remote_step(s, host) if isinstance(s, str) else s for s in vals]
+    return out
+
+
 def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, replace: bool = False, dry_run: bool = False, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     valid_repo, valid_name, valid_labels = validate_repo(repo), validate_runner_name(name), validate_labels(labels)
     runner = subprocess.run if run is None else run
     if host is not None:
-        return _run_ssh_json(host, ["code-mower", "runners", "add", "--repo", valid_repo, "--name", valid_name, "--labels", ",".join(valid_labels), "--json", *(["--replace"] if replace else []), *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
+        validated_host = validate_host(host)
+        payload = _run_ssh_json(validated_host, ["code-mower", "runners", "add", "--repo", valid_repo, "--name", valid_name, "--labels", ",".join(valid_labels), "--json", *(["--replace"] if replace else []), *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
+        return _annotate_remote_add_report(payload, validated_host)
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     root_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home else Path(DEFAULT_RUNNERS_DIR))
     runner_dir = root_dir / valid_name
@@ -546,7 +605,8 @@ def render_runners_text(report: Mapping[str, Any]) -> str:
         elif report.get("steps"):
             lines.extend(["Planned steps:", *(f"  {i}. {s}" for i, s in enumerate(report["steps"], start=1))])
         if report.get("manual_follow_up"):
-            lines.extend(["Next manual steps:", *(f"  {i}. {s}" for i, s in enumerate(report["manual_follow_up"], start=1))])
+            host_note = f" (remote host: {report['host']})" if report.get("host") and report.get("host") != "local" else ""
+            lines.extend([f"Next manual steps{host_note}:", *(f"  {i}. {s}" for i, s in enumerate(report["manual_follow_up"], start=1))])
     return "\n".join(lines) + "\n"
 
 
