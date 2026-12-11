@@ -142,11 +142,56 @@ def _normalize_trailer_map(raw_trailers: Any) -> dict[str, str]:
     return result
 
 
+def _raw_author_exclusion_env() -> tuple[str, str]:
+    override_name = f"{_lib.AUTHOR_EXCLUSION_ENV}_OVERRIDE"
+    if override_val := (os.environ.get(override_name) or "").strip():
+        return override_name, override_val
+    return _lib.AUTHOR_EXCLUSION_ENV, (os.environ.get(_lib.AUTHOR_EXCLUSION_ENV) or "").strip()
+
+
+def _clean_owner_login(raw: str) -> str:
+    value = raw.strip()
+    return "" if value.lower() == "todo_owner_login" else value
+
+
+def _split_authorities(raw: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _resolve_lineage_authorities(parsed_cfg: Optional[Mapping[str, Any]]) -> tuple[str, ...]:
+    override_decisions = _split_authorities(os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE") or "")
+    base_decisions = _split_authorities(os.environ.get("CODE_MOWER_DECISION_AUTHORITIES") or "")
+    override_owner = _clean_owner_login(os.environ.get("CODE_MOWER_OWNER_LOGIN_OVERRIDE") or "")
+    base_owner = _clean_owner_login(os.environ.get("CODE_MOWER_OWNER_LOGIN") or "")
+
+    if override_decisions:
+        return tuple(dict.fromkeys((*override_decisions, *([override_owner] if override_owner else ()))))
+    if override_owner:
+        if base_decisions:
+            remaining = tuple(
+                item for item in base_decisions if not base_owner or item.lower() != base_owner.lower()
+            )
+            return tuple(dict.fromkeys((override_owner, *remaining)))
+        cfg_decisions = (
+            _lib.code_mower_decisions.decision_authorities_from_config({"decisions": parsed_cfg.get("decisions", {})})
+            if parsed_cfg is not None
+            else ()
+        )
+        return tuple(dict.fromkeys((override_owner, *cfg_decisions)))
+    if base_decisions:
+        return tuple(dict.fromkeys((*base_decisions, *([base_owner] if base_owner else ()))))
+    if base_owner:
+        cfg_decisions = (
+            _lib.code_mower_decisions.decision_authorities_from_config({"decisions": parsed_cfg.get("decisions", {})})
+            if parsed_cfg is not None
+            else ()
+        )
+        return tuple(dict.fromkeys((base_owner, *cfg_decisions)))
+    return _lib.code_mower_decisions.decision_authorities_from_config(parsed_cfg) if parsed_cfg is not None else ()
+
+
 def _env_lineage_authorities() -> tuple[str, ...]:
-    authorities = list(_lib.code_mower_decisions.decision_authorities_from_env())
-    if owner := (os.environ.get("CODE_MOWER_OWNER_LOGIN_OVERRIDE") or os.environ.get("CODE_MOWER_OWNER_LOGIN") or "").strip():
-        authorities.append(owner)
-    return tuple(dict.fromkeys(authorities))
+    return _resolve_lineage_authorities(None)
 
 
 def _parse_author_exclusion_env(raw: str) -> Mapping[str, Any]:
@@ -160,7 +205,7 @@ def _parse_author_exclusion_env(raw: str) -> Mapping[str, Any]:
 def _load_clear_stale_policy(
     config_path: Optional[Path] = None,
 ) -> tuple[Mapping[str, Any], tuple[str, ...], Optional[str]]:
-    raw_env = (os.environ.get(_lib.AUTHOR_EXCLUSION_ENV) or "").strip()
+    env_name, raw_env = _raw_author_exclusion_env()
     parsed_cfg: Optional[Mapping[str, Any]] = None
     config_error: Optional[str] = None
     candidate = config_path or Path("code-mower.yml")
@@ -186,7 +231,7 @@ def _load_clear_stale_policy(
             exclusion_cfg: Mapping[str, Any] = _parse_author_exclusion_env(raw_env)
         except (_lib.lineage_core.ContractError, TypeError, ValueError) as exc:
             exclusion_cfg = {"enabled": False}
-            policy_error = f"invalid {_lib.AUTHOR_EXCLUSION_ENV}: {exc}"
+            policy_error = f"invalid {env_name}: {exc}"
     elif config_error is not None:
         exclusion_cfg = {"enabled": False}
         policy_error = config_error
@@ -200,12 +245,12 @@ def _load_clear_stale_policy(
         exclusion_cfg = {"enabled": False}
 
     try:
-        cfg_auth = _lib.code_mower_decisions.decision_authorities_from_config(parsed_cfg) if parsed_cfg is not None else ()
+        authorities = _resolve_lineage_authorities(parsed_cfg)
     except (TypeError, ValueError) as exc:
-        cfg_auth = ()
+        authorities = ()
         if policy_error is None:
             policy_error = f"invalid decision authorities in {candidate}: {exc}"
-    return exclusion_cfg, tuple(dict.fromkeys((*_env_lineage_authorities(), *cfg_auth))), policy_error
+    return exclusion_cfg, authorities, policy_error
 
 
 def _identity_from_exclusion_config(cfg: Mapping[str, Any], *, include_branch_prefixes: bool) -> Any:
@@ -255,7 +300,7 @@ def _evaluate_lineage_exclusion(
     try:
         if author_exclusion_config is not None:
             cfg = author_exclusion_config
-        elif raw_env := (os.environ.get(_lib.AUTHOR_EXCLUSION_ENV) or "").strip():
+        elif raw_env := _raw_author_exclusion_env()[1]:
             cfg = _parse_author_exclusion_env(raw_env)
         else:
             cfg = {"enabled": False}

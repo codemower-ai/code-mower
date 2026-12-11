@@ -3738,6 +3738,9 @@ def _render_workflow_template_text(
                 or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
             ),
             local_review_dispatch=bool(entry.get("local_review_dispatch")) and supports_dispatch,
+            author_exclusion_json=str(entry.get("author_exclusion_json") or '{"enabled":false}'),
+            decision_authorities=str(entry.get("decision_authorities") or ""),
+            owner_login=str(entry.get("owner_login") or ""),
         )
     if init_mod._workflow_template_needs_render(src):
         render_entry: Mapping[str, Any] = entry

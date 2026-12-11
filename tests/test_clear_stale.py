@@ -448,8 +448,11 @@ class ClearStaleTests(unittest.TestCase):
             self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: "code-mower-local-review"', text, rel_path)
             self.assertIn('--repository-dispatch-event "${CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT}"', text, rel_path)
             for env_var in ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN", "CODE_MOWER_AUTHOR_EXCLUSION_JSON"):
-                self.assertIn(f"{env_var}: ${{{{ vars.{env_var} || '' }}}}", text, rel_path)
-                self.assertIn(f"{env_var}: ${{{{ vars.{env_var} || '' }}}}", rendered_local, env_var)
+                self.assertIn(f"{env_var}: ", text, rel_path)
+                self.assertIn(f"{env_var}_OVERRIDE: ${{{{ vars.{env_var} || '' }}}}", text, rel_path)
+                self.assertIn(f"{env_var}: ", rendered_local, env_var)
+                self.assertIn(f"{env_var}_OVERRIDE: ${{{{ vars.{env_var} || '' }}}}", rendered_local, env_var)
+            self.assertIn('\\"enabled\\":true', text, rel_path)
 
         # Per-(PR, head_sha, lane) local audits must not cancel an in-flight audit of the same head
         # when multiple independent clear-stale lanes dispatch concurrently on the same push.
@@ -833,6 +836,108 @@ class ClearStaleTests(unittest.TestCase):
         self.assertEqual((rc_cap, payload_cap["lineage_history_incomplete"], payload_cap["dispatch_requested"]), (0, True, False))
         self.assertEqual(applied, ["needs-codex-audit"])
         dispatch_mock.assert_not_called()
+
+    def test_authority_override_precedence_and_generated_workflow_policy_defaults(self) -> None:
+        import json
+        import os
+        from pathlib import Path
+        import tempfile
+        from unittest import mock
+        from code_mower import clear_stale, config as cm_config, init as cm_init
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "code-mower.yml"
+            cfg_path.write_text(
+                "owner_surface:\n  owner_login: yaml-owner\n"
+                "decisions:\n  authorities: [yaml-auth]\n"
+                "merge_authority_excludes_author: true\n"
+                "builder_identity:\n  trailers:\n    CODE_MOWER_BUILDER:codex: codex\n",
+                encoding="utf-8",
+            )
+            base_clear = {
+                "CODE_MOWER_DECISION_AUTHORITIES": "",
+                "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "",
+                "CODE_MOWER_OWNER_LOGIN": "",
+                "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "",
+                "CODE_MOWER_AUTHOR_EXCLUSION_JSON": "",
+                "CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE": "",
+            }
+            # No env overrides -> falls back to code-mower.yml.
+            with mock.patch.dict(os.environ, base_clear, clear=False):
+                exc_cfg, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
+            self.assertIsNone(err)
+            self.assertTrue(exc_cfg["enabled"])
+            self.assertEqual(auths, ("yaml-owner", "yaml-auth"))
+
+            # CODE_MOWER_DECISION_AUTHORITIES replaces code-mower.yml authorities instead of unioning.
+            with mock.patch.dict(os.environ, {**base_clear, "CODE_MOWER_DECISION_AUTHORITIES": "env-auth"}, clear=False):
+                _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
+            self.assertEqual((err, auths), (None, ("env-auth",)))
+
+            # CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE replaces baked-in authorities AND baked-in owner login.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **base_clear,
+                    "CODE_MOWER_DECISION_AUTHORITIES": "baked-owner,baked-auth",
+                    "CODE_MOWER_OWNER_LOGIN": "baked-owner",
+                    "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "override-auth",
+                },
+                clear=False,
+            ):
+                _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
+            self.assertEqual((err, auths), (None, ("override-auth",)))
+
+            # CODE_MOWER_OWNER_LOGIN_OVERRIDE replaces baked-in owner while retaining other baked authorities.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **base_clear,
+                    "CODE_MOWER_DECISION_AUTHORITIES": "baked-owner,baked-auth",
+                    "CODE_MOWER_OWNER_LOGIN": "baked-owner",
+                    "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "new-owner",
+                },
+                clear=False,
+            ):
+                _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
+            self.assertEqual((err, auths), (None, ("new-owner", "baked-auth")))
+
+            # CODE_MOWER_OWNER_LOGIN replaces code-mower.yml owner_login without unioning the old owner.
+            with mock.patch.dict(os.environ, {**base_clear, "CODE_MOWER_OWNER_LOGIN": "env-owner"}, clear=False):
+                _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
+            self.assertEqual((err, auths), (None, ("env-owner", "yaml-auth")))
+
+            # CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE takes precedence over CODE_MOWER_AUTHOR_EXCLUSION_JSON.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **base_clear,
+                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": False}),
+                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE": json.dumps({"enabled": True, "labels": {"builder:devin": "devin"}}),
+                },
+                clear=False,
+            ):
+                exc_cfg, _, err = clear_stale._load_clear_stale_policy(cfg_path)
+            self.assertIsNone(err)
+            self.assertEqual(exc_cfg, {"enabled": True, "labels": {"builder:devin": "devin"}})
+
+            # Generated clear-stale workflows embed configured exclusion & authority defaults alongside *_OVERRIDE vars
+            # so repos initialized from external config without committed code-mower.yml preserve their policy.
+            starter = Path(__file__).resolve().parents[1] / "src/code_mower/templates/code-mower.example.yml"
+            cfg = cm_config.load_config(starter)
+            cfg["owner_surface"]["owner_login"] = "repo-owner"
+            cfg["decisions"]["authorities"] = ["release-lead"]
+            cfg["merge_authority_excludes_author"] = True
+            plan = cm_init.render_init_plan(cfg, config_path=str(starter))
+            out_dir = Path(tmp) / "generated"
+            cm_init.apply_init_plan(plan, out_dir)
+            generated_wf = (out_dir / ".github/workflows/codex-clear-stale.yml").read_text(encoding="utf-8")
+            self.assertIn('CODE_MOWER_DECISION_AUTHORITIES: "repo-owner,release-lead"', generated_wf)
+            self.assertIn("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}", generated_wf)
+            self.assertIn('CODE_MOWER_OWNER_LOGIN: "repo-owner"', generated_wf)
+            self.assertIn("CODE_MOWER_OWNER_LOGIN_OVERRIDE: ${{ vars.CODE_MOWER_OWNER_LOGIN || '' }}", generated_wf)
+            self.assertIn('\\"enabled\\":true', generated_wf)
+            self.assertIn("CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE: ${{ vars.CODE_MOWER_AUTHOR_EXCLUSION_JSON || '' }}", generated_wf)
 
 
 if __name__ == "__main__":

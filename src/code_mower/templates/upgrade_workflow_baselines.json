@@ -421,12 +421,12 @@
     "review-clear-stale.yml.j2": [
       {
         "version": "v1.8.0",
-        "base_sha256": "addd6ba8e47999657c67b2eba277b13574e6733d787f8e5538fcffe88538e3ab",
+        "base_sha256": "9dd7d73db166bf43dec49ce10da61da6c02c4234d843d0d2e00a778b44b7bf34",
         "target_sha256": "1832ed5185da87ae6867c3b26c34f24733dc81c855af0275d52f6bce7895021e",
         "hunks": [
           [
             56,
-            59,
+            62,
             []
           ]
         ]
