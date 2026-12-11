@@ -269,6 +269,14 @@ class SelfUpdateTests(unittest.TestCase):
             state["alt"] = False
             disc = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
             self.assertEqual((disc["ok"], disc["status"], disc["runner_venv"]["venv_path"], disc["runner_venv"]["status"]), (True, "updated", os.path.abspath(str(alt_rv)), "updated"))
+            # `self-update --check` checks the runner's exact configured CODE_MOWER_PYTHON interpreter (e.g. bin/python3.12 at 1.8.0 even when bin/python is already 1.9.0)
+            alt_py312 = alt_rv / "bin/python3.12"
+            alt_py312.write_text("", encoding="utf-8")
+            os.chmod(alt_py312, 0o755)
+            (r1 / ".env").write_text(f"CODE_MOWER_PYTHON={alt_py312}\n", encoding="utf-8")
+            chk_py312 = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n" if argv[0].endswith("python3.12") else "code-mower 1.9.0\n", ""), env={"HOME": str(root)}, home=root)
+            self.assertEqual((chk_py312["ok"], chk_py312["status"], chk_py312["update_available"], chk_py312["runner_venv"]["status"], chk_py312["runner_venv"]["current_version"]), (True, "update_available", True, "update_available", "1.8.0"))
+            (r1 / ".env").write_text(f"CODE_MOWER_PYTHON={alt_rv / 'bin/python'}\nCODEX_AUDIT_VENV_PATH={rv}\n", encoding="utf-8")
             r2.mkdir(parents=True)
             (r2 / ".env").write_text(f"CODE_MOWER_PYTHON={rv / 'bin/python'}\n", encoding="utf-8")
             conflict = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)

@@ -381,9 +381,7 @@ def _maybe_runner_venv(*, target: str, check: bool, skip_runner_venv: bool, allo
         if (venv_path := _runners.detect_local_runner_venv(env=env, home=home)) is None:
             return None
         if check:
-            rv_ver = _runners.probe_venv_version(venv_path, run=run, env=env)
-            avail = rv_ver is None or (_parse_version(rv_ver) != _parse_version(target) if allow_downgrade else _parse_version(target) > _parse_version(rv_ver))
-            return {"venv_path": str(venv_path), "status": "update_available" if avail else "up_to_date", "current_version": rv_ver, "target_version": target, "update_available": avail}
+            return _runners.check_runner_venv_update(venv_path, target=target, allow_downgrade=allow_downgrade, run=run, env=env, home=home)
         return _runners.upgrade_runner_venv(venv_path=venv_path, target=target, run=run, env=env, home=home, include_runners=False, allow_downgrade=allow_downgrade)
     except _runners.RunnerError as exc:
         return {"ok": False, "status": "error", "error": str(exc)}
