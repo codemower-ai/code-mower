@@ -55,11 +55,6 @@ def canonicalize_builder(raw: object) -> str:
 
     try:
         canonical, _ = preflight.normalize_builder_vendor(raw)
-        for _ in range(4):
-            nxt, _ = preflight.normalize_builder_vendor(canonical)
-            if nxt == canonical:
-                break
-            canonical = nxt
         builder_lineage.normalize_builder_trailer_token(canonical)
     except (preflight.PreflightError, builder_lineage.ContractError) as exc:
         raise AgentSetupError(
