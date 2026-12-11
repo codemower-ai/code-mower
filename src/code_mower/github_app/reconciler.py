@@ -853,14 +853,15 @@ def _parse_publication_comment_binding(
     workflow_head_sha = wf_matches[0].group(1).lower()
 
     try:
-        expected_body = audit_publication.render(
+        body_matches = audit_publication.matches_rendered_body(
+            body,
             value,
             {"id": run_id, "head_sha": workflow_head_sha},
             comment_id,
         )
     except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
         return None
-    if body != expected_body:
+    if not body_matches:
         return None
     return value, run_id, comment_id, workflow_head_sha
 

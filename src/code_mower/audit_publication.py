@@ -1031,7 +1031,17 @@ def reservation(value):
     return f"<!-- CODE_MOWER_AUDIT_RESERVATION: sha256={digest(canonical(value))} -->"
 
 
-def _render_findings_section(findings, *, findings_total=None, findings_truncated=False):
+FINDINGS_OPT_IN_LABEL = "opt-in"
+LEGACY_FINDINGS_OPT_IN_LABEL = "public repository opt-in"
+
+
+def _render_findings_section(
+    findings,
+    *,
+    findings_total=None,
+    findings_truncated=False,
+    opt_in_label=FINDINGS_OPT_IN_LABEL,
+):
     is_truncated = bool(findings_truncated) or (
         findings_total is not None and findings_total > len(findings)
     )
@@ -1039,16 +1049,16 @@ def _render_findings_section(findings, *, findings_total=None, findings_truncate
         if is_truncated:
             if findings_total is not None and findings_total > 0:
                 return (
-                    "Sanitized findings summary (opt-in): "
+                    f"Sanitized findings summary ({opt_in_label}): "
                     f"Showing 0 of {findings_total} findings (truncated; full review details remain in the local audit artifact).\n"
                 )
             return (
-                "Sanitized findings summary (opt-in): "
+                f"Sanitized findings summary ({opt_in_label}): "
                 "Additional findings were truncated (full review details remain in the local audit artifact).\n"
             )
-        return "Sanitized findings summary (opt-in): none.\n"
+        return f"Sanitized findings summary ({opt_in_label}): none.\n"
     rows = [
-        "Sanitized findings summary (opt-in; full review details remain in the local audit artifact):",
+        f"Sanitized findings summary ({opt_in_label}; full review details remain in the local audit artifact):",
         "",
         "| ID | Severity | File | Line | Title |",
         "| --- | --- | --- | --- | --- |",
@@ -1068,7 +1078,7 @@ def _render_findings_section(findings, *, findings_total=None, findings_truncate
     return "\n".join(rows) + "\n\n"
 
 
-def render(value, run, comment_id):
+def render(value, run, comment_id, *, opt_in_label=FINDINGS_OPT_IN_LABEL):
     require(positive(run.get("id")) and positive(comment_id), "invalid run/comment id")
     require(
         isinstance(run.get("head_sha"), str) and SHA.fullmatch(run["head_sha"]),
@@ -1080,6 +1090,7 @@ def render(value, run, comment_id):
             value["findings"],
             findings_total=value.get("findings_total"),
             findings_truncated=bool(value.get("findings_truncated", False)),
+            opt_in_label=opt_in_label,
         )
     else:
         details_block = "Review details remain in the local audit artifact.\n"
@@ -1096,6 +1107,15 @@ def render(value, run, comment_id):
     return body.replace(
         f"comment_id={comment_id} -->", f"comment_id={comment_id} body_sha256={body_digest} -->"
     )
+
+
+def matches_rendered_body(body, value, run, comment_id):
+    """Check exact canonical body binding, allowing the legacy findings heading."""
+    if body == render(value, run, comment_id):
+        return True
+    if "findings" in value:
+        return body == render(value, run, comment_id, opt_in_label=LEGACY_FINDINGS_OPT_IN_LABEL)
+    return False
 
 
 def metadata(body):
@@ -1168,7 +1188,7 @@ def attested(*, body, comment_id, repo, issue_number, head_sha, run, repository)
             "wrong publication receipt",
         )
         require(
-            str(comment_id).isdigit() and body == render(value, run, int(comment_id)),
+            str(comment_id).isdigit() and matches_rendered_body(body, value, run, int(comment_id)),
             "wrong comment binding",
         )
         return True

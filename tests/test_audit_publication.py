@@ -2434,6 +2434,29 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             text = pub.canonical(base | {"findings": raw_wt})
             pub.validate(text, pub.digest(text), now=NOW)
 
+    def test_attested_preserves_backward_compatibility_with_legacy_findings_heading(self):
+        local = self._local_blocked(
+            findings=[{"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 10, "title": "Legacy heading finding"}]
+        )
+        projected = pub.project_local(local, self.PUBLIC_REPO, lane="claude", now=NOW, include_structured_findings=True)
+        run = run_for(projected, status="completed", conclusion="success")
+        legacy_body = pub.render(projected, run, 91, opt_in_label=pub.LEGACY_FINDINGS_OPT_IN_LABEL)
+        self.assertIn("Sanitized findings summary (public repository opt-in;", legacy_body)
+        self.assertTrue(
+            pub.attested(
+                body=legacy_body, comment_id=91, repo=REPO, issue_number=42,
+                head_sha=HEAD, run=run, repository=self.PUBLIC_REPO,
+            )
+        )
+        # Tampering with a legacy-heading body MUST still fail closed.
+        tampered = legacy_body.replace("Legacy heading finding", "Tampered finding", 1)
+        self.assertFalse(
+            pub.attested(
+                body=tampered, comment_id=91, repo=REPO, issue_number=42,
+                head_sha=HEAD, run=run, repository=self.PUBLIC_REPO,
+            )
+        )
+
     def test_seal_and_comment_tampering_on_findings_is_rejected(self):
         local = self._local_blocked(
             findings=[
