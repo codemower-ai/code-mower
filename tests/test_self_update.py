@@ -40,6 +40,7 @@ class SelfUpdateTests(unittest.TestCase):
         p = mock.patch.dict(os.environ, {"HOME": self._tmp_home.name}, clear=False)
         p.start()
         self.addCleanup(p.stop)
+        os.environ.pop("CODE_MOWER_RUNNER_VENV", None)
         os.environ.pop("CODEX_AUDIT_VENV_PATH", None)
         os.environ.pop("CODE_MOWER_PYTHON", None)
         sp = mock.patch.object(runners, "SYSTEM_SYSTEMD_DIR", Path(self._tmp_home.name) / "etc-systemd")
@@ -246,7 +247,7 @@ class SelfUpdateTests(unittest.TestCase):
             skipped = self_update.run_self_update(version="1.9.0", current_version="1.8.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: (skip_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", ""))[1], env={"HOME": str(root)}, home=root)
             self.assertEqual((skipped["ok"], skipped["runner_venv"]["status"], any(str(rv) in c[0] for c in skip_calls)), (True, "skipped", False))
             self.assertIn("runner_venv: skipped", self_update.render_update_summary(skipped))
-            env_ov = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root), "CODEX_AUDIT_VENV_PATH": str(alt_rv)})
+            env_ov = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root), "CODE_MOWER_RUNNER_VENV": str(alt_rv)})
             self.assertEqual((env_ov["ok"], env_ov["status"], env_ov["runner_venv"]["venv_path"], env_ov["runner_venv"]["status"]), (True, "updated", str(alt_rv), "updated"))
             rv_fail = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0 if "--version" in argv else 1, "code-mower 1.8.0\n" if "--version" in argv else "", "pip boom\n"), env={"HOME": str(root)}, home=root)
             self.assertEqual((rv_fail["ok"], rv_fail["status"]), (False, "runner_venv_failed"))
@@ -260,16 +261,16 @@ class SelfUpdateTests(unittest.TestCase):
             chk_rv_only = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""), env={"HOME": str(root)}, home=root)
             self.assertEqual((chk_rv_only["ok"], chk_rv_only["status"], chk_rv_only["update_available"], chk_rv_only["runner_venv"]["status"]), (True, "update_available", True, "update_available"))
             self.assertIn("runner_venv: 1.8.0 -> 1.9.0 (update_available)", self_update.render_update_summary(chk_rv_only))
-            # Discover custom runner venv configured via CODE_MOWER_PYTHON in runner .env without exported CODEX_AUDIT_VENV_PATH, and fail closed on conflicting venvs
+            # Discover custom runner venv configured via CODE_MOWER_PYTHON in runner .env (leaving CODEX_AUDIT_VENV_PATH untouched), and fail closed on conflicting venvs
             r1, r2 = root / "code-mower-audit-runners/r1", root / "code-mower-audit-runners/r2"
             r1.mkdir(parents=True)
             (r1 / ".runner").write_text(json.dumps({"agentName": "r1", "gitHubUrl": "https://[invalid-ipv6"}), encoding="utf-8")
-            (r1 / ".env").write_text(f"CODE_MOWER_PYTHON={alt_rv / 'bin/python'}\n", encoding="utf-8")
+            (r1 / ".env").write_text(f"CODE_MOWER_PYTHON={alt_rv / 'bin/python'}\nCODEX_AUDIT_VENV_PATH={rv}\n", encoding="utf-8")
             state["alt"] = False
             disc = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
             self.assertEqual((disc["ok"], disc["status"], disc["runner_venv"]["venv_path"], disc["runner_venv"]["status"]), (True, "updated", os.path.abspath(str(alt_rv)), "updated"))
             r2.mkdir(parents=True)
-            (r2 / ".env").write_text(f"CODEX_AUDIT_VENV_PATH={rv}\n", encoding="utf-8")
+            (r2 / ".env").write_text(f"CODE_MOWER_PYTHON={rv / 'bin/python'}\n", encoding="utf-8")
             conflict = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
             self.assertEqual((conflict["ok"], conflict["status"], "conflicting runner venv" in conflict["error"]), (False, "runner_venv_failed", True))
             chk_conflict = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)

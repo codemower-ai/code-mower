@@ -32,6 +32,11 @@ class RunnersTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp_sys = TemporaryDirectory()
         self.addCleanup(self._tmp_sys.cleanup)
+        env_p = mock.patch.dict(os.environ, {"HOME": self._tmp_sys.name}, clear=False)
+        env_p.start()
+        self.addCleanup(env_p.stop)
+        for key in ("CODE_MOWER_RUNNER_VENV", "CODEX_AUDIT_VENV_PATH", "CODE_MOWER_PYTHON"):
+            os.environ.pop(key, None)
         p = mock.patch.object(runners, "SYSTEM_SYSTEMD_DIR", Path(self._tmp_sys.name) / "etc-systemd")
         p.start()
         self.addCleanup(p.stop)
@@ -62,8 +67,10 @@ class RunnersTests(unittest.TestCase):
                 d.mkdir(parents=True)
             (r1 / ".runner").write_text(json.dumps({"agentName": "alpha-runner", "gitHubUrl": "https://github.com/owner/repo-alpha"}), encoding="utf-8-sig")
             (r2 / ".runner").write_text(json.dumps({"agentName": "beta-runner", "gitHubUrl": "https://github.com/owner/repo-beta"}), encoding="utf-8")
-            (r1 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODEX_AUDIT_VENV_PATH={venv}\nRUNNER_LABELS=self-hosted,macOS,code-mower-audit\nEXTRA_KEY=fixture-secret-val\n", encoding="utf-8")
+            (r1 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nCODEX_AUDIT_VENV_PATH={home / 'project-review-venv'}\nRUNNER_LABELS=self-hosted,macOS,code-mower-audit\nEXTRA_KEY=fixture-secret-val\n", encoding="utf-8")
             (home / "Library/LaunchAgents/actions.runner.owner-alpha.plist").write_bytes(plistlib.dumps({"Label": "actions.runner.owner-alpha", "WorkingDirectory": str(r1), "SessionCreate": True}))
+            # Corrupted/partial XML LaunchAgent plist must be ignored without crashing status or self-update discovery
+            (home / "Library/LaunchAgents/actions.runner.corrupted.plist").write_text("<plist><dict><key>Broken", encoding="utf-8")
             (home / ".config/systemd/user/actions.runner.owner-beta.service").write_text(f"[Service]\nWorkingDirectory={r2}\n", encoding="utf-8")
             # System-level /etc/systemd/system unit is also discovered alongside user systemd units
             r3 = home / "opt-runners/repo-gamma"
@@ -78,6 +85,7 @@ class RunnersTests(unittest.TestCase):
             by_name = {r["name"]: r for r in rep["runners"]}
             self.assertEqual((rep["ok"], rep["healthy"], rep["version_drift"], rep["venv_version"], rep["runner_count"], len(rep["session_create_plists"]), calls[0][1]), (True, False, True, "1.7.0", 3, 1, False))
             self.assertEqual((by_name["alpha-runner"]["service_type"], by_name["alpha-runner"]["session_create"], by_name["alpha-runner"]["repo"], by_name["beta-runner"]["service_type"], by_name["gamma-runner"]["service_type"], by_name["gamma-runner"]["venv_path"]), ("launchd", True, "owner/repo-alpha", "systemd", "systemd", os.path.abspath(str(venv))))
+            self.assertEqual(runners.detect_local_runner_venv(home=home, env={"HOME": str(home)}), Path(os.path.abspath(str(venv))))
             self.assertNotIn("fixture-secret-val", json.dumps(rep) + runners.render_runners_text(rep))
             self.assertIn("SessionCreate=true", runners.render_runners_text(rep))
             self.assertTrue(any("beta-runner" in i and "missing required service variables" in i for i in rep["issues"]))
@@ -85,7 +93,7 @@ class RunnersTests(unittest.TestCase):
             only_env = home / "env-check-runners/r-missing-lang"
             only_env.mkdir(parents=True)
             (only_env / ".runner").write_text(json.dumps({"agentName": "lang-miss", "gitHubUrl": "https://[invalid-ipv6"}), encoding="utf-8")
-            (only_env / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nCODEX_AUDIT_VENV_PATH={venv}\n", encoding="utf-8")
+            (only_env / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nCODE_MOWER_PYTHON={venv / 'bin/python'}\n", encoding="utf-8")
             env_rep = runners.run_runners_status(home=home / "clean-home", runners_dir=home / "env-check-runners", current_version="1.8.0", env={"HOME": str(home / "clean-home")}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             lang_r = next(r for r in env_rep["runners"] if r["name"] == "lang-miss")
             self.assertEqual((env_rep["ok"], env_rep["healthy"], lang_r["repo"], any("LANG" in i for i in env_rep["issues"])), (True, False, None, True))
@@ -125,6 +133,9 @@ class RunnersTests(unittest.TestCase):
             (home / "Library/LaunchAgents").mkdir(parents=True)
             plist_path = home / "Library/LaunchAgents/actions.runner.owner-demo.plist"
             plist_path.write_bytes(plistlib.dumps({"Label": "actions.runner.owner-demo", "WorkingDirectory": str(existing), "SessionCreate": True}))
+            # Pre-existing project Codex review dependency venv in .env must be preserved untouched by `runners add`
+            project_dep_venv = str(home / "project-deps-venv")
+            (existing / ".env").write_text(f"CODEX_AUDIT_VENV_PATH={project_dep_venv}\n", encoding="utf-8")
             minted, seen_calls = "reg-tok-98765", []
             rel_runners_dir = os.path.relpath(existing.parent, Path.cwd())
             rel_venv_path = os.path.relpath(venv, Path.cwd())
@@ -143,12 +154,12 @@ class RunnersTests(unittest.TestCase):
             self.assertNotIn(minted, " ".join(seen_calls[1][0]) + json.dumps(res) + runners.render_runners_text(res))
             env_text = (existing / ".env").read_text(encoding="utf-8")
             expected_py = os.path.abspath(str(venv / "bin/python"))
-            self.assertEqual((f"CODEX_AUDIT_VENV_PATH={os.path.abspath(str(venv))}" in env_text, f"CODE_MOWER_PYTHON={expected_py}" in env_text, f"CODE_MOWER_RUNNER_LABELS={runners.DEFAULT_LABELS}" in env_text, stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, True, True, 0o600, False))
-            # Persisted labels + required service env vars make the newly onboarded runner immediately healthy
-            inv = runners.run_runners_status(home=home, runners_dir=existing.parent, venv_path=venv, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
+            self.assertEqual((f"CODEX_AUDIT_VENV_PATH={project_dep_venv}" in env_text, f"CODEX_AUDIT_VENV_PATH={os.path.abspath(str(venv))}" in env_text, f"CODE_MOWER_PYTHON={expected_py}" in env_text, f"CODE_MOWER_RUNNER_LABELS={runners.DEFAULT_LABELS}" in env_text, stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, False, True, True, 0o600, False))
+            # Persisted labels + required service env vars make the newly onboarded runner immediately healthy; distinct CODEX_AUDIT_VENV_PATH does not cause a conflict
+            inv = runners.run_runners_status(home=home, runners_dir=existing.parent, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
             onboarded = next(r for r in inv["runners"] if r["directory"] == str(existing))
-            self.assertEqual((onboarded["labels"], onboarded["missing_required_env"], onboarded["python_path"]), (runners.DEFAULT_LABELS.split(","), [], expected_py))
-            # Shared venv discovery recognizes CODE_MOWER_PYTHON (validating exact executable), ignores ambient shell CODE_MOWER_PYTHON, rejects invalid runner CODE_MOWER_PYTHON, excludes unconfigured onboarding dir from conflict checks, filters affected_runners, and reuses discovered venv on add
+            self.assertEqual((inv["venv_path"], onboarded["venv_path"], onboarded["labels"], onboarded["missing_required_env"], onboarded["python_path"]), (os.path.abspath(str(venv)), os.path.abspath(str(venv)), runners.DEFAULT_LABELS.split(","), [], expected_py))
+            # Shared venv discovery recognizes CODE_MOWER_PYTHON (validating exact executable), ignores ambient shell CODE_MOWER_PYTHON and CODEX_AUDIT_VENV_PATH, honors CODE_MOWER_RUNNER_VENV, rejects invalid runner CODE_MOWER_PYTHON, excludes unconfigured onboarding dir from conflict checks, filters affected_runners, and reuses discovered venv on add
             custom_v1, custom_v2 = _make_venv(home, "venv-custom-1"), _make_venv(home, "venv-custom-2")
             fake_sys_prefix = home / "fake-homebrew"
             (fake_sys_prefix / "bin").mkdir(parents=True)
@@ -156,8 +167,9 @@ class RunnersTests(unittest.TestCase):
             os.chmod(fake_sys_prefix / "bin/python3", 0o755)
             with self.assertRaisesRegex(runners.RunnerError, "pyvenv.cfg"):
                 runners.upgrade_runner_venv(venv_path=fake_sys_prefix, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
-            # Ambient shell CODE_MOWER_PYTHON is NOT treated as a runner-venv override
-            self.assertEqual(runners.resolve_runner_venv_path(home=home, env={"HOME": str(home), "CODE_MOWER_PYTHON": str(fake_sys_prefix / "bin/python3")}), venv)
+            # Ambient shell CODE_MOWER_PYTHON and CODEX_AUDIT_VENV_PATH are NOT treated as runner-venv overrides, while CODE_MOWER_RUNNER_VENV is
+            self.assertEqual(runners.resolve_runner_venv_path(home=home, env={"HOME": str(home), "CODE_MOWER_PYTHON": str(fake_sys_prefix / "bin/python3"), "CODEX_AUDIT_VENV_PATH": str(custom_v2)}), venv)
+            self.assertEqual(runners.resolve_runner_venv_path(home=home, env={"HOME": str(home), "CODE_MOWER_RUNNER_VENV": str(custom_v1)}), custom_v1)
             # Missing specific Python executable inside a valid venv (e.g. bin/python3.11) is rejected
             (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python3.11'}\n", encoding="utf-8")
             (existing / ".env").write_text("USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\n", encoding="utf-8")
@@ -174,7 +186,7 @@ class RunnersTests(unittest.TestCase):
             # Explicit --venv-path filters affected_runners strictly to runners using that venv
             scoped_up = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             self.assertEqual(scoped_up["affected_runners"], ["r1"])
-            (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\n", encoding="utf-8")
+            (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\nCODEX_AUDIT_VENV_PATH={custom_v2}\n", encoding="utf-8")
             disc_up = runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             self.assertEqual((disc_up["venv_path"], disc_up["affected_runners"]), (os.path.abspath(str(custom_v1)), ["mac-demo", "r1"]))
             # Unconfigured unpacked target dir (has config.sh, no .runner/.env) is excluded from conflict detection and inherits custom_v1
@@ -183,16 +195,18 @@ class RunnersTests(unittest.TestCase):
             (unpacked / "config.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             disc_add = runners.run_runners_add(repo="owner/demo2", name="mac-demo-2", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             self.assertEqual(disc_add["venv_path"], os.path.abspath(str(custom_v1)))
-            # Intra-runner conflict: CODEX_AUDIT_VENV_PATH != CODE_MOWER_PYTHON
-            (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODEX_AUDIT_VENV_PATH={custom_v1}\nCODE_MOWER_PYTHON={custom_v2 / 'bin/python'}\n", encoding="utf-8")
+            # Inter-runner conflict: two configured runners with distinct CODE_MOWER_PYTHON venvs
+            (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v2 / 'bin/python'}\n", encoding="utf-8")
             with self.assertRaisesRegex(runners.RunnerError, "conflicting runner venv"):
                 runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
             # Documented legacy ~/.local/share/code-mower/audit-venv fallback when audit-runner-venv is absent
             leg_home = home / "legacy-home"
             leg_venv = _make_venv(leg_home, ".local/share/code-mower/audit-venv")
             self.assertEqual(runners.resolve_runner_venv_path(home=leg_home, env={"HOME": str(leg_home)}), leg_venv)
-        for argv, rc, key, exp in ((["runners", "status", "--host=-oProxyCommand=id", "--json"], 1, "ok", False), (["runners", "add", "--repo", "owner/demo", "--name", "demo-1", "--dry-run", "--json"], 0, "status", "dry_run")):
-            out, err = io.StringIO(), io.StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                self.assertEqual(cli.main(argv), rc)
-            self.assertEqual(json.loads(out.getvalue())[key], exp)
+        with TemporaryDirectory() as cli_home, mock.patch.dict(os.environ, {"HOME": cli_home}, clear=False):
+            os.environ.pop("CODE_MOWER_RUNNER_VENV", None)
+            for argv, rc, key, exp in ((["runners", "status", "--host=-oProxyCommand=id", "--json"], 1, "ok", False), (["runners", "add", "--repo", "owner/demo", "--name", "demo-1", "--dry-run", "--json"], 0, "status", "dry_run")):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    self.assertEqual(cli.main(argv), rc)
+                self.assertEqual(json.loads(out.getvalue())[key], exp)
