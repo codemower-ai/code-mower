@@ -180,6 +180,13 @@ def _extract_local_run_id(payload: Mapping[str, Any]) -> int | None:
     return next(iter(ids)) if len(ids) == 1 else None
 
 
+def _parse_utc_timestamp(raw: Any) -> tuple[float, str] | None:
+    try:
+        return mcp_server._parse_utc_timestamp(raw)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
 def _lane_entry(lane: str, verdict: str, created_at: str | None, artifact: Mapping[str, Any] | None) -> dict[str, Any]:
     if artifact is None:
         return {"lane": lane, "verdict": verdict, "created_at": created_at, "findings_available": verdict == "PASS", "finding_count": 0, "findings_truncated": False, "findings": []}
@@ -188,7 +195,7 @@ def _lane_entry(lane: str, verdict: str, created_at: str | None, artifact: Mappi
         audit_publication.validate_findings(sanitized)
     except audit_publication.Refused as exc:
         raise AuditFindingsError("INVALID_ARTIFACT", "sanitized findings failed validation") from exc
-    available = True if verdict != "BLOCKED" else bool(sanitized)
+    available = bool(sanitized) or (verdict == "PASS" and not truncated and total == 0)
     return {"lane": lane, "verdict": verdict, "created_at": created_at, "findings_available": available, "finding_count": total, "findings_truncated": truncated, "findings": sanitized}
 
 
@@ -217,7 +224,7 @@ def _parse_marker_comment(body: str, *, target_sha: str, wanted: set[str], creat
     has_blk, has_ok = body.count(blk) == 1 and ok not in body and req not in body, body.count(ok) == 1 and blk not in body and req not in body
     if not has_blk and not has_ok:
         return None
-    ts = mcp_server._parse_utc_timestamp(created_at)
+    ts = _parse_utc_timestamp(created_at)
     valid_count = sum(1 for item in payload["findings"] if isinstance(item, Mapping) and str(item.get("severity") or "").strip().upper() in audit_publication.FINDING_SEVERITIES)
     legacy_total, body_truncated = audit_publication._extract_legacy_comment_totals(body, valid_count)
     raw_total = payload.get("findings_total")
@@ -252,7 +259,7 @@ def _parse_markerless_comment(
     if len(matched) != 1:
         return None
     lane, verdict = matched[0]
-    ts = mcp_server._parse_utc_timestamp(created_at)
+    ts = _parse_utc_timestamp(created_at)
     iso_ts = ts[1] if ts else None
     if has_findings_marker:
         legacy_total, body_truncated = audit_publication._extract_legacy_comment_totals(body, 0)
@@ -279,7 +286,7 @@ def _extract_local_run_attempt(payload: Mapping[str, Any]) -> int | None:
 def _norm_ts(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
-    parsed = mcp_server._parse_utc_timestamp(raw)
+    parsed = _parse_utc_timestamp(raw)
     return parsed[1] if parsed is not None else raw.strip()
 
 
@@ -388,11 +395,11 @@ def _can_supplement_published(
             return pub_run_attempt == local_run_attempt
     if exact_comment_match:
         return True
-    parsed_pub = None if pub_epoch is not None else mcp_server._parse_utc_timestamp(pub.get("created_at"))
+    parsed_pub = None if pub_epoch is not None else _parse_utc_timestamp(pub.get("created_at"))
     pub_ts = float(pub_epoch) if pub_epoch is not None else (parsed_pub[0] if parsed_pub is not None else None)
     if pub_ts is None:
         return True
-    loc_ts = mcp_server._parse_utc_timestamp(local.get("created_at"))
+    loc_ts = _parse_utc_timestamp(local.get("created_at"))
     return loc_ts is not None and loc_ts[0] >= pub_ts
 
 
@@ -451,7 +458,7 @@ def extract_findings_from_local_verdicts(
                 continue
             lane, raw_v, raw_ts = LANE_ID_MAP.get(str(payload.get("lane_id") or "").strip().lower()), str(payload.get("verdict") or "").strip().lower(), str(payload.get("created_at") or "").strip()
             verdict = "PASS" if raw_v in va.AUDIT_PASS_VERDICT_VALUES else ("BLOCKED" if raw_v in va.AUDIT_BLOCKED_VERDICT_VALUES else "")
-            parsed_ts = mcp_server._parse_utc_timestamp(raw_ts) if raw_ts else None
+            parsed_ts = _parse_utc_timestamp(raw_ts) if raw_ts else None
             if lane != target_lane or not verdict or (raw_ts and parsed_ts is None) or not isinstance(payload.get("repo"), str) or payload["repo"].casefold() != repo.casefold() or mcp_server._normalize_stored_pr_number(payload.get("pr_number")) != pr or payload.get("head_sha_start") != target_sha or payload.get("head_sha_end") != target_sha or payload.get("quarantined") is True or payload.get("quarantine_reason") or va.is_fixture_verdict_artifact(payload):
                 continue
             ts_rank, ts_val, iso_ts = (1, parsed_ts[0], parsed_ts[1]) if parsed_ts else (0, 0.0, None)

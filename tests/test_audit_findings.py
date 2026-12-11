@@ -19,10 +19,10 @@ from code_mower.provider_runners.verdict_artifacts import VERDICT_ARTIFACT_SCHEM
 REPO, SHA_CURR, SHA_OLD, RUN_SHA = "codemower-ai/code-mower", "a" * 40, "b" * 40, "c" * 40
 
 
-def _pub(*, pr: int, sha: str, lane: str, verdict: str, findings: list[dict] | None = None, created_at: int = 1_765_400_000, author: str = "github-actions[bot]") -> dict:
+def _pub(*, pr: int, sha: str, lane: str, verdict: str, findings: list[dict] | None = None, findings_total: int | None = None, findings_truncated: bool = False, created_at: int = 1_765_400_000, author: str = "github-actions[bot]") -> dict:
     v: dict = {"schema": audit_publication.SCHEMA, "repository_id": 42, "pr_number": pr, "head_sha_start": sha, "head_sha_end": sha, "lane": lane, "verdict": verdict, "created_at": created_at, "source_run_id": 100, "source_run_attempt": 1, "source_job_id": 200}
     if findings is not None:
-        v.update({"findings": findings, "findings_total": len(findings), "findings_truncated": False})
+        v.update({"findings": findings, "findings_total": len(findings) if findings_total is None else findings_total, "findings_truncated": findings_truncated})
     return {"id": created_at, "user": {"login": author}, "body": audit_publication.render(v, {"id": 999, "head_sha": RUN_SHA}, 777)}
 
 
@@ -133,6 +133,7 @@ class AuditFindingsTests(unittest.TestCase):
             _write_local(root, "20261211T000010Z-codex-audit-pass.json", "codex-audit", "PASS", "2026-12-11T00:00:10Z", [], sha=SHA_OLD, sha_dir=SHA_CURR[:16])
             _write_local(root, "20261211T000010Z-codex-audit-missing-start.json", "codex-audit", "PASS", "2026-12-11T00:00:10Z", [], head_sha_start="", sha_dir=SHA_CURR[:16])
             _write_local(root, "20261211T000010Z-codex-audit-drift.json", "codex-audit", "PASS", "2026-12-11T00:00:10Z", [], head_sha_start=SHA_OLD, sha_dir=SHA_CURR[:16])
+            _write_local(root, "20261211T000012Z-codex-audit-overflow-ts.json", "codex-audit", "PASS", "9999-12-31T23:59:59-23:00", [], sha_dir=SHA_CURR[:16])
             _write_local(root, "20261211T000011Z-codex-audit-pass.json", "codex-audit", "PASS", "2026-12-11T00:00:11Z", [], pr=999, sha_dir=SHA_CURR[:16])
             _write_local(root, "20261211T000006Z-claude-audit-pass.json", "claude-audit", "PASS", "2026-12-11T00:00:06Z", [])
 
@@ -233,6 +234,15 @@ class AuditFindingsTests(unittest.TestCase):
                 meta_att1 = _pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=None, created_at=1_796_947_220)
                 rc_att, out_att, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a: [meta_att1])
                 self.assertEqual((rc_att, json.loads(out_att)["source"], json.loads(out_att)["lanes"][0]["findings_available"]), (0, "pr_comment", False))
+
+            # Truncated empty published PASS (finding_count=2, findings=[]) falls back to local verdicts for detailed findings.
+            with tempfile.TemporaryDirectory() as tmp6:
+                root6 = Path(tmp6)
+                _write_local(root6, "20261211T000020Z-claude-audit-pass.json", "claude-audit", "PASS", "2026-12-11T00:00:20Z", [{"finding_id": "F11", "severity": "P3", "file": "src/note.py", "line": 3, "title": "Advisory note"}], extra={"source_run_id": 100, "source_run_attempt": 1})
+                pub_trunc_pass = _pub(pr=1225, sha=SHA_CURR, lane="claude", verdict="PASS", findings=[], findings_total=2, findings_truncated=True, created_at=1_796_947_220)
+                rc_tp, out_tp, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", str(root6), "--json"], gh_api=lambda _a: [pub_trunc_pass])
+                data_tp = json.loads(out_tp)
+                self.assertEqual((rc_tp, data_tp["source"], [f["finding_id"] for f in data_tp["findings"]]), (0, "local_verdicts", ["F11"]))
 
     def test_validation_gh_failures_and_cli_dispatch(self) -> None:
         for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "9" * 5000, "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):
