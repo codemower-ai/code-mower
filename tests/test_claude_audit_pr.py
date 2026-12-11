@@ -919,6 +919,41 @@ class ClaudeAuditPrTests(unittest.TestCase):
                 ),
             )
 
+    def test_configurable_blocker_severities_p0_p1_allows_advisory_p2(self) -> None:
+        p2_payload = _payload(
+            verdict="pass", summary="Two advisory P2 notes.",
+            findings=[
+                _finding(severity="P2", file="src/a.py", line=10, title="Advisory one"),
+                _finding(severity="P2", file="src/b.py", line=0, title="Advisory two"),
+            ],
+        )
+        p2_pass = cap.parse_structured_claude_verdict(p2_payload, blocker_severities={"P0", "P1"})
+        self.assertEqual((p2_pass.verdict, p2_pass.p2_count, p2_pass.blocker_count, len(p2_pass.findings)), ("PASS", 2, 0, 2))
+        self.assertEqual(cap.parse_structured_claude_verdict({**p2_payload, "verdict": "blocked"}, blocker_severities={"P0", "P1"}).verdict, "PASS")
+        self.assertIsNone(cap._claude_verdict_guardrail_reason(p2_pass, ("src/other.py",)))
+        comment = cap.format_comment(p2_pass, "a" * 40)
+        self.assertIn("(blocker policy: any P0/P1 -> BLOCKED)", comment)
+        self.assertIn("Advisory one", comment)
+        self.assertIn(cap.DONE_TRAILER, comment)
+        p1_block = cap.parse_structured_claude_verdict(
+            _payload(verdict="pass", summary="One P1.", findings=[_finding(severity="P1", file="src/a.py", line=5, title="Crash")]),
+            blocker_severities={"P0", "P1"},
+        )
+        self.assertEqual((p1_block.verdict, p1_block.blocker_count), ("BLOCKED", 1))
+        default_p2 = cap.parse_structured_claude_verdict(_payload(verdict="pass", findings=[p2_payload["findings"][0]]))
+        self.assertEqual((default_p2.verdict, default_p2.blocker_count), ("BLOCKED", 1))
+        prompt = cap._review_prompt(
+            repo="owner/repo", pr_number=1, head_sha="a" * 40, base_ref="origin/main", branch_name="feat/x",
+            title="T", diff_stat="1 file", diff_text="+x", was_truncated=False, blocker_severities={"P0", "P1"},
+        )
+        self.assertIn("Verdict policy: any P0/P1 -> BLOCKED", prompt)
+        self.assertIn("P2/P3 comments are allowed as advisory (non-blocking)", prompt)
+        self.assertEqual(cap._parse_args(["--repo", "o/r", "--pr", "1", "--blocker-severities", "P0,P1"]).blocker_severities, "P0,P1")
+        with mock.patch.object(cap, "_run_git", return_value="audit:\n  blocker_severities: [P0, P1]\n") as git_show:
+            loaded = cap.code_mower_config.load_trusted_blocker_severities(Path("."), "deadbeef" * 5, cap._run_git)
+        self.assertEqual(loaded, frozenset({"P0", "P1"}))
+        git_show.assert_called_once_with(Path("."), ["show", f"{'deadbeef' * 5}:code-mower.yml"])
+
 
 if __name__ == "__main__":
     unittest.main()
