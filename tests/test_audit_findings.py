@@ -135,6 +135,23 @@ class AuditFindingsTests(unittest.TestCase):
             data_mm = json.loads(out_mm)
             self.assertEqual((rc_mm, data_mm["source"], data_mm["lanes"][0]["verdict"], data_mm["lanes"][0]["findings_available"]), (0, "pr_comment", "BLOCKED", False))
 
+            # Metadata-only local BLOCKED artifact preserves findings_available=False and must not clobber published metadata-only verdict.
+            with tempfile.TemporaryDirectory() as tmp2:
+                root2 = Path(tmp2)
+                _write_local(root2, "20261211T000012Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:12Z", [])
+                rc_loc, out_loc, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root2), "--local-only", "--json"])
+                data_loc = json.loads(out_loc)
+                self.assertEqual((rc_loc, data_loc["lanes"][0]["verdict"], data_loc["lanes"][0]["findings_available"]), (0, "BLOCKED", False))
+                rc_nc, out_nc, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root2), "--json"], gh_api=lambda _a: [meta_same])
+                data_nc = json.loads(out_nc)
+                self.assertEqual((rc_nc, data_nc["source"], data_nc["lanes"][0]["findings_available"]), (0, "pr_comment", False))
+
+            # Out-of-range publication timestamp (2**50) must not crash or allow older local override.
+            meta_huge = _pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=None, created_at=2**50)
+            rc_hg, out_hg, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root), "--json"], gh_api=lambda _a: [meta_huge])
+            data_hg = json.loads(out_hg)
+            self.assertEqual((rc_hg, data_hg["source"], data_hg["lanes"][0]["created_at"], data_hg["lanes"][0]["findings_available"]), (0, "pr_comment", None, False))
+
     def test_validation_gh_failures_and_cli_dispatch(self) -> None:
         for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):
             rc, out, err = self._run(argv)
