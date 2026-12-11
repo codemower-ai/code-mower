@@ -272,6 +272,24 @@ class DeltaAuditTests(unittest.TestCase):
                 resolved_finding_count=None, new_finding_count=None, current_verdict="PASS",
             )
 
+    def test_round1_exhaustive_and_delta_scoped_prompt_guidance(self) -> None:
+        self.assertIn("enumerate ALL distinct P0/P1/P2 findings", delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)
+        self.assertIn(f"up to {audit_publication.MAX_FINDINGS}", delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)
+        self.assertIn("incremental delta hunk", delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE)
+        self.assertIn("Do not re-litigate unchanged, out-of-scope code", delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE)
+
+        kwargs = dict(
+            repo="owner/repo", pr_number=1, head_sha=SHA_B, base_ref="origin/main",
+            branch_name="feat/x", title="T", diff_stat="1 file", diff_text="+a", was_truncated=False,
+        )
+        r1_prompt = claude_audit_pr._review_prompt(**kwargs)
+        self.assertIn(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE, r1_prompt)
+        self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, r1_prompt)
+
+        delta_prompt = claude_audit_pr._review_prompt(**kwargs, delta_context_text="## Prior Round Context\n- [P1] F1")
+        self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, delta_prompt)
+        self.assertNotIn(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE, delta_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,9 @@ from typing import Callable, Mapping, Sequence
 
 import yaml
 
+_YAML_BASE_LOADER = getattr(yaml, "CBaseLoader", yaml.BaseLoader)
+_YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 
 ACTIONLINT_IGNORES = ("SC2016", "SC2034")
 BUILTIN_SELF_HOSTED_LABELS = {
@@ -87,7 +90,7 @@ def _unquote_yaml_scalar(value: str) -> str:
     value = value.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
         try:
-            decoded = yaml.load(value, Loader=yaml.BaseLoader)
+            decoded = yaml.load(value, Loader=_YAML_BASE_LOADER)
         except yaml.YAMLError:
             decoded = None
         if isinstance(decoded, str):
@@ -98,7 +101,7 @@ def _unquote_yaml_scalar(value: str) -> str:
 
 def _parse_inline_labels(raw: str) -> tuple[str, ...]:
     try:
-        parsed = yaml.load(f"[{raw}]", Loader=yaml.BaseLoader)
+        parsed = yaml.load(f"[{raw}]", Loader=_YAML_BASE_LOADER)
     except yaml.YAMLError:
         parsed = None
     if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
@@ -135,7 +138,7 @@ def self_hosted_runs_on_labels(text: str) -> tuple[tuple[str, ...], ...]:
     """
 
     try:
-        payload = yaml.load(text, Loader=yaml.BaseLoader)
+        payload = yaml.load(text, Loader=_YAML_BASE_LOADER)
     except yaml.YAMLError:
         payload = None
     if isinstance(payload, Mapping):
@@ -160,7 +163,7 @@ def self_hosted_runs_on_labels(text: str) -> tuple[tuple[str, ...], ...]:
             raw_value = stripped.split(":", 1)[1].strip()
             if raw_value.startswith("["):
                 try:
-                    parsed_inline = yaml.load(raw_value, Loader=yaml.BaseLoader)
+                    parsed_inline = yaml.load(raw_value, Loader=_YAML_BASE_LOADER)
                 except yaml.YAMLError:
                     parsed_inline = None
                 labels = _labels_from_runs_on_value(parsed_inline)
@@ -213,7 +216,7 @@ def _yaml_runner_label(label: str) -> str:
         and label.lower() not in _YAML_NON_STRING_KEYWORDS
     ):
         try:
-            parsed = yaml.safe_load(label)
+            parsed = yaml.load(label, Loader=_YAML_SAFE_LOADER)
         except yaml.YAMLError:
             parsed = None
         if type(parsed) is str and parsed == label:

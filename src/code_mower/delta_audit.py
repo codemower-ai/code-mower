@@ -38,11 +38,19 @@ DEFAULT_MAX_DIFF_BYTES, MAX_NAME_ONLY_BYTES, MAX_CHANGED_FILES = 60_000, 256 * 1
 MAX_MARKER_TOKEN_BYTES, MAX_DECODED_PAYLOAD_BYTES = 64 * 1024, 64 * 1024
 DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE = (
+    "Single-pass exhaustive review (Round 1): enumerate ALL distinct P0/P1/P2 findings "
+    f"in this single pass (ranked by severity P0 -> P1 -> P2, up to {audit_publication.MAX_FINDINGS} "
+    "findings) rather than stopping after 1-2 issues and dribbling remaining defects across "
+    "follow-up rounds. Keep every finding concrete and evidence-backed; do not pad with speculative nits."
+)
 DELTA_AUDIT_REVIEWER_GUIDANCE = (
     "1. Verify whether each prior blocking finding listed in the delta context data is resolved in the current PR.\n"
-    "2. Focus primary scrutiny on newly changed code since the prior round.\n"
-    "3. Still report any genuine P0/P1/P2 defect or regression anywhere in the PR diff, "
-    "without oscillating on already-settled unchanged code."
+    "2. Scope your audit to the incremental delta hunk (newly changed code since the prior audited SHA) "
+    "and any regressions it introduces.\n"
+    "3. Do not re-litigate unchanged, out-of-scope code from earlier rounds "
+    "(avoid oscillating or raising new P2 nits on already-settled unchanged lines); "
+    "only flag an unchanged line if it is an unresolved prior blocking finding or a newly exposed P0/P1 defect."
 )
 _SAFE_GIT_ARGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.pager=cat", "-c", "protocol.file.allow=never")
 _DIFF_FLAGS = ("diff", "--no-color", "--no-textconv", "--no-relative", "--no-ext-diff", "--ignore-submodules=none")

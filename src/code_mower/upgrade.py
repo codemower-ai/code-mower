@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import difflib
+import functools
 import hashlib
 import json
 import os
@@ -122,23 +123,32 @@ CODE_MOWER_WORKFLOW_MARKERS = (
 )
 
 
-_NO_DATE_YAML_LOADERS: dict[int, type[Any]] = {}
+_NO_DATE_YAML_LOADERS: dict[type[Any], type[Any]] = {}
+
+
+@functools.lru_cache(maxsize=256)
+def _load_yaml_cached(load_fn: Any, loader_cls: type[Any], text: str) -> Any:
+    return load_fn(text, Loader=loader_cls)
 
 
 def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
-    key = id(yaml_mod)
-    loader_cls = _NO_DATE_YAML_LOADERS.get(key)
+    base_loader = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
+    loader_cls = _NO_DATE_YAML_LOADERS.get(base_loader)
     if loader_cls is None:
-        class _NoDateSafeLoader(yaml_mod.SafeLoader):
+        class _NoDateSafeLoader(base_loader):
             pass
 
         _NoDateSafeLoader.yaml_implicit_resolvers = {
             ch: [(tag, rx) for tag, rx in entries if tag != "tag:yaml.org,2002:timestamp"]
-            for ch, entries in yaml_mod.SafeLoader.yaml_implicit_resolvers.items()
+            for ch, entries in base_loader.yaml_implicit_resolvers.items()
         }
-        _NO_DATE_YAML_LOADERS[key] = _NoDateSafeLoader
+        _NO_DATE_YAML_LOADERS[base_loader] = _NoDateSafeLoader
         loader_cls = _NoDateSafeLoader
-    return yaml_mod.load(text, Loader=loader_cls)
+    load_fn = yaml_mod.load
+    try:
+        return _load_yaml_cached(load_fn, loader_cls, text)
+    except TypeError:
+        return load_fn(text, Loader=loader_cls)
 
 
 def _load_yaml_module() -> Any | None:
@@ -1638,12 +1648,21 @@ def _sanitize_lint_error_message(msg: str, workflows: Sequence[tuple[str, str]])
     return KNOWN_TOKEN_PREFIX_RE.sub("[REDACTED_LITERAL]", out)
 
 
+def _base_load_yaml(yaml_mod: Any, text: str) -> Any:
+    loader_cls = getattr(yaml_mod, "CBaseLoader", yaml_mod.BaseLoader)
+    load_fn = yaml_mod.load
+    try:
+        return _load_yaml_cached(load_fn, loader_cls, text)
+    except TypeError:
+        return load_fn(text, Loader=loader_cls)
+
+
 def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expressions: bool = False) -> list[str]:
     yaml_mod = _load_yaml_module()
     found: list[str] = []
     if yaml_mod is not None:
         try:
-            wf = yaml_mod.load(text, Loader=yaml_mod.BaseLoader)
+            wf = _base_load_yaml(yaml_mod, text)
         except yaml_mod.YAMLError:
             wf = None
         if isinstance(wf, Mapping):
@@ -3779,6 +3798,8 @@ def _validate_existing_workflow_against_target(
     pin: str | None,
     template_raw_text: str | None = None,
 ) -> None:
+    if existing == target_rendered:
+        return
     ex_jobs = _extract_workflow_jobs_and_uses(existing)
     gen_jobs = _extract_workflow_jobs_and_uses(target_rendered)
     if extra_jobs := sorted(jid for jid in ex_jobs if jid not in gen_jobs):
@@ -4169,7 +4190,7 @@ def run_upgrade(
                 if rendered and not rendered.endswith("\n"):
                     rendered += "\n"
                 rendered += f"export {exp_k}\n"
-        if existing is not None and _is_github_workflow_path(rel_path):
+        if existing is not None and existing != rendered and _is_github_workflow_path(rel_path):
             raw_rendered = rendered
             base_secrets = set(GHA_SECRET_REF_RE.findall(raw_rendered))
             base_vars = set(GHA_VAR_REF_RE.findall(raw_rendered))

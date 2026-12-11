@@ -3,7 +3,9 @@ from lineage_consumer_fixtures import complete_pr, pinned_repo
 
 import io
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -1473,6 +1475,84 @@ class CodexAuditPrTests(unittest.TestCase):
             ),
         )
         self.assertEqual(cap._normalize_finding_file_path("/custom/wt/../../etc/passwd", roots=("/custom/wt",)), "/custom/wt/../../etc/passwd")
+
+    def test_codex_round1_exhaustive_vs_delta_scoped_prompt_guidance(self) -> None:
+        from code_mower import delta_audit
+
+        review_ctx = cap._CodexWrapperReviewContext(
+            stat="src/app.py | 1 +", diff="@@ -1,1 +1,1 @@\n+guard()\n",
+            was_truncated=False, full_diff_bytes=25, included_diff_bytes=25, hard_limit_bytes=1000,
+        )
+        r1_prompt = cap._codex_wrapper_review_prompt(
+            base_ref="origin/main", trusted_context="Plan text", review_context=review_ctx,
+        )
+        self.assertIn(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE, r1_prompt)
+        self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, r1_prompt)
+
+        delta_prompt = cap._codex_wrapper_review_prompt(
+            base_ref="origin/main", trusted_context="Plan text", review_context=review_ctx,
+            delta_context_text="## Prior Round Context\n- [P1] F1",
+        )
+        self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, delta_prompt)
+        self.assertNotIn(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE, delta_prompt)
+
+    def test_codex_subprocess_env_prepends_configured_and_active_venv_bin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_venv = root / "cfg-venv"
+            (cfg_venv / "bin").mkdir(parents=True)
+            (cfg_venv / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            active_venv = root / "active-venv"
+            (active_venv / "bin").mkdir(parents=True)
+            active_py3 = active_venv / "bin" / "python3"
+            active_py3.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            empty_venv = root / "empty-venv"
+            (empty_venv / "bin").mkdir(parents=True)
+
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": "/usr/bin:/bin", "PYTHONHOME": "/stale/py", "CODEX_AUDIT_VENV_PATH": str(cfg_venv)},
+                clear=True,
+            ):
+                env = cap._build_subprocess_env(None)
+                self.assertEqual(env["PATH"].split(os.pathsep)[0], str((cfg_venv / "bin").resolve()))
+                self.assertEqual(env["VIRTUAL_ENV"], str(cfg_venv.resolve()))
+                self.assertNotIn("PYTHONHOME", env)
+
+                # Explicit disable_venv suppresses env-var and active-venv injection.
+                disabled = cap._build_subprocess_env(None, disable_venv=True, include_active_venv=True)
+                self.assertEqual(disabled["PATH"], "/usr/bin:/bin")
+                self.assertNotIn("VIRTUAL_ENV", disabled)
+
+            with (
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "PYTHONHOME": "/stale/py"}, clear=True),
+                mock.patch.object(sys, "executable", str(active_py3)),
+                mock.patch.object(sys, "prefix", str(active_venv)),
+                mock.patch.object(sys, "base_prefix", "/opt/base-python"),
+            ):
+                env_active = cap._build_subprocess_env(None, include_active_venv=True)
+                self.assertEqual(env_active["PATH"].split(os.pathsep)[0], str((active_venv / "bin").resolve()))
+                self.assertEqual(env_active["VIRTUAL_ENV"], str(active_venv.resolve()))
+                self.assertNotIn("PYTHONHOME", env_active)
+                self.assertEqual(cap._discover_venv(root / "no-repo-venv"), active_venv.resolve())
+
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(empty_venv)}, clear=True):
+                env_missing = cap._build_subprocess_env(None)
+                self.assertEqual(env_missing["PATH"], "/usr/bin:/bin")
+                self.assertNotIn("VIRTUAL_ENV", env_missing)
+
+            # Empty CODEX_AUDIT_VENV_PATH disables active-venv fallback too.
+            with (
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": ""}, clear=True),
+                mock.patch.object(sys, "executable", str(active_py3)),
+                mock.patch.object(sys, "prefix", str(active_venv)),
+                mock.patch.object(sys, "base_prefix", "/opt/base-python"),
+            ):
+                env_optout = cap._build_subprocess_env(None, include_active_venv=True)
+                self.assertEqual(env_optout["PATH"], "/usr/bin:/bin")
+                self.assertNotIn("VIRTUAL_ENV", env_optout)
 
 
 if __name__ == "__main__":

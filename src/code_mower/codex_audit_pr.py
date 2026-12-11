@@ -70,6 +70,11 @@ from __future__ import annotations
 
 from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, policy_profiles as code_mower_policy_profiles
 from code_mower.context_contract import ContextError
+from code_mower.provider_runners.process import (
+    prepend_venv_to_env as _prepend_venv_to_env,
+    resolve_reviewer_venv_path as _resolve_reviewer_venv_path,
+    venv_has_python as _venv_has_python,
+)
 from code_mower.review_authority import AuthorityRequest as ReviewAuthorityRequest
 
 import argparse
@@ -84,7 +89,6 @@ import sys
 import tempfile
 import time
 import urllib.error
-import warnings
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1214,22 +1218,25 @@ def _build_review_context_diagnostics(
 
 
 def _discover_venv(local_repo: Path) -> Optional[Path]:
-    """Look for a venv at `<local_repo>/.venv/` and return its
-    ABSOLUTE path if it contains a working `bin/python`. Returns None
-    otherwise.
+    """Discover the Python venv to prepend to reviewer subprocess PATH.
 
-    Used by `audit_pr()` when `config.venv_path` is unset and
-    `config.disable_venv` is False, so most repos get the right
-    Python without any explicit configuration. Repos without a venv
-    (e.g. reference-app, which uses npm/vitest for tests) get a no-op.
-
-    The returned path is `resolve()`d so the subprocess (which runs
-    with `cwd=worktree_path`) can still find `bin/python` when the
-    caller's `local_repo` was a relative path. Round-4 P2 on PR #264.
+    Checks `CODEX_AUDIT_VENV_PATH` (empty string disables), `<local_repo>/.venv`,
+    and finally the active Python venv (`sys.executable`'s parent bin dir when
+    running inside a venv with `python3`). Returns None when no valid venv is
+    available.
     """
-    candidate = (local_repo / ".venv").resolve()
-    if (candidate / "bin" / "python").exists():
-        return candidate
+    candidate = _resolve_reviewer_venv_path(
+        None,
+        local_repo=local_repo,
+        env=os.environ,
+        env_var_names=("CODEX_AUDIT_VENV_PATH",),
+        include_active_venv=True,
+    )
+    if candidate is None or str(candidate) in ("", "."):
+        return None
+    abs_candidate = candidate.resolve()
+    if _venv_has_python(abs_candidate):
+        return abs_candidate
     return None
 
 
@@ -1237,31 +1244,16 @@ def _build_subprocess_env(
     venv_path: Optional[Path],
     *,
     temp_dir: Optional[Path] = None,
+    disable_venv: bool = False,
+    include_active_venv: bool = False,
 ) -> Dict[str, str]:
     """Return an env dict for the `codex review` subprocess.
 
-    When `venv_path` is a real path with `bin/python`, prepend
-    `<venv>/bin` to PATH and export VIRTUAL_ENV so any Python
-    invocations from `codex review` (pytest, diagnostic tools, etc.)
-    pick up the right interpreter. Also clear PYTHONHOME if set —
-    leaving it pointing at a different Python install breaks the
-    venv's site-packages resolution.
-
-    `venv_path` is `resolve()`d to an absolute path before injection.
-    The subprocess runs with `cwd=worktree_path`, so any RELATIVE
-    PATH entry would resolve from the temp worktree, not the
-    caller's cwd. Round-4 P2 on PR #264: previously a relative
-    `--venv-path .venv` got injected literally and the subprocess
-    then searched `<worktree>/.venv/bin` (which doesn't exist) and
-    silently fell back to the ambient interpreter.
-
-    No-op (returns os.environ unchanged) when `venv_path` is None
-    or its resolved form doesn't point at a working `bin/python`.
-    Codex P3 fix for PR #262 (issue tracked as Task #97): without
-    this, audits inherit the system PATH which on a typical macOS
-    dev box resolves to anaconda Python 3.7.6 with numpy 1.18 /
-    Pillow 9.5 — producing per-pixel drift relative to the
-    canonical .venv (3.12.13 / 2.3.5 / 12.2.0).
+    When `venv_path` (or `CODEX_AUDIT_VENV_PATH`, or the active Python venv
+    when `include_active_venv=True`) points at a real venv containing
+    `bin/python3` or `bin/python`, prepend `<venv>/bin` to PATH, export
+    `VIRTUAL_ENV`, and clear `PYTHONHOME` so reviewer subprocesses pick up the
+    Python 3.12 + PyYAML runtime instead of ambient system Python.
     """
     env = dict(os.environ)
     # The `codex review` subprocess executes scripts/tooling from the
@@ -1284,37 +1276,19 @@ def _build_subprocess_env(
             env["TEMP"] = temp_str
             env["TMP"] = temp_str
             env["PYTEST_DEBUG_TEMPROOT"] = temp_str
-    if venv_path is None:
-        return env
-    # Path("") and Path(".") both stringify as "." and resolve to cwd.
-    # If cwd happens to have ./bin/python (e.g. the audit machine
-    # was started from a directory shaped like a venv) the resolution
-    # below would naively inject cwd as VIRTUAL_ENV — exactly the
-    # silent-cwd-injection bug round-4 was meant to fix. Round-4
-    # round-2 P2 on PR #264: refuse to inject for empty-ish paths
-    # regardless of cwd contents. CLI callers never reach here with
-    # Path("") because main() routes `--venv-path ""` through
-    # `disable_venv=True`, but library callers can.
-    if str(venv_path) in ("", "."):
-        return env
-    abs_venv = venv_path.resolve()
-    if not (abs_venv / "bin" / "python").exists():
-        warnings.warn(
-            f"venv path {abs_venv} has no bin/python; "
-            "leaving subprocess environment unchanged",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        return env
-    venv_bin = str(abs_venv / "bin")
-    env["VIRTUAL_ENV"] = str(abs_venv)
-    existing_path = env.get("PATH", "")
-    env["PATH"] = (
-        f"{venv_bin}{os.pathsep}{existing_path}"
-        if existing_path else venv_bin
+    explicit_venv_passed = venv_path is not None
+    effective_venv = _resolve_reviewer_venv_path(
+        venv_path,
+        disable_venv=disable_venv,
+        env=os.environ,
+        env_var_names=("CODEX_AUDIT_VENV_PATH",),
+        include_active_venv=include_active_venv,
     )
-    env.pop("PYTHONHOME", None)
-    return env
+    return _prepend_venv_to_env(
+        env,
+        effective_venv,
+        warn_missing=explicit_venv_passed,
+    )
 
 
 def _trusted_repo_root() -> Path:
@@ -1370,7 +1344,7 @@ def preflight_codex_cli(config: AuditConfig) -> str:
         env_name="CODEX_CLI_PATH",
     )
 
-    env = _build_subprocess_env(None)
+    env = _build_subprocess_env(None, disable_venv=True)
     version = subprocess.run(
         [config.codex_cli_path, "--version"],
         capture_output=True,
@@ -1570,7 +1544,12 @@ def run_codex_review(
                     delta_context_text=delta_context_text,
                     private_evidence_text=config.private_evidence,
                 )
-                env = _build_subprocess_env(None, temp_dir=scratch_tmp)
+                env = _build_subprocess_env(
+                    config.venv_path,
+                    temp_dir=scratch_tmp,
+                    disable_venv=config.disable_venv,
+                    include_active_venv=not config.disable_venv,
+                )
         if not prompt:
             command = _codex_exec_command(
                 config,
@@ -1583,7 +1562,12 @@ def run_codex_review(
                 str(review_path),
             )
             cwd = worktree_path
-            env = _build_subprocess_env(config.venv_path, temp_dir=scratch_tmp)
+            env = _build_subprocess_env(
+                config.venv_path,
+                temp_dir=scratch_tmp,
+                disable_venv=config.disable_venv,
+                include_active_venv=not config.disable_venv,
+            )
         run_kwargs: Dict[str, Any] = {
             "progress": config.progress or AuditProgress("codex-audit"),
             "phase": "codex-review",
@@ -1778,6 +1762,11 @@ def _codex_wrapper_review_prompt(
         if review_context.was_truncated else
         "The diff was not truncated by the wrapper."
     )
+    round1_guidance_block = (
+        ""
+        if delta_context_text.strip()
+        else f"\n{code_mower_delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE}\n"
+    )
     return f"""You are Codex Audit, an automated Code Mower code-review lane.
 
 Review this pull request diff for correctness blockers. Do not execute code.
@@ -1785,7 +1774,7 @@ Focus on concrete P0/P1/P2 regressions, security issues, data loss, broken
 contracts, and missing validation that would make this unsafe to merge. P3
 comments are allowed but non-blocking. If there are no P0/P1/P2 findings,
 say that no merge-blocking regressions were found.
-
+{round1_guidance_block}
 Finding format and line-number requirements:
 - Each unified diff hunk line below is prefixed with its exact 1-based new-file
   line number (`L<line>: `) for added (`+`) and context (` `) lines, or `L-: `
@@ -2023,7 +2012,7 @@ def run_codex_verdict_structuring(
             capture_output=True,
             text=True,
             timeout=config.timeout,
-            env=_build_subprocess_env(None),
+            env=_build_subprocess_env(None, disable_venv=True),
         )
         if result.returncode != 0:
             return (
