@@ -492,9 +492,13 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertFalse(res.requeue_added)
                 assert res.decision is not None
                 self.assertEqual(res.decision.add_label, "")
-                self.assertEqual(res.decision.remove_labels, ("devin-audit-done", "devin-audit-blocked", "needs-devin-audit"))
+                self.assertEqual(
+                    res.decision.remove_labels,
+                    ("devin-audit-done", "devin-audit-blocked", "needs-devin-audit", "devin-audit-dispatch-pending"),
+                )
 
-        # Unresolved conflict between other builders or malformed trailer clears done/blocked/needs without stranding needs-*.
+        # Unresolved conflict between other builders or malformed trailer requeues needs-* (plus dispatch-pending marker
+        # when direct_workflow_dispatch=True) without permanently stripping non-excluded reviewers.
         for name, msgs in (
             ("unverified_other_conflict", ("C1\n\nCODE_MOWER_BUILDER:codex", "C2\n\nCODE_MOWER_BUILDER:claude")),
             ("invalid_trailer", ("Bad\n\nCODE_MOWER_BUILDER:mystery-bot",)),
@@ -502,13 +506,45 @@ class ClearStaleTests(unittest.TestCase):
             with self.subTest(case=name):
                 res = resolve_stale_clear_decision(
                     issue_number=123, current_head_sha=CURRENT_SHA, labels=["devin-audit-done"],
-                    comments=comments, config=self.config, commit_messages=msgs, author_exclusion_config=cfg,
+                    comments=comments, config=self.config, commit_messages=msgs,
+                    author_exclusion_config=cfg, direct_workflow_dispatch=True,
                 )
-                self.assertFalse(res.author_excluded or res.requeue_added)
-                self.assertTrue(res.dispatch_blocked)
+                self.assertFalse(res.author_excluded)
+                self.assertTrue(res.dispatch_blocked and res.requeue_added)
                 assert res.decision is not None
-                self.assertEqual(res.decision.add_label, "")
-                self.assertEqual(res.decision.remove_labels, ("devin-audit-done", "devin-audit-blocked", "needs-devin-audit"))
+                self.assertEqual(res.decision.add_label, "needs-devin-audit")
+                self.assertEqual(res.extra_add_labels, ("devin-audit-dispatch-pending",))
+
+        # Temporarily unresolved lineage_head_pending for a non-excluded reviewer preserves needs-* (never deletes it)
+        # and recovers cleanly once lineage records CURRENT_SHA.
+        stale_handoff = Chain.from_arrivals(
+            Target("owner/repo", 123, "devin/fix-1228", OLD_SHA),
+            [Episode(1, "owner/repo", 123, "devin/fix-1228", "devin", "codex", "c" * 40, OLD_SHA, "completed", "handoff")],
+        )
+        pending_comments = [_comment("owner", render_lineage(stale_handoff), created_at="2026-06-17T00:00:00Z")]
+        claude_cfg = load_lane_config("claude")
+        pending_needs = resolve_stale_clear_decision(
+            issue_number=123, current_head_sha=CURRENT_SHA, labels=["needs-claude-audit"],
+            comments=pending_comments, config=claude_cfg, repo="owner/repo",
+            pr_branch="devin/fix-1228", commit_messages=("Fix\n\nCODE_MOWER_BUILDER:codex",),
+            author_exclusion_config=cfg, lineage_authorities=("owner",), direct_workflow_dispatch=True,
+        )
+        self.assertIsNone(pending_needs.decision)
+        self.assertFalse(pending_needs.author_excluded)
+        self.assertTrue(pending_needs.dispatch_blocked)
+        self.assertIn("lineage_head_pending", pending_needs.reason)
+
+        pending_terminal = resolve_stale_clear_decision(
+            issue_number=123, current_head_sha=CURRENT_SHA, labels=["claude-audit-done"],
+            comments=pending_comments, config=claude_cfg, repo="owner/repo",
+            pr_branch="devin/fix-1228", commit_messages=("Fix\n\nCODE_MOWER_BUILDER:codex",),
+            author_exclusion_config=cfg, lineage_authorities=("owner",), direct_workflow_dispatch=True,
+        )
+        self.assertFalse(pending_terminal.author_excluded)
+        self.assertTrue(pending_terminal.dispatch_blocked and pending_terminal.requeue_added)
+        assert pending_terminal.decision is not None
+        self.assertEqual(pending_terminal.decision.add_label, "needs-claude-audit")
+        self.assertEqual(pending_terminal.extra_add_labels, ("claude-audit-dispatch-pending",))
 
         # Verified builder handoff (devin -> codex) preserves unrelated eligible reviewer (claude) and excludes contributors.
         handoff_chain = Chain.from_arrivals(
@@ -612,6 +648,7 @@ class ClearStaleTests(unittest.TestCase):
                     ("DELETE", "/repos/owner/repo/issues/42/labels/codex-audit-done"),
                     ("DELETE", "/repos/owner/repo/issues/42/labels/codex-audit-blocked"),
                     ("DELETE", "/repos/owner/repo/issues/42/labels/needs-codex-audit"),
+                    ("DELETE", "/repos/owner/repo/issues/42/labels/codex-audit-dispatch-pending"),
                 ])
 
         # Transient commit inspection errors preserve provably-current terminal labels, clear stale terminal labels
@@ -686,45 +723,48 @@ class ClearStaleTests(unittest.TestCase):
             self.assertTrue(payload["policy_error"])
             dispatch_mock.assert_not_called()
 
-        # Direct --dispatch-workflow: moved head + transient error clears stale terminal labels via DELETE
-        # without stranding needs-* (exit 1, zero dispatch); fresh stale requeue dispatches once; repeated run
-        # with needs-* already present does NOT duplicate paid dispatch.
+        # Direct --dispatch-workflow 1-bit recovery lifecycle:
+        # 1) Moved head + transient error replaces stale terminal label with needs-* + <lane>-audit-dispatch-pending (exit 1, zero dispatch).
+        # 2) Retry once resolved dispatches ONCE and removes <lane>-audit-dispatch-pending (exit 0).
+        # 3) Repeated run with only needs-* present fires ZERO duplicate paid dispatches (exit 0).
         wf_argv = [
             "--lane", "devin", "--repo", "owner/repo", "--pr", "42", "--head-sha", CURRENT_SHA,
             "--dispatch-workflow", "devin-audit-bridge.yml", "--dispatch-ref", "main",
             "--dispatch-input", "pr_number={pr}", "--json",
         ]
         wf_calls: list[tuple[str, str, dict[str, str]]] = []
+        applied.clear()
         requests.clear()
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
                 mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["devin-audit-done"]), \
                 mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
                 mock.patch.object(clear_stale, "fetch_pr_commit_messages", side_effect=OSError("timed out")), \
-                mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=lambda m, p, **_: requests.append((m, p))), \
+                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
+                mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=lambda m, p, **kw: requests.append((m, p, kw.get("body")))), \
                 mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
             out = io.StringIO()
             with redirect_stdout(out):
                 rc1 = clear_stale.main(wf_argv)
-        self.assertEqual((rc1, json.loads(out.getvalue())["dispatch_requested"], wf_calls), (1, False, []))
-        self.assertEqual(requests, [
-            ("DELETE", "/repos/owner/repo/issues/42/labels/devin-audit-done"),
-            ("DELETE", "/repos/owner/repo/issues/42/labels/devin-audit-blocked"),
-        ])
+        self.assertEqual((rc1, json.loads(out.getvalue())["dispatch_requested"], applied, wf_calls), (1, False, ["needs-devin-audit"], []))
+        self.assertEqual(requests, [("POST", "/repos/owner/repo/issues/42/labels", {"labels": ["devin-audit-dispatch-pending"]})])
 
-        applied.clear()
+        requests.clear()
+        wf_calls.clear()
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
-                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["devin-audit-done"]), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["needs-devin-audit", "devin-audit-dispatch-pending"]), \
                 mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
                 mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
-                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
+                mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=lambda m, p, **_: requests.append((m, p))), \
                 mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
             out = io.StringIO()
             with redirect_stdout(out):
                 rc2 = clear_stale.main(wf_argv)
-        self.assertEqual((rc2, json.loads(out.getvalue())["dispatch_requested"], applied), (0, True, ["needs-devin-audit"]))
+        payload2 = json.loads(out.getvalue())
+        self.assertEqual((rc2, payload2["dispatch_requested"], payload2["dispatch_recovery"]), (0, True, True))
         self.assertEqual(wf_calls, [("owner/repo", "devin-audit-bridge.yml", {"pr_number": "42"})])
+        self.assertEqual(requests, [("DELETE", "/repos/owner/repo/issues/42/labels/devin-audit-dispatch-pending")])
 
         wf_calls.clear()
         with mock.patch.dict(os.environ, env, clear=False), \

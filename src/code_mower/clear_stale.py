@@ -93,6 +93,10 @@ def _status_label(config: Any, status: str) -> str:
     return config.done_label if status == "done" else config.blocked_label
 
 
+def _dispatch_pending_label(config: Any) -> str:
+    return f"{config.name}-audit-dispatch-pending"
+
+
 @dataclass(frozen=True)
 class StaleClearResult:
     decision: Optional[LabelDecision]
@@ -108,6 +112,8 @@ class StaleClearResult:
     commit_inspection_error: Optional[str] = None
     policy_error: Optional[str] = None
     lineage_history_incomplete: bool = False
+    dispatch_recovery: bool = False
+    extra_add_labels: tuple[str, ...] = ()
 
 
 def _normalize_lane_name(lane_name: str) -> str:
@@ -276,14 +282,25 @@ def _evaluate_lineage_exclusion(
     return False, f"lineage unresolved ({decision.reason})"
 
 
-def _apply_clear_decision(repo: str, decision: LabelDecision, *, tokens: Sequence[GitHubToken]) -> None:
+def _apply_clear_decision(
+    repo: str,
+    decision: LabelDecision,
+    *,
+    tokens: Sequence[GitHubToken],
+    extra_add_labels: Sequence[str] = (),
+) -> None:
     if decision.add_label:
         apply_label_decision(repo, decision, tokens=tokens)
-        return
-    for label in decision.remove_labels:
+    else:
+        for label in decision.remove_labels:
+            github_request_with_fallback(
+                "DELETE", f"/repos/{repo}/issues/{decision.issue_number}/labels/{quote(label, safe='')}",
+                tokens=tokens, allow_missing=True,
+            )
+    if extra_add_labels:
         github_request_with_fallback(
-            "DELETE", f"/repos/{repo}/issues/{decision.issue_number}/labels/{quote(label, safe='')}",
-            tokens=tokens, allow_missing=True,
+            "POST", f"/repos/{repo}/issues/{decision.issue_number}/labels",
+            tokens=tokens, body={"labels": list(extra_add_labels)},
         )
 
 
@@ -345,7 +362,9 @@ def resolve_stale_clear_decision(
     terminal_labels = {config.done_label, config.blocked_label}
     present_terminal = terminal_labels.intersection(label_set)
     needs_present = config.needs_label in label_set
-    if not present_terminal and not needs_present:
+    pending_marker = _dispatch_pending_label(config)
+    dispatch_pending_present = pending_marker in label_set
+    if not present_terminal and not needs_present and not dispatch_pending_present:
         if policy_error:
             return StaleClearResult(
                 None, f"invalid author-exclusion policy: {policy_error}",
@@ -372,7 +391,7 @@ def resolve_stale_clear_decision(
     if excluded:
         decision = LabelDecision(
             issue_number=issue_number, add_label="",
-            remove_labels=(config.done_label, config.blocked_label, config.needs_label),
+            remove_labels=(config.done_label, config.blocked_label, config.needs_label, pending_marker),
             reviewed_sha=current_comment.reviewed_sha if current_comment else None,
             reason=f"cleared audit labels due to author exclusion: {lineage_reason}",
         )
@@ -404,20 +423,21 @@ def resolve_stale_clear_decision(
                 dispatch_blocked=True, commit_inspection_error=commit_inspection_error,
                 policy_error=policy_error, lineage_history_incomplete=lineage_history_incomplete,
             )
-        add_label = "" if direct_workflow_dispatch else config.needs_label
+        extra_add = (pending_marker,) if direct_workflow_dispatch and not dispatch_pending_present else ()
         decision = LabelDecision(
-            issue_number=issue_number, add_label=add_label,
+            issue_number=issue_number, add_label=config.needs_label,
             remove_labels=(config.done_label, config.blocked_label),
             reviewed_sha=current_comment.reviewed_sha if current_comment else None,
             reason=f"cleared stale terminal labels after head moved to {current_head_sha} ({reason})",
         )
         return StaleClearResult(
-            decision, reason, requeue_added=bool(add_label) and config.needs_label not in label_set,
+            decision, reason, requeue_added=config.needs_label not in label_set,
             trusted_terminal_status=current_comment.status if current_comment else None,
             trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
             trusted_terminal_author=current_comment.author if current_comment else None,
             dispatch_blocked=True, commit_inspection_error=commit_inspection_error,
             policy_error=policy_error, lineage_history_incomplete=lineage_history_incomplete,
+            extra_add_labels=extra_add,
         )
     if lineage_history_incomplete:
         reason = "comment history incomplete; cannot verify lineage"
@@ -425,32 +445,53 @@ def resolve_stale_clear_decision(
             return StaleClearResult(
                 None, reason, dispatch_blocked=True, lineage_history_incomplete=True,
             )
-        add_label = "" if direct_workflow_dispatch else config.needs_label
+        extra_add = (pending_marker,) if direct_workflow_dispatch and not dispatch_pending_present else ()
         decision = LabelDecision(
-            issue_number=issue_number, add_label=add_label,
+            issue_number=issue_number, add_label=config.needs_label,
             remove_labels=(config.done_label, config.blocked_label),
             reviewed_sha=None,
             reason=f"cleared stale terminal labels conservatively ({reason})",
         )
         return StaleClearResult(
-            decision, reason, requeue_added=bool(add_label) and config.needs_label not in label_set,
-            dispatch_blocked=True, lineage_history_incomplete=True,
+            decision, reason, requeue_added=config.needs_label not in label_set,
+            dispatch_blocked=True, lineage_history_incomplete=True, extra_add_labels=extra_add,
         )
     if lineage_reason:
+        if not present_terminal:
+            return StaleClearResult(
+                None, f"pending audit label retained ({lineage_reason})", dispatch_blocked=True,
+            )
+        extra_add = (pending_marker,) if direct_workflow_dispatch and not dispatch_pending_present else ()
         decision = LabelDecision(
-            issue_number=issue_number, add_label="",
-            remove_labels=(config.done_label, config.blocked_label, config.needs_label),
+            issue_number=issue_number, add_label=config.needs_label,
+            remove_labels=(config.done_label, config.blocked_label),
             reviewed_sha=current_comment.reviewed_sha if current_comment else None,
-            reason=f"cleared audit labels because {lineage_reason}",
+            reason=f"requeued terminal audit labels because {lineage_reason}",
         )
         return StaleClearResult(
-            decision, lineage_reason, requeue_added=False,
+            decision, lineage_reason, requeue_added=config.needs_label not in label_set,
             trusted_terminal_status=current_comment.status if current_comment else None,
             trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
             trusted_terminal_author=current_comment.author if current_comment else None,
-            dispatch_blocked=True,
+            dispatch_blocked=True, extra_add_labels=extra_add,
         )
     if not present_terminal:
+        if dispatch_pending_present:
+            recover = direct_workflow_dispatch and needs_present
+            return StaleClearResult(
+                LabelDecision(
+                    issue_number=issue_number, add_label="", remove_labels=(pending_marker,),
+                    reason=(
+                        "cleared pending dispatch marker after verification succeeded"
+                        if recover
+                        else "cleared obsolete pending dispatch marker"
+                    ),
+                ),
+                "deferred workflow dispatch ready after verification succeeded"
+                if recover
+                else "cleared obsolete pending dispatch marker",
+                dispatch_recovery=recover,
+            )
         return StaleClearResult(None, "no terminal audit labels present")
 
     if (
@@ -464,6 +505,18 @@ def resolve_stale_clear_decision(
         expected_label = _status_label(config, current_comment.status)
         wrong_terminal_labels = tuple(sorted(present_terminal - {expected_label}))
         if expected_label in label_set and not wrong_terminal_labels:
+            if dispatch_pending_present:
+                return StaleClearResult(
+                    LabelDecision(
+                        issue_number=issue_number, add_label="", remove_labels=(pending_marker,),
+                        reviewed_sha=current_comment.reviewed_sha,
+                        reason="cleared obsolete pending dispatch marker for current terminal label",
+                    ),
+                    "cleared obsolete pending dispatch marker for current terminal label",
+                    trusted_terminal_status=current_comment.status,
+                    trusted_terminal_sha=current_comment.reviewed_sha,
+                    trusted_terminal_author=current_comment.author,
+                )
             return StaleClearResult(
                 None,
                 (
@@ -474,11 +527,16 @@ def resolve_stale_clear_decision(
                 trusted_terminal_sha=current_comment.reviewed_sha,
                 trusted_terminal_author=current_comment.author,
             )
+        remove_mismatch = (
+            (config.needs_label, *wrong_terminal_labels, pending_marker)
+            if dispatch_pending_present
+            else (config.needs_label, *wrong_terminal_labels)
+        )
         return StaleClearResult(
             LabelDecision(
                 issue_number=issue_number,
                 add_label=expected_label,
-                remove_labels=(config.needs_label, *wrong_terminal_labels),
+                remove_labels=remove_mismatch,
                 reviewed_sha=current_comment.reviewed_sha,
                 reason=(
                     f"repaired terminal label mismatch for current head "
@@ -494,10 +552,15 @@ def resolve_stale_clear_decision(
             trusted_terminal_author=current_comment.author,
         )
 
+    stale_remove = (
+        (config.done_label, config.blocked_label, pending_marker)
+        if dispatch_pending_present
+        else (config.done_label, config.blocked_label)
+    )
     decision = LabelDecision(
         issue_number=issue_number,
         add_label=config.needs_label,
-        remove_labels=(config.done_label, config.blocked_label),
+        remove_labels=stale_remove,
         reviewed_sha=current_comment.reviewed_sha if current_comment else None,
         reason=(
             f"cleared stale terminal labels after head moved to {current_head_sha}"
@@ -510,6 +573,7 @@ def resolve_stale_clear_decision(
         trusted_terminal_status=current_comment.status if current_comment else None,
         trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
         trusted_terminal_author=current_comment.author if current_comment else None,
+        dispatch_recovery=direct_workflow_dispatch and dispatch_pending_present,
     )
 
 
@@ -694,7 +758,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"warning: {exc}; using conservative stale cleanup without dispatch", file=sys.stderr)
             comments = []
             lineage_history_incomplete = True
-        lane_labels = {config.done_label, config.blocked_label, config.needs_label}
+        lane_labels = {config.done_label, config.blocked_label, config.needs_label, _dispatch_pending_label(config)}
         if not policy_error and not lineage_history_incomplete and lane_labels.intersection(labels):
             try:
                 commit_messages = fetch_pr_commit_messages(repo, issue_number, pr_payload=pull_request, tokens=tokens)
@@ -724,9 +788,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     dispatch_requested = False
-    if result.decision is not None and not args.dry_run:
-        _apply_clear_decision(repo, result.decision, tokens=tokens)
-        if args.dispatch_workflow and result.requeue_added and not result.dispatch_blocked:
+    should_workflow_dispatch = (
+        bool(args.dispatch_workflow)
+        and not args.dry_run
+        and not result.dispatch_blocked
+        and (result.requeue_added or result.dispatch_recovery)
+    )
+    if (
+        should_workflow_dispatch
+        and result.dispatch_recovery
+        and result.decision is not None
+        and not result.decision.add_label
+    ):
+        dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
+        dispatch_inputs = _parse_dispatch_inputs(
+            args.dispatch_input,
+            issue_number=issue_number,
+            head_sha=current_head_sha,
+            lane=config.name,
+        )
+        dispatch_workflow(
+            repo,
+            args.dispatch_workflow,
+            ref=dispatch_ref,
+            inputs=dispatch_inputs,
+            tokens=tokens,
+        )
+        dispatch_requested = True
+        _apply_clear_decision(repo, result.decision, tokens=tokens, extra_add_labels=result.extra_add_labels)
+    elif result.decision is not None and not args.dry_run:
+        _apply_clear_decision(repo, result.decision, tokens=tokens, extra_add_labels=result.extra_add_labels)
+        if should_workflow_dispatch:
             dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
             dispatch_inputs = _parse_dispatch_inputs(
                 args.dispatch_input,
@@ -795,6 +887,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "commit_inspection_error": result.commit_inspection_error,
         "policy_error": result.policy_error,
         "lineage_history_incomplete": result.lineage_history_incomplete,
+        "dispatch_recovery": result.dispatch_recovery,
         "trusted_terminal": {
             "status": result.trusted_terminal_status,
             "reviewed_sha": result.trusted_terminal_sha,
