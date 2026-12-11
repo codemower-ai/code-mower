@@ -18,9 +18,20 @@ from .github_api import _github_api_json
 DEFAULT_HUMAN_TOKEN_SECRET = "DISPATCH_TOKEN"
 DEFAULT_HUMAN_TOKEN_EXPIRES_VAR = "DISPATCH_TOKEN_EXPIRES_AT"
 DEFAULT_GATE_AUTOMERGE_TOKEN_SECRET = "CODE_MOWER_GATE_" + "AUTOMERGE_TOKEN"
+GITHUB_APP_ID_SECRET = "CODE_MOWER_APP_ID"
+GITHUB_APP_PRIVATE_KEY_SECRET = "CODE_MOWER_APP_" + "PRIVATE_KEY"
 EXPIRY_WARNING_DAYS = 14
 NON_EXPIRING_TOKEN_VALUE = "never"
 EXPIRY_PLACEHOLDER_VALUES = {"YYYY-MM-DD", "<YYYY-MM-DD>"}
+
+
+def probe_github_app_secrets(*, gh_path: str, slug: str, http_timeout: int) -> dict[str, bool]:
+    app_id_payload, _ = _github_api_json(gh_path, f"repos/{slug}/actions/secrets/{GITHUB_APP_ID_SECRET}", http_timeout=http_timeout)
+    if app_id_payload is None:
+        return {"app_id_present": False, "private_key_present": False, "configured": False}
+    key_payload, _ = _github_api_json(gh_path, f"repos/{slug}/actions/secrets/{GITHUB_APP_PRIVATE_KEY_SECRET}", http_timeout=http_timeout)
+    has_key = key_payload is not None
+    return {"app_id_present": True, "private_key_present": has_key, "configured": has_key}
 
 
 def _owner_surface_value(
@@ -133,6 +144,7 @@ def check_human_automation_token(
     http_timeout: int,
     adoption: bool = False,
     adoption_posture: str = "reviewer-gate",
+    github_app_secrets_present: bool = False,
     now: datetime | None = None,
 ) -> DoctorCheck:
     token = human_automation_token_config(config)
@@ -146,6 +158,23 @@ def check_human_automation_token(
         "adoption_posture": adoption_posture,
     }
     if not detail["required"]:
+        if github_app_secrets_present:
+            return DoctorCheck(
+                name="github.human_automation_token",
+                status=STATUS_SKIP,
+                message=(
+                    f"GitHub App secrets ({GITHUB_APP_ID_SECRET} / "
+                    f"{GITHUB_APP_PRIVATE_KEY_SECRET}) are configured and "
+                    f"{slug} does not require a shared {secret_name} human automation token"
+                ),
+                detail={
+                    **detail,
+                    "auth_mode": "github_app_detected",
+                    "github_app_configured": True,
+                    "github_app_secrets_present": True,
+                    "owner_action": False,
+                },
+            )
         return DoctorCheck(
             name="github.human_automation_token",
             status=STATUS_SKIP,
@@ -161,6 +190,12 @@ def check_human_automation_token(
     if secret_payload is None:
         status = STATUS_WARN if adoption else _blocking_status_for_posture(adoption_posture)
         owner_action = status == STATUS_WARN
+        app_note = (
+            f" ({GITHUB_APP_ID_SECRET} / {GITHUB_APP_PRIVATE_KEY_SECRET} are present, "
+            f"but {secret_name} is still required by configured dispatch/labeler workflows)"
+            if github_app_secrets_present
+            else ""
+        )
         return DoctorCheck(
             name="github.human_automation_token",
             status=status,
@@ -171,9 +206,18 @@ def check_human_automation_token(
                     if status == STATUS_WARN
                     else ""
                 )
+                + app_note
             ),
             detail={
                 **detail,
+                **(
+                    {
+                        "github_app_configured": True,
+                        "github_app_secrets_present": True,
+                    }
+                    if github_app_secrets_present
+                    else {}
+                ),
                 "owner_action": owner_action,
                 "owner_action_kind": "human_automation_token",
                 "secret_check": secret_detail,
@@ -379,9 +423,12 @@ def check_gate_automerge_token(
 
 
 __all__ = (
+    "GITHUB_APP_ID_SECRET",
+    "GITHUB_APP_PRIVATE_KEY_SECRET",
     "check_gate_automerge_token",
     "check_human_automation_token",
     "gate_automerge_token_config",
     "human_automation_token_config",
     "human_automation_token_required",
+    "probe_github_app_secrets",
 )

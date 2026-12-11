@@ -148,7 +148,12 @@ def run_doctor(
     board_startup_grace: Any = None,
     checkout_present: bool | None = None,
     runner_environ: Mapping[str, str] | None = None,
+    gate_app_id: int | None = None,
+    fix_branch_protection: bool = False,
+    fix_branch_protection_dry_run: bool = False,
 ) -> DoctorReport:
+    if fix_branch_protection or gate_app_id is not None:
+        github = True
     config, templates, checks = load_inputs(config_path, provider_templates_path)
     # Devin is an explicit addition to the Claude + Codex default, so its stage
     # only runs for a repository that selected it or a caller that asked.
@@ -430,6 +435,43 @@ def run_doctor(
         )
 
     if "github" in enabled_stages:
+        config_validate_failed = any(
+            check.name == "config.validate" and check.status == STATUS_FAIL
+            for check in checks
+        )
+        using_starter_config = using_packaged_example or config_source in {
+            "packaged_starter",
+            "source_tree_starter",
+        }
+        if using_starter_config:
+            norm_slug = repo_slug.strip().lower()
+            placeholder_repo_target = (
+                not norm_slug
+                or repo_source == "git_remote"
+                or norm_slug == "owner/example"
+                or "todo_" in norm_slug
+            )
+        elif repo_slug:
+            norm_slug = repo_slug.strip().lower()
+            placeholder_repo_target = norm_slug == "owner/example" or "todo_" in norm_slug
+        else:
+            repo_slugs = [
+                str(repo.get("slug") or "").strip().lower()
+                for repo in (config.get("repositories") or [])
+                if isinstance(repo, Mapping) and str(repo.get("slug") or "").strip()
+            ]
+            placeholder_repo_target = any(
+                slug == "owner/example" or "todo_" in slug for slug in repo_slugs
+            )
+        abort_fix_reason = (
+            "config_validate_failed"
+            if (fix_branch_protection and config_validate_failed)
+            else (
+                "placeholder_repo_target"
+                if (fix_branch_protection and placeholder_repo_target)
+                else None
+            )
+        )
         checks.extend(
             check_github_setup(
                 config=config,
@@ -451,8 +493,29 @@ def run_doctor(
                     if (not packaged_observer_plan or bool(checkout_present))
                     else None
                 ),
+                gate_app_id=gate_app_id,
+                fix_branch_protection=fix_branch_protection and abort_fix_reason is None,
+                fix_branch_protection_dry_run=fix_branch_protection_dry_run and abort_fix_reason is None,
             )
         )
+        if abort_fix_reason is not None:
+            checks.append(
+                DoctorCheck(
+                    name="github.branch_protection",
+                    status=STATUS_FAIL,
+                    message=(
+                        "aborted --fix-branch-protection because config.validate failed"
+                        if abort_fix_reason == "config_validate_failed"
+                        else "aborted --fix-branch-protection because target repository is a starter or placeholder slug"
+                    ),
+                    detail={"fix_aborted": True, "reason": abort_fix_reason},
+                    remediation=(
+                        "Fix the `config.validate` errors in `code-mower.yml`, then rerun with `--fix-branch-protection`."
+                        if abort_fix_reason == "config_validate_failed"
+                        else "Pass an explicit non-placeholder `--repo OWNER/REPO` or configure a real `repositories[].slug` in `code-mower.yml`, then rerun with `--fix-branch-protection`."
+                    ),
+                )
+            )
 
     if "cloud" in enabled_stages:
         checks.append(check_cloud_token_surface())

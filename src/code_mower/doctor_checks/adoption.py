@@ -114,16 +114,29 @@ def config_with_repository_target(
     repositories = [
         repo for repo in config.get("repositories") or [] if isinstance(repo, Mapping)
     ]
-    source_repo = next(
-        (repo for repo in repositories if str(repo.get("slug") or "") == repo_slug),
-        repositories[0] if repositories else {},
+    target_norm = repo_slug.strip().lower()
+    declared_repo = next(
+        (repo for repo in repositories if str(repo.get("slug") or "").strip().lower() == target_norm),
+        None,
+    )
+    source_repo = (
+        declared_repo
+        if declared_repo is not None
+        else (repositories[0] if repositories else {})
     )
     default_branch = str(source_repo.get("default_branch") or "main")
     local_path_env = str(source_repo.get("local_path_env") or "")
     target: dict[str, str] = {"slug": repo_slug, "default_branch": default_branch}
     if local_path_env:
         target["local_path_env"] = local_path_env
-    return {**dict(config), "repositories": [target]}
+    updated: dict[str, Any] = {**dict(config), "repositories": [target]}
+    if declared_repo is None and isinstance(updated.get("owner_surface"), Mapping):
+        updated["owner_surface"] = {
+            key: value
+            for key, value in updated["owner_surface"].items()
+            if key not in {"gate_app_id", "owner_login"}
+        }
+    return updated
 
 
 def _configured_owner_login(config: Mapping[str, Any] | None) -> str:

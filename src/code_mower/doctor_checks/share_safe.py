@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
+import json
 import re
 from typing import Any
 
-from .models import DoctorReport
+from .models import DoctorCheck, DoctorReport
 
 
 LOCAL_PATH_REDACTION = "[local path hidden]"
@@ -23,6 +24,14 @@ _WINDOWS_PATH = re.compile(
     r"(?<![\w\\/])(?:[A-Za-z]:(?:[\\/]|[^\s'\"\\/]+[\\/])|\\\\|\\)[^\s'\"]+"
 )
 _POSIX_PATH = re.compile(r"(?<![\w:/])(?:~[\w.-]*[\\/]|/)[^\s'\"]+")
+_DOT_RELATIVE_PATH = re.compile(r"(?<![\w.:/\\])\.\.?[\\/][^\s'\"]+")
+_HIDDEN_DIR_RELATIVE_PATH = re.compile(r"(?<![\w.:/\\])\.[^\s'\"/\\]+[\\/][^\s'\"]+")
+_FILENAME_RELATIVE_PATH = re.compile(
+    r"(?<![\w.:/\\])(?:[^\s'\":/\\]+[\\/])+[^\s'\"/\\]*\.[A-Za-z0-9_~-]+"
+)
+_GITHUB_BRANCH_PROTECTION_ENDPOINT = re.compile(
+    r"(?<![\w.:/\\])repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/branches/[A-Za-z0-9_.%~-]+/protection/required_status_checks(?![\w./\\-])"
+)
 _RELATIVE_PATH = re.compile(
     r"(?<![\w.:/\\])(?:"
     r"\.\.?[\\/][^\s'\"]+|"
@@ -69,6 +78,15 @@ _PATH_VALUE_KEY_SUFFIXES = (
     "_template",
     "_templates",
 )
+_GITHUB_BRANCH_PROTECTION_REMOTE_KEYS = frozenset(
+    {
+        "patch_endpoint",
+        "planned_patch",
+        "required_status_context",
+        "required_status_contexts",
+        "required_status_check_bindings",
+    }
+)
 
 
 def _redact_matches(line: str, pattern: re.Pattern[str]) -> str:
@@ -82,9 +100,30 @@ def _redact_matches(line: str, pattern: re.Pattern[str]) -> str:
     return "".join(pieces)
 
 
-def redact_local_path_text(value: str) -> str:
-    """Return text with local path-shaped content removed conservatively."""
+_EXPLICIT_LOCAL_PATH_PATTERNS = (
+    _QUOTED_LOCAL_PATH,
+    _FILE_URI,
+    _WINDOWS_PATH,
+    _POSIX_PATH,
+    _DOT_RELATIVE_PATH,
+    _HIDDEN_DIR_RELATIVE_PATH,
+    _FILENAME_RELATIVE_PATH,
+)
+_ALL_LOCAL_PATH_PATTERNS = (
+    _QUOTED_LOCAL_PATH,
+    _FILE_URI,
+    _WINDOWS_PATH,
+    _POSIX_PATH,
+    _RELATIVE_PATH,
+)
 
+
+def _redact_text_with_patterns(
+    value: str,
+    patterns: tuple[re.Pattern[str], ...],
+    *,
+    preserve_pattern: re.Pattern[str] = _NONLOCAL_URI,
+) -> str:
     redacted: list[str] = []
     for line in value.split("\n"):
         pieces: list[str] = []
@@ -92,30 +131,54 @@ def redact_local_path_text(value: str) -> str:
         # A URL may itself contain path-looking query values or enough slash
         # components to resemble a relative path. Keep each non-file URI whole
         # and apply the filesystem recognizers only to the text around it.
-        for uri in _NONLOCAL_URI.finditer(line):
-            current = line[position : uri.start()]
-            for pattern in (
-                _QUOTED_LOCAL_PATH,
-                _FILE_URI,
-                _WINDOWS_PATH,
-                _POSIX_PATH,
-                _RELATIVE_PATH,
-            ):
+        for kept in preserve_pattern.finditer(line):
+            current = line[position : kept.start()]
+            for pattern in patterns:
                 current = _redact_matches(current, pattern)
-            pieces.extend((current, uri.group(0)))
-            position = uri.end()
+            pieces.extend((current, kept.group(0)))
+            position = kept.end()
         current = line[position:]
-        for pattern in (
-            _QUOTED_LOCAL_PATH,
-            _FILE_URI,
-            _WINDOWS_PATH,
-            _POSIX_PATH,
-            _RELATIVE_PATH,
-        ):
+        for pattern in patterns:
             current = _redact_matches(current, pattern)
         pieces.append(current)
         redacted.append("".join(pieces))
     return "\n".join(redacted)
+
+
+def redact_local_path_text(value: str) -> str:
+    """Return text with local path-shaped content removed conservatively."""
+
+    return _redact_text_with_patterns(value, _ALL_LOCAL_PATH_PATTERNS)
+
+
+_EXPLICIT_PRESERVE_PATTERN = re.compile(
+    f"(?i:{_NONLOCAL_URI.pattern.removeprefix('(?i)')})|(?:{_GITHUB_BRANCH_PROTECTION_ENDPOINT.pattern})"
+)
+
+
+def _redact_explicit_local_path_text(value: str) -> str:
+    """Redact local paths while preserving extensionless GitHub identifiers and endpoints."""
+
+    return _redact_text_with_patterns(
+        value,
+        _EXPLICIT_LOCAL_PATH_PATTERNS,
+        preserve_pattern=_EXPLICIT_PRESERVE_PATTERN,
+    )
+
+
+def _redact_explicit_local_paths(value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_explicit_local_path_text(value)
+    if isinstance(value, Mapping):
+        return {
+            (_redact_explicit_local_path_text(key) if isinstance(key, str) else key): _redact_explicit_local_paths(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, tuple):
+        return tuple(_redact_explicit_local_paths(item) for item in value)
+    if isinstance(value, list):
+        return [_redact_explicit_local_paths(item) for item in value]
+    return value
 
 
 def _is_path_value_key(key: object) -> bool:
@@ -160,26 +223,79 @@ def redact_local_paths(value: Any) -> Any:
     return value
 
 
-def share_safe_doctor_report(report: DoctorReport) -> DoctorReport:
-    """Preserve the doctor schema while redacting every local path value."""
+def _preserved_branch_protection_tokens(detail: Mapping[str, Any]) -> tuple[str, ...]:
+    tokens: list[str] = []
+    endpoint = detail.get("patch_endpoint")
+    if isinstance(endpoint, str) and endpoint.startswith("repos/") and not any(ch.isspace() for ch in endpoint):
+        tokens.append(endpoint)
+    planned_patch = detail.get("planned_patch")
+    if isinstance(planned_patch, Mapping):
+        tokens.append(json.dumps(planned_patch, sort_keys=True))
+    context = detail.get("required_status_context")
+    if isinstance(context, str) and context:
+        tokens.append(context)
+    return tuple(sorted(set(tokens), key=len, reverse=True))
 
-    checks = tuple(
-        replace(
+
+def _redact_text_preserving(value: str, preserved: Sequence[str]) -> str:
+    if not preserved:
+        return redact_local_path_text(value)
+    pattern = re.compile("|".join(re.escape(token) for token in preserved))
+    pieces: list[str] = []
+    position = 0
+    for match in pattern.finditer(value):
+        pieces.append(redact_local_path_text(value[position : match.start()]))
+        pieces.append(_redact_explicit_local_path_text(match.group(0)))
+        position = match.end()
+    pieces.append(redact_local_path_text(value[position:]))
+    return "".join(pieces)
+
+
+def _share_safe_check(check: DoctorCheck) -> DoctorCheck:
+    if check.name == "github.branch_protection" and isinstance(check.detail, Mapping):
+        preserved = _preserved_branch_protection_tokens(check.detail)
+        detail = {
+            (redact_local_path_text(key) if isinstance(key, str) else key): (
+                _redact_explicit_local_paths(item)
+                if key in _GITHUB_BRANCH_PROTECTION_REMOTE_KEYS
+                else (
+                    _redact_known_path_value(item)
+                    if _is_path_value_key(key)
+                    else redact_local_paths(item)
+                )
+            )
+            for key, item in check.detail.items()
+        }
+        return replace(
             check,
-            message=redact_local_path_text(check.message),
-            detail=(
-                redact_local_paths(check.detail)
-                if isinstance(check.detail, Mapping)
-                else check.detail
-            ),
+            message=_redact_text_preserving(check.message, preserved),
+            detail=detail,
             remediation=(
-                redact_local_path_text(check.remediation)
+                _redact_text_preserving(check.remediation, preserved)
                 if check.remediation is not None
                 else None
             ),
         )
-        for check in report.checks
+    return replace(
+        check,
+        message=redact_local_path_text(check.message),
+        detail=(
+            redact_local_paths(check.detail)
+            if isinstance(check.detail, Mapping)
+            else check.detail
+        ),
+        remediation=(
+            redact_local_path_text(check.remediation)
+            if check.remediation is not None
+            else None
+        ),
     )
+
+
+def share_safe_doctor_report(report: DoctorReport) -> DoctorReport:
+    """Preserve the doctor schema while redacting every local path value."""
+
+    checks = tuple(_share_safe_check(check) for check in report.checks)
     return replace(
         report,
         config_path=LOCAL_PATH_REDACTION if report.config_path else report.config_path,

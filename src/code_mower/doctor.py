@@ -31,6 +31,7 @@ ACTIONS_COST_SAMPLE_DEFAULT = _doctor_checks.ACTIONS_COST_SAMPLE_DEFAULT
 ACTIONS_COST_SAMPLE_MAX = _doctor_checks.ACTIONS_COST_SAMPLE_MAX
 DEFAULT_CLOUD_TOKEN_DIR = _doctor_checks.DEFAULT_CLOUD_TOKEN_DIR
 DEFAULT_CLOUD_TOKEN_ENV = _doctor_checks.DEFAULT_CLOUD_TOKEN_ENV
+GITHUB_ACTIONS_APP_ID = _doctor_checks.GITHUB_ACTIONS_APP_ID
 STATUS_FAIL = _doctor_checks.STATUS_FAIL
 STATUS_PASS = _doctor_checks.STATUS_PASS
 STATUS_SKIP = _doctor_checks.STATUS_SKIP
@@ -425,6 +426,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="inspect GitHub repo visibility, branch protection, and provider setup hints",
     )
     parser.add_argument(
+        "--fix-branch-protection",
+        action="store_true",
+        help="patch code-mower/gate branch protection to Any source (app_id: -1) or --gate-app-id, preserving other contexts and strict",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview --fix-branch-protection PATCH payload without mutating GitHub branch protection",
+    )
+    parser.add_argument(
+        "--gate-app-id",
+        type=int,
+        default=None,
+        help="expected GitHub App ID for code-mower/gate branch protection (or target app_id for --fix-branch-protection)",
+    )
+    parser.add_argument(
         "--cloud",
         action="store_true",
         help="check optional Code Mower Cloud token setup without reading or printing token values",
@@ -530,6 +547,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if any(v is not None for v in (args.max_loc, args.max_files, args.max_diff_bytes)) and not args.pr_budget:
         parser.error("--max-loc, --max-files, and --max-diff-bytes require --pr-budget")
+    if args.dry_run and not args.fix_branch_protection:
+        parser.error("--dry-run requires --fix-branch-protection")
+    if args.gate_app_id is not None and (
+        args.gate_app_id <= 0 or args.gate_app_id == GITHUB_ACTIONS_APP_ID
+    ):
+        parser.error(
+            f"--gate-app-id must be a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)"
+        )
+    if args.fix_branch_protection or args.gate_app_id is not None:
+        args.github = True
     runner_environ = None
     if args.runner_env_file is not None:
         if not args.runner:
@@ -635,6 +662,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             # callers keep the single observation.
             board_startup_grace=board_startup_grace(),
             runner_environ=runner_environ,
+            gate_app_id=args.gate_app_id,
+            fix_branch_protection=args.fix_branch_protection,
+            fix_branch_protection_dry_run=args.dry_run,
             **({'context_online': True} if args.context_online else {}),
             **({'context_state_dir': args.context_state_dir} if args.context_state_dir is not None else {}),
         )

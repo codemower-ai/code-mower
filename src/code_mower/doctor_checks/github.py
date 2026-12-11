@@ -14,6 +14,7 @@ from .adoption import detect_repo_slug
 from .common import (
     ACTIONS_COST_SAMPLE_DEFAULT,
     DoctorCheck,
+    STATUS_FAIL,
     STATUS_PASS,
     STATUS_WARN,
 )
@@ -24,15 +25,25 @@ from .github_actions import (
 )
 from .github_actions_permissions import check_actions_permissions
 from .github_actions_policies import check_pull_request_target_policy
-from .github_branch import check_branch_protection
+from .github_branch import (
+    GITHUB_ACTIONS_APP_ID,
+    check_branch_protection,
+    validate_gate_app_id,
+)
 from .github_config import configured_repositories, selected_saas_or_hosted_lanes
-from .github_human_token import check_gate_automerge_token, check_human_automation_token
+from .github_human_token import (
+    check_gate_automerge_token,
+    check_human_automation_token,
+    probe_github_app_secrets,
+)
 from .github_provider import check_private_repo_provider_surface
 from .github_repo import (
+    check_commit_statuses_read,
     check_repo_auto_merge,
     check_repo_metadata,
     check_repo_permissions,
 )
+from .github_trusted_authors import check_trusted_bot_authors_human_owner
 
 
 def _resolve_git_toplevel(path: Path) -> Path:
@@ -104,6 +115,22 @@ def _resolve_repo_checkout(
     return None
 
 
+def _resolve_gate_app_id(
+    config: Mapping[str, Any],
+    explicit_gate_app_id: int | None,
+) -> tuple[int | None, str | None]:
+    if explicit_gate_app_id is not None:
+        return validate_gate_app_id(explicit_gate_app_id, label="gate_app_id")
+    surface = config.get("owner_surface")
+    if isinstance(surface, Mapping) and surface.get("gate_app_id") is not None:
+        return validate_gate_app_id(
+            surface["gate_app_id"],
+            label="owner_surface.gate_app_id",
+            allow_numeric_string=True,
+        )
+    return None, None
+
+
 def check_github_setup(
     *,
     config: Mapping[str, Any],
@@ -118,22 +145,26 @@ def check_github_setup(
     repo_source: str = "",
     checkout_repo_slug: str | None = None,
     fallback_checkout_root: Path | None = None,
+    gate_app_id: int | None = None,
+    fix_branch_protection: bool = False,
+    fix_branch_protection_dry_run: bool = False,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     gh_path = shutil.which("gh")
     if not gh_path:
-        return [
+        missing_cli = [
             DoctorCheck(
                 name="github.cli",
-                status=STATUS_WARN,
+                status=STATUS_FAIL if fix_branch_protection else STATUS_WARN,
                 message="GitHub setup checks require the gh CLI",
-                detail={"gh_path": ""},
+                detail={"gh_path": "", **({"fix_aborted": True} if fix_branch_protection else {})},
                 remediation=(
                     "Install GitHub CLI, run `gh auth login`, then rerun "
                     "`code-mower doctor --github`."
                 ),
             )
         ]
+        return missing_cli
 
     checks.append(
         DoctorCheck(
@@ -153,8 +184,9 @@ def check_github_setup(
         checks.append(
             DoctorCheck(
                 name="github.repositories",
-                status=STATUS_WARN,
+                status=STATUS_FAIL if fix_branch_protection else STATUS_WARN,
                 message="config declares no repositories for GitHub setup checks",
+                detail={"fix_aborted": True} if fix_branch_protection else None,
                 remediation=(
                     "Add repositories[].slug entries to code-mower.yml before "
                     "running GitHub-backed audits."
@@ -192,6 +224,16 @@ def check_github_setup(
         checks.append(metadata_check)
         if metadata is None:
             unknown_visibility_repos.append(slug)
+            if fix_branch_protection:
+                checks.append(
+                    DoctorCheck(
+                        name="github.branch_protection",
+                        status=STATUS_FAIL,
+                        message=f"{slug} aborted branch protection repair: repository metadata unavailable",
+                        detail={"repo": slug, "fix_aborted": True},
+                        remediation="Verify `gh auth` can read repository metadata, then rerun with `--fix-branch-protection`.",
+                    )
+                )
             continue
 
         if metadata.is_private:
@@ -207,9 +249,49 @@ def check_github_setup(
             fallback_checkout_root=fallback_checkout_root,
             fallback_checkout_slug=resolved_fallback_slug,
         )
+        effective_gate_app_id, gate_app_id_error = _resolve_gate_app_id(config, gate_app_id)
+        app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
+        github_app_secrets_present = bool(app_secrets.get("configured"))
+        github_app_configured = effective_gate_app_id is not None
+        branch_protection_check = (
+            DoctorCheck(
+                name="github.branch_protection",
+                status="fail",
+                message=f"{slug}@{metadata.default_branch} aborted branch protection check: {gate_app_id_error}",
+                detail={
+                    "repo": slug,
+                    "default_branch": metadata.default_branch,
+                    "invalid_gate_app_id": True,
+                    "fix_aborted": bool(fix_branch_protection),
+                },
+                remediation=(
+                    f"Set `owner_surface.gate_app_id` to a positive GitHub App ID other than "
+                    f"{GITHUB_ACTIONS_APP_ID}, or remove it to allow Any source."
+                ),
+            )
+            if gate_app_id_error is not None
+            else check_branch_protection(
+                gh_path=gh_path,
+                slug=slug,
+                default_branch=metadata.default_branch,
+                http_timeout=http_timeout,
+                required_status_context=(
+                    "code-mower/gate"
+                    if (has_merge_authority or fix_branch_protection or effective_gate_app_id is not None)
+                    else None
+                ),
+                adoption=adoption,
+                github_app_configured=github_app_configured,
+                github_app_secrets_present=github_app_secrets_present,
+                gate_app_id=effective_gate_app_id,
+                fix_branch_protection=fix_branch_protection,
+                dry_run=fix_branch_protection_dry_run,
+            )
+        )
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),
+                check_commit_statuses_read(gh_path=gh_path, slug=slug, default_branch=metadata.default_branch, http_timeout=http_timeout),
                 check_actions_permissions(
                     gh_path=gh_path,
                     slug=slug,
@@ -236,22 +318,14 @@ def check_github_setup(
                     http_timeout=http_timeout,
                     sample_limit=actions_cost_sample,
                 ),
-                check_branch_protection(
-                    gh_path=gh_path,
-                    slug=slug,
-                    default_branch=metadata.default_branch,
-                    http_timeout=http_timeout,
-                    required_status_context=(
-                        "code-mower/gate" if has_merge_authority else None
-                    ),
-                    adoption=adoption,
-                ),
+                branch_protection_check,
                 check_recent_pr_diff_median(
                     gh_path=gh_path,
                     slug=slug,
                     hard_limit_bytes=audit_limit_settings.max_diff_hard_limit_bytes,
                     http_timeout=http_timeout,
                 ),
+                check_trusted_bot_authors_human_owner(gh_path=gh_path, slug=slug, repo_payload=metadata.payload, config=config, http_timeout=http_timeout),
             ]
         )
         checks.append(
@@ -263,6 +337,7 @@ def check_github_setup(
                 http_timeout=http_timeout,
                 adoption=adoption,
                 adoption_posture=adoption_posture,
+                github_app_secrets_present=github_app_secrets_present,
             )
         )
         if has_merge_authority:
