@@ -197,44 +197,44 @@ def apply_commit_msg_hook(msg_file: Path | str, *, fallback_builder: str | None 
     if (builder := canonicalize_builder(fallback_builder) if builder is None and fallback_builder else builder) is None:
         return False
 
-    lines = [ln.rstrip("\r") for ln in msg_path.read_text(encoding="utf-8", errors="replace").splitlines()]
+    lines = [ln.rstrip("\r") for ln in msg_path.read_bytes().decode("latin-1").splitlines()]
     non_blank = [ln for ln in lines if ln.strip()]
     if not non_blank:
         return False
     cleanup = (_git_stdout(cwd, "config", "--get", "commit.cleanup") or "default").lower()
-    cc = _detect_comment_char(lines, _git_stdout(cwd, "config", "--get", "core.commentString") or _git_stdout(cwd, "config", "--get", "core.commentChar") or "#")
+    raw_cc = _git_stdout(cwd, "config", "--get", "core.commentString") or _git_stdout(cwd, "config", "--get", "core.commentChar") or "#"
+    cc = _detect_comment_char(lines, raw_cc).encode("utf-8").decode("latin-1")
     if all(ln.startswith(cc) for ln in non_blank) and (cleanup == "strip" or (cleanup == "default" and (len(non_blank) >= 2 or all(ln == cc or ln.startswith(f"{cc} ") for ln in non_blank)))):
         return False
 
-    cut, strip_c = len(lines), cleanup == "strip"
-    if cleanup not in {"verbatim", "whitespace"}:
+    cut = len(lines)
+    if cleanup in {"scissors", "default", "strip"}:
         sc = next((i for i, ln in enumerate(lines) if ln.startswith(f"{cc} ") and _SCISSOR_RE.search(ln)), len(lines))
-        if cleanup == "scissors":
-            cut = sc
-        else:
-            count, first_c, idx = (1 if sc < len(lines) else 0), sc, sc - 1
+        cut = sc
+        if cleanup == "strip":
+            idx = sc - 1
             while idx >= 0 and (not lines[idx].strip() or lines[idx].startswith(cc)):
                 if lines[idx].startswith(cc):
-                    count, first_c = count + 1, idx
+                    cut = idx
                 idx -= 1
-            if sc < len(lines) or (cleanup == "strip" and count >= 1) or (cleanup == "default" and count >= 2):
-                cut, strip_c = first_c, True
 
     body_lines = lines[:cut]
     while body_lines and not body_lines[-1].strip():
         body_lines.pop()
-    body_norm = _norm_body(body_lines, strip_comments=strip_c, comment_char=cc)
-    if not body_lines or not body_norm or _AUTOSQUASH_RE.match(next(ln for ln in body_lines if ln.strip())):
+    if not body_lines or _AUTOSQUASH_RE.match(next(ln for ln in body_lines if ln.strip())):
         return False
     if tmpl_raw := _git_stdout(cwd, "config", "--path", "--get", "commit.template"):
         tp = Path(tmpl_raw) if Path(tmpl_raw).is_absolute() else (cwd / tmpl_raw)
-        if tp.is_file() and body_norm == _norm_body([ln.rstrip("\r") for ln in tp.read_text(encoding="utf-8", errors="replace").splitlines()], strip_comments=strip_c, comment_char=cc):
-            return False
+        if tp.is_file():
+            ts = cleanup in {"strip", "default"}
+            tn = _norm_body([ln.rstrip("\r") for ln in tp.read_bytes().decode("latin-1").splitlines()], strip_comments=ts, comment_char=cc)
+            if tn and _norm_body(body_lines, strip_comments=ts, comment_char=cc) == tn:
+                return False
 
     is_trailer, existing = _inspect_final_trailer_block(body_lines)
     if is_trailer and builder in existing:
         return False
-    msg_path.write_text("\n".join([*body_lines, *([] if is_trailer else [""]), f"CODE_MOWER_BUILDER:{builder}", *lines[cut:]]) + "\n", encoding="utf-8")
+    msg_path.write_bytes(("\n".join([*body_lines, *([] if is_trailer else [""]), f"CODE_MOWER_BUILDER:{builder}", *lines[cut:]]) + "\n").encode("latin-1"))
     return True
 
 

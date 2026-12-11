@@ -165,61 +165,62 @@ class AgentSetupTests(unittest.TestCase):
             loc_empty.write_text("\n# Bitte geben Sie die Commit-Nachricht ein.\n# Auf Branch feat/demo\n", encoding="utf-8")
             self.assertFalse(agent_setup.apply_commit_msg_hook(loc_empty, fallback_builder="claude", repo_root=repo, env=env))
             self.assertNotIn("CODE_MOWER_BUILDER", loc_empty.read_text(encoding="utf-8"))
-            # `#`-prefixed subject, existing trailer block, prose mention, `fixup!` skip, and `--amend --no-edit` after `#note`.
+            # `#`-prefixed subjects, multi-`#` `-m`/`-F` bodies, trailers, prose mentions, `fixup!` skip, and `--amend --no-edit` after `#note`.
             for idx, (msg, snippet, expected) in enumerate((
                 ("#123: fix bug", "#123: fix bug\n\nCODE_MOWER_BUILDER:claude", ("claude",)),
+                ("Fix\n\n# note 1\n# note 2", "# note 1\n# note 2\n\nCODE_MOWER_BUILDER:claude", ("claude",)),
                 ("feat: signed\n\nSigned-off-by: Dev <dev@example.invalid>", "Signed-off-by: Dev <dev@example.invalid>\nCODE_MOWER_BUILDER:claude", ("claude",)),
                 ("feat: prose\n\nCODE_MOWER_BUILDER:foo\n\nMore prose.", "More prose.\n\nCODE_MOWER_BUILDER:claude", ("claude",)),
                 ("fixup! feat: via hook", "fixup! feat: via hook", ()),
             ), start=4):
                 got = _commit_msg(f"x = {idx}\n", msg)
                 self.assertEqual((snippet in got, builder_lineage.extract_commit_builder_trailers(got)), (True, expected))
-            (repo / "app.py").write_text("x = 8\n", encoding="utf-8")
+            (repo / "app.py").write_text("x = 9\n", encoding="utf-8")
             _git(repo, "add", "app.py", env=git_env)
             _git(repo, "commit", "--no-verify", "-m", "feat: with hash\n\n#note", env=git_env)
             _git(repo, "commit", "--amend", "--no-edit", env=git_env)
             note_msg = _git(repo, "log", "-1", "--format=%B")
             self.assertEqual((note_msg.rstrip().endswith("#note\n\nCODE_MOWER_BUILDER:claude"), builder_lineage.extract_commit_builder_trailers(note_msg)), (True, ("claude",)))
-            # Direct hook invocation preserves `#`, localized, and custom `;` editor comments, skips merge, and fails safe on ambiguity.
+            # Non-UTF-8 `i18n.commitEncoding=ISO-8859-1` with `-F` preserves raw Latin-1 bytes untouched.
+            _git(repo, "config", "i18n.commitEncoding", "ISO-8859-1")
+            (latin1 := tmp_path / "latin1.txt").write_bytes(b"Fix caf\xe9\n\n# note 1\n# note 2\n")
+            (repo / "app.py").write_text("x = 10\n", encoding="utf-8")
+            _git(repo, "add", "app.py", env=git_env)
+            subprocess.run(["git", "commit", "-F", str(latin1)], cwd=repo, env=git_env, check=True, capture_output=True)
+            _git(repo, "config", "--unset", "i18n.commitEncoding")
+            self.assertIn(b"Fix caf\xe9\n\n# note 1\n# note 2\n\nCODE_MOWER_BUILDER:claude\n", subprocess.run(["git", "cat-file", "commit", "HEAD"], cwd=repo, check=True, capture_output=True).stdout)
+            # Explicit `commit.cleanup=strip` preserves `#` / `;` comments; merge & ambiguity skip safely.
+            _git(repo, "config", "commit.cleanup", "strip")
             for cc, raw, want in (
                 (None, "feat: comments\n\n# Bitte geben Sie die Commit-Nachricht ein.\n# Auf Branch feat/demo\n", "feat: comments\n\nCODE_MOWER_BUILDER:claude\n# Bitte geben Sie die Commit-Nachricht ein.\n# Auf Branch feat/demo\n"),
                 (";", "#123: keep hash\n\n; Please enter the commit message\n; On branch feat/demo\n", "#123: keep hash\n\nCODE_MOWER_BUILDER:claude\n; Please enter the commit message\n; On branch feat/demo\n"),
             ):
                 if cc:
                     _git(repo, "config", "core.commentChar", cc)
-                mf = tmp_path / f"COMMIT_{cc or 'hash'}"
-                mf.write_text(raw, encoding="utf-8")
+                (mf := tmp_path / f"COMMIT_{cc or 'hash'}").write_text(raw, encoding="utf-8")
                 subprocess.run([str(hook_path), str(mf)], cwd=repo, env=git_env, check=True)
                 if cc:
                     _git(repo, "config", "--unset", "core.commentChar")
                 self.assertEqual(mf.read_text(encoding="utf-8"), want)
+            _git(repo, "config", "--unset", "commit.cleanup")
             (repo / ".git" / "MERGE_HEAD").write_text("0" * 40 + "\n", encoding="utf-8")
-            mf = tmp_path / "MSG_MERGE"
-            mf.write_text("Merge branch 'main'\n", encoding="utf-8")
+            (mf := tmp_path / "MSG_MERGE").write_text("Merge branch 'main'\n", encoding="utf-8")
             subprocess.run([str(hook_path), str(mf)], cwd=repo, env=git_env, check=True)
             (repo / ".git" / "MERGE_HEAD").unlink()
-            self.assertEqual(mf.read_text(encoding="utf-8"), "Merge branch 'main'\n")
-            # Ambiguous multi-vendor sentinels fail safe (no trailer stamped).
-            amb_file = tmp_path / "MSG_AMB"
-            amb_file.write_text("feat: amb\n", encoding="utf-8")
+            (amb := tmp_path / "MSG_AMB").write_text("feat: amb\n", encoding="utf-8")
             with redirect_stderr(StringIO()) as amb_err:
-                self.assertFalse(agent_setup.apply_commit_msg_hook(amb_file, fallback_builder="claude", repo_root=repo, env={**env, "CLAUDECODE": "1", "CODEX_SANDBOX": "1"}))
-            self.assertIn("AMBIGUOUS_BUILDER", amb_err.getvalue())
-            self.assertEqual(amb_file.read_text(encoding="utf-8"), "feat: amb\n")
-
+                amb_res = agent_setup.apply_commit_msg_hook(amb, fallback_builder="claude", repo_root=repo, env={**env, "CLAUDECODE": "1", "CODEX_SANDBOX": "1"})
+            self.assertEqual((mf.read_text(encoding="utf-8"), amb_res, "AMBIGUOUS_BUILDER" in amb_err.getvalue(), amb.read_text(encoding="utf-8")), ("Merge branch 'main'\n", False, True, "feat: amb\n"))
             # Foreign hook is refused; non-directory config/hook parents return structured errors.
             foreign_repo = _init_repo(tmp_path / "foreign")
-            fh = foreign_repo / ".git" / "hooks" / "commit-msg"
-            fh.parent.mkdir(parents=True, exist_ok=True)
+            (fh := foreign_repo / ".git" / "hooks" / "commit-msg").parent.mkdir(parents=True, exist_ok=True)
             fh.write_text("#!/bin/sh\necho custom hook\n", encoding="utf-8")
             rc_for, out_for, _ = _run_agent(["setup", "--builder", "codex", "--install-hook", "--repo-root", str(foreign_repo), "--json"], env={"CODE_MOWER_CONFIG_DIR": str(tmp_path / "cfg-foreign")})
-            self.assertEqual((rc_for, json.loads(out_for)["error_code"], fh.read_text(encoding="utf-8"), (tmp_path / "cfg-foreign" / "agent.json").exists()), (2, "HOOK_CONFLICT", "#!/bin/sh\necho custom hook\n", False))
-            blocker = tmp_path / "not-a-dir"
-            blocker.write_text("file\n", encoding="utf-8")
+            (blocker := tmp_path / "not-a-dir").write_text("file\n", encoding="utf-8")
             rc_c, out_c, _ = _run_agent(["setup", "--builder", "codex", "--json"], env={"CODE_MOWER_CONFIG_DIR": str(blocker)})
             _git(foreign_repo, "config", "core.hooksPath", str(blocker))
             rc_h, out_h, _ = _run_agent(["setup", "--builder", "codex", "--install-hook", "--repo-root", str(foreign_repo), "--json"], env={"CODE_MOWER_CONFIG_DIR": str(tmp_path / "cfg-hk")})
-            self.assertEqual((rc_c, json.loads(out_c)["error_code"], rc_h, json.loads(out_h)["error_code"]), (2, "CONFIG_ERROR", 2, "HOOK_ERROR"))
+            self.assertEqual((rc_for, json.loads(out_for)["error_code"], fh.read_text(encoding="utf-8"), (tmp_path / "cfg-foreign" / "agent.json").exists(), rc_c, json.loads(out_c)["error_code"], rc_h, json.loads(out_h)["error_code"]), (2, "HOOK_CONFLICT", "#!/bin/sh\necho custom hook\n", False, 2, "CONFIG_ERROR", 2, "HOOK_ERROR"))
 
 
 if __name__ == "__main__":
