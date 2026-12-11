@@ -264,8 +264,17 @@ def _parse_markerless_comment(
     return entry
 
 
+def _extract_local_run_attempt(payload: Mapping[str, Any]) -> int | None:
+    attempts = {
+        att
+        for att in (_parse_positive_id(payload.get("source_run_attempt")), _parse_positive_id(payload.get("run_attempt")))
+        if att is not None
+    }
+    return next(iter(attempts)) if len(attempts) == 1 else None
+
+
 def extract_findings_from_pr_comments(
-    comments: Sequence[Mapping[str, Any]], *, pr: int, target_sha: str, target_lanes: Sequence[str], env: Mapping[str, str] | None = None, epochs_out: dict[str, int] | None = None, run_ids_out: dict[str, int] | None = None
+    comments: Sequence[Mapping[str, Any]], *, pr: int, target_sha: str, target_lanes: Sequence[str], env: Mapping[str, str] | None = None, epochs_out: dict[str, int] | None = None, run_ids_out: dict[str, int] | None = None, run_attempts_out: dict[str, int] | None = None
 ) -> dict[str, dict[str, Any]]:
     wanted, by_lane = set(target_lanes), {}
     trusted_by_lane = {lane: _trusted_lane_authors(lane, env) for lane in wanted}
@@ -293,6 +302,8 @@ def extract_findings_from_pr_comments(
                     epochs_out[lane] = ep
                 if run_ids_out is not None and (rid := _parse_positive_id(meta.get("source_run_id"))) is not None:
                     run_ids_out[lane] = rid
+                if run_attempts_out is not None and (att := _parse_positive_id(meta.get("source_run_attempt"))) is not None:
+                    run_attempts_out[lane] = att
                 by_lane[lane] = _lane_entry(lane, meta["verdict"], _epoch_to_iso(ep), meta if "findings" in meta else None)
         elif author in any_trusted_marker_author:
             has_marker = delta_audit.ANY_FINDINGS_MARKER_RE.search(body) is not None or "CODE_MOWER_AUDIT_FINDINGS" in body
@@ -309,12 +320,24 @@ def extract_findings_from_pr_comments(
 
 
 def _can_supplement_published(
-    pub: Mapping[str, Any], local: Mapping[str, Any], *, pub_epoch: int | None = None, pub_run_id: int | None = None, local_run_id: int | None = None
+    pub: Mapping[str, Any],
+    local: Mapping[str, Any],
+    *,
+    pub_epoch: int | None = None,
+    pub_run_id: int | None = None,
+    local_run_id: int | None = None,
+    pub_run_attempt: int | None = None,
+    local_run_attempt: int | None = None,
 ) -> bool:
     if not local.get("findings_available") or local["verdict"] != pub["verdict"]:
         return False
     if pub_run_id is not None and local_run_id is not None:
-        return pub_run_id == local_run_id
+        if pub_run_id != local_run_id:
+            return False
+        if pub_run_attempt is None:
+            return True
+        if local_run_attempt is not None:
+            return pub_run_attempt == local_run_attempt
     parsed_pub = None if pub_epoch is not None else mcp_server._parse_utc_timestamp(pub.get("created_at"))
     pub_ts = float(pub_epoch) if pub_epoch is not None else (parsed_pub[0] if parsed_pub is not None else None)
     if pub_ts is None:
@@ -334,6 +357,7 @@ def extract_findings_from_local_verdicts(
     published_lanes: Mapping[str, Mapping[str, Any]] | None = None,
     published_epochs: Mapping[str, int] | None = None,
     published_run_ids: Mapping[str, int] | None = None,
+    published_run_attempts: Mapping[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     eff = os.environ if env is None else env
     cfg = str(eff.get(VERDICTS_DIR_ENV) or eff.get("CODE_MOWER_VERDICT_ARTIFACT_DIR") or "").strip()
@@ -363,6 +387,7 @@ def extract_findings_from_local_verdicts(
         pub = published_lanes.get(target_lane) if published_lanes else None
         pub_epoch = published_epochs.get(target_lane) if published_epochs else None
         pub_rid = published_run_ids.get(target_lane) if published_run_ids else None
+        pub_att = published_run_attempts.get(target_lane) if published_run_attempts else None
         lane_entries = [item for item in sorted_candidates if f"{target_lane}-audit-" in item[1].name]
         for hdir, entry in (lane_entries or sorted_candidates)[:MAX_SCAN_FILES]:
             try:
@@ -385,10 +410,11 @@ def extract_findings_from_local_verdicts(
                     cand_entry = _lane_entry(target_lane, verdict, iso_ts, payload)
                 except AuditFindingsError:
                     continue
-                cand_rid = _extract_local_run_id(payload)
-                if not _can_supplement_published(pub, cand_entry, pub_epoch=pub_epoch, pub_run_id=pub_rid, local_run_id=cand_rid):
+                cand_rid, cand_att = _extract_local_run_id(payload), _extract_local_run_attempt(payload)
+                if not _can_supplement_published(pub, cand_entry, pub_epoch=pub_epoch, pub_run_id=pub_rid, local_run_id=cand_rid, pub_run_attempt=pub_att, local_run_attempt=cand_att):
                     continue
-                exact_run = 1 if (pub_rid is not None and cand_rid == pub_rid) else 0
+                if pub_rid is not None and cand_rid == pub_rid:
+                    exact_run = 2 if (pub_att is not None and cand_att == pub_att) else 1
             rank_key = (exact_run, ts_rank, ts_val, entry.name)
             if target_lane not in best or rank_key > best[target_lane][0]:
                 best[target_lane] = (rank_key, payload, cand_entry, iso_ts, verdict)
@@ -407,15 +433,15 @@ def fetch_audit_findings(*, repo: str, pr: object, sha: str | None = None, lane:
     else:
         _require(not local_only, "INVALID_INPUT", "--sha is required when --local-only is set")
         target_sha = _resolve_pr_head_sha(repo_slug, pr_num, gh_api=runner)
-    pr_epochs, pr_run_ids = {}, {}
-    pr_lanes = {} if local_only else extract_findings_from_pr_comments(_flatten_comments(runner(["--paginate", "--slurp", f"repos/{repo_slug}/issues/{pr_num}/comments?per_page=100"])), pr=pr_num, target_sha=target_sha, target_lanes=target_lanes, env=env, epochs_out=pr_epochs, run_ids_out=pr_run_ids)
+    pr_epochs, pr_run_ids, pr_run_attempts = {}, {}, {}
+    pr_lanes = {} if local_only else extract_findings_from_pr_comments(_flatten_comments(runner(["--paginate", "--slurp", f"repos/{repo_slug}/issues/{pr_num}/comments?per_page=100"])), pr=pr_num, target_sha=target_sha, target_lanes=target_lanes, env=env, epochs_out=pr_epochs, run_ids_out=pr_run_ids, run_attempts_out=pr_run_attempts)
     needed_lanes = tuple(name for name in target_lanes if name not in pr_lanes or not pr_lanes[name]["findings_available"])
     if not needed_lanes:
         lanes_map, source = pr_lanes, "pr_comment"
     else:
         local_lanes = extract_findings_from_local_verdicts(
             repo=repo_slug, pr=pr_num, target_sha=target_sha, target_lanes=needed_lanes, verdicts_dir=verdicts_dir, env=env,
-            published_lanes=pr_lanes, published_epochs=pr_epochs, published_run_ids=pr_run_ids,
+            published_lanes=pr_lanes, published_epochs=pr_epochs, published_run_ids=pr_run_ids, published_run_attempts=pr_run_attempts,
         )
         lanes_map, source = ({**pr_lanes, **local_lanes}, "local_verdicts") if local_lanes else (pr_lanes, "pr_comment")
         _require(bool(lanes_map), "NO_VERDICTS_FOUND", "no audit verdicts found for target PR head SHA")

@@ -34,11 +34,14 @@ def _marker(*, sha: str, lane: str, verdict: str, findings: list[dict], complete
     return {"id": 55, "user": {"login": login}, "created_at": "2026-12-11T01:00:00Z", "body": f"## {lane.title()} audit\n\nHead SHA: `{sha}`\n{extra}<!-- CODE_MOWER_AUDIT_FINDINGS: {tok} -->\n<!-- {lane.upper()}_AUDIT_STATE: {lane}-audit-{st} -->\n"}
 
 
-def _write_local(root: Path, filename: str, lane_id: str, verdict: str, created_at: str, findings: list[dict], *, pr: int = 1225, sha: str = SHA_CURR, head_sha_start: str | None = None, sha_dir: str | None = None, comment_body: str = "Audit summary") -> None:
+def _write_local(root: Path, filename: str, lane_id: str, verdict: str, created_at: str, findings: list[dict], *, pr: int = 1225, sha: str = SHA_CURR, head_sha_start: str | None = None, sha_dir: str | None = None, comment_body: str = "Audit summary", extra: dict | None = None) -> None:
     d = root / REPO.replace("/", "__") / f"pr-{pr}" / (sha_dir or sha[:16])
     d.mkdir(parents=True, exist_ok=True)
     start_sha = sha if head_sha_start is None else head_sha_start
-    (d / filename).write_text(json.dumps({"schema": VERDICT_ARTIFACT_SCHEMA, "lane_id": lane_id, "repo": REPO, "pr_number": pr, "head_sha_start": start_sha, "head_sha_end": sha, "verdict": verdict, "trailer": "", "comment_body": comment_body, "created_at": created_at, "findings": findings}), encoding="utf-8")
+    payload = {"schema": VERDICT_ARTIFACT_SCHEMA, "lane_id": lane_id, "repo": REPO, "pr_number": pr, "head_sha_start": start_sha, "head_sha_end": sha, "verdict": verdict, "trailer": "", "comment_body": comment_body, "created_at": created_at, "findings": findings}
+    if extra:
+        payload.update(extra)
+    (d / filename).write_text(json.dumps(payload), encoding="utf-8")
 
 
 class AuditFindingsTests(unittest.TestCase):
@@ -198,6 +201,17 @@ class AuditFindingsTests(unittest.TestCase):
                 rc_dr, out_dr, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a: [direct_other])
                 data_dr = json.loads(out_dr)
                 self.assertEqual((rc_dr, data_dr["source"], data_dr["lanes"][0]["findings_available"]), (0, "pr_comment", False))
+
+                # Workflow rerun attempts: mismatched run_attempt or older attempt without run_attempt must NOT supplement publication.
+                pub_r1 = {"verdict": "BLOCKED", "created_at": "2026-12-11T00:00:20Z", "findings_available": False}
+                loc_old = {"verdict": "BLOCKED", "created_at": "2026-12-11T00:00:10Z", "findings_available": True}
+                self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_old, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=1))
+                self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_old, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=None))
+                self.assertTrue(audit_findings._can_supplement_published(pub_r1, loc_old, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=2))
+                _write_local(root5, "20261211T000040Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:40Z", [{"finding_id": "F10", "severity": "P1", "file": "src/r2.py", "line": 1, "title": "Rerun"}], extra={"source_run_id": 100, "source_run_attempt": 2})
+                meta_att1 = _pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=None, created_at=1_796_947_220)
+                rc_att, out_att, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root5), "--json"], gh_api=lambda _a: [meta_att1])
+                self.assertEqual((rc_att, json.loads(out_att)["source"], json.loads(out_att)["lanes"][0]["findings_available"]), (0, "pr_comment", False))
 
     def test_validation_gh_failures_and_cli_dispatch(self) -> None:
         for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "9" * 5000, "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):
