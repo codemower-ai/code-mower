@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from collections.abc import Mapping
@@ -83,29 +84,39 @@ def resolve_config_path(env: Mapping[str, str] | None = None) -> Path | None:
     return (Path(home) / ".config" / "code-mower" / CONFIG_FILENAME) if home else None
 
 
-def _check_no_symlink(path: Path, code: str) -> None:
+def _lstat_or_none(path: Path) -> os.stat_result | None:
     try:
-        is_sym = path.parent.is_symlink() or path.is_symlink()
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
     except OSError as exc:
         raise AgentSetupError("CONFIG_ERROR", "unable to inspect agent config path") from exc
-    if is_sym:
-        raise AgentSetupError(code, f"refusing to access symlink path: {path}")
+
+
+def _inspect_config_path(config_path: Path) -> tuple[os.stat_result | None, os.stat_result | None]:
+    parent_st = _lstat_or_none(config_path.parent)
+    if parent_st is not None and stat.S_ISLNK(parent_st.st_mode):
+        raise AgentSetupError("INVALID_CONFIG", "agent config path must not be a symlink")
+    if parent_st is not None and not stat.S_ISDIR(parent_st.st_mode):
+        raise AgentSetupError("CONFIG_ERROR", "agent config parent path is not a directory")
+    file_st = _lstat_or_none(config_path) if parent_st is not None else None
+    if file_st is not None and stat.S_ISLNK(file_st.st_mode):
+        raise AgentSetupError("INVALID_CONFIG", "agent config path must not be a symlink")
+    return parent_st, file_st
 
 
 def _read_agent_config(config_path: Path) -> str | None:
-    _check_no_symlink(config_path, "INVALID_CONFIG")
+    _, file_st = _inspect_config_path(config_path)
+    if file_st is None:
+        return None
+    if not stat.S_ISREG(file_st.st_mode) or file_st.st_size > MAX_CONFIG_BYTES:
+        raise AgentSetupError("INVALID_CONFIG", "agent config path must be a regular file within size limit")
     try:
-        if not config_path.exists():
-            return None
-        if not config_path.is_file() or config_path.stat().st_size > MAX_CONFIG_BYTES:
-            raise AgentSetupError("INVALID_CONFIG", "agent config path must be a regular file within size limit")
         data = json.loads(config_path.read_text(encoding="utf-8"))
-    except AgentSetupError:
-        raise
     except OSError as exc:
         raise AgentSetupError("CONFIG_ERROR", "unable to read agent.json configuration") from exc
-    except ValueError as exc:
-        raise AgentSetupError("INVALID_CONFIG", "unable to parse agent.json configuration") from exc
+    except (ValueError, RecursionError) as exc:
+        raise AgentSetupError("INVALID_CONFIG", "agent config is not valid JSON") from exc
     if not isinstance(data, dict) or data.get("schema") != AGENT_CONFIG_SCHEMA:
         raise AgentSetupError("INVALID_CONFIG", f"agent.json must be a JSON object with schema {AGENT_CONFIG_SCHEMA!r}")
     return canonicalize_builder(data.get("builder"))
@@ -144,12 +155,12 @@ def write_agent_config(builder: str, *, env: Mapping[str, str] | None = None) ->
     canonical, config_path = canonicalize_builder(builder), resolve_config_path(env)
     if config_path is None:
         raise AgentSetupError("CONFIG_ERROR", "unable to determine config directory; set CODE_MOWER_CONFIG_DIR or HOME")
-    _check_no_symlink(config_path, "INVALID_CONFIG")
+    _inspect_config_path(config_path)
     payload = json.dumps({"schema": AGENT_CONFIG_SCHEMA, "builder": canonical}, indent=2, sort_keys=True) + "\n"
     tmp_path: Path | None = None
     try:
         config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _check_no_symlink(config_path, "INVALID_CONFIG")
+        _inspect_config_path(config_path)
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=config_path.parent, prefix=".agent.json.", suffix=".tmp", delete=False
         ) as fh:
@@ -187,10 +198,8 @@ def run_agent_status(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Return current detected builder, source, config path, and canonical commit trailer."""
     builder, source = resolve_default_builder(env=env)
     config_path = resolve_config_path(env)
-    try:
-        config_exists = bool(config_path and config_path.is_file() and not config_path.is_symlink())
-    except OSError as exc:
-        raise AgentSetupError("CONFIG_ERROR", "unable to inspect agent config path") from exc
+    file_st = _inspect_config_path(config_path)[1] if config_path is not None else None
+    config_exists = bool(file_st is not None and stat.S_ISREG(file_st.st_mode))
     return {
         "schema": AGENT_STATUS_SCHEMA,
         "builder": builder,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 import subprocess
 import tempfile
@@ -62,10 +63,19 @@ class AgentSetupTests(unittest.TestCase):
             self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "DEVIN_API_KEY": "key"}), ("claude", "config"))
             self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "CODEX_SANDBOX": "1"}), ("codex", "heuristic"))
             self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "CODE_MOWER_BUILDER": "agy", "CODEX_SANDBOX": "1"}), ("antigravity", "env"))
-            (cfg_dir / "agent.json").write_text("{bad json", encoding="utf-8")
-            with self.assertRaises(agent_setup.AgentSetupError) as bad:
+            for bad_text in ("{bad json", "[" * 2000 + "]" * 2000):
+                (cfg_dir / "agent.json").write_text(bad_text, encoding="utf-8")
+                with self.assertRaises(agent_setup.AgentSetupError) as bad:
+                    agent_setup.resolve_default_builder(env=env_base)
+                self.assertEqual(bad.exception.code, "INVALID_CONFIG")
+            # Symlinked agent.json fails closed without leaking local host paths in error messages.
+            target_file = Path(tmp) / "real.json"
+            target_file.write_text('{"schema": "code_mower.agent_config.v1", "builder": "codex"}\n', encoding="utf-8")
+            (cfg_dir / "agent.json").unlink()
+            (cfg_dir / "agent.json").symlink_to(target_file)
+            with self.assertRaises(agent_setup.AgentSetupError) as sym:
                 agent_setup.resolve_default_builder(env=env_base)
-            self.assertEqual(bad.exception.code, "INVALID_CONFIG")
+            self.assertEqual((sym.exception.code, str(cfg_dir) not in sym.exception.message), ("INVALID_CONFIG", True))
 
     def test_preflight_precedence_with_sentinels_and_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -118,7 +128,7 @@ class AgentSetupTests(unittest.TestCase):
             rc_txt, txt_out, _ = _run_agent(["status"], env=env)
             self.assertEqual((rc_txt, "Builder: codex (source: config)" in txt_out, "Commit trailer: CODE_MOWER_BUILDER:codex" in txt_out), (0, True, True))
 
-            # Non-directory config parent, unresolvable ~user expanduser(), and PermissionError on is_symlink()/exists() return structured CONFIG_ERROR JSON.
+            # Non-directory config parent, unresolvable ~user expanduser(), and os.lstat PermissionError return structured CONFIG_ERROR JSON.
             blocker = tmp_path / "not-a-dir"
             blocker.write_text("file\n", encoding="utf-8")
             rc_err, out_err, _ = _run_agent(["setup", "--builder", "codex", "--json"], env={"CODE_MOWER_CONFIG_DIR": str(blocker)})
@@ -129,13 +139,10 @@ class AgentSetupTests(unittest.TestCase):
                     rc_exp, out_exp, _ = _run_agent(argv, env={"CODE_MOWER_CONFIG_DIR": "~no_such_user/cfg"})
                     self.assertEqual((rc_exp, json.loads(out_exp)["error_code"]), (2, "CONFIG_ERROR"))
 
-            for attr in ("is_symlink", "exists"):
-                with mock.patch.object(Path, attr, side_effect=PermissionError("denied")):
-                    rc_pe, out_pe, _ = _run_agent(["status", "--json"], env=env)
+            with mock.patch.object(os, "lstat", side_effect=PermissionError("denied")):
+                for argv in (["status", "--json"], ["setup", "--builder", "codex", "--json"]):
+                    rc_pe, out_pe, _ = _run_agent(argv, env=env)
                     self.assertEqual((rc_pe, json.loads(out_pe)["error_code"]), (2, "CONFIG_ERROR"))
-            with mock.patch.object(Path, "is_symlink", side_effect=PermissionError("denied")):
-                rc_ps, out_ps, _ = _run_agent(["setup", "--builder", "codex", "--json"], env=env)
-                self.assertEqual((rc_ps, json.loads(out_ps)["error_code"]), (2, "CONFIG_ERROR"))
 
             with self.assertRaises(SystemExit) as help_exc, redirect_stdout(StringIO()):
                 cli.main(["agent", "--help"])
