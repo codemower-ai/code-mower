@@ -126,8 +126,10 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertIn("still required", strict_req.message)
         adopt_unreq = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=[], http_timeout=1, adoption=True, github_app_secrets_present=True)
         strict_unreq = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=[], http_timeout=1, adoption=False, github_app_secrets_present=True)
-        self.assertEqual((adopt_unreq.status, adopt_unreq.detail["owner_action"], adopt_unreq.detail["auth_mode"], adopt_unreq.detail["github_app_configured"]), ("warn", False, "github_app_detected", True))
-        self.assertEqual((strict_unreq.status, strict_unreq.detail["github_app_configured"]), ("skip", True))
+        self.assertEqual((adopt_unreq.status, adopt_unreq.detail["owner_action"], adopt_unreq.detail["auth_mode"], adopt_unreq.detail["github_app_configured"]), ("skip", False, "github_app_detected", True))
+        self.assertEqual((strict_unreq.status, strict_unreq.detail["owner_action"], strict_unreq.detail["auth_mode"], strict_unreq.detail["github_app_configured"]), ("skip", False, "github_app_detected", True))
+        strict_report = doctor.DoctorReport(config_path="code-mower.yml", provider_templates_path="providers.yml", profile="recommended", checks=(adopt_unreq,))
+        self.assertEqual((strict_report.status, strict_report.warnings, strict_report.failures), ("pass", 0, 0))
 
     def test_commit_statuses_read_probe_distinguishes_token_scope_403_from_other_403s(self) -> None:
         with mock.patch("code_mower.doctor_checks.github_repo._github_api_json", return_value=({"state": "success", "total_count": 2}, {})):

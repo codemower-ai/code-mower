@@ -158,10 +158,10 @@ def check_human_automation_token(
         "adoption_posture": adoption_posture,
     }
     if not detail["required"]:
-        if adoption and github_app_secrets_present:
+        if github_app_secrets_present:
             return DoctorCheck(
                 name="github.human_automation_token",
-                status=STATUS_WARN,
+                status=STATUS_SKIP,
                 message=(
                     f"GitHub App secrets ({GITHUB_APP_ID_SECRET} / "
                     f"{GITHUB_APP_PRIVATE_KEY_SECRET}) are configured and "
@@ -174,27 +174,12 @@ def check_human_automation_token(
                     "github_app_secrets_present": True,
                     "owner_action": False,
                 },
-                remediation=(
-                    f"No action needed if deployed workflows rely solely on the GitHub App; "
-                    f"otherwise set {secret_name} with `gh secret set {secret_name}`."
-                ),
             )
         return DoctorCheck(
             name="github.human_automation_token",
             status=STATUS_SKIP,
             message=f"{slug} does not require a shared human automation token",
-            detail={
-                **detail,
-                **(
-                    {
-                        "auth_mode": "github_app_detected",
-                        "github_app_configured": True,
-                        "github_app_secrets_present": True,
-                    }
-                    if github_app_secrets_present
-                    else {}
-                ),
-            },
+            detail=detail,
         )
 
     secret_payload, secret_detail = _github_api_json(
