@@ -174,6 +174,11 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 gh_path="/usr/bin/gh", slug="alice/repo", repo_payload={"owner": {"login": "alice", "type": "User"}}, config={}, http_timeout=1
             )
         self.assertEqual((unreadable.status, unreadable.detail["unreadable_variables"]), ("warn", ["CODEX_BOT_AUTHORS"]))
+        with mock.patch("code_mower.doctor_checks.github_trusted_authors._github_api_json", side_effect=[({"value": "github-actions[bot]"}, {}), ({"value": "github-actions[bot]"}, {}), (None, {"http_status": 403})]):
+            unreadable_owner = check_trusted_bot_authors_human_owner(
+                gh_path="/usr/bin/gh", slug="alice/repo", repo_payload={"owner": {"login": "alice", "type": "User"}}, config={}, http_timeout=1
+            )
+        self.assertEqual((unreadable_owner.status, unreadable_owner.detail["unreadable_variables"]), ("warn", ["CODE_MOWER_OWNER_LOGIN"]))
 
     def test_check_github_setup_wires_app_checks_and_invalid_config_guards(self) -> None:
         metadata = GitHubRepoMetadata(slug="alice/repo", is_private=False, default_branch="main", payload={"owner": {"login": "alice", "type": "User"}, "permissions": {"admin": True}, "allow_auto_merge": True})

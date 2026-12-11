@@ -76,14 +76,12 @@ def check_trusted_bot_authors_human_owner(
             detail={"repo": slug, "checked_variables": checked, "conflicting_variables": conflicts, "human_owner_in_bot_authors": True, "value_hidden": True},
             remediation=f"Remove the human owner login from {joined}: v1.8+ author exclusion treats every PR opened by that human as a self-audit and silently skips applying terminal audit labels. Use `github-actions[bot]` or dedicated bot accounts via `local-audit-publication.yml`.",
         )
-    unreadable_bot = [name for name in unreadable if name in BOT_AUTHOR_VARIABLES]
-    if unreadable_bot or (not owners and OWNER_LOGIN_VARIABLE in unreadable):
-        failed_vars = unreadable_bot or [OWNER_LOGIN_VARIABLE]
+    if unreadable:
         return DoctorCheck(
             name="github.trusted_authors.human_owner",
             status=STATUS_WARN,
-            message=f"{slug} could not inspect {', '.join(failed_vars)} to verify human owner exclusion",
-            detail={"repo": slug, "checked_variables": checked, "unreadable_variables": failed_vars, "value_hidden": True},
+            message=f"{slug} could not inspect {', '.join(unreadable)} to verify human owner exclusion",
+            detail={"repo": slug, "checked_variables": checked, "unreadable_variables": unreadable, "value_hidden": True},
             remediation="Verify `gh auth` can read repository Actions variables and rerun `code-mower doctor --adoption`.",
         )
     if not checked:
