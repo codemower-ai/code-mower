@@ -265,11 +265,15 @@ def _parse_markerless_comment(
             matched.append((lane, "PASS"))
         elif body.count(blk) == 1 and ok not in body and req not in body:
             matched.append((lane, "BLOCKED"))
+        elif body.count(req) == 1 and ok not in body and blk not in body:
+            matched.append((lane, "UNKNOWN"))
     if len(matched) != 1:
         return None
     lane, verdict = matched[0]
     ts = _parse_utc_timestamp(created_at)
     iso_ts = ts[1] if ts else None
+    if verdict == "UNKNOWN":
+        return _lane_entry(lane, "UNKNOWN", iso_ts, None)
     if has_findings_marker:
         legacy_total, body_truncated = audit_publication._extract_legacy_comment_totals(body, 0)
         return {"lane": lane, "verdict": verdict, "created_at": iso_ts, "findings_available": False, "finding_count": legacy_total, "findings_truncated": body_truncated, "findings": []}

@@ -128,6 +128,12 @@ class AuditFindingsTests(unittest.TestCase):
             rc_bi, out_bi, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", empty_dir, "--json"], gh_api=lambda _a: [bad_items_comment])
             lane_bi = json.loads(out_bi)["lanes"][0]
             self.assertEqual((rc_bi, lane_bi["findings_available"], lane_bi["findings_truncated"]), (0, False, True))
+            # Newer inconclusive needs-codex-audit comment on the same SHA supersedes an earlier PASS comment.
+            older_pass = {**_marker(sha=SHA_CURR, lane="codex", verdict="PASS", findings=[]), "id": 93, "created_at": "2026-12-11T02:00:00Z"}
+            newer_unknown = {"id": 94, "user": {"login": "codex-audit-bot"}, "created_at": "2026-12-11T02:05:00Z", "body": f"## Codex audit\n\nHead SHA: `{SHA_CURR}`\n\nCodex Audit: UNKNOWN\n<!-- CODEX_AUDIT_STATE: needs-codex-audit -->\n"}
+            rc_unk, out_unk, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", empty_dir, "--json"], gh_api=lambda _a: [older_pass, newer_unknown])
+            lane_unk = json.loads(out_unk)["lanes"][0]
+            self.assertEqual((rc_unk, lane_unk["verdict"], lane_unk["findings_available"], lane_unk["findings"]), (0, "UNKNOWN", False, []))
 
     def test_local_verdicts_fallback_missing_lane_and_preserve_newer_published(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
