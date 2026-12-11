@@ -43,7 +43,7 @@ class RunnersTests(unittest.TestCase):
 
     def test_validators_and_ssh_shell_false(self) -> None:
         self.assertEqual((runners.validate_host("audit-mac.local"), runners.validate_host("ops@runner-01.example"), runners.validate_repo("owner/repo-1"), runners.validate_runner_name("mac-audit-01"), runners.validate_labels("self-hosted, macOS, self-hosted"), runners.validate_target("latest"), runners.validate_target("1.9.0")), ("audit-mac.local", "ops@runner-01.example", "owner/repo-1", "mac-audit-01", ["self-hosted", "macOS"], None, "1.9.0"))
-        for fn, bads in ((runners.validate_host, ("-oProxyCommand=id", "host;rm", "a b", "bad..host", "u@a@b", "", "host\nid")), (runners.validate_repo, ("owner", "owner/..", "../repo", "owner/repo/extra", "owner/repo;id")), (runners.validate_runner_name, ("-bad", "../escape", "has space", "a;b", "")), (runners.validate_labels, ("self-hosted,bad;label", "")), (runners.validate_target, ("--index-url=https://evil.example",))):
+        for fn, bads in ((runners.validate_host, ("-oProxyCommand=id", "host;rm", "a b", "bad..host", "u@a@b", "", "host\nid")), (runners.validate_repo, ("owner", "owner/..", "../repo", "owner/repo/extra", "owner/repo;id")), (runners.validate_runner_name, ("-bad", "../escape", "has space", "a;b", "")), (runners.validate_labels, ("self-hosted,bad;label", "")), (runners.validate_env_var, ("123BAD", "FOO;id", "BAD-VAR", "")), (runners.validate_target, ("--index-url=https://evil.example",))):
             for bad in bads:
                 self.assertRaises(runners.RunnerError, fn, bad)
         seen: list[tuple[list[str], bool, float | None]] = []
@@ -58,13 +58,14 @@ class RunnersTests(unittest.TestCase):
         remote_err = runners.run_runners_add(repo="owner/demo", name="mac-demo", host="ops@mac-mini.local", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "add", "ok": False, "status": "error", "error": "RUNNER_BINARIES_MISSING: config.sh missing"}), ""))
         self.assertEqual((remote_err["ok"], remote_err["status"], remote_err["host"], "RUNNER_BINARIES_MISSING" in remote_err["error"]), (False, "error", "ops@mac-mini.local", True))
         self.assertIn("RUNNER_BINARIES_MISSING", runners.render_runners_text(remote_err))
-        # Remote `runners add --host mac-studio --dry-run` explicitly identifies the remote host on follow-up commands
+        # Remote `runners add --host mac-studio --dry-run` explicitly identifies the remote host on follow-up commands and forwards --enabled-var
         with TemporaryDirectory() as rem_tmp:
-            local_plan = runners.run_runners_add(repo="owner/demo", name="mac-demo", dry_run=True, home=Path(rem_tmp), env={"HOME": rem_tmp})
-        remote_add = runners.run_runners_add(repo="owner/demo", name="mac-demo", host="mac-studio", dry_run=True, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps(local_plan), ""))
-        self.assertEqual(remote_add["host"], "mac-studio")
+            local_plan = runners.run_runners_add(repo="owner/demo", name="mac-demo", enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=Path(rem_tmp), env={"HOME": rem_tmp})
+        rem_ssh_cmds: list[list[str]] = []
+        remote_add = runners.run_runners_add(repo="owner/demo", name="mac-demo", enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", host="mac-studio", dry_run=True, run=lambda argv, **_kw: (rem_ssh_cmds.append(list(argv)), subprocess.CompletedProcess(argv, 0, json.dumps(local_plan), ""))[1])
+        self.assertEqual((remote_add["host"], remote_add["enabled_var"], "--enabled-var CUSTOM_AUDIT_RUNNER_ENABLED" in rem_ssh_cmds[0][7]), ("mac-studio", "CUSTOM_AUDIT_RUNNER_ENABLED", True))
         self.assertTrue(all(s.startswith("On mac-studio: ") for s in remote_add["manual_follow_up"][:4]))
-        self.assertTrue(remote_add["manual_follow_up"][4].startswith("Local (or any host with gh auth): gh variable set "))
+        self.assertTrue(remote_add["manual_follow_up"][4].startswith("Local (or any host with gh auth): gh variable set CUSTOM_AUDIT_RUNNER_ENABLED "))
         rem_text = runners.render_runners_text(remote_add)
         self.assertTrue("Next manual steps (remote host: mac-studio):" in rem_text and "On mac-studio: cd " in rem_text)
 
@@ -81,14 +82,18 @@ class RunnersTests(unittest.TestCase):
             # Corrupted/partial XML LaunchAgent plist must be ignored without crashing status or self-update discovery
             (home / "Library/LaunchAgents/actions.runner.corrupted.plist").write_text("<plist><dict><key>Broken", encoding="utf-8")
             (home / ".config/systemd/user/actions.runner.owner-beta.service").write_text(f"[Service]\nWorkingDirectory={r2}\n", encoding="utf-8")
-            # System-level /etc/systemd/system unit (including quoted WorkingDirectory with spaces and optional '-' prefix) is also discovered alongside user systemd units
+            # System-level /etc/systemd/system symlinked unit (with quoted WorkingDirectory containing spaces and optional '-' prefix) plus broken symlink ignored cleanly
             r3 = home / "opt runners/repo gamma"
             r3.mkdir(parents=True)
             (r3 / ".runner").write_text(json.dumps({"agentName": "gamma-runner", "gitHubUrl": "https://github.com/owner/repo-gamma"}), encoding="utf-8")
             (r3 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/bash\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\n", encoding="utf-8")
             sys_sd = Path(self._tmp_sys.name) / "etc-systemd"
             sys_sd.mkdir(parents=True)
-            (sys_sd / "actions.runner.owner-gamma.service").write_text(f'[Service]\nWorkingDirectory=-"{r3}"\n', encoding="utf-8")
+            unit_target = home / "unit-store/actions.runner.owner-gamma.service"
+            unit_target.parent.mkdir(parents=True)
+            unit_target.write_text(f'[Service]\nWorkingDirectory=-"{r3}"\n', encoding="utf-8")
+            (sys_sd / "actions.runner.owner-gamma.service").symlink_to(unit_target)
+            (sys_sd / "actions.runner.broken-link.service").symlink_to(home / "unit-store/missing.service")
             calls: list[tuple[list[str], bool]] = []
             rep = runners.run_runners_status(home=home, current_version="1.8.0", env={"HOME": str(home)}, run=lambda argv, shell=True, **_kw: (calls.append((list(argv), shell)), subprocess.CompletedProcess(argv, 0, "code-mower 1.7.0\n", ""))[1])
             by_name = {r["name"]: r for r in rep["runners"]}
@@ -182,8 +187,13 @@ class RunnersTests(unittest.TestCase):
             # Manual follow-up uses absolute paths everywhere (even with relative --runners-dir) and splits install, runner-scoped SessionCreate removal, start, local+GitHub online/labels readiness check, and variable enablement
             mfu, abs_dir = res["manual_follow_up"], str(existing.resolve())
             self.assertTrue(abs_dir in mfu[0] and "./svc.sh install" in mfu[0] and "./svc.sh start" not in mfu[0])
-            self.assertTrue("SessionCreate" in mfu[1] and f"<string>{abs_dir}</string>" in mfu[1] and "grep -Fq" in mfu[1])
+            self.assertTrue("SessionCreate" in mfu[1] and "PlistBuddy -c 'Print :WorkingDirectory'" in mfu[1] and abs_dir in mfu[1] and "grep -Fq" not in mfu[1])
             self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status" in mfu[3] and "doctor --runner" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
+            # Runner directory containing XML-special '&' uses parsed PlistBuddy WorkingDirectory comparison with shell quoting, and honors custom --enabled-var
+            amp_dir = home / "runners&ops"
+            amp_plan = runners.run_runners_add(repo="owner/demo", name="mac-amp", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
+            amp_abs = str((amp_dir / "mac-amp").resolve())
+            self.assertTrue("PlistBuddy -c 'Print :WorkingDirectory'" in amp_plan["manual_follow_up"][1] and f"'{amp_abs}'" in amp_plan["manual_follow_up"][1] and "<string>" not in amp_plan["manual_follow_up"][1] and "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in amp_plan["manual_follow_up"][4])
             self.assertIn("Next manual steps:", runners.render_runners_text(res))
             self.assertEqual(("--version" in seen_calls[0][0], seen_calls[1][0], seen_calls[2][0][0], seen_calls[2][3], seen_calls[2][2], (seen_calls[2][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (True, ["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[2][0]) + json.dumps(res) + runners.render_runners_text(res))

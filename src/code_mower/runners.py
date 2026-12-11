@@ -31,12 +31,14 @@ from .self_update import PACKAGE_NAME, VERSION_TOKEN_RE, _parse_version, validat
 SCHEMA_VERSION, DEFAULT_RUNNERS_DIR = "code_mower.runners.v1", "code-mower-audit-runners"
 DEFAULT_VENV_REL, LEGACY_VENV_REL = Path(".local/share/code-mower/audit-runner-venv"), Path(".local/share/code-mower/audit-venv")
 DEFAULT_LABELS = "self-hosted,macOS,ARM64,code-mower-audit"
+DEFAULT_ENABLED_VAR = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
 RUNNER_VENV_ENV_KEY, RUNNER_PYTHON_ENV_KEY = "CODE_MOWER_RUNNER_VENV", "CODE_MOWER_PYTHON"
 SYSTEM_SYSTEMD_DIR = Path("/etc/systemd/system")
 SSH_TIMEOUT, UPGRADE_TIMEOUT, VERIFY_TIMEOUT, GH_TIMEOUT = 30.0, 300.0, 15.0, 30.0
 REMOTE_UPGRADE_SSH_TIMEOUT = UPGRADE_TIMEOUT + 2 * VERIFY_TIMEOUT + SSH_TIMEOUT
 _HOST_RE, _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
+_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _ENV_LABEL_KEYS, _REQUIRED_ENV_KEYS = ("CODE_MOWER_RUNNER_LABELS", "ACTIONS_RUNNER_LABELS", "RUNNER_LABELS"), ("USER", "LOGNAME", "SHELL", "LANG")
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -71,6 +73,12 @@ def validate_labels(raw: str) -> list[str]:
     if not seen or any(not _NAME_RE.fullmatch(x) or ".." in x for x in seen):
         raise RunnerError(f"invalid runner labels: {raw!r}")
     return seen
+
+
+def validate_env_var(raw: str) -> str:
+    if not isinstance(raw, str) or not _ENV_VAR_RE.fullmatch(raw):
+        raise RunnerError(f"invalid repository variable name: {raw!r}")
+    return raw
 
 
 def validate_target(raw: str | None) -> str | None:
@@ -320,7 +328,7 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
             raise RunnerError(f"cannot inspect systemd directory {sd_dir}: {exc}") from exc
         for unit in units:
             with suppress(OSError, UnicodeDecodeError, RunnerError):
-                if _lstat(unit, "reg") and (raw_wd := next((ln.split("=", 1)[1].strip() for ln in unit.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("WorkingDirectory=")), "")):
+                if stat.S_ISREG(os.stat(unit).st_mode) and (raw_wd := next((ln.split("=", 1)[1].strip() for ln in unit.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("WorkingDirectory=")), "")):
                     if wd := _parse_systemd_working_dir(raw_wd):
                         _merge(wd, "systemd", unit.name)
     return sorted(by_dir.values(), key=lambda r: (r["name"], r["directory"])), sc_plists
@@ -495,12 +503,12 @@ def _annotate_remote_add_report(payload: dict[str, Any], host: str) -> dict[str,
     return out
 
 
-def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, replace: bool = False, dry_run: bool = False, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
-    valid_repo, valid_name, valid_labels = validate_repo(repo), validate_runner_name(name), validate_labels(labels)
+def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, enabled_var: str = DEFAULT_ENABLED_VAR, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, replace: bool = False, dry_run: bool = False, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    valid_repo, valid_name, valid_labels, valid_enabled_var = validate_repo(repo), validate_runner_name(name), validate_labels(labels), validate_env_var(enabled_var)
     runner = subprocess.run if run is None else run
     if host is not None:
         validated_host = validate_host(host)
-        payload = _run_ssh_json(validated_host, ["code-mower", "runners", "add", "--repo", valid_repo, "--name", valid_name, "--labels", ",".join(valid_labels), "--json", *(["--replace"] if replace else []), *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
+        payload = _run_ssh_json(validated_host, ["code-mower", "runners", "add", "--repo", valid_repo, "--name", valid_name, "--labels", ",".join(valid_labels), "--json", *(["--replace"] if replace else []), *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path, "--enabled-var": valid_enabled_var if valid_enabled_var != DEFAULT_ENABLED_VAR else None}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
         return _annotate_remote_add_report(payload, validated_host)
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     root_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home else Path(DEFAULT_RUNNERS_DIR))
@@ -527,15 +535,15 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, host:
         f"set {RUNNER_PYTHON_ENV_KEY}={venv_python}, CODE_MOWER_RUNNER_LABELS={labels_csv}, and required service env vars (USER/LOGNAME/SHELL/LANG) in {env_file_abs} (mode 0600)",
         "strip SessionCreate=true from matching macOS LaunchAgent plist if present",
     ]
-    runner_dir_xml = shlex.quote(f"<string>{runner_dir_abs}</string>")
+    quoted_runner_dir = shlex.quote(runner_dir_abs)
     manual_follow_up = [
-        f"cd {shlex.quote(runner_dir_abs)} && ./svc.sh install",
-        f"for plist in ~/Library/LaunchAgents/actions.runner.*.plist; do grep -Fq {runner_dir_xml} \"$plist\" 2>/dev/null && /usr/libexec/PlistBuddy -c 'Delete :SessionCreate' \"$plist\" 2>/dev/null || true; done  # macOS: remove SessionCreate from this runner's plist only before starting",
-        f"cd {shlex.quote(runner_dir_abs)} && ./svc.sh start",
+        f"cd {quoted_runner_dir} && ./svc.sh install",
+        f"for plist in ~/Library/LaunchAgents/actions.runner.*.plist; do [ \"$(/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' \"$plist\" 2>/dev/null)\" = {quoted_runner_dir} ] && /usr/libexec/PlistBuddy -c 'Delete :SessionCreate' \"$plist\" 2>/dev/null || true; done  # macOS: remove SessionCreate from this runner's plist only before starting",
+        f"cd {quoted_runner_dir} && ./svc.sh start",
         f"code-mower runners status && code-mower doctor --runner --runner-env-file {shlex.quote(env_file_abs)} && gh api repos/{valid_repo}/actions/runners --jq '.runners[] | select(.name == \"{valid_name}\" and .status == \"online\") | {{name, status, labels: [.labels[].name]}}'  # confirm runner online with expected labels and healthy auth before enabling dispatch",
-        f"gh variable set CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED --body true --repo {valid_repo}",
+        f"gh variable set {valid_enabled_var} --body true --repo {valid_repo}",
     ]
-    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "runner_dir": runner_dir_abs, "venv_path": str(resolved_venv), "python_path": venv_python, "venv_valid": venv_ok, "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "config_executed": False, "session_create_stripped": [], "executed_steps": [], "manual_follow_up": manual_follow_up, "steps": [*auto_steps, *manual_follow_up]}
+    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "enabled_var": valid_enabled_var, "runner_dir": runner_dir_abs, "venv_path": str(resolved_venv), "python_path": venv_python, "venv_valid": venv_ok, "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "config_executed": False, "session_create_stripped": [], "executed_steps": [], "manual_follow_up": manual_follow_up, "steps": [*auto_steps, *manual_follow_up]}
     if dry_run:
         return {**base, "ok": True, "status": "dry_run"}
     if _lstat(runner_dir) is not None and not _lstat(runner_dir, "dir"):
@@ -614,12 +622,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="code-mower runners", description="Inspect, upgrade, and onboard self-hosted audit runners.")
     sub = parser.add_subparsers(dest="command", required=True)
     p_s, p_u, p_a = sub.add_parser("status"), sub.add_parser("upgrade"), sub.add_parser("add")
-    for p, specs in ((p_s, ()), (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}))), (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": DEFAULT_LABELS}), ("--replace", {"action": "store_true", "help": "Pass --replace to config.sh to replace an existing server-side runner name from an unconfigured directory"}), ("--dry-run", {"action": "store_true"})))):
+    for p, specs in ((p_s, ()), (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}))), (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": DEFAULT_LABELS}), ("--enabled-var", {"default": DEFAULT_ENABLED_VAR, "help": "Repository Actions variable name to enable after runner onboarding"}), ("--replace", {"action": "store_true", "help": "Pass --replace to config.sh to replace an existing server-side runner name from an unconfigured directory"}), ("--dry-run", {"action": "store_true"})))):
         for flag, kw in (("--host", {}), ("--runners-dir", {}), ("--venv-path", {}), ("--json", {"action": "store_true"}), *specs):
             p.add_argument(flag, **kw)
     args = parser.parse_args(argv)
     try:
-        report = run_runners_status(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path) if args.command == "status" else (upgrade_runner_venv(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, target=args.target, dry_run=args.dry_run) if args.command == "upgrade" else run_runners_add(repo=args.repo, name=args.name, labels=args.labels, host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, replace=args.replace, dry_run=args.dry_run))
+        report = run_runners_status(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path) if args.command == "status" else (upgrade_runner_venv(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, target=args.target, dry_run=args.dry_run) if args.command == "upgrade" else run_runners_add(repo=args.repo, name=args.name, labels=args.labels, enabled_var=args.enabled_var, host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, replace=args.replace, dry_run=args.dry_run))
     except (RunnerError, ValueError) as exc:
         print(json.dumps({"schema_version": SCHEMA_VERSION, "action": args.command, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
         return 1
