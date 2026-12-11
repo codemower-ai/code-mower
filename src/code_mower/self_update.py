@@ -37,6 +37,7 @@ _PEP440_RE = re.compile(
 _PRE_RANK = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "pre": 2, "preview": 2, "rc": 2}
 _EXTRA_RE, _SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z"), re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 _UV_ALLOWED_KEYS = frozenset({"requirements", "entrypoints", "python", "options"})
+_UV_REQ_ALLOWED_KEYS = frozenset({"name", "specifier", "extras", "marker"})
 _REQ_EXTRA_RE, _REQ_NAME_RE = re.compile(r"""\bextra\s*==\s*['"]([A-Za-z0-9._-]+)['"]"""), re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _SPEC_EXTRAS_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\[([^\]]+)\]")
 _PIPX_PLAIN_SPEC_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,\s-]+\])?(?:\s*(?:==|>=|<=|~=|!=|>|<)[^\s;/@\\]+)?\s*\Z")
@@ -273,6 +274,8 @@ def build_update_command(
     raw_extras = _detect_installed_extras(info) if extras is None else extras
     valid_extras = sorted({e.lower() for e in raw_extras if isinstance(e, str) and _EXTRA_RE.fullmatch(e)})
     spec = f"{PACKAGE_NAME}[{','.join(valid_extras)}]=={validate_version(version)}" if valid_extras else f"{PACKAGE_NAME}=={validate_version(version)}"
+    if info.direct_url:
+        raise SelfUpdateError(f"cannot self-update: {info.method} install uses a custom package source (direct_url.json); upgrade manually")
     venv_root = Path(info.executable).parent.parent
     if info.method in {"uv", "pipx"}:
         if not resolve(info.method):
@@ -283,8 +286,11 @@ def build_update_command(
                 raise SelfUpdateError(f"cannot self-update: {info.method} environment is not owned by code-mower")
             tool = _read_tool_meta(info.method, venv_root) or {}
             if info.method == "uv":
-                if any(_req_pkg_name(r) != PACKAGE_NAME for r in (tool.get("requirements") or [])):
+                reqs = tool.get("requirements") or []
+                if any(_req_pkg_name(r) != PACKAGE_NAME for r in reqs):
                     raise SelfUpdateError(f"cannot self-update: uv tool environment has custom --with dependencies; upgrade manually with `uv tool install --reinstall --refresh-package {PACKAGE_NAME} {spec} --with ...`")
+                if any((isinstance(r, dict) and bool(set(r) - _UV_REQ_ALLOWED_KEYS)) or (isinstance(r, str) and not _PIPX_PLAIN_SPEC_RE.fullmatch(r)) for r in reqs):
+                    raise SelfUpdateError("cannot self-update: uv tool install uses a custom package source; upgrade manually")
                 custom = [k for k, v in tool.items() if (k not in _UV_ALLOWED_KEYS and v) or (k == "options" and v not in (None, {}))]
                 if custom:
                     raise SelfUpdateError(f"cannot self-update: uv-receipt.toml contains custom tool settings ({', '.join(sorted(custom))}); upgrade manually with `uv tool install --reinstall --refresh-package {PACKAGE_NAME} {spec} ...`")
