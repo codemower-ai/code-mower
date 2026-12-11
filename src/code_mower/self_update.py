@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import site
 import ssl
 import subprocess
 import sys
@@ -260,7 +261,8 @@ def build_update_command(
         suffix = _detect_pipx_suffix(info)
         return ["pipx", "install", *(["--global"] if _detect_pipx_is_global(info, run=runner, env=env_map) else []), "--force", "--python", _tool_python(info, which=resolve), *([f"--suffix={suffix}"] if suffix else []), spec]
     if info.method == "pip":
-        return [info.executable, "-m", "pip", "install", "--upgrade", spec]
+        is_user = os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())
+        return [info.executable, "-m", "pip", "install", *(["--user"] if is_user else []), "--upgrade", spec]
     raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
 
 
@@ -300,14 +302,16 @@ def fetch_pypi_version(target_version: str | None = None, *, timeout: float = DE
 
 
 def _verify_installed_version(info: InstallInfo, *, run: Callable[..., subprocess.CompletedProcess[str]]) -> str | None:
-    exe_dir, ext = Path(info.executable).parent, (".exe" if os.name == "nt" else "")
-    suffix = _detect_pipx_suffix(info) or ""
-    names = (f"code-mower{suffix}{ext}", f"code-mower{ext}") if suffix else (f"code-mower{ext}",)
-    binary = next((cand for name in names if (cand := exe_dir / name).is_file()), None)
-    if binary is None:
-        return None
+    if info.method == "pip":
+        argv = [info.executable, "-m", "code_mower.cli", "--version"]
+    else:
+        exe_dir, ext, suffix = Path(info.executable).parent, (".exe" if os.name == "nt" else ""), (_detect_pipx_suffix(info) or "")
+        binary = next((cand for name in ((f"code-mower{suffix}{ext}", f"code-mower{ext}") if suffix else (f"code-mower{ext}",)) if (cand := exe_dir / name).is_file()), None)
+        if binary is None:
+            return None
+        argv = [str(binary), "--version"]
     try:
-        proc = run([str(binary), "--version"], shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT)
+        proc = run(argv, shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT)
         match = VERSION_TOKEN_RE.search(proc.stdout or "") if proc.returncode == 0 else None
         return validate_version(match.group(1)) if match else None
     except (OSError, subprocess.SubprocessError, ValueError):
