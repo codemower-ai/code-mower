@@ -44,6 +44,41 @@ def find_human_owner_in_bot_authors(variable_values: Mapping[str, str], human_ow
     )
 
 
+def _probe_org_inherited_variables(
+    *, gh_path: str, slug: str, names: Iterable[str], http_timeout: int
+) -> tuple[dict[str, str], bool]:
+    wanted = set(names)
+    found: dict[str, str] = {}
+    seen = 0
+    for page in range(1, 11):
+        endpoint = (
+            f"repos/{slug}/actions/organization-variables?per_page=100"
+            if page == 1
+            else f"repos/{slug}/actions/organization-variables?per_page=100&page={page}"
+        )
+        payload, _ = _github_api_json(gh_path, endpoint, http_timeout=http_timeout)
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("variables"), list):
+            return found, False
+        entries = payload["variables"]
+        for item in entries:
+            if isinstance(item, Mapping):
+                var_name = str(item.get("name") or "")
+                if var_name in wanted:
+                    found[var_name] = str(item.get("value") or "")
+        seen += len(entries)
+        if wanted.issubset(found):
+            return found, True
+        total = payload.get("total_count")
+        if isinstance(total, int) and not isinstance(total, bool):
+            if seen >= total:
+                return found, True
+            if not entries:
+                return found, False
+        elif len(entries) < 100:
+            return found, True
+    return found, False
+
+
 def check_trusted_bot_authors_human_owner(
     *, gh_path: str, slug: str, repo_payload: Mapping[str, Any], config: Mapping[str, Any],
     http_timeout: int, variable_values: Mapping[str, str] | None = None,
@@ -52,6 +87,8 @@ def check_trusted_bot_authors_human_owner(
     checked: list[str] = []
     unreadable: list[str] = []
     not_found: list[str] = []
+    owner = repo_payload.get("owner") if isinstance(repo_payload, Mapping) else None
+    is_org_repo = isinstance(owner, Mapping) and str(owner.get("type") or "").strip().lower() == "organization"
     for name in (*BOT_AUTHOR_VARIABLES, OWNER_LOGIN_VARIABLE):
         if variable_values is not None:
             if name not in variable_values:
@@ -68,10 +105,24 @@ def check_trusted_bot_authors_human_owner(
             values[name] = str(payload.get("value") or "")
         if name in BOT_AUTHOR_VARIABLES:
             checked.append(name)
-    if variable_values is None and not_found and not values:
+    repo_access_confirmed = bool(values)
+    if variable_values is None and not_found and not repo_access_confirmed:
         list_payload, _ = _github_api_json(gh_path, f"repos/{slug}/actions/variables?per_page=1", http_timeout=http_timeout)
-        if list_payload is None:
-            unreadable.extend(not_found)
+        repo_access_confirmed = isinstance(list_payload, Mapping)
+    if variable_values is None and not_found:
+        if not repo_access_confirmed:
+            unreadable.extend(name for name in not_found if name not in unreadable)
+        elif is_org_repo:
+            org_found, org_complete = _probe_org_inherited_variables(
+                gh_path=gh_path, slug=slug, names=not_found, http_timeout=http_timeout
+            )
+            for name in not_found:
+                if name in org_found:
+                    values[name] = org_found[name]
+                    if name in BOT_AUTHOR_VARIABLES:
+                        checked.append(name)
+                elif not org_complete and name not in unreadable:
+                    unreadable.append(name)
     owners = extract_human_owner_logins(config=config, repo_payload=repo_payload, owner_login_var_value=values.get(OWNER_LOGIN_VARIABLE, ""))
     conflicts = find_human_owner_in_bot_authors(values, owners) if checked else []
     if conflicts:

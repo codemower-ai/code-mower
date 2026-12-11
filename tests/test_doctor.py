@@ -195,6 +195,17 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 gh_path="/usr/bin/gh", slug="alice/repo", repo_payload={"owner": {"login": "alice", "type": "User"}}, config={}, http_timeout=1
             )
         self.assertEqual(confirmed_absent.status, "skip")
+        # Org repos resolve inherited organization-variables on repo-level 404 and warn if unreadable.
+        with mock.patch("code_mower.doctor_checks.github_trusted_authors._github_api_json", side_effect=[({"value": "github-actions[bot]"}, {}), (None, {"http_status": 404}), (None, {"http_status": 404}), ({"total_count": 1, "variables": [{"name": "CODEX_BOT_AUTHORS", "value": "bob, github-actions[bot]"}]}, {})]):
+            org_inherited_fail = check_trusted_bot_authors_human_owner(
+                gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}}, config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1
+            )
+        self.assertEqual((org_inherited_fail.status, org_inherited_fail.detail["conflicting_variables"]), ("fail", ["CODEX_BOT_AUTHORS"]))
+        with mock.patch("code_mower.doctor_checks.github_trusted_authors._github_api_json", side_effect=[({"value": "github-actions[bot]"}, {}), (None, {"http_status": 404}), (None, {"http_status": 404}), (None, {"http_status": 403})]):
+            org_unreadable = check_trusted_bot_authors_human_owner(
+                gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}}, config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1
+            )
+        self.assertEqual((org_unreadable.status, org_unreadable.detail["unreadable_variables"]), ("warn", ["CODEX_BOT_AUTHORS", "CODE_MOWER_OWNER_LOGIN"]))
 
     def test_check_github_setup_wires_app_checks_and_invalid_config_guards(self) -> None:
         metadata = GitHubRepoMetadata(slug="alice/repo", is_private=False, default_branch="main", payload={"owner": {"login": "alice", "type": "User"}, "permissions": {"admin": True}, "allow_auto_merge": True})
