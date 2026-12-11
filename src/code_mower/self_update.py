@@ -35,6 +35,7 @@ _PEP440_RE = re.compile(
 )
 _PRE_RANK = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "pre": 2, "preview": 2, "rc": 2}
 _EXTRA_RE, _SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z"), re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
+_UV_ALLOWED_KEYS = frozenset({"requirements", "entrypoints", "python", "options"})
 _REQ_EXTRA_RE, _REQ_NAME_RE = re.compile(r"""\bextra\s*==\s*['"]([A-Za-z0-9._-]+)['"]"""), re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _SPEC_EXTRAS_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\[([^\]]+)\]")
 REPO_WORKFLOWS_NOTE = "Repo workflows are upgraded centrally via `code-mower upgrade`; client agents must NOT open repo workflow PRs."
@@ -101,12 +102,9 @@ def _parse_direct_url(raw: str | None) -> tuple[str | None, bool]:
     return ((parsed["url"] if isinstance(parsed.get("url"), str) else None), (isinstance(parsed.get("dir_info"), dict) and parsed["dir_info"].get("editable") is True)) if isinstance(parsed, dict) else (None, False)
 
 
-def _read_tool_meta(method: str, venv_root: Path) -> Any:
+def _read_tool_meta(method: str, venv_root: Path) -> dict[str, Any] | None:
     try:
-        if method == "uv":
-            reqs = tomllib.loads((venv_root / "uv-receipt.toml").read_text(encoding="utf-8")).get("tool", {}).get("requirements")
-            return reqs if isinstance(reqs, list) else None
-        data = json.loads((venv_root / "pipx_metadata.json").read_text(encoding="utf-8"))
+        data = tomllib.loads((venv_root / "uv-receipt.toml").read_text(encoding="utf-8")).get("tool") if method == "uv" else json.loads((venv_root / "pipx_metadata.json").read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
     except (OSError, json.JSONDecodeError, tomllib.TOMLDecodeError, AttributeError):
         return None
@@ -121,14 +119,29 @@ def _req_pkg_name(req: Any) -> str | None:
 def _tool_owned(method: str, venv_root: Path) -> bool:
     if method == "uv":
         if (venv_root / "uv-receipt.toml").is_file() or venv_root.is_dir():
-            reqs = _read_tool_meta("uv", venv_root)
-            return bool(reqs) and _req_pkg_name(reqs[0]) == PACKAGE_NAME
+            reqs = (_read_tool_meta("uv", venv_root) or {}).get("requirements")
+            return isinstance(reqs, list) and bool(reqs) and _req_pkg_name(reqs[0]) == PACKAGE_NAME
         return _norm_pkg(venv_root.name) == PACKAGE_NAME
     if (venv_root / "pipx_metadata.json").is_file() or venv_root.is_dir():
         main_pkg = (_read_tool_meta("pipx", venv_root) or {}).get("main_package")
         pkg = main_pkg.get("package") if isinstance(main_pkg, dict) else None
         return isinstance(pkg, str) and _norm_pkg(pkg) == PACKAGE_NAME
     return _norm_pkg(venv_root.name).startswith(PACKAGE_NAME)
+
+
+def _uv_tool_bin_dir(venv_root: Path) -> str:
+    entrypoints = (_read_tool_meta("uv", venv_root) or {}).get("entrypoints")
+    if not isinstance(entrypoints, list) or not entrypoints:
+        raise SelfUpdateError("cannot self-update: uv-receipt.toml entrypoints are missing or invalid")
+    bin_dirs: set[str] = set()
+    for ep in entrypoints:
+        install_path = ep.get("install-path") if isinstance(ep, dict) else None
+        if not isinstance(install_path, str) or not install_path.strip() or not Path(install_path).parent.is_dir():
+            raise SelfUpdateError(f"cannot self-update: uv-receipt.toml entrypoint install-path is invalid: {install_path!r}")
+        bin_dirs.add(str(Path(install_path).parent.resolve()))
+    if len(bin_dirs) != 1:
+        raise SelfUpdateError("cannot self-update: uv-receipt.toml entrypoints span multiple bin directories")
+    return next(iter(bin_dirs))
 
 
 def _detect_pipx_suffix(info: InstallInfo) -> str | None:
@@ -180,7 +193,8 @@ def _detect_installed_extras(info: InstallInfo, *, dist: metadata.Distribution |
     """Detect installed optional extras for uv tool, pipx, or pip installations."""
     venv_root, found = Path(info.executable).parent.parent, []
     if info.method == "uv":
-        for req in _read_tool_meta("uv", venv_root) or []:
+        reqs = (_read_tool_meta("uv", venv_root) or {}).get("requirements")
+        for req in reqs if isinstance(reqs, list) else []:
             if isinstance(req, dict) and _norm_pkg(str(req.get("name", ""))) == PACKAGE_NAME and isinstance(req.get("extras"), list):
                 found.extend(str(e).strip() for e in req["extras"])
             elif isinstance(req, str) and (m := _SPEC_EXTRAS_RE.match(req)) and _norm_pkg(m.group(1)) == PACKAGE_NAME:
@@ -265,9 +279,14 @@ def build_update_command(
         if meta_file.is_file():
             if not _tool_owned(info.method, venv_root):
                 raise SelfUpdateError(f"cannot self-update: {info.method} environment is not owned by code-mower")
-            if info.method == "uv" and any(_req_pkg_name(r) != PACKAGE_NAME for r in (_read_tool_meta("uv", venv_root) or [])):
-                raise SelfUpdateError(f"cannot self-update: uv tool environment has custom --with dependencies; upgrade manually with `uv tool install --reinstall --refresh-package {PACKAGE_NAME} {spec} --with ...`")
-            if info.method == "pipx" and (_read_tool_meta("pipx", venv_root) or {}).get("injected_packages"):
+            tool = _read_tool_meta(info.method, venv_root) or {}
+            if info.method == "uv":
+                if any(_req_pkg_name(r) != PACKAGE_NAME for r in (tool.get("requirements") or [])):
+                    raise SelfUpdateError(f"cannot self-update: uv tool environment has custom --with dependencies; upgrade manually with `uv tool install --reinstall --refresh-package {PACKAGE_NAME} {spec} --with ...`")
+                custom = [k for k, v in tool.items() if (k not in _UV_ALLOWED_KEYS and v) or (k == "options" and v not in (None, {}))]
+                if custom:
+                    raise SelfUpdateError(f"cannot self-update: uv-receipt.toml contains custom tool settings ({', '.join(sorted(custom))}); upgrade manually with `uv tool install --reinstall --refresh-package {PACKAGE_NAME} {spec} ...`")
+            elif tool.get("injected_packages"):
                 raise SelfUpdateError("cannot self-update: pipx environment has injected packages that `pipx install --force` would drop; upgrade manually with pipx")
         if info.method == "uv":
             return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
@@ -380,12 +399,12 @@ def run_self_update(
     runner, resolver = (subprocess.run if run is None else run), (shutil.which if which is None else which)
     env_map = os.environ if env is None else env
     run_env: dict[str, str] | None = dict(env_map) if env is not None else None
-    if info.method == "uv":
-        uv_tool_dir = Path(info.executable).parent.parent.parent
-        if not uv_tool_dir.is_dir():
-            raise SelfUpdateError(f"uv tool directory not found: {uv_tool_dir}")
-        run_env = {**env_map, "UV_TOOL_DIR": str(uv_tool_dir)}
     argv = build_update_command(info, target, which=resolver, run=runner, env=env_map)
+    if info.method == "uv":
+        uv_venv = Path(info.executable).parent.parent
+        if not uv_venv.parent.is_dir():
+            raise SelfUpdateError(f"uv tool directory not found: {uv_venv.parent}")
+        run_env = {**env_map, "UV_TOOL_DIR": str(uv_venv.parent), "UV_TOOL_BIN_DIR": _uv_tool_bin_dir(uv_venv)}
     try:
         proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT, env=run_env)
     except (OSError, subprocess.SubprocessError) as exc:

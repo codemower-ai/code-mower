@@ -44,11 +44,11 @@ class SelfUpdateTests(unittest.TestCase):
             for p in (uv_root / "bin", pipx_root / "bin", foreign / "bin"):
                 p.mkdir(parents=True)
             (uv_root / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "code-mower" }]\n', encoding="utf-8")
-            (pipx_root / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower"}}), encoding="utf-8")
+            (pipx_root / "pipx_metadata.json").write_text('{"main_package": {"package": "code-mower"}}', encoding="utf-8")
             (foreign / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "other-tool" }, { name = "code-mower" }]\n', encoding="utf-8")
             self.assertEqual((det(executable=uv_root / "bin/python", dist=_FakeDist({"INSTALLER": "uv"}), env={}).method, det(executable=pipx_root / "bin/python", dist=_FakeDist({"INSTALLER": "pip"}), env={}).method, det(executable=foreign / "bin/python", dist=_FakeDist({"INSTALLER": "uv"}), env={}).method), ("uv", "pipx", "unmanaged"))
             (foreign / "uv-receipt.toml").unlink()
-            (foreign / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "other-tool"}, "injected_packages": {"code-mower": {}}}), encoding="utf-8")
+            (foreign / "pipx_metadata.json").write_text('{"main_package": {"package": "other-tool"}, "injected_packages": {"code-mower": {}}}', encoding="utf-8")
             self.assertEqual((det(executable=foreign / "bin/python", dist=_FakeDist({"INSTALLER": "pip"}), env={}).method, det(executable=f"{tmp}/env-uv/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "uv"}), env={"UV_TOOL_DIR": f"{tmp}/env-uv"}).method), ("unmanaged", "uv"))
 
     def test_stdlib_pep440_validation_ordering_and_missing_releases(self) -> None:
@@ -100,26 +100,28 @@ class SelfUpdateTests(unittest.TestCase):
         py_mm = f"{sys.version_info.major}.{sys.version_info.minor}"
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            uv_dir, pipx_home, pipx_g, pip_venv = root / "uv/tools", root / "local/pipx", root / "global/pipx", root / "venv"
+            uv_dir, uv_bin, pipx_home, pipx_g, pip_venv = root / "uv/tools", root / "uv/bin", root / "local/pipx", root / "global/pipx", root / "venv"
             env_roots = [uv_dir / "code-mower", pipx_home / "venvs/code-mower", pipx_g / "venvs/code-mower", pip_venv]
+            uv_bin.mkdir(parents=True)
             for er in env_roots[:3]:
                 (er / "bin").mkdir(parents=True)
                 (er / "bin/code-mower").write_text("", encoding="utf-8")
+            (env_roots[0] / "uv-receipt.toml").write_text(f'[tool]\nrequirements = [{{ name = "code-mower" }}]\nentrypoints = [{{ name = "code-mower", install-path = "{uv_bin / "code-mower"}" }}]\n', encoding="utf-8")
             (env_roots[3] / "bin").mkdir(parents=True)  # pip --user layout: no bin/code-mower
             cases = [
-                ("uv", str(env_roots[0] / "bin/python"), None, {}, ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"], str(uv_dir)),
+                ("uv", str(env_roots[0] / "bin/python"), None, {}, ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"], (str(uv_dir), str(uv_bin.resolve()))),
                 ("pipx", str(env_roots[1] / "bin/python"), None, {"PIPX_HOME": str(pipx_home)}, ["pipx", "install", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"], None),
                 ("pipx", str(env_roots[2] / "bin/python"), "1.9.0", {"PIPX_HOME": str(pipx_home), "PIPX_GLOBAL_HOME": str(pipx_g)}, ["pipx", "install", "--global", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"], None),
                 ("pip", str(env_roots[3] / "bin/python"), "1.9.0", {}, [str(env_roots[3] / "bin/python"), "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"], None),
             ]
-            for method, exe, ver, env_map, expected_argv, expected_uv_dir in cases:
+            for method, exe, ver, env_map, expected_argv, expected_uv_env in cases:
                 calls: list[tuple[list[str], bool, dict[str, str] | None]] = []
                 rep = self_update.run_self_update(version=ver, current_version="1.8.0", install_info=self_update.InstallInfo(method, exe, f"detected {method}"), opener=latest_opener, which=lambda name: f"/usr/bin/{name}", env=env_map, run=lambda argv, shell=True, env=None, _c=calls, **_kw: (_c.append((list(argv), shell, env)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", ""))[1])
                 self.assertEqual((calls[0][:2], rep["ok"], rep["status"], rep["new_version"], rep["verified"]), ((expected_argv, False), True, "updated", "1.9.0", True))
                 if method == "pip":
                     self.assertEqual(calls[1][0], [exe, "-m", "code_mower.cli", "--version"])
-                if expected_uv_dir:
-                    self.assertEqual((calls[0][2] or {}).get("UV_TOOL_DIR"), expected_uv_dir)
+                if expected_uv_env:
+                    self.assertEqual(((calls[0][2] or {}).get("UV_TOOL_DIR"), (calls[0][2] or {}).get("UV_TOOL_BIN_DIR")), expected_uv_env)
 
             base_py, pipx_alt = root / "base/bin/python3.12", pipx_home / "venvs/code-mower-alt"
             for p in (base_py.parent, pipx_alt / "bin"):
@@ -129,14 +131,13 @@ class SelfUpdateTests(unittest.TestCase):
             (pipx_alt / "pyvenv.cfg").write_text(f"home = {base_py.parent}\nbase-executable = {base_py}\n", encoding="utf-8")
             (env_roots[0] / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "code-mower", specifier = "==1.8.0", extras = ["coworker"] }]\n', encoding="utf-8")
             (pipx_alt / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower", "package_or_url": "code-mower[coworker]==1.8.0", "suffix": "-alt"}, "injected_packages": {}}), encoding="utf-8")
-            self.assertEqual(self_update.build_update_command(self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), "1.9.0", which=lambda n: f"/usr/bin/{n}"), ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower[coworker]==1.9.0"])
-            self.assertEqual(self_update.build_update_command(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}), ["pipx", "install", "--force", "--python", str(base_py), "--suffix=-alt", "code-mower[coworker]==1.9.0"])
-            self.assertEqual(self_update._detect_installed_extras(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx")), ("coworker",))
+            self.assertEqual((self_update.build_update_command(self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), "1.9.0", which=lambda n: f"/usr/bin/{n}"), self_update.build_update_command(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}), self_update._detect_installed_extras(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"))), (["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower[coworker]==1.9.0"], ["pipx", "install", "--force", "--python", str(base_py), "--suffix=-alt", "code-mower[coworker]==1.9.0"], ("coworker",)))
             self.assertRaises(self_update.SelfUpdateError, self_update.build_update_command, self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", ""), env={})
-            (env_roots[0] / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "code-mower" }, { name = "rich" }]\n', encoding="utf-8")
-            (pipx_alt / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower"}, "injected_packages": {"rich": {}}}), encoding="utf-8")
             no_run_custom = mock.Mock(side_effect=AssertionError("must not invoke installer for customized uv/pipx"))
-            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}")
+            for bad_receipt in ('[tool]\nrequirements = [{ name = "code-mower" }, { name = "rich" }]\n', '[tool]\nrequirements = [{ name = "code-mower" }]\nconstraints = ["pyyaml<7"]\n', '[tool]\nrequirements = [{ name = "code-mower" }]\n[tool.options]\nindex-url = "https://example.invalid/simple"\n', '[tool]\nrequirements = [{ name = "code-mower" }]\nentrypoints = []\n'):
+                (env_roots[0] / "uv-receipt.toml").write_text(bad_receipt, encoding="utf-8")
+                self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}")
+            (pipx_alt / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower"}, "injected_packages": {"rich": {}}}), encoding="utf-8")
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)})
             no_run_custom.assert_not_called()
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(root / "missing/code-mower/bin/python"), "uv"), opener=latest_opener, which=lambda n: f"/usr/bin/{n}")
@@ -165,8 +166,10 @@ class SelfUpdateTests(unittest.TestCase):
             no_run.assert_not_called()
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=pip_info, opener=ok_pypi, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, "", "network error\n"))
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, install_info=pip_info, opener=mock.Mock(side_effect=urllib.error.URLError("offline")))
-            uv_dir = Path(tmp) / "uv/tools"
+            uv_dir, uv_bin = Path(tmp) / "uv/tools", Path(tmp) / "uv/bin"
             (uv_dir / "code-mower/bin").mkdir(parents=True)
+            uv_bin.mkdir(parents=True)
+            (uv_dir / "code-mower/uv-receipt.toml").write_text(f'[tool]\nrequirements = [{{ name = "code-mower" }}]\nentrypoints = [{{ name = "code-mower", install-path = "{uv_bin / "code-mower"}" }}]\n', encoding="utf-8")
             uv_missing = self_update.InstallInfo("uv", str(uv_dir / "code-mower/bin/python"), "uv")
             with mock.patch.object(self_update.shutil, "which", return_value="/usr/local/bin/code-mower"):
                 missing_rep = self_update.run_self_update(version="1.9.0", install_info=uv_missing, opener=ok_pypi, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""))
