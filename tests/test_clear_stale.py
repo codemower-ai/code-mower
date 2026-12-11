@@ -610,11 +610,12 @@ class ClearStaleTests(unittest.TestCase):
                     ("DELETE", "/repos/owner/repo/issues/42/labels/needs-codex-audit"),
                 ])
 
-        # Transient commit inspection errors retain needs-* retryability, suppress dispatch, and exit non-zero.
+        # Transient commit inspection errors (including network OSError/URLError) retain needs-* retryability and exit non-zero.
         applied: list[str] = []
-        for case_name, initial_labels, expect_applied in (
-            ("terminal_requeues_needs", ["codex-audit-done"], ["needs-codex-audit"]),
-            ("pending_needs_retained", ["needs-codex-audit"], []),
+        for case_name, initial_labels, exc_obj, expect_applied in (
+            ("terminal_requeues_needs", ["codex-audit-done"], RuntimeError("transient 503"), ["needs-codex-audit"]),
+            ("terminal_network_oserror", ["codex-audit-done"], OSError("timed out"), ["needs-codex-audit"]),
+            ("pending_needs_retained", ["needs-codex-audit"], RuntimeError("transient 503"), []),
         ):
             with self.subTest(case=case_name):
                 applied.clear()
@@ -622,18 +623,18 @@ class ClearStaleTests(unittest.TestCase):
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=initial_labels), \
                         mock.patch.object(clear_stale, "fetch_issue_comments", return_value=comments), \
-                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", side_effect=RuntimeError("transient 503")), \
+                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", side_effect=exc_obj), \
                         mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
                         mock.patch.object(clear_stale, "dispatch_repository_event") as dispatch_mock:
                     out = io.StringIO()
                     with redirect_stdout(out):
                         rc = clear_stale.main(argv)
                 payload = json.loads(out.getvalue())
-                self.assertEqual((rc, payload["commit_inspection_error"], payload["dispatch_requested"]), (1, "transient 503", False))
+                self.assertEqual((rc, payload["commit_inspection_error"], payload["dispatch_requested"]), (1, str(exc_obj), False))
                 self.assertEqual(applied, expect_applied)
                 dispatch_mock.assert_not_called()
 
-        # Malformed CODE_MOWER_AUTHOR_EXCLUSION_JSON fails closed instead of silently disabling exclusion.
+        # Malformed CODE_MOWER_AUTHOR_EXCLUSION_JSON and non-scalar YAML builder_identity fail closed.
         for bad_raw in ("{not-json", '{"enabled": "yes"}', '{"enabled": true, "unknown": 1}'):
             with self.subTest(bad_env=bad_raw):
                 applied.clear()
@@ -652,6 +653,30 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertTrue(payload["policy_error"])
                 self.assertEqual(applied, ["needs-codex-audit"])
                 dispatch_mock.assert_not_called()
+
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_cfg = Path(tmp) / "code-mower.yml"
+            bad_cfg.write_text("merge_authority_excludes_author: true\nbuilder_identity:\n  labels:\n    builder:codex: [codex]\n", encoding="utf-8")
+            applied.clear()
+            real_load_policy = clear_stale._load_clear_stale_policy
+            with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", "CODE_MOWER_AUTHOR_EXCLUSION_JSON": ""}, clear=False), \
+                    mock.patch.object(clear_stale, "_load_clear_stale_policy", side_effect=lambda: real_load_policy(bad_cfg)), \
+                    mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                    mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["codex-audit-done"]), \
+                    mock.patch.object(clear_stale, "fetch_issue_comments", return_value=comments), \
+                    mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
+                    mock.patch.object(clear_stale, "dispatch_repository_event") as dispatch_mock:
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = clear_stale.main(argv)
+            payload = json.loads(out.getvalue())
+            self.assertEqual((rc, payload["dispatch_requested"]), (1, False))
+            self.assertTrue(payload["policy_error"])
+            self.assertEqual(applied, ["needs-codex-audit"])
+            dispatch_mock.assert_not_called()
 
 
 if __name__ == "__main__":

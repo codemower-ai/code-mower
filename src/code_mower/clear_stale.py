@@ -176,7 +176,7 @@ def _load_clear_stale_policy(
     if raw_env:
         try:
             exclusion_cfg: Mapping[str, Any] = _parse_author_exclusion_env(raw_env)
-        except (_lib.lineage_core.ContractError, ValueError) as exc:
+        except (_lib.lineage_core.ContractError, TypeError, ValueError) as exc:
             exclusion_cfg = {"enabled": False}
             policy_error = f"invalid {_lib.AUTHOR_EXCLUSION_ENV}: {exc}"
     elif config_error is not None:
@@ -185,13 +185,18 @@ def _load_clear_stale_policy(
     elif parsed_cfg is not None:
         try:
             exclusion_cfg = _lib.lineage_identity(parsed_cfg).to_mapping()
-        except (_lib.lineage_core.ContractError, ValueError) as exc:
+        except (_lib.lineage_core.ContractError, TypeError, ValueError) as exc:
             exclusion_cfg = {"enabled": False}
             policy_error = f"invalid author-exclusion policy in {candidate}: {exc}"
     else:
         exclusion_cfg = {"enabled": False}
 
-    cfg_auth = _lib.code_mower_decisions.decision_authorities_from_config(parsed_cfg) if parsed_cfg is not None else ()
+    try:
+        cfg_auth = _lib.code_mower_decisions.decision_authorities_from_config(parsed_cfg) if parsed_cfg is not None else ()
+    except (TypeError, ValueError) as exc:
+        cfg_auth = ()
+        if policy_error is None:
+            policy_error = f"invalid decision authorities in {candidate}: {exc}"
     return exclusion_cfg, tuple(dict.fromkeys((*_env_lineage_authorities(), *cfg_auth))), policy_error
 
 
@@ -642,7 +647,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not policy_error and lane_labels.intersection(labels):
             try:
                 commit_messages = fetch_pr_commit_messages(repo, issue_number, pr_payload=pull_request, tokens=tokens)
-            except (_lib.lineage_core.ContractError, RuntimeError, ValueError) as exc:
+            except (_lib.lineage_core.ContractError, RuntimeError, ValueError, OSError) as exc:
                 commit_inspection_error = str(exc)
                 print(f"warning: {exc}; commit trailer verification failed", file=sys.stderr)
     else:
