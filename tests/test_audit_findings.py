@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from code_mower import audit_findings, audit_publication, cli  # noqa: E402
+from code_mower.provider_runners.verdict_artifacts import VERDICT_ARTIFACT_SCHEMA  # noqa: E402
+
+REPO, SHA_CURR, SHA_OLD, RUN_SHA = "codemower-ai/code-mower", "a" * 40, "b" * 40, "c" * 40
+
+
+def _pub(*, pr: int, sha: str, lane: str, verdict: str, findings: list[dict] | None = None, created_at: int = 1_765_400_000) -> dict:
+    v: dict = {"schema": audit_publication.SCHEMA, "repository_id": 42, "pr_number": pr, "head_sha_start": sha, "head_sha_end": sha, "lane": lane, "verdict": verdict, "created_at": created_at, "source_run_id": 100, "source_run_attempt": 1, "source_job_id": 200}
+    if findings is not None:
+        v.update({"findings": findings, "findings_total": len(findings), "findings_truncated": False})
+    return {"id": created_at, "body": audit_publication.render(v, {"id": 999, "head_sha": RUN_SHA}, 777)}
+
+
+def _marker(*, sha: str, lane: str, verdict: str, findings: list[dict]) -> dict:
+    tok = base64.urlsafe_b64encode(json.dumps({"schema": "codeMower.auditFindings.v1", "lane": lane, "complete": True, "findings": findings}, separators=(",", ":"), sort_keys=True).encode()).decode("ascii")
+    st = "blocked" if verdict == "BLOCKED" else "done"
+    return {"id": 55, "created_at": "2026-12-11T01:00:00Z", "body": f"## {lane.title()} audit\n\nHead SHA: `{sha}`\n<!-- CODE_MOWER_AUDIT_FINDINGS: {tok} -->\n<!-- {lane.upper()}_AUDIT_STATE: {lane}-audit-{st} -->\n"}
+
+
+def _write_local(root: Path, filename: str, lane_id: str, verdict: str, created_at: str, findings: list[dict], *, pr: int = 1225, sha: str = SHA_CURR, sha_dir: str | None = None) -> None:
+    d = root / REPO.replace("/", "__") / f"pr-{pr}" / (sha_dir or sha[:16])
+    d.mkdir(parents=True, exist_ok=True)
+    (d / filename).write_text(json.dumps({"schema": VERDICT_ARTIFACT_SCHEMA, "lane_id": lane_id, "repo": REPO, "pr_number": pr, "head_sha_start": sha, "head_sha_end": sha, "verdict": verdict, "trailer": "", "comment_body": "Audit summary", "created_at": created_at, "findings": findings}), encoding="utf-8")
+
+
+class AuditFindingsTests(unittest.TestCase):
+    def _run(self, argv: list[str], *, gh_api=None) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = audit_findings.main(argv, gh_api=gh_api)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_pr_comments_resolution_stale_sha_and_lane_filter(self) -> None:
+        calls: list[list[str]] = []
+        f1 = {"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 42, "title": "Validate input before use"}
+        f2 = {"finding_id": "F2", "severity": "P2", "file": "src/api.py", "line": 19, "title": "Check response bounds"}
+        f_old = {"finding_id": "F9", "severity": "P0", "file": "src/old.py", "line": 1, "title": "Stale finding"}
+
+        def fake_gh(args):
+            calls.append(list(args))
+            if args == [f"repos/{REPO}/pulls/1225"]:
+                return {"number": 1225, "head": {"sha": SHA_CURR}}
+            return [[_pub(pr=1225, sha=SHA_OLD, lane="codex", verdict="BLOCKED", findings=[f_old], created_at=1_765_300_000)], [_pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=[f1]), _marker(sha=SHA_CURR, lane="claude", verdict="BLOCKED", findings=[f2])]]
+
+        rc, out, err = self._run(["--repo", REPO, "--pr", "1225", "--json"], gh_api=fake_gh)
+        data = json.loads(out)
+        self.assertEqual((rc, err, data["ok"], data["source"], data["head_sha"]), (0, "", True, "pr_comment", SHA_CURR))
+        self.assertEqual(([x["lane"] for x in data["lanes"]], [x["finding_id"] for x in data["findings"]]), (["claude", "codex"], ["F1", "F2"]))
+        self.assertEqual(calls[1], ["--paginate", "--slurp", f"repos/{REPO}/issues/1225/comments?per_page=100"])
+
+        rc_l, out_l, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex"], gh_api=fake_gh)
+        self.assertEqual(rc_l, 0)
+        self.assertIn("[P1] src/app.py:42 — Validate input before use", out_l)
+        self.assertNotIn("claude:", out_l)
+
+    def test_local_verdicts_fallback_latest_filtering_and_sanitization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_local(root, "20261211T000001Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:01Z", [{"finding_id": "F1", "severity": "P2", "file": "src/old.py", "line": 3, "title": "Older run"}])
+            _write_local(root, "20261211T000005Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:05Z", [{"finding_id": "F2", "severity": "P1", "file": "/Users/dev/private/secret.py", "line": 88, "title": "Leak in /Users/dev/private/secret.py"}])
+            _write_local(root, "20261211T000009Z-codex-audit-blocked.claude-raw-output.json", "codex-audit", "PASS", "2026-12-11T00:00:09Z", [])
+            _write_local(root, "20261211T000010Z-codex-audit-pass.json", "codex-audit", "PASS", "2026-12-11T00:00:10Z", [], sha=SHA_OLD, sha_dir=SHA_CURR[:16])
+            _write_local(root, "20261211T000011Z-codex-audit-pass.json", "codex-audit", "PASS", "2026-12-11T00:00:11Z", [], pr=999, sha_dir=SHA_CURR[:16])
+            _write_local(root, "20261211T000006Z-claude-audit-pass.json", "claude-audit", "PASS", "2026-12-11T00:00:06Z", [])
+
+            rc, out, err = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--verdicts-dir", str(root), "--local-only", "--json"])
+            data = json.loads(out)
+            self.assertEqual((rc, err, data["ok"], data["source"]), (0, "", True, "local_verdicts"))
+            self.assertEqual({e["lane"]: e["verdict"] for e in data["lanes"]}, {"claude": "PASS", "codex": "BLOCKED"})
+            self.assertEqual(data["findings"][0]["file"], audit_publication.REDACTED_PATH)
+            self.assertNotIn("/Users/dev", out)
+            self.assertNotIn(str(root), out)
+
+            meta_only = _pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=None)
+            rc_fb, out_fb, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root), "--json"], gh_api=lambda _a: [meta_only])
+            self.assertEqual((rc_fb, json.loads(out_fb)["source"]), (0, "local_verdicts"))
+
+    def test_validation_gh_failures_and_cli_dispatch(self) -> None:
+        for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):
+            rc, out, err = self._run(argv)
+            self.assertEqual((rc, err, json.loads(out)["error"]), (1, "", "INVALID_INPUT"), msg=argv)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=FileNotFoundError("gh")):
+            rc_nf, out_nf, _ = self._run(["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--json"])
+        self.assertEqual((rc_nf, json.loads(out_nf)["error"]), (1, "GH_NOT_FOUND"))
+
+        with mock.patch.object(subprocess, "Popen", return_value=mock.Mock(stdout=io.BytesIO(b""), wait=mock.Mock(return_value=1), kill=mock.Mock())):
+            rc_api, out_api, _ = self._run(["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--json"])
+        self.assertEqual((rc_api, json.loads(out_api)["error"]), (1, "GH_API_ERROR"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc_cli = cli.main(["audit-findings", "--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--verdicts-dir", tmp, "--local-only", "--json"])
+        self.assertEqual((rc_cli, json.loads(out.getvalue())["error"]), (1, "NO_VERDICTS_FOUND"))
+
+
+if __name__ == "__main__":
+    unittest.main()

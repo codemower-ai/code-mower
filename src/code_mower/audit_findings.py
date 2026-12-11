@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Inspect sanitized blocking audit findings for a PR head SHA (`code-mower audit-findings`)."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import contextlib
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, NoReturn
+
+from . import audit_publication, delta_audit, mcp_server
+from .provider_runners import verdict_artifacts as va
+
+AUDIT_FINDINGS_SCHEMA, AUDIT_FINDINGS_ERROR_SCHEMA = "code_mower.audit_findings.v1", "code_mower.audit_findings_error.v1"
+VERDICTS_DIR_ENV = "CODE_MOWER_AUDIT_VERDICTS_DIR"
+MAX_GH_RESPONSE_BYTES, MAX_MARKER_BYTES, MAX_SCAN_FILES, MAX_COMMENT_PAGES, GH_TIMEOUT_SECONDS = 8 * 1024 * 1024, 64 * 1024, 200, 50, 30.0
+PR_INT_RE, CANONICAL_LANES = re.compile(r"^[1-9][0-9]*$"), ("claude", "codex")
+LANE_ID_MAP = {"claude": "claude", "claude-audit": "claude", "codex": "codex", "codex-audit": "codex"}
+SEVERITY_RANK = audit_publication.FINDING_SEVERITY_RANK
+
+
+class AuditFindingsError(ValueError):
+    """Expected CLI, lookup, or GitHub API refusal with a safe public message."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def _require(cond: bool, code: str, message: str) -> None:
+    if not cond:
+        raise AuditFindingsError(code, message)
+
+
+def validate_repo(repo: object) -> str:
+    m = mcp_server.REPO_SLUG_RE.fullmatch(repo) if isinstance(repo, str) and repo == repo.strip() and "\x00" not in repo and "\\" not in repo else None
+    _require(m is not None and m.group("owner") not in {".", ".."} and m.group("name") not in {".", ".."} and ".." not in m.group("owner") and ".." not in m.group("name"), "INVALID_INPUT", "repo must be a valid owner/repo slug")
+    return str(repo)
+
+
+def validate_pr(pr: object) -> int:
+    n = pr if type(pr) is int else (int(pr) if isinstance(pr, str) and PR_INT_RE.fullmatch(pr) else 0)
+    _require(1 <= n < 2**53, "INVALID_INPUT", "pr must be a positive integer")
+    return n
+
+
+def validate_sha(sha: object) -> str:
+    _require(isinstance(sha, str) and mcp_server.HEAD_SHA_RE.fullmatch(sha) is not None, "INVALID_INPUT", "sha must be a 40-character lowercase hex SHA")
+    return str(sha)
+
+
+def validate_lane(lane: object) -> tuple[str, tuple[str, ...]]:
+    norm = lane.strip().lower() if isinstance(lane, str) else ""
+    if norm == "all":
+        return "all", CANONICAL_LANES
+    _require(norm in CANONICAL_LANES, "INVALID_INPUT", "lane must be one of: codex, claude, all")
+    return norm, (norm,)
+
+
+def _run_gh_api(args: Sequence[str], *, max_bytes: int = MAX_GH_RESPONSE_BYTES, timeout: float = GH_TIMEOUT_SECONDS) -> Any:
+    try:
+        proc = subprocess.Popen(["gh", "api", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        code, msg = ("GH_NOT_FOUND", "gh CLI not found on PATH") if isinstance(exc, FileNotFoundError) else ("GH_EXEC_ERROR", "failed to launch gh CLI")
+        raise AuditFindingsError(code, msg) from exc
+    timed_out, oversized, chunks, total = False, False, [], 0
+
+    def _kill() -> None:
+        nonlocal timed_out
+        timed_out = True
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+    timer = threading.Timer(timeout, _kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        with proc.stdout as stream:  # type: ignore[union-attr]
+            while chunk := stream.read(65536):
+                total += len(chunk)
+                if total > max_bytes:
+                    oversized = True
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    break
+                chunks.append(chunk)
+        rc = proc.wait()
+    finally:
+        timer.cancel()
+    _require(not timed_out, "GH_TIMEOUT", "gh api request timed out")
+    _require(not oversized, "GH_RESPONSE_TOO_LARGE", "gh api response exceeded size limit")
+    _require(rc == 0, "GH_API_ERROR", f"gh api request failed with exit code {rc}")
+    try:
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise AuditFindingsError("INVALID_GITHUB_RESPONSE", "gh api returned invalid JSON") from exc
+
+
+def _resolve_pr_head_sha(repo: str, pr: int, *, gh_api: Callable[[Sequence[str]], Any]) -> str:
+    p = gh_api([f"repos/{repo}/pulls/{pr}"])
+    sha = p["head"].get("sha") if isinstance(p, dict) and isinstance(p.get("head"), dict) else None
+    _require(isinstance(sha, str) and mcp_server.HEAD_SHA_RE.fullmatch(sha) is not None, "INVALID_GITHUB_RESPONSE", "pull request response missing valid head SHA")
+    _require(p.get("number") is None or (type(p["number"]) is int and p["number"] == pr), "INVALID_GITHUB_RESPONSE", "pull request response number mismatch")
+    return str(sha)
+
+
+def _flatten_comments(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list) and (not payload or all(isinstance(x, dict) for x in payload)):
+        return payload
+    if isinstance(payload, list) and all(isinstance(p, list) for p in payload):
+        _require(len(payload) <= MAX_COMMENT_PAGES, "GH_RESPONSE_TOO_LARGE", "comments response exceeded page limit")
+        flat = [item for page in payload for item in page]
+        if all(isinstance(x, dict) for x in flat):
+            return flat
+    raise AuditFindingsError("INVALID_GITHUB_RESPONSE", "unexpected comments payload structure")
+
+
+def _lane_entry(lane: str, verdict: str, created_at: str | None, artifact: Mapping[str, Any] | None) -> dict[str, Any]:
+    if artifact is None:
+        return {"lane": lane, "verdict": verdict, "created_at": created_at, "findings_available": verdict == "PASS", "finding_count": 0, "findings_truncated": False, "findings": []}
+    sanitized, total, truncated = audit_publication.extract_sanitized_findings_with_metadata(artifact)
+    try:
+        audit_publication.validate_findings(sanitized)
+    except audit_publication.Refused as exc:
+        raise AuditFindingsError("INVALID_ARTIFACT", "sanitized findings failed validation") from exc
+    return {"lane": lane, "verdict": verdict, "created_at": created_at, "findings_available": True, "finding_count": total, "findings_truncated": truncated, "findings": sanitized}
+
+
+def _parse_marker_comment(body: str, *, target_sha: str, wanted: set[str], created_at: Any) -> dict[str, Any] | None:
+    markers = list(delta_audit.ANY_FINDINGS_MARKER_RE.finditer(body))
+    strict = delta_audit.STRICT_FINDINGS_MARKER_RE.fullmatch(markers[0].group(0)) if len(markers) == 1 else None
+    if strict is None or not (1 <= len(strict.group(1)) <= MAX_MARKER_BYTES):
+        return None
+    try:
+        tok = strict.group(1)
+        raw = base64.urlsafe_b64decode((tok + "=" * (-len(tok) % 4)).encode("ascii"))
+        payload = audit_publication.decode(raw.decode("utf-8"), MAX_MARKER_BYTES) if len(raw) <= MAX_MARKER_BYTES else None
+    except (binascii.Error, ValueError, UnicodeDecodeError, audit_publication.Refused):
+        return None
+    lane = str(payload.get("lane") or "").strip().lower() if isinstance(payload, dict) else ""
+    if not isinstance(payload, dict) or payload.get("schema") not in delta_audit.VALID_FINDINGS_SCHEMAS or lane not in wanted or type(payload.get("complete", True)) is not bool or not isinstance(payload.get("findings"), list):
+        return None
+    p_sha, h_shas = payload.get("head_sha"), delta_audit.HEAD_SHA_LINE_RE.findall(body)
+    if (p_sha is not None and (not isinstance(p_sha, str) or mcp_server.HEAD_SHA_RE.fullmatch(p_sha) is None)) or len(h_shas) > 1 or (p_sha and h_shas and p_sha != h_shas[0]) or (p_sha or (h_shas[0] if h_shas else None)) != target_sha:
+        return None
+    up = lane.upper()
+    blk, ok, req = f"<!-- {up}_AUDIT_STATE: {lane}-audit-blocked -->", f"<!-- {up}_AUDIT_STATE: {lane}-audit-done -->", f"<!-- {up}_AUDIT_STATE: needs-{lane}-audit -->"
+    has_blk, has_ok = body.count(blk) == 1 and ok not in body and req not in body, body.count(ok) == 1 and blk not in body and req not in body
+    if not has_blk and not has_ok:
+        return None
+    ts = mcp_server._parse_utc_timestamp(created_at)
+    entry = _lane_entry(lane, "BLOCKED" if has_blk else "PASS", ts[1] if ts else None, {"findings": payload["findings"], "findings_truncated": payload.get("complete") is False})
+    entry["verdict"] = "BLOCKED" if (has_blk or any(f["severity"] in {"P0", "P1"} for f in entry["findings"])) else "PASS"
+    return entry
+
+
+def extract_findings_from_pr_comments(comments: Sequence[Mapping[str, Any]], *, pr: int, target_sha: str, target_lanes: Sequence[str]) -> dict[str, dict[str, Any]]:
+    wanted, by_lane = set(target_lanes), {}
+    for comment in reversed(list(comments)):
+        if len(by_lane) == len(wanted):
+            break
+        body = comment.get("body") if isinstance(comment, Mapping) else None
+        if not isinstance(body, str) or not body:
+            continue
+        if audit_publication.MARKER in body:
+            try:
+                meta = audit_publication.metadata(body)
+            except audit_publication.Refused:
+                continue
+            lane = meta["lane"]
+            if lane in wanted and lane not in by_lane and meta["pr_number"] == pr and meta["head_sha_start"] == target_sha and meta["head_sha_end"] == target_sha:
+                ep = meta.get("created_at")
+                ts = datetime.fromtimestamp(ep, tz=timezone.utc).isoformat().replace("+00:00", "Z") if type(ep) is int and ep > 0 else None
+                by_lane[lane] = _lane_entry(lane, meta["verdict"], ts, meta if "findings" in meta else None)
+        elif "CODE_MOWER_AUDIT_FINDINGS" in body:
+            entry = _parse_marker_comment(body, target_sha=target_sha, wanted=wanted, created_at=comment.get("created_at"))
+            if entry is not None and entry["lane"] not in by_lane:
+                by_lane[entry["lane"]] = entry
+    return by_lane
+
+
+def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str, target_lanes: Sequence[str], verdicts_dir: Path | str | None = None, env: Mapping[str, str] | None = None) -> dict[str, dict[str, Any]]:
+    eff = os.environ if env is None else env
+    cfg = str(eff.get(VERDICTS_DIR_ENV) or eff.get("CODE_MOWER_VERDICT_ARTIFACT_DIR") or "").strip()
+    raw = Path(verdicts_dir).expanduser() if verdicts_dir is not None else (Path(cfg).expanduser() if cfg else va._verdict_artifact_root(quarantine=False))
+    _require(not raw.is_symlink(), "PATH_CONTAINMENT", "verdicts directory must not be a symlink")
+    root = raw.resolve(strict=False)
+    if not root.exists():
+        return {}
+    _require(root.is_dir(), "PATH_CONTAINMENT", "verdicts directory path must be a directory")
+    candidates: list[tuple[Path, Path]] = []
+    try:
+        for repo_dir in mcp_server._matching_repo_dirs(root, va._safe_artifact_slug(repo.replace("/", "__"))):
+            pr_dir = mcp_server._ensure_contained_segment(repo_dir, f"pr-{pr}", resolved_root=root)
+            _require(not pr_dir.exists() or pr_dir.is_dir(), "PATH_CONTAINMENT", "invalid pull request cache directory")
+            for sha_entry in (sorted(pr_dir.iterdir(), key=lambda p: p.name) if pr_dir.is_dir() else ()):
+                if len(sha_entry.name) >= 7 and target_sha.startswith(sha_entry.name.lower()):
+                    hdir = mcp_server._ensure_contained_segment(pr_dir, sha_entry.name, resolved_root=root)
+                    if hdir.is_dir():
+                        candidates.extend((hdir, e) for e in hdir.iterdir() if e.name.endswith(".json") and "-audit-" in e.name and not e.name.endswith("raw-output.json"))
+    except mcp_server.VerdictLookupError as exc:
+        raise AuditFindingsError(exc.code, exc.public_message) from exc
+    except OSError as exc:
+        raise AuditFindingsError("INVALID_ARTIFACT", "unable to inspect verdicts directory") from exc
+    wanted, best = set(target_lanes), {}
+    for hdir, entry in sorted(candidates, key=lambda item: (item[1].name, str(item[0])), reverse=True)[:MAX_SCAN_FILES]:
+        try:
+            mcp_server._ensure_contained_segment(hdir, entry.name, resolved_root=root)
+            payload = mcp_server._read_contained_json_file(entry, resolved_root=root)
+        except mcp_server.VerdictLookupError as exc:
+            if exc.code in {"PATH_CONTAINMENT", "PATH_TRAVERSAL"}:
+                raise AuditFindingsError(exc.code, exc.public_message) from exc
+            continue
+        lane, raw_v, raw_ts = LANE_ID_MAP.get(str(payload.get("lane_id") or "").strip().lower()), str(payload.get("verdict") or "").strip().lower(), str(payload.get("created_at") or "").strip()
+        verdict = "PASS" if raw_v in va.AUDIT_PASS_VERDICT_VALUES else ("BLOCKED" if raw_v in va.AUDIT_BLOCKED_VERDICT_VALUES else "")
+        parsed_ts = mcp_server._parse_utc_timestamp(raw_ts) if raw_ts else None
+        if lane not in wanted or not verdict or (raw_ts and parsed_ts is None) or not isinstance(payload.get("repo"), str) or payload["repo"].casefold() != repo.casefold() or mcp_server._normalize_stored_pr_number(payload.get("pr_number")) != pr or payload.get("head_sha_end") != target_sha or (payload.get("head_sha_start") and payload.get("head_sha_start") != target_sha) or payload.get("quarantined") is True or payload.get("quarantine_reason") or va.is_fixture_verdict_artifact(payload):
+            continue
+        sort_key, iso_ts = ((1, parsed_ts[0], entry.name), parsed_ts[1]) if parsed_ts else ((0, 0.0, entry.name), None)
+        if lane not in best or sort_key > best[lane][0]:
+            best[lane] = (sort_key, payload, iso_ts, verdict)
+    return {lane: _lane_entry(lane, verdict, iso_ts, payload) for lane, (_, payload, iso_ts, verdict) in best.items()}
+
+
+def fetch_audit_findings(*, repo: str, pr: object, sha: str | None = None, lane: str = "all", verdicts_dir: Path | str | None = None, local_only: bool = False, gh_api: Callable[[Sequence[str]], Any] | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    repo_slug, pr_num, (lane_filter, target_lanes), runner = validate_repo(repo), validate_pr(pr), validate_lane(lane), (_run_gh_api if gh_api is None else gh_api)
+    if sha is not None:
+        target_sha = validate_sha(sha)
+    else:
+        _require(not local_only, "INVALID_INPUT", "--sha is required when --local-only is set")
+        target_sha = _resolve_pr_head_sha(repo_slug, pr_num, gh_api=runner)
+    pr_lanes = {} if local_only else extract_findings_from_pr_comments(_flatten_comments(runner(["--paginate", "--slurp", f"repos/{repo_slug}/issues/{pr_num}/comments?per_page=100"])), pr=pr_num, target_sha=target_sha, target_lanes=target_lanes)
+    if pr_lanes and all(e["findings_available"] for e in pr_lanes.values()):
+        lanes_map, source = pr_lanes, "pr_comment"
+    else:
+        local_lanes = extract_findings_from_local_verdicts(repo=repo_slug, pr=pr_num, target_sha=target_sha, target_lanes=target_lanes, verdicts_dir=verdicts_dir, env=env)
+        upgraded = {k: v for k, v in local_lanes.items() if k not in pr_lanes or not pr_lanes[k]["findings_available"]}
+        lanes_map, source = ({**pr_lanes, **upgraded}, "local_verdicts") if upgraded else (pr_lanes, "pr_comment")
+        _require(bool(lanes_map), "NO_VERDICTS_FOUND", "no audit verdicts found for target PR head SHA")
+    ordered = [lanes_map[name] for name in sorted(lanes_map)]
+    flat = sorted(({"lane": e["lane"], **f} for e in ordered for f in e["findings"]), key=lambda x: (SEVERITY_RANK.get(x["severity"], 4), x["lane"], x["finding_id"]))
+    return {"schema": AUDIT_FINDINGS_SCHEMA, "ok": True, "repo": repo_slug, "pr": pr_num, "head_sha": target_sha, "lane_filter": lane_filter, "source": source, "lanes": ordered, "findings": flat}
+
+
+def render_audit_findings_text(report: Mapping[str, Any]) -> str:
+    lines = [f"PR {report['repo']}#{report['pr']} @ {report['head_sha']} (source: {report['source']})"]
+    for entry in report["lanes"]:
+        n = entry["finding_count"]
+        lines.append(f"{entry['lane']}: {entry['verdict']} ({n} {'finding' if n == 1 else 'findings'})")
+        if not entry["findings_available"]:
+            lines.append("  (metadata-only verdict; structured findings not published in PR comment)")
+        else:
+            lines.extend(f"  [{f['severity']}] {f['file']}:{f['line']} \u2014 {f['title']}" for f in entry["findings"])
+            if entry["findings_truncated"]:
+                lines.append(f"  ... showing {len(entry['findings'])} of {n} findings (truncated)")
+    return "\n".join(lines) + "\n"
+
+
+class _AuditFindingsArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise AuditFindingsError("INVALID_ARGS", "invalid audit-findings arguments; run 'code-mower audit-findings --help' for usage")
+
+
+def main(argv: list[str] | None = None, *, gh_api: Callable[[Sequence[str]], Any] | None = None, env: Mapping[str, str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    want_json = "--json" in raw_argv
+    parser = _AuditFindingsArgumentParser(prog="code-mower audit-findings", description="Inspect sanitized audit verdicts and blocking findings for a PR head SHA.")
+    for flag, kw in (("--repo", {"required": True}), ("--pr", {"required": True}), ("--sha", {"default": None}), ("--lane", {"default": "all"}), ("--verdicts-dir", {"default": None}), ("--local-only", {"action": "store_true"}), ("--json", {"action": "store_true"})):
+        parser.add_argument(flag, **kw)
+    try:
+        args = parser.parse_args(raw_argv)
+        want_json = bool(args.json)
+        report = fetch_audit_findings(repo=args.repo, pr=args.pr, sha=args.sha, lane=args.lane, verdicts_dir=args.verdicts_dir, local_only=bool(args.local_only), gh_api=gh_api, env=env)
+    except AuditFindingsError as exc:
+        print(json.dumps({"schema": AUDIT_FINDINGS_ERROR_SCHEMA, "ok": False, "error": exc.code, "message": exc.message}, indent=2, sort_keys=True) if want_json else f"audit-findings error [{exc.code}]: {exc.message}", file=sys.stdout if want_json else sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2, sort_keys=True) if want_json else render_audit_findings_text(report), end="\n" if want_json else "")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

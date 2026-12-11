@@ -619,6 +619,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/audit_findings.py",
+      "target": "src/code_mower/audit_findings.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/audit_handoff_log.py",
       "target": "src/code_mower/audit_handoff_log.py"
     },

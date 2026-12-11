@@ -39,6 +39,7 @@ from . import __version__
 from . import agent_setup as code_mower_agent_setup
 from . import antigravity_cli_audit_pr
 from . import antigravity_sdk_probe
+from . import audit_findings as code_mower_audit_findings
 from . import blind_review_coordinator
 from . import board as code_mower_board
 from . import bootstrap as code_mower_bootstrap
@@ -452,6 +453,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "session": "Prepare session briefs and manage private remote work.",
     "slack": "Prepare optional private Slack setup and inspect redacted readiness.",
     "antigravity-cli": "Run an Antigravity/Gemini CLI structured audit lane.",
+    "audit-findings": "Inspect sanitized audit verdicts and blocking findings for a PR head SHA.",
     "blind-review": "Coordinate hidden/blind review artifacts.",
     "board": "Serve, record, or manage a persistent local lane visibility board.",
     "bootstrap": "Bootstrap generated support files and workflow fixtures.",
@@ -615,6 +617,7 @@ def _top_level_help(show_all: bool) -> str:
 COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "agent": code_mower_agent_setup.main,
     "antigravity-cli": antigravity_cli_audit_pr.main,
+    "audit-findings": code_mower_audit_findings.main,
     "blind-review": blind_review_coordinator.main,
     "board": code_mower_board.main,
     "bootstrap": code_mower_bootstrap.main,
