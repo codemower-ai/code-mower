@@ -365,12 +365,12 @@ class RunnersTests(unittest.TestCase):
             both_cmds.clear()
             both_res = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", home=home, env={"HOME": str(home)}, run=_both_run)
             self.assertEqual((both_res["ok"], both_res["status"], both_res["before_version"], both_res["after_version"], sorted(c[0] for c in both_cmds if "install" in c)), (True, "updated", "1.7.0", "1.9.0", sorted([str(custom_v1 / "bin/python"), str(py312)])))
-            # With allow_downgrade=False and two configured interpreters (bin/python at 2.0.0, bin/python3.12 at 1.8.0), only bin/python3.12 upgrades to 1.9.0 and verification accepts 2.0.0 >= 1.9.0
+            # With allow_downgrade=False and two configured interpreters (bin/python at 2.0.0, bin/python3.12 at 1.8.0), only bin/python3.12 upgrades to 1.9.0 (never downgrades 2.0.0) and reports explicit ahead_of_target version_drift for bin/python
             (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\n", encoding="utf-8")
             (existing / ".runner").write_text(json.dumps({"agentName": "mac-demo"}), encoding="utf-8")
             nd_cmds, nd_state = [], {"upgraded": False}
             nd_res = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", allow_downgrade=False, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: (nd_cmds.append(list(argv)), subprocess.CompletedProcess(argv, 0, ("code-mower 1.9.0\n" if nd_state["upgraded"] else "code-mower 1.8.0\n") if argv[0].endswith("python3.12") else "code-mower 2.0.0\n", "") if "--version" in argv else (nd_state.update(upgraded=True) or subprocess.CompletedProcess(argv, 0, "ok\n", "")))[1])
-            self.assertEqual((nd_res["ok"], nd_res["status"], nd_res["before_version"], nd_res["after_version"], [c[0] for c in nd_cmds if "install" in c]), (True, "updated", "1.8.0", "1.9.0", [str(py312)]))
+            self.assertEqual((nd_res["ok"], nd_res["status"], nd_res["version_drift"], nd_res["before_version"], nd_res["after_version"], [c[0] for c in nd_cmds if "install" in c], str(custom_v1 / "bin/python") in nd_res["ahead_interpreters"]), (False, "ahead_of_target", True, "1.8.0", "1.9.0", [str(py312)], True))
             # Missing specific Python executable inside a valid venv (e.g. bin/python3.11) is rejected
             (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python3.11'}\n", encoding="utf-8")
             (existing / ".env").write_text("USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\n", encoding="utf-8")

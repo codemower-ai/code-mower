@@ -382,6 +382,8 @@ def _maybe_runner_venv(*, target: str, check: bool, skip_runner_venv: bool, allo
             return None
         if not allow_downgrade and cli_version is not None and _parse_version(cli_version) > _parse_version(target):
             chk = _runners.check_runner_venv_update(venv_path, target=cli_version, allow_downgrade=False, run=run, env=env, home=home)
+            if chk.get("ok") is False:
+                return chk
             if not chk["update_available"]:
                 if check:
                     return {**chk, "target_version": target}

@@ -624,14 +624,29 @@ def check_runner_venv_update(venv_path: Path, *, target: str, allow_downgrade: b
         return bool(validated_target and v is not None and (_parse_version(v) == _parse_version(validated_target) if allow_downgrade else _parse_version(v) >= _parse_version(validated_target)))
 
     failing = [v for v in versions.values() if not _ver_ok(v)]
+    ahead = {p_str: v for p_str, v in versions.items() if not allow_downgrade and validated_target and v is not None and _parse_version(v) > _parse_version(validated_target)}
     avail = bool(failing)
+    if not avail and ahead:
+        max_ahead = max(ahead.values(), key=_parse_version)
+        return {
+            "ok": False,
+            "status": "ahead_of_target",
+            "venv_path": str(venv_path),
+            "current_version": max_ahead,
+            "target_version": validated_target or target,
+            "update_available": False,
+            "version_drift": True,
+            "ahead_interpreters": ahead,
+            "error": f"runner venv ({max_ahead}) is ahead of target ({validated_target or target}); pass --version {validated_target or target} to pin explicitly or --skip-runner-venv",
+        }
     if avail:
         non_null_fail = [v for v in failing if v is not None]
         cur_ver = None if len(non_null_fail) < len(failing) else min(non_null_fail, key=_parse_version)
     else:
         non_null = [v for v in versions.values() if v is not None]
         cur_ver = min(non_null, key=_parse_version) if non_null else None
-    return {"venv_path": str(venv_path), "status": "update_available" if avail else "up_to_date", "current_version": cur_ver, "target_version": validated_target or target, "update_available": avail}
+    extra: dict[str, Any] = {"version_drift": True, "ahead_interpreters": ahead} if ahead else {}
+    return {"venv_path": str(venv_path), "status": "update_available" if avail else "up_to_date", "current_version": cur_ver, "target_version": validated_target or target, "update_available": avail, **extra}
 
 
 def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None = None, target: str | None = "latest", dry_run: bool = False, runners_dir: str | Path | None = None, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, include_runners: bool = True, allow_downgrade: bool = True) -> dict[str, Any]:
@@ -671,11 +686,17 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         return bool(validated_target and v is not None and (_parse_version(v) == _parse_version(validated_target) if allow_downgrade else _parse_version(v) >= _parse_version(validated_target)))
 
     need_upgrade = [p for p in target_pys if not _ver_ok(before_versions[str(p)])]
+    ahead_before = {p_str: v for p_str, v in before_versions.items() if not allow_downgrade and validated_target and v is not None and _parse_version(v) > _parse_version(validated_target)}
     cmds = [_cmd_for_py(p) for p in (need_upgrade or target_pys)]
     base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(resolved_venv), "target": validated_target or "latest", "dry_run": dry_run, "before_version": before_version, "after_version": None, "command": cmds[0], "commands": cmds, "affected_runners": affected}
     already_satisfied = bool(validated_target and not need_upgrade)
-    if dry_run or already_satisfied:
-        return {**base, "ok": True, "status": "dry_run" if dry_run else "up_to_date", **({} if dry_run else {"after_version": before_version, "command": None, "commands": []})}
+    if dry_run:
+        return {**base, "ok": True, "status": "dry_run", **({"version_drift": True, "ahead_interpreters": ahead_before} if ahead_before else {})}
+    if already_satisfied:
+        if ahead_before:
+            max_ahead = max(ahead_before.values(), key=_parse_version)
+            return {**base, "ok": False, "status": "ahead_of_target", "after_version": max_ahead, "command": None, "commands": [], "version_drift": True, "ahead_interpreters": ahead_before, "error": f"runner venv ({max_ahead}) is ahead of target ({validated_target}); refusing implicit downgrade — pass --version {validated_target} to pin explicitly or --skip-runner-venv"}
+        return {**base, "ok": True, "status": "up_to_date", "after_version": before_version, "command": None, "commands": []}
     for argv in cmds:
         proc = _run_proc(argv, run=runner, timeout=_rem_timeout(UPGRADE_TIMEOUT), label="runner venv upgrade", env={k: v for k, v in env_map.items() if k != "PYTHONPATH"})
         if proc.returncode != 0:
@@ -688,6 +709,10 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         return {**base, "ok": False, "status": "verification_failed", "after_version": bad_ver, "error": f"post-upgrade verification failed for {bad_py} in {resolved_venv} (expected {validated_target or 'installed'}, got {bad_ver or 'none'})"}
     non_null_after = [v for v in after_versions.values() if v is not None]
     after_version = min(non_null_after, key=_parse_version) if non_null_after else None
+    ahead_after = {p_str: v for p_str, v in after_versions.items() if not allow_downgrade and validated_target and v is not None and _parse_version(v) > _parse_version(validated_target)}
+    if ahead_after:
+        max_ahead = max(ahead_after.values(), key=_parse_version)
+        return {**base, "ok": False, "status": "ahead_of_target", "after_version": after_version, "version_drift": True, "ahead_interpreters": ahead_after, "error": f"runner venv still has interpreter(s) ahead of target ({validated_target}): {max_ahead}; pass --version {validated_target} to pin explicitly or --skip-runner-venv"}
     changed = any(before_versions[k] != after_versions[k] for k in after_versions)
     return {**base, "ok": True, "status": "updated" if changed else "up_to_date", "after_version": after_version}
 
