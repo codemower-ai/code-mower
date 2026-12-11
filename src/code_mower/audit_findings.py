@@ -255,12 +255,15 @@ def _parse_markerless_comment(
     ts = mcp_server._parse_utc_timestamp(created_at)
     iso_ts = ts[1] if ts else None
     if has_findings_marker:
-        return {"lane": lane, "verdict": verdict, "created_at": iso_ts, "findings_available": False, "finding_count": 0, "findings_truncated": False, "findings": []}
-    if verdict == "PASS":
-        return _lane_entry(lane, "PASS", iso_ts, None)
-    entry = _lane_entry(lane, "BLOCKED", iso_ts, {"comment_body": body, "verdict": "BLOCKED"})
-    if not entry["findings"] and entry["finding_count"] == 0:
+        legacy_total, body_truncated = audit_publication._extract_legacy_comment_totals(body, 0)
+        return {"lane": lane, "verdict": verdict, "created_at": iso_ts, "findings_available": False, "finding_count": legacy_total, "findings_truncated": body_truncated, "findings": []}
+    entry = _lane_entry(lane, verdict, iso_ts, {"comment_body": body, "verdict": verdict})
+    if entry["finding_count"] > 0 and not entry["findings"]:
         entry["findings_available"] = False
+        if (hdr := audit_publication.FINDING_COUNTS_HEADER_RE.search(body)) is not None:
+            counts = {sev: int(val) for sev, val in zip(audit_publication.FINDING_SEVERITIES, hdr.groups(), strict=True) if int(val) > 0}
+            if counts:
+                entry["severity_counts"] = counts
     return entry
 
 

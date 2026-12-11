@@ -113,6 +113,17 @@ class AuditFindingsTests(unittest.TestCase):
         rc_ed, out_ed, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--json"], gh_api=lambda _a: [edited_later, created_later])
         self.assertEqual((rc_ed, json.loads(out_ed)["lanes"][0]["verdict"]), (0, "PASS"))
 
+        # Markerless PASS with nonzero advisory counts preserves finding_count/severity_counts and findings_available=False; zero counts keep findings_available=True.
+        pass_advisory = {"id": 91, "user": {"login": "claude-audit-bot[bot]"}, "created_at": "2026-12-11T02:00:00Z", "body": f"## Claude audit\n\nHead SHA: `{SHA_CURR}`\nFindings: P0=0, P1=0, P2=0, P3=2\n\nClaude Audit: PASS\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->\n"}
+        pass_zero = {**pass_advisory, "id": 92, "body": pass_advisory["body"].replace("P3=2", "P3=0")}
+        with tempfile.TemporaryDirectory() as empty_dir:
+            rc_adv, out_adv, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", empty_dir, "--json"], gh_api=lambda _a: [pass_advisory])
+            lane_adv = json.loads(out_adv)["lanes"][0]
+            self.assertEqual((rc_adv, lane_adv["verdict"], lane_adv["finding_count"], lane_adv["severity_counts"], lane_adv["findings_available"]), (0, "PASS", 2, {"P3": 2}, False))
+            rc_z, out_z, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", empty_dir, "--json"], gh_api=lambda _a: [pass_zero])
+            lane_z = json.loads(out_z)["lanes"][0]
+            self.assertEqual((rc_z, lane_z["verdict"], lane_z["finding_count"], lane_z["findings_available"], lane_z["findings"]), (0, "PASS", 0, True, []))
+
     def test_local_verdicts_fallback_missing_lane_and_preserve_newer_published(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
