@@ -438,20 +438,22 @@ class ClearStaleTests(unittest.TestCase):
         if "devin" in stale_entries:
             self.assertFalse(stale_entries["devin"]["local_review_dispatch"])
 
-        for rel_path in (
-            ".github/workflows/codex-clear-stale.yml",
-            ".github/workflows/claude-clear-stale.yml",
+        for rel_path, authors_env in (
+            (".github/workflows/codex-clear-stale.yml", "CODEX_BOT_AUTHORS"),
+            (".github/workflows/claude-clear-stale.yml", "CLAUDE_AUDIT_BOT_AUTHORS"),
         ):
             text = (root / rel_path).read_text(encoding="utf-8")
             self.assertIn("contents: write", text, rel_path)
             self.assertIn("vars.CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED == 'true'", text, rel_path)
             self.assertIn('CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT: "code-mower-local-review"', text, rel_path)
             self.assertIn('--repository-dispatch-event "${CLEAR_STALE_LOCAL_REVIEW_DISPATCH_EVENT}"', text, rel_path)
+            self.assertIn(f"{authors_env}: ${{{{ vars.{authors_env} || '' }}}}", text, rel_path)
             for env_var in ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN", "CODE_MOWER_AUTHOR_EXCLUSION_JSON"):
                 self.assertIn(f"{env_var}: ", text, rel_path)
                 self.assertIn(f"{env_var}_OVERRIDE: ${{{{ vars.{env_var} || '' }}}}", text, rel_path)
                 self.assertIn(f"{env_var}: ", rendered_local, env_var)
                 self.assertIn(f"{env_var}_OVERRIDE: ${{{{ vars.{env_var} || '' }}}}", rendered_local, env_var)
+            self.assertIn("CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}", rendered_local)
             self.assertIn('\\"enabled\\":true', text, rel_path)
 
         # Per-(PR, head_sha, lane) local audits must not cancel an in-flight audit of the same head
@@ -937,6 +939,9 @@ class ClearStaleTests(unittest.TestCase):
             out_dir = Path(tmp) / "generated"
             cm_init.apply_init_plan(plan, out_dir)
             generated_wf = (out_dir / ".github/workflows/codex-clear-stale.yml").read_text(encoding="utf-8")
+            generated_claude_wf = (out_dir / ".github/workflows/claude-clear-stale.yml").read_text(encoding="utf-8")
+            self.assertIn("CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}", generated_wf)
+            self.assertIn("CLAUDE_AUDIT_BOT_AUTHORS: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}", generated_claude_wf)
             self.assertIn('CODE_MOWER_DECISION_AUTHORITIES: "repo-owner,release-lead"', generated_wf)
             self.assertIn("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}", generated_wf)
             self.assertIn('CODE_MOWER_OWNER_LOGIN: "repo-owner"', generated_wf)

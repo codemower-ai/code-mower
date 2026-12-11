@@ -2071,6 +2071,7 @@ def _render_stale_workflow_template(
     lane: str,
     local_audit_runner_enabled_var: str = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
     local_review_dispatch: bool = False,
+    authors_env: str = "",
     author_exclusion_json: str = '{"enabled":false}',
     decision_authorities: str = "",
     owner_login: str = "",
@@ -2079,6 +2080,7 @@ def _render_stale_workflow_template(
 
     display_name = _display_name(lane)
     enabled_var = local_audit_runner_enabled_var or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
+    resolved_authors_env = authors_env.strip() or _authors_env_for_trailer_lane(lane)
     clean_owner = "" if owner_login.strip().lower() == "todo_owner_login" else owner_login.strip()
     rendered = (
         text.replace("{% raw %}", "")
@@ -2091,6 +2093,7 @@ def _render_stale_workflow_template(
         .replace("github.event.inputs.lane || 'devin'", f"github.event.inputs.lane || '{lane}'")
         .replace("code-mower-clear-stale-devin-", f"code-mower-clear-stale-{lane}-")
         .replace("__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", enabled_var)
+        .replace("__AUTHORS_ENV__", resolved_authors_env)
         .replace(
             "__AUTHOR_EXCLUSION_JSON__",
             _yaml_scalar(author_exclusion_json or '{"enabled":false}'),
@@ -2399,6 +2402,7 @@ def _materialize_generated_file(
                 or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
             ),
             local_review_dispatch=bool(entry.get("local_review_dispatch")),
+            authors_env=str(entry.get("authors_env") or ""),
             author_exclusion_json=str(entry.get("author_exclusion_json") or '{"enabled":false}'),
             decision_authorities=str(entry.get("decision_authorities") or ""),
             owner_login=str(entry.get("owner_login") or ""),
@@ -3513,6 +3517,7 @@ def render_init_plan(
                         lane.get("driver") == "local_cli"
                         and stale_lane in {"claude", "codex"}
                     ),
+                    "authors_env": _authors_env_for_lane(lane_id, lane),
                     "author_exclusion_json": author_exclusion_json,
                     "decision_authorities": decision_authorities,
                     "owner_login": owner_surface["owner_login"],

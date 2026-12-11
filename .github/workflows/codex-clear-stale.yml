@@ -55,6 +55,7 @@ jobs:
       - name: Clear stale Code Mower audit labels
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}
           CODE_MOWER_DECISION_AUTHORITIES: ""
           CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}
           CODE_MOWER_OWNER_LOGIN: ""
