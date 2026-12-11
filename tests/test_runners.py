@@ -36,7 +36,8 @@ class RunnersTests(unittest.TestCase):
         rep, up = runners.run_runners_status(host="ops@mac-mini.local", runners_dir="~/runners", run=fake_ssh), runners.upgrade_runner_venv(host="ops@mac-mini.local", target="1.9.0", dry_run=True, run=fake_ssh)
         add_ssh = runners.run_runners_add(repo="owner/demo", name="mac-demo", host="ops@mac-mini.local", dry_run=True, run=fake_ssh)
         self.assertEqual((rep["host"], up["host"], add_ssh["host"], seen[0][1], seen[0][0][:7]), ("ops@mac-mini.local", "ops@mac-mini.local", "ops@mac-mini.local", False, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "ops@mac-mini.local"]))
-        self.assertEqual((seen[0][2], seen[1][2], seen[2][2]), (runners.SSH_TIMEOUT, runners.UPGRADE_TIMEOUT, runners.UPGRADE_TIMEOUT))
+        self.assertEqual((seen[0][2], seen[1][2], seen[2][2]), (runners.SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT))
+        self.assertGreater(runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.UPGRADE_TIMEOUT)
         self.assertTrue("code-mower runners status --json" in seen[0][0][7] and "code-mower runners upgrade --target 1.9.0 --json --dry-run" in seen[1][0][7])
 
     def test_status_discovers_launchd_systemd_dirs_drift_and_redacts_secrets(self) -> None:
@@ -97,11 +98,14 @@ class RunnersTests(unittest.TestCase):
             plist_path.write_bytes(plistlib.dumps({"Label": "actions.runner.owner-demo", "WorkingDirectory": str(existing), "SessionCreate": True}))
             minted, seen_calls = "reg-tok-98765", []
             rel_runners_dir = os.path.relpath(existing.parent, Path.cwd())
-            res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n", ""))[1])
+            rel_venv_path = os.path.relpath(venv, Path.cwd())
+            dry_rel = runners.run_runners_add(repo="owner/demo", name="mac-demo", venv_path=rel_venv_path, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
+            self.assertEqual((os.path.isabs(dry_rel["venv_path"]), dry_rel["venv_path"]), (True, os.path.abspath(str(venv))))
+            res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n", ""))[1])
             self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
             self.assertEqual((seen_calls[0][0], seen_calls[1][0][0], seen_calls[1][3], seen_calls[1][2], (seen_calls[1][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[1][0]) + json.dumps(res) + runners.render_runners_text(res))
-            self.assertEqual((f"CODEX_AUDIT_VENV_PATH={venv}" in (existing / ".env").read_text(encoding="utf-8"), stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, 0o600, False))
+            self.assertEqual((f"CODEX_AUDIT_VENV_PATH={os.path.abspath(str(venv))}" in (existing / ".env").read_text(encoding="utf-8"), stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, 0o600, False))
             # Shared venv discovery in upgrade matches status and fails closed on conflicting venvs
             custom_v1, custom_v2 = home / "venv-custom-1", home / "venv-custom-2"
             for cv in (custom_v1, custom_v2):

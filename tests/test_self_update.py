@@ -249,3 +249,16 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertEqual((no_down["ok"], no_down["status"], no_down["runner_venv"]["status"], no_down["runner_venv"]["after_version"], any("install" in c for c in no_down_calls)), (True, "up_to_date", "up_to_date", "2.0.0", False))
             chk_ahead = self_update.run_self_update(check=True, current_version="2.0.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", ""), env={"HOME": str(root)}, home=root)
             self.assertEqual((chk_ahead["runner_venv"]["status"], chk_ahead["runner_venv"]["update_available"]), ("up_to_date", False))
+            # Discover custom runner venv configured in runner .env without exported CODEX_AUDIT_VENV_PATH, and fail closed on conflicting venvs
+            r1, r2 = root / "code-mower-audit-runners/r1", root / "code-mower-audit-runners/r2"
+            r1.mkdir(parents=True)
+            (r1 / ".env").write_text(f"CODEX_AUDIT_VENV_PATH={alt_rv}\n", encoding="utf-8")
+            state["alt"] = False
+            disc = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
+            self.assertEqual((disc["ok"], disc["status"], disc["runner_venv"]["venv_path"], disc["runner_venv"]["status"]), (True, "updated", os.path.abspath(str(alt_rv)), "updated"))
+            r2.mkdir(parents=True)
+            (r2 / ".env").write_text(f"CODEX_AUDIT_VENV_PATH={rv}\n", encoding="utf-8")
+            conflict = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
+            self.assertEqual((conflict["ok"], conflict["status"], "conflicting runner venv" in conflict["error"]), (False, "runner_venv_failed", True))
+            chk_conflict = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
+            self.assertEqual((chk_conflict["ok"], chk_conflict["status"]), (False, "runner_venv_failed"))

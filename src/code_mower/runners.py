@@ -24,6 +24,7 @@ from .self_update import PACKAGE_NAME, VERSION_TOKEN_RE, _parse_version, validat
 SCHEMA_VERSION, DEFAULT_RUNNERS_DIR = "code_mower.runners.v1", "code-mower-audit-runners"
 DEFAULT_VENV_REL, DEFAULT_LABELS = Path(".local/share/code-mower/audit-runner-venv"), "self-hosted,macOS,ARM64,code-mower-audit"
 RUNNER_VENV_ENV_KEY, SSH_TIMEOUT, UPGRADE_TIMEOUT, VERIFY_TIMEOUT, GH_TIMEOUT = "CODEX_AUDIT_VENV_PATH", 30.0, 300.0, 15.0, 30.0
+REMOTE_UPGRADE_SSH_TIMEOUT = UPGRADE_TIMEOUT + 2 * VERIFY_TIMEOUT + SSH_TIMEOUT
 _HOST_RE, _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
 _ENV_LABEL_KEYS, _REQUIRED_ENV_KEYS = ("CODE_MOWER_RUNNER_LABELS", "ACTIONS_RUNNER_LABELS", "RUNNER_LABELS"), ("USER", "LOGNAME", "SHELL", "LANG")
@@ -139,6 +140,19 @@ def resolve_runner_venv_path(*, venv_path: str | Path | None = None, env: Mappin
 
 
 def detect_local_runner_venv(*, env: Mapping[str, str] | None = None, home: Path | None = None, venv_path: str | Path | None = None) -> Path | None:
+    env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
+    if venv_path is None:
+        discovered = _discover_local_runners(home=base_home, runners_dir=None)[0] if base_home is not None else []
+        if not discovered and base_home is None and not str(env_map.get(RUNNER_VENV_ENV_KEY, "")).strip():
+            return None
+        cand, conflicting = _resolve_discovered_venv(discovered, venv_path=None, env_map=env_map, base_home=base_home)
+        if conflicting:
+            raise RunnerError(f"multiple conflicting runner venv paths discovered ({', '.join(conflicting)}); upgrade with `code-mower runners upgrade --venv-path <path>` or pass --skip-runner-venv")
+        configured_by_runner = any(r.get("venv_path") for r in discovered)
+        ok, _, err = _validate_venv_dir(cand)
+        if not ok and configured_by_runner:
+            raise RunnerError(err or f"invalid configured runner venv: {cand}")
+        return cand if ok else None
     with suppress(RunnerError):
         return cand if _validate_venv_dir(cand := resolve_runner_venv_path(venv_path=venv_path, env=env, home=home))[0] else None
     return None
@@ -267,7 +281,7 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
 def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None = None, target: str | None = "latest", dry_run: bool = False, runners_dir: str | Path | None = None, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, include_runners: bool = True, allow_downgrade: bool = True) -> dict[str, Any]:
     validated_target, runner = validate_target(target), (subprocess.run if run is None else run)
     if host is not None:
-        return _run_ssh_json(host, ["code-mower", "runners", "upgrade", "--target", validated_target or "latest", "--json", *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=UPGRADE_TIMEOUT)
+        return _run_ssh_json(host, ["code-mower", "runners", "upgrade", "--target", validated_target or "latest", "--json", *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     discovered = _discover_local_runners(home=base_home, runners_dir=_expand_path(runners_dir, home=base_home) if runners_dir is not None else None)[0] if (include_runners or venv_path is None) else []
     resolved_venv, conflicting_venvs = _resolve_discovered_venv(discovered, venv_path=venv_path, env_map=env_map, base_home=base_home)
@@ -298,10 +312,10 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, host:
     valid_repo, valid_name, valid_labels = validate_repo(repo), validate_runner_name(name), validate_labels(labels)
     runner = subprocess.run if run is None else run
     if host is not None:
-        return _run_ssh_json(host, ["code-mower", "runners", "add", "--repo", valid_repo, "--name", valid_name, "--labels", ",".join(valid_labels), "--json", *(["--replace"] if replace else []), *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=UPGRADE_TIMEOUT)
+        return _run_ssh_json(host, ["code-mower", "runners", "add", "--repo", valid_repo, "--name", valid_name, "--labels", ",".join(valid_labels), "--json", *(["--replace"] if replace else []), *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     root_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home else Path(DEFAULT_RUNNERS_DIR))
-    runner_dir, resolved_venv = root_dir / valid_name, resolve_runner_venv_path(venv_path=venv_path, env=env_map, home=base_home)
+    runner_dir, resolved_venv = root_dir / valid_name, Path(os.path.abspath(str(resolve_runner_venv_path(venv_path=venv_path, env=env_map, home=base_home))))
     config_argv = ["./config.sh", "--unattended", "--url", f"https://github.com/{valid_repo}", "--name", valid_name, "--labels", ",".join(valid_labels), *(["--replace"] if replace else [])]
     steps = [f"gh api -X POST repos/{valid_repo}/actions/runners/registration-token  # ACTIONS_RUNNER_INPUT_TOKEN env, never argv", f"cd {shlex.quote(str(runner_dir))} && {shlex.join(config_argv)}", f"set {RUNNER_VENV_ENV_KEY}={resolved_venv} in {runner_dir / '.env'} (mode 0600)", "remove SessionCreate=true from macOS LaunchAgent plist", f"gh variable set CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED --body true --repo {valid_repo}"]
     base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "runner_dir": str(runner_dir), "venv_path": str(resolved_venv), "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "config_executed": False, "session_create_stripped": [], "steps": steps}

@@ -377,16 +377,16 @@ def _maybe_runner_venv(*, target: str, check: bool, skip_runner_venv: bool, allo
         return {"status": "skipped", "reason": "--skip-runner-venv"}
     from . import runners as _runners
 
-    if (venv_path := _runners.detect_local_runner_venv(env=env, home=home)) is None:
-        return None
-    if check:
-        rv_ver = _runners.probe_venv_version(venv_path, run=run, env=env)
-        avail = rv_ver is None or (_parse_version(rv_ver) != _parse_version(target) if allow_downgrade else _parse_version(target) > _parse_version(rv_ver))
-        return {"venv_path": str(venv_path), "status": "update_available" if avail else "up_to_date", "current_version": rv_ver, "target_version": target, "update_available": avail}
     try:
+        if (venv_path := _runners.detect_local_runner_venv(env=env, home=home)) is None:
+            return None
+        if check:
+            rv_ver = _runners.probe_venv_version(venv_path, run=run, env=env)
+            avail = rv_ver is None or (_parse_version(rv_ver) != _parse_version(target) if allow_downgrade else _parse_version(target) > _parse_version(rv_ver))
+            return {"venv_path": str(venv_path), "status": "update_available" if avail else "up_to_date", "current_version": rv_ver, "target_version": target, "update_available": avail}
         return _runners.upgrade_runner_venv(venv_path=venv_path, target=target, run=run, env=env, home=home, include_runners=False, allow_downgrade=allow_downgrade)
     except _runners.RunnerError as exc:
-        return {"ok": False, "status": "error", "venv_path": str(venv_path), "error": str(exc)}
+        return {"ok": False, "status": "error", "error": str(exc)}
 
 
 def _build_report(
@@ -436,7 +436,8 @@ def run_self_update(
         avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
         status = "unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if avail else "up_to_date")
         rv = _maybe_runner_venv(target=target, check=True, skip_runner_venv=skip_runner_venv, allow_downgrade=validated is not None, run=runner, env=env, home=home)
-        return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=target if avail else current_version, check_only=True, update_available=avail, cwd=cwd, runner_venv=rv)
+        rv_failed = isinstance(rv, Mapping) and rv.get("ok") is False
+        return _build_report(status="runner_venv_failed" if rv_failed else status, ok=not rv_failed, info=info, current_version=current_version, target_version=target, new_version=target if avail else current_version, check_only=True, update_available=avail, error=str(rv.get("error") or "runner venv discovery failed") if rv_failed else None, cwd=cwd, runner_venv=rv)
 
     if info.method in {"editable", "unmanaged"}:
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
