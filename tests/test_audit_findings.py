@@ -123,12 +123,17 @@ class AuditFindingsTests(unittest.TestCase):
             rc_z, out_z, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", empty_dir, "--json"], gh_api=lambda _a: [pass_zero])
             lane_z = json.loads(out_z)["lanes"][0]
             self.assertEqual((rc_z, lane_z["verdict"], lane_z["finding_count"], lane_z["findings_available"], lane_z["findings"]), (0, "PASS", 0, True, []))
+            # Malformed nonempty marker findings list must NOT report a clean zero-finding PASS.
+            bad_items_comment = _marker(sha=SHA_CURR, lane="claude", verdict="PASS", findings=[{"severity": "INVALID", "title": "bad"}])
+            rc_bi, out_bi, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", empty_dir, "--json"], gh_api=lambda _a: [bad_items_comment])
+            lane_bi = json.loads(out_bi)["lanes"][0]
+            self.assertEqual((rc_bi, lane_bi["findings_available"], lane_bi["findings_truncated"]), (0, False, True))
 
     def test_local_verdicts_fallback_missing_lane_and_preserve_newer_published(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_local(root, "20261211T000001Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:01Z", [{"finding_id": "F1", "severity": "P2", "file": "src/old.py", "line": 3, "title": "Older run"}])
-            _write_local(root, "20261211T000005Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:05Z", [{"finding_id": "F2", "severity": "P1", "file": "/home/runner/private/secret.py", "line": 88, "title": "Leak in /home/runner/private/secret.py"}])
+            _write_local(root, "20261211T000005Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:05Z", [{"finding_id": "F2", "severity": "P1", "file": "/home/runner/private/secret.py", "line": 88, "title": "Leak in /home/runner/private/secret.py"}], extra={"source_run_id": 100, "source_run_attempt": 1})
             _write_local(root, "20261211T000009Z-codex-audit-blocked.claude-raw-output.json", "codex-audit", "PASS", "2026-12-11T00:00:09Z", [])
             _write_local(root, "20261211T000010Z-codex-audit-pass.json", "codex-audit", "PASS", "2026-12-11T00:00:10Z", [], sha=SHA_OLD, sha_dir=SHA_CURR[:16])
             _write_local(root, "20261211T000010Z-codex-audit-missing-start.json", "codex-audit", "PASS", "2026-12-11T00:00:10Z", [], head_sha_start="", sha_dir=SHA_CURR[:16])
@@ -156,8 +161,9 @@ class AuditFindingsTests(unittest.TestCase):
             rc_fb, out_fb, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root), "--json"], gh_api=lambda _a: [meta_same])
             self.assertEqual((rc_fb, json.loads(out_fb)["source"]), (0, "local_verdicts"))
 
-            # Newer published BLOCKED metadata-only verdict must NOT be replaced by older local artifact or mismatched verdict.
+            # Newer published BLOCKED metadata-only verdict must NOT be replaced by older local artifact or mismatched run_id/verdict.
             meta_newer = _pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=None, created_at=1_796_950_000)
+            meta_newer["body"] = audit_publication.render({**audit_publication.metadata(meta_newer["body"]), "source_run_id": 101}, {"id": 999, "head_sha": RUN_SHA}, 777)
             rc_p, out_p, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root), "--json"], gh_api=lambda _a: [meta_newer])
             data_p = json.loads(out_p)
             self.assertEqual((rc_p, data_p["source"], data_p["lanes"][0]["verdict"], data_p["lanes"][0]["findings_available"]), (0, "pr_comment", "BLOCKED", False))
@@ -178,8 +184,9 @@ class AuditFindingsTests(unittest.TestCase):
                 data_nc = json.loads(out_nc)
                 self.assertEqual((rc_nc, data_nc["source"], data_nc["lanes"][0]["findings_available"]), (0, "pr_comment", False))
 
-            # Out-of-range publication timestamp (2**50) must not crash or allow older local override.
+            # Out-of-range publication timestamp (2**50) must not crash or allow older/mismatched local override.
             meta_huge = _pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=None, created_at=2**50)
+            meta_huge["body"] = audit_publication.render({**audit_publication.metadata(meta_huge["body"]), "source_run_id": 102}, {"id": 999, "head_sha": RUN_SHA}, 777)
             rc_hg, out_hg, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root), "--json"], gh_api=lambda _a: [meta_huge])
             data_hg = json.loads(out_hg)
             self.assertEqual((rc_hg, data_hg["source"], data_hg["lanes"][0]["created_at"], data_hg["lanes"][0]["findings_available"]), (0, "pr_comment", None, False))
@@ -230,6 +237,7 @@ class AuditFindingsTests(unittest.TestCase):
                 loc_new = {"verdict": "BLOCKED", "created_at": "2026-12-11T00:00:30Z", "findings_available": True}
                 self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_old, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=1))
                 self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_new, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=None))
+                self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_new, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=None, pub_run_attempt=1, local_run_attempt=None))
                 self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_new, pub_run_id=55555, local_run_id=55555, pub_run_attempt=None, exact_comment_match=False))
                 self.assertTrue(audit_findings._can_supplement_published(pub_r1, loc_old, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=2))
                 _write_local(root5, "20261211T000040Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:40Z", [{"finding_id": "F10", "severity": "P1", "file": "src/r2.py", "line": 1, "title": "Rerun"}], extra={"source_run_id": 100, "source_run_attempt": 2})
@@ -250,6 +258,12 @@ class AuditFindingsTests(unittest.TestCase):
                 rc_mp, out_mp, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", str(root6), "--json"], gh_api=lambda _a: [pub_meta_pass])
                 data_mp = json.loads(out_mp)
                 self.assertEqual((rc_mp, data_mp["source"], [f["finding_id"] for f in data_mp["findings"]]), (0, "local_verdicts", ["F11"]))
+
+                # Newer local UNKNOWN verdict must NOT silently fall back to an older PASS artifact.
+                _write_local(root6, "20261211T000030Z-claude-audit-unknown.json", "claude-audit", "unknown", "2026-12-11T00:00:30Z", [])
+                rc_uk, out_uk, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", str(root6), "--local-only", "--json"])
+                lane_uk = json.loads(out_uk)["lanes"][0]
+                self.assertEqual((rc_uk, lane_uk["verdict"], lane_uk["findings_available"]), (0, "UNKNOWN", False))
 
     def test_validation_gh_failures_and_cli_dispatch(self) -> None:
         for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "9" * 5000, "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):

@@ -225,8 +225,10 @@ def _parse_marker_comment(body: str, *, target_sha: str, wanted: set[str], creat
     if not has_blk and not has_ok:
         return None
     ts = _parse_utc_timestamp(created_at)
-    valid_count = sum(1 for item in payload["findings"] if isinstance(item, Mapping) and str(item.get("severity") or "").strip().upper() in audit_publication.FINDING_SEVERITIES)
-    legacy_total, body_truncated = audit_publication._extract_legacy_comment_totals(body, valid_count)
+    raw_findings = payload["findings"]
+    valid_count = sum(1 for item in raw_findings if isinstance(item, Mapping) and str(item.get("severity") or "").strip().upper() in audit_publication.FINDING_SEVERITIES)
+    has_invalid = valid_count < len(raw_findings)
+    legacy_total, body_truncated = audit_publication._extract_legacy_comment_totals(body, max(valid_count, len(raw_findings)))
     raw_total = payload.get("findings_total")
     if type(raw_total) is int and 0 <= raw_total <= audit_publication.MAX_FINDING_LINE:
         legacy_total = max(legacy_total, raw_total)
@@ -234,8 +236,11 @@ def _parse_marker_comment(body: str, *, target_sha: str, wanted: set[str], creat
         lane,
         "BLOCKED" if has_blk else "PASS",
         ts[1] if ts else None,
-        {"findings": payload["findings"], "findings_total": legacy_total, "findings_truncated": (payload.get("complete") is False) or body_truncated},
+        {"findings": raw_findings, "findings_total": legacy_total, "findings_truncated": (payload.get("complete") is False) or body_truncated or has_invalid},
+        explicit_zero_findings=not has_invalid,
     )
+    if has_invalid and not entry["findings"]:
+        entry["findings_available"] = False
     entry["verdict"] = "BLOCKED" if (has_blk or any(f["severity"] in {"P0", "P1"} for f in entry["findings"])) else "PASS"
     return entry
 
@@ -389,13 +394,11 @@ def _can_supplement_published(
 ) -> bool:
     if not local.get("findings_available") or local["verdict"] != pub["verdict"]:
         return False
-    if pub_run_id is not None and local_run_id is not None:
-        if pub_run_id != local_run_id:
+    if pub_run_id is not None:
+        if local_run_id != pub_run_id:
             return False
         if pub_run_attempt is not None:
             return local_run_attempt == pub_run_attempt
-        return exact_comment_match
-    if pub_run_id is not None and pub_run_attempt is None:
         return exact_comment_match
     if exact_comment_match:
         return True
@@ -461,7 +464,7 @@ def extract_findings_from_local_verdicts(
                     raise AuditFindingsError(exc.code, exc.public_message) from exc
                 continue
             lane, raw_v, raw_ts = LANE_ID_MAP.get(str(payload.get("lane_id") or "").strip().lower()), str(payload.get("verdict") or "").strip().lower(), str(payload.get("created_at") or "").strip()
-            verdict = "PASS" if raw_v in va.AUDIT_PASS_VERDICT_VALUES else ("BLOCKED" if raw_v in va.AUDIT_BLOCKED_VERDICT_VALUES else "")
+            verdict = "PASS" if raw_v in va.AUDIT_PASS_VERDICT_VALUES else ("BLOCKED" if raw_v in va.AUDIT_BLOCKED_VERDICT_VALUES else ("UNKNOWN" if raw_v in {"unknown", "stale"} else ""))
             parsed_ts = _parse_utc_timestamp(raw_ts) if raw_ts else None
             if lane != target_lane or not verdict or (raw_ts and parsed_ts is None) or not isinstance(payload.get("repo"), str) or payload["repo"].casefold() != repo.casefold() or mcp_server._normalize_stored_pr_number(payload.get("pr_number")) != pr or payload.get("head_sha_start") != target_sha or payload.get("head_sha_end") != target_sha or payload.get("quarantined") is True or payload.get("quarantine_reason") or va.is_fixture_verdict_artifact(payload):
                 continue
@@ -470,6 +473,8 @@ def extract_findings_from_local_verdicts(
             exact_run = 0
             explicit_zero = isinstance(payload.get("findings"), list) or (audit_publication.FINDING_COUNTS_HEADER_RE.search(str(payload.get("comment_body") or "")) is not None)
             if pub is not None:
+                if verdict == "UNKNOWN":
+                    continue
                 try:
                     cand_entry = _lane_entry(target_lane, verdict, iso_ts, payload, explicit_zero_findings=explicit_zero)
                 except AuditFindingsError:
@@ -489,8 +494,11 @@ def extract_findings_from_local_verdicts(
     for lane, (_, payload, cand_entry, iso_ts, verdict) in best.items():
         if "CODE_MOWER_CONTEXT_REVIEW:" in str(payload.get("comment_body") or ""):
             raise AuditFindingsError("CONTEXT_BOUND_ARTIFACT", "context-bound verdict artifacts require the authorized context path")
-        explicit_zero = isinstance(payload.get("findings"), list) or (audit_publication.FINDING_COUNTS_HEADER_RE.search(str(payload.get("comment_body") or "")) is not None)
-        results[lane] = cand_entry if cand_entry is not None else _lane_entry(lane, verdict, iso_ts, payload, explicit_zero_findings=explicit_zero)
+        if verdict == "UNKNOWN":
+            results[lane] = _lane_entry(lane, "UNKNOWN", iso_ts, None)
+        else:
+            explicit_zero = isinstance(payload.get("findings"), list) or (audit_publication.FINDING_COUNTS_HEADER_RE.search(str(payload.get("comment_body") or "")) is not None)
+            results[lane] = cand_entry if cand_entry is not None else _lane_entry(lane, verdict, iso_ts, payload, explicit_zero_findings=explicit_zero)
     return results
 
 
