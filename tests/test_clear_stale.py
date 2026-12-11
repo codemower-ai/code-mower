@@ -546,6 +546,22 @@ class ClearStaleTests(unittest.TestCase):
         self.assertFalse(preserved.author_excluded)
         self.assertIn("terminal label is current", preserved.reason)
 
+        # Reviewer identity floor enforces own builder label and known reviewer accounts even when omitted from config.
+        for floor_cfg in ({"enabled": True}, {"enabled": False}):
+            for name, kw in (
+                ("floor_builder_label", {"labels": ["devin-audit-done", "builder:devin"]}),
+                ("floor_reviewer_account", {"pr_author": "devin-ai-integration[bot]"}),
+            ):
+                with self.subTest(case=name, cfg=floor_cfg):
+                    res = resolve_stale_clear_decision(
+                        issue_number=123, current_head_sha=CURRENT_SHA,
+                        labels=kw.get("labels", ["devin-audit-done"]), comments=comments, config=self.config,
+                        pr_author=kw.get("pr_author", ""), author_exclusion_config=floor_cfg,
+                    )
+                    self.assertTrue(res.author_excluded and res.dispatch_blocked)
+                    assert res.decision is not None
+                    self.assertEqual(res.decision.add_label, "")
+
     def test_main_enforces_author_exclusion_on_push_and_deletes_without_dispatch(self) -> None:
         import io
         import json
@@ -615,6 +631,26 @@ class ClearStaleTests(unittest.TestCase):
                 payload = json.loads(out.getvalue())
                 self.assertEqual((rc, payload["commit_inspection_error"], payload["dispatch_requested"]), (1, "transient 503", False))
                 self.assertEqual(applied, expect_applied)
+                dispatch_mock.assert_not_called()
+
+        # Malformed CODE_MOWER_AUTHOR_EXCLUSION_JSON fails closed instead of silently disabling exclusion.
+        for bad_raw in ("{not-json", '{"enabled": "yes"}', '{"enabled": true, "unknown": 1}'):
+            with self.subTest(bad_env=bad_raw):
+                applied.clear()
+                bad_env = {"GITHUB_TOKEN": "tok", "CODE_MOWER_AUTHOR_EXCLUSION_JSON": bad_raw}
+                with mock.patch.dict(os.environ, bad_env, clear=False), \
+                        mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["codex-audit-done"]), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=comments), \
+                        mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
+                        mock.patch.object(clear_stale, "dispatch_repository_event") as dispatch_mock:
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = clear_stale.main(argv)
+                payload = json.loads(out.getvalue())
+                self.assertEqual((rc, payload["dispatch_requested"]), (1, False))
+                self.assertTrue(payload["policy_error"])
+                self.assertEqual(applied, ["needs-codex-audit"])
                 dispatch_mock.assert_not_called()
 
 
