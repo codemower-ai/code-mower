@@ -26,6 +26,7 @@ AUDIT_FINDINGS_SCHEMA, AUDIT_FINDINGS_ERROR_SCHEMA = "code_mower.audit_findings.
 VERDICTS_DIR_ENV = "CODE_MOWER_AUDIT_VERDICTS_DIR"
 MAX_GH_RESPONSE_BYTES, MAX_MARKER_BYTES, MAX_SCAN_FILES, MAX_COMMENT_PAGES, GH_TIMEOUT_SECONDS = 8 * 1024 * 1024, 64 * 1024, 200, 50, 30.0
 PR_INT_RE, CANONICAL_LANES = re.compile(r"^[1-9][0-9]{0,15}$"), ("claude", "codex")
+UNKNOWN_VERDICT_LINE_RE = re.compile(r"(?m)^Verdict:\s*UNKNOWN\s*$")
 LANE_ID_MAP = {"claude": "claude", "claude-audit": "claude", "codex": "codex", "codex-audit": "codex"}
 PUBLICATION_AUTHORS = frozenset({"github-actions[bot]"})
 LANE_DEFAULT_AUTHORS = {
@@ -255,17 +256,22 @@ def _parse_markerless_comment(
     header_shas = delta_audit.HEAD_SHA_LINE_RE.findall(body)
     if len(header_shas) != 1 or header_shas[0] != target_sha:
         return None
+    has_state_marker = "_AUDIT_STATE:" in body
+    has_unknown_line = not has_state_marker and UNKNOWN_VERDICT_LINE_RE.search(body) is not None
     matched: list[tuple[str, str]] = []
     for lane in sorted(wanted):
-        if author not in trusted_by_lane.get(lane, frozenset()):
+        trusted_lane = author in trusted_by_lane.get(lane, frozenset())
+        if not trusted_lane and author not in PUBLICATION_AUTHORS:
             continue
         up = lane.upper()
         blk, ok, req = f"<!-- {up}_AUDIT_STATE: {lane}-audit-blocked -->", f"<!-- {up}_AUDIT_STATE: {lane}-audit-done -->", f"<!-- {up}_AUDIT_STATE: needs-{lane}-audit -->"
-        if body.count(ok) == 1 and blk not in body and req not in body:
+        if trusted_lane and body.count(ok) == 1 and blk not in body and req not in body:
             matched.append((lane, "PASS"))
-        elif body.count(blk) == 1 and ok not in body and req not in body:
+        elif trusted_lane and body.count(blk) == 1 and ok not in body and req not in body:
             matched.append((lane, "BLOCKED"))
-        elif body.count(req) == 1 and ok not in body and blk not in body:
+        elif trusted_lane and body.count(req) == 1 and ok not in body and blk not in body:
+            matched.append((lane, "UNKNOWN"))
+        elif has_unknown_line and re.search(rf"(?mi)^##\s+{re.escape(lane)}\s+audit\b", body) is not None:
             matched.append((lane, "UNKNOWN"))
     if len(matched) != 1:
         return None
@@ -372,7 +378,7 @@ def extract_findings_from_pr_comments(
                 if run_attempts_out is not None and (att := _parse_positive_id(meta.get("source_run_attempt"))) is not None:
                     run_attempts_out[lane] = att
                 by_lane[lane] = _lane_entry(lane, meta["verdict"], _epoch_to_iso(ep), meta if "findings" in meta else None)
-        elif author in any_trusted_marker_author:
+        elif author in any_trusted_marker_author or author in PUBLICATION_AUTHORS:
             eff_ts = comment.get("updated_at") or comment.get("created_at")
             has_marker = delta_audit.ANY_FINDINGS_MARKER_RE.search(body) is not None or "CODE_MOWER_AUDIT_FINDINGS" in body
             entry = _parse_marker_comment(body, target_sha=target_sha, wanted=wanted, created_at=eff_ts) if has_marker else None

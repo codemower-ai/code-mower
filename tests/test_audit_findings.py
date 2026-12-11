@@ -134,6 +134,15 @@ class AuditFindingsTests(unittest.TestCase):
             rc_unk, out_unk, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", empty_dir, "--json"], gh_api=lambda _a: [older_pass, newer_unknown])
             lane_unk = json.loads(out_unk)["lanes"][0]
             self.assertEqual((rc_unk, lane_unk["verdict"], lane_unk["findings_available"], lane_unk["findings"]), (0, "UNKNOWN", False, []))
+            # Newer workflow-published audit_publication.unavailable_notice() on the same SHA also supersedes an earlier PASS comment.
+            unavail_art = Path(empty_dir) / "codex-unavailable.json"
+            unavail_art.write_text(json.dumps({"repo": REPO, "pr_number": 1225, "head_sha_start": SHA_CURR, "head_sha_end": SHA_CURR, "verdict": "UNKNOWN", "quarantine_reason": "inconclusive"}), encoding="utf-8")
+            unavail_body = audit_publication.unavailable_notice(unavail_art, "codex")
+            self.assertIsNotNone(unavail_body)
+            newer_unavail = {"id": 95, "user": {"login": "github-actions[bot]"}, "created_at": "2026-12-11T02:06:00Z", "body": unavail_body}
+            rc_un, out_un, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", empty_dir, "--json"], gh_api=lambda _a: [older_pass, newer_unavail])
+            lane_un = json.loads(out_un)["lanes"][0]
+            self.assertEqual((rc_un, lane_un["verdict"], lane_un["findings_available"], lane_un["findings"]), (0, "UNKNOWN", False, []))
 
     def test_local_verdicts_fallback_missing_lane_and_preserve_newer_published(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
