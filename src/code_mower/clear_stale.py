@@ -374,32 +374,36 @@ def resolve_stale_clear_decision(
             trusted_terminal_author=current_comment.author if current_comment else None,
             author_excluded=True, author_exclusion_reason=lineage_reason, dispatch_blocked=True,
         )
-    if policy_error or commit_inspection_error or lineage_reason:
+    if policy_error or commit_inspection_error:
         reason = (
             f"invalid author-exclusion policy: {policy_error}"
             if policy_error
             else f"unable to verify commit trailers for author exclusion: {commit_inspection_error}"
-            if commit_inspection_error
-            else str(lineage_reason)
         )
+        return StaleClearResult(
+            None, reason,
+            trusted_terminal_status=current_comment.status if current_comment else None,
+            trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
+            trusted_terminal_author=current_comment.author if current_comment else None,
+            dispatch_blocked=True, commit_inspection_error=commit_inspection_error, policy_error=policy_error,
+        )
+    if lineage_reason:
         if not present_terminal:
             return StaleClearResult(
-                None,
-                reason if (policy_error or commit_inspection_error) else f"pending audit label retained ({reason})",
-                dispatch_blocked=True, commit_inspection_error=commit_inspection_error, policy_error=policy_error,
+                None, f"pending audit label retained ({lineage_reason})", dispatch_blocked=True,
             )
         decision = LabelDecision(
             issue_number=issue_number, add_label=config.needs_label,
             remove_labels=(config.done_label, config.blocked_label),
             reviewed_sha=current_comment.reviewed_sha if current_comment else None,
-            reason=f"requeued terminal audit labels because {reason}",
+            reason=f"requeued terminal audit labels because {lineage_reason}",
         )
         return StaleClearResult(
-            decision, reason, requeue_added=config.needs_label not in label_set,
+            decision, lineage_reason, requeue_added=config.needs_label not in label_set,
             trusted_terminal_status=current_comment.status if current_comment else None,
             trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
             trusted_terminal_author=current_comment.author if current_comment else None,
-            dispatch_blocked=True, commit_inspection_error=commit_inspection_error, policy_error=policy_error,
+            dispatch_blocked=True,
         )
     if not present_terminal:
         return StaleClearResult(None, "no terminal audit labels present")
@@ -673,34 +677,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dispatch_requested = False
     if result.decision is not None and not args.dry_run:
         _apply_clear_decision(repo, result.decision, tokens=tokens)
-    if (
-        args.dispatch_workflow
-        and not args.dry_run
-        and not result.dispatch_blocked
-        and (
-            result.requeue_added
-            or _lane_is_pending_needs_audit(
-                labels=labels,
-                decision=result.decision,
-                config=config,
+        if args.dispatch_workflow and result.requeue_added and not result.dispatch_blocked:
+            dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
+            dispatch_inputs = _parse_dispatch_inputs(
+                args.dispatch_input,
+                issue_number=issue_number,
+                head_sha=current_head_sha,
+                lane=config.name,
             )
-        )
-    ):
-        dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
-        dispatch_inputs = _parse_dispatch_inputs(
-            args.dispatch_input,
-            issue_number=issue_number,
-            head_sha=current_head_sha,
-            lane=config.name,
-        )
-        dispatch_workflow(
-            repo,
-            args.dispatch_workflow,
-            ref=dispatch_ref,
-            inputs=dispatch_inputs,
-            tokens=tokens,
-        )
-        dispatch_requested = True
+            dispatch_workflow(
+                repo,
+                args.dispatch_workflow,
+                ref=dispatch_ref,
+                inputs=dispatch_inputs,
+                tokens=tokens,
+            )
+            dispatch_requested = True
 
     should_repo_dispatch = (
         bool(args.repository_dispatch_event)

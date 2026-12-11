@@ -613,12 +613,12 @@ class ClearStaleTests(unittest.TestCase):
                     ("DELETE", "/repos/owner/repo/issues/42/labels/needs-codex-audit"),
                 ])
 
-        # Transient commit inspection errors (including network OSError/URLError) retain needs-* retryability and exit non-zero.
+        # Transient commit inspection errors preserve existing labels untouched, suppress dispatch, and exit non-zero.
         applied: list[str] = []
-        for case_name, initial_labels, exc_obj, expect_applied in (
-            ("terminal_requeues_needs", ["codex-audit-done"], RuntimeError("transient 503"), ["needs-codex-audit"]),
-            ("terminal_network_oserror", ["codex-audit-done"], OSError("timed out"), ["needs-codex-audit"]),
-            ("pending_needs_retained", ["needs-codex-audit"], RuntimeError("transient 503"), []),
+        for case_name, initial_labels, exc_obj in (
+            ("terminal_preserved_on_error", ["codex-audit-done"], RuntimeError("transient 503")),
+            ("terminal_network_oserror", ["codex-audit-done"], OSError("timed out")),
+            ("pending_needs_preserved", ["needs-codex-audit"], RuntimeError("transient 503")),
         ):
             with self.subTest(case=case_name):
                 applied.clear()
@@ -634,10 +634,10 @@ class ClearStaleTests(unittest.TestCase):
                         rc = clear_stale.main(argv)
                 payload = json.loads(out.getvalue())
                 self.assertEqual((rc, payload["commit_inspection_error"], payload["dispatch_requested"]), (1, str(exc_obj), False))
-                self.assertEqual(applied, expect_applied)
+                self.assertEqual(applied, [])
                 dispatch_mock.assert_not_called()
 
-        # Malformed CODE_MOWER_AUTHOR_EXCLUSION_JSON and non-scalar YAML builder_identity fail closed.
+        # Malformed CODE_MOWER_AUTHOR_EXCLUSION_JSON and non-scalar YAML builder_identity fail closed without mutating labels.
         for bad_raw in ("{not-json", '{"enabled": "yes"}', '{"enabled": true, "unknown": 1}'):
             with self.subTest(bad_env=bad_raw):
                 applied.clear()
@@ -652,9 +652,8 @@ class ClearStaleTests(unittest.TestCase):
                     with redirect_stdout(out):
                         rc = clear_stale.main(argv)
                 payload = json.loads(out.getvalue())
-                self.assertEqual((rc, payload["dispatch_requested"]), (1, False))
+                self.assertEqual((rc, payload["dispatch_requested"], applied), (1, False, []))
                 self.assertTrue(payload["policy_error"])
-                self.assertEqual(applied, ["needs-codex-audit"])
                 dispatch_mock.assert_not_called()
 
         import tempfile
@@ -676,12 +675,12 @@ class ClearStaleTests(unittest.TestCase):
                 with redirect_stdout(out):
                     rc = clear_stale.main(argv)
             payload = json.loads(out.getvalue())
-            self.assertEqual((rc, payload["dispatch_requested"]), (1, False))
+            self.assertEqual((rc, payload["dispatch_requested"], applied), (1, False, []))
             self.assertTrue(payload["policy_error"])
-            self.assertEqual(applied, ["needs-codex-audit"])
             dispatch_mock.assert_not_called()
 
-        # Direct --dispatch-workflow suppresses dispatch during transient failure and dispatches on retry once pending needs-* is verified.
+        # Direct --dispatch-workflow: transient failure leaves terminal label intact (exit 1, zero dispatch);
+        # retry requeues once and dispatches once; repeated run with needs-* already present does NOT duplicate dispatch.
         wf_argv = [
             "--lane", "devin", "--repo", "owner/repo", "--pr", "42", "--head-sha", CURRENT_SHA,
             "--dispatch-workflow", "devin-audit-bridge.yml", "--dispatch-ref", "main",
@@ -699,8 +698,22 @@ class ClearStaleTests(unittest.TestCase):
             out = io.StringIO()
             with redirect_stdout(out):
                 rc1 = clear_stale.main(wf_argv)
-        self.assertEqual((rc1, json.loads(out.getvalue())["dispatch_requested"], applied, wf_calls), (1, False, ["needs-devin-audit"], []))
+        self.assertEqual((rc1, json.loads(out.getvalue())["dispatch_requested"], applied, wf_calls), (1, False, [], []))
 
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["devin-audit-done"]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
+                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
+                mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc2 = clear_stale.main(wf_argv)
+        self.assertEqual((rc2, json.loads(out.getvalue())["dispatch_requested"], applied), (0, True, ["needs-devin-audit"]))
+        self.assertEqual(wf_calls, [("owner/repo", "devin-audit-bridge.yml", {"pr_number": "42"})])
+
+        wf_calls.clear()
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
                 mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["needs-devin-audit"]), \
@@ -709,10 +722,8 @@ class ClearStaleTests(unittest.TestCase):
                 mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
             out = io.StringIO()
             with redirect_stdout(out):
-                rc2 = clear_stale.main(wf_argv)
-        self.assertEqual(rc2, 0)
-        self.assertTrue(json.loads(out.getvalue())["dispatch_requested"])
-        self.assertEqual(wf_calls, [("owner/repo", "devin-audit-bridge.yml", {"pr_number": "42"})])
+                rc3 = clear_stale.main(wf_argv)
+        self.assertEqual((rc3, json.loads(out.getvalue())["dispatch_requested"], wf_calls), (0, False, []))
 
 
 if __name__ == "__main__":
