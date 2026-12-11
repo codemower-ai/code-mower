@@ -459,6 +459,7 @@ def resolve_stale_clear_decision(
             and current_comment
             and current_comment.reviewed_sha
             and sha_matches_reviewed_head(current_comment.reviewed_sha, current_head_sha)
+            and present_terminal == {_status_label(config, current_comment.status)}
         )
         if not present_terminal or head_is_current:
             return StaleClearResult(

@@ -654,13 +654,18 @@ class ClearStaleTests(unittest.TestCase):
                     ("DELETE", "/repos/owner/repo/issues/42/labels/codex-audit-dispatch-pending"),
                 ])
 
-        # Transient commit inspection errors preserve provably-current terminal labels, clear stale terminal labels
-        # on moved heads (requeuing needs-* without dispatching), preserve pending needs-*, and exit non-zero.
+        # Transient commit inspection errors preserve provably-current matching terminal labels, clear stale or
+        # mismatched/conflicting terminal labels (requeuing needs-* without dispatching), preserve pending needs-*,
+        # and exit non-zero.
+        blocked_comments = [{"id": 100, "created_at": "2026-12-06T00:01:00Z", "user": {"login": "codex-audit-bot"},
+                             "body": f"Head SHA: `{CURRENT_SHA}`\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->"}]
         applied: list[str] = []
         for case_name, initial_labels, case_comments, exc_obj, expect_applied in (
             ("current_head_preserved_on_error", ["codex-audit-done"], comments, RuntimeError("transient 503"), []),
             ("current_head_network_oserror", ["codex-audit-done"], comments, OSError("timed out"), []),
             ("moved_head_clears_stale_on_error", ["codex-audit-done"], [], OSError("timed out"), ["needs-codex-audit"]),
+            ("mismatched_done_vs_blocked_comment_cleared_on_error", ["codex-audit-done"], blocked_comments, OSError("timed out"), ["needs-codex-audit"]),
+            ("conflicting_done_and_blocked_labels_cleared_on_error", ["codex-audit-done", "codex-audit-blocked"], comments, OSError("timed out"), ["needs-codex-audit"]),
             ("pending_needs_preserved", ["needs-codex-audit"], comments, RuntimeError("transient 503"), []),
         ):
             with self.subTest(case=case_name):
