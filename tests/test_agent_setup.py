@@ -169,11 +169,12 @@ class AgentSetupTests(unittest.TestCase):
                 ("Fix\n\n# note 1\n# note 2", "# note 1\n# note 2\n\nCODE_MOWER_BUILDER:claude", ("claude",)),
                 ("feat: signed\n\nSigned-off-by: Dev <dev@example.invalid>", "Signed-off-by: Dev <dev@example.invalid>\nCODE_MOWER_BUILDER:claude", ("claude",)),
                 ("feat: prose\n\nCODE_MOWER_BUILDER:foo\n\nMore prose.", "More prose.\n\nCODE_MOWER_BUILDER:claude", ("claude",)),
+                ("feat: scissors\n\n# ------------------------ >8 ------------------------\nProse after scissors.", "Prose after scissors.\n\nCODE_MOWER_BUILDER:claude", ("claude",)),
                 ("fixup! feat: via hook", "fixup! feat: via hook", ()),
             ), start=4):
                 got = _commit_msg(f"x = {idx}\n", msg)
                 self.assertEqual((snippet in got, builder_lineage.extract_commit_builder_trailers(got)), (True, expected))
-            (repo / "app.py").write_text("x = 9\n", encoding="utf-8")
+            (repo / "app.py").write_text("x = 12\n", encoding="utf-8")
             _git(repo, "add", "app.py", env=git_env)
             _git(repo, "commit", "--no-verify", "-m", "feat: with hash\n\n#note", env=git_env)
             _git(repo, "commit", "--amend", "--no-edit", env=git_env)
@@ -190,7 +191,7 @@ class AgentSetupTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-F", str(latin1)], cwd=repo, env=git_env, check=True, capture_output=True)
             _git(repo, "config", "--unset", "i18n.commitEncoding")
             self.assertIn(b"Fix caf\xe9\n\n# note 1\n# note 2\n\nCODE_MOWER_BUILDER:claude\n", subprocess.run(["git", "cat-file", "commit", "HEAD"], cwd=repo, check=True, capture_output=True).stdout)
-            # Explicit `commit.cleanup=strip` preserves `#` / `;` comments; merge & ambiguity skip safely.
+            # Explicit `commit.cleanup=strip` preserves `#` / `;` comments & trailer blocks with interleaved comments; merge & ambiguity skip safely.
             _git(repo, "config", "commit.cleanup", "strip")
             for cc, raw, want in (
                 (None, "feat: comments\n\n# Bitte geben Sie die Commit-Nachricht ein.\n# Auf Branch feat/demo\n", "feat: comments\n\nCODE_MOWER_BUILDER:claude\n# Bitte geben Sie die Commit-Nachricht ein.\n# Auf Branch feat/demo\n"),
@@ -203,6 +204,8 @@ class AgentSetupTests(unittest.TestCase):
                 if cc:
                     _git(repo, "config", "--unset", "core.commentChar")
                 self.assertEqual(mf.read_text(encoding="utf-8"), want)
+            strip_msg = _commit_msg("x = 11\n", "feat: strip interleaved\n\nCODE_MOWER_BUILDER:claude\n# note between trailers\nSigned-off-by: Alice <alice@example.invalid>", extra_env={"CODEX_THREAD_ID": "t-3"})
+            self.assertEqual((builder_lineage.extract_commit_builder_trailers(strip_msg), "CODE_MOWER_BUILDER:claude\nSigned-off-by: Alice <alice@example.invalid>\nCODE_MOWER_BUILDER:codex" in strip_msg), (("claude", "codex"), True))
             _git(repo, "config", "--unset", "commit.cleanup")
             (repo / ".git" / "MERGE_HEAD").write_text("0" * 40 + "\n", encoding="utf-8")
             (mf := tmp_path / "MSG_MERGE").write_text("Merge branch 'main'\n", encoding="utf-8")

@@ -223,34 +223,36 @@ def apply_commit_msg_hook(msg_file: Path | str, *, fallback_builder: str | None 
         return False
 
     cut = len(lines)
-    if cleanup in {"scissors", "default", "strip"}:
-        cut = sc = next((i for i, ln in enumerate(lines) if ln.startswith(f"{cc} ") and _SCISSOR_RE.search(ln)), len(lines))
-        if cleanup in {"strip", "default"}:
-            cand_cut, idx = sc, sc - 1
-            while idx >= 0 and (not lines[idx].strip() or lines[idx].startswith(cc)):
-                if lines[idx].startswith(cc):
-                    cand_cut = idx
-                idx -= 1
-            if cleanup == "strip":
+    if cleanup == "scissors":
+        cut = next((i for i, ln in enumerate(lines) if ln.startswith(f"{cc} ") and _SCISSOR_RE.search(ln)), len(lines))
+    elif cleanup in {"strip", "default"}:
+        cand_cut, idx = len(lines), len(lines) - 1
+        while idx >= 0 and (not lines[idx].strip() or lines[idx].startswith(cc)):
+            if lines[idx].startswith(cc):
+                cand_cut = idx
+            idx -= 1
+        if cleanup == "strip":
+            cut = cand_cut
+        elif 0 < cand_cut < len(lines) and not lines[cand_cut - 1].strip():
+            pre = lines[:cand_cut]
+            while pre and not pre[-1].strip():
+                pre.pop()
+            if all(_inspect_final_trailer_block(pre)):
                 cut = cand_cut
-            elif 0 < cand_cut < sc and not lines[cand_cut - 1].strip():
-                pre = lines[:cand_cut]
-                while pre and not pre[-1].strip():
-                    pre.pop()
-                if all(_inspect_final_trailer_block(pre)):
-                    cut = cand_cut
 
     body_lines = lines[:cut]
     while body_lines and not body_lines[-1].strip():
         body_lines.pop()
-    if not body_lines or _AUTOSQUASH_RE.match(next(ln for ln in body_lines if ln.strip())):
+    trailer_view = [ln for ln in body_lines if not ln.startswith(cc)] if cleanup == "strip" else body_lines
+    first_nb = next((ln for ln in trailer_view if ln.strip()), "")
+    if not body_lines or not first_nb or _AUTOSQUASH_RE.match(first_nb):
         return False
     if (tmpl_raw := _git_stdout(cwd, "config", "--path", "--get", "commit.template")) and (tp := Path(tmpl_raw) if Path(tmpl_raw).is_absolute() else (cwd / tmpl_raw)).is_file():
         ts = cleanup in {"strip", "default"}
         if (tn := _norm_body(_split_raw_lines(tp.read_bytes()), strip_comments=ts, comment_char=cc)) and _norm_body(body_lines, strip_comments=ts, comment_char=cc) == tn:
             return False
 
-    is_trailer, existing = _inspect_final_trailer_block(body_lines)
+    is_trailer, existing = _inspect_final_trailer_block(trailer_view)
     if not (missing := [b for b in builders if not (is_trailer and b in existing)]):
         return False
     msg_path.write_bytes(("\n".join([*body_lines, *([] if is_trailer else [""]), *(f"CODE_MOWER_BUILDER:{b}" for b in missing), *lines[cut:]]) + "\n").encode("latin-1"))
