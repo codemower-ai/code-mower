@@ -22,7 +22,9 @@ def _make_venv(root: Path, rel: str = ".local/share/code-mower/audit-runner-venv
     (venv / "bin").mkdir(parents=True)
     (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
     for name in ("python", "pip"):
-        (venv / "bin" / name).write_text("", encoding="utf-8")
+        p = venv / "bin" / name
+        p.write_text("", encoding="utf-8")
+        os.chmod(p, 0o755)
     return venv
 
 
@@ -131,11 +133,11 @@ class RunnersTests(unittest.TestCase):
             res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n", ""))[1])
             self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
             self.assertTrue(len(res["executed_steps"]) >= 3 and any("gh variable set" in s for s in res["manual_follow_up"]) and not any("gh variable set" in s for s in res["executed_steps"]))
-            # Manual follow-up splits install, runner-scoped SessionCreate removal, start, local+GitHub online/labels readiness check, and variable enablement
-            mfu = res["manual_follow_up"]
-            self.assertTrue("./svc.sh install" in mfu[0] and "./svc.sh start" not in mfu[0])
-            self.assertTrue("SessionCreate" in mfu[1] and f"<string>{existing.resolve()}</string>" in mfu[1] and "grep -Fq" in mfu[1])
-            self.assertTrue("./svc.sh start" in mfu[2] and "runners status" in mfu[3] and "doctor --runner" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
+            # Manual follow-up uses absolute paths everywhere (even with relative --runners-dir) and splits install, runner-scoped SessionCreate removal, start, local+GitHub online/labels readiness check, and variable enablement
+            mfu, abs_dir = res["manual_follow_up"], str(existing.resolve())
+            self.assertTrue(abs_dir in mfu[0] and "./svc.sh install" in mfu[0] and "./svc.sh start" not in mfu[0])
+            self.assertTrue("SessionCreate" in mfu[1] and f"<string>{abs_dir}</string>" in mfu[1] and "grep -Fq" in mfu[1])
+            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status" in mfu[3] and "doctor --runner" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
             self.assertIn("Next manual steps:", runners.render_runners_text(res))
             self.assertEqual((seen_calls[0][0], seen_calls[1][0][0], seen_calls[1][3], seen_calls[1][2], (seen_calls[1][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[1][0]) + json.dumps(res) + runners.render_runners_text(res))
@@ -146,18 +148,20 @@ class RunnersTests(unittest.TestCase):
             inv = runners.run_runners_status(home=home, runners_dir=existing.parent, venv_path=venv, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
             onboarded = next(r for r in inv["runners"] if r["directory"] == str(existing))
             self.assertEqual((onboarded["labels"], onboarded["missing_required_env"], onboarded["python_path"]), (runners.DEFAULT_LABELS.split(","), [], expected_py))
-            # Shared venv discovery recognizes CODE_MOWER_PYTHON, documented audit-venv fallback, rejects invalid CODE_MOWER_PYTHON without fallback, filters affected_runners, and reuses discovered venv on add
+            # Shared venv discovery recognizes CODE_MOWER_PYTHON (validating exact executable), ignores ambient shell CODE_MOWER_PYTHON, rejects invalid runner CODE_MOWER_PYTHON, excludes unconfigured onboarding dir from conflict checks, filters affected_runners, and reuses discovered venv on add
             custom_v1, custom_v2 = _make_venv(home, "venv-custom-1"), _make_venv(home, "venv-custom-2")
             fake_sys_prefix = home / "fake-homebrew"
             (fake_sys_prefix / "bin").mkdir(parents=True)
             (fake_sys_prefix / "bin/python3").write_text("", encoding="utf-8")
+            os.chmod(fake_sys_prefix / "bin/python3", 0o755)
             with self.assertRaisesRegex(runners.RunnerError, "pyvenv.cfg"):
                 runners.upgrade_runner_venv(venv_path=fake_sys_prefix, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
-            with self.assertRaisesRegex(runners.RunnerError, "invalid CODE_MOWER_PYTHON"):
-                runners.resolve_runner_venv_path(home=home, env={"HOME": str(home), "CODE_MOWER_PYTHON": str(fake_sys_prefix / "bin/python3")})
-            # Runner .env with invalid CODE_MOWER_PYTHON fails closed in status/upgrade/add (never falls back silently)
-            (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={fake_sys_prefix / 'bin/python3'}\n", encoding="utf-8")
+            # Ambient shell CODE_MOWER_PYTHON is NOT treated as a runner-venv override
+            self.assertEqual(runners.resolve_runner_venv_path(home=home, env={"HOME": str(home), "CODE_MOWER_PYTHON": str(fake_sys_prefix / "bin/python3")}), venv)
+            # Missing specific Python executable inside a valid venv (e.g. bin/python3.11) is rejected
+            (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python3.11'}\n", encoding="utf-8")
             (existing / ".env").write_text("USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\n", encoding="utf-8")
+            (existing / ".runner").write_text(json.dumps({"agentName": "mac-demo"}), encoding="utf-8")
             bad_py_status = runners.run_runners_status(home=home, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
             self.assertEqual((bad_py_status["healthy"], any("invalid CODE_MOWER_PYTHON" in i for i in bad_py_status["issues"])), (False, True))
             with self.assertRaisesRegex(runners.RunnerError, "invalid CODE_MOWER_PYTHON"):
@@ -173,7 +177,10 @@ class RunnersTests(unittest.TestCase):
             (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\n", encoding="utf-8")
             disc_up = runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             self.assertEqual((disc_up["venv_path"], disc_up["affected_runners"]), (os.path.abspath(str(custom_v1)), ["mac-demo", "r1"]))
-            # runners add without --venv-path reuses discovered shared custom_v1
+            # Unconfigured unpacked target dir (has config.sh, no .runner/.env) is excluded from conflict detection and inherits custom_v1
+            unpacked = home / "code-mower-audit-runners/mac-demo-2"
+            unpacked.mkdir(parents=True)
+            (unpacked / "config.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             disc_add = runners.run_runners_add(repo="owner/demo2", name="mac-demo-2", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             self.assertEqual(disc_add["venv_path"], os.path.abspath(str(custom_v1)))
             # Intra-runner conflict: CODEX_AUDIT_VENV_PATH != CODE_MOWER_PYTHON

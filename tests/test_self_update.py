@@ -223,7 +223,9 @@ class SelfUpdateTests(unittest.TestCase):
             for d in (rv, alt_rv):
                 (d / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
                 for b in ("python", "pip"):
-                    (d / "bin" / b).write_text("", encoding="utf-8")
+                    p = d / "bin" / b
+                    p.write_text("", encoding="utf-8")
+                    os.chmod(p, 0o755)
             pip_info, state, calls = self_update.InstallInfo("pip", str(cli_venv / "bin/python"), "pip"), {"rv": False, "alt": False}, []
 
             def fake_run(argv, **_kw):
@@ -276,3 +278,10 @@ class SelfUpdateTests(unittest.TestCase):
             (r2 / ".env").write_text(f"CODE_MOWER_PYTHON={root / 'deleted-venv/bin/python'}\n", encoding="utf-8")
             bad_py = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
             self.assertEqual((bad_py["ok"], bad_py["status"], "invalid CODE_MOWER_PYTHON" in bad_py["error"]), (False, "runner_venv_failed", True))
+            # Ambient shell CODE_MOWER_PYTHON=/usr/bin/python3 on a host with NO runners does NOT break self-update or --check
+            clean_home = root / "no-runners-home"
+            clean_home.mkdir()
+            sys_py_env = {"HOME": str(clean_home), "CODE_MOWER_PYTHON": "/usr/bin/python3"}
+            sys_chk = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, env=sys_py_env, home=clean_home)
+            sys_up = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, env=sys_py_env, home=clean_home)
+            self.assertEqual((sys_chk["ok"], sys_chk["status"], sys_up["ok"], sys_up["status"], sys_up.get("runner_venv")), (True, "up_to_date", True, "up_to_date", None))
