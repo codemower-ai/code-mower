@@ -253,10 +253,19 @@ def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", se
 
 def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, systemd_dir: Path | None = None, system_systemd_dir: Path | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     by_dir, sc_plists = {}, []
-    if (scan_dir := runners_dir if runners_dir is not None else (home / DEFAULT_RUNNERS_DIR if home else None)) is not None and scan_dir.is_dir():
-        for child in sorted(scan_dir.iterdir()):
-            if not (child.name.startswith(".") or child.name == "_cache") and _lstat(child, "dir") and any((child / f).is_file() for f in (".runner", ".env", "config.sh")):
-                by_dir[os.path.abspath(str(child))] = _inspect_runner_dir(child, home=home)
+    if (scan_dir := runners_dir if runners_dir is not None else (home / DEFAULT_RUNNERS_DIR if home else None)) is not None:
+        try:
+            children = sorted(scan_dir.iterdir()) if scan_dir.is_dir() else []
+        except OSError as exc:
+            raise RunnerError(f"cannot inspect runners directory {scan_dir}: {exc}") from exc
+        for child in children:
+            if not (child.name.startswith(".") or child.name == "_cache") and _lstat(child, "dir"):
+                try:
+                    has_marker = any((child / f).is_file() for f in (".runner", ".env", "config.sh"))
+                except OSError as exc:
+                    raise RunnerError(f"cannot inspect runner directory {child}: {exc}") from exc
+                if has_marker:
+                    by_dir[os.path.abspath(str(child))] = _inspect_runner_dir(child, home=home)
 
     def _merge(wd: str, svc_type: str, svc_name: str, has_sc: bool = False) -> None:
         key = os.path.abspath(wd)
@@ -264,10 +273,15 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
             by_dir[key].update({"service_type": svc_type, "service_name": svc_name, "session_create": has_sc})
         else:
             entry = _inspect_runner_dir(Path(wd), service_type=svc_type, service_name=svc_name, session_create=has_sc, home=home)
-            by_dir[key] = {**entry, "name": entry["name"] if (Path(wd) / ".runner").is_file() else svc_name}
+            by_dir[key] = {**entry, "name": entry["name"] if _lstat(Path(wd) / ".runner", "reg") else svc_name}
 
     if home is not None:
-        for p in sorted((home / "Library/LaunchAgents").glob("actions.runner.*.plist")) if (home / "Library/LaunchAgents").is_dir() else ():
+        launch_agents = home / "Library/LaunchAgents"
+        try:
+            plists = sorted(launch_agents.glob("actions.runner.*.plist")) if launch_agents.is_dir() else []
+        except OSError as exc:
+            raise RunnerError(f"cannot inspect LaunchAgents directory {launch_agents}: {exc}") from exc
+        for p in plists:
             if loaded := _load_plist(p):
                 pl = loaded[1]
                 sc_plists.append(str(p)) if (has_sc := pl.get("SessionCreate") is True) else None
@@ -284,8 +298,10 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
     for sd_dir in sd_dirs:
         try:
             units = sorted(sd_dir.glob("actions.runner.*.service")) if sd_dir.is_dir() else []
-        except OSError:
-            continue
+        except OSError as exc:
+            if sd_dir == sys_sd:
+                continue
+            raise RunnerError(f"cannot inspect systemd directory {sd_dir}: {exc}") from exc
         for unit in units:
             with suppress(OSError, UnicodeDecodeError, RunnerError):
                 if _lstat(unit, "reg") and (wd := next((ln.split("=", 1)[1].strip() for ln in unit.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("WorkingDirectory=")), "")):
@@ -360,14 +376,16 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
         return _run_ssh_json(host, ["code-mower", "runners", "status", "--json"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=SSH_TIMEOUT)
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     runners, sc_plists = _discover_local_runners(home=base_home, runners_dir=_expand_path(runners_dir, home=base_home) if runners_dir is not None else None, systemd_dir=systemd_dir)
-    resolved_venv, conflicting_venvs, invalid_py = _resolve_discovered_venv(runners, venv_path=venv_path, env_map=env_map, base_home=base_home)
+    resolved_venv, conflicting_venvs, _ = _resolve_discovered_venv(runners, venv_path=venv_path, env_map=env_map, base_home=base_home)
+    invalid_py_issues = [f"runner {r['name']}: {r['invalid_code_mower_python']}" for r in runners if r.get("invalid_code_mower_python")]
     venv_ok, _, venv_err = _validate_venv_dir(resolved_venv)
     venv_version = probe_venv_version(resolved_venv, run=runner, env=env_map) if venv_ok else None
     drift = bool(venv_version and _parse_version(venv_version) != _parse_version(current_version))
     issues = [
         *([f"SessionCreate=true detected in {len(sc_plists)} LaunchAgent plist(s) (blocks macOS Keychain)"] if sc_plists else []),
-        *invalid_py,
+        *invalid_py_issues,
         *([f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)}); pass --venv-path explicitly"] if conflicting_venvs else []),
+        *(f"runner {r['name']} .env is missing {RUNNER_PYTHON_ENV_KEY}" for r in runners if (r.get("configured") or r.get("service_type") != "directory") and not r.get("python_path")),
         *(f"runner {r['name']} .env is missing required service variables: {', '.join(r['missing_required_env'])}" for r in runners if r.get("missing_required_env")),
         *([venv_err or f"shared runner venv missing: {resolved_venv}"] if not venv_ok else ([f"code-mower not installed in runner venv: {resolved_venv}"] if venv_version is None else ([f"runner venv version ({venv_version}) differs from CLI version ({current_version})"] if drift else []))),
     ]

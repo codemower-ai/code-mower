@@ -97,6 +97,21 @@ class RunnersTests(unittest.TestCase):
             env_rep = runners.run_runners_status(home=home / "clean-home", runners_dir=home / "env-check-runners", current_version="1.8.0", env={"HOME": str(home / "clean-home")}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             lang_r = next(r for r in env_rep["runners"] if r["name"] == "lang-miss")
             self.assertEqual((env_rep["ok"], env_rep["healthy"], lang_r["repo"], any("LANG" in i for i in env_rep["issues"])), (True, False, None, True))
+            # Configured runner with all 4 service env vars and matching default venv, but missing CODE_MOWER_PYTHON, is unhealthy
+            no_py_home = home / "no-py-home"
+            _make_venv(no_py_home)
+            no_py_dir = no_py_home / "code-mower-audit-runners/r-no-py"
+            no_py_dir.mkdir(parents=True)
+            (no_py_dir / ".runner").write_text(json.dumps({"agentName": "no-py-runner"}), encoding="utf-8")
+            (no_py_dir / ".env").write_text("USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\n", encoding="utf-8")
+            no_py_rep = runners.run_runners_status(home=no_py_home, current_version="1.8.0", env={"HOME": str(no_py_home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
+            self.assertEqual((no_py_rep["ok"], no_py_rep["healthy"], any("missing CODE_MOWER_PYTHON" in i for i in no_py_rep["issues"])), (True, False, True))
+            # Directory enumeration PermissionError is converted into RunnerError (never a raw traceback)
+            with mock.patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+                with self.assertRaisesRegex(runners.RunnerError, "cannot inspect runners directory"):
+                    runners.run_runners_status(home=no_py_home, current_version="1.8.0", env={"HOME": str(no_py_home)})
+                with self.assertRaisesRegex(runners.RunnerError, "cannot inspect runners directory"):
+                    runners.detect_local_runner_venv(home=no_py_home, env={"HOME": str(no_py_home)})
 
     def test_upgrade_and_add_flows_token_isolation_and_cli_dispatch(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -192,6 +207,10 @@ class RunnersTests(unittest.TestCase):
             (existing / ".runner").write_text(json.dumps({"agentName": "mac-demo"}), encoding="utf-8")
             bad_py_status = runners.run_runners_status(home=home, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
             self.assertEqual((bad_py_status["healthy"], any("invalid CODE_MOWER_PYTHON" in i for i in bad_py_status["issues"])), (False, True))
+            # Explicit --venv-path or CODE_MOWER_RUNNER_VENV override on `runners status` MUST still surface per-runner invalid CODE_MOWER_PYTHON issues
+            bad_py_flag = runners.run_runners_status(home=home, venv_path=venv, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
+            bad_py_env = runners.run_runners_status(home=home, current_version="1.9.0", env={"HOME": str(home), "CODE_MOWER_RUNNER_VENV": str(venv)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
+            self.assertEqual((bad_py_flag["healthy"], any("invalid CODE_MOWER_PYTHON" in i for i in bad_py_flag["issues"]), bad_py_env["healthy"], any("invalid CODE_MOWER_PYTHON" in i for i in bad_py_env["issues"])), (False, True, False, True))
             with self.assertRaisesRegex(runners.RunnerError, "invalid CODE_MOWER_PYTHON"):
                 runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
             (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\n", encoding="utf-8")
