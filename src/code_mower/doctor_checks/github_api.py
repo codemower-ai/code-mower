@@ -39,6 +39,29 @@ def _sanitized_http_status(*texts: str) -> int | None:
     return None
 
 
+def _sanitized_http_403_reason(*texts: str) -> str | None:
+    """Classify an HTTP 403 response into a safe, allowlisted reason without leaking raw text."""
+
+    combined = " ".join(text for text in texts if text).casefold()
+    if not combined:
+        return None
+    if "rate limit" in combined:
+        return "rate_limit"
+    if "saml" in combined or "sso" in combined:
+        return "saml_sso"
+    if any(
+        marker in combined
+        for marker in (
+            "resource not accessible by personal access token",
+            "resource not accessible by integration",
+            "must have",
+            "permissions",
+        )
+    ):
+        return "token_scope"
+    return None
+
+
 def _github_api_payload(
     gh_path: str,
     endpoint: str,
@@ -70,6 +93,10 @@ def _github_api_payload(
         http_status = _sanitized_http_status(completed.stderr or "", completed.stdout or "")
         if http_status is not None:
             detail["http_status"] = http_status
+            if http_status == 403:
+                reason = _sanitized_http_403_reason(completed.stderr or "", completed.stdout or "")
+                if reason is not None:
+                    detail["http_403_reason"] = reason
         return None, detail
     try:
         payload = json.loads(completed.stdout or "{}")

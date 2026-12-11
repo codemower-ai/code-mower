@@ -193,11 +193,20 @@ def check_commit_statuses_read(*, gh_path: str, slug: str, default_branch: str, 
             detail={"repo": slug, "default_branch": default_branch, "state": str(payload.get("state") or ""), "total_count": int(payload.get("total_count") or 0)},
         )
     if detail.get("http_status") == 403:
+        reason = detail.get("http_403_reason")
+        if reason == "token_scope":
+            return DoctorCheck(
+                name="github.repo.commit_statuses", status=STATUS_WARN,
+                message=f"{slug}@{default_branch} commit statuses returned HTTP 403 (missing Commit statuses: Read-only permission)",
+                detail={"repo": slug, "default_branch": default_branch, "owner_action": True, "owner_action_kind": "commit_statuses_permission", "missing_permission": "Commit statuses: Read-only", **detail},
+                remediation="Grant `Commit statuses: Read-only` repository permission on the active fine-grained PAT (`GH_TOKEN` / `CODE_MOWER_GITHUB_TOKEN`) so agents and Code Mower can inspect `code-mower/gate` commit statuses without HTTP 403.",
+            )
+        reason_label = {"rate_limit": "API rate limit exceeded", "saml_sso": "SAML SSO authorization required"}.get(str(reason or ""), "access forbidden")
         return DoctorCheck(
             name="github.repo.commit_statuses", status=STATUS_WARN,
-            message=f"{slug}@{default_branch} commit statuses returned HTTP 403 (missing Commit statuses: Read-only permission)",
-            detail={"repo": slug, "default_branch": default_branch, "owner_action": True, "owner_action_kind": "commit_statuses_permission", "missing_permission": "Commit statuses: Read-only", **detail},
-            remediation="Grant `Commit statuses: Read-only` repository permission on the active fine-grained PAT (`GH_TOKEN` / `CODE_MOWER_GITHUB_TOKEN`) so agents and Code Mower can inspect `code-mower/gate` commit statuses without HTTP 403.",
+            message=f"{slug}@{default_branch} commit statuses returned HTTP 403 ({reason_label})",
+            detail={"repo": slug, "default_branch": default_branch, **detail},
+            remediation=f"Resolve the HTTP 403 ({reason_label}) before relying on `repos/{slug}/commits/{encoded_branch}/status`.",
         )
     return DoctorCheck(
         name="github.repo.commit_statuses", status=STATUS_WARN,

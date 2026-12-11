@@ -268,7 +268,8 @@ def check_github_setup(
         )
         effective_gate_app_id, gate_app_id_error = _resolve_gate_app_id(config, gate_app_id)
         app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
-        github_app_configured = bool(app_secrets.get("configured")) or effective_gate_app_id is not None
+        github_app_secrets_present = bool(app_secrets.get("configured"))
+        github_app_configured = effective_gate_app_id is not None or fix_branch_protection
         branch_protection_check = (
             DoctorCheck(
                 name="github.branch_protection",
@@ -298,6 +299,7 @@ def check_github_setup(
                 ),
                 adoption=adoption,
                 github_app_configured=github_app_configured,
+                github_app_secrets_present=github_app_secrets_present,
                 gate_app_id=effective_gate_app_id,
                 fix_branch_protection=fix_branch_protection,
                 dry_run=fix_branch_protection_dry_run,
@@ -352,8 +354,7 @@ def check_github_setup(
                 http_timeout=http_timeout,
                 adoption=adoption,
                 adoption_posture=adoption_posture,
-                github_app_secrets_present=bool(app_secrets.get("configured")),
-                repo_root=target_repo_root,
+                github_app_secrets_present=github_app_secrets_present,
             )
         )
         if has_merge_authority:
@@ -372,8 +373,6 @@ def check_github_setup(
                     config=config,
                     http_timeout=http_timeout,
                     promoted=pilot_mode == "promoted",
-                    github_app_secrets_present=bool(app_secrets.get("configured")),
-                    repo_root=target_repo_root,
                 )
             )
 

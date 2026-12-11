@@ -44,6 +44,7 @@ def check_branch_protection(
     required_status_context: str | None = None,
     adoption: bool = False,
     github_app_configured: bool = False,
+    github_app_secrets_present: bool = False,
     gate_app_id: int | None = None,
     fix_branch_protection: bool = False,
     dry_run: bool = False,
@@ -182,7 +183,11 @@ def check_branch_protection(
             remediation = (
                 f"`app_id={GITHUB_ACTIONS_APP_ID}` deadlocks commit statuses posted by the GitHub App; `{required_status_context}` requires Any source (`app_id: null`) or the exact Gate App ID. Run `code-mower doctor --adoption --repo {slug} {fix_flag}` or PATCH `{patch_endpoint}`."
                 if github_app_deadlock
-                else f"Rebind `{required_status_context}` in branch protection to Any source, not {source_description}. In the API response, the `checks[]` entry for `{required_status_context}` should have `app_id: null`; `app_id: 15368` means GitHub is evaluating the Actions job check-run instead of the Code Mower commit status."
+                else (
+                    f"GitHub App secrets are present on {slug}; if the deployed gate uses the GitHub App, `app_id={GITHUB_ACTIONS_APP_ID}` will deadlock merges. Rebind `{required_status_context}` to Any source (`app_id: null`) with `code-mower doctor --adoption --repo {slug} {fix_flag}` or PATCH `{patch_endpoint}`."
+                    if actions_locked and github_app_secrets_present
+                    else f"Rebind `{required_status_context}` in branch protection to Any source, not {source_description}. In the API response, the `checks[]` entry for `{required_status_context}` should have `app_id: null`; `app_id: 15368` means GitHub is evaluating the Actions job check-run instead of the Code Mower commit status."
+                )
             )
         return DoctorCheck(
             name="github.branch_protection",
@@ -195,6 +200,7 @@ def check_branch_protection(
                 "promotion_todo_kind": "branch_protection_gate_binding",
                 "owner_action_kind": "branch_protection_gate_binding",
                 "github_app_configured": github_app_configured,
+                "github_app_secrets_present": github_app_secrets_present,
                 "github_app_deadlock": github_app_deadlock,
                 "required_status_context": required_status_context,
                 "required_status_contexts": contexts,
