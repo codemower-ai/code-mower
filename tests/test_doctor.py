@@ -105,22 +105,36 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             wf_dir = Path(tmp) / ".github" / "workflows"
             wf_dir.mkdir(parents=True)
+            # Standard gate workflow with permission-contents: read cannot perform auto-merge via App token.
             (wf_dir / "code-mower-gate.yml").write_text(
-                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
+                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: read\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
                 encoding="utf-8",
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json") as api_mock:
                 app_ok = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
             api_mock.assert_not_called()
             self.assertEqual((app_ok.status, app_ok.detail["owner_action"], app_ok.detail["auth_mode"], app_ok.detail["workflows_inspected"]), ("pass", False, "github_app", True))
-            # Promoted gate_automerge_token accepts confirmed App-backed GH_TOKEN fallback with capability caveat.
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[(None, {"returncode": 1}), (None, {"returncode": 1})]):
+                automerge_ro = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual(automerge_ro.status, "fail")
+            # Write-capable App token (permission-contents: write + permission-pull-requests: write) satisfies promoted auto-merge fallback with caveat.
+            (wf_dir / "code-mower-gate.yml").write_text(
+                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: write\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
+                encoding="utf-8",
+            )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[(None, {"returncode": 1}), (None, {"returncode": 1})]):
                 automerge_app = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp))
             self.assertEqual((automerge_app.status, automerge_app.detail["credential_source"], automerge_app.detail["capability_verified"]), ("pass", "github_app_fallback", False))
             self.assertIn("Contents:write", automerge_app.detail["verification_note"])
-            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[(None, {"returncode": 1}), (None, {"returncode": 1})]):
-                automerge_no_wf = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=None)
-            self.assertEqual(automerge_no_wf.status, "fail")
+            # Reusable gate caller omitting use_github_app_token (defaults to false) is NOT treated as App-enabled.
+            (wf_dir / "reusable-caller.yml").write_text(
+                "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n",
+                encoding="utf-8",
+            )
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
+                reusable_default = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual(reusable_default.detail["dispatch_token_workflows"], [".github/workflows/reusable-caller.yml"])
+            (wf_dir / "reusable-caller.yml").unlink()
             # Custom automerge step without GH_TOKEN/App fallback retains PAT check.
             (wf_dir / "custom-automerge.yml").write_text(
                 "jobs:\n  merge:\n    steps:\n      - id: app-token\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      - env:\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: echo merge-only-with-pat\n",

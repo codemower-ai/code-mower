@@ -115,6 +115,20 @@ def _secret_expr_covered_by_app(
     )
 
 
+def _step_app_token_write_capable(step: Mapping[str, Any]) -> bool:
+    with_block = step.get("with")
+    if not isinstance(with_block, Mapping):
+        return False
+    perms = {
+        str(k).casefold(): str(v).strip().casefold()
+        for k, v in with_block.items()
+        if str(k).casefold().startswith("permission-") and v is not None
+    }
+    if not perms:
+        return True
+    return perms.get("permission-contents") == "write" and perms.get("permission-pull-requests") == "write"
+
+
 def _reusable_gate_job_uses_app(job: Mapping[str, Any]) -> bool:
     if "code-mower-gate-reusable.yml" not in str(job.get("uses") or ""):
         return False
@@ -122,7 +136,7 @@ def _reusable_gate_job_uses_app(job: Mapping[str, Any]) -> bool:
     sec_cfg = job.get("secrets") if isinstance(job.get("secrets"), Mapping) else {}
     sec_text = "\n".join(text for _k, text in _iter_strings(sec_cfg)).casefold()
     return (
-        with_cfg.get("use_github_app_token") is not False
+        with_cfg.get("use_github_app_token") is True
         and GITHUB_APP_ID_SECRET.casefold() in sec_text
         and GITHUB_APP_PRIVATE_KEY_SECRET.casefold() in sec_text
     )
@@ -168,7 +182,7 @@ def _workflow_requires_dispatch_token(text: str, *, secret_name: str) -> bool:
 
 
 def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
-    """Return true when a local gate workflow confirms App-backed GH_TOKEN fallback for auto-merge."""
+    """Return true when a local gate workflow mints a write-capable App token for GH_TOKEN auto-merge fallback."""
 
     if repo_root is None:
         return False
@@ -187,16 +201,14 @@ def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
         for job in doc["jobs"].values():
             if not isinstance(job, Mapping):
                 continue
-            if _reusable_gate_job_uses_app(job):
-                return True
-            app_ids: set[str] = set()
+            write_app_ids: set[str] = set()
             for step in job.get("steps") or []:
                 if not isinstance(step, Mapping):
                     continue
-                if _step_has_automerge_gh_token_fallback(step, app_step_ids=frozenset(app_ids)):
+                if _step_has_automerge_gh_token_fallback(step, app_step_ids=frozenset(write_app_ids)):
                     return True
-                if (minted_id := _step_app_token_id(step)):
-                    app_ids.add(minted_id)
+                if (minted_id := _step_app_token_id(step)) and _step_app_token_write_capable(step):
+                    write_app_ids.add(minted_id)
     return False
 
 
