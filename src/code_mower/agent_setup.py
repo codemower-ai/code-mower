@@ -140,55 +140,65 @@ def write_agent_config(builder: str, *, env: Mapping[str, str] | None = None) ->
     return config_path
 
 
-def render_prepare_commit_msg_hook(builder: str) -> str:
-    """Render an idempotent POSIX `prepare-commit-msg` hook managed by Code Mower."""
+def render_commit_msg_hook(builder: str) -> str:
+    """Render an idempotent POSIX `commit-msg` hook managed by Code Mower."""
     canonical = canonicalize_builder(builder)
     return (
         f"#!/bin/sh\n{MANAGED_HOOK_MARKER}\n# Managed by `code-mower agent setup --install-hook`.\nset -eu\n"
-        f'MSG_FILE="${{1:-}}"\nCOMMIT_SOURCE="${{2:-}}"\nBUILDER="{canonical}"\n'
+        f'MSG_FILE="${{1:-}}"\nBUILDER="{canonical}"\n'
         '[ -n "$MSG_FILE" ] && [ -f "$MSG_FILE" ] || exit 0\n'
-        'case "$COMMIT_SOURCE" in merge|squash) exit 0 ;; esac\n'
+        'GIT_DIR="$(git rev-parse --git-dir 2>/dev/null || true)"\n'
+        'if [ -n "$GIT_DIR" ] && { [ -f "$GIT_DIR/MERGE_HEAD" ] || [ -f "$GIT_DIR/SQUASH_MSG" ]; }; then exit 0; fi\n'
         'CLEANUP="$(git config --get commit.cleanup 2>/dev/null || printf default)"\n'
         'case "$CLEANUP" in\n'
         '  strip|scissors) MODE="$CLEANUP" ;;\n'
         '  whitespace|verbatim) MODE="none" ;;\n'
-        '  *) case "$COMMIT_SOURCE" in message) MODE="none" ;; *) MODE="strip" ;; esac ;;\n'
+        '  *) MODE="default" ;;\n'
         'esac\n'
         'CC="$(git config --get core.commentString 2>/dev/null || git config --get core.commentChar 2>/dev/null || printf "#")"\n'
         '[ -n "$CC" ] || CC="#"\n'
         'TMP_FILE="$(mktemp "${MSG_FILE}.code-mower.XXXXXX")"\ntrap \'rm -f "$TMP_FILE"\' EXIT\n'
         'if CM_BUILDER="$BUILDER" CM_MODE="$MODE" CM_CC="$CC" awk \'\n'
+        '  function is_git_hdr(ln, p,   r) {\n'
+        '    if (index(ln, p " ") != 1) return 0\n'
+        '    r = substr(ln, length(p) + 2)\n'
+        '    return (r ~ /^(Please enter the commit message|On branch |HEAD detached|Changes to be committed:|Changes not staged for commit:|Untracked files:|Interactive rebase in progress|You are currently )/)\n'
+        '  }\n'
         '  BEGIN { builder = ENVIRON["CM_BUILDER"]; mode = ENVIRON["CM_MODE"]; cc = ENVIRON["CM_CC"] }\n'
         '  { sub(/\\r$/, ""); L[++N] = $0 }\n'
         '  END {\n'
         '    if (cc == "auto") {\n'
         '      cc = "#"\n'
-        '      for (i = 1; i <= N; i++) if (L[i] ~ /^[#;@!$%^&|:] -+ >8 -+/) { cc = substr(L[i], 1, 1); break }\n'
-        '      if (cc == "#") for (i = N; i >= 1; i--) if (L[i] !~ /^[ \\t]*$/) { c = substr(L[i], 1, 1); if (index("#;@!$%^&|:", c) > 0) cc = c; break }\n'
+        '      for (i = 1; i <= N; i++) {\n'
+        '        c = substr(L[i], 1, 1)\n'
+        '        if (index("#;@!$%^&|:", c) > 0 && (L[i] ~ /^. -+ >8 -+/ || is_git_hdr(L[i], c))) { cc = c; break }\n'
+        '      }\n'
         '    }\n'
         '    cut = N + 1\n'
-        '    if (mode == "scissors" || mode == "strip") {\n'
+        '    if (mode != "none") {\n'
         '      sc = N + 1\n'
         '      for (i = 1; i <= N; i++) if (index(L[i], cc " ") == 1 && L[i] ~ /-+ >8 -+/) { sc = i; break }\n'
         '      if (mode == "scissors") { cut = sc }\n'
         '      else {\n'
-        '        seen_c = (sc <= N); first_c = sc; i = sc - 1\n'
+        '        seen_c = (sc <= N); has_hdr = (sc <= N); first_c = sc; i = sc - 1\n'
         '        while (i >= 1) {\n'
         '          if (L[i] ~ /^[ \\t]*$/) i--\n'
-        '          else if (index(L[i], cc) == 1) { seen_c = 1; first_c = i; i-- }\n'
+        '          else if (index(L[i], cc) == 1) { seen_c = 1; first_c = i; if (is_git_hdr(L[i], cc)) has_hdr = 1; i-- }\n'
         '          else break\n'
         '        }\n'
-        '        if (seen_c) cut = first_c\n'
+        '        if (seen_c && (mode == "strip" || has_hdr)) cut = first_c\n'
         '      }\n'
         '    }\n'
         '    bn = cut - 1; while (bn > 0 && L[bn] ~ /^[ \\t]*$/) bn--\n'
-        '    if (bn == 0 && cut > N) exit 42\n'
+        '    if (bn == 0) exit 42\n'
+        '    first_nb = 1; while (first_nb <= bn && L[first_nb] ~ /^[ \\t]*$/) first_nb++\n'
+        '    if (L[first_nb] ~ /^(fixup|squash|amend)! /) exit 42\n'
         '    pcount = 0; in_p = 0; pstart = 1\n'
         '    for (i = 1; i <= bn; i++) {\n'
         '      if (L[i] ~ /^[ \\t]*$/) in_p = 0\n'
         '      else if (!in_p) { in_p = 1; pcount++; pstart = i }\n'
         '    }\n'
-        '    is_tr = 0; has_b = 0\n'
+        '    is_tr = 0; has_same = 0\n'
         '    if (pcount >= 2) {\n'
         '      is_tr = 1; u = 0\n'
         '      for (i = pstart; i <= bn; i++) {\n'
@@ -201,14 +211,19 @@ def render_prepare_commit_msg_hook(builder: str) -> str:
         '        } else { is_tr = 0; break }\n'
         '      }\n'
         '      if (is_tr) for (j = 1; j <= u; j++) {\n'
-        '        if (tolower(U[j]) ~ /^code_mower_builder[ \\t]*:/) has_b = 1\n'
-        '        else if (U[j] !~ /^[A-Za-z][A-Za-z0-9_-]*[ \\t]*:[ \\t]*[^ \\t]/) { is_tr = 0; break }\n'
+        '        if (tolower(U[j]) ~ /^code_mower_builder[ \\t]*:/) {\n'
+        '          val = tolower(U[j]); sub(/^[^:]*:[ \\t]*/, "", val)\n'
+        '          k = split(val, parts, ",")\n'
+        '          for (m = 1; m <= k; m++) {\n'
+        '            tok = parts[m]; sub(/^[ \\t]+/, "", tok); sub(/[ \\t]+$/, "", tok); gsub(/[ \\t_]+/, "-", tok)\n'
+        '            if (tok == builder) has_same = 1\n'
+        '          }\n'
+        '        } else if (U[j] !~ /^[A-Za-z][A-Za-z0-9_-]*[ \\t]*:[ \\t]*[^ \\t]/) { is_tr = 0; break }\n'
         '      }\n'
         '    }\n'
-        '    if (is_tr && has_b) exit 42\n'
+        '    if (is_tr && has_same) exit 42\n'
         '    for (i = 1; i <= bn; i++) print L[i]\n'
-        '    if (bn == 0) { print ""; print "" }\n'
-        '    else if (!is_tr) print ""\n'
+        '    if (!is_tr) print ""\n'
         '    print "CODE_MOWER_BUILDER:" builder\n'
         '    for (i = cut; i <= N; i++) print L[i]\n'
         '  }\n'
@@ -227,13 +242,13 @@ def _resolve_hook_path(repo_root: Path) -> Path | None:
     if not root.is_dir() or not (top := _git_stdout(root, "rev-parse", "--show-toplevel")):
         return None
     toplevel = Path(top).resolve()
-    if not (raw := _git_stdout(toplevel, "rev-parse", "--git-path", "hooks/prepare-commit-msg")):
+    if not (raw := _git_stdout(toplevel, "rev-parse", "--git-path", "hooks/commit-msg")):
         return None
     return Path(raw) if Path(raw).is_absolute() else Path(os.path.abspath(toplevel / raw))
 
 
 def inspect_hook_status(repo_root: Path) -> tuple[str, Path | None, str | None]:
-    """Inspect `prepare-commit-msg` hook status in `repo_root`."""
+    """Inspect `commit-msg` hook status in `repo_root`."""
     if (hook_path := _resolve_hook_path(repo_root)) is None:
         return "not_in_repo", None, None
     if hook_path.parent.is_symlink() or hook_path.is_symlink() or (hook_path.exists() and not hook_path.is_file()):
@@ -256,16 +271,16 @@ def _validate_hook_target(repo_root: Path) -> Path:
     if status == "not_in_repo" or hook_path is None:
         raise AgentSetupError("GIT_ERROR", "unable to resolve git hooks directory; pass a valid --repo-root")
     if status == "foreign":
-        raise AgentSetupError("HOOK_CONFLICT", f"existing prepare-commit-msg hook is not managed by Code Mower ({MANAGED_HOOK_MARKER} missing); refusing to overwrite")
+        raise AgentSetupError("HOOK_CONFLICT", f"existing commit-msg hook is not managed by Code Mower ({MANAGED_HOOK_MARKER} missing); refusing to overwrite")
     if hook_path.parent.exists() and not hook_path.parent.is_dir():
         raise AgentSetupError("HOOK_ERROR", f"git hooks directory path is not a directory: {hook_path.parent}")
     return hook_path
 
 
-def install_prepare_commit_msg_hook(builder: str, *, repo_root: Path) -> Path:
-    """Install or update the managed `prepare-commit-msg` hook without clobbering foreign hooks."""
+def install_commit_msg_hook(builder: str, *, repo_root: Path) -> Path:
+    """Install or update the managed `commit-msg` hook without clobbering foreign hooks."""
     canonical, hook_path = canonicalize_builder(builder), _validate_hook_target(repo_root)
-    _atomic_write_text(hook_path, render_prepare_commit_msg_hook(canonical), mode=0o755, dir_mode=None, symlink_code="HOOK_CONFLICT", write_code="HOOK_ERROR", error_msg="failed to install prepare-commit-msg hook")
+    _atomic_write_text(hook_path, render_commit_msg_hook(canonical), mode=0o755, dir_mode=None, symlink_code="HOOK_CONFLICT", write_code="HOOK_ERROR", error_msg="failed to install commit-msg hook")
     return hook_path
 
 
@@ -277,7 +292,7 @@ def run_agent_setup(*, builder: str | None = None, install_hook: bool = False, r
     if install_hook:
         _validate_hook_target(Path(repo_root))
     config_path = write_agent_config(canonical, env=env)
-    hook_path = install_prepare_commit_msg_hook(canonical, repo_root=Path(repo_root)) if install_hook else None
+    hook_path = install_commit_msg_hook(canonical, repo_root=Path(repo_root)) if install_hook else None
     return {"schema": AGENT_SETUP_SCHEMA, "builder": canonical, "detected_source": source, "config_path": str(config_path), "hook_installed": hook_path is not None, "hook_path": str(hook_path) if hook_path else None, "hook_status": "installed" if hook_path else "skipped"}
 
 
@@ -299,7 +314,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     setup_p = sub.add_parser("setup", help="Save default AI builder vendor and optionally install commit-trailer hook.")
     setup_p.add_argument("--builder", default=None, help="Canonical AI builder vendor (auto-detected if omitted).")
-    setup_p.add_argument("--install-hook", action="store_true", help="Install managed prepare-commit-msg git hook.")
+    setup_p.add_argument("--install-hook", action="store_true", help="Install managed commit-msg git hook.")
     for sub_p in (setup_p, sub.add_parser("status", help="Show detected builder, source, config path, and hook status.")):
         sub_p.add_argument("--repo-root", default=".", help="Path to local git repository (default: current directory).")
         sub_p.add_argument("--json", action="store_true", help="Emit structured JSON output.")
