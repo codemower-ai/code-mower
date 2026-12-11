@@ -6,19 +6,24 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
+from urllib.parse import quote
 
 if __package__ and __package__.startswith("code_mower"):
+    from . import audit_labeler_lib as _lib, yaml_subset as _yaml
     from .audit_labeler_lib import (
+        CommentHistoryError,
         GitHubToken,
         IssueCommentPaginationLimitExceeded,
         LabelDecision,
         apply_label_decision,
         fetch_issue_comments,
         fetch_issue_labels,
+        fetch_pr_commit_messages,
         fetch_pull_request,
         extract_reviewed_sha,
         github_request_with_fallback,
@@ -29,13 +34,16 @@ if __package__ and __package__.startswith("code_mower"):
     from .trailer_comment_labeler import classify_audit_comment
 else:
     try:
+        from tools import audit_labeler_lib as _lib, yaml_subset as _yaml
         from tools.audit_labeler_lib import (
+            CommentHistoryError,
             GitHubToken,
             IssueCommentPaginationLimitExceeded,
             LabelDecision,
             apply_label_decision,
             fetch_issue_comments,
             fetch_issue_labels,
+            fetch_pr_commit_messages,
             fetch_pull_request,
             extract_reviewed_sha,
             github_request_with_fallback,
@@ -45,13 +53,17 @@ else:
         from tools.lane_configs import load_lane_config
         from tools.trailer_comment_labeler import classify_audit_comment
     except ImportError:  # pragma: no cover - direct `python tools/foo.py` execution
+        import audit_labeler_lib as _lib  # type: ignore
+        import yaml_subset as _yaml  # type: ignore
         from audit_labeler_lib import (
+            CommentHistoryError,
             GitHubToken,
             IssueCommentPaginationLimitExceeded,
             LabelDecision,
             apply_label_decision,
             fetch_issue_comments,
             fetch_issue_labels,
+            fetch_pr_commit_messages,
             fetch_pull_request,
             extract_reviewed_sha,
             github_request_with_fallback,
@@ -60,6 +72,16 @@ else:
         )
         from lane_configs import load_lane_config
         from trailer_comment_labeler import classify_audit_comment
+
+
+_MAX_CONFIG_BYTES = 128 * 1024
+_ALLOWED_EXCLUSION_KEYS = frozenset({
+    "enabled", "labels", "authors", "branch_prefixes", "trailers", "require_verified_lineage",
+})
+_LANE_ALIASES: dict[str, str] = {
+    "grok-bot": "cursor", "grok_build": "cursor", "claude_audit": "claude", "devin_cli": "devin",
+    "antigravity_cli": "antigravity", "gemini_cli": "gemini", "hermes_cli": "hermes", "muse_cli": "muse",
+}
 
 
 @dataclass(frozen=True)
@@ -74,6 +96,10 @@ def _status_label(config: Any, status: str) -> str:
     return config.done_label if status == "done" else config.blocked_label
 
 
+def _dispatch_pending_label(config: Any) -> str:
+    return f"{config.name}-audit-dispatch-pending"
+
+
 @dataclass(frozen=True)
 class StaleClearResult:
     decision: Optional[LabelDecision]
@@ -83,6 +109,248 @@ class StaleClearResult:
     trusted_terminal_status: Optional[str] = None
     trusted_terminal_sha: Optional[str] = None
     trusted_terminal_author: Optional[str] = None
+    author_excluded: bool = False
+    author_exclusion_reason: Optional[str] = None
+    dispatch_blocked: bool = False
+    commit_inspection_error: Optional[str] = None
+    policy_error: Optional[str] = None
+    lineage_history_incomplete: bool = False
+    dispatch_recovery: bool = False
+    extra_add_labels: tuple[str, ...] = ()
+    post_dispatch_remove_labels: tuple[str, ...] = ()
+
+
+def _normalize_lane_name(lane_name: str) -> str:
+    return _LANE_ALIASES.get(lane_name.strip().lower(), lane_name.strip().lower())
+
+
+def _normalize_trailer_map(raw_trailers: Any) -> dict[str, str]:
+    if raw_trailers is None:
+        return {}
+    if not isinstance(raw_trailers, Mapping):
+        raise _lib.lineage_core.ContractError("trailers must be a mapping")
+    result: dict[str, str] = {}
+    for raw_key, raw_lane in raw_trailers.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_lane, str):
+            raise _lib.lineage_core.ContractError("trailers keys and lanes must be strings")
+        key, lane = raw_key.strip(), _normalize_lane_name(raw_lane)
+        if key.upper().startswith("CODE_MOWER_BUILDER:"):
+            key = key.split(":", 1)[1].strip()
+        token = re.sub(r"[\s_]+", "-", key.lower())
+        if not token or not lane:
+            raise _lib.lineage_core.ContractError("empty builder trailer mapping")
+        if token in result and result[token] != lane:
+            raise _lib.lineage_core.ContractError("conflicting normalized trailers aliases")
+        result[token] = lane
+    return result
+
+
+def _config_decision_authorities(parsed_cfg: Optional[Mapping[str, Any]]) -> tuple[str, ...]:
+    if parsed_cfg is None:
+        return ()
+    decisions = parsed_cfg.get("decisions")
+    if decisions is not None:
+        if not isinstance(decisions, Mapping):
+            raise _lib.lineage_core.ContractError("decisions must be a mapping")
+        raw_authorities = decisions.get("authorities")
+        if raw_authorities is not None:
+            if not isinstance(raw_authorities, (list, tuple)):
+                raise _lib.lineage_core.ContractError("decisions.authorities must be a list of logins")
+            _lib.lineage_core.Authorities(raw_authorities)
+    owner_surface = parsed_cfg.get("owner_surface")
+    if owner_surface is not None:
+        if not isinstance(owner_surface, Mapping):
+            raise _lib.lineage_core.ContractError("owner_surface must be a mapping")
+        if "owner_login" in owner_surface and not isinstance(owner_surface["owner_login"], str):
+            raise _lib.lineage_core.ContractError("owner_surface.owner_login must be a string")
+    _lib.lineage_authorities(parsed_cfg)
+    return _lib.code_mower_decisions.decision_authorities_from_config(parsed_cfg)
+
+
+def _env_authorities_configured() -> bool:
+    return bool((os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE") or "").strip()) or (
+        "CODE_MOWER_DECISION_AUTHORITIES" in os.environ
+    )
+
+
+def _resolve_lineage_authorities(parsed_cfg: Optional[Mapping[str, Any]]) -> tuple[str, ...]:
+    resolved = (
+        _lib.code_mower_decisions.decision_authorities_from_env()
+        if _env_authorities_configured()
+        else _config_decision_authorities(parsed_cfg)
+    )
+    _lib.lineage_core.Authorities(resolved)
+    return resolved
+
+
+def _env_lineage_authorities() -> tuple[str, ...]:
+    resolved = _lib.code_mower_decisions.decision_authorities_from_env()
+    _lib.lineage_core.Authorities(resolved)
+    return resolved
+
+
+def _parse_author_exclusion_env(raw: str) -> Mapping[str, Any]:
+    parsed = _lib.lineage_core._json(raw)
+    if not isinstance(parsed, Mapping):
+        raise _lib.lineage_core.ContractError("author exclusion JSON must be an object")
+    _identity_from_exclusion_config(parsed, include_branch_prefixes=True)
+    return parsed
+
+
+def _load_clear_stale_policy(
+    config_path: Optional[Path] = None,
+) -> tuple[Mapping[str, Any], tuple[str, ...], Optional[str]]:
+    raw_env = (os.environ.get(_lib.AUTHOR_EXCLUSION_ENV) or "").strip()
+    parsed_cfg: Optional[Mapping[str, Any]] = None
+    config_error: Optional[str] = None
+    candidate = config_path or Path("code-mower.yml")
+    if candidate.is_symlink() or candidate.exists():
+        if candidate.is_symlink() or not candidate.is_file():
+            config_error = f"author-exclusion config {candidate} must be a regular file"
+        else:
+            try:
+                if candidate.stat().st_size > _MAX_CONFIG_BYTES:
+                    config_error = f"author-exclusion config {candidate} exceeds size limit"
+                else:
+                    parsed = _yaml._YamlSubsetParser(candidate.read_text(encoding="utf-8")).parse()
+                    if not isinstance(parsed, Mapping):
+                        config_error = f"author-exclusion config {candidate} must be a YAML mapping"
+                    else:
+                        parsed_cfg = parsed
+            except (OSError, UnicodeDecodeError, _yaml.ConfigError, ValueError) as exc:
+                config_error = f"unable to parse {candidate}: {exc}"
+
+    policy_error: Optional[str] = None
+    if raw_env:
+        try:
+            exclusion_cfg: Mapping[str, Any] = _parse_author_exclusion_env(raw_env)
+        except (_lib.lineage_core.ContractError, TypeError, ValueError) as exc:
+            exclusion_cfg = {"enabled": False}
+            policy_error = f"invalid {_lib.AUTHOR_EXCLUSION_ENV}: {exc}"
+    elif config_error is not None:
+        exclusion_cfg = {"enabled": False}
+        policy_error = config_error
+    elif parsed_cfg is not None:
+        try:
+            exclusion_cfg = _lib.lineage_identity(parsed_cfg).to_mapping()
+        except (_lib.lineage_core.ContractError, TypeError, ValueError) as exc:
+            exclusion_cfg = {"enabled": False}
+            policy_error = f"invalid author-exclusion policy in {candidate}: {exc}"
+    else:
+        exclusion_cfg = {"enabled": False}
+
+    needs_config_authorities = not _env_authorities_configured()
+    if config_error is not None and needs_config_authorities:
+        authorities: tuple[str, ...] = ()
+        if policy_error is None:
+            policy_error = config_error
+    else:
+        try:
+            authorities = _resolve_lineage_authorities(parsed_cfg)
+        except (_lib.lineage_core.ContractError, TypeError, ValueError) as exc:
+            authorities = ()
+            if policy_error is None:
+                policy_error = f"invalid decision authorities: {exc}"
+    return exclusion_cfg, authorities, policy_error
+
+
+def _identity_from_exclusion_config(cfg: Mapping[str, Any], *, include_branch_prefixes: bool) -> Any:
+    if not isinstance(cfg, Mapping) or (set(cfg) - _ALLOWED_EXCLUSION_KEYS):
+        raise _lib.lineage_core.ContractError("unsupported author exclusion policy fields")
+    enabled = cfg.get("enabled", False)
+    if type(enabled) is not bool:
+        raise _lib.lineage_core.ContractError("enabled must be boolean")
+    req_verified = cfg.get("require_verified_lineage", False)
+    if type(req_verified) is not bool:
+        raise _lib.lineage_core.ContractError("require_verified_lineage must be boolean")
+
+    def _norm_map(section: str) -> dict[str, str]:
+        raw = cfg.get(section)
+        if raw is None:
+            return {}
+        if not isinstance(raw, Mapping):
+            raise _lib.lineage_core.ContractError(f"{section} must be a mapping")
+        out: dict[str, str] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
+                raise _lib.lineage_core.ContractError(f"{section} entries must be non-empty strings")
+            out[k] = _normalize_lane_name(v)
+        return out
+
+    branch_prefixes = _norm_map("branch_prefixes") if include_branch_prefixes else {}
+    value: dict[str, Any] = {
+        "enabled": enabled,
+        "labels": _norm_map("labels"),
+        "authors": _norm_map("authors"),
+        "branch_prefixes": branch_prefixes,
+        "require_verified_lineage": req_verified,
+    }
+    if trailers := _normalize_trailer_map(cfg.get("trailers")):
+        value["trailers"] = trailers
+    return _lib.lineage_core.Identity(value)
+
+
+def _evaluate_lineage_exclusion(
+    *, lane_name: str, labels: Sequence[str], pr_author: str = "", pr_branch: str = "",
+    commit_messages: Sequence[str] = (), author_exclusion_config: Optional[Mapping[str, Any]] = None,
+    reviewer_accounts: Sequence[str] = (), repo: str = "", issue_number: int = 0,
+    current_head_sha: str = "", comments: Sequence[dict[str, Any]] = (),
+    lineage_authorities: Optional[Sequence[str]] = None,
+) -> tuple[bool, Optional[str]]:
+    lane = _normalize_lane_name(lane_name)
+    try:
+        if author_exclusion_config is not None:
+            cfg = author_exclusion_config
+        elif raw_env := (os.environ.get(_lib.AUTHOR_EXCLUSION_ENV) or "").strip():
+            cfg = _parse_author_exclusion_env(raw_env)
+        else:
+            cfg = {"enabled": False}
+        identity = _identity_from_exclusion_config(cfg, include_branch_prefixes=bool(pr_branch))
+        identity = identity.with_reviewer_floor(lane, tuple(reviewer_accounts))
+        clean_labels = [str(item) for item in labels if str(item).strip()]
+        if repo and issue_number > 0 and pr_branch and re.fullmatch(r"[0-9a-fA-F]{40}", current_head_sha):
+            auth_list = tuple(lineage_authorities) if lineage_authorities is not None else _env_lineage_authorities()
+            target = _lib.lineage_core.Target(repo, issue_number, pr_branch, current_head_sha)
+            _, decision = _lib.lineage_decision(
+                target, identity, _lib.lineage_core.Authorities(auth_list),
+                _lib.lineage_core.History(list(comments)),
+                author=pr_author, labels=clean_labels, commit_messages=commit_messages,
+            )
+        else:
+            decision = _lib.lineage_core.resolve_identity_only(
+                identity, pr_author, clean_labels, pr_branch or "detached", commit_messages=commit_messages,
+            )
+    except (_lib.lineage_core.ContractError, ValueError) as exc:
+        return False, f"lineage contract error ({exc})"
+    if _lib.lineage_core.admit(decision, lane):
+        return False, None
+    if lane in decision.contributors:
+        return True, f"{lane} lane excluded for builder-authored PR ({decision.reason})"
+    if decision.status == "waiting" and decision.reason == "lineage_head_pending":
+        return False, None
+    return False, f"lineage unresolved ({decision.reason})"
+
+
+def _apply_clear_decision(
+    repo: str,
+    decision: LabelDecision,
+    *,
+    tokens: Sequence[GitHubToken],
+    extra_add_labels: Sequence[str] = (),
+) -> None:
+    if extra_add_labels:
+        github_request_with_fallback(
+            "POST", f"/repos/{repo}/issues/{decision.issue_number}/labels",
+            tokens=tokens, body={"labels": list(extra_add_labels)},
+        )
+    if decision.add_label:
+        apply_label_decision(repo, decision, tokens=tokens)
+    else:
+        for label in decision.remove_labels:
+            github_request_with_fallback(
+                "DELETE", f"/repos/{repo}/issues/{decision.issue_number}/labels/{quote(label, safe='')}",
+                tokens=tokens, allow_missing=True,
+            )
 
 
 def _comment_created_at(comment: dict[str, Any]) -> str:
@@ -126,14 +394,156 @@ def resolve_stale_clear_decision(
     labels: Sequence[str],
     comments: Sequence[dict[str, Any]],
     config: Any,
+    repo: str = "",
+    pr_author: str = "",
+    pr_branch: str = "",
+    pr_body: str = "",
+    commit_messages: Sequence[str] = (),
+    author_exclusion_config: Optional[Mapping[str, Any]] = None,
+    lineage_authorities: Optional[Sequence[str]] = None,
+    commit_inspection_error: Optional[str] = None,
+    policy_error: Optional[str] = None,
+    lineage_history_incomplete: bool = False,
+    direct_workflow_dispatch: bool = False,
 ) -> StaleClearResult:
+    del pr_body
     label_set = set(labels)
     terminal_labels = {config.done_label, config.blocked_label}
     present_terminal = terminal_labels.intersection(label_set)
-    if not present_terminal:
+    needs_present = config.needs_label in label_set
+    pending_marker = _dispatch_pending_label(config)
+    dispatch_pending_present = pending_marker in label_set
+    if not present_terminal and not needs_present and not dispatch_pending_present:
+        if policy_error:
+            return StaleClearResult(
+                None, f"invalid author-exclusion policy: {policy_error}",
+                dispatch_blocked=True, policy_error=policy_error,
+                lineage_history_incomplete=lineage_history_incomplete,
+            )
+        if lineage_history_incomplete:
+            return StaleClearResult(
+                None, "comment history incomplete; no terminal audit labels present",
+                dispatch_blocked=True, lineage_history_incomplete=True,
+            )
         return StaleClearResult(None, "no terminal audit labels present")
 
-    current_comment = latest_trusted_terminal_comment(comments, config=config)
+    current_comment = latest_trusted_terminal_comment(comments, config=config) if present_terminal else None
+    excluded, lineage_reason = (False, None)
+    if not policy_error and not commit_inspection_error and not lineage_history_incomplete:
+        reviewer_accounts = tuple(sorted(config.comment_authors())) if hasattr(config, "comment_authors") else ()
+        excluded, lineage_reason = _evaluate_lineage_exclusion(
+            lane_name=config.name, labels=labels, pr_author=pr_author, pr_branch=pr_branch,
+            commit_messages=commit_messages, author_exclusion_config=author_exclusion_config,
+            reviewer_accounts=reviewer_accounts, repo=repo, issue_number=issue_number,
+            current_head_sha=current_head_sha, comments=comments, lineage_authorities=lineage_authorities,
+        )
+    if excluded:
+        decision = LabelDecision(
+            issue_number=issue_number, add_label="",
+            remove_labels=(config.done_label, config.blocked_label, config.needs_label, pending_marker),
+            reviewed_sha=current_comment.reviewed_sha if current_comment else None,
+            reason=f"cleared audit labels due to author exclusion: {lineage_reason}",
+        )
+        return StaleClearResult(
+            decision, f"author-excluded: {lineage_reason}", requeue_added=False,
+            trusted_terminal_status=current_comment.status if current_comment else None,
+            trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
+            trusted_terminal_author=current_comment.author if current_comment else None,
+            author_excluded=True, author_exclusion_reason=lineage_reason, dispatch_blocked=True,
+        )
+    if policy_error or commit_inspection_error:
+        reason = (
+            f"invalid author-exclusion policy: {policy_error}"
+            if policy_error
+            else f"unable to verify commit trailers for author exclusion: {commit_inspection_error}"
+        )
+        head_is_current = bool(
+            not lineage_history_incomplete
+            and current_comment
+            and current_comment.reviewed_sha
+            and sha_matches_reviewed_head(current_comment.reviewed_sha, current_head_sha)
+            and present_terminal == {_status_label(config, current_comment.status)}
+        )
+        if not present_terminal or head_is_current:
+            return StaleClearResult(
+                None, reason,
+                trusted_terminal_status=current_comment.status if current_comment else None,
+                trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
+                trusted_terminal_author=current_comment.author if current_comment else None,
+                dispatch_blocked=True, commit_inspection_error=commit_inspection_error,
+                policy_error=policy_error, lineage_history_incomplete=lineage_history_incomplete,
+            )
+        extra_add = (pending_marker,) if direct_workflow_dispatch and not needs_present and not dispatch_pending_present else ()
+        decision = LabelDecision(
+            issue_number=issue_number, add_label=config.needs_label,
+            remove_labels=(config.done_label, config.blocked_label),
+            reviewed_sha=current_comment.reviewed_sha if current_comment else None,
+            reason=f"cleared stale terminal labels after head moved to {current_head_sha} ({reason})",
+        )
+        return StaleClearResult(
+            decision, reason, requeue_added=config.needs_label not in label_set,
+            trusted_terminal_status=current_comment.status if current_comment else None,
+            trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
+            trusted_terminal_author=current_comment.author if current_comment else None,
+            dispatch_blocked=True, commit_inspection_error=commit_inspection_error,
+            policy_error=policy_error, lineage_history_incomplete=lineage_history_incomplete,
+            extra_add_labels=extra_add,
+        )
+    if lineage_history_incomplete:
+        reason = "comment history incomplete; cannot verify lineage"
+        if not present_terminal:
+            return StaleClearResult(
+                None, reason, dispatch_blocked=True, lineage_history_incomplete=True,
+            )
+        extra_add = (pending_marker,) if direct_workflow_dispatch and not needs_present and not dispatch_pending_present else ()
+        decision = LabelDecision(
+            issue_number=issue_number, add_label=config.needs_label,
+            remove_labels=(config.done_label, config.blocked_label),
+            reviewed_sha=None,
+            reason=f"cleared stale terminal labels conservatively ({reason})",
+        )
+        return StaleClearResult(
+            decision, reason, requeue_added=config.needs_label not in label_set,
+            dispatch_blocked=True, lineage_history_incomplete=True, extra_add_labels=extra_add,
+        )
+    if lineage_reason:
+        if not present_terminal:
+            return StaleClearResult(
+                None, f"pending audit label retained ({lineage_reason})", dispatch_blocked=True,
+            )
+        extra_add = (pending_marker,) if direct_workflow_dispatch and not needs_present and not dispatch_pending_present else ()
+        decision = LabelDecision(
+            issue_number=issue_number, add_label=config.needs_label,
+            remove_labels=(config.done_label, config.blocked_label),
+            reviewed_sha=current_comment.reviewed_sha if current_comment else None,
+            reason=f"requeued terminal audit labels because {lineage_reason}",
+        )
+        return StaleClearResult(
+            decision, lineage_reason, requeue_added=config.needs_label not in label_set,
+            trusted_terminal_status=current_comment.status if current_comment else None,
+            trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
+            trusted_terminal_author=current_comment.author if current_comment else None,
+            dispatch_blocked=True, extra_add_labels=extra_add,
+        )
+    if not present_terminal:
+        if dispatch_pending_present:
+            recover = direct_workflow_dispatch and needs_present
+            return StaleClearResult(
+                LabelDecision(
+                    issue_number=issue_number, add_label="", remove_labels=(pending_marker,),
+                    reason=(
+                        "cleared pending dispatch marker after verification succeeded"
+                        if recover
+                        else "cleared obsolete pending dispatch marker"
+                    ),
+                ),
+                "deferred workflow dispatch ready after verification succeeded"
+                if recover
+                else "cleared obsolete pending dispatch marker",
+                dispatch_recovery=recover,
+            )
+        return StaleClearResult(None, "no terminal audit labels present")
+
     if (
         current_comment
         and current_comment.reviewed_sha
@@ -145,6 +555,18 @@ def resolve_stale_clear_decision(
         expected_label = _status_label(config, current_comment.status)
         wrong_terminal_labels = tuple(sorted(present_terminal - {expected_label}))
         if expected_label in label_set and not wrong_terminal_labels:
+            if dispatch_pending_present:
+                return StaleClearResult(
+                    LabelDecision(
+                        issue_number=issue_number, add_label="", remove_labels=(pending_marker,),
+                        reviewed_sha=current_comment.reviewed_sha,
+                        reason="cleared obsolete pending dispatch marker for current terminal label",
+                    ),
+                    "cleared obsolete pending dispatch marker for current terminal label",
+                    trusted_terminal_status=current_comment.status,
+                    trusted_terminal_sha=current_comment.reviewed_sha,
+                    trusted_terminal_author=current_comment.author,
+                )
             return StaleClearResult(
                 None,
                 (
@@ -155,11 +577,16 @@ def resolve_stale_clear_decision(
                 trusted_terminal_sha=current_comment.reviewed_sha,
                 trusted_terminal_author=current_comment.author,
             )
+        remove_mismatch = (
+            (config.needs_label, *wrong_terminal_labels, pending_marker)
+            if dispatch_pending_present
+            else (config.needs_label, *wrong_terminal_labels)
+        )
         return StaleClearResult(
             LabelDecision(
                 issue_number=issue_number,
                 add_label=expected_label,
-                remove_labels=(config.needs_label, *wrong_terminal_labels),
+                remove_labels=remove_mismatch,
                 reviewed_sha=current_comment.reviewed_sha,
                 reason=(
                     f"repaired terminal label mismatch for current head "
@@ -175,10 +602,16 @@ def resolve_stale_clear_decision(
             trusted_terminal_author=current_comment.author,
         )
 
+    defer_marker_removal = direct_workflow_dispatch and dispatch_pending_present
+    stale_remove = (
+        (config.done_label, config.blocked_label, pending_marker)
+        if dispatch_pending_present and not defer_marker_removal
+        else (config.done_label, config.blocked_label)
+    )
     decision = LabelDecision(
         issue_number=issue_number,
         add_label=config.needs_label,
-        remove_labels=(config.done_label, config.blocked_label),
+        remove_labels=stale_remove,
         reviewed_sha=current_comment.reviewed_sha if current_comment else None,
         reason=(
             f"cleared stale terminal labels after head moved to {current_head_sha}"
@@ -191,6 +624,8 @@ def resolve_stale_clear_decision(
         trusted_terminal_status=current_comment.status if current_comment else None,
         trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
         trusted_terminal_author=current_comment.author if current_comment else None,
+        dispatch_recovery=defer_marker_removal,
+        post_dispatch_remove_labels=(pending_marker,) if defer_marker_removal else (),
     )
 
 
@@ -348,6 +783,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     current_head_sha = args.head_sha or event_head_sha or ""
     labels = event_labels
     pull_request: dict[str, Any] = {}
+    exclusion_config, lineage_authorities, policy_error = _load_clear_stale_policy()
+    if policy_error:
+        print(f"warning: {policy_error}; failing closed", file=sys.stderr)
+    commit_messages: tuple[str, ...] = ()
+    commit_inspection_error: Optional[str] = None
+    lineage_history_incomplete = False
     if not args.dry_run:
         if not issue_number:
             print("error: --pr or pull_request event is required", file=sys.stderr)
@@ -362,31 +803,74 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 tokens=tokens,
                 page_cap=args.page_cap,
             )
-        except IssueCommentPaginationLimitExceeded as exc:
+        except (IssueCommentPaginationLimitExceeded, CommentHistoryError) as exc:
             # Conservative for merge-authority lanes: if we cannot inspect enough
-            # comments to prove a terminal label is current, clear and requeue
-            # rather than leaving stale approval authoritative.
-            print(f"warning: {exc}; using conservative stale requeue", file=sys.stderr)
+            # comments to prove a terminal label is current or verify lineage,
+            # clear stale labels conservatively and suppress reviewer dispatch.
+            print(f"warning: {exc}; using conservative stale cleanup without dispatch", file=sys.stderr)
             comments = []
+            lineage_history_incomplete = True
+        lane_labels = {config.done_label, config.blocked_label, config.needs_label, _dispatch_pending_label(config)}
+        if not policy_error and not lineage_history_incomplete and lane_labels.intersection(labels):
+            try:
+                commit_messages = fetch_pr_commit_messages(repo, issue_number, pr_payload=pull_request, tokens=tokens)
+            except (_lib.lineage_core.ContractError, RuntimeError, ValueError, OSError) as exc:
+                commit_inspection_error = str(exc)
+                print(f"warning: {exc}; commit trailer verification failed", file=sys.stderr)
     else:
+        pull_request = dict(event.get("pull_request") or {})
         comments = list((event.get("comments") or []))
+        commit_messages = tuple(item for item in (event.get("commit_messages") or ()) if isinstance(item, str))
 
     if not issue_number or not current_head_sha:
         print("error: PR number and head SHA are required", file=sys.stderr)
         return 1
 
+    pr_author = str(((pull_request.get("user") or {}).get("login")) or "")
+    pr_branch = str(((pull_request.get("head") or {}).get("ref")) or "")
+    pr_body = str(pull_request.get("body") or "")
+
     result = resolve_stale_clear_decision(
-        issue_number=issue_number,
-        current_head_sha=current_head_sha,
-        labels=labels,
-        comments=comments,
-        config=config,
+        issue_number=issue_number, current_head_sha=current_head_sha, labels=labels, comments=comments, config=config,
+        repo=repo, pr_author=pr_author, pr_branch=pr_branch, pr_body=pr_body, commit_messages=commit_messages,
+        author_exclusion_config=exclusion_config, lineage_authorities=lineage_authorities,
+        commit_inspection_error=commit_inspection_error, policy_error=policy_error,
+        lineage_history_incomplete=lineage_history_incomplete,
+        direct_workflow_dispatch=bool(args.dispatch_workflow),
     )
 
     dispatch_requested = False
-    if result.decision is not None and not args.dry_run:
-        apply_label_decision(repo, result.decision, tokens=tokens)
-        if args.dispatch_workflow and result.requeue_added:
+    should_workflow_dispatch = (
+        bool(args.dispatch_workflow)
+        and not args.dry_run
+        and not result.dispatch_blocked
+        and (result.requeue_added or result.dispatch_recovery)
+    )
+    if (
+        should_workflow_dispatch
+        and result.dispatch_recovery
+        and result.decision is not None
+        and not result.decision.add_label
+    ):
+        dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
+        dispatch_inputs = _parse_dispatch_inputs(
+            args.dispatch_input,
+            issue_number=issue_number,
+            head_sha=current_head_sha,
+            lane=config.name,
+        )
+        dispatch_workflow(
+            repo,
+            args.dispatch_workflow,
+            ref=dispatch_ref,
+            inputs=dispatch_inputs,
+            tokens=tokens,
+        )
+        dispatch_requested = True
+        _apply_clear_decision(repo, result.decision, tokens=tokens, extra_add_labels=result.extra_add_labels)
+    elif result.decision is not None and not args.dry_run:
+        _apply_clear_decision(repo, result.decision, tokens=tokens, extra_add_labels=result.extra_add_labels)
+        if should_workflow_dispatch:
             dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
             dispatch_inputs = _parse_dispatch_inputs(
                 args.dispatch_input,
@@ -402,11 +886,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 tokens=tokens,
             )
             dispatch_requested = True
+            for label in result.post_dispatch_remove_labels:
+                github_request_with_fallback(
+                    "DELETE",
+                    f"/repos/{repo}/issues/{issue_number}/labels/{quote(label, safe='')}",
+                    tokens=tokens,
+                    allow_missing=True,
+                )
 
     should_repo_dispatch = (
         bool(args.repository_dispatch_event)
         and not args.dispatch_workflow
         and not args.dry_run
+        and not result.dispatch_blocked
         and _lane_is_pending_needs_audit(
             labels=labels,
             decision=result.decision,
@@ -449,6 +941,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "decision": result.decision.__dict__ if result.decision else None,
         "requeue_added": result.requeue_added,
         "dispatch_requested": dispatch_requested,
+        "author_excluded": result.author_excluded,
+        "author_exclusion_reason": result.author_exclusion_reason,
+        "commit_inspection_error": result.commit_inspection_error,
+        "policy_error": result.policy_error,
+        "lineage_history_incomplete": result.lineage_history_incomplete,
+        "dispatch_recovery": result.dispatch_recovery,
         "trusted_terminal": {
             "status": result.trusted_terminal_status,
             "reviewed_sha": result.trusted_terminal_sha,
@@ -459,14 +957,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.json or args.dry_run:
         print(json.dumps(output, indent=2, sort_keys=True))
     elif result.decision:
+        action_text = f"add {result.decision.add_label}; " if result.decision.add_label else ""
         print(
-            f"applied: add {result.decision.add_label}; remove "
-            f"{', '.join(result.decision.remove_labels)} on {repo}#{issue_number} "
-            f"({result.reason})"
+            f"applied: {action_text}remove {', '.join(result.decision.remove_labels)} "
+            f"on {repo}#{issue_number} ({result.reason})"
         )
     else:
         print(f"skip: {result.reason}")
-    return 0
+    return 1 if (result.commit_inspection_error or result.policy_error) else 0
 
 
 if __name__ == "__main__":

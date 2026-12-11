@@ -2071,11 +2071,15 @@ def _render_stale_workflow_template(
     lane: str,
     local_audit_runner_enabled_var: str = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
     local_review_dispatch: bool = False,
+    authors_env: str = "",
+    author_exclusion_json: str = '{"enabled":false}',
+    decision_authorities: str = "",
 ) -> str:
     """Render the shared stale-label workflow without requiring Jinja at runtime."""
 
     display_name = _display_name(lane)
     enabled_var = local_audit_runner_enabled_var or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
+    resolved_authors_env = authors_env.strip() or _authors_env_for_trailer_lane(lane)
     rendered = (
         text.replace("{% raw %}", "")
         .replace("{% endraw %}", "")
@@ -2087,6 +2091,12 @@ def _render_stale_workflow_template(
         .replace("github.event.inputs.lane || 'devin'", f"github.event.inputs.lane || '{lane}'")
         .replace("code-mower-clear-stale-devin-", f"code-mower-clear-stale-{lane}-")
         .replace("__LOCAL_AUDIT_RUNNER_ENABLED_VAR__", enabled_var)
+        .replace("__AUTHORS_ENV__", resolved_authors_env)
+        .replace(
+            "__AUTHOR_EXCLUSION_JSON__",
+            _yaml_scalar(author_exclusion_json or '{"enabled":false}'),
+        )
+        .replace("__DECISION_AUTHORITIES__", _yaml_scalar(decision_authorities or ""))
     )
     if local_review_dispatch:
         rendered = rendered.replace(
@@ -2389,6 +2399,9 @@ def _materialize_generated_file(
                 or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
             ),
             local_review_dispatch=bool(entry.get("local_review_dispatch")),
+            authors_env=str(entry.get("authors_env") or ""),
+            author_exclusion_json=str(entry.get("author_exclusion_json") or '{"enabled":false}'),
+            decision_authorities=str(entry.get("decision_authorities") or ""),
         )
     elif _workflow_template_needs_render(str(entry.get("source"))):
         text = _render_workflow_template(source.read_text(encoding="utf-8"), entry)
@@ -3500,6 +3513,9 @@ def render_init_plan(
                         lane.get("driver") == "local_cli"
                         and stale_lane in {"claude", "codex"}
                     ),
+                    "authors_env": _authors_env_for_lane(lane_id, lane),
+                    "author_exclusion_json": author_exclusion_json,
+                    "decision_authorities": decision_authorities,
                 }
             )
     for target, copy_from, source_name in OWNER_SURFACE_WORKFLOW_FILES:

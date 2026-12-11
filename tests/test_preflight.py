@@ -806,6 +806,24 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(len(worktrees), 1)
             self.assertIn("UNCOMMITTED DIRTY EDIT", (repo / "app.py").read_text(encoding="utf-8"))
 
+    def test_preflight_prompt_instructs_single_pass_exhaustive_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            diff = preflight.collect_local_diff(repo, "main")
+            prompt = preflight.build_preflight_prompt(diff, lane="claude", repo_root=repo)
+            self.assertIn("ALL distinct blocking and actionable findings in a single pass", prompt)
+            self.assertIn("ranked by severity P0 -> P1 -> P2 -> P3", prompt)
+            self.assertIn(f"up to {audit_publication.MAX_FINDINGS} findings", prompt)
+            self.assertIn("do not stop after reporting the first issue", prompt)
+
+            # Devin-style separated builder trailer also resolves cleanly in preflight.
+            devin_repo = _init_repo(
+                Path(tmp) / "devin-sep",
+                commit_trailer="CODE_MOWER_BUILDER:devin\n\nCo-Authored-By: Devin AI <devin@example.invalid>",
+            )
+            providers, _, source = preflight.resolve_builder_identities(repo_root=devin_repo, env={})
+            self.assertEqual((providers, source), (("devin",), "trailer"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,10 @@ FIRST_EPISODE_KINDS = frozenset({"handoff", "creation"})
 _TRAILER_KEY_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\s*:.*$")
 _TRAILER_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\s*:\s*\S.*$")
 _BUILDER_TRAILER_RE = re.compile(r"^CODE_MOWER_BUILDER\s*:\s*(.*?)\s*$", re.IGNORECASE)
+_STANDARD_GIT_TRAILER_KEYS = frozenset({
+    "co-authored-by", "signed-off-by", "reviewed-by", "acked-by",
+    "tested-by", "change-id", "helped-by", "code_mower_builder",
+})
 _BUILDER_TRAILER_ALIASES: dict[str, str | None] = {
     alias: lane for lane, aliases in (
         ("codex", ("codex", "codex-cli", "codex-audit", "openai", "openai-codex", "gpt", "chatgpt")),
@@ -515,8 +519,31 @@ def _decision(target: Target | None, contributors: Iterable[str], writer: str | 
     return decision
 
 
+def _parse_trailer_paragraph(lines: list[str]) -> tuple[tuple[str, str], ...] | None:
+    unfolded: list[str] = []
+    for line in lines:
+        if line[:1] in {" ", "\t"} and line.strip():
+            if not unfolded:
+                return None
+            unfolded[-1] = f"{unfolded[-1]} {line.strip()}"
+        elif _TRAILER_KEY_LINE_RE.match(line):
+            unfolded.append(line.strip())
+        else:
+            return None
+    entries: list[tuple[str, str]] = []
+    for entry in unfolded:
+        if (match := _BUILDER_TRAILER_RE.match(entry)) is not None:
+            entries.append(("code_mower_builder", match.group(1)))
+        elif _TRAILER_LINE_RE.match(entry):
+            key, value = entry.split(":", 1)
+            entries.append((key.strip().lower(), value.strip()))
+        else:
+            return None
+    return tuple(entries)
+
+
 def extract_commit_builder_trailers(commit_message: str) -> tuple[str, ...]:
-    """Extract `CODE_MOWER_BUILDER:` values strictly from a commit's final trailer paragraph."""
+    """Extract `CODE_MOWER_BUILDER:` values from trailing git trailer paragraph(s)."""
     if not isinstance(commit_message, str):
         raise ContractError("commit message must be text")
     paragraphs, current = [], []
@@ -528,25 +555,16 @@ def extract_commit_builder_trailers(commit_message: str) -> tuple[str, ...]:
             current = []
     if current:
         paragraphs.append(current)
-    if len(paragraphs) < 2:
+    if len(paragraphs) < 2 or (last := _parse_trailer_paragraph(paragraphs[-1])) is None:
         return ()
-    unfolded: list[str] = []
-    for line in paragraphs[-1]:
-        if line[:1] in {" ", "\t"} and line.strip():
-            if not unfolded:
-                return ()
-            unfolded[-1] = f"{unfolded[-1]} {line.strip()}"
-        elif _TRAILER_KEY_LINE_RE.match(line):
-            unfolded.append(line.strip())
-        else:
-            return ()
-    values: list[str] = []
-    for entry in unfolded:
-        if (match := _BUILDER_TRAILER_RE.match(entry)) is not None:
-            values.append(match.group(1))
-        elif not _TRAILER_LINE_RE.match(entry):
-            return ()
-    return tuple(values)
+    matched = [last]
+    if all(key in _STANDARD_GIT_TRAILER_KEYS for key, _ in last):
+        for idx in range(len(paragraphs) - 2, 0, -1):
+            entries = _parse_trailer_paragraph(paragraphs[idx])
+            if entries is None or not all(key in _STANDARD_GIT_TRAILER_KEYS for key, _ in entries):
+                break
+            matched.append(entries)
+    return tuple(v for entries in reversed(matched) for k, v in entries if k == "code_mower_builder")
 
 
 def normalize_builder_trailer_token(raw: object, *, trailer_map: Mapping[str, str] | None = None) -> str | None:
