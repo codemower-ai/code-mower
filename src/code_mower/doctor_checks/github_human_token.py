@@ -181,24 +181,50 @@ def _workflow_requires_dispatch_token(text: str, *, secret_name: str) -> bool:
     return False
 
 
+def _is_gate_automerge_workflow(path: Path, doc: Mapping[str, Any]) -> bool:
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return False
+    for job in jobs.values():
+        if isinstance(job, Mapping) and "code-mower-gate-reusable.yml" in str(job.get("uses") or ""):
+            with_cfg = job.get("with") if isinstance(job.get("with"), Mapping) else {}
+            if with_cfg.get("enable_auto_merge") is not False:
+                return True
+    text = "\n".join(val for _k, val in _iter_strings(doc))
+    is_gate = path.name in {"code-mower-gate.yml", "code-mower-gate.yaml"} or any(
+        marker in text for marker in ("code_mower.gate", "code-mower gate", "code-mower/gate")
+    )
+    mentions_automerge = "CODE_MOWER_GATE_AUTOMERGE_TOKEN" in text or "enablePullRequestAutoMerge" in text
+    return is_gate and mentions_automerge
+
+
 def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
-    """Return true when a local gate workflow mints a write-capable App token for GH_TOKEN auto-merge fallback."""
+    """Return true when every discovered local gate auto-merge workflow has write-capable App GH_TOKEN fallback."""
 
     if repo_root is None:
         return False
     workflows_dir = repo_root / ".github" / "workflows"
     if not workflows_dir.is_dir():
         return False
+    gate_workflows = 0
     for path in sorted(workflows_dir.iterdir()):
         if path.suffix not in {".yml", ".yaml"} or not path.is_file():
             continue
         try:
-            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        try:
+            doc = yaml.safe_load(raw)
+        except yaml.YAMLError:
+            if path.name in {"code-mower-gate.yml", "code-mower-gate.yaml"} or "CODE_MOWER_GATE_AUTOMERGE_TOKEN" in raw:
+                return False
             continue
-        if not isinstance(doc, Mapping) or not isinstance(doc.get("jobs"), Mapping):
+        if not isinstance(doc, Mapping) or not _is_gate_automerge_workflow(path, doc):
             continue
-        for job in doc["jobs"].values():
+        gate_workflows += 1
+        workflow_covered = False
+        for job in (doc.get("jobs") or {}).values():
             if not isinstance(job, Mapping):
                 continue
             write_app_ids: set[str] = set()
@@ -206,10 +232,15 @@ def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
                 if not isinstance(step, Mapping):
                     continue
                 if _step_has_automerge_gh_token_fallback(step, app_step_ids=frozenset(write_app_ids)):
-                    return True
+                    workflow_covered = True
+                    break
                 if (minted_id := _step_app_token_id(step)) and _step_app_token_write_capable(step):
                     write_app_ids.add(minted_id)
-    return False
+            if workflow_covered:
+                break
+        if not workflow_covered:
+            return False
+    return gate_workflows > 0
 
 
 def workflows_requiring_dispatch_token(repo_root: Path | None, *, secret_name: str = DEFAULT_HUMAN_TOKEN_SECRET) -> tuple[str, ...] | None:

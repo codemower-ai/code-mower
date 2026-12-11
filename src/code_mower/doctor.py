@@ -555,7 +555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(
             f"--gate-app-id must be a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)"
         )
-    if args.fix_branch_protection:
+    if args.fix_branch_protection or args.gate_app_id is not None:
         args.github = True
     runner_environ = None
     if args.runner_env_file is not None:

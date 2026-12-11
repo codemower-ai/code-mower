@@ -126,6 +126,19 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 automerge_app = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp))
             self.assertEqual((automerge_app.status, automerge_app.detail["credential_source"], automerge_app.detail["capability_verified"]), ("pass", "github_app_fallback", False))
             self.assertIn("Contents:write", automerge_app.detail["verification_note"])
+            # Unrelated workflow with write-capable App token does NOT satisfy gate automerge when gate workflow lacks it.
+            (wf_dir / "code-mower-gate.yml").write_text(
+                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: read\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
+                encoding="utf-8",
+            )
+            (wf_dir / "unrelated-helper.yml").write_text(
+                "jobs:\n  helper:\n    steps:\n      - id: app-token\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          permission-contents: write\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
+                encoding="utf-8",
+            )
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[(None, {"returncode": 1}), (None, {"returncode": 1})]):
+                automerge_unrelated = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual(automerge_unrelated.status, "fail")
+            (wf_dir / "unrelated-helper.yml").unlink()
             # Reusable gate caller omitting use_github_app_token (defaults to false) is NOT treated as App-enabled.
             (wf_dir / "reusable-caller.yml").write_text(
                 "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n",
@@ -216,6 +229,16 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         ):
             check_github_setup(config={"repositories": [{"slug": "owner/repo", "default_branch": "main"}]}, lanes=[("manual", {"driver": "manual", "merge_authority": False})], http_timeout=1, fix_branch_protection=True)
         self.assertEqual(bp_mock.call_args.kwargs["required_status_context"], "code-mower/gate")
+        # Invalid owner_surface.gate_app_id fails closed and aborts --fix-branch-protection without PATCH.
+        for bad_id in ("not-an-id", 15368, 0, True):
+            with (
+                mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+                mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
+                mock.patch("code_mower.doctor_checks.github.check_branch_protection") as aborted_bp,
+            ):
+                checks = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "owner/repo", "default_branch": "main"}], "owner_surface": {"gate_app_id": bad_id}}, lanes=[], http_timeout=1, fix_branch_protection=True)}
+            aborted_bp.assert_not_called()
+            self.assertEqual((checks["github.branch_protection"].status, checks["github.branch_protection"].detail["fix_aborted"]), ("fail", True))
 
     def test_doctor_cli_branch_protection_flag_validation_and_forwarding(self) -> None:
         for bad_args in (["--dry-run"], ["--gate-app-id", str(GITHUB_ACTIONS_APP_ID)]):
@@ -227,6 +250,9 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             rc = doctor.main(["--packaged-starter", "--repo", "owner/repo", "--fix-branch-protection", "--dry-run", "--gate-app-id", "2990123", "--json"])
         self.assertEqual(rc, 0)
         self.assertEqual({k: run_mock.call_args.kwargs[k] for k in ("github", "fix_branch_protection", "fix_branch_protection_dry_run", "gate_app_id")}, {"github": True, "fix_branch_protection": True, "fix_branch_protection_dry_run": True, "gate_app_id": 2990123})
+        with mock.patch("code_mower.doctor.run_doctor", return_value=fake_report) as run_mock:
+            rc2 = doctor.main(["--packaged-starter", "--repo", "owner/repo", "--gate-app-id", "6160505", "--json"])
+        self.assertEqual((rc2, run_mock.call_args.kwargs["github"], run_mock.call_args.kwargs["gate_app_id"]), (0, True, 6160505))
 
 
 if __name__ == "__main__":

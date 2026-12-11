@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any, Mapping, Sequence
@@ -110,21 +111,40 @@ def _resolve_repo_checkout(
     return None
 
 
-def _configured_gate_app_id(
+def _resolve_gate_app_id(
     config: Mapping[str, Any],
     explicit_gate_app_id: int | None,
-) -> int | None:
+) -> tuple[int | None, str | None]:
     if explicit_gate_app_id is not None:
-        return explicit_gate_app_id
+        if (
+            isinstance(explicit_gate_app_id, bool)
+            or not isinstance(explicit_gate_app_id, int)
+            or explicit_gate_app_id <= 0
+            or explicit_gate_app_id == GITHUB_ACTIONS_APP_ID
+        ):
+            return (
+                None,
+                f"invalid gate_app_id {explicit_gate_app_id!r}; must be a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)",
+            )
+        return explicit_gate_app_id, None
     surface = config.get("owner_surface")
     if isinstance(surface, Mapping) and surface.get("gate_app_id") is not None:
-        try:
-            parsed = int(surface["gate_app_id"])
-        except (TypeError, ValueError):
-            return None
-        if parsed > 0 and parsed != GITHUB_ACTIONS_APP_ID:
-            return parsed
-    return None
+        raw = surface["gate_app_id"]
+        if isinstance(raw, bool):
+            return None, f"invalid owner_surface.gate_app_id {raw!r}; must be a positive GitHub App ID integer"
+        if isinstance(raw, int):
+            parsed = raw
+        elif isinstance(raw, str) and re.fullmatch(r"[+-]?\d+", raw.strip()):
+            parsed = int(raw.strip())
+        else:
+            return None, f"invalid owner_surface.gate_app_id {raw!r}; must be a positive GitHub App ID integer"
+        if parsed <= 0 or parsed == GITHUB_ACTIONS_APP_ID:
+            return (
+                None,
+                f"invalid owner_surface.gate_app_id {parsed}; must be a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)",
+            )
+        return parsed, None
+    return None, None
 
 
 def check_github_setup(
@@ -233,9 +253,43 @@ def check_github_setup(
             fallback_checkout_root=fallback_checkout_root,
             fallback_checkout_slug=resolved_fallback_slug,
         )
-        effective_gate_app_id = _configured_gate_app_id(config, gate_app_id)
+        effective_gate_app_id, gate_app_id_error = _resolve_gate_app_id(config, gate_app_id)
         app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
         github_app_configured = bool(app_secrets.get("app_id_present")) or effective_gate_app_id is not None
+        branch_protection_check = (
+            DoctorCheck(
+                name="github.branch_protection",
+                status="fail",
+                message=f"{slug}@{metadata.default_branch} aborted branch protection check: {gate_app_id_error}",
+                detail={
+                    "repo": slug,
+                    "default_branch": metadata.default_branch,
+                    "invalid_gate_app_id": True,
+                    "fix_aborted": bool(fix_branch_protection),
+                },
+                remediation=(
+                    f"Set `owner_surface.gate_app_id` to a positive GitHub App ID other than "
+                    f"{GITHUB_ACTIONS_APP_ID}, or remove it to allow Any source."
+                ),
+            )
+            if gate_app_id_error is not None
+            else check_branch_protection(
+                gh_path=gh_path,
+                slug=slug,
+                default_branch=metadata.default_branch,
+                http_timeout=http_timeout,
+                required_status_context=(
+                    "code-mower/gate"
+                    if (has_merge_authority or fix_branch_protection or effective_gate_app_id is not None)
+                    else None
+                ),
+                adoption=adoption,
+                github_app_configured=github_app_configured,
+                gate_app_id=effective_gate_app_id,
+                fix_branch_protection=fix_branch_protection,
+                dry_run=fix_branch_protection_dry_run,
+            )
+        )
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),
@@ -266,22 +320,7 @@ def check_github_setup(
                     http_timeout=http_timeout,
                     sample_limit=actions_cost_sample,
                 ),
-                check_branch_protection(
-                    gh_path=gh_path,
-                    slug=slug,
-                    default_branch=metadata.default_branch,
-                    http_timeout=http_timeout,
-                    required_status_context=(
-                        "code-mower/gate"
-                        if (has_merge_authority or fix_branch_protection or effective_gate_app_id is not None)
-                        else None
-                    ),
-                    adoption=adoption,
-                    github_app_configured=github_app_configured,
-                    gate_app_id=effective_gate_app_id,
-                    fix_branch_protection=fix_branch_protection,
-                    dry_run=fix_branch_protection_dry_run,
-                ),
+                branch_protection_check,
                 check_recent_pr_diff_median(
                     gh_path=gh_path,
                     slug=slug,
