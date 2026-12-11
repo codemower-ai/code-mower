@@ -228,6 +228,8 @@ documents:
   status: supporting
 - path: docs/supervisor-contract.md
   status: supporting
+- path: docs/thin-onboarding.md
+  status: supporting
 - path: docs/tracker-data-contract.md
   status: supporting
 - path: docs/troubleshooting.md

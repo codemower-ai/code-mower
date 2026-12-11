@@ -16,6 +16,7 @@ AGENT_RULES_PATH = ".code-mower/AGENT_RULES.md"
 AGENT_RULES_POINTER = "See .code-mower/AGENT_RULES.md for Code Mower provenance, preflight, and PR conventions."
 REUSABLE_GATE_WORKFLOW = "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml"
 GATE_WORKFLOW_RELPATH = ".github/workflows/code-mower-gate.yml"
+THIN_WORKFLOW_RELPATH = ".github/workflows/code-mower.yml"
 MIN_PR_LINES, MAX_PR_LINES, DEFAULT_MAX_PR_LINES = 100, 5000, 600
 DEFAULT_LANE_PROFILE = "recommended"
 DEFAULT_AUTHOR_ENV_VARS: tuple[str, ...] = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS")
@@ -923,13 +924,17 @@ def detect_thin_gate_caller_in_repo(repo_root: str | Path | None) -> dict[str, A
     """Detect an existing thin reusable gate caller workflow in `repo_root`, ignoring unreadable files."""
     if repo_root is None:
         return None
-    gate_path = Path(repo_root) / GATE_WORKFLOW_RELPATH
-    try:
-        if gate_path.is_symlink() or not gate_path.is_file():
-            return None
-        return detect_thin_gate_caller(gate_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError):
-        return None
+    for rel_path in (GATE_WORKFLOW_RELPATH, THIN_WORKFLOW_RELPATH):
+        gate_path = Path(repo_root) / rel_path
+        try:
+            if gate_path.is_symlink() or not gate_path.is_file():
+                continue
+            detected = detect_thin_gate_caller(gate_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        if detected is not None:
+            return detected
+    return None
 
 
 def _is_disabled_gha_if(raw_if: Any) -> bool:

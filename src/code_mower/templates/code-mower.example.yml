@@ -627,6 +627,12 @@ profiles:
       - codex
       - claude_audit
 
+  thin:
+    description: Minimal 1-file reusable workflow + Hosted Cloud Gate onboarding profile with Codex and Claude peer reviewers.
+    lanes:
+      - codex
+      - claude_audit
+
   public_oss:
     description: Public repository starter with Codex and Claude local peer reviewers.
     lanes:
