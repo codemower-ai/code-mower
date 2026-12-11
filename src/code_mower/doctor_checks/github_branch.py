@@ -104,6 +104,7 @@ def check_branch_protection(
             ),
         )
     gate_app_id = validated_gate_app_id
+    github_app_configured = bool(github_app_configured or gate_app_id is not None)
     if (fix_branch_protection or gate_app_id is not None) and not (required_status_context or "").strip():
         required_status_context = DEFAULT_GATE_STATUS_CONTEXT
     encoded_branch = urllib.parse.quote(default_branch, safe="")

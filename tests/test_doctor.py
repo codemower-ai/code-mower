@@ -110,9 +110,9 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(default_ctx_payload, {})),
             mock.patch("code_mower.doctor_checks.github_branch._github_api_patch_json", return_value=({"strict": True, "checks": [{"context": "code-mower/gate", "app_id": None}]}, {})) as default_patch_mock,
         ):
-            app_only = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context=None, gate_app_id=99999)
+            app_only = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context=None, adoption=True, gate_app_id=99999)
             fix_only = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context=None, fix_branch_protection=True)
-        self.assertEqual((app_only.status, app_only.detail["required_status_context"]), ("fail", "code-mower/gate"))
+        self.assertEqual((app_only.status, app_only.detail["required_status_context"], app_only.detail["github_app_configured"], app_only.detail["github_app_deadlock"]), ("fail", "code-mower/gate", True, True))
         default_patch_mock.assert_called_once()
         self.assertEqual((fix_only.status, fix_only.detail["fixed"], fix_only.detail["required_status_context"]), ("pass", True, "code-mower/gate"))
         with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"strict": True, "contexts": ["ci"]}}, {})):
