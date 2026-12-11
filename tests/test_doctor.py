@@ -126,8 +126,8 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual((non_actions_preview.status, non_actions_preview.detail["owner_action"]), ("warn", True))
         concise_out = render_doctor_summary(doctor.DoctorReport(config_path="code-mower.yml", provider_templates_path="providers.yml", profile="recommended", checks=(non_actions_preview,)))
         self.assertIn('"app_id": 6160505', concise_out)
-        # Share-safe CLI and JSON rendering preserve exact PATCH endpoint and multi-slash contexts like ci/linux/test while still redacting explicit local paths.
-        multi_slash = {"required_status_checks": {"strict": True, "checks": [{"context": "ci/linux/test", "app_id": 15368}, {"context": "leak /home/runner/work/secret file:///tmp/x", "app_id": 15368}, {"context": "code-mower/gate", "app_id": 15368}]}}
+        # Share-safe CLI and JSON rendering preserve exact PATCH endpoint and multi-slash contexts like ci/linux/test while still redacting explicit and hidden-dir local paths.
+        multi_slash = {"required_status_checks": {"strict": True, "checks": [{"context": "ci/linux/test", "app_id": 15368}, {"context": "leak /home/runner/work/secret file:///tmp/x .venv/bin/python", "app_id": 15368}, {"context": "code-mower/gate", "app_id": 15368}]}}
         with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(multi_slash, {})):
             dry_multi = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, fix_branch_protection=True, dry_run=True)
         dry_report = doctor.DoctorReport(config_path="/private/checkout/code-mower.yml", provider_templates_path="/private/providers.yml", profile="recommended", checks=(dry_multi,))
@@ -139,11 +139,13 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual(safe_payload["checks"][0]["detail"]["planned_patch"]["checks"][0]["context"], "ci/linux/test")
         self.assertNotIn("/home/runner/work/secret", str(safe_payload))
         self.assertNotIn("file:///tmp/x", str(safe_payload))
+        self.assertNotIn(".venv/bin/python", str(safe_payload))
         for rendered in (render_doctor_summary(safe_report), render_doctor_text(safe_report)):
             self.assertIn(endpoint, rendered)
             self.assertIn('"context": "ci/linux/test"', rendered)
             self.assertNotIn("/home/runner/work/secret", rendered)
             self.assertNotIn("file:///tmp/x", rendered)
+            self.assertNotIn(".venv/bin/python", rendered)
             self.assertNotIn("[local path hidden] to rebind", rendered)
         buf = io.StringIO()
         with mock.patch("code_mower.doctor.run_doctor", return_value=dry_report), redirect_stdout(buf):
@@ -223,6 +225,11 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual((user_fail.status, user_fail.detail["conflicting_variables"]), ("fail", ["CODEX_BOT_AUTHORS"]))
         self.assertIn("local-audit-publication.yml", str(user_fail.remediation))
         self.assertNotIn("Alice", str(user_fail.as_dict()))
+        disabled_warn = check_trusted_bot_authors_human_owner(
+            gh_path="/usr/bin/gh", slug="alice/repo", repo_payload={"owner": {"login": "alice", "type": "User"}},
+            config={"merge_authority_excludes_author": False}, http_timeout=1, variable_values={"CODEX_BOT_AUTHORS": "Alice, github-actions[bot]", "CLAUDE_AUDIT_BOT_AUTHORS": "github-actions[bot]"},
+        )
+        self.assertEqual((disabled_warn.status, disabled_warn.detail["owner_action"], disabled_warn.detail["author_exclusion_enabled"]), ("warn", False, False))
         org_fail = check_trusted_bot_authors_human_owner(
             gh_path="/usr/bin/gh", slug="acme-org/repo", repo_payload={"owner": {"login": "acme-org", "type": "Organization"}},
             config={"owner_surface": {"owner_login": "bob"}}, http_timeout=1, variable_values={"CLAUDE_AUDIT_BOT_AUTHORS": "Bob", "CODEX_BOT_AUTHORS": "github-actions[bot]"},

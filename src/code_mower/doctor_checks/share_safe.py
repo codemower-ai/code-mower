@@ -25,6 +25,7 @@ _WINDOWS_PATH = re.compile(
 )
 _POSIX_PATH = re.compile(r"(?<![\w:/])(?:~[\w.-]*[\\/]|/)[^\s'\"]+")
 _DOT_RELATIVE_PATH = re.compile(r"(?<![\w.:/\\])\.\.?[\\/][^\s'\"]+")
+_HIDDEN_DIR_RELATIVE_PATH = re.compile(r"(?<![\w.:/\\])\.[^\s'\"/\\]+[\\/][^\s'\"]+")
 _RELATIVE_PATH = re.compile(
     r"(?<![\w.:/\\])(?:"
     r"\.\.?[\\/][^\s'\"]+|"
@@ -99,6 +100,7 @@ _EXPLICIT_LOCAL_PATH_PATTERNS = (
     _WINDOWS_PATH,
     _POSIX_PATH,
     _DOT_RELATIVE_PATH,
+    _HIDDEN_DIR_RELATIVE_PATH,
 )
 _ALL_LOCAL_PATH_PATTERNS = (
     _QUOTED_LOCAL_PATH,

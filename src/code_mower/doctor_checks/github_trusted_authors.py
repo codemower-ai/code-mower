@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import json
 from typing import Any, Mapping
 
 from .common import DoctorCheck, STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
@@ -42,6 +43,22 @@ def find_human_owner_in_bot_authors(variable_values: Mapping[str, str], human_ow
         name for name in BOT_AUTHOR_VARIABLES
         if owners and ({entry.lower() for entry in parse_author_list(str(variable_values.get(name) or ""))} & owners)
     )
+
+
+def _author_exclusion_disabled(
+    config: Mapping[str, Any] | None,
+    variable_values: Mapping[str, str] | None = None,
+) -> bool:
+    if isinstance(variable_values, Mapping) and "CODE_MOWER_AUTHOR_EXCLUSION_JSON" in variable_values:
+        raw_json = str(variable_values["CODE_MOWER_AUTHOR_EXCLUSION_JSON"] or "").strip()
+        if raw_json:
+            try:
+                parsed = json.loads(raw_json)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, Mapping) and isinstance(parsed.get("enabled"), bool):
+                return parsed["enabled"] is False
+    return isinstance(config, Mapping) and config.get("merge_authority_excludes_author") is False
 
 
 def _probe_org_inherited_variables(
@@ -127,11 +144,27 @@ def check_trusted_bot_authors_human_owner(
     conflicts = find_human_owner_in_bot_authors(values, owners) if checked else []
     if conflicts:
         joined = ", ".join(conflicts)
+        if _author_exclusion_disabled(config, variable_values):
+            return DoctorCheck(
+                name="github.trusted_authors.human_owner",
+                status=STATUS_WARN,
+                message=f"{slug} lists a human repository owner login in {joined} (author exclusion is currently disabled via merge_authority_excludes_author: false)",
+                detail={
+                    "repo": slug,
+                    "checked_variables": checked,
+                    "conflicting_variables": conflicts,
+                    "human_owner_in_bot_authors": True,
+                    "author_exclusion_enabled": False,
+                    "owner_action": False,
+                    "value_hidden": True,
+                },
+                remediation=f"Author exclusion is currently disabled so human-opened PRs are not blocked as self-audits right now, but removing the human owner login from {joined} and using `github-actions[bot]` or dedicated bot accounts via `local-audit-publication.yml` is still recommended.",
+            )
         return DoctorCheck(
             name="github.trusted_authors.human_owner",
             status=STATUS_FAIL,
             message=f"{slug} lists a human repository owner login in {joined}; v1.8+ author exclusion will treat human-opened PRs as self-audits",
-            detail={"repo": slug, "checked_variables": checked, "conflicting_variables": conflicts, "human_owner_in_bot_authors": True, "value_hidden": True},
+            detail={"repo": slug, "checked_variables": checked, "conflicting_variables": conflicts, "human_owner_in_bot_authors": True, "author_exclusion_enabled": True, "value_hidden": True},
             remediation=f"Remove the human owner login from {joined}: v1.8+ author exclusion treats every PR opened by that human as a self-audit and silently skips applying terminal audit labels. Use `github-actions[bot]` or dedicated bot accounts via `local-audit-publication.yml`.",
         )
     if unreadable:
