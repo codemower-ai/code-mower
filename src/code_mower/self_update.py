@@ -286,8 +286,12 @@ def build_update_command(
                 custom = [k for k, v in tool.items() if (k not in _UV_ALLOWED_KEYS and v) or (k == "options" and v not in (None, {}))]
                 if custom:
                     raise SelfUpdateError(f"cannot self-update: uv-receipt.toml contains custom tool settings ({', '.join(sorted(custom))}); upgrade manually with `uv tool install --reinstall --refresh-package {PACKAGE_NAME} {spec} ...`")
-            elif tool.get("injected_packages"):
-                raise SelfUpdateError("cannot self-update: pipx environment has injected packages that `pipx install --force` would drop; upgrade manually with pipx")
+            else:
+                main_pkg = tool.get("main_package") if isinstance(tool.get("main_package"), dict) else {}
+                if tool.get("injected_packages"):
+                    raise SelfUpdateError("cannot self-update: pipx environment has injected packages that `pipx install --force` would drop; upgrade manually with pipx")
+                if main_pkg.get("pip_args") or main_pkg.get("include_dependencies") or tool.get("venv_args"):
+                    raise SelfUpdateError("cannot self-update: pipx environment has custom install settings (--pip-args / --include-deps / --venv-args) that `pipx install --force` would drop; upgrade manually with pipx")
         if info.method == "uv":
             return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
         suffix = _detect_pipx_suffix(info)

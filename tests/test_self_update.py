@@ -137,8 +137,9 @@ class SelfUpdateTests(unittest.TestCase):
             for bad_receipt in ('[tool]\nrequirements = [{ name = "code-mower" }, { name = "rich" }]\n', '[tool]\nrequirements = [{ name = "code-mower" }]\nconstraints = ["pyyaml<7"]\n', '[tool]\nrequirements = [{ name = "code-mower" }]\n[tool.options]\nindex-url = "https://example.invalid/simple"\n', '[tool]\nrequirements = [{ name = "code-mower" }]\nentrypoints = []\n'):
                 (env_roots[0] / "uv-receipt.toml").write_text(bad_receipt, encoding="utf-8")
                 self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}")
-            (pipx_alt / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower"}, "injected_packages": {"rich": {}}}), encoding="utf-8")
-            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)})
+            for bad_pipx in ({"main_package": {"package": "code-mower"}, "injected_packages": {"rich": {}}}, {"main_package": {"package": "code-mower", "pip_args": ["--no-cache-dir"]}}, {"main_package": {"package": "code-mower", "include_dependencies": True}}):
+                (pipx_alt / "pipx_metadata.json").write_text(json.dumps(bad_pipx), encoding="utf-8")
+                self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)})
             no_run_custom.assert_not_called()
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(root / "missing/code-mower/bin/python"), "uv"), opener=latest_opener, which=lambda n: f"/usr/bin/{n}")
         with mock.patch.object(self_update.site, "getusersitepackages", return_value=str(Path(self_update.__file__).parent)):
