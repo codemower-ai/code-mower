@@ -97,15 +97,21 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertNotIn("shell", run_mock.call_args.kwargs)
         self.assertEqual(json.loads(run_mock.call_args.kwargs["input"])["checks"][0]["app_id"], -1)
 
-    def test_github_app_secrets_suppress_owner_action_nag_without_false_pass(self) -> None:
+    def test_github_app_secrets_preserve_required_token_checks_and_suppress_unrequired_nag(self) -> None:
         with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[({"name": "CODE_MOWER_APP_ID"}, {}), ({"name": "CODE_MOWER_APP_PRIVATE_KEY"}, {})]):
             self.assertEqual(probe_github_app_secrets(gh_path="/usr/bin/gh", slug="owner/repo", http_timeout=1), {"app_id_present": True, "private_key_present": True, "configured": True})
-        lanes = [("codex", {"type": "audit", "driver": "local_cli", "trigger_policy": "label", "token_env": ["DISPATCH_TOKEN"]})]
+        req_lanes = [("codex", {"type": "audit", "driver": "local_cli", "trigger_policy": "label", "token_env": ["DISPATCH_TOKEN"]})]
         cfg = {"owner_surface": {"dispatch_token_env": "DISPATCH_TOKEN"}}
         with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
-            check = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True)
-        self.assertEqual((check.status, check.detail["owner_action"], check.detail["auth_mode"]), ("warn", False, "github_app_detected"))
-        self.assertIn("dispatch-lanes.yml", check.message)
+            strict_req = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=req_lanes, http_timeout=1, adoption=False, github_app_secrets_present=True)
+            adopt_req = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=req_lanes, http_timeout=1, adoption=True, github_app_secrets_present=True)
+        self.assertEqual((strict_req.status, strict_req.detail["owner_action"], strict_req.detail["github_app_configured"]), ("fail", False, True))
+        self.assertEqual((adopt_req.status, adopt_req.detail["owner_action"], adopt_req.detail["github_app_configured"]), ("warn", True, True))
+        self.assertIn("still required", strict_req.message)
+        adopt_unreq = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=[], http_timeout=1, adoption=True, github_app_secrets_present=True)
+        strict_unreq = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=[], http_timeout=1, adoption=False, github_app_secrets_present=True)
+        self.assertEqual((adopt_unreq.status, adopt_unreq.detail["owner_action"], adopt_unreq.detail["auth_mode"], adopt_unreq.detail["github_app_configured"]), ("warn", False, "github_app_detected", True))
+        self.assertEqual((strict_unreq.status, strict_unreq.detail["github_app_configured"]), ("skip", True))
 
     def test_commit_statuses_read_probe_distinguishes_token_scope_403_from_other_403s(self) -> None:
         with mock.patch("code_mower.doctor_checks.github_repo._github_api_json", return_value=({"state": "success", "total_count": 2}, {})):
@@ -172,9 +178,9 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             mock.patch("code_mower.doctor_checks.github_trusted_authors._github_api_json", side_effect=[({"value": "alice"}, {}), ({"value": "github-actions[bot]"}, {}), (None, {"http_status": 404})]),
         ):
             checks = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "alice/repo", "default_branch": "main"}]}, lanes=[("codex", {"type": "audit", "driver": "local_cli", "trigger_policy": "label", "merge_authority": True})], http_timeout=1, adoption=True)}
-        # App secrets without explicit gate_app_id warn with promotion_todo + fix hint; human token avoids OWNER-ACTION nag.
+        # App secrets without explicit gate_app_id warn with promotion_todo + fix hint; required token check preserves owner_action.
         self.assertEqual((checks["github.branch_protection"].status, checks["github.branch_protection"].detail["promotion_todo"]), ("warn", True))
-        self.assertEqual((checks["github.human_automation_token"].status, checks["github.human_automation_token"].detail["owner_action"]), ("warn", False))
+        self.assertEqual((checks["github.human_automation_token"].status, checks["github.human_automation_token"].detail["owner_action"], checks["github.human_automation_token"].detail["github_app_configured"]), ("warn", True, True))
         self.assertTrue(checks["github.repo.commit_statuses"].detail["owner_action"])
         self.assertEqual(checks["github.trusted_authors.human_owner"].status, "fail")
         # Explicit gate_app_id elevates app_id=15368 to hard FAIL; invalid gate_app_id or missing metadata aborts repair.
