@@ -259,8 +259,12 @@ def _workflow_dispatch_token_status(text: str, *, secret_name: str) -> str:
             continue
         if any(secret_re.search(val) for _k, val in _iter_strings({k: v for k, v in job.items() if k != "steps"})):
             return "required"
+        steps = job.get("steps")
+        if steps is not None and not isinstance(steps, list):
+            uninspectable = True
+            continue
         app_ids: set[str] = set()
-        for step in job.get("steps") or []:
+        for step in steps or []:
             if not isinstance(step, Mapping):
                 continue
             frozen_ids = frozenset(app_ids)
@@ -294,9 +298,12 @@ def _job_performs_automerge(job: Mapping[str, Any]) -> bool:
 def _job_has_write_app_automerge_fallback(job: Mapping[str, Any]) -> bool:
     if "code-mower-gate-reusable.yml" in str(job.get("uses") or ""):
         return False
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        return False
     write_app_ids: set[str] = set()
     automerge_steps = 0
-    for step in job.get("steps") or []:
+    for step in steps:
         if not isinstance(step, Mapping):
             continue
         step_entries = _iter_strings(step)

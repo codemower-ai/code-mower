@@ -15,6 +15,7 @@ from .adoption import detect_repo_slug
 from .common import (
     ACTIONS_COST_SAMPLE_DEFAULT,
     DoctorCheck,
+    STATUS_FAIL,
     STATUS_PASS,
     STATUS_WARN,
 )
@@ -168,18 +169,19 @@ def check_github_setup(
     checks: list[DoctorCheck] = []
     gh_path = shutil.which("gh")
     if not gh_path:
-        return [
+        missing_cli = [
             DoctorCheck(
                 name="github.cli",
-                status=STATUS_WARN,
+                status=STATUS_FAIL if fix_branch_protection else STATUS_WARN,
                 message="GitHub setup checks require the gh CLI",
-                detail={"gh_path": ""},
+                detail={"gh_path": "", **({"fix_aborted": True} if fix_branch_protection else {})},
                 remediation=(
                     "Install GitHub CLI, run `gh auth login`, then rerun "
                     "`code-mower doctor --github`."
                 ),
             )
         ]
+        return missing_cli
 
     checks.append(
         DoctorCheck(
@@ -199,8 +201,9 @@ def check_github_setup(
         checks.append(
             DoctorCheck(
                 name="github.repositories",
-                status=STATUS_WARN,
+                status=STATUS_FAIL if fix_branch_protection else STATUS_WARN,
                 message="config declares no repositories for GitHub setup checks",
+                detail={"fix_aborted": True} if fix_branch_protection else None,
                 remediation=(
                     "Add repositories[].slug entries to code-mower.yml before "
                     "running GitHub-backed audits."
@@ -238,6 +241,16 @@ def check_github_setup(
         checks.append(metadata_check)
         if metadata is None:
             unknown_visibility_repos.append(slug)
+            if fix_branch_protection:
+                checks.append(
+                    DoctorCheck(
+                        name="github.branch_protection",
+                        status=STATUS_FAIL,
+                        message=f"{slug} aborted branch protection repair: repository metadata unavailable",
+                        detail={"repo": slug, "fix_aborted": True},
+                        remediation="Verify `gh auth` can read repository metadata, then rerun with `--fix-branch-protection`.",
+                    )
+                )
             continue
 
         if metadata.is_private:

@@ -220,6 +220,12 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 dyn = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
             self.assertEqual((dyn.status, dyn.detail["workflows_inspected"]), ("warn", False))
             (wf_dir / "dynamic-secret.yml").unlink()
+            # Non-list `steps: true` fails closed without raising TypeError.
+            (wf_dir / "bad-steps.yml").write_text("on: push\njobs:\n  d:\n    steps: true\n", encoding="utf-8")
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
+                bad_steps = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual((bad_steps.status, bad_steps.detail["workflows_inspected"]), ("warn", False))
+            (wf_dir / "bad-steps.yml").unlink()
             # Non-UTF-8 workflow file fails closed without raising.
             (wf_dir / "bad-utf8.yml").write_bytes(b"\xff\xfe\x00\x00")
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
@@ -319,6 +325,14 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         ):
             check_github_setup(config={"repositories": [{"slug": "owner/repo", "default_branch": "main"}]}, lanes=[("manual", {"driver": "manual", "merge_authority": False})], http_timeout=1, fix_branch_protection=True)
         self.assertEqual(bp_mock.call_args.kwargs["required_status_context"], "code-mower/gate")
+        # Missing repo metadata during --fix-branch-protection emits STATUS_FAIL with fix_aborted=True.
+        warn_meta = doctor.DoctorCheck(name="github.repo.metadata", status="warn", message="unreadable")
+        with (
+            mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch("code_mower.doctor_checks.github.check_repo_metadata", return_value=(warn_meta, None)),
+        ):
+            missing_meta_checks = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "owner/repo", "default_branch": "main"}]}, lanes=[], http_timeout=1, fix_branch_protection=True)}
+        self.assertEqual((missing_meta_checks["github.branch_protection"].status, missing_meta_checks["github.branch_protection"].detail["fix_aborted"]), ("fail", True))
         # CODE_MOWER_APP_ID without CODE_MOWER_APP_PRIVATE_KEY does NOT diagnose a confirmed App deadlock.
         with (
             mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
