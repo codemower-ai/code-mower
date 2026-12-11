@@ -380,8 +380,27 @@ def resolve_stale_clear_decision(
             if policy_error
             else f"unable to verify commit trailers for author exclusion: {commit_inspection_error}"
         )
+        head_is_current = bool(
+            current_comment
+            and current_comment.reviewed_sha
+            and sha_matches_reviewed_head(current_comment.reviewed_sha, current_head_sha)
+        )
+        if not present_terminal or head_is_current:
+            return StaleClearResult(
+                None, reason,
+                trusted_terminal_status=current_comment.status if current_comment else None,
+                trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
+                trusted_terminal_author=current_comment.author if current_comment else None,
+                dispatch_blocked=True, commit_inspection_error=commit_inspection_error, policy_error=policy_error,
+            )
+        decision = LabelDecision(
+            issue_number=issue_number, add_label=config.needs_label,
+            remove_labels=(config.done_label, config.blocked_label),
+            reviewed_sha=current_comment.reviewed_sha if current_comment else None,
+            reason=f"cleared stale terminal labels after head moved to {current_head_sha} ({reason})",
+        )
         return StaleClearResult(
-            None, reason,
+            decision, reason, requeue_added=config.needs_label not in label_set,
             trusted_terminal_status=current_comment.status if current_comment else None,
             trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
             trusted_terminal_author=current_comment.author if current_comment else None,
@@ -512,6 +531,33 @@ def _parse_dispatch_inputs(
             lane=lane,
         )
     return inputs
+
+
+def workflow_has_runs_for_head(
+    repo: str,
+    workflow: str,
+    *,
+    head_sha: str,
+    tokens: Sequence[GitHubToken],
+) -> bool:
+    """Return True when any workflow run already exists for head_sha (fail closed on error)."""
+    try:
+        payload = github_request_with_fallback(
+            "GET",
+            f"/repos/{repo}/actions/workflows/{quote(workflow, safe='')}/runs"
+            f"?head_sha={quote(head_sha, safe='')}&per_page=1",
+            tokens=tokens,
+        )
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(
+            f"warning: unable to inspect runs for {workflow}@{head_sha}: {exc}; skipping deferred dispatch",
+            file=sys.stderr,
+        )
+        return True
+    if not isinstance(payload, Mapping):
+        return True
+    total_count = payload.get("total_count")
+    return not (type(total_count) is int and total_count == 0)
 
 
 def dispatch_workflow(
@@ -677,22 +723,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dispatch_requested = False
     if result.decision is not None and not args.dry_run:
         _apply_clear_decision(repo, result.decision, tokens=tokens)
-        if args.dispatch_workflow and result.requeue_added and not result.dispatch_blocked:
-            dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
-            dispatch_inputs = _parse_dispatch_inputs(
-                args.dispatch_input,
-                issue_number=issue_number,
-                head_sha=current_head_sha,
-                lane=config.name,
+    should_workflow_dispatch = (
+        bool(args.dispatch_workflow)
+        and not args.dry_run
+        and not result.dispatch_blocked
+        and (
+            result.requeue_added
+            or (
+                _lane_is_pending_needs_audit(
+                    labels=labels,
+                    decision=result.decision,
+                    config=config,
+                )
+                and not workflow_has_runs_for_head(
+                    repo,
+                    args.dispatch_workflow,
+                    head_sha=current_head_sha,
+                    tokens=tokens,
+                )
             )
-            dispatch_workflow(
-                repo,
-                args.dispatch_workflow,
-                ref=dispatch_ref,
-                inputs=dispatch_inputs,
-                tokens=tokens,
-            )
-            dispatch_requested = True
+        )
+    )
+    if should_workflow_dispatch:
+        dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
+        dispatch_inputs = _parse_dispatch_inputs(
+            args.dispatch_input,
+            issue_number=issue_number,
+            head_sha=current_head_sha,
+            lane=config.name,
+        )
+        dispatch_workflow(
+            repo,
+            args.dispatch_workflow,
+            ref=dispatch_ref,
+            inputs=dispatch_inputs,
+            tokens=tokens,
+        )
+        dispatch_requested = True
 
     should_repo_dispatch = (
         bool(args.repository_dispatch_event)

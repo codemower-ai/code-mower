@@ -613,19 +613,21 @@ class ClearStaleTests(unittest.TestCase):
                     ("DELETE", "/repos/owner/repo/issues/42/labels/needs-codex-audit"),
                 ])
 
-        # Transient commit inspection errors preserve existing labels untouched, suppress dispatch, and exit non-zero.
+        # Transient commit inspection errors preserve provably-current terminal labels, clear stale terminal labels
+        # on moved heads (requeuing needs-* without dispatching), preserve pending needs-*, and exit non-zero.
         applied: list[str] = []
-        for case_name, initial_labels, exc_obj in (
-            ("terminal_preserved_on_error", ["codex-audit-done"], RuntimeError("transient 503")),
-            ("terminal_network_oserror", ["codex-audit-done"], OSError("timed out")),
-            ("pending_needs_preserved", ["needs-codex-audit"], RuntimeError("transient 503")),
+        for case_name, initial_labels, case_comments, exc_obj, expect_applied in (
+            ("current_head_preserved_on_error", ["codex-audit-done"], comments, RuntimeError("transient 503"), []),
+            ("current_head_network_oserror", ["codex-audit-done"], comments, OSError("timed out"), []),
+            ("moved_head_clears_stale_on_error", ["codex-audit-done"], [], OSError("timed out"), ["needs-codex-audit"]),
+            ("pending_needs_preserved", ["needs-codex-audit"], comments, RuntimeError("transient 503"), []),
         ):
             with self.subTest(case=case_name):
                 applied.clear()
                 with mock.patch.dict(os.environ, env, clear=False), \
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=initial_labels), \
-                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=comments), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=case_comments), \
                         mock.patch.object(clear_stale, "fetch_pr_commit_messages", side_effect=exc_obj), \
                         mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
                         mock.patch.object(clear_stale, "dispatch_repository_event") as dispatch_mock:
@@ -634,25 +636,29 @@ class ClearStaleTests(unittest.TestCase):
                         rc = clear_stale.main(argv)
                 payload = json.loads(out.getvalue())
                 self.assertEqual((rc, payload["commit_inspection_error"], payload["dispatch_requested"]), (1, str(exc_obj), False))
-                self.assertEqual(applied, [])
+                self.assertEqual(applied, expect_applied)
                 dispatch_mock.assert_not_called()
 
-        # Malformed CODE_MOWER_AUTHOR_EXCLUSION_JSON and non-scalar YAML builder_identity fail closed without mutating labels.
-        for bad_raw in ("{not-json", '{"enabled": "yes"}', '{"enabled": true, "unknown": 1}'):
+        # Malformed CODE_MOWER_AUTHOR_EXCLUSION_JSON and non-scalar YAML fail closed (preserving current head, clearing moved head).
+        for bad_raw, case_comments, expect_applied in (
+            ("{not-json", comments, []),
+            ('{"enabled": "yes"}', [], ["needs-codex-audit"]),
+            ('{"enabled": true, "unknown": 1}', comments, []),
+        ):
             with self.subTest(bad_env=bad_raw):
                 applied.clear()
                 bad_env = {"GITHUB_TOKEN": "tok", "CODE_MOWER_AUTHOR_EXCLUSION_JSON": bad_raw}
                 with mock.patch.dict(os.environ, bad_env, clear=False), \
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["codex-audit-done"]), \
-                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=comments), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=case_comments), \
                         mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
                         mock.patch.object(clear_stale, "dispatch_repository_event") as dispatch_mock:
                     out = io.StringIO()
                     with redirect_stdout(out):
                         rc = clear_stale.main(argv)
                 payload = json.loads(out.getvalue())
-                self.assertEqual((rc, payload["dispatch_requested"], applied), (1, False, []))
+                self.assertEqual((rc, payload["dispatch_requested"], applied), (1, False, expect_applied))
                 self.assertTrue(payload["policy_error"])
                 dispatch_mock.assert_not_called()
 
@@ -679,8 +685,8 @@ class ClearStaleTests(unittest.TestCase):
             self.assertTrue(payload["policy_error"])
             dispatch_mock.assert_not_called()
 
-        # Direct --dispatch-workflow: transient failure leaves terminal label intact (exit 1, zero dispatch);
-        # retry requeues once and dispatches once; repeated run with needs-* already present does NOT duplicate dispatch.
+        # Direct --dispatch-workflow: moved head + transient error clears stale label & requeues needs-* (exit 1, zero dispatch);
+        # retry with needs-* already present queries workflow runs for head_sha: dispatches once when total_count==0, skips when total_count>=1.
         wf_argv = [
             "--lane", "devin", "--repo", "owner/repo", "--pr", "42", "--head-sha", CURRENT_SHA,
             "--dispatch-workflow", "devin-audit-bridge.yml", "--dispatch-ref", "main",
@@ -698,32 +704,37 @@ class ClearStaleTests(unittest.TestCase):
             out = io.StringIO()
             with redirect_stdout(out):
                 rc1 = clear_stale.main(wf_argv)
-        self.assertEqual((rc1, json.loads(out.getvalue())["dispatch_requested"], applied, wf_calls), (1, False, [], []))
+        self.assertEqual((rc1, json.loads(out.getvalue())["dispatch_requested"], applied, wf_calls), (1, False, ["needs-devin-audit"], []))
 
-        with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
-                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["devin-audit-done"]), \
-                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
-                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
-                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
-                mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
-            out = io.StringIO()
-            with redirect_stdout(out):
-                rc2 = clear_stale.main(wf_argv)
-        self.assertEqual((rc2, json.loads(out.getvalue())["dispatch_requested"], applied), (0, True, ["needs-devin-audit"]))
-        self.assertEqual(wf_calls, [("owner/repo", "devin-audit-bridge.yml", {"pr_number": "42"})])
+        run_queries: list[tuple[str, str]] = []
+        for total_count, expect_dispatch in ((0, True), (1, False)):
+            with self.subTest(deferred_runs_total=total_count):
+                wf_calls.clear()
+                run_queries.clear()
 
-        wf_calls.clear()
-        with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
-                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["needs-devin-audit"]), \
-                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
-                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
-                mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
-            out = io.StringIO()
-            with redirect_stdout(out):
-                rc3 = clear_stale.main(wf_argv)
-        self.assertEqual((rc3, json.loads(out.getvalue())["dispatch_requested"], wf_calls), (0, False, []))
+                def fake_runs_req(method, path, _total=total_count, **_kw):
+                    run_queries.append((method, path))
+                    return {"total_count": _total, "workflow_runs": []}
+
+                with mock.patch.dict(os.environ, env, clear=False), \
+                        mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["needs-devin-audit"]), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
+                        mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=fake_runs_req), \
+                        mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc_retry = clear_stale.main(wf_argv)
+                self.assertEqual((rc_retry, json.loads(out.getvalue())["dispatch_requested"]), (0, expect_dispatch))
+                self.assertEqual(
+                    run_queries,
+                    [("GET", f"/repos/owner/repo/actions/workflows/devin-audit-bridge.yml/runs?head_sha={CURRENT_SHA}&per_page=1")],
+                )
+                self.assertEqual(
+                    wf_calls,
+                    [("owner/repo", "devin-audit-bridge.yml", {"pr_number": "42"})] if expect_dispatch else [],
+                )
 
 
 if __name__ == "__main__":
