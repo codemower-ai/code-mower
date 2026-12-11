@@ -151,6 +151,24 @@ def _secret_expr_covered_by_app(
     )
 
 
+def _step_app_token_dispatch_capable(step: Mapping[str, Any]) -> bool:
+    with_block = step.get("with")
+    if not isinstance(with_block, Mapping):
+        return False
+    perms = {
+        str(k).casefold(): str(v).strip().casefold()
+        for k, v in with_block.items()
+        if str(k).casefold().startswith("permission-") and v is not None
+    }
+    if not perms:
+        return True
+    return (
+        perms.get("permission-issues") == "write"
+        and perms.get("permission-pull-requests") == "write"
+        and perms.get("permission-contents") != "none"
+    )
+
+
 def _step_app_token_write_capable(step: Mapping[str, Any]) -> bool:
     with_block = step.get("with")
     if not isinstance(with_block, Mapping):
@@ -179,32 +197,45 @@ def _reusable_gate_job_uses_app(job: Mapping[str, Any]) -> bool:
     )
 
 
-def _workflow_requires_dispatch_token(text: str, *, secret_name: str) -> bool:
+def _workflow_dispatch_token_status(text: str, *, secret_name: str) -> str:
     secret_re = re.compile(rf"\bsecrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])", flags=re.IGNORECASE)
     active = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    if not secret_re.search(active) and "code-mower-gate-reusable.yml" not in active:
-        return False
+    if (
+        not secret_re.search(active)
+        and "code-mower-gate-reusable.yml" not in active
+        and not re.search(r"\bsecrets\s*:\s*inherit\b", active, flags=re.IGNORECASE)
+    ):
+        return "ok"
     try:
         doc = yaml.safe_load(text)
     except yaml.YAMLError:
-        return True
+        return "required"
     if not isinstance(doc, Mapping) or not isinstance(doc.get("jobs"), Mapping):
-        return True
+        return "required"
     if any(secret_re.search(val) for _k, val in _iter_strings({k: v for k, v in doc.items() if k != "jobs"})):
-        return True
+        return "required"
+    uninspectable = False
     for job in doc["jobs"].values():
         if not isinstance(job, Mapping):
             continue
-        if "code-mower-gate-reusable.yml" in str(job.get("uses") or ""):
+        uses_str = str(job.get("uses") or "").strip()
+        inherits_secrets = str(job.get("secrets") or "").strip().casefold() == "inherit"
+        if "code-mower-gate-reusable.yml" in uses_str:
             with_cfg = job.get("with") if isinstance(job.get("with"), Mapping) else {}
-            if str(job.get("secrets") or "").strip().casefold() == "inherit":
+            if inherits_secrets:
                 if with_cfg.get("enable_auto_merge") is not False:
-                    return True
+                    return "required"
+                if with_cfg.get("use_github_app_token") is True:
+                    continue
+                uninspectable = True
                 continue
             if _reusable_gate_job_uses_app(job):
                 continue
+        elif uses_str and inherits_secrets:
+            uninspectable = True
+            continue
         if any(secret_re.search(val) for _k, val in _iter_strings({k: v for k, v in job.items() if k != "steps"})):
-            return True
+            return "required"
         app_ids: set[str] = set()
         for step in job.get("steps") or []:
             if not isinstance(step, Mapping):
@@ -218,10 +249,10 @@ def _workflow_requires_dispatch_token(text: str, *, secret_name: str) -> bool:
                 )
                 for key, val in _iter_strings(step)
             ):
-                return True
-            if (minted_id := _step_app_token_id(step)):
+                return "required"
+            if (minted_id := _step_app_token_id(step)) and _step_app_token_dispatch_capable(step):
                 app_ids.add(minted_id)
-    return False
+    return "uninspectable" if uninspectable else "ok"
 
 
 _AUTOMERGE_STEP_RE = re.compile(
@@ -318,6 +349,7 @@ def workflows_requiring_dispatch_token(repo_root: Path | None, *, secret_name: s
     if not workflows_dir.is_dir():
         return None
     requiring: list[str] = []
+    uninspectable = False
     for path in sorted(workflows_dir.iterdir()):
         if path.suffix not in {".yml", ".yaml"} or not path.is_file():
             continue
@@ -325,9 +357,14 @@ def workflows_requiring_dispatch_token(repo_root: Path | None, *, secret_name: s
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return None
-        if _workflow_requires_dispatch_token(text, secret_name=secret_name):
+        status = _workflow_dispatch_token_status(text, secret_name=secret_name)
+        if status == "required":
             requiring.append(f".github/workflows/{path.name}")
-    return tuple(requiring)
+        elif status == "uninspectable":
+            uninspectable = True
+    if requiring:
+        return tuple(requiring)
+    return None if uninspectable else ()
 
 
 def _owner_surface_value(

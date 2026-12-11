@@ -107,7 +107,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             wf_dir.mkdir(parents=True)
             # Standard gate workflow with permission-contents: read cannot perform auto-merge via App token.
             (wf_dir / "code-mower-gate.yml").write_text(
-                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        if: steps.app-token-check.outputs.enabled == 'true'\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: read\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
+                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        if: steps.app-token-check.outputs.enabled == 'true'\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: read\n          permission-issues: write\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
                 encoding="utf-8",
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json") as api_mock:
@@ -126,10 +126,11 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 automerge_app = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp))
             self.assertEqual((automerge_app.status, automerge_app.detail["credential_source"], automerge_app.detail["capability_verified"]), ("pass", "github_app_fallback", False))
             self.assertIn("Contents:write", automerge_app.detail["verification_note"])
-            # Disabled (`if: false`) or non-`actions/create-github-app-token@` step does NOT satisfy App coverage.
+            # Disabled (`if: false`), non-`actions/create-github-app-token@`, or read-only `permission-issues: read` step does NOT waive DISPATCH_TOKEN.
             for bad_step in (
                 "      - id: app-token\n        if: false\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
                 "      - id: app-token\n        uses: custom/not-app-token@v1\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+                "      - id: app-token\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          permission-issues: read\n          permission-pull-requests: write\n",
             ):
                 (wf_dir / "code-mower-gate.yml").write_text(f"jobs:\n  gate:\n    steps:\n{bad_step}      - env:\n          GH_TOKEN: ${{{{ steps.app-token.outputs.token || secrets.DISPATCH_TOKEN }}}}\n        run: 'automerge_token=\"${{CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${{GH_TOKEN:-}}}}\"'\n", encoding="utf-8")
                 with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
@@ -181,6 +182,15 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 reusable_inherit = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
             self.assertEqual(reusable_inherit.detail["dispatch_token_workflows"], [".github/workflows/reusable-caller.yml"])
             (wf_dir / "reusable-caller.yml").unlink()
+            # Any other reusable workflow call with secrets: inherit marks workflow inspection uninspectable and retains PAT check.
+            (wf_dir / "other-reusable.yml").write_text(
+                "jobs:\n  helper:\n    uses: owner/repo/.github/workflows/shared-dispatch.yml@main\n    secrets: inherit\n",
+                encoding="utf-8",
+            )
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
+                other_inherit = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual((other_inherit.status, other_inherit.detail["workflows_inspected"]), ("warn", False))
+            (wf_dir / "other-reusable.yml").unlink()
             # Non-UTF-8 workflow file fails closed without raising.
             (wf_dir / "bad-utf8.yml").write_bytes(b"\xff\xfe\x00\x00")
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
