@@ -114,26 +114,30 @@ class SelfUpdateTests(unittest.TestCase):
                 ("uv", str(env_roots[0] / "bin/python"), None, {}, ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"], (str(uv_dir), str(uv_bin.resolve()))),
                 ("pipx", str(env_roots[1] / "bin/python"), None, {"PIPX_HOME": str(pipx_home)}, ["pipx", "install", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"], None),
                 ("pipx", str(env_roots[2] / "bin/python"), "1.9.0", {"PIPX_HOME": str(pipx_home), "PIPX_GLOBAL_HOME": str(pipx_g)}, ["pipx", "install", "--global", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"], None),
-                ("pip", str(env_roots[3] / "bin/python"), "1.9.0", {}, [str(env_roots[3] / "bin/python"), "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"], None),
+                ("pip", str(env_roots[3] / "bin/python"), "1.9.0", {"PYTHONPATH": "/tmp/shadow"}, [str(env_roots[3] / "bin/python"), "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"], None),
             ]
             for method, exe, ver, env_map, expected_argv, expected_uv_env in cases:
                 calls: list[tuple[list[str], bool, dict[str, str] | None]] = []
                 rep = self_update.run_self_update(version=ver, current_version="1.8.0", install_info=self_update.InstallInfo(method, exe, f"detected {method}"), opener=latest_opener, which=lambda name: f"/usr/bin/{name}", env=env_map, run=lambda argv, shell=True, env=None, _c=calls, **_kw: (_c.append((list(argv), shell, env)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", ""))[1])
                 self.assertEqual((calls[0][:2], rep["ok"], rep["status"], rep["new_version"], rep["verified"]), ((expected_argv, False), True, "updated", "1.9.0", True))
                 if method == "pip":
-                    self.assertEqual(calls[1][0], [exe, "-m", "code_mower.cli", "--version"])
+                    self.assertEqual(calls[1][0], [exe, "-P", "-m", "code_mower.cli", "--version"])
+                    self.assertNotIn("PYTHONPATH", calls[1][2] or {})
                 if expected_uv_env:
                     self.assertEqual(((calls[0][2] or {}).get("UV_TOOL_DIR"), (calls[0][2] or {}).get("UV_TOOL_BIN_DIR")), expected_uv_env)
 
-            base_py, pipx_alt = root / "base/bin/python3.12", pipx_home / "venvs/code-mower-alt"
+            base_py, pipx_alt = root / f"base/bin/python{py_mm}", pipx_home / "venvs/code-mower-alt"
             for p in (base_py.parent, pipx_alt / "bin"):
                 p.mkdir(parents=True)
             base_py.write_text("", encoding="utf-8")
+            (base_py.parent / "python").write_text("", encoding="utf-8")
             (pipx_alt / "bin/python").write_text("", encoding="utf-8")
-            (pipx_alt / "pyvenv.cfg").write_text(f"home = {base_py.parent}\nbase-executable = {base_py}\n", encoding="utf-8")
+            (pipx_alt / "pyvenv.cfg").write_text(f"home = {base_py.parent}\nexecutable = {base_py}\n", encoding="utf-8")
             (env_roots[0] / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "code-mower", specifier = "==1.8.0", extras = ["coworker"] }]\n', encoding="utf-8")
             (pipx_alt / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower", "package_or_url": "code-mower[coworker]==1.8.0", "suffix": "-alt"}, "injected_packages": {}}), encoding="utf-8")
             self.assertEqual((self_update.build_update_command(self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), "1.9.0", which=lambda n: f"/usr/bin/{n}"), self_update.build_update_command(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}), self_update._detect_installed_extras(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"))), (["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower[coworker]==1.9.0"], ["pipx", "install", "--force", "--python", str(base_py), "--suffix=-alt", "code-mower[coworker]==1.9.0"], ("coworker",)))
+            (pipx_alt / "pyvenv.cfg").write_text(f"home = {base_py.parent}\n", encoding="utf-8")
+            self.assertEqual(self_update._tool_python(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), which=lambda n: f"/usr/bin/{n}"), str(base_py))
             self.assertRaises(self_update.SelfUpdateError, self_update.build_update_command, self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", ""), env={})
             no_run_custom = mock.Mock(side_effect=AssertionError("must not invoke installer for customized uv/pipx"))
             for bad_receipt in ('[tool]\nrequirements = [{ name = "code-mower" }, { name = "rich" }]\n', '[tool]\nrequirements = [{ name = "code-mower", source = { git = "https://github.com/codemower-ai/code-mower" } }]\n', '[tool]\nrequirements = [{ name = "code-mower" }]\nconstraints = ["pyyaml<7"]\n', '[tool]\nrequirements = [{ name = "code-mower" }]\n[tool.options]\nindex-url = "https://example.invalid/simple"\n', '[tool]\nrequirements = [{ name = "code-mower" }]\nentrypoints = []\n'):

@@ -259,9 +259,11 @@ def _tool_python(info: InstallInfo, *, which: Callable[[str], str | None]) -> st
         cfg = {k.strip().lower(): v.strip() for line in (venv_root / "pyvenv.cfg").read_text(encoding="utf-8").splitlines() if "=" in line for k, v in [line.split("=", 1)]}
     except OSError:
         cfg = {}
-    cands = ([Path(cfg["base-executable"])] if cfg.get("base-executable") else []) + ([Path(cfg["home"]) / n for n in (exe_path.name, f"python{ver}", "python3", "python", "python.exe")] if cfg.get("home") else [])
+    cands = [Path(cfg[k]) for k in ("executable", "base-executable") if cfg.get(k)]
+    if cfg.get("home"):
+        cands.extend(Path(cfg["home"]) / n for n in (f"python{ver}", f"python{ver}.exe", exe_path.name, "python3", "python", "python.exe"))
     if os.path.abspath(info.executable) == os.path.abspath(sys.executable) and sys.base_prefix != sys.prefix:
-        cands.extend(Path(sys.base_prefix) / rel for rel in ("python.exe", f"bin/python{ver}", "bin/python3"))
+        cands.extend(Path(sys.base_prefix) / rel for rel in (f"bin/python{ver}", f"python{ver}.exe", "bin/python3", "python.exe"))
     return next((str(c) for c in cands if c.is_file() and not _path_under(c, str(venv_root))), ver if info.method == "uv" else (which(f"python{ver}") or f"python{ver}"))
 
 
@@ -350,17 +352,20 @@ def fetch_pypi_version(target_version: str | None = None, *, timeout: float = DE
         raise SelfUpdateError(f"PyPI returned invalid version: {latest!r}") from exc
 
 
-def _verify_installed_version(info: InstallInfo, *, run: Callable[..., subprocess.CompletedProcess[str]]) -> str | None:
+def _verify_installed_version(
+    info: InstallInfo, *, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None = None
+) -> str | None:
     if info.method == "pip":
-        argv = [info.executable, "-m", "code_mower.cli", "--version"]
+        argv = [info.executable, "-P", "-m", "code_mower.cli", "--version"]
     else:
         exe_dir, ext, suffix = Path(info.executable).parent, (".exe" if os.name == "nt" else ""), (_detect_pipx_suffix(info) or "")
         binary = next((cand for name in ((f"code-mower{suffix}{ext}", f"code-mower{ext}") if suffix else (f"code-mower{ext}",)) if (cand := exe_dir / name).is_file()), None)
         if binary is None:
             return None
         argv = [str(binary), "--version"]
+    probe_env = {k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"}
     try:
-        proc = run(argv, shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT)
+        proc = run(argv, shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT, env=probe_env)
         match = VERSION_TOKEN_RE.search(proc.stdout or "") if proc.returncode == 0 else None
         return validate_version(match.group(1)) if match else None
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -430,7 +435,7 @@ def run_self_update(
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise SelfUpdateError(f"installer failed ({' '.join(argv)}): {detail[-1] if detail else f'exit code {proc.returncode}'}")
 
-    verified = _verify_installed_version(info, run=runner)
+    verified = _verify_installed_version(info, run=runner, env=env_map)
     if verified is None or _parse_version(verified) != _parse_version(target):
         msg = f"installer succeeded, but post-install version verification failed (expected {target})" if verified is None else f"installer succeeded, but post-install verification {'still reported old version ' if _parse_version(verified) == _parse_version(current_version) else 'reported '}{verified} instead of target {target}"
         return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=False, error=msg, cwd=cwd)
