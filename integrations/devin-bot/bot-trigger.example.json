@@ -1,0 +1,44 @@
+{
+  "schema": "code_mower.companionBotTrigger.v1",
+  "vendor": "devin",
+  "builder_label": "builder:devin",
+  "commit_trailer": "CODE_MOWER_BUILDER:devin",
+  "playbook": "integrations/devin-bot/playbook.md",
+  "agent_rules": ".code-mower/AGENT_RULES.md",
+  "triggers": [
+    {
+      "id": "fix-blocked-audit",
+      "event": "pull_request.labeled",
+      "match": {
+        "pr_labels_all": ["builder:devin"],
+        "added_label_in": ["codex-audit-blocked", "claude-audit-blocked"]
+      },
+      "commands": [
+        "code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --json",
+        "code-mower preflight --builder devin"
+      ],
+      "goal": "Read sanitized blocking P0/P1/P2 findings for the current PR head SHA, fix them with tests, verify with preflight, commit with CODE_MOWER_BUILDER:devin, and push."
+    },
+    {
+      "id": "self-update-cli",
+      "event": "schedule",
+      "cron": "0 9 * * 1",
+      "also_on": ["code_mower_release"],
+      "commands": [
+        "code-mower self-update",
+        "code-mower agent setup --builder devin"
+      ],
+      "goal": "Keep the local Code Mower CLI and Devin builder config up to date without opening repository workflow PRs."
+    }
+  ],
+  "guardrails": {
+    "max_pr_lines": 600,
+    "allow_self_audit": false,
+    "allow_audit_label_mutations": false,
+    "allow_self_approve": false,
+    "allow_admin_merge_bypass": false,
+    "allow_repo_workflow_upgrade_prs": false,
+    "required_merge_check": "code-mower/gate",
+    "external_auditors": ["claude", "codex"]
+  }
+}

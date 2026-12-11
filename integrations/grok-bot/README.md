@@ -1,0 +1,36 @@
+# Code Mower Grok Bot Companion
+
+Run **Grok Bot** as an autonomous Code Mower builder in under 3 minutes in a
+true 3-vendor loop with independent external auditors.
+
+## 3-Vendor Separation of Duties
+
+```text
+Grok Bot builds (CODE_MOWER_BUILDER:grok + builder:grok)
+  -> External Claude + Codex audit (independent Anthropic + OpenAI lanes)
+  -> code-mower/gate (enforces consensus + green CI) -> Merge
+```
+
+- **Grok Bot owns building only:** writing scoped PRs, running advisory
+  preflight, waking on `codex-audit-blocked` / `claude-audit-blocked`, fixing
+  findings, and pushing updates.
+- **External auditors stay independent:** `grok` maps to the `xai` builder
+  family (`grok-build` in `agent.json`), leaving both Claude and Codex eligible
+  under strict author-exclusion.
+- **No self-elevation:** Grok Bot never self-audits, never mutates audit labels,
+  never self-approves, and never bypasses branch protection (`--admin`).
+
+## 3-Minute Setup
+
+1. **Install or update the CLI and register Grok** (initial install: [docs/install.md](../../docs/install.md)):
+   ```bash
+   code-mower self-update && code-mower agent setup --builder grok
+   ```
+2. **Attach Instructions:** Load [instructions.md](instructions.md) as your Grok Bot prompt/skill; it pairs with each repo's `.code-mower/AGENT_RULES.md`.
+3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:grok` PRs and run scheduled CLI updates.
+
+## Files & Upgrade Boundary
+
+- [instructions.md](instructions.md) — Turnkey Grok Bot skill (provenance, preflight, blocked-audit fix rounds, guardrails).
+- [bot-trigger.example.json](bot-trigger.example.json) — Declarative triggers for audit wakeups and weekly/release `code-mower self-update`.
+- **Upgrades:** Grok Bot updates its own CLI via `code-mower self-update && code-mower agent setup --builder grok`. Repo workflows (`.github/workflows/`) upgrade centrally via `code-mower upgrade` — never per-agent workflow PRs.

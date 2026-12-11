@@ -1,0 +1,35 @@
+# Code Mower Devin Bot Companion
+
+Run **Devin** as an autonomous Code Mower builder in under 3 minutes while keeping
+review and merge authority strictly external.
+
+## Separation of Duties
+
+```text
+Devin Bot (builder) -> PR with CODE_MOWER_BUILDER:devin + builder:devin
+  -> External Claude + Codex auditors (GitHub Actions / trusted runners)
+  -> code-mower/gate (enforces consensus + green CI) -> Merge
+```
+
+- **Devin Bot owns building only:** implementing scoped PRs, running advisory local
+  preflight, waking on `codex-audit-blocked` / `claude-audit-blocked`, fixing
+  findings, and pushing updates.
+- **External systems own authority:** Claude and Codex run outside Devin's
+  workspace with author-exclusion, and `code-mower/gate` is the sole merge gate.
+- **No self-elevation:** Devin never self-audits, never mutates audit labels,
+  never self-approves, and never bypasses branch protection (`--admin`).
+
+## 3-Minute Setup
+
+1. **Install or update the CLI and register Devin** (initial install: [docs/install.md](../../docs/install.md)):
+   ```bash
+   code-mower self-update && code-mower agent setup --builder devin
+   ```
+2. **Load the Playbook:** Copy [playbook.md](playbook.md) into Devin; it defers to each repo's `.code-mower/AGENT_RULES.md`.
+3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:devin` PRs and run scheduled CLI updates.
+
+## Files & Upgrade Boundary
+
+- [playbook.md](playbook.md) — Devin Playbook (provenance, preflight, blocked-audit fix rounds, guardrails).
+- [bot-trigger.example.json](bot-trigger.example.json) — Declarative triggers for audit wakeups and weekly/release `code-mower self-update`.
+- **Upgrades:** Devin updates its own CLI via `code-mower self-update && code-mower agent setup --builder devin`. Repo workflows (`.github/workflows/`) upgrade centrally via `code-mower upgrade` — never per-agent workflow PRs.
