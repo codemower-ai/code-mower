@@ -39,6 +39,10 @@ class RunnersTests(unittest.TestCase):
         self.assertEqual((seen[0][2], seen[1][2], seen[2][2]), (runners.SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT))
         self.assertGreater(runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.UPGRADE_TIMEOUT)
         self.assertTrue("code-mower runners status --json" in seen[0][0][7] and "code-mower runners upgrade --target 1.9.0 --json --dry-run" in seen[1][0][7])
+        # Structured remote JSON errors (exit 1 + JSON on stdout) are preserved rather than masked as SSH transport errors
+        remote_err = runners.run_runners_add(repo="owner/demo", name="mac-demo", host="ops@mac-mini.local", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "add", "ok": False, "status": "error", "error": "RUNNER_BINARIES_MISSING: config.sh missing"}), ""))
+        self.assertEqual((remote_err["ok"], remote_err["status"], remote_err["host"], "RUNNER_BINARIES_MISSING" in remote_err["error"]), (False, "error", "ops@mac-mini.local", True))
+        self.assertIn("RUNNER_BINARIES_MISSING", runners.render_runners_text(remote_err))
 
     def test_status_discovers_launchd_systemd_dirs_drift_and_redacts_secrets(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -91,7 +95,13 @@ class RunnersTests(unittest.TestCase):
             existing.mkdir(parents=True)
             (existing / "config.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             (existing / ".runner").write_text(json.dumps({"agentName": "mac-demo"}), encoding="utf-8")
-            self.assertRaises(runners.RunnerError, runners.run_runners_add, repo="owner/demo", name="mac-demo", home=home, env={"HOME": str(home)}, run=no_run)
+            # Locally configured runner dir (.runner present) is refused BOTH with and without --replace before minting token
+            for repl in (False, True):
+                with self.assertRaisesRegex(runners.RunnerError, "config.sh remove"):
+                    runners.run_runners_add(repo="owner/demo", name="mac-demo", replace=repl, home=home, env={"HOME": str(home)}, run=no_run)
+            (existing / ".runner").unlink()
+            # Invalid/missing shared venv is rejected before minting token
+            self.assertRaises(runners.RunnerError, runners.run_runners_add, repo="owner/demo", name="mac-demo", venv_path=home / "no-such-venv", home=home, env={"HOME": str(home)}, run=no_run)
             no_run.assert_not_called()
             (home / "Library/LaunchAgents").mkdir(parents=True)
             plist_path = home / "Library/LaunchAgents/actions.runner.owner-demo.plist"
@@ -100,19 +110,24 @@ class RunnersTests(unittest.TestCase):
             rel_runners_dir = os.path.relpath(existing.parent, Path.cwd())
             rel_venv_path = os.path.relpath(venv, Path.cwd())
             dry_rel = runners.run_runners_add(repo="owner/demo", name="mac-demo", venv_path=rel_venv_path, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
-            self.assertEqual((os.path.isabs(dry_rel["venv_path"]), dry_rel["venv_path"]), (True, os.path.abspath(str(venv))))
+            self.assertEqual((os.path.isabs(dry_rel["venv_path"]), dry_rel["venv_path"], dry_rel["executed_steps"]), (True, os.path.abspath(str(venv)), []))
             res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n", ""))[1])
             self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
+            self.assertTrue(len(res["executed_steps"]) >= 3 and any("gh variable set" in s for s in res["manual_follow_up"]) and not any("gh variable set" in s for s in res["executed_steps"]))
+            self.assertIn("Next manual steps:", runners.render_runners_text(res))
             self.assertEqual((seen_calls[0][0], seen_calls[1][0][0], seen_calls[1][3], seen_calls[1][2], (seen_calls[1][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[1][0]) + json.dumps(res) + runners.render_runners_text(res))
             self.assertEqual((f"CODEX_AUDIT_VENV_PATH={os.path.abspath(str(venv))}" in (existing / ".env").read_text(encoding="utf-8"), stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, 0o600, False))
-            # Shared venv discovery in upgrade matches status and fails closed on conflicting venvs
+            # Shared venv discovery in upgrade matches status and detects conflicts (including custom vs implicit default)
             custom_v1, custom_v2 = home / "venv-custom-1", home / "venv-custom-2"
             for cv in (custom_v1, custom_v2):
                 (cv / "bin").mkdir(parents=True)
                 for b in ("python", "pip"):
                     (cv / "bin" / b).write_text("", encoding="utf-8")
             (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODEX_AUDIT_VENV_PATH={custom_v1}\n", encoding="utf-8")
+            (existing / ".env").write_text("USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\n", encoding="utf-8")
+            with self.assertRaisesRegex(runners.RunnerError, "conflicting runner venv"):
+                runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
             (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODEX_AUDIT_VENV_PATH={custom_v1}\n", encoding="utf-8")
             disc_up = runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
             self.assertEqual(disc_up["venv_path"], os.path.abspath(str(custom_v1)))

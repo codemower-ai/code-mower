@@ -224,26 +224,31 @@ def _run_ssh_json(host: str, remote_argv: Sequence[str], *, run: RunFn, extras: 
             raise RunnerError(f"invalid {flag}: {val!r}")
         argv.extend([flag, val])
     proc = _run_proc(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", validated, shlex.join(argv)], run=run, timeout=timeout, label=f"SSH command to {validated}")
+    try:
+        payload = json.loads(proc.stdout or "")
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict):
+        if proc.returncode == 0:
+            return {**payload, "host": validated}
+        if payload.get("ok") is False or payload.get("error"):
+            return {**payload, "ok": False, "host": validated}
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise RunnerError(f"SSH command to {validated} failed: {detail[-1] if detail else f'exit code {proc.returncode}'}")
-    try:
-        if isinstance(payload := json.loads(proc.stdout or ""), dict):
-            return {**payload, "host": validated}
-    except json.JSONDecodeError as exc:
-        raise RunnerError(f"invalid JSON returned from SSH host {validated}") from exc
-    raise RunnerError(f"unexpected JSON payload from SSH host {validated}")
+    raise RunnerError(f"invalid JSON returned from SSH host {validated}")
 
 
 def _resolve_discovered_venv(runners: Sequence[Mapping[str, Any]], *, venv_path: str | Path | None, env_map: Mapping[str, str], base_home: Path | None) -> tuple[Path, list[str]]:
     if venv_path is not None:
         return _expand_path(venv_path, home=base_home), []
-    unique = list(dict.fromkeys(os.path.abspath(str(_expand_path(r["venv_path"], home=base_home))) for r in runners if r.get("venv_path")))
+    if not runners:
+        return resolve_runner_venv_path(env=env_map, home=base_home), []
+    default_abs = os.path.abspath(str(resolve_runner_venv_path(env=env_map, home=base_home))) if any(not r.get("venv_path") for r in runners) else ""
+    unique = list(dict.fromkeys(os.path.abspath(str(_expand_path(r["venv_path"], home=base_home))) if r.get("venv_path") else default_abs for r in runners))
     if len(unique) > 1:
         return Path(unique[0]), unique
-    if len(unique) == 1:
-        return Path(unique[0]), []
-    return resolve_runner_venv_path(env=env_map, home=base_home), []
+    return Path(unique[0]), []
 
 
 def _atomic_write(path: Path, data: bytes, mode: int) -> None:
@@ -317,18 +322,30 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, host:
     root_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home else Path(DEFAULT_RUNNERS_DIR))
     runner_dir, resolved_venv = root_dir / valid_name, Path(os.path.abspath(str(resolve_runner_venv_path(venv_path=venv_path, env=env_map, home=base_home))))
     config_argv = ["./config.sh", "--unattended", "--url", f"https://github.com/{valid_repo}", "--name", valid_name, "--labels", ",".join(valid_labels), *(["--replace"] if replace else [])]
-    steps = [f"gh api -X POST repos/{valid_repo}/actions/runners/registration-token  # ACTIONS_RUNNER_INPUT_TOKEN env, never argv", f"cd {shlex.quote(str(runner_dir))} && {shlex.join(config_argv)}", f"set {RUNNER_VENV_ENV_KEY}={resolved_venv} in {runner_dir / '.env'} (mode 0600)", "remove SessionCreate=true from macOS LaunchAgent plist", f"gh variable set CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED --body true --repo {valid_repo}"]
-    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "runner_dir": str(runner_dir), "venv_path": str(resolved_venv), "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "config_executed": False, "session_create_stripped": [], "steps": steps}
+    auto_steps = [
+        f"gh api -X POST repos/{valid_repo}/actions/runners/registration-token  # ACTIONS_RUNNER_INPUT_TOKEN env, never argv",
+        f"cd {shlex.quote(str(runner_dir))} && {shlex.join(config_argv)}",
+        f"set {RUNNER_VENV_ENV_KEY}={resolved_venv} in {runner_dir / '.env'} (mode 0600)",
+        "strip SessionCreate=true from matching macOS LaunchAgent plist if present",
+    ]
+    manual_follow_up = [
+        f"cd {shlex.quote(str(runner_dir))} && ./svc.sh install && ./svc.sh start  # remove SessionCreate=true from LaunchAgent plist on macOS before start",
+        f"gh variable set CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED --body true --repo {valid_repo}",
+    ]
+    venv_ok, _, venv_err = _validate_venv_dir(resolved_venv)
+    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "runner_dir": str(runner_dir), "venv_path": str(resolved_venv), "venv_valid": venv_ok, "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "config_executed": False, "session_create_stripped": [], "executed_steps": [], "manual_follow_up": manual_follow_up, "steps": [*auto_steps, *manual_follow_up]}
     if dry_run:
         return {**base, "ok": True, "status": "dry_run"}
     if _lstat(runner_dir) is not None and not _lstat(runner_dir, "dir"):
         raise RunnerError(f"runner path is not a regular directory: {runner_dir}")
     if not _lstat(cfg := runner_dir / "config.sh", "reg"):
         raise RunnerError(f"RUNNER_BINARIES_MISSING: config.sh not found in {runner_dir}; extract the GitHub Actions runner tarball into {runner_dir} first")
-    if (_lstat(runner_dir / ".runner") is not None or _lstat(runner_dir / ".credentials") is not None) and not replace:
-        raise RunnerError(f"runner directory is already configured: {runner_dir} (pass --replace to reconfigure)")
+    if _lstat(runner_dir / ".runner") is not None or _lstat(runner_dir / ".credentials") is not None:
+        raise RunnerError(f"runner directory is already locally configured ({runner_dir}); run `./config.sh remove` first before re-registering (--replace only replaces an existing server-side runner name from an unconfigured directory)")
     if _lstat(env_path := runner_dir / ".env") is not None and not _lstat(env_path, "reg"):
         raise RunnerError(f"refusing to write non-regular or symlink runner .env: {env_path}")
+    if not venv_ok:
+        raise RunnerError(venv_err or f"invalid shared runner venv: {resolved_venv}")
     if (proc := _run_proc(["gh", "api", "-X", "POST", f"repos/{valid_repo}/actions/runners/registration-token"], run=runner, timeout=GH_TIMEOUT, label="gh api registration-token")).returncode != 0:
         raise RunnerError(f"gh api failed to mint registration token for {valid_repo} (exit code {proc.returncode})")
     try:
@@ -350,17 +367,26 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, host:
             loaded[1].pop("SessionCreate", None)
             _atomic_write(p, plistlib.dumps(loaded[1]), stat.S_IMODE(loaded[0].st_mode))
             stripped.append(str(p))
-    return {**base, "ok": True, "status": "configured", "token_minted": True, "env_written": True, "config_executed": True, "session_create_stripped": stripped}
+    executed = [*auto_steps[:3], *([f"stripped SessionCreate from {', '.join(stripped)}"] if stripped else [])]
+    return {**base, "ok": True, "status": "configured", "token_minted": True, "env_written": True, "config_executed": True, "session_create_stripped": stripped, "executed_steps": executed, "steps": executed}
 
 
 def render_runners_text(report: Mapping[str, Any]) -> str:
+    if report.get("status") == "error" and report.get("error"):
+        return f"error ({report.get('host', 'local')}): {report['error']}\n"
     action, lines = report.get("action"), [f"code-mower runners {report.get('action')} ({report.get('host', 'local')})"]
     if action == "status":
         lines.extend([f"CLI version: {report['cli_version']}", f"Shared venv: {report['venv_path']} (version: {report['venv_version'] or 'missing'})", f"Runners discovered: {report['runner_count']}", *(f"- {r['name']} ({r.get('repo') or 'unknown-repo'}) [{r['service_type']}]{' [SessionCreate=true]' if r.get('session_create') else ''}" for r in report.get("runners", [])), *(f"warning: {i}" for i in report.get("issues", []))])
     elif action == "upgrade":
         lines.extend([f"Status: {report['status']}", f"Shared venv: {report['venv_path']}", f"Version: {report.get('before_version') or 'unknown'} -> {report.get('after_version') or report.get('target')}", *([f"Affected runners: {', '.join(report['affected_runners'])}"] if report.get("affected_runners") else []), *([f"error: {report['error']}"] if report.get("error") else [])])
     elif action == "add":
-        lines.extend([f"Status: {report['status']}", f"Repo: {report['repo']}  Runner: {report['name']}", f"Directory: {report['runner_dir']}  Venv: {report['venv_path']}", "Steps:", *(f"  {i}. {s}" for i, s in enumerate(report.get("steps", []), start=1))])
+        lines.extend([f"Status: {report['status']}", f"Repo: {report['repo']}  Runner: {report['name']}", f"Directory: {report['runner_dir']}  Venv: {report['venv_path']}"])
+        if report.get("executed_steps"):
+            lines.extend(["Executed:", *(f"  {i}. {s}" for i, s in enumerate(report["executed_steps"], start=1))])
+        elif report.get("steps"):
+            lines.extend(["Planned steps:", *(f"  {i}. {s}" for i, s in enumerate(report["steps"], start=1))])
+        if report.get("manual_follow_up"):
+            lines.extend(["Next manual steps:", *(f"  {i}. {s}" for i, s in enumerate(report["manual_follow_up"], start=1))])
     return "\n".join(lines) + "\n"
 
 
@@ -368,7 +394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="code-mower runners", description="Inspect, upgrade, and onboard self-hosted audit runners.")
     sub = parser.add_subparsers(dest="command", required=True)
     p_s, p_u, p_a = sub.add_parser("status"), sub.add_parser("upgrade"), sub.add_parser("add")
-    for p, specs in ((p_s, ()), (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}))), (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": DEFAULT_LABELS}), ("--replace", {"action": "store_true"}), ("--dry-run", {"action": "store_true"})))):
+    for p, specs in ((p_s, ()), (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}))), (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": DEFAULT_LABELS}), ("--replace", {"action": "store_true", "help": "Pass --replace to config.sh to replace an existing server-side runner name from an unconfigured directory"}), ("--dry-run", {"action": "store_true"})))):
         for flag, kw in (("--host", {}), ("--runners-dir", {}), ("--venv-path", {}), ("--json", {"action": "store_true"}), *specs):
             p.add_argument(flag, **kw)
     args = parser.parse_args(argv)

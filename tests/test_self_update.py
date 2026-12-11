@@ -248,7 +248,11 @@ class SelfUpdateTests(unittest.TestCase):
             no_down = self_update.run_self_update(current_version="2.0.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: (no_down_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", ""))[1], env={"HOME": str(root)}, home=root)
             self.assertEqual((no_down["ok"], no_down["status"], no_down["runner_venv"]["status"], no_down["runner_venv"]["after_version"], any("install" in c for c in no_down_calls)), (True, "up_to_date", "up_to_date", "2.0.0", False))
             chk_ahead = self_update.run_self_update(check=True, current_version="2.0.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", ""), env={"HOME": str(root)}, home=root)
-            self.assertEqual((chk_ahead["runner_venv"]["status"], chk_ahead["runner_venv"]["update_available"]), ("up_to_date", False))
+            self.assertEqual((chk_ahead["status"], chk_ahead["update_available"], chk_ahead["runner_venv"]["status"], chk_ahead["runner_venv"]["update_available"]), ("up_to_date", False, "up_to_date", False))
+            # Runner-only update must surface update_available at top level in --check mode
+            chk_rv_only = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""), env={"HOME": str(root)}, home=root)
+            self.assertEqual((chk_rv_only["ok"], chk_rv_only["status"], chk_rv_only["update_available"], chk_rv_only["runner_venv"]["status"]), (True, "update_available", True, "update_available"))
+            self.assertIn("runner_venv: 1.8.0 -> 1.9.0 (update_available)", self_update.render_update_summary(chk_rv_only))
             # Discover custom runner venv configured in runner .env without exported CODEX_AUDIT_VENV_PATH, and fail closed on conflicting venvs
             r1, r2 = root / "code-mower-audit-runners/r1", root / "code-mower-audit-runners/r2"
             r1.mkdir(parents=True)

@@ -433,11 +433,12 @@ def run_self_update(
     if check:
         target = fetch_pypi_version(validated, opener=opener)
         cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
-        avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
-        status = "unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if avail else "up_to_date")
+        cli_avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
         rv = _maybe_runner_venv(target=target, check=True, skip_runner_venv=skip_runner_venv, allow_downgrade=validated is not None, run=runner, env=env, home=home)
         rv_failed = isinstance(rv, Mapping) and rv.get("ok") is False
-        return _build_report(status="runner_venv_failed" if rv_failed else status, ok=not rv_failed, info=info, current_version=current_version, target_version=target, new_version=target if avail else current_version, check_only=True, update_available=avail, error=str(rv.get("error") or "runner venv discovery failed") if rv_failed else None, cwd=cwd, runner_venv=rv)
+        avail = cli_avail or bool(isinstance(rv, Mapping) and rv.get("update_available"))
+        status = "runner_venv_failed" if rv_failed else ("unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if avail else "up_to_date"))
+        return _build_report(status=status, ok=not rv_failed, info=info, current_version=current_version, target_version=target, new_version=target if cli_avail else current_version, check_only=True, update_available=avail, error=str(rv.get("error") or "runner venv discovery failed") if rv_failed else None, cwd=cwd, runner_venv=rv)
 
     if info.method in {"editable", "unmanaged"}:
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
