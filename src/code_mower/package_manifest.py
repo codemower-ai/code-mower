@@ -26,6 +26,7 @@ PACKAGE_FILES = (
     ("src/code_mower/acp/telemetry.py", "src/code_mower/acp/telemetry.py", "core"),
     ("src/code_mower/acp/transport.py", "src/code_mower/acp/transport.py", "core"),
     ("src/code_mower/acp/validation.py", "src/code_mower/acp/validation.py", "core"),
+    ("src/code_mower/audit_findings.py", "src/code_mower/audit_findings.py", "core"),
     ("src/code_mower/audit_publication.py", "src/code_mower/audit_publication.py", "core"),
     ("tools/audit_publication.py", "tools/audit_publication.py", "core"),
     ("src/code_mower/builder_lineage.py", "src/code_mower/builder_lineage.py", "core"),

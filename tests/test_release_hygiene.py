@@ -513,6 +513,7 @@ class ReleaseHygieneTests(unittest.TestCase):
             (
                 "agent",
                 "antigravity-cli",
+                "audit-findings",
                 "blind-review",
                 "board",
                 "bootstrap",
