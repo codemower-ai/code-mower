@@ -135,16 +135,16 @@ def _validate_venv_dir(venv_path: Path) -> tuple[bool, Path | None, str | None]:
     venv_abs = Path(os.path.abspath(str(venv_path)))
     for cand in (bin_dir / "python", bin_dir / "python3"):
         with suppress(OSError):
-            if cand.is_file() and Path(os.path.abspath(str(cand))).is_relative_to(venv_abs):
+            if cand.is_file() and os.access(cand, os.X_OK) and Path(os.path.abspath(str(cand))).is_relative_to(venv_abs):
                 return True, cand, None
-    return False, None, f"runner venv python binary not found under {bin_dir}"
+    return False, None, f"runner venv executable python binary not found under {bin_dir}"
 
 
-def _venv_root_from_python(raw: str | Path, *, home: Path | None = None) -> tuple[Path | None, str | None]:
-    try:
-        py_path = Path(os.path.abspath(str(_expand_path(raw, home=home))))
-    except RunnerError as exc:
-        return None, f"invalid {RUNNER_PYTHON_ENV_KEY} ({raw!r}): {exc}"
+def _venv_root_from_python(raw: str | Path) -> tuple[Path | None, str | None]:
+    raw_text = str(raw).strip()
+    if not raw_text or any(c in raw_text for c in ("\x00", "\r", "\n")) or not os.path.isabs(raw_text):
+        return None, f"invalid {RUNNER_PYTHON_ENV_KEY} ({raw!r}): must be an absolute path (runner .env does not expand ~ or relative paths)"
+    py_path = Path(os.path.abspath(raw_text))
     if not (os.path.isfile(py_path) and os.access(py_path, os.X_OK)):
         return None, f"invalid {RUNNER_PYTHON_ENV_KEY} ({raw}): executable not found or not executable"
     root = py_path.parent.parent if py_path.parent.name in {"bin", "Scripts"} else py_path.parent
@@ -242,7 +242,7 @@ def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", se
     venv_paths: list[str] = []
     invalid_py_err: str | None = None
     if py_val:
-        py_root_path, py_err = _venv_root_from_python(py_val, home=home)
+        py_root_path, py_err = _venv_root_from_python(py_val)
         if py_root_path is not None:
             venv_paths.append(os.path.abspath(str(py_root_path)))
         elif py_err is not None:
@@ -405,7 +405,7 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
                 affected.append(r["name"])
     before_version, spec = probe_venv_version(resolved_venv, run=runner, env=env_map), (f"{PACKAGE_NAME}=={validated_target}" if validated_target else PACKAGE_NAME)
     pip_bin = resolved_venv / "bin/pip"
-    argv = [str(pip_bin), "install", "--upgrade", spec] if (_lstat(pip_bin, "reg") and Path(os.path.abspath(str(pip_bin))).is_relative_to(Path(os.path.abspath(str(resolved_venv))))) else [str(py_bin), "-m", "pip", "install", "--upgrade", spec]
+    argv = [str(pip_bin), "install", "--upgrade", spec] if (_lstat(pip_bin, "reg") and os.access(pip_bin, os.X_OK) and Path(os.path.abspath(str(pip_bin))).is_relative_to(Path(os.path.abspath(str(resolved_venv))))) else [str(py_bin), "-m", "pip", "install", "--upgrade", spec]
     base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(resolved_venv), "target": validated_target or "latest", "dry_run": dry_run, "before_version": before_version, "after_version": None, "command": argv, "affected_runners": affected}
     already_satisfied = bool(validated_target and before_version and (_parse_version(before_version) == _parse_version(validated_target) if allow_downgrade else _parse_version(before_version) >= _parse_version(validated_target)))
     if dry_run or already_satisfied:
@@ -471,6 +471,8 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, host:
         raise RunnerError(f"refusing to write non-regular or symlink runner .env: {env_path}")
     if not venv_ok:
         raise RunnerError(venv_err or f"invalid shared runner venv: {resolved_venv}")
+    if probe_venv_version(resolved_venv, run=runner, env=env_map) is None:
+        raise RunnerError(f"VENV_UNPROVISIONED: code-mower runtime is not installed in {resolved_venv}; install it first (e.g. `{venv_python} -m pip install code-mower`)")
     if (proc := _run_proc(["gh", "api", "-X", "POST", f"repos/{valid_repo}/actions/runners/registration-token"], run=runner, timeout=GH_TIMEOUT, label="gh api registration-token")).returncode != 0:
         raise RunnerError(f"gh api failed to mint registration token for {valid_repo} (exit code {proc.returncode})")
     try:

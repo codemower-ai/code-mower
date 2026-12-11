@@ -127,9 +127,20 @@ class RunnersTests(unittest.TestCase):
                 with self.assertRaisesRegex(runners.RunnerError, "config.sh remove"):
                     runners.run_runners_add(repo="owner/demo", name="mac-demo", replace=repl, home=home, env={"HOME": str(home)}, run=no_run)
             (existing / ".runner").unlink()
-            # Invalid/missing shared venv is rejected before minting token
+            # Invalid/missing shared venv is rejected before minting token; non-executable bin/python is rejected
             self.assertRaises(runners.RunnerError, runners.run_runners_add, repo="owner/demo", name="mac-demo", venv_path=home / "no-such-venv", home=home, env={"HOME": str(home)}, run=no_run)
+            non_exec_venv = _make_venv(home, "non-exec-venv")
+            os.chmod(non_exec_venv / "bin/python", 0o644)
+            with self.assertRaisesRegex(runners.RunnerError, "executable python binary"):
+                runners.upgrade_runner_venv(venv_path=non_exec_venv, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
+            with self.assertRaisesRegex(runners.RunnerError, "executable python binary"):
+                runners.run_runners_add(repo="owner/demo", name="mac-demo", venv_path=non_exec_venv, home=home, env={"HOME": str(home)}, run=no_run)
             no_run.assert_not_called()
+            # Unprovisioned venv (python exists but code-mower runtime not installed) fails BEFORE minting registration token
+            unprov_calls: list[list[str]] = []
+            with self.assertRaisesRegex(runners.RunnerError, "VENV_UNPROVISIONED"):
+                runners.run_runners_add(repo="owner/demo", name="mac-demo", venv_path=venv, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: (unprov_calls.append(list(argv)), subprocess.CompletedProcess(argv, 1, "", "ModuleNotFoundError: No module named 'code_mower'\n"))[1])
+            self.assertEqual((len(unprov_calls), any(c[0] == "gh" for c in unprov_calls)), (1, False))
             (home / "Library/LaunchAgents").mkdir(parents=True)
             plist_path = home / "Library/LaunchAgents/actions.runner.owner-demo.plist"
             plist_path.write_bytes(plistlib.dumps({"Label": "actions.runner.owner-demo", "WorkingDirectory": str(existing), "SessionCreate": True}))
@@ -141,7 +152,7 @@ class RunnersTests(unittest.TestCase):
             rel_venv_path = os.path.relpath(venv, Path.cwd())
             dry_rel = runners.run_runners_add(repo="owner/demo", name="mac-demo", venv_path=rel_venv_path, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             self.assertEqual((os.path.isabs(dry_rel["venv_path"]), dry_rel["venv_path"], dry_rel["executed_steps"]), (True, os.path.abspath(str(venv)), []))
-            res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n", ""))[1])
+            res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else (json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n"), ""))[1])
             self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
             self.assertTrue(len(res["executed_steps"]) >= 3 and any("gh variable set" in s for s in res["manual_follow_up"]) and not any("gh variable set" in s for s in res["executed_steps"]))
             # Manual follow-up uses absolute paths everywhere (even with relative --runners-dir) and splits install, runner-scoped SessionCreate removal, start, local+GitHub online/labels readiness check, and variable enablement
@@ -150,8 +161,8 @@ class RunnersTests(unittest.TestCase):
             self.assertTrue("SessionCreate" in mfu[1] and f"<string>{abs_dir}</string>" in mfu[1] and "grep -Fq" in mfu[1])
             self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status" in mfu[3] and "doctor --runner" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
             self.assertIn("Next manual steps:", runners.render_runners_text(res))
-            self.assertEqual((seen_calls[0][0], seen_calls[1][0][0], seen_calls[1][3], seen_calls[1][2], (seen_calls[1][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
-            self.assertNotIn(minted, " ".join(seen_calls[1][0]) + json.dumps(res) + runners.render_runners_text(res))
+            self.assertEqual(("--version" in seen_calls[0][0], seen_calls[1][0], seen_calls[2][0][0], seen_calls[2][3], seen_calls[2][2], (seen_calls[2][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (True, ["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
+            self.assertNotIn(minted, " ".join(seen_calls[2][0]) + json.dumps(res) + runners.render_runners_text(res))
             env_text = (existing / ".env").read_text(encoding="utf-8")
             expected_py = os.path.abspath(str(venv / "bin/python"))
             self.assertEqual((f"CODEX_AUDIT_VENV_PATH={project_dep_venv}" in env_text, f"CODEX_AUDIT_VENV_PATH={os.path.abspath(str(venv))}" in env_text, f"CODE_MOWER_PYTHON={expected_py}" in env_text, f"CODE_MOWER_RUNNER_LABELS={runners.DEFAULT_LABELS}" in env_text, stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, False, True, True, 0o600, False))
@@ -170,6 +181,11 @@ class RunnersTests(unittest.TestCase):
             # Ambient shell CODE_MOWER_PYTHON and CODEX_AUDIT_VENV_PATH are NOT treated as runner-venv overrides, while CODE_MOWER_RUNNER_VENV is
             self.assertEqual(runners.resolve_runner_venv_path(home=home, env={"HOME": str(home), "CODE_MOWER_PYTHON": str(fake_sys_prefix / "bin/python3"), "CODEX_AUDIT_VENV_PATH": str(custom_v2)}), venv)
             self.assertEqual(runners.resolve_runner_venv_path(home=home, env={"HOME": str(home), "CODE_MOWER_RUNNER_VENV": str(custom_v1)}), custom_v1)
+            # Non-absolute CODE_MOWER_PYTHON (~ or relative path) in runner .env is rejected (.env does not expand ~ or relative paths)
+            for rel_py in ("~/.local/share/code-mower/audit-runner-venv/bin/python", "./venv/bin/python"):
+                (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={rel_py}\n", encoding="utf-8")
+                with self.assertRaisesRegex(runners.RunnerError, "must be an absolute path"):
+                    runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
             # Missing specific Python executable inside a valid venv (e.g. bin/python3.11) is rejected
             (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python3.11'}\n", encoding="utf-8")
             (existing / ".env").write_text("USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\n", encoding="utf-8")
