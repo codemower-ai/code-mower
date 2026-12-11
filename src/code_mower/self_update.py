@@ -10,6 +10,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -17,8 +18,6 @@ from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
 from typing import Any
-
-from packaging.version import InvalidVersion, Version
 
 from . import __version__
 from .agent_rules import AGENT_RULES_PATH
@@ -29,6 +28,18 @@ SCHEMA_VERSION = "code_mower.selfUpdate.v1"
 DEFAULT_HTTP_TIMEOUT, INSTALLER_TIMEOUT, VERIFY_TIMEOUT, MAX_PYPI_BYTES = 10.0, 300.0, 15.0, 10 * 1024 * 1024
 VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?\Z")
 VERSION_TOKEN_RE = re.compile(r"code-mower\s+([0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?)")
+_PEP440_RE = re.compile(
+    r"^(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?P<pre_l>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>[0-9]+)?)?"
+    r"(?:(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?"
+    r"(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?\Z",
+    re.IGNORECASE,
+)
+_PRE_RANK = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "pre": 2, "preview": 2, "rc": 2}
+_EXTRA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_REQ_EXTRA_RE = re.compile(r"""\bextra\s*==\s*['"]([A-Za-z0-9._-]+)['"]""")
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_SPEC_EXTRAS_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\[([^\]]+)\]")
 REPO_WORKFLOWS_NOTE = "Repo workflows are upgraded centrally via `code-mower upgrade`; client agents must NOT open repo workflow PRs."
 
 
@@ -46,15 +57,31 @@ class InstallInfo:
     editable: bool = False
 
 
+def _parse_version(raw: str) -> tuple[int, tuple[int, ...], tuple[int, int], tuple[int, int], tuple[int, int]]:
+    """Pure-stdlib PEP 440 version parser returning a canonical comparison key."""
+    m = _PEP440_RE.fullmatch(raw) if isinstance(raw, str) and raw else None
+    if not m:
+        raise ValueError(f"invalid PEP 440 version: {raw!r}")
+    rel = [int(p) for p in m.group("release").split(".")]
+    while len(rel) > 1 and rel[-1] == 0:
+        rel.pop()
+    pre_l = m.group("pre_l")
+    post_raw = m.group("post_n1") if m.group("post_n1") is not None else (m.group("post_n2") or "0" if m.group("post_l") else None)
+    dev_raw = (m.group("dev_n") or "0") if m.group("dev_l") else None
+    pre_key = (-1, 0) if (pre_l is None and post_raw is None and dev_raw is not None) else ((_PRE_RANK[pre_l.lower()], int(m.group("pre_n") or 0)) if pre_l else (3, 0))
+    return (int(m.group("epoch") or 0), tuple(rel), pre_key, (0, 0) if post_raw is None else (1, int(post_raw)), (1, 0) if dev_raw is None else (0, int(dev_raw)))
+
+
 def validate_version(raw: str) -> str:
     """Validate a PyPI version string against the strict allowlist and PEP 440."""
     if not isinstance(raw, str) or not raw or len(raw) > 64 or not VERSION_RE.fullmatch(raw):
         raise ValueError(f"invalid version specifier: {raw!r}")
-    try:
-        Version(raw)
-    except InvalidVersion as exc:
-        raise ValueError(f"invalid PEP 440 version: {raw!r}") from exc
+    _parse_version(raw)
     return raw
+
+
+def _norm_pkg(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def _is_under(path: Path, base: str | None) -> bool:
@@ -65,16 +92,13 @@ def _is_under(path: Path, base: str | None) -> bool:
 
 
 def _parse_direct_url(raw: str | None) -> tuple[str | None, bool]:
-    if not isinstance(raw, str) or not raw.strip():
-        return None, False
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else None
     except json.JSONDecodeError:
-        return None, False
+        parsed = None
     if not isinstance(parsed, dict):
         return None, False
-    url = parsed.get("url") if isinstance(parsed.get("url"), str) else None
-    return url, isinstance(parsed.get("dir_info"), dict) and parsed["dir_info"].get("editable") is True
+    return (parsed["url"] if isinstance(parsed.get("url"), str) else None), (isinstance(parsed.get("dir_info"), dict) and parsed["dir_info"].get("editable") is True)
 
 
 def detect_installation(
@@ -106,6 +130,53 @@ def detect_installation(
     return InstallInfo("unmanaged", exe_str, reason, direct_url, installer)
 
 
+def _dist_installed(name: str) -> bool:
+    try:
+        metadata.distribution(name)
+        return True
+    except metadata.PackageNotFoundError:
+        return False
+
+
+def _detect_installed_extras(info: InstallInfo, *, dist: metadata.Distribution | None = None) -> tuple[str, ...]:
+    """Detect installed optional extras for uv tool, pipx, or pip installations."""
+    venv_root, found = Path(info.executable).parent.parent, []
+    if info.method == "uv":
+        try:
+            data = tomllib.loads((venv_root / "uv-receipt.toml").read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            data = {}
+        reqs = data.get("tool", {}).get("requirements", []) if isinstance(data.get("tool"), dict) else []
+        for req in reqs if isinstance(reqs, list) else []:
+            if isinstance(req, dict) and _norm_pkg(str(req.get("name", ""))) == PACKAGE_NAME and isinstance(req.get("extras"), list):
+                found.extend(str(e).strip() for e in req["extras"])
+            elif isinstance(req, str) and (m := _SPEC_EXTRAS_RE.match(req)) and _norm_pkg(m.group(1)) == PACKAGE_NAME:
+                found.extend(p.strip() for p in m.group(2).split(","))
+    elif info.method == "pipx":
+        try:
+            main_pkg = json.loads((venv_root / "pipx_metadata.json").read_text(encoding="utf-8")).get("main_package")
+        except (OSError, json.JSONDecodeError, AttributeError):
+            main_pkg = None
+        if isinstance(main_pkg, dict):
+            if isinstance(main_pkg.get("suffix"), str):
+                found.extend(p.strip() for c in re.findall(r"\[([^\]]+)\]", main_pkg["suffix"]) for p in c.split(","))
+            if isinstance(main_pkg.get("package_or_url"), str) and (m := _SPEC_EXTRAS_RE.match(main_pkg["package_or_url"])) and _norm_pkg(m.group(1)) == PACKAGE_NAME:
+                found.extend(p.strip() for p in m.group(2).split(","))
+            if isinstance(main_pkg.get("extras"), list):
+                found.extend(str(e).strip() for e in main_pkg["extras"])
+    elif info.method == "pip" and (dist is not None or os.path.abspath(info.executable) == os.path.abspath(sys.executable)):
+        try:
+            requires = (dist.requires if dist is not None else metadata.requires(PACKAGE_NAME)) or []
+        except metadata.PackageNotFoundError:
+            requires = []
+        by_extra: dict[str, set[str]] = {}
+        for req in requires:
+            if (em := _REQ_EXTRA_RE.search(req)) and (nm := _REQ_NAME_RE.match(req)):
+                by_extra.setdefault(em.group(1).strip(), set()).add(nm.group(1))
+        found.extend(ex for ex, pkgs in by_extra.items() if pkgs and all(_dist_installed(p) for p in pkgs))
+    return tuple(sorted({e.lower() for e in found if _EXTRA_RE.fullmatch(e)}))
+
+
 def manual_update_guidance(info: InstallInfo) -> str:
     if info.method == "editable":
         return "Editable checkout detected: run `git pull` and reinstall (e.g. `python -m pip install -e .`)."
@@ -117,8 +188,7 @@ def manual_update_guidance(info: InstallInfo) -> str:
 def _tool_python(info: InstallInfo, *, which: Callable[[str], str | None]) -> str:
     exe_path = Path(info.executable)
     try:
-        resolved = exe_path.resolve(strict=True)
-        venv_root = exe_path.parent.parent.resolve(strict=True)
+        resolved, venv_root = exe_path.resolve(strict=True), exe_path.parent.parent.resolve(strict=True)
     except OSError:
         resolved = venv_root = None
     if resolved is not None and venv_root is not None and not resolved.is_relative_to(venv_root) and resolved.is_file():
@@ -128,11 +198,13 @@ def _tool_python(info: InstallInfo, *, which: Callable[[str], str | None]) -> st
 
 
 def build_update_command(
-    info: InstallInfo, version: str, *, which: Callable[[str], str | None] | None = None
+    info: InstallInfo, version: str, *, which: Callable[[str], str | None] | None = None, extras: Sequence[str] | None = None
 ) -> list[str]:
     """Return the exact version-pinned subprocess argv (`shell=False`) for the detected installer."""
     resolve = shutil.which if which is None else which
-    spec = f"{PACKAGE_NAME}=={validate_version(version)}"
+    raw_extras = _detect_installed_extras(info) if extras is None else extras
+    valid_extras = sorted({e.lower() for e in raw_extras if isinstance(e, str) and _EXTRA_RE.fullmatch(e)})
+    spec = f"{PACKAGE_NAME}[{','.join(valid_extras)}]=={validate_version(version)}" if valid_extras else f"{PACKAGE_NAME}=={validate_version(version)}"
     if info.method == "uv":
         if not resolve("uv"):
             raise SelfUpdateError("`uv` executable not found on PATH")
@@ -146,39 +218,44 @@ def build_update_command(
     raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
 
 
-def fetch_pypi_version(
-    target_version: str | None = None, *, timeout: float = DEFAULT_HTTP_TIMEOUT, opener: Callable[..., Any] | None = None
-) -> str:
+def _match_installable_release(releases: Mapping[str, Any], wanted: str, *, required: bool) -> str | None:
+    wanted_v = _parse_version(wanted)
+    for rel_key, files in releases.items():
+        if not isinstance(rel_key, str):
+            continue
+        try:
+            if _parse_version(rel_key) != wanted_v:
+                continue
+            if not (isinstance(files, list) and any(isinstance(f, dict) and not f.get("yanked", False) and bool(f.get("url")) for f in files)):
+                raise SelfUpdateError(f"version {wanted} has no downloadable non-yanked files on PyPI")
+            return validate_version(rel_key)
+        except ValueError:
+            continue
+    if required:
+        raise SelfUpdateError(f"version {wanted} not found on PyPI")
+    return None
+
+
+def fetch_pypi_version(target_version: str | None = None, *, timeout: float = DEFAULT_HTTP_TIMEOUT, opener: Callable[..., Any] | None = None) -> str:
     """Query the PyPI JSON API with safe TLS and a bounded timeout."""
-    open_url = urllib.request.urlopen if opener is None else opener
     validated = validate_version(target_version) if target_version is not None else None
     req = urllib.request.Request(PYPI_JSON_URL, headers={"Accept": "application/json", "User-Agent": f"{PACKAGE_NAME}/{__version__}"})
     try:
-        with open_url(req, timeout=timeout, context=ssl.create_default_context()) as resp:
+        with (urllib.request.urlopen if opener is None else opener)(req, timeout=timeout, context=ssl.create_default_context()) as resp:
             payload = json.loads(resp.read(MAX_PYPI_BYTES).decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SelfUpdateError(f"failed to query PyPI ({PYPI_JSON_URL}): {exc}") from exc
     if not isinstance(payload, dict):
         raise SelfUpdateError("unexpected PyPI response payload")
+    releases = payload.get("releases")
     if validated is not None:
-        releases = payload.get("releases")
-        if isinstance(releases, dict) and releases:
-            req_v = Version(validated)
-            for rel_key in releases:
-                if not isinstance(rel_key, str):
-                    continue
-                try:
-                    if Version(rel_key) == req_v:
-                        return validate_version(rel_key)
-                except (InvalidVersion, ValueError):
-                    continue
-            raise SelfUpdateError(f"version {validated} not found on PyPI")
-        return validated
+        return (_match_installable_release(releases, validated, required=True) or validated) if (isinstance(releases, dict) and releases) else validated
     latest = payload.get("info", {}).get("version") if isinstance(payload.get("info"), dict) else None
     try:
-        return validate_version(latest)
+        latest_valid = validate_version(latest)
     except ValueError as exc:
         raise SelfUpdateError(f"PyPI returned invalid version: {latest!r}") from exc
+    return (_match_installable_release(releases, latest_valid, required=False) or latest_valid) if (isinstance(releases, dict) and releases) else latest_valid
 
 
 def _verify_installed_version(
@@ -187,9 +264,8 @@ def _verify_installed_version(
     sibling = Path(info.executable).parent / ("code-mower.exe" if os.name == "nt" else "code-mower")
     argv = [info.executable, "-m", "code_mower.cli", "--version"]
     if info.method != "pip":
-        if sibling.is_file():
-            argv = [str(sibling), "--version"]
-        elif (resolved := which("code-mower")):
+        resolved = str(sibling) if sibling.is_file() else which("code-mower")
+        if resolved:
             argv = [resolved, "--version"]
     try:
         proc = run(argv, shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT)
@@ -209,10 +285,7 @@ def _build_report(
         "current_version": current_version, "target_version": target_version, "new_version": new_version,
         "installer": info.method, "installer_reason": info.reason, "command": command,
         "agent_rules_path": AGENT_RULES_PATH, "agent_rules_present": ((cwd or Path.cwd()) / AGENT_RULES_PATH).is_file(),
-        "agent_update_summary": {
-            "old_version": current_version, "new_version": new_version, "installer": info.method,
-            "repo_workflows_note": REPO_WORKFLOWS_NOTE, "agent_rules": AGENT_RULES_PATH,
-        },
+        "agent_update_summary": {"old_version": current_version, "new_version": new_version, "installer": info.method, "repo_workflows_note": REPO_WORKFLOWS_NOTE, "agent_rules": AGENT_RULES_PATH},
     }
     for key, val in (("update_available", update_available), ("verified", verified), ("error", error)):
         if val is not None:
@@ -225,14 +298,8 @@ def _build_report(
 def render_update_summary(report: Mapping[str, Any]) -> str:
     s = report["agent_update_summary"]
     rules = f"{AGENT_RULES_PATH} ({'present in repo' if report['agent_rules_present'] else 'see this file in Code Mower repos'})"
-    lines = [
-        "AGENT_UPDATE_SUMMARY", f"status: {report['status']}",
-        f"version: {s['old_version']} -> {s['new_version'] or 'unknown'}",
-        f"installer: {s['installer']}", f"repo_workflows: {s['repo_workflows_note']}", f"agent_rules: {rules}",
-    ]
-    for key in ("guidance", "error"):
-        if report.get(key):
-            lines.append(f"{key}: {report[key]}")
+    lines = ["AGENT_UPDATE_SUMMARY", f"status: {report['status']}", f"version: {s['old_version']} -> {s['new_version'] or 'unknown'}", f"installer: {s['installer']}", f"repo_workflows: {s['repo_workflows_note']}", f"agent_rules: {rules}"]
+    lines.extend(f"{k}: {report[k]}" for k in ("guidance", "error") if report.get(k))
     return "\n".join(lines) + "\n"
 
 
@@ -246,17 +313,16 @@ def run_self_update(
     info = install_info if install_info is not None else detect_installation()
     if check:
         target = fetch_pypi_version(validated, opener=opener)
-        cur_v, tgt_v = Version(current_version), Version(target)
+        cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
         avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
         status = "unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if avail else "up_to_date")
-        new_ver = target if avail else current_version
-        return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=new_ver, check_only=True, update_available=avail, cwd=cwd)
+        return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=target if avail else current_version, check_only=True, update_available=avail, cwd=cwd)
 
     if info.method in {"editable", "unmanaged"}:
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
     if validated is None:
         target = fetch_pypi_version(None, opener=opener)
-        if Version(current_version) >= Version(target):
+        if _parse_version(current_version) >= _parse_version(target):
             return _build_report(status="up_to_date", ok=True, info=info, current_version=current_version, target_version=target, new_version=current_version, check_only=False, verified=True, cwd=cwd)
     else:
         target = validated
@@ -271,18 +337,17 @@ def run_self_update(
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise SelfUpdateError(f"installer failed ({' '.join(argv)}): {detail[-1] if detail else f'exit code {proc.returncode}'}")
 
-    verified_version = _verify_installed_version(info, run=runner, which=resolver)
-    if verified_version is None or Version(verified_version) != Version(target):
-        if verified_version is None:
+    verified = _verify_installed_version(info, run=runner, which=resolver)
+    if verified is None or _parse_version(verified) != _parse_version(target):
+        if verified is None:
             msg = f"installer succeeded, but post-install version verification failed (expected {target})"
-        elif Version(verified_version) == Version(current_version):
-            msg = f"installer succeeded, but post-install verification still reported old version {verified_version} instead of target {target}"
         else:
-            msg = f"installer succeeded, but post-install verification reported {verified_version} instead of target {target}"
-        return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target, new_version=verified_version, check_only=False, command=argv, verified=False, error=msg, cwd=cwd)
+            kind = "still reported old version " if _parse_version(verified) == _parse_version(current_version) else "reported "
+            msg = f"installer succeeded, but post-install verification {kind}{verified} instead of target {target}"
+        return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=False, error=msg, cwd=cwd)
 
-    status = "updated" if Version(verified_version) != Version(current_version) else "up_to_date"
-    return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=verified_version, check_only=False, command=argv, verified=True, cwd=cwd)
+    status = "updated" if _parse_version(verified) != _parse_version(current_version) else "up_to_date"
+    return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=True, cwd=cwd)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -294,13 +359,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         report = run_self_update(version=args.version, check=args.check)
     except (ValueError, SelfUpdateError) as exc:
-        if args.json:
-            print(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True))
-        else:
-            print(f"error: {exc}", file=sys.stderr)
+        print(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
         return 1
-    if args.json:
-        print(json.dumps(report, indent=2, sort_keys=True))
-    else:
-        print(render_update_summary(report), end="", file=sys.stdout if report["ok"] else sys.stderr)
+    print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_update_summary(report), end="\n" if args.json else "", file=sys.stdout if (args.json or report["ok"]) else sys.stderr)
     return 0 if report["ok"] else 1
