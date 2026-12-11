@@ -34,11 +34,11 @@ def _marker(*, sha: str, lane: str, verdict: str, findings: list[dict], complete
     return {"id": 55, "user": {"login": login}, "created_at": "2026-12-11T01:00:00Z", "body": f"## {lane.title()} audit\n\nHead SHA: `{sha}`\n{extra}<!-- CODE_MOWER_AUDIT_FINDINGS: {tok} -->\n<!-- {lane.upper()}_AUDIT_STATE: {lane}-audit-{st} -->\n"}
 
 
-def _write_local(root: Path, filename: str, lane_id: str, verdict: str, created_at: str, findings: list[dict], *, pr: int = 1225, sha: str = SHA_CURR, head_sha_start: str | None = None, sha_dir: str | None = None) -> None:
+def _write_local(root: Path, filename: str, lane_id: str, verdict: str, created_at: str, findings: list[dict], *, pr: int = 1225, sha: str = SHA_CURR, head_sha_start: str | None = None, sha_dir: str | None = None, comment_body: str = "Audit summary") -> None:
     d = root / REPO.replace("/", "__") / f"pr-{pr}" / (sha_dir or sha[:16])
     d.mkdir(parents=True, exist_ok=True)
     start_sha = sha if head_sha_start is None else head_sha_start
-    (d / filename).write_text(json.dumps({"schema": VERDICT_ARTIFACT_SCHEMA, "lane_id": lane_id, "repo": REPO, "pr_number": pr, "head_sha_start": start_sha, "head_sha_end": sha, "verdict": verdict, "trailer": "", "comment_body": "Audit summary", "created_at": created_at, "findings": findings}), encoding="utf-8")
+    (d / filename).write_text(json.dumps({"schema": VERDICT_ARTIFACT_SCHEMA, "lane_id": lane_id, "repo": REPO, "pr_number": pr, "head_sha_start": start_sha, "head_sha_end": sha, "verdict": verdict, "trailer": "", "comment_body": comment_body, "created_at": created_at, "findings": findings}), encoding="utf-8")
 
 
 class AuditFindingsTests(unittest.TestCase):
@@ -151,6 +151,18 @@ class AuditFindingsTests(unittest.TestCase):
             rc_hg, out_hg, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root), "--json"], gh_api=lambda _a: [meta_huge])
             data_hg = json.loads(out_hg)
             self.assertEqual((rc_hg, data_hg["source"], data_hg["lanes"][0]["created_at"], data_hg["lanes"][0]["findings_available"]), (0, "pr_comment", None, False))
+
+            # Undated local artifact must NOT replace a timestamped published verdict; context-bound local artifacts fail closed.
+            with tempfile.TemporaryDirectory() as tmp3:
+                root3 = Path(tmp3)
+                _write_local(root3, "20261211T000012Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "", [{"finding_id": "F7", "severity": "P1", "file": "src/a.py", "line": 2, "title": "Undated"}])
+                rc_ud, out_ud, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--verdicts-dir", str(root3), "--json"], gh_api=lambda _a: [meta_same])
+                data_ud = json.loads(out_ud)
+                self.assertEqual((rc_ud, data_ud["source"], data_ud["lanes"][0]["findings_available"]), (0, "pr_comment", False))
+
+                _write_local(root3, "20261211T000013Z-claude-audit-pass.json", "claude-audit", "PASS", "2026-12-11T00:00:13Z", [], comment_body="<!-- CODE_MOWER_CONTEXT_REVIEW: ctx -->")
+                rc_cb, out_cb, _ = self._run(["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "claude", "--verdicts-dir", str(root3), "--local-only", "--json"])
+                self.assertEqual((rc_cb, json.loads(out_cb)["error"]), (1, "CONTEXT_BOUND_ARTIFACT"))
 
     def test_validation_gh_failures_and_cli_dispatch(self) -> None:
         for argv in (["--repo", "../evil", "--pr", "1", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "0", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "abc", "--sha", SHA_CURR, "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", "deadbeef", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--local-only", "--json"], ["--repo", REPO, "--pr", "1", "--sha", SHA_CURR, "--lane", "bogus", "--local-only", "--json"]):

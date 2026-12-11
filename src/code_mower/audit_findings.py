@@ -316,7 +316,12 @@ def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str,
         sort_key, iso_ts = ((1, parsed_ts[0], entry.name), parsed_ts[1]) if parsed_ts else ((0, 0.0, entry.name), None)
         if lane not in best or sort_key > best[lane][0]:
             best[lane] = (sort_key, payload, iso_ts, verdict)
-    return {lane: _lane_entry(lane, verdict, iso_ts, payload) for lane, (_, payload, iso_ts, verdict) in best.items()}
+    results: dict[str, dict[str, Any]] = {}
+    for lane, (_, payload, iso_ts, verdict) in best.items():
+        if "CODE_MOWER_CONTEXT_REVIEW:" in str(payload.get("comment_body") or ""):
+            raise AuditFindingsError("CONTEXT_BOUND_ARTIFACT", "context-bound verdict artifacts require the authorized context path")
+        results[lane] = _lane_entry(lane, verdict, iso_ts, payload)
+    return results
 
 
 def _can_supplement_published(pub: Mapping[str, Any], local: Mapping[str, Any], *, pub_epoch: int | None = None) -> bool:
@@ -324,8 +329,10 @@ def _can_supplement_published(pub: Mapping[str, Any], local: Mapping[str, Any], 
         return False
     parsed_pub = None if pub_epoch is not None else mcp_server._parse_utc_timestamp(pub.get("created_at"))
     pub_ts = float(pub_epoch) if pub_epoch is not None else (parsed_pub[0] if parsed_pub is not None else None)
+    if pub_ts is None:
+        return True
     loc_ts = mcp_server._parse_utc_timestamp(local.get("created_at"))
-    return not (pub_ts is not None and loc_ts is not None and loc_ts[0] < pub_ts)
+    return loc_ts is not None and loc_ts[0] >= pub_ts
 
 
 def fetch_audit_findings(*, repo: str, pr: object, sha: str | None = None, lane: str = "all", verdicts_dir: Path | str | None = None, local_only: bool = False, gh_api: Callable[[Sequence[str]], Any] | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
