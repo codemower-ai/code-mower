@@ -242,7 +242,7 @@ class SelfUpdateTests(unittest.TestCase):
             rep = self_update.run_self_update(version="1.9.0", current_version="1.8.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
             self.assertEqual((rep["ok"], rep["status"], rep["runner_venv"]["status"], rep["runner_venv"]["after_version"]), (True, "updated", "updated", "1.9.0"))
             self.assertIn("runner_venv: 1.8.0 -> 1.9.0 (updated)", self_update.render_update_summary(rep))
-            self.assertTrue(any(c[0] == str(rv / "bin/pip") and "code-mower==1.9.0" in c for c in calls))
+            self.assertTrue(any(c[:3] == [str(rv / "bin/python"), "-m", "pip"] and "code-mower==1.9.0" in c for c in calls))
             skip_calls: list[list[str]] = []
             skipped = self_update.run_self_update(version="1.9.0", current_version="1.8.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: (skip_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", ""))[1], env={"HOME": str(root)}, home=root)
             self.assertEqual((skipped["ok"], skipped["runner_venv"]["status"], any(str(rv) in c[0] for c in skip_calls)), (True, "skipped", False))

@@ -53,6 +53,7 @@ class RunnersTests(unittest.TestCase):
         self.assertEqual((rep["host"], up["host"], add_ssh["host"], seen[0][1], seen[0][0][:7]), ("ops@mac-mini.local", "ops@mac-mini.local", "ops@mac-mini.local", False, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "ops@mac-mini.local"]))
         self.assertEqual((seen[0][2], seen[1][2], seen[2][2]), (runners.REMOTE_STATUS_SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT))
         self.assertGreaterEqual(runners.REMOTE_STATUS_SSH_TIMEOUT, 120.0)
+        self.assertGreater(runners.REMOTE_STATUS_SSH_TIMEOUT, runners.MAX_LOCAL_STATUS_SECONDS)
         self.assertGreater(runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.MAX_LOCAL_UPGRADE_SECONDS)
         self.assertGreater(runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.UPGRADE_TIMEOUT)
         self.assertTrue("code-mower runners status --json" in seen[0][0][7] and "code-mower runners upgrade --target 1.9.0 --json --dry-run" in seen[1][0][7])
@@ -203,7 +204,7 @@ class RunnersTests(unittest.TestCase):
             (r1 / ".runner").write_text(json.dumps({"agentName": "r1"}), encoding="utf-8")
             dry_calls, step, exec_calls = [], {"upgraded": False}, []
             dry = runners.upgrade_runner_venv(venv_path=venv, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: (dry_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))[1])
-            self.assertEqual((dry["ok"], dry["status"], dry["before_version"], dry["affected_runners"], dry["command"], len(dry_calls)), (True, "dry_run", "1.8.0", ["r1"], [str(venv / "bin/pip"), "install", "--upgrade", "code-mower==1.9.0"], 1))
+            self.assertEqual((dry["ok"], dry["status"], dry["before_version"], dry["affected_runners"], dry["command"], len(dry_calls)), (True, "dry_run", "1.8.0", ["r1"], [str(venv / "bin/python"), "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"], 1))
             up = runners.upgrade_runner_venv(venv_path=venv, target="1.9.0", home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, **_kw: (exec_calls.append((list(argv), shell)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if step["upgraded"] else "code-mower 1.8.0\n", "") if "--version" in argv else (step.update(upgraded=True) or subprocess.CompletedProcess(argv, 0, "ok\n", "")))[1])
             self.assertEqual((up["ok"], up["status"], up["before_version"], up["after_version"], all(s is False for _, s in exec_calls)), (True, "updated", "1.8.0", "1.9.0", True))
             self.assertIn("1.8.0 -> 1.9.0", runners.render_runners_text(up))
@@ -266,7 +267,7 @@ class RunnersTests(unittest.TestCase):
             mfu, abs_dir = res["manual_follow_up"], str(existing.resolve())
             self.assertTrue(abs_dir in mfu[0] and "./svc.sh install" in mfu[0] and "sudo " not in mfu[0] and "./svc.sh start" not in mfu[0])
             self.assertTrue("SessionCreate" in mfu[1] and "PlistBuddy -c 'Print :WorkingDirectory'" in mfu[1] and abs_dir in mfu[1] and "grep -Fq" not in mfu[1])
-            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status" in mfu[3] and "doctor --runner" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
+            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status" in mfu[3] and "doctor --runner --packaged-starter" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
             # Runner directory containing XML-special '&' uses parsed PlistBuddy WorkingDirectory comparison on macOS, while Linux emits sudo ./svc.sh install/start + Linux/X64 labels without PlistBuddy
             amp_dir = home / "runners&ops"
             with mock.patch.object(runners.sys, "platform", "darwin"), mock.patch.object(runners.platform, "machine", return_value="arm64"):

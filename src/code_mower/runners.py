@@ -36,8 +36,8 @@ DEFAULT_ENABLED_VAR = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
 RUNNER_VENV_ENV_KEY, RUNNER_PYTHON_ENV_KEY = "CODE_MOWER_RUNNER_VENV", "CODE_MOWER_PYTHON"
 SYSTEM_SYSTEMD_DIR = Path("/etc/systemd/system")
 SSH_TIMEOUT, UPGRADE_TIMEOUT, VERIFY_TIMEOUT, GH_TIMEOUT = 30.0, 300.0, 15.0, 30.0
-MAX_LOCAL_UPGRADE_SECONDS = 600.0
-REMOTE_STATUS_SSH_TIMEOUT = SSH_TIMEOUT + 6 * VERIFY_TIMEOUT
+MAX_LOCAL_STATUS_SECONDS, MAX_LOCAL_UPGRADE_SECONDS = 90.0, 600.0
+REMOTE_STATUS_SSH_TIMEOUT = MAX_LOCAL_STATUS_SECONDS + SSH_TIMEOUT + 30.0
 REMOTE_UPGRADE_SSH_TIMEOUT = MAX_LOCAL_UPGRADE_SECONDS + SSH_TIMEOUT + 60.0
 _HOST_RE, _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
@@ -505,8 +505,19 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
         *(f"runner {r['name']}: {r['env_read_error']}" for r in cm_runners if r.get("env_read_error")),
         *(f"runner {r['name']}: {r['invalid_code_mower_python']}" for r in cm_runners if r.get("invalid_code_mower_python")),
     ]
+    status_deadline = time.monotonic() + MAX_LOCAL_STATUS_SECONDS
+    status_budget_exhausted = False
+
+    def _probe_bounded(py: Path) -> str | None:
+        nonlocal status_budget_exhausted
+        rem = status_deadline - time.monotonic()
+        if rem <= 0:
+            status_budget_exhausted = True
+            return None
+        return _probe_python_version(py, run=runner, env=env_map, timeout=min(VERIFY_TIMEOUT, rem))
+
     venv_ok, resolved_py, venv_err = _validate_venv_dir(resolved_venv)
-    venv_version = _probe_python_version(resolved_py, run=runner, env=env_map) if (venv_ok and resolved_py is not None) else None
+    venv_version = _probe_bounded(resolved_py) if (venv_ok and resolved_py is not None) else None
     drift = bool(venv_version and _parse_version(venv_version) != _parse_version(current_version))
     resolved_real = os.path.realpath(str(resolved_venv))
     resolved_py_key = os.path.abspath(str(resolved_py)) if (venv_ok and resolved_py is not None) else None
@@ -521,7 +532,7 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
         probe_py = Path(os.path.abspath(r_py_str)) if r_py_str else default_py
         py_key = os.path.abspath(str(probe_py)) if (r_ok and probe_py is not None) else None
         if py_key is not None and py_key not in py_cache:
-            py_cache[py_key] = _probe_python_version(probe_py, run=runner, env=env_map)
+            py_cache[py_key] = _probe_bounded(probe_py)
         r_ver = py_cache.get(py_key) if py_key is not None else None
         r["venv_version"] = r_ver
         same_venv = r_real == resolved_real
@@ -545,6 +556,7 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
         *(f"runner {r['name']} .env is missing required service variables: {', '.join(r['missing_required_env'])}" for r in cm_runners if r.get("missing_required_env")),
         *([venv_err or f"shared runner venv missing: {resolved_venv}"] if not venv_ok else ([f"code-mower not installed in runner venv: {resolved_venv}"] if venv_version is None else ([f"runner venv version ({venv_version}) differs from CLI version ({current_version})"] if _parse_version(venv_version) != _parse_version(current_version) else []))),
         *other_venv_issues,
+        *([f"runner status probe exceeded overall {int(MAX_LOCAL_STATUS_SECONDS)}s timeout budget"] if status_budget_exhausted else []),
     ]
     return {"schema_version": SCHEMA_VERSION, "action": "status", "ok": True, "healthy": not issues, "host": "local", "cli_version": current_version, "venv_path": str(resolved_venv), "venv_exists": venv_ok, "venv_version": venv_version, "version_drift": drift, "runner_count": len(runners), "runners": runners, "session_create_plists": cm_sc_plists, "issues": issues}
 
@@ -635,11 +647,8 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
     non_null_before = [v for v in before_versions.values() if v is not None]
     before_version = min(non_null_before, key=_parse_version) if (len(non_null_before) == len(target_pys) and non_null_before) else None
     spec = f"{PACKAGE_NAME}=={validated_target}" if validated_target else PACKAGE_NAME
-    pip_bin = resolved_venv / "bin/pip"
 
     def _cmd_for_py(p: Path) -> list[str]:
-        if not configured_pys and _lstat(pip_bin, "reg") and os.access(pip_bin, os.X_OK) and Path(os.path.abspath(str(pip_bin))).is_relative_to(Path(os.path.abspath(str(resolved_venv)))):
-            return [str(pip_bin), "install", "--upgrade", spec]
         return [str(p), "-m", "pip", "install", "--upgrade", spec]
 
     def _ver_ok(v: str | None) -> bool:
@@ -725,7 +734,7 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
         f"cd {quoted_runner_dir} && {svc_prefix}./svc.sh install",
         *([f"for plist in ~/Library/LaunchAgents/actions.runner.*.plist; do [ \"$(/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' \"$plist\" 2>/dev/null)\" = {quoted_runner_dir} ] && /usr/libexec/PlistBuddy -c 'Delete :SessionCreate' \"$plist\" 2>/dev/null || true; done  # macOS: remove SessionCreate from this runner's plist only before starting"] if is_macos else []),
         f"cd {quoted_runner_dir} && {svc_prefix}./svc.sh start",
-        f"code-mower runners status && code-mower doctor --runner --runner-env-file {shlex.quote(env_file_abs)} && gh api repos/{valid_repo}/actions/runners --jq '.runners[] | select(.name == \"{valid_name}\" and .status == \"online\") | {{name, status, labels: [.labels[].name]}}'  # confirm runner online with expected labels and healthy auth before enabling dispatch",
+        f"code-mower runners status && code-mower doctor --runner --packaged-starter --runner-env-file {shlex.quote(env_file_abs)} && gh api repos/{valid_repo}/actions/runners --jq '.runners[] | select(.name == \"{valid_name}\" and .status == \"online\") | {{name, status, labels: [.labels[].name]}}'  # confirm runner online with expected labels and healthy auth before enabling dispatch",
         f"gh variable set {valid_enabled_var} --body true --repo {valid_repo}",
     ]
     base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "enabled_var": valid_enabled_var, "runner_dir": runner_dir_abs, "venv_path": str(resolved_venv), "python_path": venv_python, "venv_valid": venv_ok, "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "config_executed": False, "session_create_stripped": [], "executed_steps": [], "manual_follow_up": manual_follow_up, "steps": [*auto_steps, *manual_follow_up]}
