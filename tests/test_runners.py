@@ -51,7 +51,8 @@ class RunnersTests(unittest.TestCase):
         rep, up = runners.run_runners_status(host="ops@mac-mini.local", runners_dir="~/runners", run=fake_ssh), runners.upgrade_runner_venv(host="ops@mac-mini.local", target="1.9.0", dry_run=True, run=fake_ssh)
         add_ssh = runners.run_runners_add(repo="owner/demo", name="mac-demo", host="ops@mac-mini.local", dry_run=True, run=fake_ssh)
         self.assertEqual((rep["host"], up["host"], add_ssh["host"], seen[0][1], seen[0][0][:7]), ("ops@mac-mini.local", "ops@mac-mini.local", "ops@mac-mini.local", False, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "ops@mac-mini.local"]))
-        self.assertEqual((seen[0][2], seen[1][2], seen[2][2]), (runners.SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT))
+        self.assertEqual((seen[0][2], seen[1][2], seen[2][2]), (runners.REMOTE_STATUS_SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT))
+        self.assertGreaterEqual(runners.REMOTE_STATUS_SSH_TIMEOUT, 120.0)
         self.assertGreater(runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.UPGRADE_TIMEOUT)
         self.assertTrue("code-mower runners status --json" in seen[0][0][7] and "code-mower runners upgrade --target 1.9.0 --json --dry-run" in seen[1][0][7])
         # Structured remote JSON errors (exit 1 + JSON on stdout) are preserved rather than masked as SSH transport errors
@@ -186,6 +187,11 @@ class RunnersTests(unittest.TestCase):
                 runners.upgrade_runner_venv(venv_path=non_exec_venv, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
             with self.assertRaisesRegex(runners.RunnerError, "executable python binary"):
                 runners.run_runners_add(repo="owner/demo", name="mac-demo", venv_path=non_exec_venv, home=home, env={"HOME": str(home)}, run=no_run)
+            # Invalid UTF-8 in existing <runner_dir>/.env fails BEFORE probing venv, minting registration token, or invoking config.sh
+            (existing / ".env").write_bytes(b"\xff\xfeBROKEN=1\n")
+            with self.assertRaisesRegex(runners.RunnerError, "failed to read existing"):
+                runners.run_runners_add(repo="owner/demo", name="mac-demo", venv_path=venv, home=home, env={"HOME": str(home)}, run=no_run)
+            (existing / ".env").unlink()
             no_run.assert_not_called()
             # Unprovisioned venv (python exists but code-mower runtime not installed) fails BEFORE minting registration token
             unprov_calls: list[list[str]] = []
@@ -252,6 +258,18 @@ class RunnersTests(unittest.TestCase):
                 (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={rel_py}\n", encoding="utf-8")
                 with self.assertRaisesRegex(runners.RunnerError, "must be an absolute path"):
                     runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
+            # Non-Python binary basename (e.g. bin/pip) in CODE_MOWER_PYTHON is rejected
+            (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/pip'}\n", encoding="utf-8")
+            with self.assertRaisesRegex(runners.RunnerError, "not a Python interpreter"):
+                runners.upgrade_runner_venv(target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)})
+            # Exact configured interpreter (e.g. bin/python3.12) is probed directly during `runners status`
+            py312 = custom_v1 / "bin/python3.12"
+            py312.write_text("", encoding="utf-8")
+            os.chmod(py312, 0o755)
+            (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={py312}\n", encoding="utf-8")
+            probed_bins: list[str] = []
+            py312_rep = runners.run_runners_status(home=home, venv_path=custom_v1, current_version="1.9.0", env={"HOME": str(home)}, run=lambda argv, **_kw: (probed_bins.append(argv[0]), subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n" if argv[0].endswith("python3.12") else "code-mower 1.9.0\n", ""))[1])
+            self.assertEqual((str(py312) in probed_bins, py312_rep["healthy"], py312_rep["version_drift"], any("python3.12" in i and "1.8.0" in i for i in py312_rep["issues"])), (True, False, True, True))
             # Missing specific Python executable inside a valid venv (e.g. bin/python3.11) is rejected
             (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python3.11'}\n", encoding="utf-8")
             (existing / ".env").write_text("USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\n", encoding="utf-8")

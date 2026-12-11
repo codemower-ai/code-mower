@@ -35,10 +35,12 @@ DEFAULT_ENABLED_VAR = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
 RUNNER_VENV_ENV_KEY, RUNNER_PYTHON_ENV_KEY = "CODE_MOWER_RUNNER_VENV", "CODE_MOWER_PYTHON"
 SYSTEM_SYSTEMD_DIR = Path("/etc/systemd/system")
 SSH_TIMEOUT, UPGRADE_TIMEOUT, VERIFY_TIMEOUT, GH_TIMEOUT = 30.0, 300.0, 15.0, 30.0
+REMOTE_STATUS_SSH_TIMEOUT = SSH_TIMEOUT + 6 * VERIFY_TIMEOUT
 REMOTE_UPGRADE_SSH_TIMEOUT = UPGRADE_TIMEOUT + 2 * VERIFY_TIMEOUT + SSH_TIMEOUT
 _HOST_RE, _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
 _ENV_LABEL_KEYS, _REQUIRED_ENV_KEYS = ("CODE_MOWER_RUNNER_LABELS", "ACTIONS_RUNNER_LABELS", "RUNNER_LABELS"), ("USER", "LOGNAME", "SHELL", "LANG")
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -153,6 +155,8 @@ def _venv_root_from_python(raw: str | Path) -> tuple[Path | None, str | None]:
     if not raw_text or any(c in raw_text for c in ("\x00", "\r", "\n")) or not os.path.isabs(raw_text):
         return None, f"invalid {RUNNER_PYTHON_ENV_KEY} ({raw!r}): must be an absolute path (runner .env does not expand ~ or relative paths)"
     py_path = Path(os.path.abspath(raw_text))
+    if not _PYTHON_BIN_RE.fullmatch(py_path.name):
+        return None, f"invalid {RUNNER_PYTHON_ENV_KEY} ({raw}): basename {py_path.name!r} is not a Python interpreter"
     if not (os.path.isfile(py_path) and os.access(py_path, os.X_OK)):
         return None, f"invalid {RUNNER_PYTHON_ENV_KEY} ({raw}): executable not found or not executable"
     root = py_path.parent.parent if py_path.parent.name in {"bin", "Scripts"} else py_path.parent
@@ -220,13 +224,16 @@ def detect_local_runner_venv(*, env: Mapping[str, str] | None = None, home: Path
     return None
 
 
+def _probe_python_version(py_bin: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> str | None:
+    with suppress(OSError, subprocess.SubprocessError, ValueError):
+        proc = (subprocess.run if run is None else run)([str(py_bin), "-P", "-m", "code_mower.cli", "--version"], shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT, env={k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"})
+        return validate_version(m.group(1)) if proc.returncode == 0 and (m := VERSION_TOKEN_RE.search(proc.stdout or "")) else None
+    return None
+
+
 def probe_venv_version(venv_path: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> str | None:
     ok, py_bin, _ = _validate_venv_dir(venv_path)
-    if ok and py_bin is not None:
-        with suppress(OSError, subprocess.SubprocessError, ValueError):
-            proc = (subprocess.run if run is None else run)([str(py_bin), "-P", "-m", "code_mower.cli", "--version"], shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT, env={k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"})
-            return validate_version(m.group(1)) if proc.returncode == 0 and (m := VERSION_TOKEN_RE.search(proc.stdout or "")) else None
-    return None
+    return _probe_python_version(py_bin, run=run, env=env) if (ok and py_bin is not None) else None
 
 
 def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", service_name: str | None = None, session_create: bool = False, home: Path | None = None) -> dict[str, Any]:
@@ -419,7 +426,7 @@ def _atomic_write(path: Path, data: bytes, mode: int) -> None:
 def run_runners_status(*, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, home: Path | None = None, systemd_dir: Path | None = None, current_version: str = __version__, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None:
-        return _run_ssh_json(host, ["code-mower", "runners", "status", "--json"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=SSH_TIMEOUT)
+        return _run_ssh_json(host, ["code-mower", "runners", "status", "--json"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_STATUS_SSH_TIMEOUT)
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     runners, sc_plists = _discover_local_runners(home=base_home, runners_dir=_expand_path(runners_dir, home=base_home) if runners_dir is not None else None, systemd_dir=systemd_dir)
     resolved_venv, conflicting_venvs, _ = _resolve_discovered_venv(runners, venv_path=venv_path, env_map=env_map, base_home=base_home)
@@ -427,32 +434,38 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
         *(f"runner {r['name']}: {r['env_read_error']}" for r in runners if r.get("env_read_error")),
         *(f"runner {r['name']}: {r['invalid_code_mower_python']}" for r in runners if r.get("invalid_code_mower_python")),
     ]
-    venv_ok, _, venv_err = _validate_venv_dir(resolved_venv)
-    venv_version = probe_venv_version(resolved_venv, run=runner, env=env_map) if venv_ok else None
+    venv_ok, resolved_py, venv_err = _validate_venv_dir(resolved_venv)
+    venv_version = _probe_python_version(resolved_py, run=runner, env=env_map) if (venv_ok and resolved_py is not None) else None
     drift = bool(venv_version and _parse_version(venv_version) != _parse_version(current_version))
     resolved_real = os.path.realpath(str(resolved_venv))
-    probe_cache: dict[str, tuple[bool, str | None, str | None]] = {resolved_real: (venv_ok, venv_version, venv_err)}
+    resolved_py_key = os.path.abspath(str(resolved_py)) if (venv_ok and resolved_py is not None) else None
+    py_cache: dict[str, str | None] = ({resolved_py_key: venv_version} if resolved_py_key is not None else {})
     other_venv_issues: list[str] = []
     for r in runners:
-        r_venv_str = r.get("venv_path")
-        if not r_venv_str:
+        r_venv_str, r_py_str = r.get("venv_path"), r.get("python_path")
+        if not r_venv_str or r.get("invalid_code_mower_python"):
             continue
         r_real = os.path.realpath(r_venv_str)
-        if r_real not in probe_cache:
-            r_ok, _, r_err = _validate_venv_dir(Path(r_venv_str))
-            r_ver = probe_venv_version(Path(r_venv_str), run=runner, env=env_map) if r_ok else None
-            probe_cache[r_real] = (r_ok, r_ver, r_err)
-        r_ok, r_ver, r_err = probe_cache[r_real]
+        r_ok, default_py, r_err = _validate_venv_dir(Path(r_venv_str))
+        probe_py = Path(os.path.abspath(r_py_str)) if r_py_str else default_py
+        py_key = os.path.abspath(str(probe_py)) if (r_ok and probe_py is not None) else None
+        if py_key is not None and py_key not in py_cache:
+            py_cache[py_key] = _probe_python_version(probe_py, run=runner, env=env_map)
+        r_ver = py_cache.get(py_key) if py_key is not None else None
         r["venv_version"] = r_ver
-        if r_real != resolved_real:
+        same_venv = r_real == resolved_real
+        if not same_venv:
             r["uses_different_venv"] = True
-            if not r_ok:
+        diff_interp = not same_venv or (py_key is not None and py_key != resolved_py_key)
+        if not r_ok:
+            if not same_venv:
                 other_venv_issues.append(f"runner {r['name']} venv ({r_venv_str}) is invalid: {r_err or 'missing'}")
-            elif r_ver is None:
-                other_venv_issues.append(f"runner {r['name']} venv ({r_venv_str}) does not have code-mower installed")
-            elif _parse_version(r_ver) != _parse_version(current_version):
-                drift = True
-                other_venv_issues.append(f"runner {r['name']} venv ({r_venv_str}) version ({r_ver}) differs from CLI version ({current_version})")
+        elif r_ver is None:
+            if diff_interp:
+                other_venv_issues.append(f"runner {r['name']} interpreter ({probe_py}) does not have code-mower installed")
+        elif _parse_version(r_ver) != _parse_version(current_version) and diff_interp:
+            drift = True
+            other_venv_issues.append(f"runner {r['name']} interpreter ({probe_py}) version ({r_ver}) differs from CLI version ({current_version})")
     issues = [
         *([f"SessionCreate=true detected in {len(sc_plists)} LaunchAgent plist(s) (blocks macOS Keychain)"] if sc_plists else []),
         *invalid_py_issues,
@@ -578,8 +591,13 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, enabl
         raise RunnerError(f"RUNNER_BINARIES_MISSING: config.sh not found in {runner_dir}; extract the GitHub Actions runner tarball into {runner_dir} first")
     if _lstat(runner_dir / ".runner") is not None or _lstat(runner_dir / ".credentials") is not None:
         raise RunnerError(f"runner directory is already locally configured ({runner_dir}); run `./config.sh remove` first before re-registering (--replace only replaces an existing server-side runner name from an unconfigured directory)")
-    if _lstat(env_path := runner_dir / ".env") is not None and not _lstat(env_path, "reg"):
-        raise RunnerError(f"refusing to write non-regular or symlink runner .env: {env_path}")
+    if _lstat(env_path := runner_dir / ".env") is not None:
+        if not _lstat(env_path, "reg"):
+            raise RunnerError(f"refusing to write non-regular or symlink runner .env: {env_path}")
+        try:
+            env_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RunnerError(f"failed to read existing {env_path}: {exc}") from exc
     if not venv_ok:
         raise RunnerError(venv_err or f"invalid shared runner venv: {resolved_venv}")
     if probe_venv_version(resolved_venv, run=runner, env=env_map) is None:
