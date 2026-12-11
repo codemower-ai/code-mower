@@ -54,8 +54,8 @@ def _step_app_token_id(step: Mapping[str, Any]) -> str | None:
     with_block = step.get("with")
     if not isinstance(with_block, Mapping) or not step.get("id"):
         return None
-    with_text = "\n".join(text for _k, text in _iter_strings(with_block))
-    if GITHUB_APP_ID_SECRET in with_text and GITHUB_APP_PRIVATE_KEY_SECRET in with_text:
+    with_text = "\n".join(text for _k, text in _iter_strings(with_block)).casefold()
+    if GITHUB_APP_ID_SECRET.casefold() in with_text and GITHUB_APP_PRIVATE_KEY_SECRET.casefold() in with_text:
         return str(step["id"]).strip()
     return None
 
@@ -64,24 +64,25 @@ def _secret_expr_covered_by_app(key: str, text: str, *, secret_name: str, app_st
     if not app_step_ids:
         return False
     sec = rf"secrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])"
-    sec_re = re.compile(rf"\b{sec}")
+    ci_dot = re.IGNORECASE | re.DOTALL
+    sec_re = re.compile(rf"\b{sec}", flags=ci_dot)
     step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
-    app_fallback_re = re.compile(rf"\bsteps\.(?:{step_alt})\.outputs\.token\b[^|]*\|\|.*\b{sec}", flags=re.DOTALL)
-    automerge_re = re.compile(rf"\bsecrets\.CODE_MOWER_GATE_AUTOMERGE_TOKEN\b.*\|\|.*\b{sec}", flags=re.DOTALL)
+    app_fallback_re = re.compile(rf"\bsteps\.(?:{step_alt})\.outputs\.token\b[^|]*\|\|.*\b{sec}", flags=ci_dot)
+    automerge_re = re.compile(rf"\bsecrets\.CODE_MOWER_GATE_AUTOMERGE_TOKEN\b.*\|\|.*\b{sec}", flags=ci_dot)
     remainder = re.sub(r"\$\{\{.*?\}\}", "", text, flags=re.DOTALL)
     exprs = [e for e in re.findall(r"\$\{\{(.*?)\}\}", text, flags=re.DOTALL) if sec_re.search(e)]
     if sec_re.search(remainder):
-        if key != "if":
+        if key.casefold() != "if":
             return False
         exprs.append(remainder)
     return bool(exprs) and all(
-        app_fallback_re.search(expr) or (key == "CODE_MOWER_GATE_AUTOMERGE_TOKEN" and automerge_re.search(expr))
+        app_fallback_re.search(expr) or (key.casefold() == "code_mower_gate_automerge_token" and automerge_re.search(expr))
         for expr in exprs
     )
 
 
 def _workflow_requires_dispatch_token(text: str, *, secret_name: str) -> bool:
-    secret_re = re.compile(rf"\bsecrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])")
+    secret_re = re.compile(rf"\bsecrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])", flags=re.IGNORECASE)
     active = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     if not secret_re.search(active):
         return False

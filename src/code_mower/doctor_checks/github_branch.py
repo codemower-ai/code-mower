@@ -105,6 +105,7 @@ def check_branch_protection(
         expected_label = "Any source" if gate_app_id is None else f"GitHub App {gate_app_id}"
         patch_endpoint = f"repos/{slug}/branches/{encoded_branch}/protection/required_status_checks"
         target_label = "Any source (app_id: null)" if gate_app_id is None else f"GitHub App {gate_app_id}"
+        fix_flag = f"--fix-branch-protection --gate-app-id {gate_app_id}" if gate_app_id is not None else "--fix-branch-protection"
         if fix_branch_protection and isinstance(required_checks, Mapping):
             patch_payload = build_required_status_checks_patch(required_checks, required_status_context=required_status_context, target_app_id=gate_app_id)
             base_detail = {"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "required_status_context": required_status_context}
@@ -115,7 +116,7 @@ def check_branch_protection(
                     status=STATUS_FAIL if (github_app_deadlock or not adoption) else STATUS_WARN,
                     message=f"dry-run: would PATCH {patch_endpoint} to rebind {required_status_context} to {target_label}: {payload_preview}",
                     detail={**base_detail, "dry_run": True, "planned_patch": patch_payload, "github_app_deadlock": github_app_deadlock},
-                    remediation=f"Rerun with `--fix-branch-protection` without `--dry-run` to apply PATCH `{patch_endpoint}`.",
+                    remediation=f"Rerun with `{fix_flag}` without `--dry-run` to apply PATCH `{patch_endpoint}`.",
                 )
             patched, patch_detail = _github_api_patch_json(gh_path, patch_endpoint, payload=patch_payload, http_timeout=http_timeout)
             if patched is not None:
@@ -158,11 +159,18 @@ def check_branch_protection(
             if github_app_deadlock
             else f"{slug}@{default_branch} requires {required_status_context} from {source_description} instead of {expected_label}"
         )
-        remediation = (
-            f"`app_id={GITHUB_ACTIONS_APP_ID}` deadlocks commit statuses posted by the GitHub App; `{required_status_context}` requires Any source (`app_id: null`) or the exact Gate App ID. Run `code-mower doctor --adoption --repo {slug} --fix-branch-protection` or PATCH `{patch_endpoint}`."
-            if github_app_deadlock
-            else f"Rebind `{required_status_context}` in branch protection to Any source, not {source_description}. In the API response, the `checks[]` entry for `{required_status_context}` should have `app_id: null`; `app_id: 15368` means GitHub is evaluating the Actions job check-run instead of the Code Mower commit status."
-        )
+        if gate_app_id is not None:
+            remediation = (
+                f"`app_id={GITHUB_ACTIONS_APP_ID}` deadlocks commit statuses posted by the GitHub App; bind `{required_status_context}` to GitHub App {gate_app_id} (`app_id: {gate_app_id}`). Run `code-mower doctor --adoption --repo {slug} {fix_flag}` or PATCH `{patch_endpoint}`."
+                if github_app_deadlock
+                else f"Rebind `{required_status_context}` in branch protection to GitHub App {gate_app_id} (`app_id: {gate_app_id}`), not {source_description}. Run `code-mower doctor --adoption --repo {slug} {fix_flag}` or PATCH `{patch_endpoint}`."
+            )
+        else:
+            remediation = (
+                f"`app_id={GITHUB_ACTIONS_APP_ID}` deadlocks commit statuses posted by the GitHub App; `{required_status_context}` requires Any source (`app_id: null`) or the exact Gate App ID. Run `code-mower doctor --adoption --repo {slug} {fix_flag}` or PATCH `{patch_endpoint}`."
+                if github_app_deadlock
+                else f"Rebind `{required_status_context}` in branch protection to Any source, not {source_description}. In the API response, the `checks[]` entry for `{required_status_context}` should have `app_id: null`; `app_id: 15368` means GitHub is evaluating the Actions job check-run instead of the Code Mower commit status."
+            )
         return DoctorCheck(
             name="github.branch_protection",
             status=status,

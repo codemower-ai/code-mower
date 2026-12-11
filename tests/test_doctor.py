@@ -50,6 +50,8 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             mismatch = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=False, gate_app_id=2990123)
             self.assertEqual(mismatch.status, "fail")
             self.assertIn("Any source instead of GitHub App 2990123", mismatch.message)
+            self.assertIn("--fix-branch-protection --gate-app-id 2990123", str(mismatch.remediation))
+            self.assertIn("GitHub App 2990123", str(mismatch.remediation))
             fixed = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, gate_app_id=2990123, fix_branch_protection=True)
         patch_mock.assert_called_once_with("/usr/bin/gh", "repos/owner/repo/branches/main/protection/required_status_checks", payload={"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 2990123}]}, http_timeout=1)
         self.assertEqual((fixed.status, fixed.detail["fixed"]), ("pass", True))
@@ -103,16 +105,16 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             wf_dir = Path(tmp) / ".github" / "workflows"
             wf_dir.mkdir(parents=True)
             (wf_dir / "code-mower-gate.yml").write_text(
-                "jobs:\n  gate:\n    steps:\n      - id: app-token\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.DISPATCH_TOKEN }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: echo ok\n",
+                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: echo ok\n",
                 encoding="utf-8",
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json") as api_mock:
                 app_ok = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
             api_mock.assert_not_called()
             self.assertEqual((app_ok.status, app_ok.detail["owner_action"], app_ok.detail["auth_mode"], app_ok.detail["workflows_inspected"]), ("pass", False, "github_app", True))
-            # Multi-job workflow: job 1 mints App token, job 2 requires DISPATCH_TOKEN exclusively.
+            # Multi-job workflow: job 1 mints App token, job 2 requires lowercase secrets.dispatch_token exclusively.
             (wf_dir / "multi-job.yml").write_text(
-                "jobs:\n  app:\n    steps:\n      - id: app-token\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n  dispatch:\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN || '' }}\n        run: echo dispatch\n",
+                "jobs:\n  app:\n    steps:\n      - id: App-Token\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n        run: echo covered\n  dispatch:\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets.dispatch_token || '' }}\n        run: echo dispatch\n",
                 encoding="utf-8",
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
@@ -166,6 +168,17 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual(checks["github.human_automation_token"].status, "pass")
         self.assertTrue(checks["github.repo.commit_statuses"].detail["owner_action"])
         self.assertEqual(checks["github.trusted_authors.human_owner"].status, "fail")
+
+    def test_fix_branch_protection_honored_without_merge_authority_lanes(self) -> None:
+        metadata = GitHubRepoMetadata(slug="owner/repo", is_private=False, default_branch="main", payload={"permissions": {"admin": True}})
+        dummy = doctor.DoctorCheck(name="github.dummy", status="pass", message="ok")
+        with (
+            mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
+            mock.patch("code_mower.doctor_checks.github.check_branch_protection", return_value=dummy) as bp_mock,
+        ):
+            check_github_setup(config={"repositories": [{"slug": "owner/repo", "default_branch": "main"}]}, lanes=[("manual", {"driver": "manual", "merge_authority": False})], http_timeout=1, fix_branch_protection=True)
+        self.assertEqual(bp_mock.call_args.kwargs["required_status_context"], "code-mower/gate")
 
     def test_doctor_cli_branch_protection_flag_validation_and_forwarding(self) -> None:
         for bad_args in (["--dry-run"], ["--gate-app-id", str(GITHUB_ACTIONS_APP_ID)]):

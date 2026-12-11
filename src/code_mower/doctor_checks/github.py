@@ -272,7 +272,9 @@ def check_github_setup(
                     default_branch=metadata.default_branch,
                     http_timeout=http_timeout,
                     required_status_context=(
-                        "code-mower/gate" if has_merge_authority else None
+                        "code-mower/gate"
+                        if (has_merge_authority or fix_branch_protection or effective_gate_app_id is not None)
+                        else None
                     ),
                     adoption=adoption,
                     github_app_configured=github_app_configured,
