@@ -59,7 +59,7 @@ class RunnersTests(unittest.TestCase):
         self.assertEqual((remote_err["ok"], remote_err["status"], remote_err["host"], "RUNNER_BINARIES_MISSING" in remote_err["error"]), (False, "error", "ops@mac-mini.local", True))
         self.assertIn("RUNNER_BINARIES_MISSING", runners.render_runners_text(remote_err))
         # Remote `runners add --host mac-studio --dry-run` explicitly identifies the remote host on follow-up commands and forwards --enabled-var
-        with TemporaryDirectory() as rem_tmp:
+        with TemporaryDirectory() as rem_tmp, mock.patch.object(runners.sys, "platform", "darwin"):
             local_plan = runners.run_runners_add(repo="owner/demo", name="mac-demo", enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=Path(rem_tmp), env={"HOME": rem_tmp})
         rem_ssh_cmds: list[list[str]] = []
         remote_add = runners.run_runners_add(repo="owner/demo", name="mac-demo", enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", host="mac-studio", dry_run=True, run=lambda argv, **_kw: (rem_ssh_cmds.append(list(argv)), subprocess.CompletedProcess(argv, 0, json.dumps(local_plan), ""))[1])
@@ -137,6 +137,17 @@ class RunnersTests(unittest.TestCase):
                 runners.run_runners_add(repo="owner/demo", name="r-new", dry_run=True, home=no_py_home, env={"HOME": str(no_py_home)})
             with self.assertRaisesRegex(runners.RunnerError, "unreadable .env file"):
                 runners.detect_local_runner_venv(home=no_py_home, env={"HOME": str(no_py_home)})
+            # Inaccessible systemd-managed runner outside default dir propagates RunnerError instead of being silently dropped
+            orig_lstat = os.lstat
+
+            def _deny_r3(path, *a, **kw):
+                if str(r3) in str(path):
+                    raise PermissionError("runner dir denied")
+                return orig_lstat(path, *a, **kw)
+
+            with mock.patch.object(runners.os, "lstat", side_effect=_deny_r3):
+                with self.assertRaisesRegex(runners.RunnerError, "runner dir denied"):
+                    runners.run_runners_status(home=home, current_version="1.8.0", env={"HOME": str(home)})
 
     def test_upgrade_and_add_flows_token_isolation_and_cli_dispatch(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -196,19 +207,25 @@ class RunnersTests(unittest.TestCase):
             with mock.patch.object(runners.tempfile, "mkstemp", side_effect=OSError("No space left on device")):
                 with self.assertRaisesRegex(runners.RunnerError, "No space left on device"):
                     runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else (json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n"), ""))
-            res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else (json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n"), ""))[1])
+            with mock.patch.object(runners.sys, "platform", "darwin"):
+                res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else (json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n"), ""))[1])
             self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
             self.assertTrue(len(res["executed_steps"]) >= 3 and any("gh variable set" in s for s in res["manual_follow_up"]) and not any("gh variable set" in s for s in res["executed_steps"]))
-            # Manual follow-up uses absolute paths everywhere (even with relative --runners-dir) and splits install, runner-scoped SessionCreate removal, start, local+GitHub online/labels readiness check, and variable enablement
+            # Manual follow-up uses absolute paths everywhere (even with relative --runners-dir) and splits install, runner-scoped SessionCreate removal, start, local+GitHub online/labels readiness check, and variable enablement on macOS; Linux emits sudo ./svc.sh without PlistBuddy
             mfu, abs_dir = res["manual_follow_up"], str(existing.resolve())
-            self.assertTrue(abs_dir in mfu[0] and "./svc.sh install" in mfu[0] and "./svc.sh start" not in mfu[0])
+            self.assertTrue(abs_dir in mfu[0] and "./svc.sh install" in mfu[0] and "sudo " not in mfu[0] and "./svc.sh start" not in mfu[0])
             self.assertTrue("SessionCreate" in mfu[1] and "PlistBuddy -c 'Print :WorkingDirectory'" in mfu[1] and abs_dir in mfu[1] and "grep -Fq" not in mfu[1])
-            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status" in mfu[3] and "doctor --runner" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
-            # Runner directory containing XML-special '&' uses parsed PlistBuddy WorkingDirectory comparison with shell quoting, and honors custom --enabled-var
+            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status" in mfu[3] and "doctor --runner" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and 'status == "online"' in mfu[3] and "gh variable set" in mfu[4])
+            # Runner directory containing XML-special '&' uses parsed PlistBuddy WorkingDirectory comparison on macOS, while Linux emits sudo ./svc.sh install/start without PlistBuddy
             amp_dir = home / "runners&ops"
-            amp_plan = runners.run_runners_add(repo="owner/demo", name="mac-amp", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
+            with mock.patch.object(runners.sys, "platform", "darwin"):
+                amp_plan = runners.run_runners_add(repo="owner/demo", name="mac-amp", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             amp_abs = str((amp_dir / "mac-amp").resolve())
             self.assertTrue("PlistBuddy -c 'Print :WorkingDirectory'" in amp_plan["manual_follow_up"][1] and f"'{amp_abs}'" in amp_plan["manual_follow_up"][1] and "<string>" not in amp_plan["manual_follow_up"][1] and "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in amp_plan["manual_follow_up"][4])
+            with mock.patch.object(runners.sys, "platform", "linux"):
+                lin_plan = runners.run_runners_add(repo="owner/demo", name="lin-demo", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
+            lin_mfu = lin_plan["manual_follow_up"]
+            self.assertEqual((len(lin_mfu), "sudo ./svc.sh install" in lin_mfu[0], "sudo ./svc.sh start" in lin_mfu[1], any("PlistBuddy" in s for s in lin_mfu), "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in lin_mfu[3]), (4, True, True, False, True))
             self.assertIn("Next manual steps:", runners.render_runners_text(res))
             self.assertEqual(("--version" in seen_calls[0][0], seen_calls[1][0], seen_calls[2][0][0], seen_calls[2][3], seen_calls[2][2], (seen_calls[2][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (True, ["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[2][0]) + json.dumps(res) + runners.render_runners_text(res))

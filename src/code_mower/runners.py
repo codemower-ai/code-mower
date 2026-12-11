@@ -336,10 +336,12 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
                 continue
             raise RunnerError(f"cannot inspect systemd directory {sd_dir}: {exc}") from exc
         for unit in units:
-            with suppress(OSError, UnicodeDecodeError, RunnerError):
-                if stat.S_ISREG(os.stat(unit).st_mode) and (raw_wd := next((ln.split("=", 1)[1].strip() for ln in unit.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("WorkingDirectory=")), "")):
-                    if wd := _parse_systemd_working_dir(raw_wd):
-                        _merge(wd, "systemd", unit.name)
+            raw_wd = ""
+            with suppress(OSError, UnicodeDecodeError):
+                if stat.S_ISREG(os.stat(unit).st_mode):
+                    raw_wd = next((ln.split("=", 1)[1].strip() for ln in unit.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("WorkingDirectory=")), "")
+            if wd := (_parse_systemd_working_dir(raw_wd) if raw_wd else ""):
+                _merge(wd, "systemd", unit.name)
     return sorted(by_dir.values(), key=lambda r: (r["name"], r["directory"])), sc_plists
 
 
@@ -551,17 +553,19 @@ def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, enabl
     config_argv = ["./config.sh", "--unattended", "--url", f"https://github.com/{valid_repo}", "--name", valid_name, "--labels", labels_csv, *(["--replace"] if replace else [])]
     venv_ok, py_bin, venv_err = _validate_venv_dir(resolved_venv)
     venv_python = os.path.abspath(str(py_bin)) if py_bin is not None else os.path.abspath(str(resolved_venv / "bin/python"))
+    is_macos = sys.platform == "darwin"
     auto_steps = [
         f"gh api -X POST repos/{valid_repo}/actions/runners/registration-token  # ACTIONS_RUNNER_INPUT_TOKEN env, never argv",
         f"cd {shlex.quote(runner_dir_abs)} && {shlex.join(config_argv)}",
         f"set {RUNNER_PYTHON_ENV_KEY}={venv_python}, CODE_MOWER_RUNNER_LABELS={labels_csv}, and required service env vars (USER/LOGNAME/SHELL/LANG) in {env_file_abs} (mode 0600)",
-        "strip SessionCreate=true from matching macOS LaunchAgent plist if present",
+        *(["strip SessionCreate=true from matching macOS LaunchAgent plist if present"] if is_macos else []),
     ]
     quoted_runner_dir = shlex.quote(runner_dir_abs)
+    svc_prefix = "" if is_macos else "sudo "
     manual_follow_up = [
-        f"cd {quoted_runner_dir} && ./svc.sh install",
-        f"for plist in ~/Library/LaunchAgents/actions.runner.*.plist; do [ \"$(/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' \"$plist\" 2>/dev/null)\" = {quoted_runner_dir} ] && /usr/libexec/PlistBuddy -c 'Delete :SessionCreate' \"$plist\" 2>/dev/null || true; done  # macOS: remove SessionCreate from this runner's plist only before starting",
-        f"cd {quoted_runner_dir} && ./svc.sh start",
+        f"cd {quoted_runner_dir} && {svc_prefix}./svc.sh install",
+        *([f"for plist in ~/Library/LaunchAgents/actions.runner.*.plist; do [ \"$(/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' \"$plist\" 2>/dev/null)\" = {quoted_runner_dir} ] && /usr/libexec/PlistBuddy -c 'Delete :SessionCreate' \"$plist\" 2>/dev/null || true; done  # macOS: remove SessionCreate from this runner's plist only before starting"] if is_macos else []),
+        f"cd {quoted_runner_dir} && {svc_prefix}./svc.sh start",
         f"code-mower runners status && code-mower doctor --runner --runner-env-file {shlex.quote(env_file_abs)} && gh api repos/{valid_repo}/actions/runners --jq '.runners[] | select(.name == \"{valid_name}\" and .status == \"online\") | {{name, status, labels: [.labels[].name]}}'  # confirm runner online with expected labels and healthy auth before enabling dispatch",
         f"gh variable set {valid_enabled_var} --body true --repo {valid_repo}",
     ]
