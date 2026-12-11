@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import xml.parsers.expat
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -90,6 +91,8 @@ def load_runner_environment(
 
     merged = dict(os.environ if environ is None else environ)
     merged.update(parse_env_file(path))
+    if not any(str(merged.get(name, "")).strip() for name in RUNNER_ROOT_ENV_NAMES):
+        merged["CODE_MOWER_RUNNER_ROOT"] = str(path.resolve().parent)
     return merged
 
 
@@ -104,6 +107,7 @@ def check_runner_launchagent(
     *,
     home: Path | None = None,
     platform: str = sys.platform,
+    runner_root: Path | None = None,
 ) -> DoctorCheck:
     if platform != "darwin":
         return DoctorCheck(
@@ -133,15 +137,27 @@ def check_runner_launchagent(
             detail={"glob": str(launch_agents / "actions.runner.*.plist")},
         )
 
+    target_root = os.path.realpath(str(runner_root)) if runner_root is not None else None
+    matched_plists: list[Path] = []
     bad: list[str] = []
     unreadable: list[str] = []
     for plist_path in plists:
         try:
             with plist_path.open("rb") as handle:
                 payload = plistlib.load(handle)
-        except (OSError, plistlib.InvalidFileException):
+        except (OSError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError, ValueError):
             unreadable.append(str(plist_path))
             continue
+        if target_root is not None:
+            wd = ""
+            if isinstance(payload, dict):
+                if isinstance(payload.get("WorkingDirectory"), str) and payload["WorkingDirectory"].strip():
+                    wd = payload["WorkingDirectory"].strip()
+                elif isinstance(payload.get("ProgramArguments"), list) and payload["ProgramArguments"] and isinstance(payload["ProgramArguments"][0], str):
+                    wd = str(Path(payload["ProgramArguments"][0]).parent)
+            if not wd or os.path.realpath(wd) != target_root:
+                continue
+        matched_plists.append(plist_path)
         if isinstance(payload, dict) and payload.get("SessionCreate") is True:
             bad.append(str(plist_path))
     if bad:
@@ -156,7 +172,7 @@ def check_runner_launchagent(
                 "smoke from a runner job."
             ),
         )
-    if unreadable:
+    if unreadable and (target_root is None or not matched_plists):
         return DoctorCheck(
             name="runtime.runner_launchagent",
             status=STATUS_FAIL,
@@ -164,11 +180,18 @@ def check_runner_launchagent(
             detail={"unreadable_plists": unreadable},
             remediation="Fix permissions on the unreadable plist(s), then rerun doctor.",
         )
+    if target_root is not None and not matched_plists:
+        return DoctorCheck(
+            name="runtime.runner_launchagent",
+            status=STATUS_SKIP,
+            message="no GitHub Actions runner LaunchAgent plist matched the targeted runner directory",
+            detail={"runner_root": target_root},
+        )
     return DoctorCheck(
         name="runtime.runner_launchagent",
         status=STATUS_PASS,
         message="runner LaunchAgent plists do not set SessionCreate=true",
-        detail={"plists": [str(path) for path in plists]},
+        detail={"plists": [str(path) for path in (matched_plists if target_root is not None else plists)]},
     )
 
 
@@ -1041,8 +1064,12 @@ def check_self_hosted_runner(
     environ: Mapping[str, str] | None = None,
 ) -> tuple[DoctorCheck, ...]:
     runner_env = os.environ if environ is None else environ
+    runner_root = next(
+        (Path(raw).expanduser() for name in RUNNER_ROOT_ENV_NAMES if (raw := str(runner_env.get(name, "")).strip())),
+        None,
+    )
     return (
-        check_runner_launchagent(),
+        check_runner_launchagent(runner_root=runner_root),
         check_runner_required_env(environ=runner_env),
         *check_runner_cli_auth(
             lanes,

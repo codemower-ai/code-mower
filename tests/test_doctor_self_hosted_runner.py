@@ -132,6 +132,25 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
         self.assertIn("SessionCreate=true", check.message)
         self.assertEqual(check.detail["session_create_plists"], [str(plist_path)])
 
+    def test_runner_launchagent_scopes_to_targeted_runner_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            audit_dir, other_dir = home / "audit-runner", home / "other-ci-runner"
+            audit_dir.mkdir()
+            other_dir.mkdir()
+            launch_agents = home / "Library" / "LaunchAgents"
+            launch_agents.mkdir(parents=True)
+            with (launch_agents / "actions.runner.audit.plist").open("wb") as fh:
+                plistlib.dump({"WorkingDirectory": str(audit_dir)}, fh)
+            with (launch_agents / "actions.runner.other.plist").open("wb") as fh:
+                plistlib.dump({"WorkingDirectory": str(other_dir), "SessionCreate": True}, fh)
+
+            scoped = check_runner_launchagent(home=home, platform="darwin", runner_root=audit_dir)
+            unscoped = check_runner_launchagent(home=home, platform="darwin")
+
+        self.assertEqual(scoped.status, "pass")
+        self.assertEqual(unscoped.status, "fail")
+
     def test_runner_required_env_fails_when_launchd_env_is_missing(self) -> None:
         check = check_runner_required_env(
             environ={

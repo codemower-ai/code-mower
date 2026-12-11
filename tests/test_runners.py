@@ -70,8 +70,9 @@ class RunnersTests(unittest.TestCase):
         # Explicit --labels IS forwarded over SSH when provided by caller
         runners.run_runners_add(repo="owner/demo", name="mac-demo", labels="self-hosted,custom", host="mac-studio", dry_run=True, run=lambda argv, **_kw: (rem_ssh_cmds.append(list(argv)), subprocess.CompletedProcess(argv, 0, json.dumps(local_plan), ""))[1])
         self.assertIn("--labels self-hosted,custom", rem_ssh_cmds[1][7])
-        self.assertTrue(all(s.startswith("On mac-studio: ") for s in remote_add["manual_follow_up"][:4]))
-        self.assertTrue(remote_add["manual_follow_up"][4].startswith("Local (or any host with gh auth): gh variable set CUSTOM_AUDIT_RUNNER_ENABLED "))
+        self.assertTrue(all(s.startswith("On mac-studio: ") for s in (*remote_add["manual_follow_up"][:3], remote_add["manual_follow_up"][4])))
+        self.assertTrue(remote_add["manual_follow_up"][3].startswith("Repo config: Ensure owner_surface.local_audit_runner_labels "))
+        self.assertTrue(remote_add["manual_follow_up"][5].startswith("Local (or any host with gh auth): gh variable set CUSTOM_AUDIT_RUNNER_ENABLED "))
         rem_text = runners.render_runners_text(remote_add)
         self.assertTrue("Next manual steps (remote host: mac-studio):" in rem_text and "On mac-studio: cd " in rem_text)
         # Default runner labels derive dynamically from target host OS + arch
@@ -192,9 +193,13 @@ class RunnersTests(unittest.TestCase):
                 cm_ok.mkdir(parents=True)
                 (cm_ok / ".runner").write_text(json.dumps({"agentName": "r-healthy"}), encoding="utf-8")
                 (cm_ok / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={gh_venv / 'bin/python'}\n", encoding="utf-8")
+                # Extracted-but-unconfigured sibling runner directory (config.sh only, no .runner/.credentials) does NOT mark status unhealthy for missing required service env vars
+                unconf_sib = generic_home / "code-mower-audit-runners/r-extracted"
+                unconf_sib.mkdir(parents=True)
+                (unconf_sib / "config.sh").write_text("#!/bin/sh\n", encoding="utf-8")
                 mixed_st = runners.run_runners_status(home=generic_home, current_version="1.8.0", env={"HOME": str(generic_home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
                 mixed_by_name = {r["name"]: r for r in mixed_st["runners"]}
-                self.assertEqual((mixed_st["healthy"], mixed_st["runner_count"], mixed_by_name["r-healthy"]["code_mower_runner"], mixed_by_name["generic-ci"]["code_mower_runner"], mixed_st["issues"]), (True, 2, True, False, []))
+                self.assertEqual((mixed_st["healthy"], mixed_st["runner_count"], mixed_by_name["r-healthy"]["code_mower_runner"], mixed_by_name["generic-ci"]["code_mower_runner"], mixed_st["issues"]), (True, 3, True, False, []))
                 # Case-insensitive audit runner label (`Code-Mower-Audit`) is recognized during discovery
                 self.assertTrue(runners._is_code_mower_runner({"directory": str(generic_runner), "labels": ["self-hosted", "Code-Mower-Audit"]}, home=generic_home))
 
@@ -265,13 +270,14 @@ class RunnersTests(unittest.TestCase):
                 res = runners.run_runners_add(repo="owner/demo", name="mac-demo", runners_dir=rel_runners_dir, venv_path=rel_venv_path, replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, cwd=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell, cwd)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else (json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n"), ""))[1])
             self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
             self.assertTrue(len(res["executed_steps"]) >= 3 and any("gh variable set" in s for s in res["manual_follow_up"]) and not any("gh variable set" in s for s in res["executed_steps"]))
-            # Manual follow-up uses absolute paths everywhere (even with relative --runners-dir) and splits install, runner-scoped SessionCreate removal, start, local+GitHub online/labels readiness check, and variable enablement on macOS; Linux emits sudo ./svc.sh without PlistBuddy
-            mfu, abs_dir = res["manual_follow_up"], str(existing.resolve())
+            # Manual follow-up uses absolute paths everywhere (even with relative --runners-dir), preserves --runners-dir and --venv-path in runners status, verifies against repo --config /path/to/code-mower.yml (never --packaged-starter), and splits install, runner-scoped SessionCreate removal, start, label sync, readiness check, and variable enablement
+            mfu, abs_dir, abs_root, abs_venv = res["manual_follow_up"], str(existing.resolve()), str(existing.parent.resolve()), os.path.abspath(str(venv))
             self.assertTrue(abs_dir in mfu[0] and "./svc.sh install" in mfu[0] and "sudo " not in mfu[0] and "./svc.sh start" not in mfu[0])
             self.assertTrue("SessionCreate" in mfu[1] and "PlistBuddy -c 'Print :WorkingDirectory'" in mfu[1] and abs_dir in mfu[1] and "grep -Fq" not in mfu[1])
-            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status --json |" in mfu[3] and "get('healthy') is True" in mfu[3] and "doctor --runner --packaged-starter" in mfu[3] and "gh api --paginate repos/owner/demo/actions/runners" in mfu[3] and '.status == "online"' in mfu[3] and "ascii_downcase" in mfu[3] and "| grep -qx ok" in mfu[3] and "gh variable set" in mfu[4])
+            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and "owner_surface.local_audit_runner_labels" in mfu[3])
+            self.assertTrue(f"{abs_dir}/.env" in mfu[4] and f"--runners-dir {abs_root}" in mfu[4] and f"--venv-path {abs_venv}" in mfu[4] and "runners status" in mfu[4] and "get('healthy') is True" in mfu[4] and "doctor --runner --config /path/to/code-mower.yml" in mfu[4] and "--packaged-starter" not in mfu[4] and "gh api --paginate repos/owner/demo/actions/runners" in mfu[4] and '.status == "online"' in mfu[4] and "ascii_downcase" in mfu[4] and "| grep -qx ok" in mfu[4] and "gh variable set" in mfu[5])
             # Verify the emitted status gate snippet exits 0 only on healthy=True and exits 1 on healthy=False
-            status_py = mfu[3].split('python3 -c "', 1)[1].split('"', 1)[0]
+            status_py = mfu[4].split('python3 -c "', 1)[1].split('"', 1)[0]
             self.assertEqual((subprocess.run([runners.sys.executable, "-c", status_py], input='{"healthy": true}', text=True, check=False).returncode, subprocess.run([runners.sys.executable, "-c", status_py], input='{"healthy": false}', text=True, check=False).returncode), (0, 1))
             # Runner directory containing XML-special '&' uses parsed PlistBuddy WorkingDirectory comparison on macOS, while Linux emits sudo ./svc.sh install/start + Linux/X64 labels without PlistBuddy
             amp_dir = home / "runners&ops"
@@ -279,8 +285,8 @@ class RunnersTests(unittest.TestCase):
                 amp_plan = runners.run_runners_add(repo="owner/demo", name="mac-amp", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
                 custom_mac_plan = runners.run_runners_add(repo="owner/demo", name="mac-custom", labels="self-hosted,macOS,custom-audit", runners_dir=amp_dir, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             amp_abs = str((amp_dir / "mac-amp").resolve())
-            self.assertTrue("PlistBuddy -c 'Print :WorkingDirectory'" in amp_plan["manual_follow_up"][1] and f"'{amp_abs}'" in amp_plan["manual_follow_up"][1] and "<string>" not in amp_plan["manual_follow_up"][1] and "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in amp_plan["manual_follow_up"][4])
-            # Custom macOS labels lacking `code-mower-audit` use repo config instead of `--packaged-starter`; `--labels custom-audit` automatically prepends `self-hosted`
+            self.assertTrue("PlistBuddy -c 'Print :WorkingDirectory'" in amp_plan["manual_follow_up"][1] and f"'{amp_abs}'" in amp_plan["manual_follow_up"][1] and "<string>" not in amp_plan["manual_follow_up"][1] and "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in amp_plan["manual_follow_up"][5])
+            # Custom macOS labels use repo config; `--labels custom-audit` automatically prepends `self-hosted`
             cm_mfu = custom_mac_plan["manual_follow_up"]
             self.assertEqual(("owner_surface.local_audit_runner_labels" in cm_mfu[3], "doctor --runner --config /path/to/code-mower.yml" in cm_mfu[4] and "--packaged-starter" not in cm_mfu[4]), (True, True))
             bare_lbl_plan = runners.run_runners_add(repo="owner/demo", name="bare-lbl", labels="custom-audit", runners_dir=amp_dir, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
