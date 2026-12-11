@@ -984,6 +984,22 @@ class ClearStaleTests(unittest.TestCase):
                 _, auths, err = clear_stale._load_clear_stale_policy(bad_cfg_path)
             self.assertEqual((err, auths), (None, ("override-auth",)))
 
+            # Malformed decision authorities in code-mower.yml (e.g., scalar integer) or env fail closed via policy_error.
+            bad_auth_cfg = Path(tmp) / "bad-auth-code-mower.yml"
+            bad_auth_cfg.write_text("decisions:\n  authorities: 123\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, base_clear, clear=False):
+                _, auths, err = clear_stale._load_clear_stale_policy(bad_auth_cfg)
+            self.assertEqual(auths, ())
+            self.assertIsNotNone(err)
+            with mock.patch.dict(
+                os.environ,
+                {**base_clear, "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "bad login with spaces"},
+                clear=False,
+            ):
+                _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
+            self.assertEqual(auths, ())
+            self.assertIsNotNone(err)
+
             # Generated clear-stale workflows embed configured exclusion & authority defaults alongside *_OVERRIDE vars
             # so repos initialized from external config without committed code-mower.yml preserve their policy.
             starter = Path(__file__).resolve().parents[1] / "src/code_mower/templates/code-mower.example.yml"
