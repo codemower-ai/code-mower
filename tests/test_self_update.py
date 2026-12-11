@@ -64,11 +64,9 @@ class SelfUpdateTests(unittest.TestCase):
         keys = [self_update._parse_version(v) for v in ordered]
         self.assertEqual((keys, len(set(keys))), (sorted(keys), len(ordered)))
         for bad in ("--index-url=https://evil.example", "-U", "1.8.0; rm -rf /", "1.8.0\n", "", "abc", "1.8.0--bad"):
-            with self.assertRaises(ValueError, msg=bad):
-                self_update.validate_version(bad)
+            self.assertRaises(ValueError, self_update.validate_version, bad)
         for target_arg, bad_payload in ((None, {"info": {"version": "--index-url=https://evil.example"}, "releases": {"1.9.0": _FILE}}), ("1.9.0", {"info": {"version": "1.9.0"}}), ("1.9.0", {"info": {"version": "1.9.0"}, "releases": {}}), ("1.9.0", {"info": {"version": "1.9.0"}, "releases": []})):
-            with self.assertRaises(self_update.SelfUpdateError):
-                self_update.fetch_pypi_version(target_arg, opener=lambda *_a, _p=bad_payload, **_kw: _fake_resp(_p))
+            self.assertRaises(self_update.SelfUpdateError, self_update.fetch_pypi_version, target_arg, opener=lambda *_a, _p=bad_payload, **_kw: _fake_resp(_p))
 
     def test_check_modes_yanked_rejection_and_offline_error(self) -> None:
         captured: dict[str, object] = {}
@@ -93,8 +91,7 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertEqual((norm["status"], norm["target_version"], norm["new_version"]), ("up_to_date", "1.8.0", "1.8.0"))
         self.assertEqual(self_update.run_self_update(check=True, current_version="1.8.0", install_info=self_update.InstallInfo("editable", "/opt/src/.venv/bin/python", "editable", editable=True), opener=fake_opener)["status"], "unmanaged")
         for missing_or_bad in ("9.9.9", "1.9.1", "1.9.2"):
-            with self.assertRaises(self_update.SelfUpdateError, msg=missing_or_bad):
-                self_update.run_self_update(check=True, version=missing_or_bad, current_version="1.8.0", install_info=uv_info, opener=fake_opener)
+            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, check=True, version=missing_or_bad, current_version="1.8.0", install_info=uv_info, opener=fake_opener)
         out = io.StringIO()
         with mock.patch.object(self_update.urllib.request, "urlopen", side_effect=urllib.error.URLError("offline")), redirect_stdout(out):
             self.assertEqual(cli.main(["self-update", "--check", "--json"]), 1)
@@ -105,38 +102,43 @@ class SelfUpdateTests(unittest.TestCase):
             return _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})
 
         py_mm = f"{sys.version_info.major}.{sys.version_info.minor}"
-        cases = [
-            ("uv", "/opt/uv/tools/code-mower/bin/python", None, {}, ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"]),
-            ("uv", "/opt/uv/tools/code-mower/bin/python", "1.9.0", {}, ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"]),
-            ("pipx", "/home/u/.local/pipx/venvs/code-mower/bin/python", None, {"PIPX_HOME": "/home/u/.local/pipx"}, ["pipx", "install", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"]),
-            ("pipx", "/opt/pipx/venvs/code-mower/bin/python", "1.9.0", {"PIPX_HOME": "/home/u/.local/pipx"}, ["pipx", "install", "--global", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"]),
-            ("pip", "/opt/venv/bin/python", None, {}, ["/opt/venv/bin/python", "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"]),
-            ("pip", "/opt/venv/bin/python", "1.9.0", {}, ["/opt/venv/bin/python", "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"]),
-        ]
-        for method, exe, ver, env_map, expected_argv in cases:
-            calls: list[tuple[list[str], bool]] = []
-            rep = self_update.run_self_update(
-                version=ver, current_version="1.8.0", install_info=self_update.InstallInfo(method, exe, f"detected {method}"),
-                opener=latest_opener, which=lambda name: f"/usr/bin/{name}", env=env_map,
-                run=lambda argv, shell=True, _c=calls, **_kw: (_c.append((list(argv), shell)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", ""))[1],
-            )
-            self.assertEqual((calls[0], rep["ok"], rep["status"], rep["new_version"], rep["verified"]), ((expected_argv, False), True, "updated", "1.9.0", True))
-
         with TemporaryDirectory() as tmp:
-            base_py, uv_root, pipx_home = Path(tmp) / "base/bin/python3.12", Path(tmp) / "uv/tools/code-mower", Path(tmp) / "pipx"
-            pipx_root = pipx_home / "venvs/code-mower-alt"
-            for p in (base_py.parent, uv_root / "bin", pipx_root / "bin"):
+            root = Path(tmp)
+            uv_dir, pipx_home, pipx_g, pip_venv = root / "uv/tools", root / "local/pipx", root / "global/pipx", root / "venv"
+            env_roots = [uv_dir / "code-mower", pipx_home / "venvs/code-mower", pipx_g / "venvs/code-mower", pip_venv]
+            for er in env_roots:
+                (er / "bin").mkdir(parents=True)
+                (er / "bin/code-mower").write_text("", encoding="utf-8")
+            cases = [
+                ("uv", str(env_roots[0] / "bin/python"), None, {}, ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"], str(uv_dir)),
+                ("pipx", str(env_roots[1] / "bin/python"), None, {"PIPX_HOME": str(pipx_home)}, ["pipx", "install", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"], None),
+                ("pipx", str(env_roots[2] / "bin/python"), "1.9.0", {"PIPX_HOME": str(pipx_home), "PIPX_GLOBAL_HOME": str(pipx_g)}, ["pipx", "install", "--global", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"], None),
+                ("pip", str(env_roots[3] / "bin/python"), "1.9.0", {}, [str(env_roots[3] / "bin/python"), "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"], None),
+            ]
+            for method, exe, ver, env_map, expected_argv, expected_uv_dir in cases:
+                calls: list[tuple[list[str], bool, dict[str, str] | None]] = []
+                rep = self_update.run_self_update(
+                    version=ver, current_version="1.8.0", install_info=self_update.InstallInfo(method, exe, f"detected {method}"),
+                    opener=latest_opener, which=lambda name: f"/usr/bin/{name}", env=env_map,
+                    run=lambda argv, shell=True, env=None, _c=calls, **_kw: (_c.append((list(argv), shell, env)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", ""))[1],
+                )
+                self.assertEqual((calls[0][:2], rep["ok"], rep["status"], rep["new_version"], rep["verified"]), ((expected_argv, False), True, "updated", "1.9.0", True))
+                if expected_uv_dir:
+                    self.assertEqual((calls[0][2] or {}).get("UV_TOOL_DIR"), expected_uv_dir)
+
+            base_py, pipx_alt = root / "base/bin/python3.12", pipx_home / "venvs/code-mower-alt"
+            for p in (base_py.parent, pipx_alt / "bin"):
                 p.mkdir(parents=True)
             base_py.write_text("", encoding="utf-8")
-            (pipx_root / "bin/python").write_text("", encoding="utf-8")
-            (pipx_root / "pyvenv.cfg").write_text(f"home = {base_py.parent}\nbase-executable = {base_py}\n", encoding="utf-8")
-            (uv_root / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "code-mower", specifier = "==1.8.0", extras = ["coworker"] }]\n', encoding="utf-8")
-            (pipx_root / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package_or_url": "code-mower[coworker]==1.8.0", "suffix": "-alt"}}), encoding="utf-8")
-            self.assertEqual(self_update.build_update_command(self_update.InstallInfo("uv", str(uv_root / "bin/python"), "uv"), "1.9.0", which=lambda n: f"/usr/bin/{n}"), ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower[coworker]==1.9.0"])
-            self.assertEqual(self_update.build_update_command(self_update.InstallInfo("pipx", str(pipx_root / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}), ["pipx", "install", "--force", "--python", str(base_py), "--suffix=-alt", "code-mower[coworker]==1.9.0"])
-            self.assertEqual(self_update._detect_installed_extras(self_update.InstallInfo("pipx", str(pipx_root / "bin/python"), "pipx")), ("coworker",))
-            with self.assertRaises(self_update.SelfUpdateError):
-                self_update.build_update_command(self_update.InstallInfo("pipx", str(pipx_root / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", ""), env={})
+            (pipx_alt / "bin/python").write_text("", encoding="utf-8")
+            (pipx_alt / "pyvenv.cfg").write_text(f"home = {base_py.parent}\nbase-executable = {base_py}\n", encoding="utf-8")
+            (env_roots[0] / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "code-mower", specifier = "==1.8.0", extras = ["coworker"] }]\n', encoding="utf-8")
+            (pipx_alt / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package_or_url": "code-mower[coworker]==1.8.0", "suffix": "-alt"}}), encoding="utf-8")
+            self.assertEqual(self_update.build_update_command(self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), "1.9.0", which=lambda n: f"/usr/bin/{n}"), ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower[coworker]==1.9.0"])
+            self.assertEqual(self_update.build_update_command(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}), ["pipx", "install", "--force", "--python", str(base_py), "--suffix=-alt", "code-mower[coworker]==1.9.0"])
+            self.assertEqual(self_update._detect_installed_extras(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx")), ("coworker",))
+            self.assertRaises(self_update.SelfUpdateError, self_update.build_update_command, self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", ""), env={})
+            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(root / "missing/code-mower/bin/python"), "uv"), opener=latest_opener, which=lambda n: f"/usr/bin/{n}")
         pip_dist = _FakeDist({}, requires=['mcp>=2.2; extra == "coworker"', 'cryptography>=43; extra == "github-app"'])
         with mock.patch.object(self_update, "_dist_installed", side_effect=lambda name: name == "mcp"):
             self.assertEqual(self_update._detect_installed_extras(self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip"), dist=pip_dist), ("coworker",))
@@ -146,32 +148,34 @@ class SelfUpdateTests(unittest.TestCase):
         no_run.assert_not_called()
 
     def test_refusals_and_verification_failures(self) -> None:
-        pip_info = self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")
-
         def ok_pypi(*_a, **_kw):
             return _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE, "1.9.2": [{"url": "https://files.pythonhosted.org/y.whl", "yanked": True}]}})
 
-        for method in ("editable", "unmanaged"):
-            with self.assertRaises(self_update.SelfUpdateError):
-                self_update.run_self_update(install_info=self_update.InstallInfo(method, "/opt/src/.venv/bin/python", method), run=mock.Mock(side_effect=AssertionError("must not run")))
-        no_run = mock.Mock(side_effect=AssertionError("must not invoke installer for yanked version"))
-        with self.assertRaises(self_update.SelfUpdateError):
-            self_update.run_self_update(version="1.9.2", install_info=pip_info, opener=ok_pypi, run=no_run)
-        no_run.assert_not_called()
-        with self.assertRaises(self_update.SelfUpdateError):
-            self_update.run_self_update(version="1.9.0", install_info=pip_info, opener=ok_pypi, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, stdout="", stderr="network error\n"))
-        with self.assertRaises(self_update.SelfUpdateError):
-            self_update.run_self_update(install_info=pip_info, opener=mock.Mock(side_effect=urllib.error.URLError("offline")))
-        for probe_stdout, expected_new in (("", None), ("code-mower 1.8.0\n", "1.8.0")):
-            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update.urllib.request, "urlopen", side_effect=ok_pypi), mock.patch.object(self_update.subprocess, "run", side_effect=lambda argv, _o=probe_stdout, **_kw: subprocess.CompletedProcess(argv, 0, _o if "--version" in argv else "ok\n", "")):
-                out, err = io.StringIO(), io.StringIO()
-                with redirect_stdout(out):
-                    self.assertEqual(cli.main(["self-update", "--version", "1.9.0", "--json"]), 1)
-                payload = json.loads(out.getvalue())
-                self.assertEqual((payload["ok"], payload["status"], payload["new_version"], payload["verified"]), (False, "verification_failed", expected_new, False))
-                with redirect_stderr(err):
-                    self.assertEqual(cli.main(["self-update", "--version", "1.9.0"]), 1)
-                self.assertIn("status: verification_failed", err.getvalue())
+        with TemporaryDirectory() as tmp:
+            venv_bin = Path(tmp) / "venv/bin"
+            venv_bin.mkdir(parents=True)
+            pip_info = self_update.InstallInfo("pip", str(venv_bin / "python"), "pip")
+            for method in ("editable", "unmanaged"):
+                self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, install_info=self_update.InstallInfo(method, "/opt/src/.venv/bin/python", method), run=mock.Mock(side_effect=AssertionError("must not run")))
+            no_run = mock.Mock(side_effect=AssertionError("must not invoke installer for yanked version"))
+            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.2", install_info=pip_info, opener=ok_pypi, run=no_run)
+            no_run.assert_not_called()
+            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=pip_info, opener=ok_pypi, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, "", "network error\n"))
+            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, install_info=pip_info, opener=mock.Mock(side_effect=urllib.error.URLError("offline")))
+            with mock.patch.object(self_update.shutil, "which", return_value="/usr/local/bin/code-mower"):
+                missing_rep = self_update.run_self_update(version="1.9.0", install_info=pip_info, opener=ok_pypi, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""))
+            self.assertEqual((missing_rep["ok"], missing_rep["status"], missing_rep["new_version"]), (False, "verification_failed", None))
+            (venv_bin / "code-mower").write_text("", encoding="utf-8")
+            for probe_stdout, expected_new in (("", None), ("code-mower 1.8.0\n", "1.8.0")):
+                with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update.urllib.request, "urlopen", side_effect=ok_pypi), mock.patch.object(self_update.subprocess, "run", side_effect=lambda argv, _o=probe_stdout, **_kw: subprocess.CompletedProcess(argv, 0, _o if "--version" in argv else "ok\n", "")):
+                    out, err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out):
+                        self.assertEqual(cli.main(["self-update", "--version", "1.9.0", "--json"]), 1)
+                    payload = json.loads(out.getvalue())
+                    self.assertEqual((payload["ok"], payload["status"], payload["new_version"], payload["verified"]), (False, "verification_failed", expected_new, False))
+                    with redirect_stderr(err):
+                        self.assertEqual(cli.main(["self-update", "--version", "1.9.0"]), 1)
+                    self.assertIn("status: verification_failed", err.getvalue())
 
     def test_cli_flag_injection_rejected_and_check_exits_zero(self) -> None:
         err, out = io.StringIO(), io.StringIO()

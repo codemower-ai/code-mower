@@ -22,12 +22,9 @@ from typing import Any
 from . import __version__
 from .agent_rules import AGENT_RULES_PATH
 
-PACKAGE_NAME = "code-mower"
-PYPI_JSON_URL = "https://pypi.org/pypi/code-mower/json"
-SCHEMA_VERSION = "code_mower.selfUpdate.v1"
+PACKAGE_NAME, PYPI_JSON_URL, SCHEMA_VERSION = "code-mower", "https://pypi.org/pypi/code-mower/json", "code_mower.selfUpdate.v1"
 DEFAULT_HTTP_TIMEOUT, INSTALLER_TIMEOUT, VERIFY_TIMEOUT, MAX_PYPI_BYTES = 10.0, 300.0, 15.0, 10 * 1024 * 1024
-VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?\Z")
-VERSION_TOKEN_RE = re.compile(r"code-mower\s+([0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?)")
+VERSION_RE, VERSION_TOKEN_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?\Z"), re.compile(r"code-mower\s+([0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?)")
 _PEP440_RE = re.compile(
     r"^(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
     r"(?:[-_.]?(?P<pre_l>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>[0-9]+)?)?"
@@ -36,10 +33,8 @@ _PEP440_RE = re.compile(
     re.IGNORECASE,
 )
 _PRE_RANK = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "pre": 2, "preview": 2, "rc": 2}
-_EXTRA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
-_SUFFIX_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
-_REQ_EXTRA_RE = re.compile(r"""\bextra\s*==\s*['"]([A-Za-z0-9._-]+)['"]""")
-_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_EXTRA_RE, _SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z"), re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
+_REQ_EXTRA_RE, _REQ_NAME_RE = re.compile(r"""\bextra\s*==\s*['"]([A-Za-z0-9._-]+)['"]"""), re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _SPEC_EXTRAS_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\[([^\]]+)\]")
 REPO_WORKFLOWS_NOTE = "Repo workflows are upgraded centrally via `code-mower upgrade`; client agents must NOT open repo workflow PRs."
 
@@ -304,12 +299,15 @@ def fetch_pypi_version(target_version: str | None = None, *, timeout: float = DE
         raise SelfUpdateError(f"PyPI returned invalid version: {latest!r}") from exc
 
 
-def _verify_installed_version(info: InstallInfo, *, run: Callable[..., subprocess.CompletedProcess[str]], which: Callable[[str], str | None]) -> str | None:
-    sibling = Path(info.executable).parent / ("code-mower.exe" if os.name == "nt" else "code-mower")
-    resolved = None if info.method == "pip" else (str(sibling) if sibling.is_file() else which(f"code-mower{_detect_pipx_suffix(info) or ''}"))
-    argv = [resolved, "--version"] if resolved else [info.executable, "-m", "code_mower.cli", "--version"]
+def _verify_installed_version(info: InstallInfo, *, run: Callable[..., subprocess.CompletedProcess[str]]) -> str | None:
+    exe_dir, ext = Path(info.executable).parent, (".exe" if os.name == "nt" else "")
+    suffix = _detect_pipx_suffix(info) or ""
+    names = (f"code-mower{suffix}{ext}", f"code-mower{ext}") if suffix else (f"code-mower{ext}",)
+    binary = next((cand for name in names if (cand := exe_dir / name).is_file()), None)
+    if binary is None:
+        return None
     try:
-        proc = run(argv, shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT)
+        proc = run([str(binary), "--version"], shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT)
         match = VERSION_TOKEN_RE.search(proc.stdout or "") if proc.returncode == 0 else None
         return validate_version(match.group(1)) if match else None
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -363,24 +361,26 @@ def run_self_update(
         return _build_report(status="up_to_date", ok=True, info=info, current_version=current_version, target_version=target, new_version=current_version, check_only=False, verified=True, cwd=cwd)
 
     runner, resolver = (subprocess.run if run is None else run), (shutil.which if which is None else which)
-    argv = build_update_command(info, target, which=resolver, run=runner, env=env)
+    env_map = os.environ if env is None else env
+    run_env: dict[str, str] | None = dict(env_map) if env is not None else None
+    if info.method == "uv":
+        uv_tool_dir = Path(info.executable).parent.parent.parent
+        if not uv_tool_dir.is_dir():
+            raise SelfUpdateError(f"uv tool directory not found: {uv_tool_dir}")
+        run_env = {**env_map, "UV_TOOL_DIR": str(uv_tool_dir)}
+    argv = build_update_command(info, target, which=resolver, run=runner, env=env_map)
     try:
-        proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT)
+        proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT, env=run_env)
     except (OSError, subprocess.SubprocessError) as exc:
         raise SelfUpdateError(f"failed to run {' '.join(argv)}: {exc}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise SelfUpdateError(f"installer failed ({' '.join(argv)}): {detail[-1] if detail else f'exit code {proc.returncode}'}")
 
-    verified = _verify_installed_version(info, run=runner, which=resolver)
+    verified = _verify_installed_version(info, run=runner)
     if verified is None or _parse_version(verified) != _parse_version(target):
-        if verified is None:
-            msg = f"installer succeeded, but post-install version verification failed (expected {target})"
-        else:
-            kind = "still reported old version " if _parse_version(verified) == _parse_version(current_version) else "reported "
-            msg = f"installer succeeded, but post-install verification {kind}{verified} instead of target {target}"
+        msg = f"installer succeeded, but post-install version verification failed (expected {target})" if verified is None else f"installer succeeded, but post-install verification {'still reported old version ' if _parse_version(verified) == _parse_version(current_version) else 'reported '}{verified} instead of target {target}"
         return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=False, error=msg, cwd=cwd)
-
     status = "updated" if _parse_version(verified) != _parse_version(current_version) else "up_to_date"
     return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=True, cwd=cwd)
 
