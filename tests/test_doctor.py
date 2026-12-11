@@ -96,6 +96,17 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             bp_get_mock.assert_not_called()
             bp_patch_mock.assert_not_called()
             self.assertEqual((bad_bp.status, bad_bp.detail["invalid_gate_app_id"], bad_bp.detail["fix_aborted"]), ("fail", True, True))
+        # Direct callers passing fix_branch_protection=True or gate_app_id without required_status_context default to code-mower/gate.
+        default_ctx_payload = {"required_status_checks": {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 15368}]}}
+        with (
+            mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(default_ctx_payload, {})),
+            mock.patch("code_mower.doctor_checks.github_branch._github_api_patch_json", return_value=({"strict": True, "checks": [{"context": "code-mower/gate", "app_id": None}]}, {})) as default_patch_mock,
+        ):
+            app_only = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context=None, gate_app_id=99999)
+            fix_only = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context=None, fix_branch_protection=True)
+        self.assertEqual((app_only.status, app_only.detail["required_status_context"]), ("fail", "code-mower/gate"))
+        default_patch_mock.assert_called_once()
+        self.assertEqual((fix_only.status, fix_only.detail["fixed"], fix_only.detail["required_status_context"]), ("pass", True, "code-mower/gate"))
         with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"strict": True, "contexts": ["ci"]}}, {})):
             absent_fail = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, fix_branch_protection=True)
             absent_app = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, gate_app_id=6160505)

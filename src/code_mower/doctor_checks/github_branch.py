@@ -12,6 +12,7 @@ from .github_api import _github_api_json, _github_api_patch_json
 
 GITHUB_ACTIONS_APP_ID = 15368
 ANY_SOURCE_PATCH_APP_ID = -1
+DEFAULT_GATE_STATUS_CONTEXT = "code-mower/gate"
 
 
 def validate_gate_app_id(
@@ -102,6 +103,8 @@ def check_branch_protection(
             ),
         )
     gate_app_id = validated_gate_app_id
+    if (fix_branch_protection or gate_app_id is not None) and not (required_status_context or "").strip():
+        required_status_context = DEFAULT_GATE_STATUS_CONTEXT
     encoded_branch = urllib.parse.quote(default_branch, safe="")
     protection_payload, protection_detail = _github_api_json(
         gh_path,
