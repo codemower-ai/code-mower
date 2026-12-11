@@ -60,20 +60,32 @@ def _step_app_token_id(step: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _step_binds_app_token_env(step: Mapping[str, Any], *, app_step_ids: frozenset[str]) -> bool:
+def _step_binds_gh_token_app_env(step: Mapping[str, Any], *, app_step_ids: frozenset[str]) -> bool:
     env_block = step.get("env")
     if not isinstance(env_block, Mapping) or not app_step_ids:
         return False
     step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
     tok_re = re.compile(rf"\bsteps\.(?:{step_alt})\.outputs\.token\b", flags=re.IGNORECASE)
     return any(
-        isinstance(val, str) and str(k).casefold() in {"gh_token", "auto_merge_token"} and tok_re.search(val)
+        isinstance(val, str) and str(k).casefold() == "gh_token" and tok_re.search(val)
+        for k, val in env_block.items()
+    )
+
+
+def _step_binds_automerge_token_to_app(step: Mapping[str, Any], *, app_step_ids: frozenset[str]) -> bool:
+    env_block = step.get("env")
+    if not isinstance(env_block, Mapping) or not app_step_ids:
+        return False
+    step_alt = "|".join(re.escape(sid) for sid in sorted(app_step_ids))
+    tok_re = re.compile(rf"\bsteps\.(?:{step_alt})\.outputs\.token\b", flags=re.IGNORECASE)
+    return any(
+        isinstance(val, str) and str(k).casefold() == "code_mower_gate_automerge_token" and tok_re.search(val)
         for k, val in env_block.items()
     )
 
 
 def _step_has_automerge_gh_token_fallback(step: Mapping[str, Any], *, app_step_ids: frozenset[str]) -> bool:
-    if not _step_binds_app_token_env(step, app_step_ids=app_step_ids):
+    if not _step_binds_gh_token_app_env(step, app_step_ids=app_step_ids):
         return False
     run_text = str(step.get("run") or "")
     return bool(
@@ -137,6 +149,7 @@ def _reusable_gate_job_uses_app(job: Mapping[str, Any]) -> bool:
     sec_text = "\n".join(text for _k, text in _iter_strings(sec_cfg)).casefold()
     return (
         with_cfg.get("use_github_app_token") is True
+        and with_cfg.get("enable_auto_merge") is False
         and GITHUB_APP_ID_SECRET.casefold() in sec_text
         and GITHUB_APP_PRIVATE_KEY_SECRET.casefold() in sec_text
     )
@@ -181,6 +194,40 @@ def _workflow_requires_dispatch_token(text: str, *, secret_name: str) -> bool:
     return False
 
 
+_AUTOMERGE_STEP_RE = re.compile(
+    r"CODE_MOWER_GATE_AUTOMERGE_TOKEN|enablePullRequestAutoMerge|\bgh\s+pr\s+merge\b[^\n]*--auto\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _job_performs_automerge(job: Mapping[str, Any]) -> bool:
+    if "code-mower-gate-reusable.yml" in str(job.get("uses") or ""):
+        with_cfg = job.get("with") if isinstance(job.get("with"), Mapping) else {}
+        return with_cfg.get("enable_auto_merge") is not False
+    return any(_AUTOMERGE_STEP_RE.search(val) for _k, val in _iter_strings(job))
+
+
+def _job_has_write_app_automerge_fallback(job: Mapping[str, Any]) -> bool:
+    if "code-mower-gate-reusable.yml" in str(job.get("uses") or ""):
+        return False
+    write_app_ids: set[str] = set()
+    automerge_steps = 0
+    for step in job.get("steps") or []:
+        if not isinstance(step, Mapping):
+            continue
+        if any(_AUTOMERGE_STEP_RE.search(val) for _k, val in _iter_strings(step)):
+            automerge_steps += 1
+            frozen = frozenset(write_app_ids)
+            if not (
+                _step_has_automerge_gh_token_fallback(step, app_step_ids=frozen)
+                or _step_binds_automerge_token_to_app(step, app_step_ids=frozen)
+            ):
+                return False
+        if (minted_id := _step_app_token_id(step)) and _step_app_token_write_capable(step):
+            write_app_ids.add(minted_id)
+    return automerge_steps > 0
+
+
 def _is_gate_automerge_workflow(path: Path, doc: Mapping[str, Any]) -> bool:
     jobs = doc.get("jobs")
     if not isinstance(jobs, Mapping):
@@ -194,12 +241,11 @@ def _is_gate_automerge_workflow(path: Path, doc: Mapping[str, Any]) -> bool:
     is_gate = path.name in {"code-mower-gate.yml", "code-mower-gate.yaml"} or any(
         marker in text for marker in ("code_mower.gate", "code-mower gate", "code-mower/gate")
     )
-    mentions_automerge = "CODE_MOWER_GATE_AUTOMERGE_TOKEN" in text or "enablePullRequestAutoMerge" in text
-    return is_gate and mentions_automerge
+    return is_gate and bool(_AUTOMERGE_STEP_RE.search(text))
 
 
 def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
-    """Return true when every discovered local gate auto-merge workflow has write-capable App GH_TOKEN fallback."""
+    """Return true when every auto-merge job in every discovered local gate workflow has write-capable App fallback."""
 
     if repo_root is None:
         return False
@@ -217,28 +263,18 @@ def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
         try:
             doc = yaml.safe_load(raw)
         except yaml.YAMLError:
-            if path.name in {"code-mower-gate.yml", "code-mower-gate.yaml"} or "CODE_MOWER_GATE_AUTOMERGE_TOKEN" in raw:
+            if path.name in {"code-mower-gate.yml", "code-mower-gate.yaml"} or _AUTOMERGE_STEP_RE.search(raw):
                 return False
             continue
         if not isinstance(doc, Mapping) or not _is_gate_automerge_workflow(path, doc):
             continue
         gate_workflows += 1
-        workflow_covered = False
-        for job in (doc.get("jobs") or {}).values():
-            if not isinstance(job, Mapping):
-                continue
-            write_app_ids: set[str] = set()
-            for step in job.get("steps") or []:
-                if not isinstance(step, Mapping):
-                    continue
-                if _step_has_automerge_gh_token_fallback(step, app_step_ids=frozenset(write_app_ids)):
-                    workflow_covered = True
-                    break
-                if (minted_id := _step_app_token_id(step)) and _step_app_token_write_capable(step):
-                    write_app_ids.add(minted_id)
-            if workflow_covered:
-                break
-        if not workflow_covered:
+        automerge_jobs = [
+            job
+            for job in (doc.get("jobs") or {}).values()
+            if isinstance(job, Mapping) and _job_performs_automerge(job)
+        ]
+        if not automerge_jobs or not all(_job_has_write_app_automerge_fallback(job) for job in automerge_jobs):
             return False
     return gate_workflows > 0
 

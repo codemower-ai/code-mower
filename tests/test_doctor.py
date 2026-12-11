@@ -139,14 +139,31 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 automerge_unrelated = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp))
             self.assertEqual(automerge_unrelated.status, "fail")
             (wf_dir / "unrelated-helper.yml").unlink()
-            # Reusable gate caller omitting use_github_app_token (defaults to false) is NOT treated as App-enabled.
+            # Mismatched AUTO_MERGE_TOKEN env (not GH_TOKEN read by fallback) and multi-job gate where job 2 lacks App fallback both fail.
+            for wf_body in (
+                "jobs:\n  gate:\n    steps:\n      - id: app-token\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          permission-contents: write\n          permission-pull-requests: write\n      - env:\n          AUTO_MERGE_TOKEN: ${{ steps.app-token.outputs.token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
+                "jobs:\n  gate1:\n    steps:\n      - id: app-token\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          permission-contents: write\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n  gate2:\n    steps:\n      - run: gh pr merge --auto\n",
+            ):
+                (wf_dir / "code-mower-gate.yml").write_text(wf_body, encoding="utf-8")
+                with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[(None, {"returncode": 1}), (None, {"returncode": 1})]):
+                    self.assertEqual(check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp)).status, "fail")
+            # Reusable gate caller with enable_auto_merge: true (or omitted) retains PAT check; enable_auto_merge: false passes.
+            (wf_dir / "code-mower-gate.yml").write_text("jobs:\n  gate:\n    steps:\n      - run: echo ok\n", encoding="utf-8")
             (wf_dir / "reusable-caller.yml").write_text(
-                "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n",
+                "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      use_github_app_token: true\n      enable_auto_merge: true\n    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n",
                 encoding="utf-8",
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
-                reusable_default = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
-            self.assertEqual(reusable_default.detail["dispatch_token_workflows"], [".github/workflows/reusable-caller.yml"])
+                reusable_automerge = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual(reusable_automerge.detail["dispatch_token_workflows"], [".github/workflows/reusable-caller.yml"])
+            (wf_dir / "reusable-caller.yml").write_text(
+                "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      use_github_app_token: true\n      enable_auto_merge: false\n    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n",
+                encoding="utf-8",
+            )
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json") as api_mock:
+                reusable_no_automerge = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            api_mock.assert_not_called()
+            self.assertEqual(reusable_no_automerge.status, "pass")
             (wf_dir / "reusable-caller.yml").unlink()
             # Custom automerge step without GH_TOKEN/App fallback retains PAT check.
             (wf_dir / "custom-automerge.yml").write_text(
