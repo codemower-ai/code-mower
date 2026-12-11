@@ -128,6 +128,15 @@ class AgentSetupTests(unittest.TestCase):
             rc_txt, txt_out, _ = _run_agent(["status"], env=env)
             self.assertEqual((rc_txt, "Builder: codex (source: config)" in txt_out, "Commit trailer: CODE_MOWER_BUILDER:codex" in txt_out), (0, True, True))
 
+            # Non-idempotent alias (`grok-build`) normalizes to a fixed point agreed on by setup, status, agent.json, and preflight.
+            grok_env = {"CODE_MOWER_CONFIG_DIR": str(tmp_path / "cfg-grok")}
+            grok_setup = agent_setup.run_agent_setup(builder="grok-build", env=grok_env)
+            grok_status = agent_setup.run_agent_status(env=grok_env)
+            grok_saved = json.loads(Path(grok_setup["config_path"]).read_text(encoding="utf-8"))["builder"]
+            grok_preflight = preflight.resolve_builder_identities(repo_root=_init_repo(tmp_path / "grok-repo"), env=grok_env)
+            self.assertEqual({grok_setup["builder"], grok_status["builder"], grok_saved, grok_preflight[0][0]}, {agent_setup.canonicalize_builder("grok-build")})
+            self.assertEqual(grok_preflight[2], "config")
+
             # Non-directory config parent, unresolvable ~user expanduser(), and os.lstat PermissionError return structured CONFIG_ERROR JSON.
             blocker = tmp_path / "not-a-dir"
             blocker.write_text("file\n", encoding="utf-8")
