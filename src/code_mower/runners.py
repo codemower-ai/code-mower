@@ -649,7 +649,7 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
     spec = f"{PACKAGE_NAME}=={validated_target}" if validated_target else PACKAGE_NAME
 
     def _cmd_for_py(p: Path) -> list[str]:
-        return [str(p), "-m", "pip", "install", "--upgrade", spec]
+        return [str(p), "-P", "-m", "pip", "install", "--upgrade", spec]
 
     def _ver_ok(v: str | None) -> bool:
         return bool(validated_target and v is not None and (_parse_version(v) == _parse_version(validated_target) if allow_downgrade else _parse_version(v) >= _parse_version(validated_target)))
@@ -739,11 +739,12 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     gh_jq = f'any(.runners[]; .name == "{valid_name}" and .status == "online" and ((.labels | map(.name | ascii_downcase)) as $l | {expected_labels_lower_jq} | all(. as $e | $l | index($e) != null))) | if . then "ok" else empty end'
     status_cmd = f"code-mower runners status --runners-dir {shlex.quote(str(root_dir.resolve()))} --venv-path {shlex.quote(str(resolved_venv))} --json"
     status_gate = f"{status_cmd} | python3 -c \"import json,sys; sys.exit(0 if json.load(sys.stdin).get('healthy') is True else 1)\""
+    enabled_var_note = f", and set owner_surface.local_audit_runner_enabled_var: {valid_enabled_var}" if valid_enabled_var != DEFAULT_ENABLED_VAR else ""
     manual_follow_up = [
         f"cd {quoted_runner_dir} && {svc_prefix}./svc.sh install",
         *([f"for plist in ~/Library/LaunchAgents/actions.runner.*.plist; do [ \"$(/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' \"$plist\" 2>/dev/null)\" = {quoted_runner_dir} ] && /usr/libexec/PlistBuddy -c 'Delete :SessionCreate' \"$plist\" 2>/dev/null || true; done  # macOS: remove SessionCreate from this runner's plist only before starting"] if is_macos else []),
         f"cd {quoted_runner_dir} && {svc_prefix}./svc.sh start",
-        f"Ensure owner_surface.local_audit_runner_labels in code-mower.yml matches {expected_labels_jq} and regenerate workflows (`code-mower init --apply` or `code-mower upgrade`) before enabling dispatch",
+        f"Ensure owner_surface.local_audit_runner_labels in code-mower.yml matches {expected_labels_jq}, owner_surface.local_audit_runner_label is present in local_audit_runner_labels{enabled_var_note}, and regenerate workflows (`code-mower init --apply` or `code-mower upgrade`) before enabling dispatch",
         f"{status_gate} && code-mower doctor --runner --config /path/to/code-mower.yml --runner-env-file {shlex.quote(env_file_abs)} && gh api --paginate repos/{valid_repo}/actions/runners --jq {shlex.quote(gh_jq)} | grep -qx ok  # fails non-zero unless healthy, online, and all expected labels are present",
         f"gh variable set {valid_enabled_var} --body true --repo {valid_repo}",
     ]
