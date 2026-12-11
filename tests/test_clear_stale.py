@@ -479,6 +479,7 @@ class ClearStaleTests(unittest.TestCase):
             "labels": {"builder:devin": "devin", "builder:codex": "codex"},
             "authors": {"devin-ai-integration[bot]": "devin"},
             "branch_prefixes": {"devin/": "devin", "codex/": "codex"},
+            "require_verified_lineage": True,
             "trailers": {"devin": "devin", "codex": "codex", "claude": "claude"},
         }
         comments = [_comment("devin-ai-integration[bot]", _devin_body("devin-audit-done", CURRENT_SHA))]
@@ -898,23 +899,32 @@ class ClearStaleTests(unittest.TestCase):
                 "builder_identity:\n  trailers:\n    CODE_MOWER_BUILDER:codex: codex\n",
                 encoding="utf-8",
             )
-            base_clear = {
-                "CODE_MOWER_DECISION_AUTHORITIES": "",
-                "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "",
-                "CODE_MOWER_OWNER_LOGIN": "",
-                "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "",
-                "CODE_MOWER_AUTHOR_EXCLUSION_JSON": "",
-                "CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE": "",
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in {
+                    "CODE_MOWER_DECISION_AUTHORITIES",
+                    "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE",
+                    "CODE_MOWER_OWNER_LOGIN",
+                    "CODE_MOWER_OWNER_LOGIN_OVERRIDE",
+                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON",
+                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE",
+                }
             }
-            # No env overrides -> falls back to code-mower.yml.
-            with mock.patch.dict(os.environ, base_clear, clear=False):
+            # Absent env vars -> falls back to code-mower.yml.
+            with mock.patch.dict(os.environ, clean_env, clear=True):
                 exc_cfg, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
             self.assertIsNone(err)
             self.assertTrue(exc_cfg["enabled"])
             self.assertEqual(auths, ("yaml-owner", "yaml-auth"))
 
+            # Explicitly empty CODE_MOWER_DECISION_AUTHORITIES="" preserves () without falling back to code-mower.yml.
+            with mock.patch.dict(os.environ, {**clean_env, "CODE_MOWER_DECISION_AUTHORITIES": ""}, clear=True):
+                _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
+            self.assertEqual((err, auths), (None, ()))
+
             # CODE_MOWER_DECISION_AUTHORITIES replaces code-mower.yml authorities instead of unioning.
-            with mock.patch.dict(os.environ, {**base_clear, "CODE_MOWER_DECISION_AUTHORITIES": "env-auth"}, clear=False):
+            with mock.patch.dict(os.environ, {**clean_env, "CODE_MOWER_DECISION_AUTHORITIES": "env-auth"}, clear=True):
                 _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
             self.assertEqual((err, auths), (None, ("env-auth",)))
 
@@ -923,13 +933,13 @@ class ClearStaleTests(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    **base_clear,
+                    **clean_env,
                     "CODE_MOWER_DECISION_AUTHORITIES": "baked-owner,baked-auth",
                     "CODE_MOWER_OWNER_LOGIN": "baked-owner",
                     "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "other-owner",
                     "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "override-auth",
                 },
-                clear=False,
+                clear=True,
             ):
                 _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
             self.assertEqual((err, auths), (None, ("override-auth",)))
@@ -937,11 +947,11 @@ class ClearStaleTests(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    **base_clear,
+                    **clean_env,
                     "CODE_MOWER_DECISION_AUTHORITIES": "baked-owner,baked-auth",
                     "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "new-owner",
                 },
-                clear=False,
+                clear=True,
             ):
                 _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
             self.assertEqual((err, auths), (None, ("baked-owner", "baked-auth")))
@@ -950,24 +960,43 @@ class ClearStaleTests(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    **base_clear,
+                    **clean_env,
                     "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": False}),
                     "CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE": json.dumps({"enabled": True, "labels": {"builder:devin": "devin"}}),
                 },
-                clear=False,
+                clear=True,
             ):
                 exc_cfg, _, err = clear_stale._load_clear_stale_policy(cfg_path)
             self.assertIsNone(err)
             self.assertEqual(exc_cfg, {"enabled": False})
 
-            # Malformed code-mower.yml propagates policy_error when authorities still depend on config,
-            # even when CODE_MOWER_AUTHOR_EXCLUSION_JSON is supplied via env; an explicit authority override clears it.
+            # Omitting require_verified_lineage in exclusion JSON preserves Identity's exact default (False),
+            # so branch_prefixes alone do not activate branch exclusion without explicit require_verified_lineage=True.
+            from code_mower.builder_lineage import Identity
+
+            branch_only_cfg = {"enabled": True, "branch_prefixes": {"devin/": "devin"}}
+            self.assertEqual(
+                clear_stale._identity_from_exclusion_config(branch_only_cfg, include_branch_prefixes=True).require_verified_lineage,
+                Identity(branch_only_cfg).require_verified_lineage,
+            )
+            self.assertFalse(Identity(branch_only_cfg).require_verified_lineage)
+            branch_res = resolve_stale_clear_decision(
+                issue_number=123, current_head_sha=CURRENT_SHA, labels=["devin-audit-done"],
+                comments=[_comment("devin-ai-integration[bot]", _devin_body("devin-audit-done", CURRENT_SHA))],
+                config=self.config, repo="owner/repo", pr_branch="devin/fix-1228",
+                author_exclusion_config=branch_only_cfg, lineage_authorities=(),
+            )
+            self.assertIsNone(branch_res.decision)
+            self.assertFalse(branch_res.author_excluded or branch_res.dispatch_blocked)
+
+            # Malformed code-mower.yml propagates policy_error when authorities still depend on config (env key absent),
+            # even when CODE_MOWER_AUTHOR_EXCLUSION_JSON is supplied via env; an explicit env key or override clears it.
             bad_cfg_path = Path(tmp) / "bad-code-mower.yml"
             bad_cfg_path.write_text("- not-a-mapping\n", encoding="utf-8")
             with mock.patch.dict(
                 os.environ,
-                {**base_clear, "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": True})},
-                clear=False,
+                {**clean_env, "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": True})},
+                clear=True,
             ):
                 _, auths, err = clear_stale._load_clear_stale_policy(bad_cfg_path)
             self.assertEqual(auths, ())
@@ -975,11 +1004,22 @@ class ClearStaleTests(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    **base_clear,
+                    **clean_env,
+                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": True}),
+                    "CODE_MOWER_DECISION_AUTHORITIES": "",
+                },
+                clear=True,
+            ):
+                _, auths, err = clear_stale._load_clear_stale_policy(bad_cfg_path)
+            self.assertEqual((err, auths), (None, ()))
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **clean_env,
                     "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": True}),
                     "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "override-auth",
                 },
-                clear=False,
+                clear=True,
             ):
                 _, auths, err = clear_stale._load_clear_stale_policy(bad_cfg_path)
             self.assertEqual((err, auths), (None, ("override-auth",)))
@@ -987,14 +1027,14 @@ class ClearStaleTests(unittest.TestCase):
             # Malformed decision authorities in code-mower.yml (e.g., scalar integer) or env fail closed via policy_error.
             bad_auth_cfg = Path(tmp) / "bad-auth-code-mower.yml"
             bad_auth_cfg.write_text("decisions:\n  authorities: 123\n", encoding="utf-8")
-            with mock.patch.dict(os.environ, base_clear, clear=False):
+            with mock.patch.dict(os.environ, clean_env, clear=True):
                 _, auths, err = clear_stale._load_clear_stale_policy(bad_auth_cfg)
             self.assertEqual(auths, ())
             self.assertIsNotNone(err)
             with mock.patch.dict(
                 os.environ,
-                {**base_clear, "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "bad login with spaces"},
-                clear=False,
+                {**clean_env, "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "bad login with spaces"},
+                clear=True,
             ):
                 _, auths, err = clear_stale._load_clear_stale_policy(cfg_path)
             self.assertEqual(auths, ())

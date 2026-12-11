@@ -167,9 +167,18 @@ def _config_decision_authorities(parsed_cfg: Optional[Mapping[str, Any]]) -> tup
     return _lib.code_mower_decisions.decision_authorities_from_config(parsed_cfg)
 
 
+def _env_authorities_configured() -> bool:
+    return bool((os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE") or "").strip()) or (
+        "CODE_MOWER_DECISION_AUTHORITIES" in os.environ
+    )
+
+
 def _resolve_lineage_authorities(parsed_cfg: Optional[Mapping[str, Any]]) -> tuple[str, ...]:
-    env_authorities = _lib.code_mower_decisions.decision_authorities_from_env()
-    resolved = env_authorities if env_authorities else _config_decision_authorities(parsed_cfg)
+    resolved = (
+        _lib.code_mower_decisions.decision_authorities_from_env()
+        if _env_authorities_configured()
+        else _config_decision_authorities(parsed_cfg)
+    )
     _lib.lineage_core.Authorities(resolved)
     return resolved
 
@@ -230,7 +239,7 @@ def _load_clear_stale_policy(
     else:
         exclusion_cfg = {"enabled": False}
 
-    needs_config_authorities = not _lib.code_mower_decisions.decision_authorities_from_env()
+    needs_config_authorities = not _env_authorities_configured()
     if config_error is not None and needs_config_authorities:
         authorities: tuple[str, ...] = ()
         if policy_error is None:
@@ -251,8 +260,8 @@ def _identity_from_exclusion_config(cfg: Mapping[str, Any], *, include_branch_pr
     enabled = cfg.get("enabled", False)
     if type(enabled) is not bool:
         raise _lib.lineage_core.ContractError("enabled must be boolean")
-    req_verified = cfg.get("require_verified_lineage")
-    if req_verified is not None and type(req_verified) is not bool:
+    req_verified = cfg.get("require_verified_lineage", False)
+    if type(req_verified) is not bool:
         raise _lib.lineage_core.ContractError("require_verified_lineage must be boolean")
 
     def _norm_map(section: str) -> dict[str, str]:
@@ -274,7 +283,7 @@ def _identity_from_exclusion_config(cfg: Mapping[str, Any], *, include_branch_pr
         "labels": _norm_map("labels"),
         "authors": _norm_map("authors"),
         "branch_prefixes": branch_prefixes,
-        "require_verified_lineage": bool(branch_prefixes) and req_verified is not False,
+        "require_verified_lineage": req_verified,
     }
     if trailers := _normalize_trailer_map(cfg.get("trailers")):
         value["trailers"] = trailers
