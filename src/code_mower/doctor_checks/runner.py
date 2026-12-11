@@ -435,6 +435,10 @@ def run_doctor(
         )
 
     if "github" in enabled_stages:
+        abort_fix_for_invalid_config = fix_branch_protection and any(
+            check.name == "config.validate" and check.status == STATUS_FAIL
+            for check in checks
+        )
         checks.extend(
             check_github_setup(
                 config=config,
@@ -457,10 +461,20 @@ def run_doctor(
                     else None
                 ),
                 gate_app_id=gate_app_id,
-                fix_branch_protection=fix_branch_protection,
-                fix_branch_protection_dry_run=fix_branch_protection_dry_run,
+                fix_branch_protection=fix_branch_protection and not abort_fix_for_invalid_config,
+                fix_branch_protection_dry_run=fix_branch_protection_dry_run and not abort_fix_for_invalid_config,
             )
         )
+        if abort_fix_for_invalid_config:
+            checks.append(
+                DoctorCheck(
+                    name="github.branch_protection",
+                    status=STATUS_FAIL,
+                    message="aborted --fix-branch-protection because config.validate failed",
+                    detail={"fix_aborted": True, "reason": "config_validate_failed"},
+                    remediation="Fix the `config.validate` errors in `code-mower.yml`, then rerun with `--fix-branch-protection`.",
+                )
+            )
 
     if "cloud" in enabled_stages:
         checks.append(check_cloud_token_surface())

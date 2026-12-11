@@ -252,6 +252,24 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             gh_mock.assert_called_once()
             for key, value in extra_kwargs.items():
                 self.assertEqual(gh_mock.call_args.kwargs[key], value)
+        # Invalid config.validate aborts --fix-branch-protection without mutating GitHub while keeping read-only checks.
+        invalid_check = doctor.DoctorCheck(name="config.validate", status="fail", message="invalid config")
+        with (
+            mock.patch("code_mower.doctor_checks.runner.load_inputs", return_value=(minimal_cfg, minimal_tpl, [invalid_check])),
+            mock.patch("code_mower.doctor_checks.runner.shutil.which", return_value=None),
+            mock.patch("code_mower.doctor_checks.runner.check_adoption_setup", return_value=[]),
+            mock.patch("code_mower.doctor_checks.runner.selected_lanes", return_value=["codex"]),
+            mock.patch("code_mower.doctor_checks.runner._global_runtime_checks", return_value=[]),
+            mock.patch("code_mower.doctor_checks.runner.check_lane_runtime", return_value=[]),
+            mock.patch("code_mower.doctor_checks.runner.check_github_setup", return_value=[]) as gh_mock,
+            mock.patch("code_mower.doctor_checks.github_branch._github_api_patch_json") as patch_mock,
+        ):
+            aborted_report = doctor.run_doctor(config_path=Path("code-mower.yml"), provider_templates_path=Path("providers.yml"), profile=None, github=False, checkout_present=False, fix_branch_protection=True)
+        gh_mock.assert_called_once()
+        self.assertFalse(gh_mock.call_args.kwargs["fix_branch_protection"])
+        patch_mock.assert_not_called()
+        bp_checks = [c for c in aborted_report.checks if c.name == "github.branch_protection"]
+        self.assertEqual((bp_checks[-1].status, bp_checks[-1].detail["fix_aborted"], bp_checks[-1].detail["reason"]), ("fail", True, "config_validate_failed"))
 
 
 if __name__ == "__main__":
