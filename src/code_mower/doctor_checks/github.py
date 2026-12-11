@@ -255,7 +255,7 @@ def check_github_setup(
         )
         effective_gate_app_id, gate_app_id_error = _resolve_gate_app_id(config, gate_app_id)
         app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
-        github_app_configured = bool(app_secrets.get("app_id_present")) or effective_gate_app_id is not None
+        github_app_configured = bool(app_secrets.get("configured")) or effective_gate_app_id is not None
         branch_protection_check = (
             DoctorCheck(
                 name="github.branch_protection",

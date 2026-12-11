@@ -172,7 +172,21 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 reusable_no_automerge = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
             api_mock.assert_not_called()
             self.assertEqual(reusable_no_automerge.status, "pass")
+            # Reusable gate caller with secrets: inherit and auto-merge enabled retains PAT check.
+            (wf_dir / "reusable-caller.yml").write_text(
+                "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.8.0\n    with:\n      use_github_app_token: true\n    secrets: inherit\n",
+                encoding="utf-8",
+            )
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
+                reusable_inherit = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual(reusable_inherit.detail["dispatch_token_workflows"], [".github/workflows/reusable-caller.yml"])
             (wf_dir / "reusable-caller.yml").unlink()
+            # Non-UTF-8 workflow file fails closed without raising.
+            (wf_dir / "bad-utf8.yml").write_bytes(b"\xff\xfe\x00\x00")
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
+                bad_utf8 = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual((bad_utf8.status, bad_utf8.detail["workflows_inspected"]), ("warn", False))
+            (wf_dir / "bad-utf8.yml").unlink()
             # Custom automerge step without GH_TOKEN/App fallback retains PAT check.
             (wf_dir / "custom-automerge.yml").write_text(
                 "jobs:\n  merge:\n    steps:\n      - id: app-token\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      - env:\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: echo merge-only-with-pat\n",
@@ -260,6 +274,14 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         ):
             check_github_setup(config={"repositories": [{"slug": "owner/repo", "default_branch": "main"}]}, lanes=[("manual", {"driver": "manual", "merge_authority": False})], http_timeout=1, fix_branch_protection=True)
         self.assertEqual(bp_mock.call_args.kwargs["required_status_context"], "code-mower/gate")
+        # CODE_MOWER_APP_ID without CODE_MOWER_APP_PRIVATE_KEY does NOT diagnose a confirmed App deadlock.
+        with (
+            mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), check_gate_automerge_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={"app_id_present": True, "private_key_present": False, "configured": False})),
+            mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, {})),
+        ):
+            partial = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "owner/repo", "default_branch": "main"}]}, lanes=[("codex", {"type": "audit", "driver": "local_cli", "merge_authority": True})], http_timeout=1, adoption=True)}
+        self.assertEqual((partial["github.branch_protection"].status, partial["github.branch_protection"].detail["github_app_deadlock"]), ("warn", False))
         # Invalid owner_surface.gate_app_id fails closed and aborts --fix-branch-protection without PATCH.
         for bad_id in ("not-an-id", 15368, 0, True):
             with (

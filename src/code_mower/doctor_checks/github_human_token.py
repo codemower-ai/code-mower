@@ -182,7 +182,7 @@ def _reusable_gate_job_uses_app(job: Mapping[str, Any]) -> bool:
 def _workflow_requires_dispatch_token(text: str, *, secret_name: str) -> bool:
     secret_re = re.compile(rf"\bsecrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])", flags=re.IGNORECASE)
     active = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    if not secret_re.search(active):
+    if not secret_re.search(active) and "code-mower-gate-reusable.yml" not in active:
         return False
     try:
         doc = yaml.safe_load(text)
@@ -195,8 +195,14 @@ def _workflow_requires_dispatch_token(text: str, *, secret_name: str) -> bool:
     for job in doc["jobs"].values():
         if not isinstance(job, Mapping):
             continue
-        if _reusable_gate_job_uses_app(job):
-            continue
+        if "code-mower-gate-reusable.yml" in str(job.get("uses") or ""):
+            with_cfg = job.get("with") if isinstance(job.get("with"), Mapping) else {}
+            if str(job.get("secrets") or "").strip().casefold() == "inherit":
+                if with_cfg.get("enable_auto_merge") is not False:
+                    return True
+                continue
+            if _reusable_gate_job_uses_app(job):
+                continue
         if any(secret_re.search(val) for _k, val in _iter_strings({k: v for k, v in job.items() if k != "steps"})):
             return True
         app_ids: set[str] = set()
@@ -282,7 +288,7 @@ def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
             continue
         try:
             raw = path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return False
         try:
             doc = yaml.safe_load(raw)
@@ -317,7 +323,7 @@ def workflows_requiring_dispatch_token(repo_root: Path | None, *, secret_name: s
             continue
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return None
         if _workflow_requires_dispatch_token(text, secret_name=secret_name):
             requiring.append(f".github/workflows/{path.name}")
