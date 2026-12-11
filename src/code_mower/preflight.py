@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
+from . import agent_setup
 from . import audit_publication
 from . import config as code_mower_config
 from . import policy_profiles
@@ -418,9 +419,15 @@ def resolve_builder_identities(
         trailers = _extract_commit_builder_trailers(log_proc.stdout)
         if trailers:
             return (*_parse_builder_list(",".join(trailers)), "trailer")
+    try:
+        detected_builder, detected_source = agent_setup.resolve_default_builder(env=env)
+    except agent_setup.AgentSetupError as exc:
+        raise PreflightError(exc.code, exc.message) from exc
+    if detected_builder is not None:
+        return (*_parse_builder_list(detected_builder), detected_source)
     raise PreflightError(
         "MISSING_BUILDER",
-        "active builder vendor is required for author-exclusion; pass --builder, set CODE_MOWER_BUILDER, or add a CODE_MOWER_BUILDER:<vendor> trailer on HEAD",
+        "active builder vendor is required for author-exclusion; pass --builder, run 'code-mower agent setup', set CODE_MOWER_BUILDER, or add a CODE_MOWER_BUILDER:<vendor> trailer on HEAD",
     )
 
 

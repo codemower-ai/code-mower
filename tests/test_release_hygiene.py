@@ -511,6 +511,7 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertEqual(
             tuple(code_mower_cli.COMMAND_HANDLERS),
             (
+                "agent",
                 "antigravity-cli",
                 "blind-review",
                 "board",
