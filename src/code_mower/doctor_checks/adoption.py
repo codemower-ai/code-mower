@@ -134,7 +134,7 @@ def config_with_repository_target(
         updated["owner_surface"] = {
             key: value
             for key, value in updated["owner_surface"].items()
-            if key != "gate_app_id"
+            if key not in {"gate_app_id", "owner_login"}
         }
     return updated
 

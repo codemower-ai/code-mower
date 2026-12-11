@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 from typing import Any, Mapping
 
@@ -11,6 +12,27 @@ from .github_api import _github_api_json, _github_api_patch_json
 
 GITHUB_ACTIONS_APP_ID = 15368
 ANY_SOURCE_PATCH_APP_ID = -1
+
+
+def validate_gate_app_id(
+    value: Any,
+    *,
+    label: str = "gate_app_id",
+    allow_numeric_string: bool = False,
+) -> tuple[int | None, str | None]:
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        return None, f"invalid {label} {value!r}; must be a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)"
+    if isinstance(value, int):
+        parsed = value
+    elif allow_numeric_string and isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+        parsed = int(value.strip())
+    else:
+        return None, f"invalid {label} {value!r}; must be a positive GitHub App ID integer"
+    if parsed <= 0 or parsed == GITHUB_ACTIONS_APP_ID:
+        return None, f"invalid {label} {parsed}; must be a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)"
+    return parsed, None
 
 
 def build_required_status_checks_patch(
@@ -22,7 +44,10 @@ def build_required_status_checks_patch(
     strict = required_checks.get("strict")
     if not isinstance(strict, bool):
         raise ValueError("required_status_checks.strict must be a boolean")
-    effective_target = ANY_SOURCE_PATCH_APP_ID if target_app_id is None else target_app_id
+    validated_target, target_error = validate_gate_app_id(target_app_id, label="target_app_id")
+    if target_error is not None:
+        raise ValueError(target_error)
+    effective_target = ANY_SOURCE_PATCH_APP_ID if validated_target is None else validated_target
     patched: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, Any]] = set()
     seen_contexts: set[str] = set()
@@ -59,6 +84,24 @@ def check_branch_protection(
     fix_branch_protection: bool = False,
     dry_run: bool = False,
 ) -> DoctorCheck:
+    validated_gate_app_id, gate_app_id_error = validate_gate_app_id(gate_app_id)
+    if gate_app_id_error is not None:
+        return DoctorCheck(
+            name="github.branch_protection",
+            status=STATUS_FAIL,
+            message=f"{slug}@{default_branch} aborted branch protection check: {gate_app_id_error}",
+            detail={
+                "repo": slug,
+                "default_branch": default_branch,
+                "invalid_gate_app_id": True,
+                "fix_aborted": bool(fix_branch_protection),
+            },
+            remediation=(
+                f"Pass a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID}, "
+                "or omit `gate_app_id` to allow Any source."
+            ),
+        )
+    gate_app_id = validated_gate_app_id
     encoded_branch = urllib.parse.quote(default_branch, safe="")
     protection_payload, protection_detail = _github_api_json(
         gh_path,

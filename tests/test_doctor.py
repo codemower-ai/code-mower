@@ -81,6 +81,18 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual((missing_strict.status, missing_strict.detail["fix_aborted"], missing_strict.detail["reason"]), ("fail", True, "strict_mode_unknown"))
         with self.assertRaises(ValueError):
             build_required_status_checks_patch({"checks": [{"context": "code-mower/gate", "app_id": 15368}]}, required_status_context="code-mower/gate")
+        # Direct public calls to check_branch_protection / build_required_status_checks_patch reject invalid gate_app_id without PATCH.
+        for bad_app_id in (GITHUB_ACTIONS_APP_ID, 0, -1, True):
+            with self.assertRaises(ValueError):
+                build_required_status_checks_patch({"strict": True, "checks": [{"context": "code-mower/gate", "app_id": None}]}, required_status_context="code-mower/gate", target_app_id=bad_app_id)
+            with (
+                mock.patch("code_mower.doctor_checks.github_branch._github_api_json") as bp_get_mock,
+                mock.patch("code_mower.doctor_checks.github_branch._github_api_patch_json") as bp_patch_mock,
+            ):
+                bad_bp = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", gate_app_id=bad_app_id, fix_branch_protection=True)
+            bp_get_mock.assert_not_called()
+            bp_patch_mock.assert_not_called()
+            self.assertEqual((bad_bp.status, bad_bp.detail["invalid_gate_app_id"], bad_bp.detail["fix_aborted"]), ("fail", True, True))
         with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"strict": True, "contexts": ["ci"]}}, {})):
             absent_fail = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, fix_branch_protection=True)
             absent_app = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, gate_app_id=6160505)
@@ -328,10 +340,14 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         patch_mock.assert_not_called()
         starter_bp = [c for c in starter_report.checks if c.name == "github.branch_protection"][-1]
         self.assertEqual((starter_bp.status, starter_bp.detail["fix_aborted"], starter_bp.detail["reason"]), ("fail", True, "placeholder_repo_target"))
-        # --repo override for an undeclared repo must not inherit owner_surface.gate_app_id from another repo's config.
-        scoped_cfg = {"repositories": [{"slug": "alice/repo", "default_branch": "main"}], "owner_surface": {"gate_app_id": 999, "dispatch_token_env": "DISPATCH_TOKEN"}}
-        self.assertNotIn("gate_app_id", config_with_repository_target(scoped_cfg, "other/repo")["owner_surface"])
-        self.assertEqual(config_with_repository_target(scoped_cfg, "alice/repo")["owner_surface"]["gate_app_id"], 999)
+        # --repo override for an undeclared repo must not inherit owner_surface.gate_app_id or owner_login from another repo's config.
+        scoped_cfg = {"repositories": [{"slug": "alice/repo", "default_branch": "main"}], "owner_surface": {"gate_app_id": 999, "owner_login": "alice", "dispatch_token_env": "DISPATCH_TOKEN"}}
+        retargeted = config_with_repository_target(scoped_cfg, "other/repo")
+        self.assertNotIn("gate_app_id", retargeted["owner_surface"])
+        self.assertNotIn("owner_login", retargeted["owner_surface"])
+        self.assertEqual(retargeted["owner_surface"]["dispatch_token_env"], "DISPATCH_TOKEN")
+        declared = config_with_repository_target(scoped_cfg, "alice/repo")
+        self.assertEqual((declared["owner_surface"]["gate_app_id"], declared["owner_surface"]["owner_login"]), (999, "alice"))
 
 
 if __name__ == "__main__":

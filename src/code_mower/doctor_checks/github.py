@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 from typing import Any, Mapping, Sequence
@@ -26,7 +25,11 @@ from .github_actions import (
 )
 from .github_actions_permissions import check_actions_permissions
 from .github_actions_policies import check_pull_request_target_policy
-from .github_branch import GITHUB_ACTIONS_APP_ID, check_branch_protection
+from .github_branch import (
+    GITHUB_ACTIONS_APP_ID,
+    check_branch_protection,
+    validate_gate_app_id,
+)
 from .github_config import configured_repositories, selected_saas_or_hosted_lanes
 from .github_human_token import (
     check_gate_automerge_token,
@@ -117,34 +120,14 @@ def _resolve_gate_app_id(
     explicit_gate_app_id: int | None,
 ) -> tuple[int | None, str | None]:
     if explicit_gate_app_id is not None:
-        if (
-            isinstance(explicit_gate_app_id, bool)
-            or not isinstance(explicit_gate_app_id, int)
-            or explicit_gate_app_id <= 0
-            or explicit_gate_app_id == GITHUB_ACTIONS_APP_ID
-        ):
-            return (
-                None,
-                f"invalid gate_app_id {explicit_gate_app_id!r}; must be a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)",
-            )
-        return explicit_gate_app_id, None
+        return validate_gate_app_id(explicit_gate_app_id, label="gate_app_id")
     surface = config.get("owner_surface")
     if isinstance(surface, Mapping) and surface.get("gate_app_id") is not None:
-        raw = surface["gate_app_id"]
-        if isinstance(raw, bool):
-            return None, f"invalid owner_surface.gate_app_id {raw!r}; must be a positive GitHub App ID integer"
-        if isinstance(raw, int):
-            parsed = raw
-        elif isinstance(raw, str) and re.fullmatch(r"[+-]?\d+", raw.strip()):
-            parsed = int(raw.strip())
-        else:
-            return None, f"invalid owner_surface.gate_app_id {raw!r}; must be a positive GitHub App ID integer"
-        if parsed <= 0 or parsed == GITHUB_ACTIONS_APP_ID:
-            return (
-                None,
-                f"invalid owner_surface.gate_app_id {parsed}; must be a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)",
-            )
-        return parsed, None
+        return validate_gate_app_id(
+            surface["gate_app_id"],
+            label="owner_surface.gate_app_id",
+            allow_numeric_string=True,
+        )
     return None, None
 
 
