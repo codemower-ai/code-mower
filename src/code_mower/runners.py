@@ -656,10 +656,10 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
 
     need_upgrade = [p for p in target_pys if not _ver_ok(before_versions[str(p)])]
     cmds = [_cmd_for_py(p) for p in (need_upgrade or target_pys)]
-    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(resolved_venv), "target": validated_target or "latest", "dry_run": dry_run, "before_version": before_version, "after_version": None, "command": cmds[0], "affected_runners": affected}
+    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(resolved_venv), "target": validated_target or "latest", "dry_run": dry_run, "before_version": before_version, "after_version": None, "command": cmds[0], "commands": cmds, "affected_runners": affected}
     already_satisfied = bool(validated_target and not need_upgrade)
     if dry_run or already_satisfied:
-        return {**base, "ok": True, "status": "dry_run" if dry_run else "up_to_date", **({} if dry_run else {"after_version": before_version, "command": None})}
+        return {**base, "ok": True, "status": "dry_run" if dry_run else "up_to_date", **({} if dry_run else {"after_version": before_version, "command": None, "commands": []})}
     for argv in cmds:
         proc = _run_proc(argv, run=runner, timeout=_rem_timeout(UPGRADE_TIMEOUT), label="runner venv upgrade", env={k: v for k, v in env_map.items() if k != "PYTHONPATH"})
         if proc.returncode != 0:
@@ -677,10 +677,12 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
 
 
 def _annotate_remote_step(step: str, host: str) -> str:
-    if step.startswith((f"On {host}:", "Local (or any host with gh auth):")):
+    if step.startswith((f"On {host}:", "Local (or any host with gh auth):", "Repo config:")):
         return step
     if step.startswith("gh variable set "):
         return f"Local (or any host with gh auth): {step}"
+    if step.startswith("Ensure owner_surface."):
+        return f"Repo config: {step}"
     return f"On {host}: {step}"
 
 
@@ -735,6 +737,7 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
         *([f"for plist in ~/Library/LaunchAgents/actions.runner.*.plist; do [ \"$(/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' \"$plist\" 2>/dev/null)\" = {quoted_runner_dir} ] && /usr/libexec/PlistBuddy -c 'Delete :SessionCreate' \"$plist\" 2>/dev/null || true; done  # macOS: remove SessionCreate from this runner's plist only before starting"] if is_macos else []),
         f"cd {quoted_runner_dir} && {svc_prefix}./svc.sh start",
         f"code-mower runners status && code-mower doctor --runner --packaged-starter --runner-env-file {shlex.quote(env_file_abs)} && gh api repos/{valid_repo}/actions/runners --jq '.runners[] | select(.name == \"{valid_name}\" and .status == \"online\") | {{name, status, labels: [.labels[].name]}}'  # confirm runner online with expected labels and healthy auth before enabling dispatch",
+        *([f"Ensure owner_surface.local_audit_runner_labels in code-mower.yml matches {json.dumps(valid_labels)} and regenerate workflows (`code-mower init --apply` or `code-mower upgrade`) so workflow runs-on matches non-macOS runner labels"] if "macOS" not in valid_labels else []),
         f"gh variable set {valid_enabled_var} --body true --repo {valid_repo}",
     ]
     base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "enabled_var": valid_enabled_var, "runner_dir": runner_dir_abs, "venv_path": str(resolved_venv), "python_path": venv_python, "venv_valid": venv_ok, "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "config_executed": False, "session_create_stripped": [], "executed_steps": [], "manual_follow_up": manual_follow_up, "steps": [*auto_steps, *manual_follow_up]}
@@ -807,7 +810,7 @@ def render_runners_text(report: Mapping[str, Any]) -> str:
     if action == "status":
         lines.extend([f"CLI version: {report['cli_version']}", f"Shared venv: {report['venv_path']} (version: {report['venv_version'] or 'missing'})", f"Runners discovered: {report['runner_count']}", *(f"- {r['name']} ({r.get('repo') or 'unknown-repo'}) [{r['service_type']}]{' [SessionCreate=true]' if r.get('session_create') else ''}" for r in report.get("runners", [])), *(f"warning: {i}" for i in report.get("issues", []))])
     elif action == "upgrade":
-        lines.extend([f"Status: {report['status']}", f"Shared venv: {report['venv_path']}", f"Version: {report.get('before_version') or 'unknown'} -> {report.get('after_version') or report.get('target')}", *([f"Affected runners: {', '.join(report['affected_runners'])}"] if report.get("affected_runners") else []), *([f"error: {report['error']}"] if report.get("error") else [])])
+        lines.extend([f"Status: {report['status']}", f"Shared venv: {report['venv_path']}", f"Version: {report.get('before_version') or 'unknown'} -> {report.get('after_version') or report.get('target')}", *([f"Affected runners: {', '.join(report['affected_runners'])}"] if report.get("affected_runners") else []), *(["Planned commands:", *(f"  {i}. {shlex.join(c)}" for i, c in enumerate(report["commands"], start=1))] if report.get("dry_run") and report.get("commands") else []), *([f"error: {report['error']}"] if report.get("error") else [])])
     elif action == "add":
         lines.extend([f"Status: {report['status']}", f"Repo: {report['repo']}  Runner: {report['name']}", f"Directory: {report['runner_dir']}  Venv: {report['venv_path']}"])
         if report.get("executed_steps"):

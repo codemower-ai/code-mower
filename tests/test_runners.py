@@ -277,7 +277,7 @@ class RunnersTests(unittest.TestCase):
             with mock.patch.object(runners.sys, "platform", "linux"), mock.patch.object(runners.platform, "machine", return_value="x86_64"):
                 lin_plan = runners.run_runners_add(repo="owner/demo", name="lin-demo", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             lin_mfu = lin_plan["manual_follow_up"]
-            self.assertEqual((lin_plan["labels"], len(lin_mfu), "sudo ./svc.sh install" in lin_mfu[0], "sudo ./svc.sh start" in lin_mfu[1], any("PlistBuddy" in s for s in lin_mfu), "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in lin_mfu[3]), (["self-hosted", "Linux", "X64", "code-mower-audit"], 4, True, True, False, True))
+            self.assertEqual((lin_plan["labels"], len(lin_mfu), "sudo ./svc.sh install" in lin_mfu[0], "sudo ./svc.sh start" in lin_mfu[1], any("PlistBuddy" in s for s in lin_mfu), "owner_surface.local_audit_runner_labels" in lin_mfu[3] and "code-mower init --apply" in lin_mfu[3], "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in lin_mfu[4]), (["self-hosted", "Linux", "X64", "code-mower-audit"], 5, True, True, False, True, True))
             self.assertIn("Next manual steps:", runners.render_runners_text(res))
             self.assertEqual(("--version" in seen_calls[0][0], seen_calls[1][0], seen_calls[2][0][0], seen_calls[2][3], seen_calls[2][2], (seen_calls[2][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (True, ["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], str((existing / "config.sh").resolve()), str(existing.resolve()), False, minted))
             self.assertNotIn(minted, " ".join(seen_calls[2][0]) + json.dumps(res) + runners.render_runners_text(res))
@@ -333,6 +333,11 @@ class RunnersTests(unittest.TestCase):
                 both_upgraded.add(argv[0])
                 return subprocess.CompletedProcess(argv, 0, "ok\n", "")
 
+            both_dry = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=_both_run)
+            self.assertEqual(sorted(c[0] for c in both_dry["commands"]), sorted([str(custom_v1 / "bin/python"), str(py312)]))
+            both_dry_text = runners.render_runners_text(both_dry)
+            self.assertTrue(str(py312) in both_dry_text and str(custom_v1 / "bin/python") in both_dry_text)
+            both_cmds.clear()
             both_res = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", home=home, env={"HOME": str(home)}, run=_both_run)
             self.assertEqual((both_res["ok"], both_res["status"], both_res["before_version"], both_res["after_version"], sorted(c[0] for c in both_cmds if "install" in c)), (True, "updated", "1.7.0", "1.9.0", sorted([str(custom_v1 / "bin/python"), str(py312)])))
             # With allow_downgrade=False and two configured interpreters (bin/python at 2.0.0, bin/python3.12 at 1.8.0), only bin/python3.12 upgrades to 1.9.0 and verification accepts 2.0.0 >= 1.9.0
