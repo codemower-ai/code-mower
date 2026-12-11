@@ -394,6 +394,9 @@ def _can_supplement_published(
             return False
         if pub_run_attempt is not None:
             return local_run_attempt == pub_run_attempt
+        return exact_comment_match
+    if pub_run_id is not None and pub_run_attempt is None:
+        return exact_comment_match
     if exact_comment_match:
         return True
     parsed_pub = None if pub_epoch is not None else _parse_utc_timestamp(pub.get("created_at"))

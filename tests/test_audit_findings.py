@@ -230,6 +230,7 @@ class AuditFindingsTests(unittest.TestCase):
                 loc_new = {"verdict": "BLOCKED", "created_at": "2026-12-11T00:00:30Z", "findings_available": True}
                 self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_old, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=1))
                 self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_new, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=None))
+                self.assertFalse(audit_findings._can_supplement_published(pub_r1, loc_new, pub_run_id=55555, local_run_id=55555, pub_run_attempt=None, exact_comment_match=False))
                 self.assertTrue(audit_findings._can_supplement_published(pub_r1, loc_old, pub_epoch=1_796_947_220, pub_run_id=55555, local_run_id=55555, pub_run_attempt=2, local_run_attempt=2))
                 _write_local(root5, "20261211T000040Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:40Z", [{"finding_id": "F10", "severity": "P1", "file": "src/r2.py", "line": 1, "title": "Rerun"}], extra={"source_run_id": 100, "source_run_attempt": 2})
                 meta_att1 = _pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=None, created_at=1_796_947_220)
