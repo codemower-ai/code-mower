@@ -26,10 +26,11 @@ _SAFE_BUILDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _HOOK_BUILDER_RE = re.compile(r'^BUILDER="([a-z0-9][a-z0-9_-]*)"$', re.MULTILINE)
 _FALSY_ENV_VALUES = frozenset({"", "0", "false"})
 _HEURISTIC_EXACT = {
-    "CLAUDECODE": "claude", "CODEX_SANDBOX": "codex", "CODEX_CI": "codex", "CODEX_THREAD_ID": "codex",
-    "CURSOR_AGENT": "cursor", "CURSOR_TRACE_ID": "cursor", "DEVIN_SESSION_ID": "devin",
+    "CLAUDECODE": "claude", "CLAUDE_CODE_ENTRYPOINT": "claude",
+    "CODEX_SANDBOX": "codex", "CODEX_CI": "codex", "CODEX_THREAD_ID": "codex",
+    "CURSOR_AGENT": "cursor", "CURSOR_TRACE_ID": "cursor",
+    "DEVIN_SESSION_ID": "devin", "ANTIGRAVITY_SESSION_ID": "antigravity", "AGY_SESSION_ID": "antigravity",
 }
-_HEURISTIC_PREFIXES = (("CLAUDE_CODE_", "claude"), ("DEVIN_", "devin"), ("ANTIGRAVITY_", "antigravity"), ("AGY_", "antigravity"))
 
 
 class AgentSetupError(ValueError):
@@ -112,7 +113,7 @@ def _detect_heuristic_builder(env: Mapping[str, str]) -> str | None:
         canonicalize_builder(vendor)
         for key, val in env.items()
         if isinstance(val, str) and val.strip().lower() not in _FALSY_ENV_VALUES
-        and (vendor := _HEURISTIC_EXACT.get(key) or next((v for p, v in _HEURISTIC_PREFIXES if key.startswith(p)), None)) is not None
+        and (vendor := _HEURISTIC_EXACT.get(key)) is not None
     }
     if len(matched) > 1:
         raise AgentSetupError("AMBIGUOUS_BUILDER", f"multiple AI agent environments detected ({', '.join(sorted(matched))}); pass --builder or set CODE_MOWER_BUILDER")
@@ -120,14 +121,15 @@ def _detect_heuristic_builder(env: Mapping[str, str]) -> str | None:
 
 
 def resolve_default_builder(env: Mapping[str, str] | None = None) -> tuple[str | None, str]:
-    """Resolve default builder in priority order: `CODE_MOWER_BUILDER` > `agent.json` > heuristics."""
+    """Resolve default builder in priority order: `CODE_MOWER_BUILDER` > live session sentinel > `agent.json`."""
     effective = os.environ if env is None else env
     if (env_builder := effective.get("CODE_MOWER_BUILDER")) is not None and env_builder.strip():
         return canonicalize_builder(env_builder), "env"
+    if (detected := _detect_heuristic_builder(effective)) is not None:
+        return detected, "heuristic"
     if (config_path := resolve_config_path(env)) is not None and (configured := _read_agent_config(config_path)) is not None:
         return configured, "config"
-    detected = _detect_heuristic_builder(effective)
-    return (detected, "heuristic") if detected is not None else (None, "none")
+    return None, "none"
 
 
 def write_agent_config(builder: str, *, env: Mapping[str, str] | None = None) -> Path:
@@ -157,14 +159,26 @@ def render_commit_msg_hook(builder: str) -> str:
         'esac\n'
         'CC="$(git config --get core.commentString 2>/dev/null || git config --get core.commentChar 2>/dev/null || printf "#")"\n'
         '[ -n "$CC" ] || CC="#"\n'
+        'TMPL="$(git config --path --get commit.template 2>/dev/null || true)"\n'
+        '[ -n "$TMPL" ] && [ -f "$TMPL" ] && [ -r "$TMPL" ] || TMPL=""\n'
         'TMP_FILE="$(mktemp "${MSG_FILE}.code-mower.XXXXXX")"\ntrap \'rm -f "$TMP_FILE"\' EXIT\n'
-        'if CM_BUILDER="$BUILDER" CM_MODE="$MODE" CM_CC="$CC" awk \'\n'
+        'if CM_BUILDER="$BUILDER" CM_MODE="$MODE" CM_CC="$CC" CM_TMPL="$TMPL" awk \'\n'
         '  function is_git_hdr(ln, p,   r) {\n'
         '    if (index(ln, p " ") != 1) return 0\n'
         '    r = substr(ln, length(p) + 2)\n'
         '    return (r ~ /^(Please enter the commit message|On branch |HEAD detached|Changes to be committed:|Changes not staged for commit:|Untracked files:|Interactive rebase in progress|You are currently )/)\n'
         '  }\n'
-        '  BEGIN { builder = ENVIRON["CM_BUILDER"]; mode = ENVIRON["CM_MODE"]; cc = ENVIRON["CM_CC"] }\n'
+        '  function norm_body(arr, n, strip_c, p,   i, ln, out, started, blanks) {\n'
+        '    out = ""; started = 0; blanks = ""\n'
+        '    for (i = 1; i <= n; i++) {\n'
+        '      ln = arr[i]; sub(/[ \\t]+$/, "", ln)\n'
+        '      if (strip_c && index(ln, p) == 1) continue\n'
+        '      if (ln == "") { if (started) blanks = blanks "\\n"; continue }\n'
+        '      out = out (started ? blanks "\\n" : "") ln; blanks = ""; started = 1\n'
+        '    }\n'
+        '    return out\n'
+        '  }\n'
+        '  BEGIN { builder = ENVIRON["CM_BUILDER"]; mode = ENVIRON["CM_MODE"]; cc = ENVIRON["CM_CC"]; tmpl = ENVIRON["CM_TMPL"] }\n'
         '  { sub(/\\r$/, ""); L[++N] = $0 }\n'
         '  END {\n'
         '    if (cc == "auto") {\n'
@@ -174,7 +188,7 @@ def render_commit_msg_hook(builder: str) -> str:
         '        if (index("#;@!$%^&|:", c) > 0 && (L[i] ~ /^. -+ >8 -+/ || is_git_hdr(L[i], c))) { cc = c; break }\n'
         '      }\n'
         '    }\n'
-        '    cut = N + 1\n'
+        '    cut = N + 1; strip_c = (mode == "strip")\n'
         '    if (mode != "none") {\n'
         '      sc = N + 1\n'
         '      for (i = 1; i <= N; i++) if (index(L[i], cc " ") == 1 && L[i] ~ /-+ >8 -+/) { sc = i; break }\n'
@@ -186,11 +200,16 @@ def render_commit_msg_hook(builder: str) -> str:
         '          else if (index(L[i], cc) == 1) { seen_c = 1; first_c = i; if (is_git_hdr(L[i], cc)) has_hdr = 1; i-- }\n'
         '          else break\n'
         '        }\n'
-        '        if (seen_c && (mode == "strip" || has_hdr)) cut = first_c\n'
+        '        if (seen_c && (mode == "strip" || has_hdr)) { cut = first_c; strip_c = 1 }\n'
         '      }\n'
         '    }\n'
         '    bn = cut - 1; while (bn > 0 && L[bn] ~ /^[ \\t]*$/) bn--\n'
-        '    if (bn == 0) exit 42\n'
+        '    body_norm = norm_body(L, bn, strip_c, cc)\n'
+        '    if (bn == 0 || body_norm == "") exit 42\n'
+        '    if (tmpl != "") {\n'
+        '      tn = 0; while ((getline tln < tmpl) > 0) { sub(/\\r$/, "", tln); T[++tn] = tln }; close(tmpl)\n'
+        '      if (body_norm == norm_body(T, tn, strip_c, cc)) exit 42\n'
+        '    }\n'
         '    first_nb = 1; while (first_nb <= bn && L[first_nb] ~ /^[ \\t]*$/) first_nb++\n'
         '    if (L[first_nb] ~ /^(fixup|squash|amend)! /) exit 42\n'
         '    pcount = 0; in_p = 0; pstart = 1\n'
