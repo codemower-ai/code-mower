@@ -15,6 +15,7 @@ from code_mower.doctor_checks.github_branch import (
     GITHUB_ACTIONS_APP_ID,
     build_required_status_checks_patch,
     check_branch_protection,
+    validate_gate_app_id,
 )
 from code_mower.doctor_checks.github_human_token import (
     check_human_automation_token,
@@ -84,10 +85,16 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual((missing_strict.status, missing_strict.detail["fix_aborted"], missing_strict.detail["reason"]), ("fail", True, "strict_mode_unknown"))
         with self.assertRaises(ValueError):
             build_required_status_checks_patch({"checks": [{"context": "code-mower/gate", "app_id": 15368}]}, required_status_context="code-mower/gate")
-        # Direct public calls to check_branch_protection / build_required_status_checks_patch reject invalid gate_app_id without PATCH.
-        for bad_app_id in (GITHUB_ACTIONS_APP_ID, 0, -1, True):
-            with self.assertRaises(ValueError):
+        # Direct public calls to check_branch_protection / build_required_status_checks_patch reject invalid gate_app_id without PATCH or echoing raw values.
+        fake_secret = "not-an-app-id-sensitive-marker"
+        parsed_none, secret_err = validate_gate_app_id(fake_secret, label="owner_surface.gate_app_id", allow_numeric_string=True)
+        self.assertIsNone(parsed_none)
+        self.assertIsNotNone(secret_err)
+        self.assertNotIn(fake_secret, str(secret_err))
+        for bad_app_id in (GITHUB_ACTIONS_APP_ID, 0, -1, True, fake_secret):
+            with self.assertRaises(ValueError) as bad_patch_err:
                 build_required_status_checks_patch({"strict": True, "checks": [{"context": "code-mower/gate", "app_id": None}]}, required_status_context="code-mower/gate", target_app_id=bad_app_id)
+            self.assertNotIn(fake_secret, str(bad_patch_err.exception))
             with (
                 mock.patch("code_mower.doctor_checks.github_branch._github_api_json") as bp_get_mock,
                 mock.patch("code_mower.doctor_checks.github_branch._github_api_patch_json") as bp_patch_mock,
@@ -96,6 +103,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             bp_get_mock.assert_not_called()
             bp_patch_mock.assert_not_called()
             self.assertEqual((bad_bp.status, bad_bp.detail["invalid_gate_app_id"], bad_bp.detail["fix_aborted"]), ("fail", True, True))
+            self.assertNotIn(fake_secret, str(bad_bp.as_dict()))
         # Direct callers passing fix_branch_protection=True or gate_app_id without required_status_context default to code-mower/gate.
         default_ctx_payload = {"required_status_checks": {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 15368}]}}
         with (
@@ -118,8 +126,8 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual((non_actions_preview.status, non_actions_preview.detail["owner_action"]), ("warn", True))
         concise_out = render_doctor_summary(doctor.DoctorReport(config_path="code-mower.yml", provider_templates_path="providers.yml", profile="recommended", checks=(non_actions_preview,)))
         self.assertIn('"app_id": 6160505', concise_out)
-        # Share-safe CLI and JSON rendering preserve exact PATCH endpoint and multi-slash contexts like ci/linux/test.
-        multi_slash = {"required_status_checks": {"strict": True, "checks": [{"context": "ci/linux/test", "app_id": 15368}, {"context": "code-mower/gate", "app_id": 15368}]}}
+        # Share-safe CLI and JSON rendering preserve exact PATCH endpoint and multi-slash contexts like ci/linux/test while still redacting explicit local paths.
+        multi_slash = {"required_status_checks": {"strict": True, "checks": [{"context": "ci/linux/test", "app_id": 15368}, {"context": "leak /home/runner/work/secret file:///tmp/x", "app_id": 15368}, {"context": "code-mower/gate", "app_id": 15368}]}}
         with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(multi_slash, {})):
             dry_multi = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, fix_branch_protection=True, dry_run=True)
         dry_report = doctor.DoctorReport(config_path="/private/checkout/code-mower.yml", provider_templates_path="/private/providers.yml", profile="recommended", checks=(dry_multi,))
@@ -129,9 +137,13 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual(safe_payload["config_path"], "[local path hidden]")
         self.assertEqual(safe_payload["checks"][0]["detail"]["patch_endpoint"], endpoint)
         self.assertEqual(safe_payload["checks"][0]["detail"]["planned_patch"]["checks"][0]["context"], "ci/linux/test")
+        self.assertNotIn("/home/runner/work/secret", str(safe_payload))
+        self.assertNotIn("file:///tmp/x", str(safe_payload))
         for rendered in (render_doctor_summary(safe_report), render_doctor_text(safe_report)):
             self.assertIn(endpoint, rendered)
             self.assertIn('"context": "ci/linux/test"', rendered)
+            self.assertNotIn("/home/runner/work/secret", rendered)
+            self.assertNotIn("file:///tmp/x", rendered)
             self.assertNotIn("[local path hidden] to rebind", rendered)
         buf = io.StringIO()
         with mock.patch("code_mower.doctor.run_doctor", return_value=dry_report), redirect_stdout(buf):

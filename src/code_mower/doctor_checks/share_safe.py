@@ -24,6 +24,7 @@ _WINDOWS_PATH = re.compile(
     r"(?<![\w\\/])(?:[A-Za-z]:(?:[\\/]|[^\s'\"\\/]+[\\/])|\\\\|\\)[^\s'\"]+"
 )
 _POSIX_PATH = re.compile(r"(?<![\w:/])(?:~[\w.-]*[\\/]|/)[^\s'\"]+")
+_DOT_RELATIVE_PATH = re.compile(r"(?<![\w.:/\\])\.\.?[\\/][^\s'\"]+")
 _RELATIVE_PATH = re.compile(
     r"(?<![\w.:/\\])(?:"
     r"\.\.?[\\/][^\s'\"]+|"
@@ -92,9 +93,26 @@ def _redact_matches(line: str, pattern: re.Pattern[str]) -> str:
     return "".join(pieces)
 
 
-def redact_local_path_text(value: str) -> str:
-    """Return text with local path-shaped content removed conservatively."""
+_EXPLICIT_LOCAL_PATH_PATTERNS = (
+    _QUOTED_LOCAL_PATH,
+    _FILE_URI,
+    _WINDOWS_PATH,
+    _POSIX_PATH,
+    _DOT_RELATIVE_PATH,
+)
+_ALL_LOCAL_PATH_PATTERNS = (
+    _QUOTED_LOCAL_PATH,
+    _FILE_URI,
+    _WINDOWS_PATH,
+    _POSIX_PATH,
+    _RELATIVE_PATH,
+)
 
+
+def _redact_text_with_patterns(
+    value: str,
+    patterns: tuple[re.Pattern[str], ...],
+) -> str:
     redacted: list[str] = []
     for line in value.split("\n"):
         pieces: list[str] = []
@@ -104,28 +122,43 @@ def redact_local_path_text(value: str) -> str:
         # and apply the filesystem recognizers only to the text around it.
         for uri in _NONLOCAL_URI.finditer(line):
             current = line[position : uri.start()]
-            for pattern in (
-                _QUOTED_LOCAL_PATH,
-                _FILE_URI,
-                _WINDOWS_PATH,
-                _POSIX_PATH,
-                _RELATIVE_PATH,
-            ):
+            for pattern in patterns:
                 current = _redact_matches(current, pattern)
             pieces.extend((current, uri.group(0)))
             position = uri.end()
         current = line[position:]
-        for pattern in (
-            _QUOTED_LOCAL_PATH,
-            _FILE_URI,
-            _WINDOWS_PATH,
-            _POSIX_PATH,
-            _RELATIVE_PATH,
-        ):
+        for pattern in patterns:
             current = _redact_matches(current, pattern)
         pieces.append(current)
         redacted.append("".join(pieces))
     return "\n".join(redacted)
+
+
+def redact_local_path_text(value: str) -> str:
+    """Return text with local path-shaped content removed conservatively."""
+
+    return _redact_text_with_patterns(value, _ALL_LOCAL_PATH_PATTERNS)
+
+
+def _redact_explicit_local_path_text(value: str) -> str:
+    """Redact unambiguous local paths while preserving slash-separated GitHub identifiers."""
+
+    return _redact_text_with_patterns(value, _EXPLICIT_LOCAL_PATH_PATTERNS)
+
+
+def _redact_explicit_local_paths(value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_explicit_local_path_text(value)
+    if isinstance(value, Mapping):
+        return {
+            (_redact_explicit_local_path_text(key) if isinstance(key, str) else key): _redact_explicit_local_paths(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, tuple):
+        return tuple(_redact_explicit_local_paths(item) for item in value)
+    if isinstance(value, list):
+        return [_redact_explicit_local_paths(item) for item in value]
+    return value
 
 
 def _is_path_value_key(key: object) -> bool:
@@ -192,7 +225,7 @@ def _redact_text_preserving(value: str, preserved: Sequence[str]) -> str:
     position = 0
     for match in pattern.finditer(value):
         pieces.append(redact_local_path_text(value[position : match.start()]))
-        pieces.append(match.group(0))
+        pieces.append(_redact_explicit_local_path_text(match.group(0)))
         position = match.end()
     pieces.append(redact_local_path_text(value[position:]))
     return "".join(pieces)
@@ -203,7 +236,7 @@ def _share_safe_check(check: DoctorCheck) -> DoctorCheck:
         preserved = _preserved_branch_protection_tokens(check.detail)
         detail = {
             (redact_local_path_text(key) if isinstance(key, str) else key): (
-                item
+                _redact_explicit_local_paths(item)
                 if key in _GITHUB_BRANCH_PROTECTION_REMOTE_KEYS
                 else (
                     _redact_known_path_value(item)

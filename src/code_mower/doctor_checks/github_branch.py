@@ -23,16 +23,17 @@ def validate_gate_app_id(
 ) -> tuple[int | None, str | None]:
     if value is None:
         return None, None
+    err = f"invalid {label}: must be a positive GitHub App ID integer other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)"
     if isinstance(value, bool):
-        return None, f"invalid {label} {value!r}; must be a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)"
+        return None, err
     if isinstance(value, int):
         parsed = value
     elif allow_numeric_string and isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
         parsed = int(value.strip())
     else:
-        return None, f"invalid {label} {value!r}; must be a positive GitHub App ID integer"
+        return None, err
     if parsed <= 0 or parsed == GITHUB_ACTIONS_APP_ID:
-        return None, f"invalid {label} {parsed}; must be a positive GitHub App ID other than {GITHUB_ACTIONS_APP_ID} (GitHub Actions)"
+        return None, err
     return parsed, None
 
 
