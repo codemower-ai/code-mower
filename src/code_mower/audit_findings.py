@@ -165,8 +165,11 @@ def _parse_marker_comment(body: str, *, target_sha: str, wanted: set[str], creat
         payload = audit_publication.decode(raw.decode("utf-8"), MAX_MARKER_BYTES) if len(raw) <= MAX_MARKER_BYTES else None
     except (binascii.Error, ValueError, UnicodeDecodeError, audit_publication.Refused):
         return None
-    lane = str(payload.get("lane") or "").strip().lower() if isinstance(payload, dict) else ""
-    if not isinstance(payload, dict) or payload.get("schema") not in delta_audit.VALID_FINDINGS_SCHEMAS or lane not in wanted or type(payload.get("complete", True)) is not bool or not isinstance(payload.get("findings"), list):
+    if not isinstance(payload, dict):
+        return None
+    schema, raw_lane = payload.get("schema"), payload.get("lane")
+    lane = raw_lane.strip().lower() if isinstance(raw_lane, str) else ""
+    if not isinstance(schema, str) or schema not in delta_audit.VALID_FINDINGS_SCHEMAS or lane not in wanted or type(payload.get("complete", True)) is not bool or not isinstance(payload.get("findings"), list):
         return None
     p_sha, h_shas = payload.get("head_sha"), delta_audit.HEAD_SHA_LINE_RE.findall(body)
     if (p_sha is not None and (not isinstance(p_sha, str) or mcp_server.HEAD_SHA_RE.fullmatch(p_sha) is None)) or len(h_shas) > 1 or (p_sha and h_shas and p_sha != h_shas[0]) or (p_sha or (h_shas[0] if h_shas else None)) != target_sha:
@@ -189,6 +192,37 @@ def _parse_marker_comment(body: str, *, target_sha: str, wanted: set[str], creat
         {"findings": payload["findings"], "findings_total": legacy_total, "findings_truncated": (payload.get("complete") is False) or body_truncated},
     )
     entry["verdict"] = "BLOCKED" if (has_blk or any(f["severity"] in {"P0", "P1"} for f in entry["findings"])) else "PASS"
+    return entry
+
+
+def _parse_markerless_comment(
+    body: str, *, target_sha: str, wanted: set[str], author: str, trusted_by_lane: Mapping[str, frozenset[str]], created_at: Any, has_findings_marker: bool
+) -> dict[str, Any] | None:
+    header_shas = delta_audit.HEAD_SHA_LINE_RE.findall(body)
+    if len(header_shas) != 1 or header_shas[0] != target_sha:
+        return None
+    matched: list[tuple[str, str]] = []
+    for lane in sorted(wanted):
+        if author not in trusted_by_lane.get(lane, frozenset()):
+            continue
+        up = lane.upper()
+        blk, ok, req = f"<!-- {up}_AUDIT_STATE: {lane}-audit-blocked -->", f"<!-- {up}_AUDIT_STATE: {lane}-audit-done -->", f"<!-- {up}_AUDIT_STATE: needs-{lane}-audit -->"
+        if body.count(ok) == 1 and blk not in body and req not in body:
+            matched.append((lane, "PASS"))
+        elif body.count(blk) == 1 and ok not in body and req not in body:
+            matched.append((lane, "BLOCKED"))
+    if len(matched) != 1:
+        return None
+    lane, verdict = matched[0]
+    ts = mcp_server._parse_utc_timestamp(created_at)
+    iso_ts = ts[1] if ts else None
+    if has_findings_marker:
+        return {"lane": lane, "verdict": verdict, "created_at": iso_ts, "findings_available": False, "finding_count": 0, "findings_truncated": False, "findings": []}
+    if verdict == "PASS":
+        return _lane_entry(lane, "PASS", iso_ts, None)
+    entry = _lane_entry(lane, "BLOCKED", iso_ts, {"comment_body": body, "verdict": "BLOCKED"})
+    if not entry["findings"] and entry["finding_count"] == 0:
+        entry["findings_available"] = False
     return entry
 
 
@@ -219,9 +253,14 @@ def extract_findings_from_pr_comments(
                 ep = meta.get("created_at")
                 ts = datetime.fromtimestamp(ep, tz=timezone.utc).isoformat().replace("+00:00", "Z") if type(ep) is int and ep > 0 else None
                 by_lane[lane] = _lane_entry(lane, meta["verdict"], ts, meta if "findings" in meta else None)
-        elif "CODE_MOWER_AUDIT_FINDINGS" in body and author in any_trusted_marker_author:
-            entry = _parse_marker_comment(body, target_sha=target_sha, wanted=wanted, created_at=comment.get("created_at"))
-            if entry is not None and entry["lane"] not in by_lane and author in trusted_by_lane.get(entry["lane"], frozenset()):
+        elif author in any_trusted_marker_author:
+            has_marker = delta_audit.ANY_FINDINGS_MARKER_RE.search(body) is not None or "CODE_MOWER_AUDIT_FINDINGS" in body
+            entry = _parse_marker_comment(body, target_sha=target_sha, wanted=wanted, created_at=comment.get("created_at")) if has_marker else None
+            if entry is not None and author not in trusted_by_lane.get(entry["lane"], frozenset()):
+                entry = None
+            if entry is None:
+                entry = _parse_markerless_comment(body, target_sha=target_sha, wanted=wanted, author=author, trusted_by_lane=trusted_by_lane, created_at=comment.get("created_at"), has_findings_marker=has_marker)
+            if entry is not None and entry["lane"] not in by_lane:
                 by_lane[entry["lane"]] = entry
     return by_lane
 
@@ -261,7 +300,7 @@ def extract_findings_from_local_verdicts(*, repo: str, pr: int, target_sha: str,
         lane, raw_v, raw_ts = LANE_ID_MAP.get(str(payload.get("lane_id") or "").strip().lower()), str(payload.get("verdict") or "").strip().lower(), str(payload.get("created_at") or "").strip()
         verdict = "PASS" if raw_v in va.AUDIT_PASS_VERDICT_VALUES else ("BLOCKED" if raw_v in va.AUDIT_BLOCKED_VERDICT_VALUES else "")
         parsed_ts = mcp_server._parse_utc_timestamp(raw_ts) if raw_ts else None
-        if lane not in wanted or not verdict or (raw_ts and parsed_ts is None) or not isinstance(payload.get("repo"), str) or payload["repo"].casefold() != repo.casefold() or mcp_server._normalize_stored_pr_number(payload.get("pr_number")) != pr or payload.get("head_sha_end") != target_sha or (payload.get("head_sha_start") and payload.get("head_sha_start") != target_sha) or payload.get("quarantined") is True or payload.get("quarantine_reason") or va.is_fixture_verdict_artifact(payload):
+        if lane not in wanted or not verdict or (raw_ts and parsed_ts is None) or not isinstance(payload.get("repo"), str) or payload["repo"].casefold() != repo.casefold() or mcp_server._normalize_stored_pr_number(payload.get("pr_number")) != pr or payload.get("head_sha_start") != target_sha or payload.get("head_sha_end") != target_sha or payload.get("quarantined") is True or payload.get("quarantine_reason") or va.is_fixture_verdict_artifact(payload):
             continue
         sort_key, iso_ts = ((1, parsed_ts[0], entry.name), parsed_ts[1]) if parsed_ts else ((0, 0.0, entry.name), None)
         if lane not in best or sort_key > best[lane][0]:

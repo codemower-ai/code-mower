@@ -34,10 +34,11 @@ def _marker(*, sha: str, lane: str, verdict: str, findings: list[dict], complete
     return {"id": 55, "user": {"login": login}, "created_at": "2026-12-11T01:00:00Z", "body": f"## {lane.title()} audit\n\nHead SHA: `{sha}`\n{extra}<!-- CODE_MOWER_AUDIT_FINDINGS: {tok} -->\n<!-- {lane.upper()}_AUDIT_STATE: {lane}-audit-{st} -->\n"}
 
 
-def _write_local(root: Path, filename: str, lane_id: str, verdict: str, created_at: str, findings: list[dict], *, pr: int = 1225, sha: str = SHA_CURR, sha_dir: str | None = None) -> None:
+def _write_local(root: Path, filename: str, lane_id: str, verdict: str, created_at: str, findings: list[dict], *, pr: int = 1225, sha: str = SHA_CURR, head_sha_start: str | None = None, sha_dir: str | None = None) -> None:
     d = root / REPO.replace("/", "__") / f"pr-{pr}" / (sha_dir or sha[:16])
     d.mkdir(parents=True, exist_ok=True)
-    (d / filename).write_text(json.dumps({"schema": VERDICT_ARTIFACT_SCHEMA, "lane_id": lane_id, "repo": REPO, "pr_number": pr, "head_sha_start": sha, "head_sha_end": sha, "verdict": verdict, "trailer": "", "comment_body": "Audit summary", "created_at": created_at, "findings": findings}), encoding="utf-8")
+    start_sha = sha if head_sha_start is None else head_sha_start
+    (d / filename).write_text(json.dumps({"schema": VERDICT_ARTIFACT_SCHEMA, "lane_id": lane_id, "repo": REPO, "pr_number": pr, "head_sha_start": start_sha, "head_sha_end": sha, "verdict": verdict, "trailer": "", "comment_body": "Audit summary", "created_at": created_at, "findings": findings}), encoding="utf-8")
 
 
 class AuditFindingsTests(unittest.TestCase):
@@ -81,6 +82,17 @@ class AuditFindingsTests(unittest.TestCase):
         self.assertIn("[P1] src/app.py:42 — Validate input before use", out_l)
         self.assertNotIn("claude:", out_l)
 
+        # Markerless trusted PASS supersedes earlier BLOCKED on same SHA; unhashable schema is skipped safely.
+        bad_schema_tok = base64.urlsafe_b64encode(json.dumps({"schema": {"bad": 1}, "lane": "codex", "findings": []}).encode()).decode("ascii")
+        bad_schema_comment = {"id": 60, "user": {"login": "codex-audit-bot[bot]"}, "body": f"Head SHA: `{SHA_CURR}`\n<!-- CODE_MOWER_AUDIT_FINDINGS: {bad_schema_tok} -->\n"}
+        markerless_pass = {"id": 61, "user": {"login": "codex-audit-bot[bot]"}, "created_at": "2026-12-11T02:00:00Z", "body": f"## Codex audit\n\nHead SHA: `{SHA_CURR}`\n\nCodex Audit: PASS\n\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n"}
+        rc_p, out_p, _ = self._run(
+            ["--repo", REPO, "--pr", "1225", "--sha", SHA_CURR, "--lane", "codex", "--json"],
+            gh_api=lambda _a: [_pub(pr=1225, sha=SHA_CURR, lane="codex", verdict="BLOCKED", findings=[f1]), markerless_pass, bad_schema_comment],
+        )
+        data_p = json.loads(out_p)
+        self.assertEqual((rc_p, data_p["source"], data_p["lanes"][0]["verdict"], data_p["lanes"][0]["findings"], data_p["lanes"][0]["findings_available"]), (0, "pr_comment", "PASS", [], True))
+
     def test_local_verdicts_fallback_missing_lane_and_preserve_newer_published(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -88,6 +100,8 @@ class AuditFindingsTests(unittest.TestCase):
             _write_local(root, "20261211T000005Z-codex-audit-blocked.json", "codex-audit", "BLOCKED", "2026-12-11T00:00:05Z", [{"finding_id": "F2", "severity": "P1", "file": "/home/runner/private/secret.py", "line": 88, "title": "Leak in /home/runner/private/secret.py"}])
             _write_local(root, "20261211T000009Z-codex-audit-blocked.claude-raw-output.json", "codex-audit", "PASS", "2026-12-11T00:00:09Z", [])
             _write_local(root, "20261211T000010Z-codex-audit-pass.json", "codex-audit", "PASS", "2026-12-11T00:00:10Z", [], sha=SHA_OLD, sha_dir=SHA_CURR[:16])
+            _write_local(root, "20261211T000010Z-codex-audit-missing-start.json", "codex-audit", "PASS", "2026-12-11T00:00:10Z", [], head_sha_start="", sha_dir=SHA_CURR[:16])
+            _write_local(root, "20261211T000010Z-codex-audit-drift.json", "codex-audit", "PASS", "2026-12-11T00:00:10Z", [], head_sha_start=SHA_OLD, sha_dir=SHA_CURR[:16])
             _write_local(root, "20261211T000011Z-codex-audit-pass.json", "codex-audit", "PASS", "2026-12-11T00:00:11Z", [], pr=999, sha_dir=SHA_CURR[:16])
             _write_local(root, "20261211T000006Z-claude-audit-pass.json", "claude-audit", "PASS", "2026-12-11T00:00:06Z", [])
 
