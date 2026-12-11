@@ -126,26 +126,24 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual((non_actions_preview.status, non_actions_preview.detail["owner_action"]), ("warn", True))
         concise_out = render_doctor_summary(doctor.DoctorReport(config_path="code-mower.yml", provider_templates_path="providers.yml", profile="recommended", checks=(non_actions_preview,)))
         self.assertIn('"app_id": 6160505', concise_out)
-        # Share-safe CLI and JSON rendering preserve exact PATCH endpoint and multi-slash contexts like ci/linux/test while still redacting explicit and hidden-dir local paths.
-        multi_slash = {"required_status_checks": {"strict": True, "checks": [{"context": "ci/linux/test", "app_id": 15368}, {"context": "leak /home/runner/work/secret file:///tmp/x .venv/bin/python", "app_id": 15368}, {"context": "code-mower/gate", "app_id": 15368}]}}
+        # Share-safe CLI and JSON rendering preserve exact PATCH endpoint (even with dotted repo/branch) and multi-slash contexts like ci/linux/test while still redacting explicit, hidden-dir, and filename-shaped local paths.
+        multi_slash = {"required_status_checks": {"strict": True, "checks": [{"context": "ci/linux/test", "app_id": 15368}, {"context": "leak /home/runner/work/secret file:///tmp/x .venv/bin/python src/internal/settings.py", "app_id": 15368}, {"context": "code-mower/gate", "app_id": 15368}]}}
         with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(multi_slash, {})):
-            dry_multi = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, fix_branch_protection=True, dry_run=True)
+            dry_multi = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo.js", default_branch="release-1.0", http_timeout=1, required_status_context="code-mower/gate", adoption=True, fix_branch_protection=True, dry_run=True)
         dry_report = doctor.DoctorReport(config_path="/private/checkout/code-mower.yml", provider_templates_path="/private/providers.yml", profile="recommended", checks=(dry_multi,))
         safe_report = share_safe_doctor_report(dry_report)
         safe_payload = doctor_report_payload(dry_report, include_local_paths=False)
-        endpoint = "repos/owner/repo/branches/main/protection/required_status_checks"
+        endpoint = "repos/owner/repo.js/branches/release-1.0/protection/required_status_checks"
         self.assertEqual(safe_payload["config_path"], "[local path hidden]")
         self.assertEqual(safe_payload["checks"][0]["detail"]["patch_endpoint"], endpoint)
         self.assertEqual(safe_payload["checks"][0]["detail"]["planned_patch"]["checks"][0]["context"], "ci/linux/test")
-        self.assertNotIn("/home/runner/work/secret", str(safe_payload))
-        self.assertNotIn("file:///tmp/x", str(safe_payload))
-        self.assertNotIn(".venv/bin/python", str(safe_payload))
+        for leaked in ("/home/runner/work/secret", "file:///tmp/x", ".venv/bin/python", "src/internal/settings.py"):
+            self.assertNotIn(leaked, str(safe_payload))
         for rendered in (render_doctor_summary(safe_report), render_doctor_text(safe_report)):
             self.assertIn(endpoint, rendered)
             self.assertIn('"context": "ci/linux/test"', rendered)
-            self.assertNotIn("/home/runner/work/secret", rendered)
-            self.assertNotIn("file:///tmp/x", rendered)
-            self.assertNotIn(".venv/bin/python", rendered)
+            for leaked in ("/home/runner/work/secret", "file:///tmp/x", ".venv/bin/python", "src/internal/settings.py"):
+                self.assertNotIn(leaked, rendered)
             self.assertNotIn("[local path hidden] to rebind", rendered)
         buf = io.StringIO()
         with mock.patch("code_mower.doctor.run_doctor", return_value=dry_report), redirect_stdout(buf):

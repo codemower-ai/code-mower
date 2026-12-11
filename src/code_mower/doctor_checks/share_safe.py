@@ -26,6 +26,12 @@ _WINDOWS_PATH = re.compile(
 _POSIX_PATH = re.compile(r"(?<![\w:/])(?:~[\w.-]*[\\/]|/)[^\s'\"]+")
 _DOT_RELATIVE_PATH = re.compile(r"(?<![\w.:/\\])\.\.?[\\/][^\s'\"]+")
 _HIDDEN_DIR_RELATIVE_PATH = re.compile(r"(?<![\w.:/\\])\.[^\s'\"/\\]+[\\/][^\s'\"]+")
+_FILENAME_RELATIVE_PATH = re.compile(
+    r"(?<![\w.:/\\])(?:[^\s'\":/\\]+[\\/])+[^\s'\"/\\]*\.[A-Za-z0-9_~-]+"
+)
+_GITHUB_BRANCH_PROTECTION_ENDPOINT = re.compile(
+    r"(?<![\w.:/\\])repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/branches/[A-Za-z0-9_.%~-]+/protection/required_status_checks(?![\w./\\-])"
+)
 _RELATIVE_PATH = re.compile(
     r"(?<![\w.:/\\])(?:"
     r"\.\.?[\\/][^\s'\"]+|"
@@ -101,6 +107,7 @@ _EXPLICIT_LOCAL_PATH_PATTERNS = (
     _POSIX_PATH,
     _DOT_RELATIVE_PATH,
     _HIDDEN_DIR_RELATIVE_PATH,
+    _FILENAME_RELATIVE_PATH,
 )
 _ALL_LOCAL_PATH_PATTERNS = (
     _QUOTED_LOCAL_PATH,
@@ -114,6 +121,8 @@ _ALL_LOCAL_PATH_PATTERNS = (
 def _redact_text_with_patterns(
     value: str,
     patterns: tuple[re.Pattern[str], ...],
+    *,
+    preserve_pattern: re.Pattern[str] = _NONLOCAL_URI,
 ) -> str:
     redacted: list[str] = []
     for line in value.split("\n"):
@@ -122,12 +131,12 @@ def _redact_text_with_patterns(
         # A URL may itself contain path-looking query values or enough slash
         # components to resemble a relative path. Keep each non-file URI whole
         # and apply the filesystem recognizers only to the text around it.
-        for uri in _NONLOCAL_URI.finditer(line):
-            current = line[position : uri.start()]
+        for kept in preserve_pattern.finditer(line):
+            current = line[position : kept.start()]
             for pattern in patterns:
                 current = _redact_matches(current, pattern)
-            pieces.extend((current, uri.group(0)))
-            position = uri.end()
+            pieces.extend((current, kept.group(0)))
+            position = kept.end()
         current = line[position:]
         for pattern in patterns:
             current = _redact_matches(current, pattern)
@@ -142,10 +151,19 @@ def redact_local_path_text(value: str) -> str:
     return _redact_text_with_patterns(value, _ALL_LOCAL_PATH_PATTERNS)
 
 
-def _redact_explicit_local_path_text(value: str) -> str:
-    """Redact unambiguous local paths while preserving slash-separated GitHub identifiers."""
+_EXPLICIT_PRESERVE_PATTERN = re.compile(
+    f"(?i:{_NONLOCAL_URI.pattern.removeprefix('(?i)')})|(?:{_GITHUB_BRANCH_PROTECTION_ENDPOINT.pattern})"
+)
 
-    return _redact_text_with_patterns(value, _EXPLICIT_LOCAL_PATH_PATTERNS)
+
+def _redact_explicit_local_path_text(value: str) -> str:
+    """Redact local paths while preserving extensionless GitHub identifiers and endpoints."""
+
+    return _redact_text_with_patterns(
+        value,
+        _EXPLICIT_LOCAL_PATH_PATTERNS,
+        preserve_pattern=_EXPLICIT_PRESERVE_PATTERN,
+    )
 
 
 def _redact_explicit_local_paths(value: Any) -> Any:
