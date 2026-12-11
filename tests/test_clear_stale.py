@@ -494,7 +494,7 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertEqual(res.decision.add_label, "")
                 self.assertEqual(res.decision.remove_labels, ("devin-audit-done", "devin-audit-blocked", "needs-devin-audit"))
 
-        # Unresolved conflict between other builders or malformed trailer refuses preservation without stranding lane.
+        # Unresolved conflict between other builders or malformed trailer clears done/blocked/needs without stranding needs-*.
         for name, msgs in (
             ("unverified_other_conflict", ("C1\n\nCODE_MOWER_BUILDER:codex", "C2\n\nCODE_MOWER_BUILDER:claude")),
             ("invalid_trailer", ("Bad\n\nCODE_MOWER_BUILDER:mystery-bot",)),
@@ -504,10 +504,11 @@ class ClearStaleTests(unittest.TestCase):
                     issue_number=123, current_head_sha=CURRENT_SHA, labels=["devin-audit-done"],
                     comments=comments, config=self.config, commit_messages=msgs, author_exclusion_config=cfg,
                 )
-                self.assertFalse(res.author_excluded)
-                self.assertTrue(res.dispatch_blocked and res.requeue_added)
+                self.assertFalse(res.author_excluded or res.requeue_added)
+                self.assertTrue(res.dispatch_blocked)
                 assert res.decision is not None
-                self.assertEqual(res.decision.add_label, "needs-devin-audit")
+                self.assertEqual(res.decision.add_label, "")
+                self.assertEqual(res.decision.remove_labels, ("devin-audit-done", "devin-audit-blocked", "needs-devin-audit"))
 
         # Verified builder handoff (devin -> codex) preserves unrelated eligible reviewer (claude) and excludes contributors.
         handoff_chain = Chain.from_arrivals(
@@ -685,56 +686,74 @@ class ClearStaleTests(unittest.TestCase):
             self.assertTrue(payload["policy_error"])
             dispatch_mock.assert_not_called()
 
-        # Direct --dispatch-workflow: moved head + transient error clears stale label & requeues needs-* (exit 1, zero dispatch);
-        # retry with needs-* already present queries workflow runs for head_sha: dispatches once when total_count==0, skips when total_count>=1.
+        # Direct --dispatch-workflow: moved head + transient error clears stale terminal labels via DELETE
+        # without stranding needs-* (exit 1, zero dispatch); fresh stale requeue dispatches once; repeated run
+        # with needs-* already present does NOT duplicate paid dispatch.
         wf_argv = [
             "--lane", "devin", "--repo", "owner/repo", "--pr", "42", "--head-sha", CURRENT_SHA,
             "--dispatch-workflow", "devin-audit-bridge.yml", "--dispatch-ref", "main",
             "--dispatch-input", "pr_number={pr}", "--json",
         ]
         wf_calls: list[tuple[str, str, dict[str, str]]] = []
-        applied.clear()
+        requests.clear()
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
                 mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["devin-audit-done"]), \
                 mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
                 mock.patch.object(clear_stale, "fetch_pr_commit_messages", side_effect=OSError("timed out")), \
-                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
+                mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=lambda m, p, **_: requests.append((m, p))), \
                 mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
             out = io.StringIO()
             with redirect_stdout(out):
                 rc1 = clear_stale.main(wf_argv)
-        self.assertEqual((rc1, json.loads(out.getvalue())["dispatch_requested"], applied, wf_calls), (1, False, ["needs-devin-audit"], []))
+        self.assertEqual((rc1, json.loads(out.getvalue())["dispatch_requested"], wf_calls), (1, False, []))
+        self.assertEqual(requests, [
+            ("DELETE", "/repos/owner/repo/issues/42/labels/devin-audit-done"),
+            ("DELETE", "/repos/owner/repo/issues/42/labels/devin-audit-blocked"),
+        ])
 
-        run_queries: list[tuple[str, str]] = []
-        for total_count, expect_dispatch in ((0, True), (1, False)):
-            with self.subTest(deferred_runs_total=total_count):
-                wf_calls.clear()
-                run_queries.clear()
+        applied.clear()
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["devin-audit-done"]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
+                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
+                mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc2 = clear_stale.main(wf_argv)
+        self.assertEqual((rc2, json.loads(out.getvalue())["dispatch_requested"], applied), (0, True, ["needs-devin-audit"]))
+        self.assertEqual(wf_calls, [("owner/repo", "devin-audit-bridge.yml", {"pr_number": "42"})])
 
-                def fake_runs_req(method, path, _total=total_count, **_kw):
-                    run_queries.append((method, path))
-                    return {"total_count": _total, "workflow_runs": []}
+        wf_calls.clear()
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["needs-devin-audit"]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
+                mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc3 = clear_stale.main(wf_argv)
+        self.assertEqual((rc3, json.loads(out.getvalue())["dispatch_requested"], wf_calls), (0, False, []))
 
-                with mock.patch.dict(os.environ, env, clear=False), \
-                        mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
-                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["needs-devin-audit"]), \
-                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
-                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
-                        mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=fake_runs_req), \
-                        mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
-                    out = io.StringIO()
-                    with redirect_stdout(out):
-                        rc_retry = clear_stale.main(wf_argv)
-                self.assertEqual((rc_retry, json.loads(out.getvalue())["dispatch_requested"]), (0, expect_dispatch))
-                self.assertEqual(
-                    run_queries,
-                    [("GET", f"/repos/owner/repo/actions/workflows/devin-audit-bridge.yml/runs?head_sha={CURRENT_SHA}&per_page=1")],
-                )
-                self.assertEqual(
-                    wf_calls,
-                    [("owner/repo", "devin-audit-bridge.yml", {"pr_number": "42"})] if expect_dispatch else [],
-                )
+        # Incomplete comment history (IssueCommentPaginationLimitExceeded) clears stale labels conservatively
+        # while setting lineage_history_incomplete=True and blocking reviewer dispatch.
+        applied.clear()
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["codex-audit-done"]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", side_effect=clear_stale.IssueCommentPaginationLimitExceeded("cap exceeded")), \
+                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
+                mock.patch.object(clear_stale, "dispatch_repository_event") as dispatch_mock:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc_cap = clear_stale.main(argv)
+        payload_cap = json.loads(out.getvalue())
+        self.assertEqual((rc_cap, payload_cap["lineage_history_incomplete"], payload_cap["dispatch_requested"]), (0, True, False))
+        self.assertEqual(applied, ["needs-codex-audit"])
+        dispatch_mock.assert_not_called()
 
 
 if __name__ == "__main__":

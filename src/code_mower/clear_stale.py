@@ -107,6 +107,7 @@ class StaleClearResult:
     dispatch_blocked: bool = False
     commit_inspection_error: Optional[str] = None
     policy_error: Optional[str] = None
+    lineage_history_incomplete: bool = False
 
 
 def _normalize_lane_name(lane_name: str) -> str:
@@ -336,6 +337,8 @@ def resolve_stale_clear_decision(
     lineage_authorities: Optional[Sequence[str]] = None,
     commit_inspection_error: Optional[str] = None,
     policy_error: Optional[str] = None,
+    lineage_history_incomplete: bool = False,
+    direct_workflow_dispatch: bool = False,
 ) -> StaleClearResult:
     del pr_body
     label_set = set(labels)
@@ -347,12 +350,18 @@ def resolve_stale_clear_decision(
             return StaleClearResult(
                 None, f"invalid author-exclusion policy: {policy_error}",
                 dispatch_blocked=True, policy_error=policy_error,
+                lineage_history_incomplete=lineage_history_incomplete,
+            )
+        if lineage_history_incomplete:
+            return StaleClearResult(
+                None, "comment history incomplete; no terminal audit labels present",
+                dispatch_blocked=True, lineage_history_incomplete=True,
             )
         return StaleClearResult(None, "no terminal audit labels present")
 
     current_comment = latest_trusted_terminal_comment(comments, config=config) if present_terminal else None
     excluded, lineage_reason = (False, None)
-    if not policy_error and not commit_inspection_error:
+    if not policy_error and not commit_inspection_error and not lineage_history_incomplete:
         reviewer_accounts = tuple(sorted(config.comment_authors())) if hasattr(config, "comment_authors") else ()
         excluded, lineage_reason = _evaluate_lineage_exclusion(
             lane_name=config.name, labels=labels, pr_author=pr_author, pr_branch=pr_branch,
@@ -381,7 +390,8 @@ def resolve_stale_clear_decision(
             else f"unable to verify commit trailers for author exclusion: {commit_inspection_error}"
         )
         head_is_current = bool(
-            current_comment
+            not lineage_history_incomplete
+            and current_comment
             and current_comment.reviewed_sha
             and sha_matches_reviewed_head(current_comment.reviewed_sha, current_head_sha)
         )
@@ -391,34 +401,50 @@ def resolve_stale_clear_decision(
                 trusted_terminal_status=current_comment.status if current_comment else None,
                 trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
                 trusted_terminal_author=current_comment.author if current_comment else None,
-                dispatch_blocked=True, commit_inspection_error=commit_inspection_error, policy_error=policy_error,
+                dispatch_blocked=True, commit_inspection_error=commit_inspection_error,
+                policy_error=policy_error, lineage_history_incomplete=lineage_history_incomplete,
             )
+        add_label = "" if direct_workflow_dispatch else config.needs_label
         decision = LabelDecision(
-            issue_number=issue_number, add_label=config.needs_label,
+            issue_number=issue_number, add_label=add_label,
             remove_labels=(config.done_label, config.blocked_label),
             reviewed_sha=current_comment.reviewed_sha if current_comment else None,
             reason=f"cleared stale terminal labels after head moved to {current_head_sha} ({reason})",
         )
         return StaleClearResult(
-            decision, reason, requeue_added=config.needs_label not in label_set,
+            decision, reason, requeue_added=bool(add_label) and config.needs_label not in label_set,
             trusted_terminal_status=current_comment.status if current_comment else None,
             trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
             trusted_terminal_author=current_comment.author if current_comment else None,
-            dispatch_blocked=True, commit_inspection_error=commit_inspection_error, policy_error=policy_error,
+            dispatch_blocked=True, commit_inspection_error=commit_inspection_error,
+            policy_error=policy_error, lineage_history_incomplete=lineage_history_incomplete,
         )
-    if lineage_reason:
+    if lineage_history_incomplete:
+        reason = "comment history incomplete; cannot verify lineage"
         if not present_terminal:
             return StaleClearResult(
-                None, f"pending audit label retained ({lineage_reason})", dispatch_blocked=True,
+                None, reason, dispatch_blocked=True, lineage_history_incomplete=True,
             )
+        add_label = "" if direct_workflow_dispatch else config.needs_label
         decision = LabelDecision(
-            issue_number=issue_number, add_label=config.needs_label,
+            issue_number=issue_number, add_label=add_label,
             remove_labels=(config.done_label, config.blocked_label),
-            reviewed_sha=current_comment.reviewed_sha if current_comment else None,
-            reason=f"requeued terminal audit labels because {lineage_reason}",
+            reviewed_sha=None,
+            reason=f"cleared stale terminal labels conservatively ({reason})",
         )
         return StaleClearResult(
-            decision, lineage_reason, requeue_added=config.needs_label not in label_set,
+            decision, reason, requeue_added=bool(add_label) and config.needs_label not in label_set,
+            dispatch_blocked=True, lineage_history_incomplete=True,
+        )
+    if lineage_reason:
+        decision = LabelDecision(
+            issue_number=issue_number, add_label="",
+            remove_labels=(config.done_label, config.blocked_label, config.needs_label),
+            reviewed_sha=current_comment.reviewed_sha if current_comment else None,
+            reason=f"cleared audit labels because {lineage_reason}",
+        )
+        return StaleClearResult(
+            decision, lineage_reason, requeue_added=False,
             trusted_terminal_status=current_comment.status if current_comment else None,
             trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
             trusted_terminal_author=current_comment.author if current_comment else None,
@@ -531,33 +557,6 @@ def _parse_dispatch_inputs(
             lane=lane,
         )
     return inputs
-
-
-def workflow_has_runs_for_head(
-    repo: str,
-    workflow: str,
-    *,
-    head_sha: str,
-    tokens: Sequence[GitHubToken],
-) -> bool:
-    """Return True when any workflow run already exists for head_sha (fail closed on error)."""
-    try:
-        payload = github_request_with_fallback(
-            "GET",
-            f"/repos/{repo}/actions/workflows/{quote(workflow, safe='')}/runs"
-            f"?head_sha={quote(head_sha, safe='')}&per_page=1",
-            tokens=tokens,
-        )
-    except (RuntimeError, ValueError, OSError) as exc:
-        print(
-            f"warning: unable to inspect runs for {workflow}@{head_sha}: {exc}; skipping deferred dispatch",
-            file=sys.stderr,
-        )
-        return True
-    if not isinstance(payload, Mapping):
-        return True
-    total_count = payload.get("total_count")
-    return not (type(total_count) is int and total_count == 0)
 
 
 def dispatch_workflow(
@@ -673,6 +672,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"warning: {policy_error}; failing closed", file=sys.stderr)
     commit_messages: tuple[str, ...] = ()
     commit_inspection_error: Optional[str] = None
+    lineage_history_incomplete = False
     if not args.dry_run:
         if not issue_number:
             print("error: --pr or pull_request event is required", file=sys.stderr)
@@ -689,12 +689,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         except IssueCommentPaginationLimitExceeded as exc:
             # Conservative for merge-authority lanes: if we cannot inspect enough
-            # comments to prove a terminal label is current, clear and requeue
-            # rather than leaving stale approval authoritative.
-            print(f"warning: {exc}; using conservative stale requeue", file=sys.stderr)
+            # comments to prove a terminal label is current or verify lineage,
+            # clear stale labels conservatively and suppress reviewer dispatch.
+            print(f"warning: {exc}; using conservative stale cleanup without dispatch", file=sys.stderr)
             comments = []
+            lineage_history_incomplete = True
         lane_labels = {config.done_label, config.blocked_label, config.needs_label}
-        if not policy_error and lane_labels.intersection(labels):
+        if not policy_error and not lineage_history_incomplete and lane_labels.intersection(labels):
             try:
                 commit_messages = fetch_pr_commit_messages(repo, issue_number, pr_payload=pull_request, tokens=tokens)
             except (_lib.lineage_core.ContractError, RuntimeError, ValueError, OSError) as exc:
@@ -718,48 +719,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         repo=repo, pr_author=pr_author, pr_branch=pr_branch, pr_body=pr_body, commit_messages=commit_messages,
         author_exclusion_config=exclusion_config, lineage_authorities=lineage_authorities,
         commit_inspection_error=commit_inspection_error, policy_error=policy_error,
+        lineage_history_incomplete=lineage_history_incomplete,
+        direct_workflow_dispatch=bool(args.dispatch_workflow),
     )
 
     dispatch_requested = False
     if result.decision is not None and not args.dry_run:
         _apply_clear_decision(repo, result.decision, tokens=tokens)
-    should_workflow_dispatch = (
-        bool(args.dispatch_workflow)
-        and not args.dry_run
-        and not result.dispatch_blocked
-        and (
-            result.requeue_added
-            or (
-                _lane_is_pending_needs_audit(
-                    labels=labels,
-                    decision=result.decision,
-                    config=config,
-                )
-                and not workflow_has_runs_for_head(
-                    repo,
-                    args.dispatch_workflow,
-                    head_sha=current_head_sha,
-                    tokens=tokens,
-                )
+        if args.dispatch_workflow and result.requeue_added and not result.dispatch_blocked:
+            dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
+            dispatch_inputs = _parse_dispatch_inputs(
+                args.dispatch_input,
+                issue_number=issue_number,
+                head_sha=current_head_sha,
+                lane=config.name,
             )
-        )
-    )
-    if should_workflow_dispatch:
-        dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
-        dispatch_inputs = _parse_dispatch_inputs(
-            args.dispatch_input,
-            issue_number=issue_number,
-            head_sha=current_head_sha,
-            lane=config.name,
-        )
-        dispatch_workflow(
-            repo,
-            args.dispatch_workflow,
-            ref=dispatch_ref,
-            inputs=dispatch_inputs,
-            tokens=tokens,
-        )
-        dispatch_requested = True
+            dispatch_workflow(
+                repo,
+                args.dispatch_workflow,
+                ref=dispatch_ref,
+                inputs=dispatch_inputs,
+                tokens=tokens,
+            )
+            dispatch_requested = True
 
     should_repo_dispatch = (
         bool(args.repository_dispatch_event)
@@ -812,6 +794,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "author_exclusion_reason": result.author_exclusion_reason,
         "commit_inspection_error": result.commit_inspection_error,
         "policy_error": result.policy_error,
+        "lineage_history_incomplete": result.lineage_history_incomplete,
         "trusted_terminal": {
             "status": result.trusted_terminal_status,
             "reviewed_sha": result.trusted_terminal_sha,
