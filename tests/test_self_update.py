@@ -17,7 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from code_mower import cli, self_update
+from code_mower import cli, runners, self_update
 
 _FILE = [{"url": "https://files.pythonhosted.org/packages/code_mower.whl", "yanked": False}]
 
@@ -41,6 +41,10 @@ class SelfUpdateTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         os.environ.pop("CODEX_AUDIT_VENV_PATH", None)
+        os.environ.pop("CODE_MOWER_PYTHON", None)
+        sp = mock.patch.object(runners, "SYSTEM_SYSTEMD_DIR", Path(self._tmp_home.name) / "etc-systemd")
+        sp.start()
+        self.addCleanup(sp.stop)
 
     def test_detect_installation_methods_and_markers(self) -> None:
         det = self_update.detect_installation
@@ -253,11 +257,11 @@ class SelfUpdateTests(unittest.TestCase):
             chk_rv_only = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""), env={"HOME": str(root)}, home=root)
             self.assertEqual((chk_rv_only["ok"], chk_rv_only["status"], chk_rv_only["update_available"], chk_rv_only["runner_venv"]["status"]), (True, "update_available", True, "update_available"))
             self.assertIn("runner_venv: 1.8.0 -> 1.9.0 (update_available)", self_update.render_update_summary(chk_rv_only))
-            # Discover custom runner venv configured in runner .env without exported CODEX_AUDIT_VENV_PATH, and fail closed on conflicting venvs
+            # Discover custom runner venv configured via CODE_MOWER_PYTHON in runner .env without exported CODEX_AUDIT_VENV_PATH, and fail closed on conflicting venvs
             r1, r2 = root / "code-mower-audit-runners/r1", root / "code-mower-audit-runners/r2"
             r1.mkdir(parents=True)
             (r1 / ".runner").write_text(json.dumps({"agentName": "r1", "gitHubUrl": "https://[invalid-ipv6"}), encoding="utf-8")
-            (r1 / ".env").write_text(f"CODEX_AUDIT_VENV_PATH={alt_rv}\n", encoding="utf-8")
+            (r1 / ".env").write_text(f"CODE_MOWER_PYTHON={alt_rv / 'bin/python'}\n", encoding="utf-8")
             state["alt"] = False
             disc = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
             self.assertEqual((disc["ok"], disc["status"], disc["runner_venv"]["venv_path"], disc["runner_venv"]["status"]), (True, "updated", os.path.abspath(str(alt_rv)), "updated"))
