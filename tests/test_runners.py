@@ -267,7 +267,7 @@ class RunnersTests(unittest.TestCase):
             mfu, abs_dir = res["manual_follow_up"], str(existing.resolve())
             self.assertTrue(abs_dir in mfu[0] and "./svc.sh install" in mfu[0] and "sudo " not in mfu[0] and "./svc.sh start" not in mfu[0])
             self.assertTrue("SessionCreate" in mfu[1] and "PlistBuddy -c 'Print :WorkingDirectory'" in mfu[1] and abs_dir in mfu[1] and "grep -Fq" not in mfu[1])
-            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status --json |" in mfu[3] and "get('healthy') is True" in mfu[3] and "doctor --runner --packaged-starter" in mfu[3] and "repos/owner/demo/actions/runners" in mfu[3] and '.status == "online"' in mfu[3] and "| grep -qx ok" in mfu[3] and "gh variable set" in mfu[4])
+            self.assertTrue(abs_dir in mfu[2] and "./svc.sh start" in mfu[2] and "sudo " not in mfu[2] and f"{abs_dir}/.env" in mfu[3] and "runners status --json |" in mfu[3] and "get('healthy') is True" in mfu[3] and "doctor --runner --packaged-starter" in mfu[3] and "gh api --paginate repos/owner/demo/actions/runners" in mfu[3] and '.status == "online"' in mfu[3] and "ascii_downcase" in mfu[3] and "| grep -qx ok" in mfu[3] and "gh variable set" in mfu[4])
             # Verify the emitted status gate snippet exits 0 only on healthy=True and exits 1 on healthy=False
             status_py = mfu[3].split('python3 -c "', 1)[1].split('"', 1)[0]
             self.assertEqual((subprocess.run([runners.sys.executable, "-c", status_py], input='{"healthy": true}', text=True, check=False).returncode, subprocess.run([runners.sys.executable, "-c", status_py], input='{"healthy": false}', text=True, check=False).returncode), (0, 1))
@@ -275,8 +275,12 @@ class RunnersTests(unittest.TestCase):
             amp_dir = home / "runners&ops"
             with mock.patch.object(runners.sys, "platform", "darwin"), mock.patch.object(runners.platform, "machine", return_value="arm64"):
                 amp_plan = runners.run_runners_add(repo="owner/demo", name="mac-amp", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
+                custom_mac_plan = runners.run_runners_add(repo="owner/demo", name="mac-custom", labels="self-hosted,macOS,custom-audit", runners_dir=amp_dir, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             amp_abs = str((amp_dir / "mac-amp").resolve())
             self.assertTrue("PlistBuddy -c 'Print :WorkingDirectory'" in amp_plan["manual_follow_up"][1] and f"'{amp_abs}'" in amp_plan["manual_follow_up"][1] and "<string>" not in amp_plan["manual_follow_up"][1] and "gh variable set CUSTOM_AUDIT_RUNNER_ENABLED " in amp_plan["manual_follow_up"][4])
+            # Custom macOS labels lacking `code-mower-audit` use repo config instead of `--packaged-starter`
+            cm_mfu = custom_mac_plan["manual_follow_up"]
+            self.assertEqual(("owner_surface.local_audit_runner_labels" in cm_mfu[3], "doctor --runner --config /path/to/code-mower.yml" in cm_mfu[4] and "--packaged-starter" not in cm_mfu[4]), (True, True))
             with mock.patch.object(runners.sys, "platform", "linux"), mock.patch.object(runners.platform, "machine", return_value="x86_64"):
                 lin_plan = runners.run_runners_add(repo="owner/demo", name="lin-demo", runners_dir=amp_dir, enabled_var="CUSTOM_AUDIT_RUNNER_ENABLED", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             lin_mfu = lin_plan["manual_follow_up"]
