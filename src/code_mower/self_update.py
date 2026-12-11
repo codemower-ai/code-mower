@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -38,6 +39,7 @@ _EXTRA_RE, _SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z"), re.compile
 _UV_ALLOWED_KEYS = frozenset({"requirements", "entrypoints", "python", "options"})
 _REQ_EXTRA_RE, _REQ_NAME_RE = re.compile(r"""\bextra\s*==\s*['"]([A-Za-z0-9._-]+)['"]"""), re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _SPEC_EXTRAS_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\[([^\]]+)\]")
+_PIPX_PLAIN_SPEC_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,\s-]+\])?(?:\s*(?:==|>=|<=|~=|!=|>|<)[^\s;/@\\]+)?\s*\Z")
 REPO_WORKFLOWS_NOTE = "Repo workflows are upgraded centrally via `code-mower upgrade`; client agents must NOT open repo workflow PRs."
 
 
@@ -292,6 +294,11 @@ def build_update_command(
                     raise SelfUpdateError("cannot self-update: pipx environment has injected packages that `pipx install --force` would drop; upgrade manually with pipx")
                 if main_pkg.get("pip_args") or main_pkg.get("include_dependencies") or tool.get("venv_args"):
                     raise SelfUpdateError("cannot self-update: pipx environment has custom install settings (--pip-args / --include-deps / --venv-args) that `pipx install --force` would drop; upgrade manually with pipx")
+                pkg_or_url = main_pkg.get("package_or_url")
+                if isinstance(pkg_or_url, str) and pkg_or_url.strip():
+                    m_plain = _PIPX_PLAIN_SPEC_RE.fullmatch(pkg_or_url)
+                    if not m_plain or _norm_pkg(m_plain.group(1)) != PACKAGE_NAME or any(t in pkg_or_url.lower() for t in ("://", "/", "\\", "@", ".whl", ".tar.gz", ".zip")):
+                        raise SelfUpdateError("cannot self-update: pipx install uses a custom URL or wheel specification; upgrade manually with pipx")
         if info.method == "uv":
             return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
         suffix = _detect_pipx_suffix(info)
@@ -323,7 +330,7 @@ def fetch_pypi_version(target_version: str | None = None, *, timeout: float = DE
     try:
         with (urllib.request.urlopen if opener is None else opener)(req, timeout=timeout, context=ssl.create_default_context()) as resp:
             payload = json.loads(resp.read(MAX_PYPI_BYTES).decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ssl.SSLError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SelfUpdateError(f"failed to query PyPI ({PYPI_JSON_URL}): {exc}") from exc
     releases = payload.get("releases") if isinstance(payload, dict) else None
     if not isinstance(releases, dict) or not releases:

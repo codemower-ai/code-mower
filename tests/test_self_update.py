@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import ssl
@@ -88,10 +89,11 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertEqual(self_update.run_self_update(check=True, current_version="1.8.0", install_info=self_update.InstallInfo("editable", "/opt/src/.venv/bin/python", "editable", editable=True), opener=fake_opener)["status"], "unmanaged")
         for missing_or_bad in ("9.9.9", "1.9.1", "1.9.2"):
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, check=True, version=missing_or_bad, current_version="1.8.0", install_info=uv_info, opener=fake_opener)
-        out = io.StringIO()
-        with mock.patch.object(self_update.urllib.request, "urlopen", side_effect=urllib.error.URLError("offline")), redirect_stdout(out):
-            self.assertEqual(cli.main(["self-update", "--check", "--json"]), 1)
-        self.assertEqual((json.loads(out.getvalue())["ok"], json.loads(out.getvalue())["status"]), (False, "error"))
+        for err_exc in (urllib.error.URLError("offline"), http.client.IncompleteRead(b"{")):
+            out = io.StringIO()
+            with mock.patch.object(self_update.urllib.request, "urlopen", side_effect=err_exc), redirect_stdout(out):
+                self.assertEqual(cli.main(["self-update", "--check", "--json"]), 1)
+            self.assertEqual((json.loads(out.getvalue())["ok"], json.loads(out.getvalue())["status"]), (False, "error"))
 
     def test_updates_extras_pipx_global_suffix_and_pyvenv_cfg(self) -> None:
         def latest_opener(*_a, **_kw):
@@ -137,7 +139,7 @@ class SelfUpdateTests(unittest.TestCase):
             for bad_receipt in ('[tool]\nrequirements = [{ name = "code-mower" }, { name = "rich" }]\n', '[tool]\nrequirements = [{ name = "code-mower" }]\nconstraints = ["pyyaml<7"]\n', '[tool]\nrequirements = [{ name = "code-mower" }]\n[tool.options]\nindex-url = "https://example.invalid/simple"\n', '[tool]\nrequirements = [{ name = "code-mower" }]\nentrypoints = []\n'):
                 (env_roots[0] / "uv-receipt.toml").write_text(bad_receipt, encoding="utf-8")
                 self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}")
-            for bad_pipx in ({"main_package": {"package": "code-mower"}, "injected_packages": {"rich": {}}}, {"main_package": {"package": "code-mower", "pip_args": ["--no-cache-dir"]}}, {"main_package": {"package": "code-mower", "include_dependencies": True}}):
+            for bad_pipx in ({"main_package": {"package": "code-mower"}, "injected_packages": {"rich": {}}}, {"main_package": {"package": "code-mower", "pip_args": ["--no-cache-dir"]}}, {"main_package": {"package": "code-mower", "include_dependencies": True}}, {"main_package": {"package": "code-mower", "package_or_url": "/opt/wheels/code_mower-1.8.0-py3-none-any.whl"}}, {"main_package": {"package": "code-mower", "package_or_url": "git+https://example.invalid/code-mower.git"}}):
                 (pipx_alt / "pipx_metadata.json").write_text(json.dumps(bad_pipx), encoding="utf-8")
                 self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)})
             no_run_custom.assert_not_called()
