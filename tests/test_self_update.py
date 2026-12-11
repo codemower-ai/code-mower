@@ -221,6 +221,7 @@ class SelfUpdateTests(unittest.TestCase):
             for d in (cli_venv / "bin", rv / "bin", alt_rv / "bin"):
                 d.mkdir(parents=True)
             for d in (rv, alt_rv):
+                (d / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
                 for b in ("python", "pip"):
                     (d / "bin" / b).write_text("", encoding="utf-8")
             pip_info, state, calls = self_update.InstallInfo("pip", str(cli_venv / "bin/python"), "pip"), {"rv": False, "alt": False}, []
