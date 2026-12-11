@@ -5,6 +5,7 @@ import unittest
 from unittest import mock
 
 from code_mower import doctor
+from code_mower.doctor_checks.adoption import config_with_repository_target
 from code_mower.doctor_checks.github import check_github_setup
 from code_mower.doctor_checks.github_api import _github_api_patch_json, _github_api_payload
 from code_mower.doctor_checks.github_branch import (
@@ -307,6 +308,28 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         patch_mock.assert_not_called()
         bp_checks = [c for c in aborted_report.checks if c.name == "github.branch_protection"]
         self.assertEqual((bp_checks[-1].status, bp_checks[-1].detail["fix_aborted"], bp_checks[-1].detail["reason"]), ("fail", True, "config_validate_failed"))
+        # Packaged starter / placeholder owner/example aborts --fix-branch-protection without explicit --repo.
+        starter_cfg = {"repositories": [{"slug": "owner/example", "default_branch": "main"}], "lanes": minimal_cfg["lanes"]}
+        with (
+            mock.patch("code_mower.doctor_checks.runner.load_inputs", return_value=(starter_cfg, minimal_tpl, [])),
+            mock.patch("code_mower.doctor_checks.runner.shutil.which", return_value=None),
+            mock.patch("code_mower.doctor_checks.runner.check_adoption_setup", return_value=[]),
+            mock.patch("code_mower.doctor_checks.runner.selected_lanes", return_value=["codex"]),
+            mock.patch("code_mower.doctor_checks.runner._global_runtime_checks", return_value=[]),
+            mock.patch("code_mower.doctor_checks.runner.check_lane_runtime", return_value=[]),
+            mock.patch("code_mower.doctor_checks.runner.check_github_setup", return_value=[]) as gh_mock,
+            mock.patch("code_mower.doctor_checks.github_branch._github_api_patch_json") as patch_mock,
+        ):
+            starter_report = doctor.run_doctor(config_path=Path("code-mower.example.yml"), provider_templates_path=Path("providers.yml"), profile=None, config_source="packaged_starter", github=False, checkout_present=False, fix_branch_protection=True)
+        gh_mock.assert_called_once()
+        self.assertFalse(gh_mock.call_args.kwargs["fix_branch_protection"])
+        patch_mock.assert_not_called()
+        starter_bp = [c for c in starter_report.checks if c.name == "github.branch_protection"][-1]
+        self.assertEqual((starter_bp.status, starter_bp.detail["fix_aborted"], starter_bp.detail["reason"]), ("fail", True, "placeholder_repo_target"))
+        # --repo override for an undeclared repo must not inherit owner_surface.gate_app_id from another repo's config.
+        scoped_cfg = {"repositories": [{"slug": "alice/repo", "default_branch": "main"}], "owner_surface": {"gate_app_id": 999, "dispatch_token_env": "DISPATCH_TOKEN"}}
+        self.assertNotIn("gate_app_id", config_with_repository_target(scoped_cfg, "other/repo")["owner_surface"])
+        self.assertEqual(config_with_repository_target(scoped_cfg, "alice/repo")["owner_surface"]["gate_app_id"], 999)
 
 
 if __name__ == "__main__":
