@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import xml.parsers.expat
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -35,8 +36,9 @@ DEFAULT_ENABLED_VAR = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
 RUNNER_VENV_ENV_KEY, RUNNER_PYTHON_ENV_KEY = "CODE_MOWER_RUNNER_VENV", "CODE_MOWER_PYTHON"
 SYSTEM_SYSTEMD_DIR = Path("/etc/systemd/system")
 SSH_TIMEOUT, UPGRADE_TIMEOUT, VERIFY_TIMEOUT, GH_TIMEOUT = 30.0, 300.0, 15.0, 30.0
+MAX_LOCAL_UPGRADE_SECONDS = 600.0
 REMOTE_STATUS_SSH_TIMEOUT = SSH_TIMEOUT + 6 * VERIFY_TIMEOUT
-REMOTE_UPGRADE_SSH_TIMEOUT = UPGRADE_TIMEOUT + 2 * VERIFY_TIMEOUT + SSH_TIMEOUT
+REMOTE_UPGRADE_SSH_TIMEOUT = MAX_LOCAL_UPGRADE_SECONDS + SSH_TIMEOUT + 60.0
 _HOST_RE, _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
@@ -256,9 +258,9 @@ def detect_local_runner_venv(*, env: Mapping[str, str] | None = None, home: Path
     return None
 
 
-def _probe_python_version(py_bin: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> str | None:
+def _probe_python_version(py_bin: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None, timeout: float = VERIFY_TIMEOUT) -> str | None:
     with suppress(OSError, subprocess.SubprocessError, ValueError):
-        proc = (subprocess.run if run is None else run)([str(py_bin), "-P", "-m", "code_mower.cli", "--version"], shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT, env={k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"})
+        proc = (subprocess.run if run is None else run)([str(py_bin), "-P", "-m", "code_mower.cli", "--version"], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env={k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"})
         return validate_version(m.group(1)) if proc.returncode == 0 and (m := VERSION_TOKEN_RE.search(proc.stdout or "")) else None
     return None
 
@@ -358,13 +360,14 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
                 if has_marker:
                     by_dir[os.path.abspath(str(child))] = _inspect_runner_dir(child, home=home)
 
-    def _merge(wd: str, svc_type: str, svc_name: str, has_sc: bool = False) -> None:
+    def _merge(wd: str, svc_type: str, svc_name: str, has_sc: bool = False, plist_path: str | None = None) -> None:
         key = os.path.abspath(wd)
+        extra = {"plist_path": plist_path} if plist_path else {}
         if key in by_dir:
-            by_dir[key].update({"service_type": svc_type, "service_name": svc_name, "session_create": has_sc})
+            by_dir[key].update({"service_type": svc_type, "service_name": svc_name, "session_create": has_sc, **extra})
         else:
             entry = _inspect_runner_dir(Path(wd), service_type=svc_type, service_name=svc_name, session_create=has_sc, home=home)
-            by_dir[key] = {**entry, "name": entry["name"] if _lstat(Path(wd) / ".runner", "reg") else svc_name}
+            by_dir[key] = {**entry, "name": entry["name"] if _lstat(Path(wd) / ".runner", "reg") else svc_name, **extra}
 
     if home is not None:
         launch_agents = home / "Library/LaunchAgents"
@@ -377,7 +380,7 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
                 pl = loaded[1]
                 sc_plists.append(str(p)) if (has_sc := pl.get("SessionCreate") is True) else None
                 if wd := (pl["WorkingDirectory"] if isinstance(pl.get("WorkingDirectory"), str) and pl["WorkingDirectory"].strip() else (str(Path(pl["ProgramArguments"][0]).parent) if isinstance(pl.get("ProgramArguments"), list) and pl["ProgramArguments"] and isinstance(pl["ProgramArguments"][0], str) else "")):
-                    _merge(wd, "launchd", str(pl.get("Label") or p.stem), has_sc)
+                    _merge(wd, "launchd", str(pl.get("Label") or p.stem), has_sc, plist_path=str(p))
     sd_dirs: list[Path] = []
     if systemd_dir is not None:
         sd_dirs.append(systemd_dir)
@@ -492,10 +495,15 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
     runners, sc_plists = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
+    for r in runners:
+        r["code_mower_runner"] = _is_code_mower_runner(r, home=base_home, runners_dir=exp_runners_dir)
+    cm_runners = [r for r in runners if r["code_mower_runner"]]
+    non_cm_plists = {r["plist_path"] for r in runners if not r["code_mower_runner"] and r.get("plist_path")}
+    cm_sc_plists = [p for p in sc_plists if p not in non_cm_plists]
     resolved_venv, conflicting_venvs, _ = _resolve_discovered_venv(runners, venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=exp_runners_dir)
     invalid_py_issues = [
-        *(f"runner {r['name']}: {r['env_read_error']}" for r in runners if r.get("env_read_error")),
-        *(f"runner {r['name']}: {r['invalid_code_mower_python']}" for r in runners if r.get("invalid_code_mower_python")),
+        *(f"runner {r['name']}: {r['env_read_error']}" for r in cm_runners if r.get("env_read_error")),
+        *(f"runner {r['name']}: {r['invalid_code_mower_python']}" for r in cm_runners if r.get("invalid_code_mower_python")),
     ]
     venv_ok, resolved_py, venv_err = _validate_venv_dir(resolved_venv)
     venv_version = _probe_python_version(resolved_py, run=runner, env=env_map) if (venv_ok and resolved_py is not None) else None
@@ -504,7 +512,7 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
     resolved_py_key = os.path.abspath(str(resolved_py)) if (venv_ok and resolved_py is not None) else None
     py_cache: dict[str, str | None] = ({resolved_py_key: venv_version} if resolved_py_key is not None else {})
     other_venv_issues: list[str] = []
-    for r in runners:
+    for r in cm_runners:
         r_venv_str, r_py_str = r.get("venv_path"), r.get("python_path")
         if not r_venv_str or r.get("invalid_code_mower_python"):
             continue
@@ -530,15 +538,15 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
             drift = True
             other_venv_issues.append(f"runner {r['name']} interpreter ({probe_py}) version ({r_ver}) differs from CLI version ({current_version})")
     issues = [
-        *([f"SessionCreate=true detected in {len(sc_plists)} LaunchAgent plist(s) (blocks macOS Keychain)"] if sc_plists else []),
+        *([f"SessionCreate=true detected in {len(cm_sc_plists)} LaunchAgent plist(s) (blocks macOS Keychain)"] if cm_sc_plists else []),
         *invalid_py_issues,
         *([f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)}); pass --venv-path explicitly"] if conflicting_venvs else []),
-        *(f"runner {r['name']} .env is missing {RUNNER_PYTHON_ENV_KEY}" for r in runners if (r.get("configured") or r.get("service_type") != "directory") and not r.get("python_path") and not r.get("env_read_error")),
-        *(f"runner {r['name']} .env is missing required service variables: {', '.join(r['missing_required_env'])}" for r in runners if r.get("missing_required_env")),
+        *(f"runner {r['name']} .env is missing {RUNNER_PYTHON_ENV_KEY}" for r in cm_runners if (r.get("configured") or r.get("service_type") != "directory") and not r.get("python_path") and not r.get("env_read_error")),
+        *(f"runner {r['name']} .env is missing required service variables: {', '.join(r['missing_required_env'])}" for r in cm_runners if r.get("missing_required_env")),
         *([venv_err or f"shared runner venv missing: {resolved_venv}"] if not venv_ok else ([f"code-mower not installed in runner venv: {resolved_venv}"] if venv_version is None else ([f"runner venv version ({venv_version}) differs from CLI version ({current_version})"] if _parse_version(venv_version) != _parse_version(current_version) else []))),
         *other_venv_issues,
     ]
-    return {"schema_version": SCHEMA_VERSION, "action": "status", "ok": True, "healthy": not issues, "host": "local", "cli_version": current_version, "venv_path": str(resolved_venv), "venv_exists": venv_ok, "venv_version": venv_version, "version_drift": drift, "runner_count": len(runners), "runners": runners, "session_create_plists": sc_plists, "issues": issues}
+    return {"schema_version": SCHEMA_VERSION, "action": "status", "ok": True, "healthy": not issues, "host": "local", "cli_version": current_version, "venv_path": str(resolved_venv), "venv_exists": venv_ok, "venv_version": venv_version, "version_drift": drift, "runner_count": len(runners), "runners": runners, "session_create_plists": cm_sc_plists, "issues": issues}
 
 
 def _collect_venv_interpreters(resolved_venv: Path, py_bin: Path, discovered: Sequence[Mapping[str, Any]], *, env_map: Mapping[str, str], base_home: Path | None, include_runners: bool, runners_dir: Path | None = None) -> tuple[list[str], list[Path], list[Path]]:
@@ -563,7 +571,14 @@ def _collect_venv_interpreters(resolved_venv: Path, py_bin: Path, discovered: Se
                 if py_abs not in seen_py_keys:
                     seen_py_keys.add(py_abs)
                     configured_pys.append(Path(py_abs))
-    return affected, configured_pys, (configured_pys or [py_bin])
+    target_pys: list[Path] = []
+    seen_real: set[str] = set()
+    for p in (*configured_pys, py_bin):
+        r_key = os.path.realpath(str(p))
+        if r_key not in seen_real:
+            seen_real.add(r_key)
+            target_pys.append(p)
+    return affected, configured_pys, target_pys
 
 
 def check_runner_venv_update(venv_path: Path, *, target: str, allow_downgrade: bool, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
@@ -608,7 +623,15 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
     if not venv_ok or py_bin is None:
         raise RunnerError(venv_err or f"invalid runner venv: {resolved_venv}")
     affected, configured_pys, target_pys = _collect_venv_interpreters(resolved_venv, py_bin, discovered, env_map=env_map, base_home=base_home, include_runners=include_runners, runners_dir=exp_runners_dir)
-    before_versions = {str(p): _probe_python_version(p, run=runner, env=env_map) for p in target_pys}
+    deadline = time.monotonic() + MAX_LOCAL_UPGRADE_SECONDS
+
+    def _rem_timeout(cap: float) -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise RunnerError(f"runner venv upgrade exceeded overall {int(MAX_LOCAL_UPGRADE_SECONDS)}s timeout budget")
+        return min(cap, rem)
+
+    before_versions = {str(p): _probe_python_version(p, run=runner, env=env_map, timeout=_rem_timeout(VERIFY_TIMEOUT)) for p in target_pys}
     non_null_before = [v for v in before_versions.values() if v is not None]
     before_version = min(non_null_before, key=_parse_version) if (len(non_null_before) == len(target_pys) and non_null_before) else None
     spec = f"{PACKAGE_NAME}=={validated_target}" if validated_target else PACKAGE_NAME
@@ -629,11 +652,11 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
     if dry_run or already_satisfied:
         return {**base, "ok": True, "status": "dry_run" if dry_run else "up_to_date", **({} if dry_run else {"after_version": before_version, "command": None})}
     for argv in cmds:
-        proc = _run_proc(argv, run=runner, timeout=UPGRADE_TIMEOUT, label="runner venv upgrade", env={k: v for k, v in env_map.items() if k != "PYTHONPATH"})
+        proc = _run_proc(argv, run=runner, timeout=_rem_timeout(UPGRADE_TIMEOUT), label="runner venv upgrade", env={k: v for k, v in env_map.items() if k != "PYTHONPATH"})
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()
             raise RunnerError(f"runner venv upgrade failed: {detail[-1][:200] if detail else f'exit code {proc.returncode}'}")
-    after_versions = {str(p): _probe_python_version(p, run=runner, env=env_map) for p in target_pys}
+    after_versions = {str(p): _probe_python_version(p, run=runner, env=env_map, timeout=_rem_timeout(VERIFY_TIMEOUT)) for p in target_pys}
     failed_after = [(p_str, ver) for p_str, ver in after_versions.items() if ver is None or (validated_target and not _ver_ok(ver))]
     if failed_after:
         bad_py, bad_ver = failed_after[0]

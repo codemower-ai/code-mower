@@ -53,6 +53,7 @@ class RunnersTests(unittest.TestCase):
         self.assertEqual((rep["host"], up["host"], add_ssh["host"], seen[0][1], seen[0][0][:7]), ("ops@mac-mini.local", "ops@mac-mini.local", "ops@mac-mini.local", False, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "ops@mac-mini.local"]))
         self.assertEqual((seen[0][2], seen[1][2], seen[2][2]), (runners.REMOTE_STATUS_SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.REMOTE_UPGRADE_SSH_TIMEOUT))
         self.assertGreaterEqual(runners.REMOTE_STATUS_SSH_TIMEOUT, 120.0)
+        self.assertGreater(runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.MAX_LOCAL_UPGRADE_SECONDS)
         self.assertGreater(runners.REMOTE_UPGRADE_SSH_TIMEOUT, runners.UPGRADE_TIMEOUT)
         self.assertTrue("code-mower runners status --json" in seen[0][0][7] and "code-mower runners upgrade --target 1.9.0 --json --dry-run" in seen[1][0][7])
         # Structured remote JSON errors (exit 1 + JSON on stdout) are preserved rather than masked as SSH transport errors
@@ -180,10 +181,19 @@ class RunnersTests(unittest.TestCase):
             generic_runner.mkdir(parents=True)
             (generic_runner / ".runner").write_text(json.dumps({"agentName": "generic-ci"}), encoding="utf-8")
             (generic_runner / ".env").write_bytes(b"\xff\xfeUNRELATED=1\n")
-            (generic_home / "Library/LaunchAgents/actions.runner.generic-ci.plist").write_bytes(plistlib.dumps({"Label": "actions.runner.generic-ci", "WorkingDirectory": str(generic_runner)}))
+            (generic_home / "Library/LaunchAgents/actions.runner.generic-ci.plist").write_bytes(plistlib.dumps({"Label": "actions.runner.generic-ci", "WorkingDirectory": str(generic_runner), "SessionCreate": True}))
             self.assertEqual(runners.detect_local_runner_venv(home=generic_home, env={"HOME": str(generic_home)}), Path(os.path.abspath(str(venv))))
             with mock.patch.object(runners, "SYSTEM_SYSTEMD_DIR", generic_home / "empty-etc-systemd"):
                 self.assertIsNone(runners.detect_local_runner_venv(home=generic_home, env={"HOME": str(generic_home)}))
+                # Host with a healthy Code Mower runner AND an unrelated generic CI runner (lacking CODE_MOWER_PYTHON/service env vars + with SessionCreate=true) is healthy=True while listing both runners
+                gh_venv = _make_venv(generic_home)
+                cm_ok = generic_home / "code-mower-audit-runners/r-healthy"
+                cm_ok.mkdir(parents=True)
+                (cm_ok / ".runner").write_text(json.dumps({"agentName": "r-healthy"}), encoding="utf-8")
+                (cm_ok / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={gh_venv / 'bin/python'}\n", encoding="utf-8")
+                mixed_st = runners.run_runners_status(home=generic_home, current_version="1.8.0", env={"HOME": str(generic_home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))
+                mixed_by_name = {r["name"]: r for r in mixed_st["runners"]}
+                self.assertEqual((mixed_st["healthy"], mixed_st["runner_count"], mixed_by_name["r-healthy"]["code_mower_runner"], mixed_by_name["generic-ci"]["code_mower_runner"], mixed_st["issues"]), (True, 2, True, False, []))
 
     def test_upgrade_and_add_flows_token_isolation_and_cli_dispatch(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -311,6 +321,19 @@ class RunnersTests(unittest.TestCase):
             self.assertEqual((py312_fail["ok"], py312_fail["status"], [str(py312), "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"] in py312_cmds), (False, "verification_failed", True))
             py312_ok = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, ("code-mower 1.9.0\n" if (py312_state["upgraded"] or not argv[0].endswith("python3.12")) else "code-mower 1.8.0\n"), "") if "--version" in argv else (py312_state.update(upgraded=True) or subprocess.CompletedProcess(argv, 0, "ok\n", "")))
             self.assertEqual((py312_ok["ok"], py312_ok["status"], py312_ok["before_version"], py312_ok["after_version"]), (True, "updated", "1.8.0", "1.9.0"))
+            # Default bin/python (1.7.0) is checked, upgraded, and verified ALONGSIDE configured bin/python3.12 (1.8.0) when both differ from target
+            both_cmds, both_upgraded = [], set()
+
+            def _both_run(argv, **_kw):
+                both_cmds.append(list(argv))
+                if "--version" in argv:
+                    ver = "1.9.0" if argv[0] in both_upgraded else ("1.8.0" if argv[0].endswith("python3.12") else "1.7.0")
+                    return subprocess.CompletedProcess(argv, 0, f"code-mower {ver}\n", "")
+                both_upgraded.add(argv[0])
+                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+            both_res = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", home=home, env={"HOME": str(home)}, run=_both_run)
+            self.assertEqual((both_res["ok"], both_res["status"], both_res["before_version"], both_res["after_version"], sorted(c[0] for c in both_cmds if "install" in c)), (True, "updated", "1.7.0", "1.9.0", sorted([str(custom_v1 / "bin/python"), str(py312)])))
             # With allow_downgrade=False and two configured interpreters (bin/python at 2.0.0, bin/python3.12 at 1.8.0), only bin/python3.12 upgrades to 1.9.0 and verification accepts 2.0.0 >= 1.9.0
             (existing / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={custom_v1 / 'bin/python'}\n", encoding="utf-8")
             (existing / ".runner").write_text(json.dumps({"agentName": "mac-demo"}), encoding="utf-8")
