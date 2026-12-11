@@ -69,33 +69,42 @@ def resolve_config_path(env: Mapping[str, str] | None = None) -> Path | None:
     """Resolve `${CODE_MOWER_CONFIG_DIR:-~/.config/code-mower}/agent.json` (`None` for isolated env without home)."""
     effective = os.environ if env is None else env
     home = str(effective.get("HOME") or effective.get("USERPROFILE") or "").strip()
-    if explicit := str(effective.get("CODE_MOWER_CONFIG_DIR") or "").strip():
-        if (explicit == "~" or explicit.startswith(("~/", "~\\"))) and home:
-            base = Path(home) / explicit[2:] if len(explicit) > 2 else Path(home)
-        else:
-            base = Path(explicit).expanduser()
-        return base / CONFIG_FILENAME
-    if env is None:
-        return Path.home() / ".config" / "code-mower" / CONFIG_FILENAME
+    try:
+        if explicit := str(effective.get("CODE_MOWER_CONFIG_DIR") or "").strip():
+            if (explicit == "~" or explicit.startswith(("~/", "~\\"))) and home:
+                base = Path(home) / explicit[2:] if len(explicit) > 2 else Path(home)
+            else:
+                base = Path(explicit).expanduser()
+            return base / CONFIG_FILENAME
+        if env is None:
+            return Path.home() / ".config" / "code-mower" / CONFIG_FILENAME
+    except (RuntimeError, OSError) as exc:
+        raise AgentSetupError("CONFIG_ERROR", "unable to resolve agent config directory") from exc
     return (Path(home) / ".config" / "code-mower" / CONFIG_FILENAME) if home else None
 
 
 def _check_no_symlink(path: Path, code: str) -> None:
-    if path.parent.is_symlink() or path.is_symlink():
+    try:
+        is_sym = path.parent.is_symlink() or path.is_symlink()
+    except OSError as exc:
+        raise AgentSetupError("CONFIG_ERROR", "unable to inspect agent config path") from exc
+    if is_sym:
         raise AgentSetupError(code, f"refusing to access symlink path: {path}")
 
 
 def _read_agent_config(config_path: Path) -> str | None:
     _check_no_symlink(config_path, "INVALID_CONFIG")
-    if not config_path.exists():
-        return None
     try:
+        if not config_path.exists():
+            return None
         if not config_path.is_file() or config_path.stat().st_size > MAX_CONFIG_BYTES:
             raise AgentSetupError("INVALID_CONFIG", "agent config path must be a regular file within size limit")
         data = json.loads(config_path.read_text(encoding="utf-8"))
     except AgentSetupError:
         raise
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        raise AgentSetupError("CONFIG_ERROR", "unable to read agent.json configuration") from exc
+    except ValueError as exc:
         raise AgentSetupError("INVALID_CONFIG", "unable to parse agent.json configuration") from exc
     if not isinstance(data, dict) or data.get("schema") != AGENT_CONFIG_SCHEMA:
         raise AgentSetupError("INVALID_CONFIG", f"agent.json must be a JSON object with schema {AGENT_CONFIG_SCHEMA!r}")
@@ -178,12 +187,16 @@ def run_agent_status(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Return current detected builder, source, config path, and canonical commit trailer."""
     builder, source = resolve_default_builder(env=env)
     config_path = resolve_config_path(env)
+    try:
+        config_exists = bool(config_path and config_path.is_file() and not config_path.is_symlink())
+    except OSError as exc:
+        raise AgentSetupError("CONFIG_ERROR", "unable to inspect agent config path") from exc
     return {
         "schema": AGENT_STATUS_SCHEMA,
         "builder": builder,
         "source": source,
         "config_path": str(config_path) if config_path else None,
-        "config_exists": bool(config_path and config_path.is_file() and not config_path.is_symlink()),
+        "config_exists": config_exists,
         "commit_trailer": f"CODE_MOWER_BUILDER:{builder}" if builder else None,
     }
 

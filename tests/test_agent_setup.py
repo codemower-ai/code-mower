@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 from code_mower import agent_setup, cli, preflight
 
@@ -117,11 +118,24 @@ class AgentSetupTests(unittest.TestCase):
             rc_txt, txt_out, _ = _run_agent(["status"], env=env)
             self.assertEqual((rc_txt, "Builder: codex (source: config)" in txt_out, "Commit trailer: CODE_MOWER_BUILDER:codex" in txt_out), (0, True, True))
 
-            # Non-directory config parent returns structured CONFIG_ERROR JSON (no unhandled traceback).
+            # Non-directory config parent, unresolvable ~user expanduser(), and PermissionError on is_symlink()/exists() return structured CONFIG_ERROR JSON.
             blocker = tmp_path / "not-a-dir"
             blocker.write_text("file\n", encoding="utf-8")
             rc_err, out_err, _ = _run_agent(["setup", "--builder", "codex", "--json"], env={"CODE_MOWER_CONFIG_DIR": str(blocker)})
             self.assertEqual((rc_err, json.loads(out_err)["error_code"]), (2, "CONFIG_ERROR"))
+
+            with mock.patch.object(Path, "expanduser", side_effect=RuntimeError("no home")):
+                for argv in (["status", "--json"], ["setup", "--builder", "codex", "--json"]):
+                    rc_exp, out_exp, _ = _run_agent(argv, env={"CODE_MOWER_CONFIG_DIR": "~no_such_user/cfg"})
+                    self.assertEqual((rc_exp, json.loads(out_exp)["error_code"]), (2, "CONFIG_ERROR"))
+
+            for attr in ("is_symlink", "exists"):
+                with mock.patch.object(Path, attr, side_effect=PermissionError("denied")):
+                    rc_pe, out_pe, _ = _run_agent(["status", "--json"], env=env)
+                    self.assertEqual((rc_pe, json.loads(out_pe)["error_code"]), (2, "CONFIG_ERROR"))
+            with mock.patch.object(Path, "is_symlink", side_effect=PermissionError("denied")):
+                rc_ps, out_ps, _ = _run_agent(["setup", "--builder", "codex", "--json"], env=env)
+                self.assertEqual((rc_ps, json.loads(out_ps)["error_code"]), (2, "CONFIG_ERROR"))
 
             with self.assertRaises(SystemExit) as help_exc, redirect_stdout(StringIO()):
                 cli.main(["agent", "--help"])
