@@ -16,6 +16,7 @@ from urllib.parse import quote
 if __package__ and __package__.startswith("code_mower"):
     from . import audit_labeler_lib as _lib, yaml_subset as _yaml
     from .audit_labeler_lib import (
+        CommentHistoryError,
         GitHubToken,
         IssueCommentPaginationLimitExceeded,
         LabelDecision,
@@ -35,6 +36,7 @@ else:
     try:
         from tools import audit_labeler_lib as _lib, yaml_subset as _yaml
         from tools.audit_labeler_lib import (
+            CommentHistoryError,
             GitHubToken,
             IssueCommentPaginationLimitExceeded,
             LabelDecision,
@@ -54,6 +56,7 @@ else:
         import audit_labeler_lib as _lib  # type: ignore
         import yaml_subset as _yaml  # type: ignore
         from audit_labeler_lib import (
+            CommentHistoryError,
             GitHubToken,
             IssueCommentPaginationLimitExceeded,
             LabelDecision,
@@ -325,6 +328,8 @@ def _evaluate_lineage_exclusion(
         return False, None
     if lane in decision.contributors:
         return True, f"{lane} lane excluded for builder-authored PR ({decision.reason})"
+    if decision.status == "waiting" and decision.reason == "lineage_head_pending":
+        return False, None
     return False, f"lineage unresolved ({decision.reason})"
 
 
@@ -800,7 +805,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 tokens=tokens,
                 page_cap=args.page_cap,
             )
-        except IssueCommentPaginationLimitExceeded as exc:
+        except (IssueCommentPaginationLimitExceeded, CommentHistoryError) as exc:
             # Conservative for merge-authority lanes: if we cannot inspect enough
             # comments to prove a terminal label is current or verify lineage,
             # clear stale labels conservatively and suppress reviewer dispatch.

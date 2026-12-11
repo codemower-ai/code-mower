@@ -520,8 +520,9 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertEqual(res.decision.add_label, "needs-devin-audit")
                 self.assertEqual(res.extra_add_labels, ("devin-audit-dispatch-pending",))
 
-        # Temporarily unresolved lineage_head_pending for a non-excluded reviewer preserves needs-* (never deletes it)
-        # and recovers cleanly once lineage records CURRENT_SHA.
+        # Temporarily unresolved lineage_head_pending on synchronize does NOT suppress requeue/dispatch for
+        # non-excluded reviewers (since commit trailers, branch, labels, and author were already verified), while
+        # still excluding actual handoff contributors.
         stale_handoff = Chain.from_arrivals(
             Target("owner/repo", 123, "devin/fix-1228", OLD_SHA),
             [Episode(1, "owner/repo", 123, "devin/fix-1228", "devin", "codex", "c" * 40, OLD_SHA, "completed", "handoff")],
@@ -535,9 +536,7 @@ class ClearStaleTests(unittest.TestCase):
             author_exclusion_config=cfg, lineage_authorities=("owner",), direct_workflow_dispatch=True,
         )
         self.assertIsNone(pending_needs.decision)
-        self.assertFalse(pending_needs.author_excluded)
-        self.assertTrue(pending_needs.dispatch_blocked)
-        self.assertIn("lineage_head_pending", pending_needs.reason)
+        self.assertFalse(pending_needs.author_excluded or pending_needs.dispatch_blocked)
 
         pending_terminal = resolve_stale_clear_decision(
             issue_number=123, current_head_sha=CURRENT_SHA, labels=["claude-audit-done"],
@@ -545,11 +544,21 @@ class ClearStaleTests(unittest.TestCase):
             pr_branch="devin/fix-1228", commit_messages=("Fix\n\nCODE_MOWER_BUILDER:codex",),
             author_exclusion_config=cfg, lineage_authorities=("owner",), direct_workflow_dispatch=True,
         )
-        self.assertFalse(pending_terminal.author_excluded)
-        self.assertTrue(pending_terminal.dispatch_blocked and pending_terminal.requeue_added)
+        self.assertFalse(pending_terminal.author_excluded or pending_terminal.dispatch_blocked)
+        self.assertTrue(pending_terminal.requeue_added)
         assert pending_terminal.decision is not None
         self.assertEqual(pending_terminal.decision.add_label, "needs-claude-audit")
-        self.assertEqual(pending_terminal.extra_add_labels, ("claude-audit-dispatch-pending",))
+        self.assertEqual(pending_terminal.extra_add_labels, ())
+
+        pending_contrib = resolve_stale_clear_decision(
+            issue_number=123, current_head_sha=CURRENT_SHA, labels=["codex-audit-done"],
+            comments=pending_comments, config=load_lane_config("codex"), repo="owner/repo",
+            pr_branch="devin/fix-1228", commit_messages=("Fix\n\nCODE_MOWER_BUILDER:codex",),
+            author_exclusion_config=cfg, lineage_authorities=("owner",), direct_workflow_dispatch=True,
+        )
+        self.assertTrue(pending_contrib.author_excluded and pending_contrib.dispatch_blocked)
+        assert pending_contrib.decision is not None
+        self.assertEqual(pending_contrib.decision.add_label, "")
 
         # Verified builder handoff (devin -> codex) preserves unrelated eligible reviewer (claude) and excludes contributors.
         handoff_chain = Chain.from_arrivals(
@@ -827,22 +836,27 @@ class ClearStaleTests(unittest.TestCase):
                 rc3 = clear_stale.main(wf_argv)
         self.assertEqual((rc3, json.loads(out.getvalue())["dispatch_requested"], wf_calls), (0, False, []))
 
-        # Incomplete comment history (IssueCommentPaginationLimitExceeded) clears stale labels conservatively
-        # while setting lineage_history_incomplete=True and blocking reviewer dispatch.
-        applied.clear()
-        with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
-                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["codex-audit-done"]), \
-                mock.patch.object(clear_stale, "fetch_issue_comments", side_effect=clear_stale.IssueCommentPaginationLimitExceeded("cap exceeded")), \
-                mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
-                mock.patch.object(clear_stale, "dispatch_repository_event") as dispatch_mock:
-            out = io.StringIO()
-            with redirect_stdout(out):
-                rc_cap = clear_stale.main(argv)
-        payload_cap = json.loads(out.getvalue())
-        self.assertEqual((rc_cap, payload_cap["lineage_history_incomplete"], payload_cap["dispatch_requested"]), (0, True, False))
-        self.assertEqual(applied, ["needs-codex-audit"])
-        dispatch_mock.assert_not_called()
+        # Incomplete comment history (CommentHistoryError from lineage_history or IssueCommentPaginationLimitExceeded)
+        # clears stale labels conservatively while setting lineage_history_incomplete=True and blocking dispatch.
+        for exc_name, history_exc in (
+            ("comment_history_error", clear_stale.CommentHistoryError("GitHub comment history exceeds request-page budget")),
+            ("pagination_limit", clear_stale.IssueCommentPaginationLimitExceeded("cap exceeded")),
+        ):
+            with self.subTest(case=exc_name):
+                applied.clear()
+                with mock.patch.dict(os.environ, env, clear=False), \
+                        mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["codex-audit-done"]), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", side_effect=history_exc), \
+                        mock.patch.object(clear_stale, "apply_label_decision", side_effect=lambda _r, d, **_: applied.append(d.add_label)), \
+                        mock.patch.object(clear_stale, "dispatch_repository_event") as dispatch_mock:
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc_cap = clear_stale.main(argv)
+                payload_cap = json.loads(out.getvalue())
+                self.assertEqual((rc_cap, payload_cap["lineage_history_incomplete"], payload_cap["dispatch_requested"]), (0, True, False))
+                self.assertEqual(applied, ["needs-codex-audit"])
+                dispatch_mock.assert_not_called()
 
     def test_authority_override_precedence_and_generated_workflow_policy_defaults(self) -> None:
         import json
