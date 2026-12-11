@@ -232,6 +232,16 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         ):
             explicit_fail = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "alice/repo", "default_branch": "main"}], "owner_surface": {"gate_app_id": 6160505}}, lanes=[], http_timeout=1, adoption=True)}
         self.assertEqual((explicit_fail["github.branch_protection"].status, explicit_fail["github.branch_protection"].detail["github_app_deadlock"]), ("fail", True))
+        # --adoption --fix-branch-protection --dry-run without App secrets or gate_app_id does not falsely claim github_app_deadlock.
+        with (
+            mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
+            mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, {})),
+        ):
+            no_app_dry = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "alice/repo", "default_branch": "main"}]}, lanes=[], http_timeout=1, adoption=True, fix_branch_protection=True, fix_branch_protection_dry_run=True)}
+        bp_dry = no_app_dry["github.branch_protection"]
+        self.assertEqual((bp_dry.status, bp_dry.detail["github_app_deadlock"], bp_dry.detail["owner_action"]), ("warn", False, True))
+        self.assertIn('"app_id": -1', bp_dry.message)
         for bad_id in ("not-an-id", 15368, 0, True):
             with (
                 mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
