@@ -2014,6 +2014,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/self_update.py",
+      "target": "src/code_mower/self_update.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/session.py",
       "target": "src/code_mower/session.py"
     },

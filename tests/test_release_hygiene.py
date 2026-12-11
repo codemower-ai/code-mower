@@ -560,6 +560,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "replay",
                 "reviewer-metrics",
                 "saas-reviewer-labeler",
+                "self-update",
                 "session",
                 "slack",
                 "telemetry",

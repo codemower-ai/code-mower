@@ -1,0 +1,458 @@
+"""Self-update helper for packaged Code Mower CLI installations (#1220)."""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import re
+import shutil
+import site
+import ssl
+import subprocess
+import sys
+import tomllib
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from importlib import metadata
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .agent_rules import AGENT_RULES_PATH
+
+PACKAGE_NAME, PYPI_JSON_URL, SCHEMA_VERSION = "code-mower", "https://pypi.org/pypi/code-mower/json", "code_mower.selfUpdate.v1"
+DEFAULT_HTTP_TIMEOUT, INSTALLER_TIMEOUT, VERIFY_TIMEOUT, MAX_PYPI_BYTES = 10.0, 300.0, 15.0, 10 * 1024 * 1024
+VERSION_RE, VERSION_TOKEN_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?\Z"), re.compile(r"code-mower\s+([0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?)")
+_PEP440_RE = re.compile(
+    r"^(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?P<pre_l>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>[0-9]+)?)?"
+    r"(?:(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?"
+    r"(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?\Z",
+    re.IGNORECASE,
+)
+_PRE_RANK = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "pre": 2, "preview": 2, "rc": 2}
+_EXTRA_RE, _SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z"), re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
+_UV_ALLOWED_KEYS = frozenset({"requirements", "entrypoints", "python", "options"})
+_UV_REQ_ALLOWED_KEYS = frozenset({"name", "specifier", "extras", "marker"})
+_REQ_EXTRA_RE, _REQ_NAME_RE = re.compile(r"""\bextra\s*==\s*['"]([A-Za-z0-9._-]+)['"]"""), re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_SPEC_EXTRAS_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\[([^\]]+)\]")
+_PIPX_PLAIN_SPEC_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,\s-]+\])?(?:\s*(?:==|>=|<=|~=|!=|>|<)[^\s;/@\\]+)?\s*\Z")
+REPO_WORKFLOWS_NOTE = "Repo workflows are upgraded centrally via `code-mower upgrade`; client agents must NOT open repo workflow PRs."
+
+
+class SelfUpdateError(RuntimeError):
+    """Raised when self-update validation, lookup, or execution cannot proceed."""
+
+
+@dataclass(frozen=True)
+class InstallInfo:
+    method: str  # "uv" | "pipx" | "pip" | "editable" | "unmanaged"
+    executable: str
+    reason: str
+    direct_url: str | None = None
+    installer_marker: str | None = None
+    editable: bool = False
+
+
+def _parse_version(raw: str) -> tuple[int, tuple[int, ...], tuple[int, int], tuple[int, int], tuple[int, int]]:
+    """Pure-stdlib PEP 440 version parser returning a canonical comparison key."""
+    m = _PEP440_RE.fullmatch(raw) if isinstance(raw, str) and raw else None
+    if not m:
+        raise ValueError(f"invalid PEP 440 version: {raw!r}")
+    rel = [int(p) for p in m.group("release").split(".")]
+    while len(rel) > 1 and rel[-1] == 0:
+        rel.pop()
+    pre_l = m.group("pre_l")
+    post_raw = m.group("post_n1") if m.group("post_n1") is not None else (m.group("post_n2") or "0" if m.group("post_l") else None)
+    dev_raw = (m.group("dev_n") or "0") if m.group("dev_l") else None
+    pre_key = (-1, 0) if (pre_l is None and post_raw is None and dev_raw is not None) else ((_PRE_RANK[pre_l.lower()], int(m.group("pre_n") or 0)) if pre_l else (3, 0))
+    return (int(m.group("epoch") or 0), tuple(rel), pre_key, (0, 0) if post_raw is None else (1, int(post_raw)), (1, 0) if dev_raw is None else (0, int(dev_raw)))
+
+
+def validate_version(raw: str) -> str:
+    """Validate a PyPI version string against the strict allowlist and PEP 440."""
+    if not isinstance(raw, str) or not raw or len(raw) > 64 or not VERSION_RE.fullmatch(raw):
+        raise ValueError(f"invalid version specifier: {raw!r}")
+    _parse_version(raw)
+    return raw
+
+
+def _norm_pkg(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _path_under(path: Path, base: str | None) -> bool:
+    if not base:
+        return False
+    for fn in (lambda p: Path(os.path.abspath(str(p))), lambda p: Path(p).resolve(strict=True)):
+        try:
+            if fn(path).is_relative_to(fn(base)):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _parse_direct_url(raw: str | None) -> tuple[str | None, bool]:
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else None
+    except json.JSONDecodeError:
+        return None, False
+    return ((parsed["url"] if isinstance(parsed.get("url"), str) else None), (isinstance(parsed.get("dir_info"), dict) and parsed["dir_info"].get("editable") is True)) if isinstance(parsed, dict) else (None, False)
+
+
+def _read_tool_meta(method: str, venv_root: Path) -> dict[str, Any] | None:
+    try:
+        data = tomllib.loads((venv_root / "uv-receipt.toml").read_text(encoding="utf-8")).get("tool") if method == "uv" else json.loads((venv_root / "pipx_metadata.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, tomllib.TOMLDecodeError, AttributeError):
+        return None
+
+
+def _req_pkg_name(req: Any) -> str | None:
+    if isinstance(req, dict) and isinstance(req.get("name"), str):
+        return _norm_pkg(req["name"])
+    return _norm_pkg(m.group(1)) if isinstance(req, str) and (m := _REQ_NAME_RE.match(req)) else None
+
+
+def _tool_owned(method: str, venv_root: Path) -> bool:
+    if method == "uv":
+        if (venv_root / "uv-receipt.toml").is_file() or venv_root.is_dir():
+            reqs = (_read_tool_meta("uv", venv_root) or {}).get("requirements")
+            return isinstance(reqs, list) and bool(reqs) and _req_pkg_name(reqs[0]) == PACKAGE_NAME
+        return _norm_pkg(venv_root.name) == PACKAGE_NAME
+    if (venv_root / "pipx_metadata.json").is_file() or venv_root.is_dir():
+        main_pkg = (_read_tool_meta("pipx", venv_root) or {}).get("main_package")
+        pkg = main_pkg.get("package") if isinstance(main_pkg, dict) else None
+        return isinstance(pkg, str) and _norm_pkg(pkg) == PACKAGE_NAME
+    return _norm_pkg(venv_root.name).startswith(PACKAGE_NAME)
+
+
+def _uv_tool_bin_dir(venv_root: Path) -> str:
+    entrypoints = (_read_tool_meta("uv", venv_root) or {}).get("entrypoints")
+    if not isinstance(entrypoints, list) or not entrypoints:
+        raise SelfUpdateError("cannot self-update: uv-receipt.toml entrypoints are missing or invalid")
+    bin_dirs: set[str] = set()
+    for ep in entrypoints:
+        install_path = ep.get("install-path") if isinstance(ep, dict) else None
+        if not isinstance(install_path, str) or not install_path.strip() or not Path(install_path).parent.is_dir():
+            raise SelfUpdateError(f"cannot self-update: uv-receipt.toml entrypoint install-path is invalid: {install_path!r}")
+        bin_dirs.add(str(Path(install_path).parent.resolve()))
+    if len(bin_dirs) != 1:
+        raise SelfUpdateError("cannot self-update: uv-receipt.toml entrypoints span multiple bin directories")
+    return next(iter(bin_dirs))
+
+
+def _detect_pipx_suffix(info: InstallInfo) -> str | None:
+    main_pkg = (_read_tool_meta("pipx", Path(info.executable).parent.parent) or {}).get("main_package") if info.method == "pipx" else None
+    raw = main_pkg.get("suffix") if isinstance(main_pkg, dict) else None
+    if not isinstance(raw, str) or not raw:
+        return None
+    if not _SUFFIX_RE.fullmatch(raw):
+        raise SelfUpdateError(f"unsupported pipx suffix in metadata: {raw!r}")
+    return raw
+
+
+def _dist_installed(name: str) -> bool:
+    try:
+        metadata.distribution(name)
+        return True
+    except metadata.PackageNotFoundError:
+        return False
+
+
+def detect_installation(*, executable: str | Path | None = None, dist: metadata.Distribution | None = None, env: Mapping[str, str] | None = None) -> InstallInfo:
+    """Detect how the active `code-mower` CLI was installed without guessing."""
+    exe_str = str(executable if executable is not None else sys.executable)
+    exe_path, env_map = Path(exe_str), (os.environ if env is None else env)
+    if dist is None:
+        try:
+            dist = metadata.distribution(PACKAGE_NAME)
+        except metadata.PackageNotFoundError:
+            return InstallInfo("unmanaged", exe_str, "package metadata not found (unmanaged source checkout)")
+    raw_inst = dist.read_text("INSTALLER")
+    installer = (raw_inst.strip().lower() or None) if isinstance(raw_inst, str) else None
+    direct_url, is_editable = _parse_direct_url(dist.read_text("direct_url.json"))
+    if is_editable:
+        return InstallInfo("editable", exe_str, "editable source install (PEP 610 direct_url.json)", direct_url, installer, True)
+    parts, venv_root = tuple(p.lower() for p in exe_path.parts), exe_path.parent.parent
+    pairs = set(zip(parts, parts[1:], strict=False))
+    if ("uv", "tools") in pairs or _path_under(exe_path, env_map.get("UV_TOOL_DIR")) or (venv_root / "uv-receipt.toml").is_file():
+        return InstallInfo("uv", exe_str, "detected uv tool environment", direct_url, installer) if _tool_owned("uv", venv_root) else InstallInfo("unmanaged", exe_str, "uv tool environment is not owned by code-mower", direct_url, installer)
+    pipx_venvs = env_map.get("PIPX_LOCAL_VENVS") or (str(Path(env_map["PIPX_HOME"]) / "venvs") if env_map.get("PIPX_HOME") else None)
+    pipx_global = str(Path(env_map["PIPX_GLOBAL_HOME"]) / "venvs") if env_map.get("PIPX_GLOBAL_HOME") else None
+    if ("pipx", "venvs") in pairs or _path_under(exe_path, pipx_venvs) or _path_under(exe_path, pipx_global) or (venv_root / "pipx_metadata.json").is_file():
+        return InstallInfo("pipx", exe_str, "detected pipx environment", direct_url, installer) if _tool_owned("pipx", venv_root) else InstallInfo("unmanaged", exe_str, "pipx environment is not owned by code-mower", direct_url, installer)
+    if installer == "pip":
+        return InstallInfo("pip", exe_str, "detected pip installation (INSTALLER=pip)", direct_url, installer)
+    return InstallInfo("unmanaged", exe_str, "installed via uv outside uv tool directory" if installer == "uv" else f"unsupported or unknown installer ({installer or 'none'})", direct_url, installer)
+
+
+def _detect_installed_extras(info: InstallInfo, *, dist: metadata.Distribution | None = None) -> tuple[str, ...]:
+    """Detect installed optional extras for uv tool, pipx, or pip installations."""
+    venv_root, found = Path(info.executable).parent.parent, []
+    if info.method == "uv":
+        reqs = (_read_tool_meta("uv", venv_root) or {}).get("requirements")
+        for req in reqs if isinstance(reqs, list) else []:
+            if isinstance(req, dict) and _norm_pkg(str(req.get("name", ""))) == PACKAGE_NAME and isinstance(req.get("extras"), list):
+                found.extend(str(e).strip() for e in req["extras"])
+            elif isinstance(req, str) and (m := _SPEC_EXTRAS_RE.match(req)) and _norm_pkg(m.group(1)) == PACKAGE_NAME:
+                found.extend(p.strip() for p in m.group(2).split(","))
+    elif info.method == "pipx" and isinstance((main_pkg := (_read_tool_meta("pipx", venv_root) or {}).get("main_package")), dict):
+        if isinstance(main_pkg.get("package_or_url"), str) and (m := _SPEC_EXTRAS_RE.match(main_pkg["package_or_url"])) and _norm_pkg(m.group(1)) == PACKAGE_NAME:
+            found.extend(p.strip() for p in m.group(2).split(","))
+        if isinstance(main_pkg.get("extras"), list):
+            found.extend(str(e).strip() for e in main_pkg["extras"])
+    elif info.method == "pip" and (dist is not None or os.path.abspath(info.executable) == os.path.abspath(sys.executable)):
+        try:
+            requires = (dist.requires if dist is not None else metadata.requires(PACKAGE_NAME)) or []
+        except metadata.PackageNotFoundError:
+            requires = []
+        by_extra: dict[str, set[str]] = {}
+        for req in requires:
+            if (em := _REQ_EXTRA_RE.search(req)) and (nm := _REQ_NAME_RE.match(req)):
+                by_extra.setdefault(em.group(1).strip(), set()).add(nm.group(1))
+        found.extend(ex for ex, pkgs in by_extra.items() if pkgs and all(_dist_installed(p) for p in pkgs))
+    return tuple(sorted({e.lower() for e in found if _EXTRA_RE.fullmatch(e)}))
+
+
+def _detect_pipx_is_global(info: InstallInfo, *, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str]) -> bool:
+    venv_root = Path(info.executable).parent.parent
+
+    def pipx_val(key: str) -> str | None:
+        try:
+            proc = run(["pipx", "environment", "--value", key], shell=False, capture_output=True, text=True, check=False, timeout=5.0)
+            return ((proc.stdout or "").strip() or None) if proc.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    local_venvs = env.get("PIPX_LOCAL_VENVS") or (str(Path(env["PIPX_HOME"]) / "venvs") if env.get("PIPX_HOME") else pipx_val("PIPX_LOCAL_VENVS"))
+    global_home = env.get("PIPX_GLOBAL_HOME") or ("/opt/pipx" if os.name != "nt" else None)
+    if _path_under(venv_root, str(Path(global_home) / "venvs") if global_home else None) and not _path_under(venv_root, local_venvs):
+        return True
+    if _path_under(venv_root, local_venvs):
+        return False
+    if not env.get("PIPX_GLOBAL_HOME") and (alt := pipx_val("PIPX_GLOBAL_HOME")) and _path_under(venv_root, str(Path(alt) / "venvs")):
+        return True
+    raise SelfUpdateError(f"unable to determine pipx scope (user-local vs --global) for {venv_root}; set PIPX_HOME/PIPX_GLOBAL_HOME or upgrade manually with pipx")
+
+
+def manual_update_guidance(info: InstallInfo) -> str:
+    if info.method == "editable":
+        return "Editable checkout detected: run `git pull` and reinstall (e.g. `python -m pip install -e .`)."
+    return "Installed via uv outside `uv tool`: run `uv pip install --upgrade code-mower`." if info.installer_marker == "uv" else "Unmanaged installation: upgrade using the package manager or checkout that installed `code-mower`."
+
+
+def _tool_python(info: InstallInfo, *, which: Callable[[str], str | None]) -> str:
+    exe_path, venv_root, ver = Path(info.executable), Path(info.executable).parent.parent, f"{sys.version_info.major}.{sys.version_info.minor}"
+    try:
+        resolved, venv_resolved = exe_path.resolve(strict=True), venv_root.resolve(strict=True)
+        if not resolved.is_relative_to(venv_resolved) and resolved.is_file():
+            return str(resolved)
+    except OSError:
+        pass
+    try:
+        cfg = {k.strip().lower(): v.strip() for line in (venv_root / "pyvenv.cfg").read_text(encoding="utf-8").splitlines() if "=" in line for k, v in [line.split("=", 1)]}
+    except OSError:
+        cfg = {}
+    cands = [Path(cfg[k]) for k in ("executable", "base-executable") if cfg.get(k)]
+    if cfg.get("home"):
+        cands.extend(Path(cfg["home"]) / n for n in (f"python{ver}", f"python{ver}.exe", exe_path.name, "python3", "python", "python.exe"))
+    if os.path.abspath(info.executable) == os.path.abspath(sys.executable) and sys.base_prefix != sys.prefix:
+        cands.extend(Path(sys.base_prefix) / rel for rel in (f"bin/python{ver}", f"python{ver}.exe", "bin/python3", "python.exe"))
+    return next((str(c) for c in cands if c.is_file() and not _path_under(c, str(venv_root))), ver if info.method == "uv" else (which(f"python{ver}") or f"python{ver}"))
+
+
+def build_update_command(
+    info: InstallInfo, version: str, *, which: Callable[[str], str | None] | None = None, extras: Sequence[str] | None = None,
+    run: Callable[..., subprocess.CompletedProcess[str]] | None = None, env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return the exact version-pinned subprocess argv (`shell=False`) for the detected installer."""
+    resolve, runner, env_map = (shutil.which if which is None else which), (subprocess.run if run is None else run), (os.environ if env is None else env)
+    raw_extras = _detect_installed_extras(info) if extras is None else extras
+    valid_extras = sorted({e.lower() for e in raw_extras if isinstance(e, str) and _EXTRA_RE.fullmatch(e)})
+    spec = f"{PACKAGE_NAME}[{','.join(valid_extras)}]=={validate_version(version)}" if valid_extras else f"{PACKAGE_NAME}=={validate_version(version)}"
+    if info.direct_url:
+        raise SelfUpdateError(f"cannot self-update: {info.method} install uses a custom package source (direct_url.json); upgrade manually")
+    venv_root = Path(info.executable).parent.parent
+    if info.method in {"uv", "pipx"}:
+        if not resolve(info.method):
+            raise SelfUpdateError(f"`{info.method}` executable not found on PATH")
+        meta_file = venv_root / ("uv-receipt.toml" if info.method == "uv" else "pipx_metadata.json")
+        if meta_file.is_file():
+            if not _tool_owned(info.method, venv_root):
+                raise SelfUpdateError(f"cannot self-update: {info.method} environment is not owned by code-mower")
+            tool = _read_tool_meta(info.method, venv_root) or {}
+            if info.method == "uv":
+                reqs = tool.get("requirements") or []
+                if any(_req_pkg_name(r) != PACKAGE_NAME for r in reqs):
+                    raise SelfUpdateError(f"cannot self-update: uv tool environment has custom --with dependencies; upgrade manually with `uv tool install --reinstall --refresh-package {PACKAGE_NAME} {spec} --with ...`")
+                if any((isinstance(r, dict) and bool(set(r) - _UV_REQ_ALLOWED_KEYS)) or (isinstance(r, str) and not _PIPX_PLAIN_SPEC_RE.fullmatch(r)) for r in reqs):
+                    raise SelfUpdateError("cannot self-update: uv tool install uses a custom package source; upgrade manually")
+                custom = [k for k, v in tool.items() if (k not in _UV_ALLOWED_KEYS and v) or (k == "options" and v not in (None, {}))]
+                if custom:
+                    raise SelfUpdateError(f"cannot self-update: uv-receipt.toml contains custom tool settings ({', '.join(sorted(custom))}); upgrade manually with `uv tool install --reinstall --refresh-package {PACKAGE_NAME} {spec} ...`")
+            else:
+                main_pkg = tool.get("main_package") if isinstance(tool.get("main_package"), dict) else {}
+                if tool.get("injected_packages"):
+                    raise SelfUpdateError("cannot self-update: pipx environment has injected packages that `pipx install --force` would drop; upgrade manually with pipx")
+                if main_pkg.get("pip_args") or main_pkg.get("include_dependencies") or tool.get("venv_args"):
+                    raise SelfUpdateError("cannot self-update: pipx environment has custom install settings (--pip-args / --include-deps / --venv-args) that `pipx install --force` would drop; upgrade manually with pipx")
+                pkg_or_url = main_pkg.get("package_or_url")
+                if isinstance(pkg_or_url, str) and pkg_or_url.strip():
+                    m_plain = _PIPX_PLAIN_SPEC_RE.fullmatch(pkg_or_url)
+                    if not m_plain or _norm_pkg(m_plain.group(1)) != PACKAGE_NAME or any(t in pkg_or_url.lower() for t in ("://", "/", "\\", "@", ".whl", ".tar.gz", ".zip")):
+                        raise SelfUpdateError("cannot self-update: pipx install uses a custom URL or wheel specification; upgrade manually with pipx")
+        if info.method == "uv":
+            return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
+        suffix = _detect_pipx_suffix(info)
+        return ["pipx", "install", *(["--global"] if _detect_pipx_is_global(info, run=runner, env=env_map) else []), "--force", "--python", _tool_python(info, which=resolve), *([f"--suffix={suffix}"] if suffix else []), spec]
+    if info.method == "pip":
+        is_user = os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())
+        return [info.executable, "-m", "pip", "install", *(["--user"] if is_user else []), "--upgrade", spec]
+    raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
+
+
+def _match_installable_release(releases: Mapping[str, Any], wanted: str) -> str:
+    wanted_v = _parse_version(wanted)
+    for rel_key, files in releases.items():
+        try:
+            if not isinstance(rel_key, str) or _parse_version(rel_key) != wanted_v:
+                continue
+            if not (isinstance(files, list) and any(isinstance(f, dict) and not f.get("yanked", False) and bool(f.get("url")) for f in files)):
+                raise SelfUpdateError(f"version {wanted} has no downloadable non-yanked files on PyPI")
+            return validate_version(rel_key)
+        except ValueError:
+            continue
+    raise SelfUpdateError(f"version {wanted} not found on PyPI")
+
+
+def fetch_pypi_version(target_version: str | None = None, *, timeout: float = DEFAULT_HTTP_TIMEOUT, opener: Callable[..., Any] | None = None) -> str:
+    """Query the PyPI JSON API with safe TLS and a bounded timeout."""
+    validated = validate_version(target_version) if target_version is not None else None
+    req = urllib.request.Request(PYPI_JSON_URL, headers={"Accept": "application/json", "User-Agent": f"{PACKAGE_NAME}/{__version__}"})
+    try:
+        with (urllib.request.urlopen if opener is None else opener)(req, timeout=timeout, context=ssl.create_default_context()) as resp:
+            payload = json.loads(resp.read(MAX_PYPI_BYTES).decode("utf-8"))
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ssl.SSLError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SelfUpdateError(f"failed to query PyPI ({PYPI_JSON_URL}): {exc}") from exc
+    releases = payload.get("releases") if isinstance(payload, dict) else None
+    if not isinstance(releases, dict) or not releases:
+        raise SelfUpdateError("PyPI release metadata unavailable")
+    if validated is not None:
+        return _match_installable_release(releases, validated)
+    latest = payload.get("info", {}).get("version") if isinstance(payload.get("info"), dict) else None
+    try:
+        return _match_installable_release(releases, validate_version(latest))
+    except ValueError as exc:
+        raise SelfUpdateError(f"PyPI returned invalid version: {latest!r}") from exc
+
+
+def _verify_installed_version(
+    info: InstallInfo, *, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None = None
+) -> str | None:
+    if info.method == "pip":
+        argv = [info.executable, "-P", "-m", "code_mower.cli", "--version"]
+    else:
+        exe_dir, ext, suffix = Path(info.executable).parent, (".exe" if os.name == "nt" else ""), (_detect_pipx_suffix(info) or "")
+        binary = next((cand for name in ((f"code-mower{suffix}{ext}", f"code-mower{ext}") if suffix else (f"code-mower{ext}",)) if (cand := exe_dir / name).is_file()), None)
+        if binary is None:
+            return None
+        argv = [str(binary), "--version"]
+    probe_env = {k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"}
+    try:
+        proc = run(argv, shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT, env=probe_env)
+        match = VERSION_TOKEN_RE.search(proc.stdout or "") if proc.returncode == 0 else None
+        return validate_version(match.group(1)) if match else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _build_report(
+    *, status: str, ok: bool, info: InstallInfo, current_version: str, target_version: str, new_version: str | None,
+    check_only: bool, command: list[str] | None = None, update_available: bool | None = None,
+    verified: bool | None = None, error: str | None = None, cwd: Path | None = None,
+) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION, "ok": ok, "status": status, "check_only": check_only, "current_version": current_version,
+        "target_version": target_version, "new_version": new_version, "installer": info.method, "installer_reason": info.reason,
+        "command": command, "agent_rules_path": AGENT_RULES_PATH, "agent_rules_present": ((cwd or Path.cwd()) / AGENT_RULES_PATH).is_file(),
+        "agent_update_summary": {"old_version": current_version, "new_version": new_version, "installer": info.method, "repo_workflows_note": REPO_WORKFLOWS_NOTE, "agent_rules": AGENT_RULES_PATH},
+    }
+    report.update({k: v for k, v in (("update_available", update_available), ("verified", verified), ("error", error)) if v is not None})
+    if info.method in {"editable", "unmanaged"}:
+        report["guidance"] = manual_update_guidance(info)
+    return report
+
+
+def render_update_summary(report: Mapping[str, Any]) -> str:
+    s = report["agent_update_summary"]
+    rules = f"{AGENT_RULES_PATH} ({'present in repo' if report['agent_rules_present'] else 'see this file in Code Mower repos'})"
+    lines = ["AGENT_UPDATE_SUMMARY", f"status: {report['status']}", f"version: {s['old_version']} -> {s['new_version'] or 'unknown'}", f"installer: {s['installer']}", f"repo_workflows: {s['repo_workflows_note']}", f"agent_rules: {rules}"]
+    lines.extend(f"{k}: {report[k]}" for k in ("guidance", "error") if report.get(k))
+    return "\n".join(lines) + "\n"
+
+
+def run_self_update(
+    *, version: str | None = None, check: bool = False, current_version: str = __version__,
+    install_info: InstallInfo | None = None, opener: Callable[..., Any] | None = None,
+    run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    which: Callable[[str], str | None] | None = None, cwd: Path | None = None, env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    validated = validate_version(version) if version is not None else None
+    info = install_info if install_info is not None else detect_installation()
+    if check:
+        target = fetch_pypi_version(validated, opener=opener)
+        cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
+        avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
+        status = "unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if avail else "up_to_date")
+        return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=target if avail else current_version, check_only=True, update_available=avail, cwd=cwd)
+
+    if info.method in {"editable", "unmanaged"}:
+        raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
+    target = fetch_pypi_version(validated, opener=opener)
+    if validated is None and _parse_version(current_version) >= _parse_version(target):
+        return _build_report(status="up_to_date", ok=True, info=info, current_version=current_version, target_version=target, new_version=current_version, check_only=False, verified=True, cwd=cwd)
+
+    runner, resolver = (subprocess.run if run is None else run), (shutil.which if which is None else which)
+    env_map = os.environ if env is None else env
+    run_env: dict[str, str] | None = dict(env_map) if env is not None else None
+    argv = build_update_command(info, target, which=resolver, run=runner, env=env_map)
+    if info.method == "uv":
+        uv_venv = Path(info.executable).parent.parent
+        if not uv_venv.parent.is_dir():
+            raise SelfUpdateError(f"uv tool directory not found: {uv_venv.parent}")
+        run_env = {**env_map, "UV_TOOL_DIR": str(uv_venv.parent), "UV_TOOL_BIN_DIR": _uv_tool_bin_dir(uv_venv)}
+    try:
+        proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT, env=run_env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SelfUpdateError(f"failed to run {' '.join(argv)}: {exc}") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise SelfUpdateError(f"installer failed ({' '.join(argv)}): {detail[-1] if detail else f'exit code {proc.returncode}'}")
+
+    verified = _verify_installed_version(info, run=runner, env=env_map)
+    if verified is None or _parse_version(verified) != _parse_version(target):
+        msg = f"installer succeeded, but post-install version verification failed (expected {target})" if verified is None else f"installer succeeded, but post-install verification {'still reported old version ' if _parse_version(verified) == _parse_version(current_version) else 'reported '}{verified} instead of target {target}"
+        return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=False, error=msg, cwd=cwd)
+    status = "updated" if _parse_version(verified) != _parse_version(current_version) else "up_to_date"
+    return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=True, cwd=cwd)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="code-mower self-update", description="Check for or install updates to the packaged code-mower CLI.")
+    parser.add_argument("--version", default=None, help="Install or check a specific PyPI version (e.g. 1.9.0)")
+    parser.add_argument("--check", action="store_true", help="Query PyPI and report update status without mutating")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    args = parser.parse_args(argv)
+    try:
+        report = run_self_update(version=args.version, check=args.check)
+    except (ValueError, SelfUpdateError) as exc:
+        print(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_update_summary(report), end="\n" if args.json else "", file=sys.stdout if (args.json or report["ok"]) else sys.stderr)
+    return 0 if report["ok"] else 1
