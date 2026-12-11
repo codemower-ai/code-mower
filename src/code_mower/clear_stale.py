@@ -6,12 +6,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
+from urllib.parse import quote
 
 if __package__ and __package__.startswith("code_mower"):
+    from . import audit_labeler_lib as _lib, yaml_subset as _yaml
     from .audit_labeler_lib import (
         GitHubToken,
         IssueCommentPaginationLimitExceeded,
@@ -19,6 +22,7 @@ if __package__ and __package__.startswith("code_mower"):
         apply_label_decision,
         fetch_issue_comments,
         fetch_issue_labels,
+        fetch_pr_commit_messages,
         fetch_pull_request,
         extract_reviewed_sha,
         github_request_with_fallback,
@@ -29,6 +33,7 @@ if __package__ and __package__.startswith("code_mower"):
     from .trailer_comment_labeler import classify_audit_comment
 else:
     try:
+        from tools import audit_labeler_lib as _lib, yaml_subset as _yaml
         from tools.audit_labeler_lib import (
             GitHubToken,
             IssueCommentPaginationLimitExceeded,
@@ -36,6 +41,7 @@ else:
             apply_label_decision,
             fetch_issue_comments,
             fetch_issue_labels,
+            fetch_pr_commit_messages,
             fetch_pull_request,
             extract_reviewed_sha,
             github_request_with_fallback,
@@ -45,6 +51,8 @@ else:
         from tools.lane_configs import load_lane_config
         from tools.trailer_comment_labeler import classify_audit_comment
     except ImportError:  # pragma: no cover - direct `python tools/foo.py` execution
+        import audit_labeler_lib as _lib  # type: ignore
+        import yaml_subset as _yaml  # type: ignore
         from audit_labeler_lib import (
             GitHubToken,
             IssueCommentPaginationLimitExceeded,
@@ -52,6 +60,7 @@ else:
             apply_label_decision,
             fetch_issue_comments,
             fetch_issue_labels,
+            fetch_pr_commit_messages,
             fetch_pull_request,
             extract_reviewed_sha,
             github_request_with_fallback,
@@ -60,6 +69,13 @@ else:
         )
         from lane_configs import load_lane_config
         from trailer_comment_labeler import classify_audit_comment
+
+
+_MAX_CONFIG_BYTES = 128 * 1024
+_LANE_ALIASES: dict[str, str] = {
+    "grok-bot": "cursor", "grok_build": "cursor", "claude_audit": "claude", "devin_cli": "devin",
+    "antigravity_cli": "antigravity", "gemini_cli": "gemini", "hermes_cli": "hermes", "muse_cli": "muse",
+}
 
 
 @dataclass(frozen=True)
@@ -83,6 +99,82 @@ class StaleClearResult:
     trusted_terminal_status: Optional[str] = None
     trusted_terminal_sha: Optional[str] = None
     trusted_terminal_author: Optional[str] = None
+    author_excluded: bool = False
+    author_exclusion_reason: Optional[str] = None
+
+
+def _normalize_lane_name(lane_name: str) -> str:
+    return _LANE_ALIASES.get(lane_name.strip().lower(), lane_name.strip().lower())
+
+
+def _normalize_trailer_map(raw_trailers: Any) -> dict[str, str]:
+    if not isinstance(raw_trailers, Mapping):
+        return {}
+    result: dict[str, str] = {}
+    for raw_key, raw_lane in raw_trailers.items():
+        key, lane = str(raw_key).strip(), _normalize_lane_name(str(raw_lane))
+        if key and lane:
+            key = key.split(":", 1)[1].strip() if key.upper().startswith("CODE_MOWER_BUILDER:") else key
+            if token := re.sub(r"[\s_]+", "-", key.lower()):
+                result[token] = lane
+    return result
+
+
+def _load_clear_stale_author_exclusion_config(config_path: Optional[Path] = None) -> Mapping[str, Any]:
+    if (os.environ.get(_lib.AUTHOR_EXCLUSION_ENV) or "").strip():
+        return _lib.load_author_exclusion_config()
+    candidate = config_path or Path("code-mower.yml")
+    if candidate.is_symlink() or not candidate.is_file():
+        return {"enabled": False}
+    try:
+        if candidate.stat().st_size > _MAX_CONFIG_BYTES:
+            return {"enabled": False}
+        parsed = _yaml._YamlSubsetParser(candidate.read_text(encoding="utf-8")).parse()
+        return _lib.lineage_identity(parsed).to_mapping() if isinstance(parsed, Mapping) else {"enabled": False}
+    except (OSError, UnicodeDecodeError, _yaml.ConfigError, _lib.lineage_core.ContractError, ValueError) as exc:
+        print(f"warning: unable to load author-exclusion config from {candidate}: {exc}", file=sys.stderr)
+        return {"enabled": False}
+
+
+def _resolve_author_exclusion(
+    *, lane_name: str, labels: Sequence[str], pr_author: str = "", pr_branch: str = "",
+    pr_body: str = "", commit_messages: Sequence[str] = (),
+    author_exclusion_config: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
+    cfg = author_exclusion_config if author_exclusion_config is not None else _lib.load_author_exclusion_config()
+    if not bool(cfg.get("enabled")):
+        return None
+    lane = _normalize_lane_name(lane_name)
+    if base_reason := _lib.author_exclusion_reason(lane_name=lane, labels=labels, author=pr_author, text=pr_body, config=cfg):
+        return base_reason
+    matched = {_normalize_lane_name(m) for m in _lib.builder_identity_matches(labels=labels, author=pr_author, text=pr_body, config=cfg)}
+    raw_prefixes = cfg.get("branch_prefixes")
+    if pr_branch and isinstance(raw_prefixes, Mapping) and cfg.get("require_verified_lineage", True) is not False:
+        branch_lower = pr_branch.strip().lower()
+        hits = [(str(p).strip().lower(), _normalize_lane_name(str(v))) for p, v in raw_prefixes.items()
+                if str(p).strip() and str(v).strip() and branch_lower.startswith(str(p).strip().lower())]
+        if hits:
+            matched.add(max(hits, key=lambda item: len(item[0]))[1])
+    if commit_messages:
+        try:
+            tmap = _normalize_trailer_map(cfg.get("trailers")) or None
+            matched.update(_normalize_lane_name(t) for t in _lib.lineage_core.commit_builder_lanes(commit_messages, trailer_map=tmap))
+        except _lib.lineage_core.ContractError as exc:
+            return f"{lane} lane excluded: invalid builder commit trailer ({exc})"
+    if len(matched) > 1:
+        return "conflicting builder identity; clearing author-excluded terminal audit label"
+    return f"{lane} lane excluded for builder-authored PR" if lane in matched else None
+
+
+def _apply_clear_decision(repo: str, decision: LabelDecision, *, tokens: Sequence[GitHubToken]) -> None:
+    if decision.add_label:
+        apply_label_decision(repo, decision, tokens=tokens)
+        return
+    for label in decision.remove_labels:
+        github_request_with_fallback(
+            "DELETE", f"/repos/{repo}/issues/{decision.issue_number}/labels/{quote(label, safe='')}",
+            tokens=tokens, allow_missing=True,
+        )
 
 
 def _comment_created_at(comment: dict[str, Any]) -> str:
@@ -126,6 +218,12 @@ def resolve_stale_clear_decision(
     labels: Sequence[str],
     comments: Sequence[dict[str, Any]],
     config: Any,
+    pr_author: str = "",
+    pr_branch: str = "",
+    pr_body: str = "",
+    commit_messages: Sequence[str] = (),
+    author_exclusion_config: Optional[Mapping[str, Any]] = None,
+    commit_inspection_error: Optional[str] = None,
 ) -> StaleClearResult:
     label_set = set(labels)
     terminal_labels = {config.done_label, config.blocked_label}
@@ -134,6 +232,30 @@ def resolve_stale_clear_decision(
         return StaleClearResult(None, "no terminal audit labels present")
 
     current_comment = latest_trusted_terminal_comment(comments, config=config)
+    exclusion = _resolve_author_exclusion(
+        lane_name=config.name, labels=labels, pr_author=pr_author, pr_branch=pr_branch,
+        pr_body=pr_body, commit_messages=commit_messages, author_exclusion_config=author_exclusion_config,
+    )
+    if exclusion or commit_inspection_error:
+        reason = (
+            f"author-excluded: {exclusion}"
+            if exclusion
+            else f"unable to verify commit trailers for author exclusion: {commit_inspection_error}"
+        )
+        remove = (config.done_label, config.blocked_label, config.needs_label) if exclusion else (config.done_label, config.blocked_label)
+        decision = LabelDecision(
+            issue_number=issue_number, add_label="", remove_labels=remove,
+            reviewed_sha=current_comment.reviewed_sha if current_comment else None,
+            reason=f"cleared terminal audit labels ({reason})",
+        )
+        return StaleClearResult(
+            decision, reason, requeue_added=False,
+            trusted_terminal_status=current_comment.status if current_comment else None,
+            trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
+            trusted_terminal_author=current_comment.author if current_comment else None,
+            author_excluded=bool(exclusion), author_exclusion_reason=exclusion,
+        )
+
     if (
         current_comment
         and current_comment.reviewed_sha
@@ -348,6 +470,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     current_head_sha = args.head_sha or event_head_sha or ""
     labels = event_labels
     pull_request: dict[str, Any] = {}
+    exclusion_config = _load_clear_stale_author_exclusion_config()
+    commit_messages: tuple[str, ...] = ()
+    commit_inspection_error: Optional[str] = None
     if not args.dry_run:
         if not issue_number:
             print("error: --pr or pull_request event is required", file=sys.stderr)
@@ -368,24 +493,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             # rather than leaving stale approval authoritative.
             print(f"warning: {exc}; using conservative stale requeue", file=sys.stderr)
             comments = []
+        if bool(exclusion_config.get("enabled")) and {config.done_label, config.blocked_label}.intersection(labels):
+            try:
+                commit_messages = fetch_pr_commit_messages(repo, issue_number, pr_payload=pull_request, tokens=tokens)
+            except (_lib.lineage_core.ContractError, RuntimeError, ValueError) as exc:
+                commit_inspection_error = str(exc)
+                print(f"warning: {exc}; refusing to preserve terminal audit label", file=sys.stderr)
     else:
+        pull_request = dict(event.get("pull_request") or {})
         comments = list((event.get("comments") or []))
+        commit_messages = tuple(item for item in (event.get("commit_messages") or ()) if isinstance(item, str))
 
     if not issue_number or not current_head_sha:
         print("error: PR number and head SHA are required", file=sys.stderr)
         return 1
 
+    pr_author = str(((pull_request.get("user") or {}).get("login")) or "")
+    pr_branch = str(((pull_request.get("head") or {}).get("ref")) or "")
+    pr_body = str(pull_request.get("body") or "")
+
     result = resolve_stale_clear_decision(
-        issue_number=issue_number,
-        current_head_sha=current_head_sha,
-        labels=labels,
-        comments=comments,
-        config=config,
+        issue_number=issue_number, current_head_sha=current_head_sha, labels=labels, comments=comments, config=config,
+        pr_author=pr_author, pr_branch=pr_branch, pr_body=pr_body, commit_messages=commit_messages,
+        author_exclusion_config=exclusion_config, commit_inspection_error=commit_inspection_error,
     )
 
     dispatch_requested = False
     if result.decision is not None and not args.dry_run:
-        apply_label_decision(repo, result.decision, tokens=tokens)
+        _apply_clear_decision(repo, result.decision, tokens=tokens)
         if args.dispatch_workflow and result.requeue_added:
             dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
             dispatch_inputs = _parse_dispatch_inputs(
@@ -403,10 +538,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             dispatch_requested = True
 
+    lane_excluded = result.author_excluded or bool(
+        _resolve_author_exclusion(
+            lane_name=config.name, labels=labels, pr_author=pr_author, pr_branch=pr_branch,
+            pr_body=pr_body, commit_messages=commit_messages, author_exclusion_config=exclusion_config,
+        )
+    )
     should_repo_dispatch = (
         bool(args.repository_dispatch_event)
         and not args.dispatch_workflow
         and not args.dry_run
+        and not lane_excluded
         and _lane_is_pending_needs_audit(
             labels=labels,
             decision=result.decision,
@@ -449,6 +591,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "decision": result.decision.__dict__ if result.decision else None,
         "requeue_added": result.requeue_added,
         "dispatch_requested": dispatch_requested,
+        "author_excluded": result.author_excluded,
+        "author_exclusion_reason": result.author_exclusion_reason,
         "trusted_terminal": {
             "status": result.trusted_terminal_status,
             "reviewed_sha": result.trusted_terminal_sha,
@@ -459,10 +603,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.json or args.dry_run:
         print(json.dumps(output, indent=2, sort_keys=True))
     elif result.decision:
+        action_text = f"add {result.decision.add_label}; " if result.decision.add_label else ""
         print(
-            f"applied: add {result.decision.add_label}; remove "
-            f"{', '.join(result.decision.remove_labels)} on {repo}#{issue_number} "
-            f"({result.reason})"
+            f"applied: {action_text}remove {', '.join(result.decision.remove_labels)} "
+            f"on {repo}#{issue_number} ({result.reason})"
         )
     else:
         print(f"skip: {result.reason}")

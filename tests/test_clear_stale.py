@@ -257,6 +257,7 @@ class ClearStaleTests(unittest.TestCase):
                 mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
                 mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["codex-audit-done"]), \
                 mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=()), \
                 mock.patch.object(clear_stale, "apply_label_decision", side_effect=fake_apply), \
                 mock.patch.object(clear_stale, "dispatch_repository_event", side_effect=fake_dispatch):
             out = io.StringIO()
@@ -294,6 +295,7 @@ class ClearStaleTests(unittest.TestCase):
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr_override), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=labels), \
                         mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=()), \
                         mock.patch.object(clear_stale, "apply_label_decision", side_effect=fake_apply), \
                         mock.patch.object(clear_stale, "dispatch_repository_event", side_effect=fake_dispatch):
                     out = io.StringIO()
@@ -333,6 +335,7 @@ class ClearStaleTests(unittest.TestCase):
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=current_labels), \
                         mock.patch.object(clear_stale, "fetch_issue_comments", return_value=comments), \
+                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=()), \
                         mock.patch.object(clear_stale, "apply_label_decision", side_effect=fake_apply), \
                         mock.patch.object(clear_stale, "dispatch_repository_event", side_effect=fake_dispatch):
                     out = io.StringIO()
@@ -454,6 +457,92 @@ class ClearStaleTests(unittest.TestCase):
             text = (root / rel_path).read_text(encoding="utf-8")
             self.assertIn("cancel-in-progress: false", text, rel_path)
             self.assertNotIn("cancel-in-progress: true", text, rel_path)
+
+    def test_author_exclusion_clears_terminal_labels_for_trailers_branches_and_authors(self) -> None:
+        cfg = {
+            "enabled": True,
+            "labels": {"builder:devin": "devin", "builder:codex": "codex"},
+            "authors": {"devin-ai-integration[bot]": "devin"},
+            "branch_prefixes": {"devin/": "devin", "codex/": "codex"},
+            "trailers": {"devin": "devin", "codex": "codex", "claude": "claude"},
+        }
+        comments = [_comment("devin-ai-integration[bot]", _devin_body("devin-audit-done", CURRENT_SHA))]
+        for name, kw in (
+            ("trailer_standard", {"commit_messages": ("Fix\n\nCODE_MOWER_BUILDER:devin",)}),
+            ("trailer_separated", {"commit_messages": ("Fix\n\nCODE_MOWER_BUILDER:devin\n\nCo-Authored-By: Devin <d@example.invalid>",)}),
+            ("branch_prefix", {"pr_branch": "devin/fix-1228"}),
+            ("builder_label", {"labels": ["devin-audit-done", "builder:devin"]}),
+            ("bot_author", {"pr_author": "devin-ai-integration[bot]"}),
+            ("conflicting_trailers", {"commit_messages": ("C1\n\nCODE_MOWER_BUILDER:codex", "C2\n\nCODE_MOWER_BUILDER:claude")}),
+            ("invalid_trailer", {"commit_messages": ("Bad\n\nCODE_MOWER_BUILDER:mystery-bot",)}),
+        ):
+            with self.subTest(case=name):
+                res = resolve_stale_clear_decision(
+                    issue_number=123, current_head_sha=CURRENT_SHA,
+                    labels=kw.get("labels", ["devin-audit-done"]), comments=comments, config=self.config,
+                    pr_author=kw.get("pr_author", ""), pr_branch=kw.get("pr_branch", ""),
+                    commit_messages=kw.get("commit_messages", ()), author_exclusion_config=cfg,
+                )
+                self.assertTrue(res.author_excluded and res.author_exclusion_reason)
+                self.assertIn("author-excluded", res.reason)
+                self.assertFalse(res.requeue_added)
+                assert res.decision is not None
+                self.assertEqual(res.decision.add_label, "")
+                self.assertEqual(res.decision.remove_labels, ("devin-audit-done", "devin-audit-blocked", "needs-devin-audit"))
+
+        # Cross-vendor builder does NOT exclude devin lane.
+        preserved = resolve_stale_clear_decision(
+            issue_number=123, current_head_sha=CURRENT_SHA, labels=["devin-audit-done"], comments=comments,
+            config=self.config, pr_branch="codex/feature", commit_messages=("Fix\n\nCODE_MOWER_BUILDER:codex",),
+            author_exclusion_config=cfg,
+        )
+        self.assertIsNone(preserved.decision)
+        self.assertFalse(preserved.author_excluded)
+        self.assertIn("terminal label is current", preserved.reason)
+
+    def test_main_enforces_author_exclusion_on_push_and_deletes_without_dispatch(self) -> None:
+        import io
+        import json
+        import os
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from code_mower import clear_stale
+
+        requests: list[tuple[str, str]] = []
+        pr = {
+            "state": "open", "user": {"login": "human-dev"},
+            "head": {"sha": CURRENT_SHA, "ref": "feat/push", "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "main", "repo": {"default_branch": "main"}},
+        }
+        comments = [{"id": 99, "created_at": "2026-12-06T00:00:00Z", "user": {"login": "codex-audit-bot"},
+                     "body": f"Head SHA: `{CURRENT_SHA}`\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"}]
+        env = {"GITHUB_TOKEN": "tok", "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps(
+            {"enabled": True, "branch_prefixes": {"codex/": "codex"}, "trailers": {"codex": "codex"}}
+        )}
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["codex-audit-done"]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=comments), \
+                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:codex",)), \
+                mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=lambda m, p, **_: requests.append((m, p))), \
+                mock.patch.object(clear_stale, "dispatch_repository_event") as dispatch_mock:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = clear_stale.main([
+                    "--lane", "codex", "--repo", "owner/repo", "--pr", "42", "--head-sha", CURRENT_SHA,
+                    "--repository-dispatch-event", "code-mower-local-review", "--json",
+                ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["author_excluded"])
+        self.assertIn("codex lane excluded", payload["author_exclusion_reason"])
+        self.assertFalse(payload["dispatch_requested"])
+        dispatch_mock.assert_not_called()
+        self.assertEqual(requests, [
+            ("DELETE", "/repos/owner/repo/issues/42/labels/codex-audit-done"),
+            ("DELETE", "/repos/owner/repo/issues/42/labels/codex-audit-blocked"),
+            ("DELETE", "/repos/owner/repo/issues/42/labels/needs-codex-audit"),
+        ])
 
 
 if __name__ == "__main__":

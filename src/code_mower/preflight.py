@@ -523,6 +523,9 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path) -> st
         f"You are running a local {lane} pre-flight adversarial audit ({PREFLIGHT_BANNER}).\n"
         f"Review git diff {diff.base_ref} ({diff.base_sha[:12]}...{diff.head_sha[:12]}). "
         "You may inspect repository files read-only for surrounding context; do not edit files or run mutating commands.\n"
+        "Inspect the entire diff thoroughly and report ALL distinct blocking and actionable findings in a single pass "
+        f"(ranked by severity P0 -> P1 -> P2 -> P3, up to {audit_publication.MAX_FINDINGS} findings) — "
+        "do not stop after reporting the first issue or omit additional concrete bugs across other files or hunks.\n"
         "Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', "
         "concise summary, and findings[] (severity P0|P1|P2|P3, concise plain-English title, repo-relative file, integer line, detail).\n"
     )
