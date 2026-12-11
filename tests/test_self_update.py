@@ -6,6 +6,7 @@ import io
 import json
 import ssl
 import subprocess
+import sys
 import unittest
 import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
@@ -65,7 +66,7 @@ class SelfUpdateTests(unittest.TestCase):
 
         def fake_opener(req, *, timeout, context):
             captured.update({"url": req.full_url, "timeout": timeout, "context": context})
-            return _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.8.0": [{}], "1.9.0": [{}]}})
+            return _fake_resp({"info": {"version": "1.9.0"}, "releases": {"bad-key": [{}], "1.8.0": [{}], "1.9.0": [{}]}})
 
         uv_info = self_update.InstallInfo("uv", "/opt/tools/uv/tools/code-mower/bin/python", "detected uv tool environment")
         with TemporaryDirectory() as tmp:
@@ -78,7 +79,11 @@ class SelfUpdateTests(unittest.TestCase):
         text = self_update.render_update_summary(rep)
         for expected in ("AGENT_UPDATE_SUMMARY", "1.8.0 -> 1.9.0", "installer: uv", "code-mower upgrade", ".code-mower/AGENT_RULES.md"):
             self.assertIn(expected, text)
-        self.assertEqual(self_update.run_self_update(check=True, current_version="1.9.0", install_info=uv_info, opener=fake_opener)["status"], "up_to_date")
+        ahead = self_update.run_self_update(check=True, current_version="2.0.0", install_info=uv_info, opener=fake_opener)
+        self.assertEqual((ahead["status"], ahead["target_version"], ahead["new_version"]), ("up_to_date", "1.9.0", "2.0.0"))
+        self.assertIn("2.0.0 -> 2.0.0", self_update.render_update_summary(ahead))
+        norm = self_update.run_self_update(check=True, version="1.8", current_version="1.8.0", install_info=uv_info, opener=fake_opener)
+        self.assertEqual((norm["status"], norm["target_version"], norm["new_version"]), ("up_to_date", "1.8.0", "1.8.0"))
         editable = self_update.InstallInfo("editable", "/opt/src/.venv/bin/python", "editable source install", editable=True)
         self.assertEqual(self_update.run_self_update(check=True, current_version="1.8.0", install_info=editable, opener=fake_opener)["status"], "unmanaged")
         with self.assertRaises(self_update.SelfUpdateError):
@@ -91,11 +96,13 @@ class SelfUpdateTests(unittest.TestCase):
     def test_unversioned_and_pinned_updates_replace_pinned_tools(self) -> None:
         def latest_opener(*_a, **_kw):
             return _fake_resp({"info": {"version": "1.9.0"}})
+
+        py_mm = f"{sys.version_info.major}.{sys.version_info.minor}"
         cases = [
-            ("uv", "/opt/uv/tools/code-mower/bin/python", None, ["uv", "tool", "install", "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"]),
-            ("uv", "/opt/uv/tools/code-mower/bin/python", "1.9.0", ["uv", "tool", "install", "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"]),
-            ("pipx", "/opt/pipx/venvs/code-mower/bin/python", None, ["pipx", "install", "--force", "code-mower==1.9.0"]),
-            ("pipx", "/opt/pipx/venvs/code-mower/bin/python", "1.9.0", ["pipx", "install", "--force", "code-mower==1.9.0"]),
+            ("uv", "/opt/uv/tools/code-mower/bin/python", None, ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"]),
+            ("uv", "/opt/uv/tools/code-mower/bin/python", "1.9.0", ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"]),
+            ("pipx", "/opt/pipx/venvs/code-mower/bin/python", None, ["pipx", "install", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"]),
+            ("pipx", "/opt/pipx/venvs/code-mower/bin/python", "1.9.0", ["pipx", "install", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"]),
             ("pip", "/opt/venv/bin/python", None, ["/opt/venv/bin/python", "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"]),
             ("pip", "/opt/venv/bin/python", "1.9.0", ["/opt/venv/bin/python", "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"]),
         ]
@@ -112,6 +119,15 @@ class SelfUpdateTests(unittest.TestCase):
             )
             self.assertEqual(calls[0], (expected_argv, False))
             self.assertEqual((rep["ok"], rep["status"], rep["new_version"], rep["verified"]), (True, "updated", "1.9.0", True))
+
+        with TemporaryDirectory() as tmp:
+            base_py, venv_py = Path(tmp) / "base/bin/python3.12", Path(tmp) / "pipx/venvs/code-mower/bin/python"
+            base_py.parent.mkdir(parents=True)
+            base_py.write_text("", encoding="utf-8")
+            venv_py.parent.mkdir(parents=True)
+            venv_py.symlink_to(base_py)
+            cmd = self_update.build_update_command(self_update.InstallInfo("pipx", str(venv_py), "pipx"), "1.9.0", which=lambda name: f"/usr/bin/{name}")
+            self.assertEqual(cmd, ["pipx", "install", "--force", "--python", str(base_py.resolve()), "code-mower==1.9.0"])
 
         no_run = mock.Mock(side_effect=AssertionError("must not invoke installer when already up to date"))
         short = self_update.run_self_update(

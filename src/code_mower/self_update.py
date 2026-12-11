@@ -114,6 +114,19 @@ def manual_update_guidance(info: InstallInfo) -> str:
     return "Unmanaged installation: upgrade using the package manager or checkout that installed `code-mower`."
 
 
+def _tool_python(info: InstallInfo, *, which: Callable[[str], str | None]) -> str:
+    exe_path = Path(info.executable)
+    try:
+        resolved = exe_path.resolve(strict=True)
+        venv_root = exe_path.parent.parent.resolve(strict=True)
+    except OSError:
+        resolved = venv_root = None
+    if resolved is not None and venv_root is not None and not resolved.is_relative_to(venv_root) and resolved.is_file():
+        return str(resolved)
+    ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return ver if info.method == "uv" else (which(f"python{ver}") or f"python{ver}")
+
+
 def build_update_command(
     info: InstallInfo, version: str, *, which: Callable[[str], str | None] | None = None
 ) -> list[str]:
@@ -123,11 +136,11 @@ def build_update_command(
     if info.method == "uv":
         if not resolve("uv"):
             raise SelfUpdateError("`uv` executable not found on PATH")
-        return ["uv", "tool", "install", "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
+        return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
     if info.method == "pipx":
         if not resolve("pipx"):
             raise SelfUpdateError("`pipx` executable not found on PATH")
-        return ["pipx", "install", "--force", spec]
+        return ["pipx", "install", "--force", "--python", _tool_python(info, which=resolve), spec]
     if info.method == "pip":
         return [info.executable, "-m", "pip", "install", "--upgrade", spec]
     raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
@@ -149,7 +162,16 @@ def fetch_pypi_version(
         raise SelfUpdateError("unexpected PyPI response payload")
     if validated is not None:
         releases = payload.get("releases")
-        if isinstance(releases, dict) and releases and validated not in releases:
+        if isinstance(releases, dict) and releases:
+            req_v = Version(validated)
+            for rel_key in releases:
+                if not isinstance(rel_key, str):
+                    continue
+                try:
+                    if Version(rel_key) == req_v:
+                        return validate_version(rel_key)
+                except (InvalidVersion, ValueError):
+                    continue
             raise SelfUpdateError(f"version {validated} not found on PyPI")
         return validated
     latest = payload.get("info", {}).get("version") if isinstance(payload.get("info"), dict) else None
@@ -227,7 +249,8 @@ def run_self_update(
         cur_v, tgt_v = Version(current_version), Version(target)
         avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
         status = "unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if avail else "up_to_date")
-        return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=target, check_only=True, update_available=avail, cwd=cwd)
+        new_ver = target if avail else current_version
+        return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=new_ver, check_only=True, update_available=avail, cwd=cwd)
 
     if info.method in {"editable", "unmanaged"}:
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
