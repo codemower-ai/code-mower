@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import urllib.parse
 from typing import Any, Mapping
 
@@ -9,6 +10,7 @@ from .common import DoctorCheck, STATUS_FAIL, STATUS_PASS, STATUS_WARN
 from .github_api import _github_api_json, _github_api_patch_json
 
 GITHUB_ACTIONS_APP_ID = 15368
+ANY_SOURCE_PATCH_APP_ID = -1
 
 
 def build_required_status_checks_patch(
@@ -17,16 +19,19 @@ def build_required_status_checks_patch(
     required_status_context: str,
     target_app_id: int | None = None,
 ) -> dict[str, Any]:
+    effective_target = ANY_SOURCE_PATCH_APP_ID if target_app_id is None else target_app_id
     patched: list[dict[str, Any]] = []
     seen: set[str] = set()
     for check in required_checks.get("checks") or []:
         if isinstance(check, Mapping) and (ctx := str(check.get("context") or "")) and ctx not in seen:
             seen.add(ctx)
-            patched.append({"context": ctx, "app_id": target_app_id if ctx == required_status_context else check.get("app_id")})
+            raw_app_id = check.get("app_id")
+            preserved_app_id = ANY_SOURCE_PATCH_APP_ID if raw_app_id is None else raw_app_id
+            patched.append({"context": ctx, "app_id": effective_target if ctx == required_status_context else preserved_app_id})
     for item in required_checks.get("contexts") or []:
         if (ctx := str(item)) and ctx not in seen:
             seen.add(ctx)
-            patched.append({"context": ctx, "app_id": target_app_id if ctx == required_status_context else None})
+            patched.append({"context": ctx, "app_id": effective_target if ctx == required_status_context else ANY_SOURCE_PATCH_APP_ID})
     return {"strict": bool(required_checks.get("strict", False)), "checks": patched}
 
 
@@ -103,20 +108,39 @@ def check_branch_protection(
             patch_payload = build_required_status_checks_patch(required_checks, required_status_context=required_status_context, target_app_id=gate_app_id)
             base_detail = {"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "required_status_context": required_status_context}
             if dry_run:
+                payload_preview = json.dumps(patch_payload, sort_keys=True)
                 return DoctorCheck(
                     name="github.branch_protection",
                     status=STATUS_FAIL if (github_app_deadlock or not adoption) else STATUS_WARN,
-                    message=f"dry-run: would rebind {required_status_context} on {slug}@{default_branch} to {target_label}",
+                    message=f"dry-run: would PATCH {patch_endpoint} to rebind {required_status_context} to {target_label}: {payload_preview}",
                     detail={**base_detail, "dry_run": True, "planned_patch": patch_payload, "github_app_deadlock": github_app_deadlock},
-                    remediation=f"Rerun with `--fix-branch-protection` without `--dry-run` to PATCH `{patch_endpoint}`.",
+                    remediation=f"Rerun with `--fix-branch-protection` without `--dry-run` to apply PATCH `{patch_endpoint}`.",
                 )
             patched, patch_detail = _github_api_patch_json(gh_path, patch_endpoint, payload=patch_payload, http_timeout=http_timeout)
             if patched is not None:
+                result_checks = patched.get("checks")
+                if not isinstance(result_checks, list):
+                    refreshed, _ = _github_api_json(gh_path, patch_endpoint, http_timeout=http_timeout)
+                    result_checks = refreshed.get("checks") if isinstance(refreshed, Mapping) else None
+                verified_bindings = [
+                    {"context": str(c["context"]), "app_id": c.get("app_id")}
+                    for c in (result_checks if isinstance(result_checks, list) else ())
+                    if isinstance(c, Mapping) and c.get("context")
+                ]
+                matching = [b for b in verified_bindings if b["context"] == required_status_context]
+                if matching and all(b["app_id"] == gate_app_id for b in matching):
+                    return DoctorCheck(
+                        name="github.branch_protection",
+                        status=STATUS_PASS,
+                        message=f"{slug}@{default_branch} updated {required_status_context} binding to {target_label}",
+                        detail={**base_detail, "fixed": True, "strict": patch_payload["strict"], "required_status_contexts": [str(b["context"]) for b in verified_bindings], "required_status_check_count": len(verified_bindings), "required_status_check_bindings": verified_bindings},
+                    )
                 return DoctorCheck(
                     name="github.branch_protection",
-                    status=STATUS_PASS,
-                    message=f"{slug}@{default_branch} updated {required_status_context} binding to {target_label}",
-                    detail={**base_detail, "fixed": True, "strict": patch_payload["strict"], "required_status_contexts": [str(c["context"]) for c in patch_payload["checks"]], "required_status_check_count": len(patch_payload["checks"]), "required_status_check_bindings": patch_payload["checks"]},
+                    status=STATUS_FAIL,
+                    message=f"PATCH succeeded for {slug}@{default_branch} but {required_status_context} binding did not verify as {target_label}",
+                    detail={**base_detail, "fix_attempted": True, "verified": False, "required_status_check_bindings": verified_bindings, "planned_patch": patch_payload},
+                    remediation=f"Inspect `{patch_endpoint}` and verify `{required_status_context}` has `app_id: {json.dumps(gate_app_id)}`.",
                 )
             return DoctorCheck(
                 name="github.branch_protection",

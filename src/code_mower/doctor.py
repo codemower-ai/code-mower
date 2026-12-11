@@ -428,7 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--fix-branch-protection",
         action="store_true",
-        help="patch code-mower/gate branch protection app_id to null (or --gate-app-id), preserving other contexts and strict",
+        help="patch code-mower/gate branch protection to Any source (app_id: -1) or --gate-app-id, preserving other contexts and strict",
     )
     parser.add_argument(
         "--dry-run",

@@ -299,6 +299,7 @@ def check_github_setup(
                 adoption=adoption,
                 adoption_posture=adoption_posture,
                 github_app_secrets_present=bool(app_secrets.get("configured")),
+                repo_root=target_repo_root,
             )
         )
         if has_merge_authority:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 from .common import (
@@ -32,6 +34,32 @@ def probe_github_app_secrets(*, gh_path: str, slug: str, http_timeout: int) -> d
     key_payload, _ = _github_api_json(gh_path, f"repos/{slug}/actions/secrets/{GITHUB_APP_PRIVATE_KEY_SECRET}", http_timeout=http_timeout)
     has_key = key_payload is not None
     return {"app_id_present": True, "private_key_present": has_key, "configured": has_key}
+
+
+def workflows_requiring_dispatch_token(repo_root: Path | None, *, secret_name: str = DEFAULT_HUMAN_TOKEN_SECRET) -> tuple[str, ...]:
+    """Return local workflow paths that require ``secrets.<secret_name>`` without a GitHub App fallback."""
+
+    if repo_root is None:
+        return ()
+    workflows_dir = repo_root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return ()
+    secret_re = re.compile(rf"\bsecrets(?:\.{re.escape(secret_name)}\b|\[['\"]{re.escape(secret_name)}['\"]\])")
+    requiring: list[str] = []
+    for path in sorted(workflows_dir.iterdir()):
+        if path.suffix not in {".yml", ".yaml"} or not path.is_file():
+            continue
+        try:
+            active_lines = [line for line in path.read_text(encoding="utf-8", errors="ignore").splitlines() if not line.lstrip().startswith("#")]
+        except OSError:
+            continue
+        body = "\n".join(active_lines)
+        if not secret_re.search(body):
+            continue
+        has_app_fallback = GITHUB_APP_ID_SECRET in body and GITHUB_APP_PRIVATE_KEY_SECRET in body
+        if not has_app_fallback:
+            requiring.append(f".github/workflows/{path.name}")
+    return tuple(requiring)
 
 
 def _owner_surface_value(
@@ -145,6 +173,7 @@ def check_human_automation_token(
     adoption: bool = False,
     adoption_posture: str = "reviewer-gate",
     github_app_secrets_present: bool = False,
+    repo_root: Path | None = None,
     now: datetime | None = None,
 ) -> DoctorCheck:
     token = human_automation_token_config(config)
@@ -165,7 +194,8 @@ def check_human_automation_token(
             detail=detail,
         )
 
-    if github_app_secrets_present:
+    dispatch_workflows = workflows_requiring_dispatch_token(repo_root, secret_name=secret_name) if github_app_secrets_present else ()
+    if github_app_secrets_present and not dispatch_workflows:
         return DoctorCheck(
             name="github.human_automation_token",
             status=STATUS_PASS,
@@ -180,6 +210,8 @@ def check_human_automation_token(
                 "owner_action": False,
             },
         )
+    if github_app_secrets_present and dispatch_workflows:
+        detail = {**detail, "github_app_secrets_present": True, "dispatch_token_workflows": list(dispatch_workflows)}
 
     secret_payload, secret_detail = _github_api_json(
         gh_path,
@@ -189,6 +221,7 @@ def check_human_automation_token(
     if secret_payload is None:
         status = STATUS_WARN if adoption else _blocking_status_for_posture(adoption_posture)
         owner_action = status == STATUS_WARN
+        workflow_note = f" (required by {', '.join(dispatch_workflows)}; GitHub App secrets cover gate/audit workflows)" if dispatch_workflows else ""
         return DoctorCheck(
             name="github.human_automation_token",
             status=status,
@@ -199,6 +232,7 @@ def check_human_automation_token(
                     if status == STATUS_WARN
                     else ""
                 )
+                + workflow_note
             ),
             detail={
                 **detail,
@@ -211,6 +245,7 @@ def check_human_automation_token(
                 f"`gh secret set {secret_name}`. Grant repository Contents read, "
                 "Issues read/write, and Pull requests read/write before relying "
                 "on unattended dispatch, labels, or fix-round mentions."
+                + (f" Workflows requiring {secret_name}: {', '.join(dispatch_workflows)}." if dispatch_workflows else "")
             ),
         )
 
@@ -415,4 +450,5 @@ __all__ = (
     "human_automation_token_config",
     "human_automation_token_required",
     "probe_github_app_secrets",
+    "workflows_requiring_dispatch_token",
 )
