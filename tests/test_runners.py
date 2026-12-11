@@ -1,0 +1,94 @@
+"""Focused offline unit tests for `code-mower runners` (#1223)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import plistlib
+import stat
+import subprocess
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from code_mower import cli, runners
+
+
+def _make_venv(root: Path) -> Path:
+    venv = root / ".local/share/code-mower/audit-runner-venv"
+    (venv / "bin").mkdir(parents=True)
+    for name in ("python", "pip"):
+        (venv / "bin" / name).write_text("", encoding="utf-8")
+    return venv
+
+
+class RunnersTests(unittest.TestCase):
+    def test_validators_and_ssh_shell_false(self) -> None:
+        self.assertEqual((runners.validate_host("audit-mac.local"), runners.validate_host("ops@runner-01.example"), runners.validate_repo("owner/repo-1"), runners.validate_runner_name("mac-audit-01"), runners.validate_labels("self-hosted, macOS, self-hosted"), runners.validate_target("latest"), runners.validate_target("1.9.0")), ("audit-mac.local", "ops@runner-01.example", "owner/repo-1", "mac-audit-01", ["self-hosted", "macOS"], None, "1.9.0"))
+        for fn, bads in ((runners.validate_host, ("-oProxyCommand=id", "host;rm", "a b", "bad..host", "u@a@b", "", "host\nid")), (runners.validate_repo, ("owner", "owner/..", "../repo", "owner/repo/extra", "owner/repo;id")), (runners.validate_runner_name, ("-bad", "../escape", "has space", "a;b", "")), (runners.validate_labels, ("self-hosted,bad;label", "")), (runners.validate_target, ("--index-url=https://evil.example",))):
+            for bad in bads:
+                self.assertRaises(runners.RunnerError, fn, bad)
+        seen: list[tuple[list[str], bool]] = []
+        fake_ssh = lambda argv, shell=True, **_kw: (seen.append((list(argv), shell)), subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "action": "status", "runner_count": 1}), ""))[1]  # noqa: E731
+        rep, up = runners.run_runners_status(host="ops@mac-mini.local", runners_dir="~/runners", run=fake_ssh), runners.upgrade_runner_venv(host="ops@mac-mini.local", target="1.9.0", dry_run=True, run=fake_ssh)
+        self.assertEqual((rep["host"], up["host"], seen[0][1], seen[0][0][:7]), ("ops@mac-mini.local", "ops@mac-mini.local", False, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "ops@mac-mini.local"]))
+        self.assertTrue("code-mower runners status --json" in seen[0][0][7] and "code-mower runners upgrade --target 1.9.0 --json --dry-run" in seen[1][0][7])
+
+    def test_status_discovers_launchd_systemd_dirs_drift_and_redacts_secrets(self) -> None:
+        with TemporaryDirectory() as tmp:
+            home, venv = Path(tmp), _make_venv(Path(tmp))
+            r1, r2 = home / "code-mower-audit-runners/repo-alpha", home / "code-mower-audit-runners/repo-beta"
+            for d in (r1, r2, home / "Library/LaunchAgents", home / ".config/systemd/user"):
+                d.mkdir(parents=True)
+            (r1 / ".runner").write_text(json.dumps({"agentName": "alpha-runner", "gitHubUrl": "https://github.com/owner/repo-alpha"}), encoding="utf-8-sig")
+            (r2 / ".runner").write_text(json.dumps({"agentName": "beta-runner", "gitHubUrl": "https://github.com/owner/repo-beta"}), encoding="utf-8")
+            (r1 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODEX_AUDIT_VENV_PATH={venv}\nRUNNER_LABELS=self-hosted,macOS,code-mower-audit\nEXTRA_KEY=fixture-secret-val\n", encoding="utf-8")
+            (home / "Library/LaunchAgents/actions.runner.owner-alpha.plist").write_bytes(plistlib.dumps({"Label": "actions.runner.owner-alpha", "WorkingDirectory": str(r1), "SessionCreate": True}))
+            (home / ".config/systemd/user/actions.runner.owner-beta.service").write_text(f"[Service]\nWorkingDirectory={r2}\n", encoding="utf-8")
+            calls: list[tuple[list[str], bool]] = []
+            rep = runners.run_runners_status(home=home, current_version="1.8.0", env={"HOME": str(home)}, run=lambda argv, shell=True, **_kw: (calls.append((list(argv), shell)), subprocess.CompletedProcess(argv, 0, "code-mower 1.7.0\n", ""))[1])
+            by_name = {r["name"]: r for r in rep["runners"]}
+            self.assertEqual((rep["ok"], rep["healthy"], rep["version_drift"], rep["venv_version"], rep["runner_count"], len(rep["session_create_plists"]), calls[0][1]), (True, False, True, "1.7.0", 2, 1, False))
+            self.assertEqual((by_name["alpha-runner"]["service_type"], by_name["alpha-runner"]["session_create"], by_name["alpha-runner"]["repo"], by_name["beta-runner"]["service_type"]), ("launchd", True, "owner/repo-alpha", "systemd"))
+            self.assertNotIn("fixture-secret-val", json.dumps(rep) + runners.render_runners_text(rep))
+            self.assertIn("SessionCreate=true", runners.render_runners_text(rep))
+
+    def test_upgrade_and_add_flows_token_isolation_and_cli_dispatch(self) -> None:
+        with TemporaryDirectory() as tmp:
+            home, venv = Path(tmp), _make_venv(Path(tmp))
+            r1 = home / "code-mower-audit-runners/r1"
+            r1.mkdir(parents=True)
+            (r1 / ".runner").write_text(json.dumps({"agentName": "r1"}), encoding="utf-8")
+            dry_calls, step, exec_calls = [], {"upgraded": False}, []
+            dry = runners.upgrade_runner_venv(venv_path=venv, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: (dry_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))[1])
+            self.assertEqual((dry["ok"], dry["status"], dry["before_version"], dry["affected_runners"], dry["command"], len(dry_calls)), (True, "dry_run", "1.8.0", ["r1"], [str(venv / "bin/pip"), "install", "--upgrade", "code-mower==1.9.0"], 1))
+            up = runners.upgrade_runner_venv(venv_path=venv, target="1.9.0", home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, **_kw: (exec_calls.append((list(argv), shell)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if step["upgraded"] else "code-mower 1.8.0\n", "") if "--version" in argv else (step.update(upgraded=True) or subprocess.CompletedProcess(argv, 0, "ok\n", "")))[1])
+            self.assertEqual((up["ok"], up["status"], up["before_version"], up["after_version"], all(s is False for _, s in exec_calls)), (True, "updated", "1.8.0", "1.9.0", True))
+            self.assertIn("1.8.0 -> 1.9.0", runners.render_runners_text(up))
+            self.assertEqual(runners.upgrade_runner_venv(venv_path=venv, target="1.9.0", home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n" if "--version" in argv else "ok\n", ""))["status"], "verification_failed")
+            (home / "venv-link").symlink_to(venv)
+            self.assertRaises(runners.RunnerError, runners.upgrade_runner_venv, venv_path=home / "venv-link", home=home)
+            no_run = mock.Mock(side_effect=AssertionError("must not call subprocess"))
+            self.assertEqual(runners.run_runners_add(repo="owner/demo", name="mac-demo", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)["status"], "dry_run")
+            existing = home / "code-mower-audit-runners/mac-demo"
+            existing.mkdir(parents=True)
+            (existing / "config.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            self.assertRaises(runners.RunnerError, runners.run_runners_add, repo="owner/demo", name="mac-demo", home=home, env={"HOME": str(home)}, run=no_run)
+            no_run.assert_not_called()
+            (home / "Library/LaunchAgents").mkdir(parents=True)
+            plist_path = home / "Library/LaunchAgents/actions.runner.owner-demo.plist"
+            plist_path.write_bytes(plistlib.dumps({"Label": "actions.runner.owner-demo", "WorkingDirectory": str(existing), "SessionCreate": True}))
+            minted, seen_calls = "reg-tok-98765", []
+            res = runners.run_runners_add(repo="owner/demo", name="mac-demo", replace=True, home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, env=None, **_kw: (seen_calls.append((list(argv), dict(env) if env else None, shell)), subprocess.CompletedProcess(argv, 0, json.dumps({"token": minted}) if argv[0] == "gh" else "ok\n", ""))[1])
+            self.assertEqual((res["ok"], res["status"], res["token_minted"], res["env_written"], res["config_executed"], res["session_create_stripped"]), (True, "configured", True, True, True, [str(plist_path)]))
+            self.assertEqual((seen_calls[0][0], seen_calls[1][2], (seen_calls[1][1] or {}).get("ACTIONS_RUNNER_INPUT_TOKEN")), (["gh", "api", "-X", "POST", "repos/owner/demo/actions/runners/registration-token"], False, minted))
+            self.assertNotIn(minted, " ".join(seen_calls[1][0]) + json.dumps(res) + runners.render_runners_text(res))
+            self.assertEqual((f"CODEX_AUDIT_VENV_PATH={venv}" in (existing / ".env").read_text(encoding="utf-8"), stat.S_IMODE(os.lstat(existing / ".env").st_mode), "SessionCreate" in plistlib.loads(plist_path.read_bytes())), (True, 0o600, False))
+        for argv, rc, key, exp in ((["runners", "status", "--host=-oProxyCommand=id", "--json"], 1, "ok", False), (["runners", "add", "--repo", "owner/demo", "--name", "demo-1", "--dry-run", "--json"], 0, "status", "dry_run")):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(cli.main(argv), rc)
+            self.assertEqual(json.loads(out.getvalue())[key], exp)

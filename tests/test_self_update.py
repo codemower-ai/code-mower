@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
 import ssl
 import subprocess
 import sys
@@ -33,6 +34,14 @@ def _fake_resp(payload: dict) -> mock.MagicMock:
 
 
 class SelfUpdateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp_home = TemporaryDirectory()
+        self.addCleanup(self._tmp_home.cleanup)
+        p = mock.patch.dict(os.environ, {"HOME": self._tmp_home.name}, clear=False)
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop("CODEX_AUDIT_VENV_PATH", None)
+
     def test_detect_installation_methods_and_markers(self) -> None:
         det = self_update.detect_installation
         self.assertEqual((det(executable="/opt/tools/uv/tools/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "uv\n"}), env={}).method, det(executable="/opt/local/pipx/venvs/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "pip\n"}), env={}).method, det(executable="/opt/work/.venv/bin/python", dist=_FakeDist({"INSTALLER": "pip\n"}), env={}).method), ("uv", "pipx", "pip"))
@@ -199,3 +208,38 @@ class SelfUpdateTests(unittest.TestCase):
         with mock.patch.object(self_update, "detect_installation", return_value=self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")), mock.patch.object(self_update.urllib.request, "urlopen", return_value=_fake_resp({"info": {"version": "9.9.0"}, "releases": {"9.9.0": _FILE}})), redirect_stdout(out):
             self.assertEqual(cli.main(["self-update", "--check", "--version", "9.9.0", "--json"]), 0)
         self.assertEqual(json.loads(out.getvalue())["status"], "update_available")
+
+    def test_self_update_auto_upgrades_runner_venv_and_honors_skip_flag(self) -> None:
+        pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli_venv, rv, alt_rv = root / "cli-venv", root / ".local/share/code-mower/audit-runner-venv", root / "custom-audit-venv"
+            for d in (cli_venv / "bin", rv / "bin", alt_rv / "bin"):
+                d.mkdir(parents=True)
+            for d in (rv, alt_rv):
+                for b in ("python", "pip"):
+                    (d / "bin" / b).write_text("", encoding="utf-8")
+            pip_info, state, calls = self_update.InstallInfo("pip", str(cli_venv / "bin/python"), "pip"), {"rv": False, "alt": False}, []
+
+            def fake_run(argv, **_kw):
+                calls.append(list(argv))
+                for key, path, old in (("rv", str(rv), "1.8.0"), ("alt", str(alt_rv), "1.7.0")):
+                    if path in argv[0]:
+                        if "--version" in argv:
+                            return subprocess.CompletedProcess(argv, 0, f"code-mower {'1.9.0' if state[key] else old}\n", "")
+                        state[key] = True
+                        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+                return subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", "")
+
+            rep = self_update.run_self_update(version="1.9.0", current_version="1.8.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root)
+            self.assertEqual((rep["ok"], rep["status"], rep["runner_venv"]["status"], rep["runner_venv"]["after_version"]), (True, "updated", "updated", "1.9.0"))
+            self.assertIn("runner_venv: 1.8.0 -> 1.9.0 (updated)", self_update.render_update_summary(rep))
+            self.assertTrue(any(c[0] == str(rv / "bin/pip") and "code-mower==1.9.0" in c for c in calls))
+            skip_calls: list[list[str]] = []
+            skipped = self_update.run_self_update(version="1.9.0", current_version="1.8.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: (skip_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", ""))[1], env={"HOME": str(root)}, home=root)
+            self.assertEqual((skipped["ok"], skipped["runner_venv"]["status"], any(str(rv) in c[0] for c in skip_calls)), (True, "skipped", False))
+            self.assertIn("runner_venv: skipped", self_update.render_update_summary(skipped))
+            env_ov = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root), "CODEX_AUDIT_VENV_PATH": str(alt_rv)})
+            self.assertEqual((env_ov["ok"], env_ov["status"], env_ov["runner_venv"]["venv_path"], env_ov["runner_venv"]["status"]), (True, "updated", str(alt_rv), "updated"))
+            rv_fail = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0 if "--version" in argv else 1, "code-mower 1.8.0\n" if "--version" in argv else "", "pip boom\n"), env={"HOME": str(root)}, home=root)
+            self.assertEqual((rv_fail["ok"], rv_fail["status"]), (False, "runner_venv_failed"))

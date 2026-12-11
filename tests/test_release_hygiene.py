@@ -561,6 +561,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "release",
                 "replay",
                 "reviewer-metrics",
+                "runners",
                 "saas-reviewer-labeler",
                 "self-update",
                 "session",

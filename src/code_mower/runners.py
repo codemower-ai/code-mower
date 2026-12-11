@@ -1,0 +1,346 @@
+"""Self-hosted runner inventory, shared venv upgrades, and onboarding (#1223)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import plistlib
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from . import __version__
+from .self_update import PACKAGE_NAME, VERSION_TOKEN_RE, _parse_version, validate_version
+
+SCHEMA_VERSION, DEFAULT_RUNNERS_DIR = "code_mower.runners.v1", "code-mower-audit-runners"
+DEFAULT_VENV_REL, DEFAULT_LABELS = Path(".local/share/code-mower/audit-runner-venv"), "self-hosted,macOS,ARM64,code-mower-audit"
+RUNNER_VENV_ENV_KEY, SSH_TIMEOUT, UPGRADE_TIMEOUT, VERIFY_TIMEOUT, GH_TIMEOUT = "CODEX_AUDIT_VENV_PATH", 30.0, 300.0, 15.0, 30.0
+_HOST_RE, _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
+_ENV_LABEL_KEYS, _REQUIRED_ENV_KEYS = ("CODE_MOWER_RUNNER_LABELS", "ACTIONS_RUNNER_LABELS", "RUNNER_LABELS"), ("USER", "LOGNAME", "SHELL", "LANG")
+RunFn = Callable[..., subprocess.CompletedProcess[str]]
+
+
+class RunnerError(RuntimeError):
+    """Raised when runner validation, discovery, upgrade, or onboarding fails."""
+
+
+def validate_host(raw: str) -> str:
+    if not isinstance(raw, str) or not raw or len(raw) > 253 or raw.startswith("-") or ".." in raw or raw.count("@") > 1 or any(c.isspace() or ord(c) < 32 for c in raw):
+        raise RunnerError(f"invalid SSH host: {raw!r}")
+    user, host = raw.split("@", 1) if "@" in raw else (None, raw)
+    if (user is not None and not _NAME_RE.fullmatch(user)) or not _HOST_RE.fullmatch(host):
+        raise RunnerError(f"invalid SSH host: {raw!r}")
+    return raw
+
+
+def validate_repo(raw: str) -> str:
+    if not isinstance(raw, str) or not _REPO_RE.fullmatch(raw) or ".." in raw or raw.split("/", 1)[1] in {".", ".."}:
+        raise RunnerError(f"invalid repository slug (expected owner/repo): {raw!r}")
+    return raw
+
+
+def validate_runner_name(raw: str) -> str:
+    if not isinstance(raw, str) or not _NAME_RE.fullmatch(raw) or ".." in raw:
+        raise RunnerError(f"invalid runner name: {raw!r}")
+    return raw
+
+
+def validate_labels(raw: str) -> list[str]:
+    seen = list(dict.fromkeys(p.strip() for p in (raw.split(",") if isinstance(raw, str) else []) if p.strip()))
+    if not seen or any(not _NAME_RE.fullmatch(x) or ".." in x for x in seen):
+        raise RunnerError(f"invalid runner labels: {raw!r}")
+    return seen
+
+
+def validate_target(raw: str | None) -> str | None:
+    if raw is None or (isinstance(raw, str) and raw.strip().lower() == "latest"):
+        return None
+    try:
+        return validate_version(raw)
+    except ValueError as exc:
+        raise RunnerError(str(exc)) from exc
+
+
+def _resolve_home(home: Path | None, env: Mapping[str, str] | None) -> Path | None:
+    if home is not None or env is not None:
+        return home if home is not None else (Path(v) if (v := str(env.get("HOME", "")).strip()) else None)
+    try:
+        return Path.home()
+    except (RuntimeError, OSError) as exc:
+        raise RunnerError(f"unable to resolve home directory: {exc}") from exc
+
+
+def _expand_path(raw: str | Path, *, home: Path | None = None) -> Path:
+    if not (text := str(raw).strip()) or any(c in text for c in ("\x00", "\r", "\n")):
+        raise RunnerError(f"invalid path: {raw!r}")
+    if text != "~" and not text.startswith("~/"):
+        return Path(text)
+    if (base := home if home is not None else _resolve_home(None, None)) is None:
+        raise RunnerError("unable to expand '~' without HOME")
+    return base if text == "~" else base / text[2:]
+
+
+def _lstat(path: Path, kind: str | None = None) -> os.stat_result | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RunnerError(f"cannot inspect path {path}: {exc}") from exc
+    if kind in {"reg", "dir"}:
+        check = stat.S_ISREG if kind == "reg" else stat.S_ISDIR
+        return st if (not stat.S_ISLNK(st.st_mode) and check(st.st_mode)) else None
+    return st
+
+
+def _load_plist(path: Path) -> tuple[os.stat_result, dict[str, Any]] | None:
+    if st := _lstat(path, "reg"):
+        with suppress(OSError, plistlib.InvalidFileException):
+            if isinstance(pl := plistlib.loads(path.read_bytes()), dict):
+                return st, pl
+    return None
+
+
+def _run_proc(argv: Sequence[str], *, run: RunFn, timeout: float, label: str, env: Mapping[str, str] | None = None, cwd: str | None = None, scrub: str | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        return run(list(argv), shell=False, capture_output=True, text=True, check=False, timeout=timeout, **({"env": env} if env is not None else {}), **({"cwd": cwd} if cwd is not None else {}))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RunnerError(f"{label} failed: {str(exc).replace(scrub, '[REDACTED]') if scrub else exc}") from exc
+
+
+def _validate_venv_dir(venv_path: Path) -> tuple[bool, Path | None, str | None]:
+    if not _lstat(venv_path, "dir") or not _lstat(bin_dir := venv_path / "bin", "dir"):
+        return False, None, f"runner venv missing or invalid (or symlink): {venv_path}"
+    venv_abs = Path(os.path.abspath(str(venv_path)))
+    for cand in (bin_dir / "python", bin_dir / "python3"):
+        with suppress(OSError):
+            if cand.is_file() and Path(os.path.abspath(str(cand))).is_relative_to(venv_abs):
+                return True, cand, None
+    return False, None, f"runner venv python binary not found under {bin_dir}"
+
+
+def resolve_runner_venv_path(*, venv_path: str | Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
+    env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
+    if (raw := venv_path if venv_path is not None else (str(env_map.get(RUNNER_VENV_ENV_KEY, "")).strip() or None)) is not None:
+        return _expand_path(raw, home=base_home)
+    if base_home is None:
+        raise RunnerError("unable to resolve default runner venv path without HOME")
+    return base_home / DEFAULT_VENV_REL
+
+
+def detect_local_runner_venv(*, env: Mapping[str, str] | None = None, home: Path | None = None, venv_path: str | Path | None = None) -> Path | None:
+    with suppress(RunnerError):
+        return cand if _validate_venv_dir(cand := resolve_runner_venv_path(venv_path=venv_path, env=env, home=home))[0] else None
+    return None
+
+
+def probe_venv_version(venv_path: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> str | None:
+    ok, py_bin, _ = _validate_venv_dir(venv_path)
+    if ok and py_bin is not None:
+        with suppress(OSError, subprocess.SubprocessError, ValueError):
+            proc = (subprocess.run if run is None else run)([str(py_bin), "-P", "-m", "code_mower.cli", "--version"], shell=False, capture_output=True, text=True, check=False, timeout=VERIFY_TIMEOUT, env={k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"})
+            return validate_version(m.group(1)) if proc.returncode == 0 and (m := VERSION_TOKEN_RE.search(proc.stdout or "")) else None
+    return None
+
+
+def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", service_name: str | None = None, session_create: bool = False) -> dict[str, Any]:
+    r_name = repo = venv_val = None
+    labels, present = [], set()
+    if _lstat(runner_dir / ".runner", "reg"):
+        with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            if isinstance(data := json.loads((runner_dir / ".runner").read_text(encoding="utf-8-sig")), dict):
+                r_name = data["agentName"].strip() if isinstance(data.get("agentName"), str) and data["agentName"].strip() else None
+                parts = [p for p in urlsplit(data["gitHubUrl"].strip()).path.split("/") if p] if isinstance(data.get("gitHubUrl"), str) and data["gitHubUrl"].strip() else []
+                repo = "/".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else None)
+    if _lstat(runner_dir / ".env", "reg"):
+        with suppress(OSError, UnicodeDecodeError):
+            for k, v in ((p.strip() for p in ln.split("=", 1)) for ln in (x.strip() for x in (runner_dir / ".env").read_text(encoding="utf-8").splitlines()) if ln and not ln.startswith("#") and "=" in ln):
+                if v := v.strip("\"'"):
+                    venv_val = v if k == RUNNER_VENV_ENV_KEY else venv_val
+                    labels = [p.strip() for p in v.split(",") if p.strip()] if (k in _ENV_LABEL_KEYS and not labels) else labels
+                    present.add(k) if k in _REQUIRED_ENV_KEYS else None
+    return {"name": r_name or runner_dir.name, "directory": str(runner_dir), "repo": repo, "labels": labels, "service_type": service_type, "service_name": service_name, "session_create": session_create, "venv_path": venv_val, "missing_required_env": [k for k in _REQUIRED_ENV_KEYS if k not in present]}
+
+
+def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, systemd_dir: Path | None = None) -> tuple[list[dict[str, Any]], list[str]]:
+    by_dir, sc_plists = {}, []
+    if (scan_dir := runners_dir if runners_dir is not None else (home / DEFAULT_RUNNERS_DIR if home else None)) is not None and scan_dir.is_dir():
+        for child in sorted(scan_dir.iterdir()):
+            if not (child.name.startswith(".") or child.name == "_cache") and _lstat(child, "dir") and any((child / f).is_file() for f in (".runner", ".env", "config.sh")):
+                by_dir[os.path.abspath(str(child))] = _inspect_runner_dir(child)
+
+    def _merge(wd: str, svc_type: str, svc_name: str, has_sc: bool = False) -> None:
+        key = os.path.abspath(wd)
+        if key in by_dir:
+            by_dir[key].update({"service_type": svc_type, "service_name": svc_name, "session_create": has_sc})
+        else:
+            entry = _inspect_runner_dir(Path(wd), service_type=svc_type, service_name=svc_name, session_create=has_sc)
+            by_dir[key] = {**entry, "name": entry["name"] if (Path(wd) / ".runner").is_file() else svc_name}
+
+    if home is not None:
+        for p in sorted((home / "Library/LaunchAgents").glob("actions.runner.*.plist")) if (home / "Library/LaunchAgents").is_dir() else ():
+            if loaded := _load_plist(p):
+                pl = loaded[1]
+                sc_plists.append(str(p)) if (has_sc := pl.get("SessionCreate") is True) else None
+                if wd := (pl["WorkingDirectory"] if isinstance(pl.get("WorkingDirectory"), str) and pl["WorkingDirectory"].strip() else (str(Path(pl["ProgramArguments"][0]).parent) if isinstance(pl.get("ProgramArguments"), list) and pl["ProgramArguments"] and isinstance(pl["ProgramArguments"][0], str) else "")):
+                    _merge(wd, "launchd", str(pl.get("Label") or p.stem), has_sc)
+        sd_dir = systemd_dir if systemd_dir is not None else (home / ".config/systemd/user")
+        for unit in sorted(sd_dir.glob("actions.runner.*.service")) if sd_dir.is_dir() else ():
+            if _lstat(unit, "reg"):
+                with suppress(OSError, UnicodeDecodeError):
+                    if wd := next((ln.split("=", 1)[1].strip() for ln in unit.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("WorkingDirectory=")), ""):
+                        _merge(wd, "systemd", unit.name)
+    return sorted(by_dir.values(), key=lambda r: (r["name"], r["directory"])), sc_plists
+
+
+def _run_ssh_json(host: str, remote_argv: Sequence[str], *, run: RunFn, extras: Mapping[str, str | Path | None] | None = None) -> dict[str, Any]:
+    validated, argv = validate_host(host), list(remote_argv)
+    for flag, val in ((f, str(v)) for f, v in (extras or {}).items() if v is not None):
+        if not val.strip() or any(c in val for c in ("\x00", "\r", "\n")):
+            raise RunnerError(f"invalid {flag}: {val!r}")
+        argv.extend([flag, val])
+    proc = _run_proc(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", validated, shlex.join(argv)], run=run, timeout=SSH_TIMEOUT, label=f"SSH command to {validated}")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise RunnerError(f"SSH command to {validated} failed: {detail[-1] if detail else f'exit code {proc.returncode}'}")
+    try:
+        if isinstance(payload := json.loads(proc.stdout or ""), dict):
+            return {**payload, "host": validated}
+    except json.JSONDecodeError as exc:
+        raise RunnerError(f"invalid JSON returned from SSH host {validated}") from exc
+    raise RunnerError(f"unexpected JSON payload from SSH host {validated}")
+
+
+def _atomic_write(path: Path, data: bytes, mode: int) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except OSError as exc:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise RunnerError(f"failed to write {path}: {exc}") from exc
+
+
+def run_runners_status(*, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, home: Path | None = None, systemd_dir: Path | None = None, current_version: str = __version__, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    runner = subprocess.run if run is None else run
+    if host is not None:
+        return _run_ssh_json(host, ["code-mower", "runners", "status", "--json"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path})
+    env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
+    runners, sc_plists = _discover_local_runners(home=base_home, runners_dir=_expand_path(runners_dir, home=base_home) if runners_dir is not None else None, systemd_dir=systemd_dir)
+    resolved_venv = _expand_path(ev[0], home=base_home) if (venv_path is None and not str(env_map.get(RUNNER_VENV_ENV_KEY, "")).strip() and (ev := [r["venv_path"] for r in runners if r.get("venv_path")])) else resolve_runner_venv_path(venv_path=venv_path, env=env_map, home=base_home)
+    venv_ok, _, venv_err = _validate_venv_dir(resolved_venv)
+    venv_version = probe_venv_version(resolved_venv, run=runner, env=env_map) if venv_ok else None
+    drift = bool(venv_version and _parse_version(venv_version) != _parse_version(current_version))
+    issues = [*([f"SessionCreate=true detected in {len(sc_plists)} LaunchAgent plist(s) (blocks macOS Keychain)"] if sc_plists else []), *([venv_err or f"shared runner venv missing: {resolved_venv}"] if not venv_ok else ([f"code-mower not installed in runner venv: {resolved_venv}"] if venv_version is None else ([f"runner venv version ({venv_version}) differs from CLI version ({current_version})"] if drift else [])))]
+    return {"schema_version": SCHEMA_VERSION, "action": "status", "ok": True, "healthy": not issues, "host": "local", "cli_version": current_version, "venv_path": str(resolved_venv), "venv_exists": venv_ok, "venv_version": venv_version, "version_drift": drift, "runner_count": len(runners), "runners": runners, "session_create_plists": sc_plists, "issues": issues}
+
+
+def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None = None, target: str | None = "latest", dry_run: bool = False, runners_dir: str | Path | None = None, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, include_runners: bool = True) -> dict[str, Any]:
+    validated_target, runner = validate_target(target), (subprocess.run if run is None else run)
+    if host is not None:
+        return _run_ssh_json(host, ["code-mower", "runners", "upgrade", "--target", validated_target or "latest", "--json", *(["--dry-run"] if dry_run else [])], run=runner, extras={"--venv-path": venv_path})
+    env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
+    resolved_venv = resolve_runner_venv_path(venv_path=venv_path, env=env_map, home=base_home)
+    venv_ok, py_bin, venv_err = _validate_venv_dir(resolved_venv)
+    if not venv_ok or py_bin is None:
+        raise RunnerError(venv_err or f"invalid runner venv: {resolved_venv}")
+    affected = [r["name"] for r in _discover_local_runners(home=base_home, runners_dir=_expand_path(runners_dir, home=base_home) if runners_dir is not None else None)[0]] if include_runners else []
+    before_version, spec = probe_venv_version(resolved_venv, run=runner, env=env_map), (f"{PACKAGE_NAME}=={validated_target}" if validated_target else PACKAGE_NAME)
+    pip_bin = resolved_venv / "bin/pip"
+    argv = [str(pip_bin), "install", "--upgrade", spec] if (_lstat(pip_bin, "reg") and Path(os.path.abspath(str(pip_bin))).is_relative_to(Path(os.path.abspath(str(resolved_venv))))) else [str(py_bin), "-m", "pip", "install", "--upgrade", spec]
+    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(resolved_venv), "target": validated_target or "latest", "dry_run": dry_run, "before_version": before_version, "after_version": None, "command": argv, "affected_runners": affected}
+    if dry_run or (validated_target and before_version and _parse_version(before_version) == _parse_version(validated_target)):
+        return {**base, "ok": True, "status": "dry_run" if dry_run else "up_to_date", **({} if dry_run else {"after_version": before_version, "command": None})}
+    proc = _run_proc(argv, run=runner, timeout=UPGRADE_TIMEOUT, label="runner venv upgrade", env={k: v for k, v in env_map.items() if k != "PYTHONPATH"})
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise RunnerError(f"runner venv upgrade failed: {detail[-1][:200] if detail else f'exit code {proc.returncode}'}")
+    after_version = probe_venv_version(resolved_venv, run=runner, env=env_map)
+    if after_version is None or (validated_target and _parse_version(after_version) != _parse_version(validated_target)):
+        return {**base, "ok": False, "status": "verification_failed", "after_version": after_version, "error": f"post-upgrade verification failed in {resolved_venv} (expected {validated_target or 'installed'}, got {after_version or 'none'})"}
+    return {**base, "ok": True, "status": "updated" if before_version != after_version else "up_to_date", "after_version": after_version}
+
+
+def run_runners_add(*, repo: str, name: str, labels: str = DEFAULT_LABELS, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, replace: bool = False, dry_run: bool = False, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    valid_repo, valid_name, valid_labels = validate_repo(repo), validate_runner_name(name), validate_labels(labels)
+    runner = subprocess.run if run is None else run
+    if host is not None:
+        return _run_ssh_json(host, ["code-mower", "runners", "add", "--repo", valid_repo, "--name", valid_name, "--labels", ",".join(valid_labels), "--json", *(["--replace"] if replace else []), *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path})
+    env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
+    root_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home else Path(DEFAULT_RUNNERS_DIR))
+    runner_dir, resolved_venv = root_dir / valid_name, resolve_runner_venv_path(venv_path=venv_path, env=env_map, home=base_home)
+    config_argv = ["./config.sh", "--unattended", "--url", f"https://github.com/{valid_repo}", "--name", valid_name, "--labels", ",".join(valid_labels), *(["--replace"] if replace else [])]
+    steps = [f"gh api -X POST repos/{valid_repo}/actions/runners/registration-token  # ACTIONS_RUNNER_INPUT_TOKEN env, never argv", f"cd {shlex.quote(str(runner_dir))} && {shlex.join(config_argv)}", f"set {RUNNER_VENV_ENV_KEY}={resolved_venv} in {runner_dir / '.env'} (mode 0600)", "remove SessionCreate=true from macOS LaunchAgent plist", f"gh variable set CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED --body true --repo {valid_repo}"]
+    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "runner_dir": str(runner_dir), "venv_path": str(resolved_venv), "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "config_executed": False, "session_create_stripped": [], "steps": steps}
+    if dry_run:
+        return {**base, "ok": True, "status": "dry_run"}
+    if _lstat(runner_dir) is not None and (not _lstat(runner_dir, "dir") or not replace):
+        raise RunnerError(f"runner directory already exists or is invalid: {runner_dir} (pass --replace to reconfigure)")
+    if (proc := _run_proc(["gh", "api", "-X", "POST", f"repos/{valid_repo}/actions/runners/registration-token"], run=runner, timeout=GH_TIMEOUT, label="gh api registration-token")).returncode != 0:
+        raise RunnerError(f"gh api failed to mint registration token for {valid_repo} (exit code {proc.returncode})")
+    try:
+        token = (json.loads(proc.stdout or "") or {}).get("token")
+    except (json.JSONDecodeError, AttributeError) as exc:
+        raise RunnerError("gh api returned invalid JSON for registration token") from exc
+    if not isinstance(token, str) or not (token := token.strip()) or any(c in token for c in ("\r", "\n")):
+        raise RunnerError("gh api response did not include a valid registration token")
+    try:
+        runner_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RunnerError(f"failed to create runner directory {runner_dir}: {exc}") from exc
+    if _lstat(env_path := runner_dir / ".env") is not None and not _lstat(env_path, "reg"):
+        raise RunnerError(f"refusing to write non-regular or symlink runner .env: {env_path}")
+    kept = [ln for ln in (env_path.read_text(encoding="utf-8").splitlines() if _lstat(env_path, "reg") else []) if not ln.strip().startswith(f"{RUNNER_VENV_ENV_KEY}=")]
+    _atomic_write(env_path, ("\n".join([*kept, f"{RUNNER_VENV_ENV_KEY}={resolved_venv}"]) + "\n").encode("utf-8"), 0o600)
+    config_executed, stripped = False, []
+    if _lstat(cfg := runner_dir / "config.sh", "reg"):
+        if (proc := _run_proc([str(cfg), *config_argv[1:]], run=runner, timeout=UPGRADE_TIMEOUT, label="config.sh", cwd=str(runner_dir), env={**env_map, "ACTIONS_RUNNER_INPUT_TOKEN": token}, scrub=token)).returncode != 0:
+            raise RunnerError(f"config.sh failed with exit code {proc.returncode}")
+        config_executed = True
+    for p in sorted((base_home / "Library/LaunchAgents").glob("actions.runner.*.plist")) if (base_home and (base_home / "Library/LaunchAgents").is_dir()) else ():
+        if (loaded := _load_plist(p)) and loaded[1].get("SessionCreate") is True and isinstance(loaded[1].get("WorkingDirectory"), str) and os.path.abspath(loaded[1]["WorkingDirectory"]) == os.path.abspath(str(runner_dir)):
+            loaded[1].pop("SessionCreate", None)
+            _atomic_write(p, plistlib.dumps(loaded[1]), stat.S_IMODE(loaded[0].st_mode))
+            stripped.append(str(p))
+    return {**base, "ok": True, "status": "configured" if config_executed else "prepared", "token_minted": True, "env_written": True, "config_executed": config_executed, "session_create_stripped": stripped}
+
+
+def render_runners_text(report: Mapping[str, Any]) -> str:
+    action, lines = report.get("action"), [f"code-mower runners {report.get('action')} ({report.get('host', 'local')})"]
+    if action == "status":
+        lines.extend([f"CLI version: {report['cli_version']}", f"Shared venv: {report['venv_path']} (version: {report['venv_version'] or 'missing'})", f"Runners discovered: {report['runner_count']}", *(f"- {r['name']} ({r.get('repo') or 'unknown-repo'}) [{r['service_type']}]{' [SessionCreate=true]' if r.get('session_create') else ''}" for r in report.get("runners", [])), *(f"warning: {i}" for i in report.get("issues", []))])
+    elif action == "upgrade":
+        lines.extend([f"Status: {report['status']}", f"Shared venv: {report['venv_path']}", f"Version: {report.get('before_version') or 'unknown'} -> {report.get('after_version') or report.get('target')}", *([f"Affected runners: {', '.join(report['affected_runners'])}"] if report.get("affected_runners") else []), *([f"error: {report['error']}"] if report.get("error") else [])])
+    elif action == "add":
+        lines.extend([f"Status: {report['status']}", f"Repo: {report['repo']}  Runner: {report['name']}", f"Directory: {report['runner_dir']}  Venv: {report['venv_path']}", "Steps:", *(f"  {i}. {s}" for i, s in enumerate(report.get("steps", []), start=1))])
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="code-mower runners", description="Inspect, upgrade, and onboard self-hosted audit runners.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p_s, p_u, p_a = sub.add_parser("status"), sub.add_parser("upgrade"), sub.add_parser("add")
+    for p, specs in ((p_s, (("--runners-dir", {}),)), (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}))), (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": DEFAULT_LABELS}), ("--runners-dir", {}), ("--replace", {"action": "store_true"}), ("--dry-run", {"action": "store_true"})))):
+        for flag, kw in (("--host", {}), ("--venv-path", {}), ("--json", {"action": "store_true"}), *specs):
+            p.add_argument(flag, **kw)
+    args = parser.parse_args(argv)
+    try:
+        report = run_runners_status(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path) if args.command == "status" else (upgrade_runner_venv(host=args.host, venv_path=args.venv_path, target=args.target, dry_run=args.dry_run) if args.command == "upgrade" else run_runners_add(repo=args.repo, name=args.name, labels=args.labels, host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, replace=args.replace, dry_run=args.dry_run))
+    except (RunnerError, ValueError) as exc:
+        print(json.dumps({"schema_version": SCHEMA_VERSION, "action": args.command, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_runners_text(report), end="\n" if args.json else "", file=sys.stdout if (args.json or report.get("ok")) else sys.stderr)
+    return 0 if report.get("ok") else 1

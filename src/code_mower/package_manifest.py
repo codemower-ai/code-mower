@@ -398,6 +398,7 @@ PACKAGE_FILES = (
         "core",
     ),
     ("src/code_mower/init.py", "src/code_mower/init.py", "core"),
+    ("src/code_mower/runners.py", "src/code_mower/runners.py", "core"),
     ("src/code_mower/self_update.py", "src/code_mower/self_update.py", "core"),
     ("src/code_mower/upgrade.py", "src/code_mower/upgrade.py", "core"),
     (

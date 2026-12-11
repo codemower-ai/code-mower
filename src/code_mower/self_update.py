@@ -372,10 +372,28 @@ def _verify_installed_version(
         return None
 
 
+def _maybe_runner_venv(*, target: str, check: bool, skip_runner_venv: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None) -> dict[str, Any] | None:
+    if skip_runner_venv:
+        return {"status": "skipped", "reason": "--skip-runner-venv"}
+    from . import runners as _runners
+
+    if (venv_path := _runners.detect_local_runner_venv(env=env, home=home)) is None:
+        return None
+    if check:
+        rv_ver = _runners.probe_venv_version(venv_path, run=run, env=env)
+        avail = rv_ver is None or _parse_version(rv_ver) != _parse_version(target)
+        return {"venv_path": str(venv_path), "status": "update_available" if avail else "up_to_date", "current_version": rv_ver, "target_version": target, "update_available": avail}
+    try:
+        return _runners.upgrade_runner_venv(venv_path=venv_path, target=target, run=run, env=env, home=home, include_runners=False)
+    except _runners.RunnerError as exc:
+        return {"ok": False, "status": "error", "venv_path": str(venv_path), "error": str(exc)}
+
+
 def _build_report(
     *, status: str, ok: bool, info: InstallInfo, current_version: str, target_version: str, new_version: str | None,
     check_only: bool, command: list[str] | None = None, update_available: bool | None = None,
     verified: bool | None = None, error: str | None = None, cwd: Path | None = None,
+    runner_venv: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION, "ok": ok, "status": status, "check_only": check_only, "current_version": current_version,
@@ -384,6 +402,9 @@ def _build_report(
         "agent_update_summary": {"old_version": current_version, "new_version": new_version, "installer": info.method, "repo_workflows_note": REPO_WORKFLOWS_NOTE, "agent_rules": AGENT_RULES_PATH},
     }
     report.update({k: v for k, v in (("update_available", update_available), ("verified", verified), ("error", error)) if v is not None})
+    if runner_venv is not None:
+        report["runner_venv"] = runner_venv
+        report["agent_update_summary"]["runner_venv"] = runner_venv
     if info.method in {"editable", "unmanaged"}:
         report["guidance"] = manual_update_guidance(info)
     return report
@@ -393,32 +414,38 @@ def render_update_summary(report: Mapping[str, Any]) -> str:
     s = report["agent_update_summary"]
     rules = f"{AGENT_RULES_PATH} ({'present in repo' if report['agent_rules_present'] else 'see this file in Code Mower repos'})"
     lines = ["AGENT_UPDATE_SUMMARY", f"status: {report['status']}", f"version: {s['old_version']} -> {s['new_version'] or 'unknown'}", f"installer: {s['installer']}", f"repo_workflows: {s['repo_workflows_note']}", f"agent_rules: {rules}"]
+    if isinstance(rv := report.get("runner_venv"), Mapping):
+        lines.append(f"runner_venv: skipped ({rv.get('reason', 'skipped')})" if rv.get("status") == "skipped" else f"runner_venv: {rv.get('before_version') or rv.get('current_version') or 'unknown'} -> {rv.get('after_version') or rv.get('target_version') or rv.get('target') or 'unknown'} ({rv.get('status', 'unknown')}) [{rv.get('venv_path', '')}]")
     lines.extend(f"{k}: {report[k]}" for k in ("guidance", "error") if report.get(k))
     return "\n".join(lines) + "\n"
 
 
 def run_self_update(
-    *, version: str | None = None, check: bool = False, current_version: str = __version__,
-    install_info: InstallInfo | None = None, opener: Callable[..., Any] | None = None,
-    run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
-    which: Callable[[str], str | None] | None = None, cwd: Path | None = None, env: Mapping[str, str] | None = None,
+    *, version: str | None = None, check: bool = False, skip_runner_venv: bool = False,
+    current_version: str = __version__, install_info: InstallInfo | None = None,
+    opener: Callable[..., Any] | None = None, run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    which: Callable[[str], str | None] | None = None, cwd: Path | None = None,
+    env: Mapping[str, str] | None = None, home: Path | None = None,
 ) -> dict[str, Any]:
     validated = validate_version(version) if version is not None else None
     info = install_info if install_info is not None else detect_installation()
+    runner, resolver = (subprocess.run if run is None else run), (shutil.which if which is None else which)
     if check:
         target = fetch_pypi_version(validated, opener=opener)
         cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
         avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
         status = "unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if avail else "up_to_date")
-        return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=target if avail else current_version, check_only=True, update_available=avail, cwd=cwd)
+        rv = _maybe_runner_venv(target=target, check=True, skip_runner_venv=skip_runner_venv, run=runner, env=env, home=home)
+        return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=target if avail else current_version, check_only=True, update_available=avail, cwd=cwd, runner_venv=rv)
 
     if info.method in {"editable", "unmanaged"}:
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
     target = fetch_pypi_version(validated, opener=opener)
     if validated is None and _parse_version(current_version) >= _parse_version(target):
-        return _build_report(status="up_to_date", ok=True, info=info, current_version=current_version, target_version=target, new_version=current_version, check_only=False, verified=True, cwd=cwd)
+        rv = _maybe_runner_venv(target=target, check=False, skip_runner_venv=skip_runner_venv, run=runner, env=env, home=home)
+        rv_failed = isinstance(rv, Mapping) and rv.get("ok") is False
+        return _build_report(status="runner_venv_failed" if rv_failed else ("updated" if isinstance(rv, Mapping) and rv.get("status") == "updated" else "up_to_date"), ok=not rv_failed, info=info, current_version=current_version, target_version=target, new_version=current_version, check_only=False, verified=not rv_failed, error=str(rv.get("error") or "runner venv upgrade failed") if rv_failed else None, cwd=cwd, runner_venv=rv)
 
-    runner, resolver = (subprocess.run if run is None else run), (shutil.which if which is None else which)
     env_map = os.environ if env is None else env
     run_env: dict[str, str] | None = dict(env_map) if env is not None else None
     argv = build_update_command(info, target, which=resolver, run=runner, env=env_map)
@@ -439,18 +466,21 @@ def run_self_update(
     if verified is None or _parse_version(verified) != _parse_version(target):
         msg = f"installer succeeded, but post-install version verification failed (expected {target})" if verified is None else f"installer succeeded, but post-install verification {'still reported old version ' if _parse_version(verified) == _parse_version(current_version) else 'reported '}{verified} instead of target {target}"
         return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=False, error=msg, cwd=cwd)
-    status = "updated" if _parse_version(verified) != _parse_version(current_version) else "up_to_date"
-    return _build_report(status=status, ok=True, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=True, cwd=cwd)
+    rv = _maybe_runner_venv(target=target, check=False, skip_runner_venv=skip_runner_venv, run=runner, env=env, home=home)
+    rv_failed = isinstance(rv, Mapping) and rv.get("ok") is False
+    status = "runner_venv_failed" if rv_failed else ("updated" if (_parse_version(verified) != _parse_version(current_version) or (isinstance(rv, Mapping) and rv.get("status") == "updated")) else "up_to_date")
+    return _build_report(status=status, ok=not rv_failed, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, command=argv, verified=not rv_failed, error=str(rv.get("error") or "runner venv upgrade failed") if rv_failed else None, cwd=cwd, runner_venv=rv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="code-mower self-update", description="Check for or install updates to the packaged code-mower CLI.")
     parser.add_argument("--version", default=None, help="Install or check a specific PyPI version (e.g. 1.9.0)")
     parser.add_argument("--check", action="store_true", help="Query PyPI and report update status without mutating")
+    parser.add_argument("--skip-runner-venv", action="store_true", help="Skip upgrading the local shared audit-runner-venv if present")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args(argv)
     try:
-        report = run_self_update(version=args.version, check=args.check)
+        report = run_self_update(version=args.version, check=args.check, skip_runner_venv=args.skip_runner_venv)
     except (ValueError, SelfUpdateError) as exc:
         print(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
         return 1
