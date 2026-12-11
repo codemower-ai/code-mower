@@ -892,6 +892,33 @@ class ClaudeAuditPrTests(unittest.TestCase):
         self.assertIn("Missing guard", inside_data)
         self.assertIn("+guard()", inside_data)
 
+    def test_structured_claude_findings_strip_temp_worktree_and_repo_root_paths(self) -> None:
+        long_title = "Unchecked `handler()` " + ("y" * 320)
+        raw_payload = _payload(
+            verdict="blocked", summary="One blocking issue.",
+            findings=[
+                _finding(severity="P1", file="/srv/active-repo/src/handler.py", line=19, title=long_title),
+                _finding(severity="P2", file="/tmp/claude-audit-xyz/wt/src/app.py", line=7, title="Temp path"),
+            ],
+        )
+        for wire in (json.dumps(raw_payload), json.dumps({"structured_output": raw_payload})):
+            parsed = cap._extract_structured_output(wire, worktree_roots=("/srv/active-repo",))
+            self.assertEqual(parsed.findings[0]["file"], "src/handler.py")
+            self.assertEqual(parsed.findings[1]["file"], "src/app.py")
+            self.assertIn("`src/handler.py:19`", parsed.prose)
+            self.assertNotIn("/srv/active-repo", parsed.prose)
+            self.assertNotIn("claude-audit-xyz", parsed.prose)
+            normalized = cap._normalize_structured_finding(
+                parsed.findings[0], lane="claude", roots=("/srv/active-repo",)
+            )
+            self.assertIn(f"Finding ID: `{normalized['finding_id']}`", parsed.prose)
+            self.assertEqual(
+                normalized["finding_id"],
+                cap.code_mower_decisions.stable_finding_id(
+                    "claude", cap._one_line(long_title, cap.MAX_FINDING_TITLE_CHARS), "src/handler.py"
+                ),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,11 +62,11 @@ audit:
   max_diff_hard_limit_bytes: "1500000"
 
 # Optional publication policy. Default is metadata-only (off).
-# Set include_structured_findings: true only on verified public repositories to
-# include a bounded, minimized finding table in attested audit comments (full
-# review details remain local; titles use best-effort automated redaction).
-# Private repositories always fail closed; use the read-only MCP tool
-# `audit_verdict_get` for private-repo verdict lookups.
+# Set include_structured_findings: true on private or public repositories to
+# include a bounded, minimized finding table (scrubbed severity, repo-relative
+# file:line, and single-line plain-English titles) in attested audit comments.
+# Full review details remain local; titles use best-effort automated redaction.
+# You can also use the read-only MCP tool `audit_verdict_get` for verdict lookups.
 # publication:
 #   include_structured_findings: false
 

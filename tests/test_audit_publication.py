@@ -2343,90 +2343,186 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             self.assertNotIn(forbidden, body)
 
         api.run.update(status="completed", conclusion="success")
-        self.assertTrue(
-            pub.attested(
-                body=body,
-                comment_id=91,
-                repo=REPO,
-                issue_number=42,
-                head_sha=HEAD,
-                run=api.run,
-                repository=self.PUBLIC_REPO,
-            )
-        )
-        # Attestation must fail closed if the repo is private or visibility is unknown.
-        self.assertFalse(
-            pub.attested(
-                body=body,
-                comment_id=91,
-                repo=REPO,
-                issue_number=42,
-                head_sha=HEAD,
-                run=api.run,
-                repository=self.PRIVATE_REPO,
-            )
-        )
-        self.assertFalse(
-            pub.attested(
-                body=body,
-                comment_id=91,
-                repo=REPO,
-                issue_number=42,
-                head_sha=HEAD,
-                run=api.run,
-                repository=REPOSITORY,
-            )
-        )
-
-    def test_private_repo_and_unverified_visibility_fail_closed(self):
-        local = self._local_blocked()
-        for repo_meta in (self.PRIVATE_REPO, REPOSITORY):
-            with self.subTest(private=repo_meta.get("private")), self.assertRaises(pub.Refused) as ctx:
-                pub.project_local(
-                    local,
-                    repo_meta,
-                    lane="claude",
-                    now=NOW,
-                    include_structured_findings=True,
+        for repo_meta in (self.PUBLIC_REPO, self.PRIVATE_REPO, REPOSITORY):
+            with self.subTest(private=repo_meta.get("private")):
+                self.assertTrue(
+                    pub.attested(
+                        body=body, comment_id=91, repo=REPO, issue_number=42,
+                        head_sha=HEAD, run=api.run, repository=repo_meta,
+                    )
                 )
-            self.assertEqual(
-                pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_PRIVATE_REPO"
-            )
 
-        # Even if an artifact with findings was projected on a public repo,
-        # publish() refuses if the repo is private or if opt-in is disabled.
-        projected = pub.project_local(
-            local,
-            self.PUBLIC_REPO,
-            lane="claude",
-            now=NOW,
-            include_structured_findings=True,
+    def test_private_repo_opt_in_publishes_sanitized_findings_and_default_off_refuses(self):
+        local = self._local_blocked(
+            findings=[
+                {
+                    "finding_id": "F1", "severity": "P1", "line": 42,
+                    "file": "/private/var/folders/69/abc/T/codex-audit-13iepit5/wt/two_arm/bench/models.py",
+                    "title": "Missing auth guard on private webhook handler",
+                    "detail": "RAW_PRIVATE_DETAIL_NEVER_PUBLISHED",
+                },
+                {
+                    "finding_id": "F2", "severity": "P2", "line": 9,
+                    "file": "/" + "Users/alice/.ssh/id_rsa",
+                    "title": "Arbitrary host path must still redact cleanly",
+                },
+            ]
         )
+        projected = pub.project_local(local, self.PRIVATE_REPO, lane="claude", now=NOW, include_structured_findings=True)
+        self.assertEqual(projected["findings"][0]["file"], "two_arm/bench/models.py")
+        self.assertEqual(projected["findings"][1]["file"], pub.REDACTED_PATH)
+
         api_priv = MemoryGitHub(projected)
         api_priv.repository = deepcopy(self.PRIVATE_REPO)
-        with self.assertRaises(pub.Refused) as ctx:
-            pub.publish(
-                event_for(projected),
-                environment(),
-                api_priv,
-                now=NOW,
-                include_structured_findings=True,
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "code-mower.yml"
+            cfg.write_text("version: 1\npublication:\n  include_structured_findings: true\n", encoding="utf-8")
+            posted = pub.publish(event_for(projected), environment() | {"CODE_MOWER_PUBLICATION_CONFIG": str(cfg)}, api_priv, now=NOW)
+        self.assertIn("| F1 | P1 | `two_arm/bench/models.py` | 42 |", posted["body"])
+        self.assertIn(f"| F2 | P2 | `{pub.REDACTED_PATH}` | 9 |", posted["body"])
+        self.assertNotIn("RAW_PRIVATE_DETAIL_NEVER_PUBLISHED", posted["body"])
+        self.assertNotIn("codex-audit-13iepit5", posted["body"])
+        api_priv.run.update(status="completed", conclusion="success")
+        self.assertTrue(
+            pub.attested(
+                body=posted["body"], comment_id=91, repo=REPO, issue_number=42,
+                head_sha=HEAD, run=api_priv.run, repository=self.PRIVATE_REPO,
             )
-        self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_PRIVATE_REPO")
-        self.assertEqual(api_priv.writes, [])
+        )
 
-        api_off = MemoryGitHub(projected)
-        api_off.repository = deepcopy(self.PUBLIC_REPO)
-        with self.assertRaises(pub.Refused) as ctx:
-            pub.publish(
-                event_for(projected),
-                environment(),
-                api_off,
-                now=NOW,
-                include_structured_findings=False,
+        # Default-off (include_structured_findings: false) still refuses on both private and public repos.
+        for repo_meta in (self.PRIVATE_REPO, self.PUBLIC_REPO):
+            with self.subTest(private=repo_meta.get("private")):
+                api_off = MemoryGitHub(projected)
+                api_off.repository = deepcopy(repo_meta)
+                with self.assertRaises(pub.Refused) as ctx:
+                    pub.publish(event_for(projected), environment(), api_off, now=NOW, include_structured_findings=False)
+                self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
+                self.assertEqual(api_off.writes, [])
+
+    def test_sanitize_finding_file_strips_temp_worktree_prefixes_and_blocks_traversal_or_arbitrary_paths(self):
+        valid_cases = (
+            ("/private/var/folders/69/abc/T/codex-audit-13iepit5/wt/two_arm/bench/models.py", "two_arm/bench/models.py"),
+            ("/var/folders/69/abc_123/T/codex-audit-13iepit5/wt/src/app.py", "src/app.py"),
+            ("/tmp/claude-audit-xyz/wt/src/app.py", "src/app.py"),
+            ("/var/tmp/codex-audit-xyz_99/wt/./src/service.py", "src/service.py"),
+            ("/private" + "/tmp/code-mower-audit-abc123/wt/pkg/wt/mod.py", "pkg/wt/mod.py"),
+            ("/" + "Users/runner/work/_temp/codex-audit-abc123/wt/src/app.py", "src/app.py"),
+        )
+        for raw, expected in valid_cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(pub.sanitize_finding_file(raw), expected)
+
+        unsafe_cases = (
+            "/tmp/codex-audit-abc/wt/../../etc/passwd", "/tmp/codex-audit-abc/wt/foo/../../etc/passwd",
+            "/tmp/codex-audit-abc/wt//etc/passwd", "/tmp/codex-audit-abc/wt/",
+            "/tmp/codex-audit-abc/wt/C:/Windows/win.ini", "/tmp/codex-audit-abc/wt/~/.ssh/id_rsa",
+            "/tmp/codex-audit-abc/wt/src/app.py\x00", "/tmp/../../etc/codex-audit-abc/wt/passwd",
+            "/tmp/./codex-audit-abc/wt/src/app.py", "/" + "Users/alice/.ssh/id_rsa",
+            "/" + "Users/alice/.ssh/codex-audit-abc/wt/id_rsa", "/etc/passwd",
+            "/tmp/other/wt/src/app.py", "/private/var/folders/69/abc/T/other/file.py",
+            "file:///tmp/codex-audit-abc/wt/src/app.py",
+        )
+        for raw in unsafe_cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(pub.sanitize_finding_file(raw), pub.REDACTED_PATH)
+
+        # Raw temp-worktree paths must STILL fail closed if passed un-sanitized to validate().
+        base = artifact(verdict="BLOCKED")
+        raw_wt = [{"finding_id": "F1", "severity": "P1", "file": "/tmp/codex-audit-abc/wt/src/app.py", "line": 1, "title": "Raw host path"}]
+        with self.assertRaises(pub.Refused):
+            text = pub.canonical(base | {"findings": raw_wt})
+            pub.validate(text, pub.digest(text), now=NOW)
+
+    def test_attested_preserves_backward_compatibility_with_legacy_findings_heading(self):
+        local = self._local_blocked(
+            findings=[{"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 10, "title": "Legacy heading finding"}]
+        )
+        projected = pub.project_local(local, self.PUBLIC_REPO, lane="claude", now=NOW, include_structured_findings=True)
+        run = run_for(projected, status="completed", conclusion="success")
+        legacy_body = pub.render(projected, run, 91, opt_in_label=pub.LEGACY_FINDINGS_OPT_IN_LABEL)
+        self.assertIn("Sanitized findings summary (public repository opt-in;", legacy_body)
+        self.assertTrue(
+            pub.attested(
+                body=legacy_body, comment_id=91, repo=REPO, issue_number=42,
+                head_sha=HEAD, run=run, repository=self.PUBLIC_REPO,
             )
-        self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
-        self.assertEqual(api_off.writes, [])
+        )
+        # Tampering with a legacy-heading body MUST still fail closed.
+        tampered = legacy_body.replace("Legacy heading finding", "Tampered finding", 1)
+        self.assertFalse(
+            pub.attested(
+                body=tampered, comment_id=91, repo=REPO, issue_number=42,
+                head_sha=HEAD, run=run, repository=self.PUBLIC_REPO,
+            )
+        )
+
+    def test_submit_retries_legacy_unstripped_worktree_sealed_artifact(self):
+        import base64
+
+        now_ts = int(time.time())
+        local = self._local_blocked(
+            lane="codex",
+            findings=[{
+                "finding_id": "F1", "severity": "P1", "line": 12,
+                "file": "/tmp/codex-audit-legacy1/wt/src/app.py",
+                "title": "Legacy sealed temp-worktree finding",
+            }],
+        )
+        local["created_at"] = datetime_text(now_ts)
+        legacy_value = pub.project_local(
+            local, self.PUBLIC_REPO, lane="codex", now=now_ts,
+            include_structured_findings=True, strip_worktree_prefix=False,
+        )
+        self.assertEqual(legacy_value["findings"][0]["file"], pub.REDACTED_PATH)
+
+        class LegacyRetryGitHub(MemoryGitHub):
+            def __init__(self, value, yaml_text, pub_env=None):
+                super().__init__(value)
+                self.repository = deepcopy(StructuredFindingsPublicationTests.PUBLIC_REPO)
+                self.yaml_text = yaml_text
+                self.pub_env = pub_env or {}
+
+            def request(self, path, *, method="GET", body=None):
+                if method == "GET" and path == "/contents/code-mower.yml?ref=main":
+                    return {
+                        "type": "file", "encoding": "base64",
+                        "size": len(self.yaml_text.encode("utf-8")),
+                        "content": base64.b64encode(self.yaml_text.encode("utf-8")).decode("ascii"),
+                    }
+                if method == "POST" and path == "/dispatches" and self.pub_env:
+                    self.writes.append((method, path, body))
+                    pub.publish(
+                        {"action": pub.EVENT, "repository": self.repository, "client_payload": body["client_payload"]},
+                        environment() | self.pub_env,
+                        self,
+                        now=now_ts,
+                    )
+                    self.run.update(status="completed", conclusion="success")
+                    return None
+                return super().request(path, method=method, body=body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "code-mower.yml"
+            cfg.write_text("version: 1\npublication:\n  include_structured_findings: true\n", encoding="utf-8")
+            artifact_path = Path(tmp) / "verdict.json"
+            artifact_path.write_text(json.dumps(local), encoding="utf-8")
+            api = LegacyRetryGitHub(
+                legacy_value,
+                "version: 1\npublication:\n  include_structured_findings: true\n",
+                pub_env={"CODE_MOWER_PUBLICATION_CONFIG": str(cfg)},
+            )
+            posted = pub.submit(artifact_path, token="fixture", lane="codex", io=api, sleep=lambda _: None)
+            outbound = next(w[2] for w in api.writes if w[1] == "/dispatches")
+            self.assertEqual(outbound["client_payload"]["digest"], pub.digest(pub.canonical(legacy_value)))
+            self.assertIn(f"| F1 | P1 | `{pub.REDACTED_PATH}` | 12 |", posted["body"])
+
+            # Revoked default-branch opt-in still refuses legacy-sealed findings with STRUCTURED_FINDINGS_NOT_ENABLED.
+            api_revoked = LegacyRetryGitHub(legacy_value, "version: 1\npublication:\n  include_structured_findings: false\n")
+            with self.assertRaises(pub.Refused) as ctx:
+                pub.submit(artifact_path, token="fixture", lane="codex", io=api_revoked, sleep=lambda _: None)
+            self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
+            self.assertEqual(api_revoked.writes, [])
 
     def test_seal_and_comment_tampering_on_findings_is_rejected(self):
         local = self._local_blocked(
@@ -3036,7 +3132,7 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
         self.assertEqual(projected["findings"][0]["line"], 42)
         rendered = pub.render(projected, run_for(projected), 91)
         self.assertIn("| F1 | P1 | `src/webhook.py` | 42 |", rendered)
-        self.assertNotIn("Sanitized findings summary (public repository opt-in): none.", rendered)
+        self.assertNotIn("Sanitized findings summary (opt-in): none.", rendered)
 
     def test_submit_verifies_default_branch_policy_before_transmitting_findings(self):
         import base64
@@ -3228,22 +3324,28 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             self.assertIn("Review details remain in the local audit artifact.", posted_retry["body"])
 
             # 6. Retrying a findings-sealed artifact AFTER default branch disables
-            #    include_structured_findings fails closed without publishing disallowed findings.
-            api_retry_revoked = DefaultBranchGitHub(
-                rich_value,
-                "version: 1\npublication:\n  include_structured_findings: false\n",
-            )
-            with self.assertRaises(pub.Refused) as ctx:
-                pub.submit(
-                    artifact_path,
-                    token="fixture",
-                    lane="claude",
-                    io=api_retry_revoked,
-                    env=env,
-                    sleep=lambda _: None,
-                )
-            self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
-            self.assertEqual(api_retry_revoked.writes, [])
+            #    include_structured_findings fails closed without publishing disallowed findings
+            #    (on both public and private repositories).
+            for repo_meta in (self.PUBLIC_REPO, self.PRIVATE_REPO):
+                with self.subTest(private=repo_meta.get("private")):
+                    api_retry_revoked = DefaultBranchGitHub(
+                        rich_value,
+                        "version: 1\npublication:\n  include_structured_findings: false\n",
+                    )
+                    api_retry_revoked.repository = deepcopy(repo_meta)
+                    with self.assertRaises(pub.Refused) as ctx:
+                        pub.submit(
+                            artifact_path,
+                            token="fixture",
+                            lane="claude",
+                            io=api_retry_revoked,
+                            env=env,
+                            sleep=lambda _: None,
+                        )
+                    self.assertEqual(
+                        pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED"
+                    )
+                    self.assertEqual(api_retry_revoked.writes, [])
 
     def test_sanitize_redacts_code_excerpts_high_entropy_tokens_and_caps_title_at_120(self):
         self.assertEqual(pub.MAX_FINDING_TITLE_CHARS, 120)

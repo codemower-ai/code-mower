@@ -1,7 +1,7 @@
 """Local audit publication through a default-branch workflow.
 
 Metadata-only by default; optionally includes a bounded, minimized finding
-summary table only on verified public repositories when explicitly enabled via
+summary table when explicitly enabled via
 `publication.include_structured_findings: true`. Full review details remain
 local on the audit host; opt-in titles apply best-effort automated redaction
 and minimization rather than a cryptographic guarantee.
@@ -76,6 +76,14 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 RECEIPT = re.compile(r"Local audit pr=([1-9][0-9]*) comment=([1-9][0-9]*) digest=([0-9a-f]{64})")
 FINDING_ID_RE = re.compile(r"^(?:F[1-9][0-9]{0,3}|[a-z][a-z0-9-]{0,19}:[0-9a-f]{6,24})$")
 SAFE_RELATIVE_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+TEMP_WORKTREE_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"/(?:private/)?var/folders/[A-Za-z0-9._+-]+/[A-Za-z0-9._+-]+/T(?:/[A-Za-z0-9._-]+)*?"
+    r"|/(?:private/)?tmp(?:/[A-Za-z0-9._-]+)*?"
+    r"|/var/tmp(?:/[A-Za-z0-9._-]+)*?"
+    r"|(?:/[A-Za-z0-9._-]+)+?/_temp(?:/[A-Za-z0-9._-]+)*?"
+    r")/(?:codex|claude|code-mower)-audit-[A-Za-z0-9_-]+/wt/"
+)
 FINDING_LINE_RE = re.compile(
     r"^\s*-\s*\[(?P<severity>P[0-3])\]\s*(?P<title>.*?)\s*(?:--|—)\s*"
     r"(?:`(?P<quoted_loc>[^`\r\n]+)`|(?P<bare_loc>[^\s`\r\n]+))\s*$"
@@ -213,7 +221,6 @@ REFUSAL_CODES = {
     "source reviewer seal missing or ambiguous": "SOURCE_REVIEWER_SEAL_MISSING_OR_AMBIGUOUS",
     "source reviewer job missing or ambiguous": "SOURCE_REVIEWER_JOB_MISSING_OR_AMBIGUOUS",
     "structured findings not enabled": "STRUCTURED_FINDINGS_NOT_ENABLED",
-    "structured findings refused on non-public repository": "STRUCTURED_FINDINGS_PRIVATE_REPO",
     "unexpected publishing identity": "UNEXPECTED_PUBLISHING_IDENTITY",
     "unsafe finding payload": "UNSAFE_FINDING_PAYLOAD",
     "unsupported publication command": "UNSUPPORTED_PUBLICATION_COMMAND",
@@ -359,12 +366,34 @@ def contains_unsafe_finding_text(text, *, check_high_entropy=True):
     return False
 
 
-def sanitize_finding_file(raw_file, *, strip_diff_prefix=False):
+def strip_temp_worktree_prefix(raw_path):
+    """Strip a known Code Mower temp-worktree prefix down to its trailing path."""
+    if not isinstance(raw_path, str) or len(raw_path) > 4096:
+        return raw_path
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in raw_path):
+        return raw_path
+    parts = raw_path.replace("\\", "/").split("/")
+    if ".." in parts:
+        return raw_path
+    match = TEMP_WORKTREE_PREFIX_RE.match(raw_path)
+    if match is None:
+        return raw_path
+    prefix_parts = raw_path[: match.end()].split("/")
+    if "." in prefix_parts:
+        return raw_path
+    return raw_path[match.end() :]
+
+
+def sanitize_finding_file(raw_file, *, strip_diff_prefix=False, strip_worktree_prefix=True):
     if not isinstance(raw_file, str):
         return REDACTED_PATH
     cleaned = raw_file.strip().strip("`'\"")
     if not cleaned:
         return REDACTED_PATH
+    if strip_worktree_prefix:
+        cleaned = strip_temp_worktree_prefix(cleaned)
+        if not cleaned:
+            return REDACTED_PATH
     if (
         cleaned.startswith(("/", "~", "\\", "file://"))
         or re.match(r"^[A-Za-z]:", cleaned)
@@ -500,7 +529,7 @@ def _extract_legacy_comment_totals(body, extracted_count):
     return total, truncated
 
 
-def extract_sanitized_findings_with_metadata(artifact):
+def extract_sanitized_findings_with_metadata(artifact, *, strip_worktree_prefix=True):
     """Extract sanitized findings plus accurate total count and truncation flag."""
     raw_items = []
     legacy_total = 0
@@ -555,7 +584,9 @@ def extract_sanitized_findings_with_metadata(artifact):
             {
                 "finding_id": finding_id,
                 "severity": severity,
-                "file": sanitize_finding_file(item.get("file")),
+                "file": sanitize_finding_file(
+                    item.get("file"), strip_worktree_prefix=strip_worktree_prefix
+                ),
                 "line": line,
                 "title": sanitize_finding_title(item.get("title")),
             }
@@ -1003,7 +1034,17 @@ def reservation(value):
     return f"<!-- CODE_MOWER_AUDIT_RESERVATION: sha256={digest(canonical(value))} -->"
 
 
-def _render_findings_section(findings, *, findings_total=None, findings_truncated=False):
+FINDINGS_OPT_IN_LABEL = "opt-in"
+LEGACY_FINDINGS_OPT_IN_LABEL = "public repository opt-in"
+
+
+def _render_findings_section(
+    findings,
+    *,
+    findings_total=None,
+    findings_truncated=False,
+    opt_in_label=FINDINGS_OPT_IN_LABEL,
+):
     is_truncated = bool(findings_truncated) or (
         findings_total is not None and findings_total > len(findings)
     )
@@ -1011,16 +1052,16 @@ def _render_findings_section(findings, *, findings_total=None, findings_truncate
         if is_truncated:
             if findings_total is not None and findings_total > 0:
                 return (
-                    "Sanitized findings summary (public repository opt-in): "
+                    f"Sanitized findings summary ({opt_in_label}): "
                     f"Showing 0 of {findings_total} findings (truncated; full review details remain in the local audit artifact).\n"
                 )
             return (
-                "Sanitized findings summary (public repository opt-in): "
+                f"Sanitized findings summary ({opt_in_label}): "
                 "Additional findings were truncated (full review details remain in the local audit artifact).\n"
             )
-        return "Sanitized findings summary (public repository opt-in): none.\n"
+        return f"Sanitized findings summary ({opt_in_label}): none.\n"
     rows = [
-        "Sanitized findings summary (public repository opt-in; full review details remain in the local audit artifact):",
+        f"Sanitized findings summary ({opt_in_label}; full review details remain in the local audit artifact):",
         "",
         "| ID | Severity | File | Line | Title |",
         "| --- | --- | --- | --- | --- |",
@@ -1040,7 +1081,7 @@ def _render_findings_section(findings, *, findings_total=None, findings_truncate
     return "\n".join(rows) + "\n\n"
 
 
-def render(value, run, comment_id):
+def render(value, run, comment_id, *, opt_in_label=FINDINGS_OPT_IN_LABEL):
     require(positive(run.get("id")) and positive(comment_id), "invalid run/comment id")
     require(
         isinstance(run.get("head_sha"), str) and SHA.fullmatch(run["head_sha"]),
@@ -1052,6 +1093,7 @@ def render(value, run, comment_id):
             value["findings"],
             findings_total=value.get("findings_total"),
             findings_truncated=bool(value.get("findings_truncated", False)),
+            opt_in_label=opt_in_label,
         )
     else:
         details_block = "Review details remain in the local audit artifact.\n"
@@ -1068,6 +1110,15 @@ def render(value, run, comment_id):
     return body.replace(
         f"comment_id={comment_id} -->", f"comment_id={comment_id} body_sha256={body_digest} -->"
     )
+
+
+def matches_rendered_body(body, value, run, comment_id):
+    """Check exact canonical body binding, allowing the legacy findings heading."""
+    if body == render(value, run, comment_id):
+        return True
+    if "findings" in value:
+        return body == render(value, run, comment_id, opt_in_label=LEGACY_FINDINGS_OPT_IN_LABEL)
+    return False
 
 
 def metadata(body):
@@ -1126,11 +1177,6 @@ def attested(*, body, comment_id, repo, issue_number, head_sha, run, repository)
     try:
         verify_run(run, repository, terminal=True)
         value = metadata(body)
-        if "findings" in value:
-            require(
-                repository.get("private") is False,
-                "structured findings refused on non-public repository",
-            )
         require(
             repository.get("full_name") == repo and value["repository_id"] == repository.get("id"),
             "wrong repository",
@@ -1145,7 +1191,7 @@ def attested(*, body, comment_id, repo, issue_number, head_sha, run, repository)
             "wrong publication receipt",
         )
         require(
-            str(comment_id).isdigit() and body == render(value, run, int(comment_id)),
+            str(comment_id).isdigit() and matches_rendered_body(body, value, run, int(comment_id)),
             "wrong comment binding",
         )
         return True
@@ -1246,11 +1292,6 @@ def publish(event, env, io, *, now=None, include_structured_findings=None, sleep
     )
     if "findings" in value:
         require(include_findings, "structured findings not enabled")
-    if include_findings or "findings" in value:
-        require(
-            repository.get("private") is False,
-            "structured findings refused on non-public repository",
-        )
     default_ref = "refs/heads/" + repository["default_branch"]
     require(
         env.get("GITHUB_REF") == default_ref
@@ -1319,14 +1360,17 @@ def publish(event, env, io, *, now=None, include_structured_findings=None, sleep
         raise
 
 
-def project_local(artifact, repository, *, lane, now, include_structured_findings=False):
+def project_local(
+    artifact,
+    repository,
+    *,
+    lane,
+    now,
+    include_structured_findings=False,
+    strip_worktree_prefix=True,
+):
     """Project fields explicitly; never upload the local artifact or its prose."""
     require(type(include_structured_findings) is bool, "invalid publication config")
-    if include_structured_findings:
-        require(
-            repository.get("private") is False,
-            "structured findings refused on non-public repository",
-        )
     require(
         isinstance(artifact, dict)
         and artifact.get("schema") == "code_mower.auditVerdictArtifact.v1",
@@ -1371,7 +1415,9 @@ def project_local(artifact, repository, *, lane, now, include_structured_finding
         "source_job_id": artifact.get("source_job_id"),
     }
     if include_structured_findings:
-        sanitized, total_valid, truncated = extract_sanitized_findings_with_metadata(artifact)
+        sanitized, total_valid, truncated = extract_sanitized_findings_with_metadata(
+            artifact, strip_worktree_prefix=strip_worktree_prefix
+        )
         value["findings"] = sanitized
         value["findings_total"] = total_valid
         value["findings_truncated"] = truncated
@@ -1455,6 +1501,21 @@ def stage(path, *, token, lane, env=None, io=None, include_structured_findings=N
     return {"body": "Local audit staged; awaiting trusted workflow publication.", "html_url": ""}
 
 
+def _rich_projection_candidates(artifact, repository, *, lane, now):
+    primary = project_local(
+        artifact, repository, lane=lane, now=now, include_structured_findings=True
+    )
+    legacy = project_local(
+        artifact,
+        repository,
+        lane=lane,
+        now=now,
+        include_structured_findings=True,
+        strip_worktree_prefix=False,
+    )
+    return (primary,) if legacy == primary else (primary, legacy)
+
+
 def submit(
     path,
     *,
@@ -1484,13 +1545,15 @@ def submit(
             _default_branch_include_structured_findings(io, repository),
             "structured findings not enabled",
         )
-        value = project_local(
-            artifact,
-            repository,
-            lane=lane,
-            now=now_ts,
-            include_structured_findings=True,
-        )
+        rich_candidates = _rich_projection_candidates(artifact, repository, lane=lane, now=now_ts)
+        if len(rich_candidates) == 1:
+            value = rich_candidates[0]
+        else:
+            _, _, matched = _load_verified_source_with_seal_retry(
+                io, rich_candidates, repository, sleep=sleep
+            )
+            require(matched is not None, "source reviewer seal missing or ambiguous")
+            value = matched
     elif include_structured_findings is None:
         default_enabled = _default_branch_include_structured_findings(io, repository)
         meta_value = project_local(
@@ -1501,15 +1564,11 @@ def submit(
             include_structured_findings=False,
         )
         if default_enabled:
-            rich_value = project_local(
-                artifact,
-                repository,
-                lane=lane,
-                now=now_ts,
-                include_structured_findings=True,
+            rich_candidates = _rich_projection_candidates(
+                artifact, repository, lane=lane, now=now_ts
             )
             _, _, matched = _load_verified_source_with_seal_retry(
-                io, (rich_value, meta_value), repository, sleep=sleep
+                io, (*rich_candidates, meta_value), repository, sleep=sleep
             )
             require(matched is not None, "source reviewer seal missing or ambiguous")
             value = matched
@@ -1520,18 +1579,16 @@ def submit(
             if matched is not None:
                 value = matched
             else:
-                if repository.get("private") is False:
-                    rich_value = project_local(
-                        artifact,
-                        repository,
-                        lane=lane,
-                        now=now_ts,
-                        include_structured_findings=True,
-                    )
-                    require(
-                        not _source_job_matches_seal(lane_jobs, rich_value),
-                        "structured findings not enabled",
-                    )
+                rich_candidates = _rich_projection_candidates(
+                    artifact, repository, lane=lane, now=now_ts
+                )
+                require(
+                    not any(
+                        _source_job_matches_seal(lane_jobs, candidate)
+                        for candidate in rich_candidates
+                    ),
+                    "structured findings not enabled",
+                )
                 raise Refused("source reviewer seal missing or ambiguous")
     else:
         raise Refused("invalid publication config")
@@ -1542,10 +1599,6 @@ def submit_value(value, *, io, timeout=900, clock=time.monotonic, sleep=time.sle
     repository = io.request("")
     validate(canonical(value), digest(canonical(value)), now=int(time.time()))
     if "findings" in value:
-        require(
-            repository.get("private") is False,
-            "structured findings refused on non-public repository",
-        )
         require(
             _default_branch_include_structured_findings(io, repository),
             "structured findings not enabled",
@@ -1767,11 +1820,6 @@ def main():
                 require(
                     resolve_include_structured_findings(env),
                     "structured findings not enabled",
-                )
-                repository = io.request("")
-                require(
-                    repository.get("private") is False,
-                    "structured findings refused on non-public repository",
                 )
             if sys.argv[1:] == ["prepare-seal"]:
                 with Path(env["GITHUB_OUTPUT"]).open("a") as output:

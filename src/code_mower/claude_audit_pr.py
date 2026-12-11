@@ -276,6 +276,7 @@ class ClaudeAuditConfig:
     calibration_badge: str = ""
     context_revision: Optional[str] = None
     context_state_dir: Optional[Path] = None
+    worktree_roots: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -420,8 +421,25 @@ def _render_structured_prose(
     return "\n".join(lines)
 
 
+def _normalize_finding_file_path(raw_file: Any, *, roots: Tuple[str, ...] = ()) -> str:
+    from code_mower.provider_runners.verdict_artifacts import normalize_finding_file_path
+    return normalize_finding_file_path(raw_file, roots=roots)
+
+
+def _normalize_structured_finding(
+    item: Dict[str, Any], *, lane: str, roots: Tuple[str, ...] = ()
+) -> Dict[str, Any]:
+    from code_mower.provider_runners.verdict_artifacts import normalize_structured_finding
+    return normalize_structured_finding(
+        item, lane=lane, roots=roots, title_max=MAX_FINDING_TITLE_CHARS, file_max=MAX_FINDING_FILE_CHARS
+    )
+
+
 def parse_structured_claude_verdict(
-    data: Any, *, policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None
+    data: Any,
+    *,
+    policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
+    worktree_roots: Tuple[str, ...] = (),
 ) -> ClaudeVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     top_keys = {"schema", "verdict", "summary", "findings"}
@@ -455,6 +473,7 @@ def parse_structured_claude_verdict(
 
     p_counts = {0: 0, 1: 0, 2: 0, 3: 0}
     rendered_findings: List[Dict[str, Any]] = []
+    normalized_findings: List[Dict[str, Any]] = []
 
     for idx, raw_finding in enumerate(raw_findings):
         where = f"findings[{idx}]"
@@ -494,9 +513,12 @@ def parse_structured_claude_verdict(
         if line < 0:
             return _unknown_structured_verdict(f"{where}.line must be >= 0 (got {line})")
 
+        normalized_file = _normalize_finding_file_path(file_path, roots=worktree_roots)
+        normalized_finding = {**raw_finding, "file": normalized_file}
         p_counts[int(severity[1])] += 1
+        normalized_findings.append(normalized_finding)
         if len(rendered_findings) < MAX_RENDERED_FINDINGS:
-            rendered_findings.append(dict(raw_finding))
+            rendered_findings.append(normalized_finding)
 
     verdict, mismatch_note, profile_name = code_mower_policy_profiles.evaluate_verdict_counts(
         p_counts[0], p_counts[1], p_counts[2], p_counts[3],
@@ -517,7 +539,7 @@ def parse_structured_claude_verdict(
         p3_count=p_counts[3],
         mismatch_note=mismatch_note,
         summary=summary,
-        findings=tuple(dict(finding) for finding in raw_findings),
+        findings=tuple(dict(finding) for finding in normalized_findings),
         policy_profile=profile_name,
     )
 
@@ -1266,7 +1288,10 @@ def _decision_authorities_for_repo(
 
 
 def _extract_structured_output(
-    stdout: str, *, policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None
+    stdout: str,
+    *,
+    policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
+    worktree_roots: Tuple[str, ...] = (),
 ) -> ClaudeVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     try:
@@ -1284,7 +1309,9 @@ def _extract_structured_output(
         "summary",
         "findings",
     } <= data.keys():
-        return parse_structured_claude_verdict(data, policy_profile=active_profile)
+        return parse_structured_claude_verdict(
+            data, policy_profile=active_profile, worktree_roots=worktree_roots
+        )
     structured = data.get("structured_output")
     if structured is None:
         result_payload = data.get("result")
@@ -1302,12 +1329,16 @@ def _extract_structured_output(
         return _unknown_structured_verdict(
             f"Claude output did not include structured_output (subtype={subtype!r})"
         )
-    return parse_structured_claude_verdict(structured, policy_profile=active_profile)
+    return parse_structured_claude_verdict(
+        structured, policy_profile=active_profile, worktree_roots=worktree_roots
+    )
 
 
 def run_claude_audit(
     config: ClaudeAuditConfig,
     prompt: str,
+    *,
+    worktree_roots: Tuple[str, ...] = (),
 ) -> Tuple[ClaudeVerdict, str, str]:
     max_budget_usd = str(config.max_budget_usd or DEFAULT_MAX_BUDGET_USD)
     resolved_cli = shutil.which(config.claude_cli_path)
@@ -1374,7 +1405,15 @@ def run_claude_audit(
             result.stdout,
             result.stderr,
         )
-    return _extract_structured_output(result.stdout, policy_profile=config.policy_profile), result.stdout, result.stderr
+    return (
+        _extract_structured_output(
+            result.stdout,
+            policy_profile=config.policy_profile,
+            worktree_roots=worktree_roots or config.worktree_roots,
+        ),
+        result.stdout,
+        result.stderr,
+    )
 
 
 def format_comment(
@@ -1671,6 +1710,10 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         config = replace(config, policy_profile=policy_res.profile.name)
         print(f"  policy profile: {policy_res.profile.name} ({policy_res.reason})", file=sys.stderr, flush=True)
 
+    from code_mower.provider_runners.verdict_artifacts import collect_path_roots
+    repo_roots = collect_path_roots(local_repo)
+    config = replace(config, worktree_roots=repo_roots)
+
     raw_output_attempts: List[Dict[str, Any]] = []
     parsed = _unknown_structured_verdict("Claude audit did not run")
     claude_stdout = ""
@@ -1928,15 +1971,9 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             if private_context_active
             else (
                 tuple(
-                    {
-                        **item,
-                        "finding_id": item.get("finding_id")
-                        or code_mower_decisions.stable_finding_id(
-                            "claude",
-                            _one_line(str(item.get("title") or ""), MAX_FINDING_TITLE_CHARS),
-                            _one_line(str(item.get("file") or ""), MAX_FINDING_FILE_CHARS),
-                        ),
-                    }
+                    _normalize_structured_finding(
+                        item, lane="claude", roots=repo_roots
+                    )
                     for item in parsed.findings
                     if isinstance(item, dict)
                 )

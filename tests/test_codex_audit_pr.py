@@ -1435,6 +1435,45 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertIn("BEGIN PRIOR ROUND DELTA CONTEXT", prompts[0])
         self.assertIn("- [P1] F1", prompts[0])
 
+    def test_structured_codex_findings_strip_temp_worktree_and_active_root_paths(self) -> None:
+        long_title = "Guard `parse_input()` " + ("x" * 320)
+        payload = {
+            "schema": cap.CODEX_AUDIT_SCHEMA_ID, "verdict": "blocked", "summary": "One blocker.",
+            "findings": [
+                {
+                    "severity": "P1", "title": long_title, "line": 42, "detail": "Guard input.",
+                    "file": "/custom/active/wt/two_arm/bench/models.py",
+                },
+                {
+                    "severity": "P2", "title": "Temp path", "line": 7, "detail": "Detail.",
+                    "file": "/private/var/folders/69/abc/T/codex-audit-13iepit5/wt/src/app.py",
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            verdict_path = Path(tmp) / "verdict.json"
+            verdict_path.write_text(json.dumps(payload), encoding="utf-8")
+            parsed = cap.load_structured_codex_verdict(verdict_path, worktree_roots=("/custom/active/wt",))
+        self.assertEqual(parsed.structured_findings[0]["file"], "two_arm/bench/models.py")
+        self.assertEqual(parsed.structured_findings[1]["file"], "src/app.py")
+        self.assertIn("`two_arm/bench/models.py:42`", parsed.prose)
+        self.assertIn("two_arm/bench/models.py:42", parsed.findings[0])
+        self.assertNotIn("/custom/active/wt", parsed.prose)
+        self.assertNotIn("codex-audit-13iepit5", parsed.prose)
+
+        # Long titles + backticks must yield identical finding_id in comment prose and verdict artifact.
+        normalized = cap._normalize_structured_finding(
+            parsed.structured_findings[0], lane="codex", roots=("/custom/active/wt",)
+        )
+        self.assertIn(f"Finding ID: `{normalized['finding_id']}`", parsed.prose)
+        self.assertEqual(
+            normalized["finding_id"],
+            cap.code_mower_decisions.stable_finding_id(
+                "codex", cap._one_line(long_title, cap.MAX_FINDING_TITLE_CHARS), "two_arm/bench/models.py"
+            ),
+        )
+        self.assertEqual(cap._normalize_finding_file_path("/custom/wt/../../etc/passwd", roots=("/custom/wt",)), "/custom/wt/../../etc/passwd")
+
 
 if __name__ == "__main__":
     unittest.main()
