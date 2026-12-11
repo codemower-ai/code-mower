@@ -2457,6 +2457,73 @@ class StructuredFindingsPublicationTests(unittest.TestCase):
             )
         )
 
+    def test_submit_retries_legacy_unstripped_worktree_sealed_artifact(self):
+        import base64
+
+        now_ts = int(time.time())
+        local = self._local_blocked(
+            lane="codex",
+            findings=[{
+                "finding_id": "F1", "severity": "P1", "line": 12,
+                "file": "/tmp/codex-audit-legacy1/wt/src/app.py",
+                "title": "Legacy sealed temp-worktree finding",
+            }],
+        )
+        local["created_at"] = datetime_text(now_ts)
+        legacy_value = pub.project_local(
+            local, self.PUBLIC_REPO, lane="codex", now=now_ts,
+            include_structured_findings=True, strip_worktree_prefix=False,
+        )
+        self.assertEqual(legacy_value["findings"][0]["file"], pub.REDACTED_PATH)
+
+        class LegacyRetryGitHub(MemoryGitHub):
+            def __init__(self, value, yaml_text, pub_env=None):
+                super().__init__(value)
+                self.repository = deepcopy(StructuredFindingsPublicationTests.PUBLIC_REPO)
+                self.yaml_text = yaml_text
+                self.pub_env = pub_env or {}
+
+            def request(self, path, *, method="GET", body=None):
+                if method == "GET" and path == "/contents/code-mower.yml?ref=main":
+                    return {
+                        "type": "file", "encoding": "base64",
+                        "size": len(self.yaml_text.encode("utf-8")),
+                        "content": base64.b64encode(self.yaml_text.encode("utf-8")).decode("ascii"),
+                    }
+                if method == "POST" and path == "/dispatches" and self.pub_env:
+                    self.writes.append((method, path, body))
+                    pub.publish(
+                        {"action": pub.EVENT, "repository": self.repository, "client_payload": body["client_payload"]},
+                        environment() | self.pub_env,
+                        self,
+                        now=now_ts,
+                    )
+                    self.run.update(status="completed", conclusion="success")
+                    return None
+                return super().request(path, method=method, body=body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "code-mower.yml"
+            cfg.write_text("version: 1\npublication:\n  include_structured_findings: true\n", encoding="utf-8")
+            artifact_path = Path(tmp) / "verdict.json"
+            artifact_path.write_text(json.dumps(local), encoding="utf-8")
+            api = LegacyRetryGitHub(
+                legacy_value,
+                "version: 1\npublication:\n  include_structured_findings: true\n",
+                pub_env={"CODE_MOWER_PUBLICATION_CONFIG": str(cfg)},
+            )
+            posted = pub.submit(artifact_path, token="fixture", lane="codex", io=api, sleep=lambda _: None)
+            outbound = next(w[2] for w in api.writes if w[1] == "/dispatches")
+            self.assertEqual(outbound["client_payload"]["digest"], pub.digest(pub.canonical(legacy_value)))
+            self.assertIn(f"| F1 | P1 | `{pub.REDACTED_PATH}` | 12 |", posted["body"])
+
+            # Revoked default-branch opt-in still refuses legacy-sealed findings with STRUCTURED_FINDINGS_NOT_ENABLED.
+            api_revoked = LegacyRetryGitHub(legacy_value, "version: 1\npublication:\n  include_structured_findings: false\n")
+            with self.assertRaises(pub.Refused) as ctx:
+                pub.submit(artifact_path, token="fixture", lane="codex", io=api_revoked, sleep=lambda _: None)
+            self.assertEqual(pub.refusal_code(ctx.exception), "STRUCTURED_FINDINGS_NOT_ENABLED")
+            self.assertEqual(api_revoked.writes, [])
+
     def test_seal_and_comment_tampering_on_findings_is_rejected(self):
         local = self._local_blocked(
             findings=[

@@ -384,15 +384,16 @@ def strip_temp_worktree_prefix(raw_path):
     return raw_path[match.end() :]
 
 
-def sanitize_finding_file(raw_file, *, strip_diff_prefix=False):
+def sanitize_finding_file(raw_file, *, strip_diff_prefix=False, strip_worktree_prefix=True):
     if not isinstance(raw_file, str):
         return REDACTED_PATH
     cleaned = raw_file.strip().strip("`'\"")
     if not cleaned:
         return REDACTED_PATH
-    cleaned = strip_temp_worktree_prefix(cleaned)
-    if not cleaned:
-        return REDACTED_PATH
+    if strip_worktree_prefix:
+        cleaned = strip_temp_worktree_prefix(cleaned)
+        if not cleaned:
+            return REDACTED_PATH
     if (
         cleaned.startswith(("/", "~", "\\", "file://"))
         or re.match(r"^[A-Za-z]:", cleaned)
@@ -528,7 +529,7 @@ def _extract_legacy_comment_totals(body, extracted_count):
     return total, truncated
 
 
-def extract_sanitized_findings_with_metadata(artifact):
+def extract_sanitized_findings_with_metadata(artifact, *, strip_worktree_prefix=True):
     """Extract sanitized findings plus accurate total count and truncation flag."""
     raw_items = []
     legacy_total = 0
@@ -583,7 +584,9 @@ def extract_sanitized_findings_with_metadata(artifact):
             {
                 "finding_id": finding_id,
                 "severity": severity,
-                "file": sanitize_finding_file(item.get("file")),
+                "file": sanitize_finding_file(
+                    item.get("file"), strip_worktree_prefix=strip_worktree_prefix
+                ),
                 "line": line,
                 "title": sanitize_finding_title(item.get("title")),
             }
@@ -1357,7 +1360,15 @@ def publish(event, env, io, *, now=None, include_structured_findings=None, sleep
         raise
 
 
-def project_local(artifact, repository, *, lane, now, include_structured_findings=False):
+def project_local(
+    artifact,
+    repository,
+    *,
+    lane,
+    now,
+    include_structured_findings=False,
+    strip_worktree_prefix=True,
+):
     """Project fields explicitly; never upload the local artifact or its prose."""
     require(type(include_structured_findings) is bool, "invalid publication config")
     require(
@@ -1404,7 +1415,9 @@ def project_local(artifact, repository, *, lane, now, include_structured_finding
         "source_job_id": artifact.get("source_job_id"),
     }
     if include_structured_findings:
-        sanitized, total_valid, truncated = extract_sanitized_findings_with_metadata(artifact)
+        sanitized, total_valid, truncated = extract_sanitized_findings_with_metadata(
+            artifact, strip_worktree_prefix=strip_worktree_prefix
+        )
         value["findings"] = sanitized
         value["findings_total"] = total_valid
         value["findings_truncated"] = truncated
@@ -1488,6 +1501,21 @@ def stage(path, *, token, lane, env=None, io=None, include_structured_findings=N
     return {"body": "Local audit staged; awaiting trusted workflow publication.", "html_url": ""}
 
 
+def _rich_projection_candidates(artifact, repository, *, lane, now):
+    primary = project_local(
+        artifact, repository, lane=lane, now=now, include_structured_findings=True
+    )
+    legacy = project_local(
+        artifact,
+        repository,
+        lane=lane,
+        now=now,
+        include_structured_findings=True,
+        strip_worktree_prefix=False,
+    )
+    return (primary,) if legacy == primary else (primary, legacy)
+
+
 def submit(
     path,
     *,
@@ -1517,13 +1545,15 @@ def submit(
             _default_branch_include_structured_findings(io, repository),
             "structured findings not enabled",
         )
-        value = project_local(
-            artifact,
-            repository,
-            lane=lane,
-            now=now_ts,
-            include_structured_findings=True,
-        )
+        rich_candidates = _rich_projection_candidates(artifact, repository, lane=lane, now=now_ts)
+        if len(rich_candidates) == 1:
+            value = rich_candidates[0]
+        else:
+            _, _, matched = _load_verified_source_with_seal_retry(
+                io, rich_candidates, repository, sleep=sleep
+            )
+            require(matched is not None, "source reviewer seal missing or ambiguous")
+            value = matched
     elif include_structured_findings is None:
         default_enabled = _default_branch_include_structured_findings(io, repository)
         meta_value = project_local(
@@ -1534,15 +1564,11 @@ def submit(
             include_structured_findings=False,
         )
         if default_enabled:
-            rich_value = project_local(
-                artifact,
-                repository,
-                lane=lane,
-                now=now_ts,
-                include_structured_findings=True,
+            rich_candidates = _rich_projection_candidates(
+                artifact, repository, lane=lane, now=now_ts
             )
             _, _, matched = _load_verified_source_with_seal_retry(
-                io, (rich_value, meta_value), repository, sleep=sleep
+                io, (*rich_candidates, meta_value), repository, sleep=sleep
             )
             require(matched is not None, "source reviewer seal missing or ambiguous")
             value = matched
@@ -1553,15 +1579,14 @@ def submit(
             if matched is not None:
                 value = matched
             else:
-                rich_value = project_local(
-                    artifact,
-                    repository,
-                    lane=lane,
-                    now=now_ts,
-                    include_structured_findings=True,
+                rich_candidates = _rich_projection_candidates(
+                    artifact, repository, lane=lane, now=now_ts
                 )
                 require(
-                    not _source_job_matches_seal(lane_jobs, rich_value),
+                    not any(
+                        _source_job_matches_seal(lane_jobs, candidate)
+                        for candidate in rich_candidates
+                    ),
                     "structured findings not enabled",
                 )
                 raise Refused("source reviewer seal missing or ambiguous")
