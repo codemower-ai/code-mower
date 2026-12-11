@@ -22,38 +22,34 @@ _FILE = [{"url": "https://files.pythonhosted.org/packages/code_mower.whl", "yank
 
 class _FakeDist:
     def __init__(self, files: dict[str, str], requires: list[str] | None = None) -> None:
-        self.read_text = files.get
-        self.requires = requires
+        self.read_text, self.requires = files.get, requires
 
 
 def _fake_resp(payload: dict) -> mock.MagicMock:
     resp = mock.MagicMock()
-    resp.__enter__.return_value = resp
-    resp.read.return_value = json.dumps(payload).encode("utf-8")
+    resp.__enter__.return_value, resp.read.return_value = resp, json.dumps(payload).encode("utf-8")
     return resp
 
 
 class SelfUpdateTests(unittest.TestCase):
     def test_detect_installation_methods_and_markers(self) -> None:
         det = self_update.detect_installation
-        self.assertEqual(det(executable="/opt/tools/uv/tools/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "uv\n"}), env={}).method, "uv")
-        self.assertEqual(det(executable="/opt/local/pipx/venvs/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "pip\n"}), env={}).method, "pipx")
-        self.assertEqual(det(executable="/opt/work/.venv/bin/python", dist=_FakeDist({"INSTALLER": "pip\n"}), env={}).method, "pip")
+        self.assertEqual((det(executable="/opt/tools/uv/tools/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "uv\n"}), env={}).method, det(executable="/opt/local/pipx/venvs/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "pip\n"}), env={}).method, det(executable="/opt/work/.venv/bin/python", dist=_FakeDist({"INSTALLER": "pip\n"}), env={}).method), ("uv", "pipx", "pip"))
         editable = _FakeDist({"INSTALLER": "pip\n", "direct_url.json": json.dumps({"url": "file:///opt/src/code-mower", "dir_info": {"editable": True}})})
-        self.assertEqual(det(executable="/opt/tools/uv/tools/code-mower/bin/python", dist=editable, env={}).method, "editable")
-        self.assertEqual(det(executable="/opt/work/.venv/bin/python", dist=_FakeDist({"INSTALLER": "uv\n"}), env={}).method, "unmanaged")
-        self.assertEqual(det(executable="/opt/work/.venv/bin/python", dist=_FakeDist({"INSTALLER": "conda\n"}), env={}).method, "unmanaged")
+        self.assertEqual((det(executable="/opt/tools/uv/tools/code-mower/bin/python", dist=editable, env={}).method, det(executable="/opt/work/.venv/bin/python", dist=_FakeDist({"INSTALLER": "uv\n"}), env={}).method, det(executable="/opt/work/.venv/bin/python", dist=_FakeDist({"INSTALLER": "conda\n"}), env={}).method), ("editable", "unmanaged", "unmanaged"))
         with mock.patch.object(metadata, "distribution", side_effect=metadata.PackageNotFoundError("code-mower")):
             self.assertEqual(det(executable="/opt/work/.venv/bin/python", env={}).method, "unmanaged")
         with TemporaryDirectory() as tmp:
-            uv_root, pipx_root = Path(tmp) / "c-uv/code-mower", Path(tmp) / "c-pipx/code-mower"
-            (uv_root / "bin").mkdir(parents=True)
-            (uv_root / "uv-receipt.toml").write_text("", encoding="utf-8")
-            (pipx_root / "bin").mkdir(parents=True)
-            (pipx_root / "pipx_metadata.json").write_text("{}", encoding="utf-8")
-            self.assertEqual(det(executable=uv_root / "bin/python", dist=_FakeDist({"INSTALLER": "uv"}), env={}).method, "uv")
-            self.assertEqual(det(executable=pipx_root / "bin/python", dist=_FakeDist({"INSTALLER": "pip"}), env={}).method, "pipx")
-            self.assertEqual(det(executable=f"{tmp}/env-uv/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "uv"}), env={"UV_TOOL_DIR": f"{tmp}/env-uv"}).method, "uv")
+            uv_root, pipx_root, foreign = Path(tmp) / "c-uv/code-mower", Path(tmp) / "c-pipx/code-mower", Path(tmp) / "foreign/other"
+            for p in (uv_root / "bin", pipx_root / "bin", foreign / "bin"):
+                p.mkdir(parents=True)
+            (uv_root / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "code-mower" }]\n', encoding="utf-8")
+            (pipx_root / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower"}}), encoding="utf-8")
+            (foreign / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "other-tool" }, { name = "code-mower" }]\n', encoding="utf-8")
+            self.assertEqual((det(executable=uv_root / "bin/python", dist=_FakeDist({"INSTALLER": "uv"}), env={}).method, det(executable=pipx_root / "bin/python", dist=_FakeDist({"INSTALLER": "pip"}), env={}).method, det(executable=foreign / "bin/python", dist=_FakeDist({"INSTALLER": "uv"}), env={}).method), ("uv", "pipx", "unmanaged"))
+            (foreign / "uv-receipt.toml").unlink()
+            (foreign / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "other-tool"}, "injected_packages": {"code-mower": {}}}), encoding="utf-8")
+            self.assertEqual((det(executable=foreign / "bin/python", dist=_FakeDist({"INSTALLER": "pip"}), env={}).method, det(executable=f"{tmp}/env-uv/code-mower/bin/python", dist=_FakeDist({"INSTALLER": "uv"}), env={"UV_TOOL_DIR": f"{tmp}/env-uv"}).method), ("unmanaged", "uv"))
 
     def test_stdlib_pep440_validation_ordering_and_missing_releases(self) -> None:
         self.assertNotIn("packaging", Path(self_update.__file__).read_text(encoding="utf-8"))
@@ -132,11 +128,17 @@ class SelfUpdateTests(unittest.TestCase):
             (pipx_alt / "bin/python").write_text("", encoding="utf-8")
             (pipx_alt / "pyvenv.cfg").write_text(f"home = {base_py.parent}\nbase-executable = {base_py}\n", encoding="utf-8")
             (env_roots[0] / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "code-mower", specifier = "==1.8.0", extras = ["coworker"] }]\n', encoding="utf-8")
-            (pipx_alt / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package_or_url": "code-mower[coworker]==1.8.0", "suffix": "-alt"}}), encoding="utf-8")
+            (pipx_alt / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower", "package_or_url": "code-mower[coworker]==1.8.0", "suffix": "-alt"}, "injected_packages": {}}), encoding="utf-8")
             self.assertEqual(self_update.build_update_command(self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), "1.9.0", which=lambda n: f"/usr/bin/{n}"), ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower[coworker]==1.9.0"])
             self.assertEqual(self_update.build_update_command(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}), ["pipx", "install", "--force", "--python", str(base_py), "--suffix=-alt", "code-mower[coworker]==1.9.0"])
             self.assertEqual(self_update._detect_installed_extras(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx")), ("coworker",))
             self.assertRaises(self_update.SelfUpdateError, self_update.build_update_command, self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", ""), env={})
+            (env_roots[0] / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "code-mower" }, { name = "rich" }]\n', encoding="utf-8")
+            (pipx_alt / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower"}, "injected_packages": {"rich": {}}}), encoding="utf-8")
+            no_run_custom = mock.Mock(side_effect=AssertionError("must not invoke installer for customized uv/pipx"))
+            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}")
+            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)})
+            no_run_custom.assert_not_called()
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(root / "missing/code-mower/bin/python"), "uv"), opener=latest_opener, which=lambda n: f"/usr/bin/{n}")
         with mock.patch.object(self_update.site, "getusersitepackages", return_value=str(Path(self_update.__file__).parent)):
             self.assertEqual(self_update.build_update_command(self_update.InstallInfo("pip", sys.executable, "pip"), "1.9.0", extras=()), [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "code-mower==1.9.0"])
@@ -183,8 +185,6 @@ class SelfUpdateTests(unittest.TestCase):
         with redirect_stderr(err):
             self.assertEqual(cli.main(["self-update", "--version=--index-url=https://evil.example"]), 1)
         self.assertIn("invalid version", err.getvalue())
-        with mock.patch.object(self_update, "detect_installation", return_value=self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")), mock.patch.object(
-            self_update.urllib.request, "urlopen", return_value=_fake_resp({"info": {"version": "9.9.0"}, "releases": {"9.9.0": _FILE}})
-        ), redirect_stdout(out):
+        with mock.patch.object(self_update, "detect_installation", return_value=self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")), mock.patch.object(self_update.urllib.request, "urlopen", return_value=_fake_resp({"info": {"version": "9.9.0"}, "releases": {"9.9.0": _FILE}})), redirect_stdout(out):
             self.assertEqual(cli.main(["self-update", "--check", "--version", "9.9.0", "--json"]), 0)
         self.assertEqual(json.loads(out.getvalue())["status"], "update_available")

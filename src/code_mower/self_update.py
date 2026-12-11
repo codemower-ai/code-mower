@@ -97,22 +97,43 @@ def _parse_direct_url(raw: str | None) -> tuple[str | None, bool]:
     try:
         parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else None
     except json.JSONDecodeError:
-        parsed = None
-    if not isinstance(parsed, dict):
         return None, False
-    return (parsed["url"] if isinstance(parsed.get("url"), str) else None), (isinstance(parsed.get("dir_info"), dict) and parsed["dir_info"].get("editable") is True)
+    return ((parsed["url"] if isinstance(parsed.get("url"), str) else None), (isinstance(parsed.get("dir_info"), dict) and parsed["dir_info"].get("editable") is True)) if isinstance(parsed, dict) else (None, False)
 
 
-def _read_pipx_main_package(info: InstallInfo) -> dict[str, Any] | None:
+def _read_tool_meta(method: str, venv_root: Path) -> Any:
     try:
-        main_pkg = json.loads((Path(info.executable).parent.parent / "pipx_metadata.json").read_text(encoding="utf-8")).get("main_package")
-    except (OSError, json.JSONDecodeError, AttributeError):
+        if method == "uv":
+            reqs = tomllib.loads((venv_root / "uv-receipt.toml").read_text(encoding="utf-8")).get("tool", {}).get("requirements")
+            return reqs if isinstance(reqs, list) else None
+        data = json.loads((venv_root / "pipx_metadata.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, tomllib.TOMLDecodeError, AttributeError):
         return None
-    return main_pkg if isinstance(main_pkg, dict) else None
+
+
+def _req_pkg_name(req: Any) -> str | None:
+    if isinstance(req, dict) and isinstance(req.get("name"), str):
+        return _norm_pkg(req["name"])
+    return _norm_pkg(m.group(1)) if isinstance(req, str) and (m := _REQ_NAME_RE.match(req)) else None
+
+
+def _tool_owned(method: str, venv_root: Path) -> bool:
+    if method == "uv":
+        if (venv_root / "uv-receipt.toml").is_file() or venv_root.is_dir():
+            reqs = _read_tool_meta("uv", venv_root)
+            return bool(reqs) and _req_pkg_name(reqs[0]) == PACKAGE_NAME
+        return _norm_pkg(venv_root.name) == PACKAGE_NAME
+    if (venv_root / "pipx_metadata.json").is_file() or venv_root.is_dir():
+        main_pkg = (_read_tool_meta("pipx", venv_root) or {}).get("main_package")
+        pkg = main_pkg.get("package") if isinstance(main_pkg, dict) else None
+        return isinstance(pkg, str) and _norm_pkg(pkg) == PACKAGE_NAME
+    return _norm_pkg(venv_root.name).startswith(PACKAGE_NAME)
 
 
 def _detect_pipx_suffix(info: InstallInfo) -> str | None:
-    raw = (_read_pipx_main_package(info) or {}).get("suffix") if info.method == "pipx" else None
+    main_pkg = (_read_tool_meta("pipx", Path(info.executable).parent.parent) or {}).get("main_package") if info.method == "pipx" else None
+    raw = main_pkg.get("suffix") if isinstance(main_pkg, dict) else None
     if not isinstance(raw, str) or not raw:
         return None
     if not _SUFFIX_RE.fullmatch(raw):
@@ -128,9 +149,7 @@ def _dist_installed(name: str) -> bool:
         return False
 
 
-def detect_installation(
-    *, executable: str | Path | None = None, dist: metadata.Distribution | None = None, env: Mapping[str, str] | None = None
-) -> InstallInfo:
+def detect_installation(*, executable: str | Path | None = None, dist: metadata.Distribution | None = None, env: Mapping[str, str] | None = None) -> InstallInfo:
     """Detect how the active `code-mower` CLI was installed without guessing."""
     exe_str = str(executable if executable is not None else sys.executable)
     exe_path, env_map = Path(exe_str), (os.environ if env is None else env)
@@ -147,31 +166,26 @@ def detect_installation(
     parts, venv_root = tuple(p.lower() for p in exe_path.parts), exe_path.parent.parent
     pairs = set(zip(parts, parts[1:], strict=False))
     if ("uv", "tools") in pairs or _path_under(exe_path, env_map.get("UV_TOOL_DIR")) or (venv_root / "uv-receipt.toml").is_file():
-        return InstallInfo("uv", exe_str, "detected uv tool environment", direct_url, installer)
+        return InstallInfo("uv", exe_str, "detected uv tool environment", direct_url, installer) if _tool_owned("uv", venv_root) else InstallInfo("unmanaged", exe_str, "uv tool environment is not owned by code-mower", direct_url, installer)
     pipx_venvs = env_map.get("PIPX_LOCAL_VENVS") or (str(Path(env_map["PIPX_HOME"]) / "venvs") if env_map.get("PIPX_HOME") else None)
     pipx_global = str(Path(env_map["PIPX_GLOBAL_HOME"]) / "venvs") if env_map.get("PIPX_GLOBAL_HOME") else None
     if ("pipx", "venvs") in pairs or _path_under(exe_path, pipx_venvs) or _path_under(exe_path, pipx_global) or (venv_root / "pipx_metadata.json").is_file():
-        return InstallInfo("pipx", exe_str, "detected pipx environment", direct_url, installer)
+        return InstallInfo("pipx", exe_str, "detected pipx environment", direct_url, installer) if _tool_owned("pipx", venv_root) else InstallInfo("unmanaged", exe_str, "pipx environment is not owned by code-mower", direct_url, installer)
     if installer == "pip":
         return InstallInfo("pip", exe_str, "detected pip installation (INSTALLER=pip)", direct_url, installer)
-    reason = "installed via uv outside uv tool directory" if installer == "uv" else f"unsupported or unknown installer ({installer or 'none'})"
-    return InstallInfo("unmanaged", exe_str, reason, direct_url, installer)
+    return InstallInfo("unmanaged", exe_str, "installed via uv outside uv tool directory" if installer == "uv" else f"unsupported or unknown installer ({installer or 'none'})", direct_url, installer)
 
 
 def _detect_installed_extras(info: InstallInfo, *, dist: metadata.Distribution | None = None) -> tuple[str, ...]:
     """Detect installed optional extras for uv tool, pipx, or pip installations."""
     venv_root, found = Path(info.executable).parent.parent, []
     if info.method == "uv":
-        try:
-            reqs = tomllib.loads((venv_root / "uv-receipt.toml").read_text(encoding="utf-8")).get("tool", {}).get("requirements", [])
-        except (OSError, tomllib.TOMLDecodeError, AttributeError):
-            reqs = []
-        for req in reqs if isinstance(reqs, list) else []:
+        for req in _read_tool_meta("uv", venv_root) or []:
             if isinstance(req, dict) and _norm_pkg(str(req.get("name", ""))) == PACKAGE_NAME and isinstance(req.get("extras"), list):
                 found.extend(str(e).strip() for e in req["extras"])
             elif isinstance(req, str) and (m := _SPEC_EXTRAS_RE.match(req)) and _norm_pkg(m.group(1)) == PACKAGE_NAME:
                 found.extend(p.strip() for p in m.group(2).split(","))
-    elif info.method == "pipx" and (main_pkg := _read_pipx_main_package(info)):
+    elif info.method == "pipx" and isinstance((main_pkg := (_read_tool_meta("pipx", venv_root) or {}).get("main_package")), dict):
         if isinstance(main_pkg.get("package_or_url"), str) and (m := _SPEC_EXTRAS_RE.match(main_pkg["package_or_url"])) and _norm_pkg(m.group(1)) == PACKAGE_NAME:
             found.extend(p.strip() for p in m.group(2).split(","))
         if isinstance(main_pkg.get("extras"), list):
@@ -213,33 +227,25 @@ def _detect_pipx_is_global(info: InstallInfo, *, run: Callable[..., subprocess.C
 def manual_update_guidance(info: InstallInfo) -> str:
     if info.method == "editable":
         return "Editable checkout detected: run `git pull` and reinstall (e.g. `python -m pip install -e .`)."
-    if info.installer_marker == "uv":
-        return "Installed via uv outside `uv tool`: run `uv pip install --upgrade code-mower`."
-    return "Unmanaged installation: upgrade using the package manager or checkout that installed `code-mower`."
+    return "Installed via uv outside `uv tool`: run `uv pip install --upgrade code-mower`." if info.installer_marker == "uv" else "Unmanaged installation: upgrade using the package manager or checkout that installed `code-mower`."
 
 
 def _tool_python(info: InstallInfo, *, which: Callable[[str], str | None]) -> str:
-    exe_path, venv_root = Path(info.executable), Path(info.executable).parent.parent
-    ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    exe_path, venv_root, ver = Path(info.executable), Path(info.executable).parent.parent, f"{sys.version_info.major}.{sys.version_info.minor}"
     try:
         resolved, venv_resolved = exe_path.resolve(strict=True), venv_root.resolve(strict=True)
+        if not resolved.is_relative_to(venv_resolved) and resolved.is_file():
+            return str(resolved)
     except OSError:
-        resolved = venv_resolved = None
-    if resolved is not None and venv_resolved is not None and not resolved.is_relative_to(venv_resolved) and resolved.is_file():
-        return str(resolved)
+        pass
     try:
         cfg = {k.strip().lower(): v.strip() for line in (venv_root / "pyvenv.cfg").read_text(encoding="utf-8").splitlines() if "=" in line for k, v in [line.split("=", 1)]}
     except OSError:
         cfg = {}
     cands = ([Path(cfg["base-executable"])] if cfg.get("base-executable") else []) + ([Path(cfg["home"]) / n for n in (exe_path.name, f"python{ver}", "python3", "python", "python.exe")] if cfg.get("home") else [])
-    for cand in cands:
-        if cand.is_file() and not _path_under(cand, str(venv_root)):
-            return str(cand)
     if os.path.abspath(info.executable) == os.path.abspath(sys.executable) and sys.base_prefix != sys.prefix:
-        for rel in ("python.exe", f"bin/python{ver}", "bin/python3"):
-            if (cand := Path(sys.base_prefix) / rel).is_file():
-                return str(cand)
-    return ver if info.method == "uv" else (which(f"python{ver}") or f"python{ver}")
+        cands.extend(Path(sys.base_prefix) / rel for rel in ("python.exe", f"bin/python{ver}", "bin/python3"))
+    return next((str(c) for c in cands if c.is_file() and not _path_under(c, str(venv_root))), ver if info.method == "uv" else (which(f"python{ver}") or f"python{ver}"))
 
 
 def build_update_command(
@@ -251,13 +257,20 @@ def build_update_command(
     raw_extras = _detect_installed_extras(info) if extras is None else extras
     valid_extras = sorted({e.lower() for e in raw_extras if isinstance(e, str) and _EXTRA_RE.fullmatch(e)})
     spec = f"{PACKAGE_NAME}[{','.join(valid_extras)}]=={validate_version(version)}" if valid_extras else f"{PACKAGE_NAME}=={validate_version(version)}"
-    if info.method == "uv":
-        if not resolve("uv"):
-            raise SelfUpdateError("`uv` executable not found on PATH")
-        return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
-    if info.method == "pipx":
-        if not resolve("pipx"):
-            raise SelfUpdateError("`pipx` executable not found on PATH")
+    venv_root = Path(info.executable).parent.parent
+    if info.method in {"uv", "pipx"}:
+        if not resolve(info.method):
+            raise SelfUpdateError(f"`{info.method}` executable not found on PATH")
+        meta_file = venv_root / ("uv-receipt.toml" if info.method == "uv" else "pipx_metadata.json")
+        if meta_file.is_file():
+            if not _tool_owned(info.method, venv_root):
+                raise SelfUpdateError(f"cannot self-update: {info.method} environment is not owned by code-mower")
+            if info.method == "uv" and any(_req_pkg_name(r) != PACKAGE_NAME for r in (_read_tool_meta("uv", venv_root) or [])):
+                raise SelfUpdateError(f"cannot self-update: uv tool environment has custom --with dependencies; upgrade manually with `uv tool install --reinstall --refresh-package {PACKAGE_NAME} {spec} --with ...`")
+            if info.method == "pipx" and (_read_tool_meta("pipx", venv_root) or {}).get("injected_packages"):
+                raise SelfUpdateError("cannot self-update: pipx environment has injected packages that `pipx install --force` would drop; upgrade manually with pipx")
+        if info.method == "uv":
+            return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
         suffix = _detect_pipx_suffix(info)
         return ["pipx", "install", *(["--global"] if _detect_pipx_is_global(info, run=runner, env=env_map) else []), "--force", "--python", _tool_python(info, which=resolve), *([f"--suffix={suffix}"] if suffix else []), spec]
     if info.method == "pip":
