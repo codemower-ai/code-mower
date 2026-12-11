@@ -120,23 +120,49 @@ class AgentSetupTests(unittest.TestCase):
             rc_st, out_st, _ = _run_agent(["status", "--repo-root", str(repo), "--json"], env=env)
             self.assertEqual((rc2, rc_st, json.loads(out_st)["hook_status"], json.loads(out_st)["hook_builder"]), (0, 0, "installed", "claude"))
 
-            (repo / "app.py").write_text("x = 3\n", encoding="utf-8")
-            _git(repo, "add", "app.py")
-            _git(repo, "commit", "-m", "feat: via hook")
-            self.assertEqual(builder_lineage.extract_commit_builder_trailers(_git(repo, "log", "-1", "--format=%B")), ("claude",))
+            # Real git commits: normal, amend, `#`-prefixed subject, existing trailer block, and prose mention.
+            def _commit_msg(content: str, message: str) -> str:
+                (repo / "app.py").write_text(content, encoding="utf-8")
+                _git(repo, "add", "app.py")
+                _git(repo, "commit", "-m", message)
+                return _git(repo, "log", "-1", "--format=%B")
+
+            self.assertEqual(builder_lineage.extract_commit_builder_trailers(_commit_msg("x = 3\n", "feat: via hook")), ("claude",))
             _git(repo, "commit", "--amend", "--no-edit")
             self.assertEqual(builder_lineage.extract_commit_builder_trailers(_git(repo, "log", "-1", "--format=%B")), ("claude",))
 
+            hash_msg = _commit_msg("x = 4\n", "#123: fix bug")
+            self.assertTrue(hash_msg.startswith("#123: fix bug\n\nCODE_MOWER_BUILDER:claude"))
+            self.assertEqual(builder_lineage.extract_commit_builder_trailers(hash_msg), ("claude",))
+
+            signed_msg = _commit_msg("x = 5\n", "feat: signed\n\nSigned-off-by: Dev <dev@example.invalid>")
+            self.assertIn("Signed-off-by: Dev <dev@example.invalid>\nCODE_MOWER_BUILDER:claude", signed_msg)
+            self.assertEqual(builder_lineage.extract_commit_builder_trailers(signed_msg), ("claude",))
+
+            prose_msg = _commit_msg("x = 6\n", "feat: prose\n\nCODE_MOWER_BUILDER:foo\n\nMore prose.")
+            self.assertTrue(prose_msg.rstrip().endswith("More prose.\n\nCODE_MOWER_BUILDER:claude"))
+            self.assertEqual(builder_lineage.extract_commit_builder_trailers(prose_msg), ("claude",))
+
+            # Direct hook invocation preserves `#` and custom `;` comment lines and skips merge/squash.
             msg_file = tmp_path / "COMMIT_EDITMSG"
             msg_file.write_text("feat: with comments\n\n# Please enter commit message\n# On branch feat/demo\n", encoding="utf-8")
-            subprocess.run([str(hook_path), str(msg_file), ""], check=True)
+            subprocess.run([str(hook_path), str(msg_file), ""], cwd=repo, check=True)
             self.assertEqual(msg_file.read_text(encoding="utf-8"), "feat: with comments\n\nCODE_MOWER_BUILDER:claude\n# Please enter commit message\n# On branch feat/demo\n")
+
+            _git(repo, "config", "core.commentChar", ";")
+            semi_file = tmp_path / "COMMIT_SEMI"
+            semi_file.write_text("#123: keep hash\n\n; Please enter commit message\n; On branch feat/demo\n", encoding="utf-8")
+            subprocess.run([str(hook_path), str(semi_file), ""], cwd=repo, check=True)
+            self.assertEqual(semi_file.read_text(encoding="utf-8"), "#123: keep hash\n\nCODE_MOWER_BUILDER:claude\n; Please enter commit message\n; On branch feat/demo\n")
+            _git(repo, "config", "--unset", "core.commentChar")
+
             for source in ("merge", "squash"):
                 skip_file = tmp_path / f"MSG_{source}"
                 skip_file.write_text(f"orig {source}\n", encoding="utf-8")
-                subprocess.run([str(hook_path), str(skip_file), source], check=True)
+                subprocess.run([str(hook_path), str(skip_file), source], cwd=repo, check=True)
                 self.assertEqual(skip_file.read_text(encoding="utf-8"), f"orig {source}\n")
 
+            # Foreign existing hook is refused; non-directory config/hook parents return structured errors.
             foreign_repo = _init_repo(tmp_path / "foreign")
             foreign_hook = foreign_repo / ".git" / "hooks" / "prepare-commit-msg"
             foreign_hook.parent.mkdir(parents=True, exist_ok=True)
@@ -145,6 +171,14 @@ class AgentSetupTests(unittest.TestCase):
             self.assertEqual((rc_for, json.loads(out_for)["error_code"]), (2, "HOOK_CONFLICT"))
             self.assertEqual(foreign_hook.read_text(encoding="utf-8"), "#!/bin/sh\necho custom hook\n")
             self.assertFalse((tmp_path / "cfg-foreign" / "agent.json").exists())
+
+            blocker_file = tmp_path / "not-a-dir"
+            blocker_file.write_text("file\n", encoding="utf-8")
+            rc_cfg_err, out_cfg_err, _ = _run_agent(["setup", "--builder", "codex", "--json"], env={"CODE_MOWER_CONFIG_DIR": str(blocker_file)})
+            self.assertEqual((rc_cfg_err, json.loads(out_cfg_err)["error_code"]), (2, "CONFIG_ERROR"))
+            _git(foreign_repo, "config", "core.hooksPath", str(blocker_file))
+            rc_hk_err, out_hk_err, _ = _run_agent(["setup", "--builder", "codex", "--install-hook", "--repo-root", str(foreign_repo), "--json"], env={"CODE_MOWER_CONFIG_DIR": str(tmp_path / "cfg-hk")})
+            self.assertEqual((rc_hk_err, json.loads(out_hk_err)["error_code"]), (2, "HOOK_ERROR"))
 
 
 if __name__ == "__main__":

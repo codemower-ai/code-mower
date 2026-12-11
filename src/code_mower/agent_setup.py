@@ -72,10 +72,10 @@ def _check_no_symlink(path: Path, code: str) -> None:
 
 def _atomic_write_text(path: Path, content: str, *, mode: int, dir_mode: int | None, symlink_code: str, write_code: str, error_msg: str) -> None:
     _check_no_symlink(path, symlink_code)
-    path.parent.mkdir(parents=True, exist_ok=True, **({"mode": dir_mode} if dir_mode is not None else {}))
-    _check_no_symlink(path, symlink_code)
     tmp_path: Path | None = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True, **({"mode": dir_mode} if dir_mode is not None else {}))
+        _check_no_symlink(path, symlink_code)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as fh:
             tmp_path = Path(fh.name)
             os.chmod(tmp_path, mode)
@@ -94,10 +94,12 @@ def _read_agent_config(config_path: Path) -> str | None:
     _check_no_symlink(config_path, "INVALID_CONFIG")
     if not config_path.exists():
         return None
-    if not config_path.is_file() or config_path.stat().st_size > MAX_CONFIG_BYTES:
-        raise AgentSetupError("INVALID_CONFIG", "agent config path must be a regular file within size limit")
     try:
+        if not config_path.is_file() or config_path.stat().st_size > MAX_CONFIG_BYTES:
+            raise AgentSetupError("INVALID_CONFIG", "agent config path must be a regular file within size limit")
         data = json.loads(config_path.read_text(encoding="utf-8"))
+    except AgentSetupError:
+        raise
     except (OSError, ValueError) as exc:
         raise AgentSetupError("INVALID_CONFIG", "unable to parse agent.json configuration") from exc
     if not isinstance(data, dict) or data.get("schema") != AGENT_CONFIG_SCHEMA:
@@ -146,17 +148,71 @@ def render_prepare_commit_msg_hook(builder: str) -> str:
         f'MSG_FILE="${{1:-}}"\nCOMMIT_SOURCE="${{2:-}}"\nBUILDER="{canonical}"\n'
         '[ -n "$MSG_FILE" ] && [ -f "$MSG_FILE" ] || exit 0\n'
         'case "$COMMIT_SOURCE" in merge|squash) exit 0 ;; esac\n'
+        'CLEANUP="$(git config --get commit.cleanup 2>/dev/null || printf default)"\n'
+        'case "$CLEANUP" in\n'
+        '  strip|scissors) MODE="$CLEANUP" ;;\n'
+        '  whitespace|verbatim) MODE="none" ;;\n'
+        '  *) case "$COMMIT_SOURCE" in message) MODE="none" ;; *) MODE="strip" ;; esac ;;\n'
+        'esac\n'
+        'CC="$(git config --get core.commentString 2>/dev/null || git config --get core.commentChar 2>/dev/null || printf "#")"\n'
+        '[ -n "$CC" ] || CC="#"\n'
         'TMP_FILE="$(mktemp "${MSG_FILE}.code-mower.XXXXXX")"\ntrap \'rm -f "$TMP_FILE"\' EXIT\n'
-        "if awk -v builder=\"$BUILDER\" '\n"
-        "  BEGIN { in_c = 0; bn = 0; cn = 0; has = 0 }\n"
-        "  { sub(/\\r$/, \"\"); if (!in_c && $0 ~ /^#/) in_c = 1;\n"
-        "    if (in_c) c[++cn] = $0; else { b[++bn] = $0; if (tolower($0) ~ /^[ \\t]*code_mower_builder[ \\t]*:/) has = 1 } }\n"
-        "  END { if (has || (bn == 0 && cn == 0)) exit 42;\n"
-        "    while (bn > 0 && b[bn] ~ /^[ \\t]*$/) bn--;\n"
-        "    for (i = 1; i <= bn; i++) print b[i];\n"
-        "    if (bn > 0) print \"\"; else { print \"\"; print \"\" }\n"
-        "    print \"CODE_MOWER_BUILDER:\" builder; for (i = 1; i <= cn; i++) print c[i] }\n"
-        "' \"$MSG_FILE\" > \"$TMP_FILE\"; then mv \"$TMP_FILE\" \"$MSG_FILE\"; trap - EXIT\n"
+        'if CM_BUILDER="$BUILDER" CM_MODE="$MODE" CM_CC="$CC" awk \'\n'
+        '  BEGIN { builder = ENVIRON["CM_BUILDER"]; mode = ENVIRON["CM_MODE"]; cc = ENVIRON["CM_CC"] }\n'
+        '  { sub(/\\r$/, ""); L[++N] = $0 }\n'
+        '  END {\n'
+        '    if (cc == "auto") {\n'
+        '      cc = "#"\n'
+        '      for (i = 1; i <= N; i++) if (L[i] ~ /^[#;@!$%^&|:] -+ >8 -+/) { cc = substr(L[i], 1, 1); break }\n'
+        '      if (cc == "#") for (i = N; i >= 1; i--) if (L[i] !~ /^[ \\t]*$/) { c = substr(L[i], 1, 1); if (index("#;@!$%^&|:", c) > 0) cc = c; break }\n'
+        '    }\n'
+        '    cut = N + 1\n'
+        '    if (mode == "scissors" || mode == "strip") {\n'
+        '      sc = N + 1\n'
+        '      for (i = 1; i <= N; i++) if (index(L[i], cc " ") == 1 && L[i] ~ /-+ >8 -+/) { sc = i; break }\n'
+        '      if (mode == "scissors") { cut = sc }\n'
+        '      else {\n'
+        '        seen_c = (sc <= N); first_c = sc; i = sc - 1\n'
+        '        while (i >= 1) {\n'
+        '          if (L[i] ~ /^[ \\t]*$/) i--\n'
+        '          else if (index(L[i], cc) == 1) { seen_c = 1; first_c = i; i-- }\n'
+        '          else break\n'
+        '        }\n'
+        '        if (seen_c) cut = first_c\n'
+        '      }\n'
+        '    }\n'
+        '    bn = cut - 1; while (bn > 0 && L[bn] ~ /^[ \\t]*$/) bn--\n'
+        '    if (bn == 0 && cut > N) exit 42\n'
+        '    pcount = 0; in_p = 0; pstart = 1\n'
+        '    for (i = 1; i <= bn; i++) {\n'
+        '      if (L[i] ~ /^[ \\t]*$/) in_p = 0\n'
+        '      else if (!in_p) { in_p = 1; pcount++; pstart = i }\n'
+        '    }\n'
+        '    is_tr = 0; has_b = 0\n'
+        '    if (pcount >= 2) {\n'
+        '      is_tr = 1; u = 0\n'
+        '      for (i = pstart; i <= bn; i++) {\n'
+        '        ln = L[i]\n'
+        '        if (ln ~ /^[ \\t]+[^ \\t]/) {\n'
+        '          if (u == 0) { is_tr = 0; break }\n'
+        '          sub(/^[ \\t]+/, "", ln); sub(/[ \\t]+$/, "", ln); U[u] = U[u] " " ln\n'
+        '        } else if (ln ~ /^[A-Za-z][A-Za-z0-9_-]*[ \\t]*:/) {\n'
+        '          sub(/^[ \\t]+/, "", ln); sub(/[ \\t]+$/, "", ln); U[++u] = ln\n'
+        '        } else { is_tr = 0; break }\n'
+        '      }\n'
+        '      if (is_tr) for (j = 1; j <= u; j++) {\n'
+        '        if (tolower(U[j]) ~ /^code_mower_builder[ \\t]*:/) has_b = 1\n'
+        '        else if (U[j] !~ /^[A-Za-z][A-Za-z0-9_-]*[ \\t]*:[ \\t]*[^ \\t]/) { is_tr = 0; break }\n'
+        '      }\n'
+        '    }\n'
+        '    if (is_tr && has_b) exit 42\n'
+        '    for (i = 1; i <= bn; i++) print L[i]\n'
+        '    if (bn == 0) { print ""; print "" }\n'
+        '    else if (!is_tr) print ""\n'
+        '    print "CODE_MOWER_BUILDER:" builder\n'
+        '    for (i = cut; i <= N; i++) print L[i]\n'
+        '  }\n'
+        '\' "$MSG_FILE" > "$TMP_FILE"; then mv "$TMP_FILE" "$MSG_FILE"; trap - EXIT\n'
         'else rc=$?; [ "$rc" -eq 42 ] && exit 0; exit "$rc"; fi\n'
     )
 
@@ -201,6 +257,8 @@ def _validate_hook_target(repo_root: Path) -> Path:
         raise AgentSetupError("GIT_ERROR", "unable to resolve git hooks directory; pass a valid --repo-root")
     if status == "foreign":
         raise AgentSetupError("HOOK_CONFLICT", f"existing prepare-commit-msg hook is not managed by Code Mower ({MANAGED_HOOK_MARKER} missing); refusing to overwrite")
+    if hook_path.parent.exists() and not hook_path.parent.is_dir():
+        raise AgentSetupError("HOOK_ERROR", f"git hooks directory path is not a directory: {hook_path.parent}")
     return hook_path
 
 
