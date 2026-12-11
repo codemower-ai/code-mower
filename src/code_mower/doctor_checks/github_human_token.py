@@ -51,14 +51,15 @@ def _iter_strings(obj: Any, *, key: str = "") -> Sequence[tuple[str, str]]:
 
 
 _APP_IF_ENABLED_RE = re.compile(
-    r"^(?:true|steps\.[\w-]+\.outputs\.enabled\s*==\s*['\"]true['\"]|"
+    r"^(?:true|"
     r"secrets\.CODE_MOWER_APP_ID\s*!=\s*['\"]{2}\s*&&\s*secrets\.CODE_MOWER_APP_PRIVATE_KEY\s*!=\s*['\"]{2}|"
     r"secrets\.CODE_MOWER_APP_PRIVATE_KEY\s*!=\s*['\"]{2}\s*&&\s*secrets\.CODE_MOWER_APP_ID\s*!=\s*['\"]{2})$",
     flags=re.IGNORECASE,
 )
+_STEP_ENABLED_IF_RE = re.compile(r"^steps\.([\w-]+)\.outputs\.enabled\s*==\s*['\"]true['\"]$", flags=re.IGNORECASE)
 
 
-def _step_if_allows_app_token(step: Mapping[str, Any]) -> bool:
+def _step_if_is_unconditional(step: Mapping[str, Any]) -> bool:
     if "if" not in step or step["if"] is None or step["if"] is True:
         return True
     if step["if"] is False or not isinstance(step["if"], str):
@@ -66,14 +67,44 @@ def _step_if_allows_app_token(step: Mapping[str, Any]) -> bool:
     expr = step["if"].strip()
     if expr.startswith("${{") and expr.endswith("}}"):
         expr = expr[3:-2].strip()
-    return bool(_APP_IF_ENABLED_RE.fullmatch(expr))
+    return expr.casefold() == "true"
 
 
-def _step_app_token_id(step: Mapping[str, Any]) -> str | None:
+def _step_app_check_id(step: Mapping[str, Any]) -> str | None:
+    if not step.get("id") or not _step_if_is_unconditional(step):
+        return None
+    env_block = step.get("env")
+    run_text = str(step.get("run") or "")
+    if not isinstance(env_block, Mapping) or "enabled=true" not in run_text:
+        return None
+    env_text = "\n".join(text for _k, text in _iter_strings(env_block))
+    if (
+        re.search(rf"\b{_secret_ref_pattern(GITHUB_APP_ID_SECRET)}\s*!=\s*['\"]{{2}}", env_text, flags=re.IGNORECASE)
+        and re.search(rf"\b{_secret_ref_pattern(GITHUB_APP_PRIVATE_KEY_SECRET)}\s*!=\s*['\"]{{2}}", env_text, flags=re.IGNORECASE)
+    ):
+        return str(step["id"]).strip().casefold()
+    return None
+
+
+def _step_if_allows_app_token(step: Mapping[str, Any], *, verified_check_ids: frozenset[str] = frozenset()) -> bool:
+    if "if" not in step or step["if"] is None or step["if"] is True:
+        return True
+    if step["if"] is False or not isinstance(step["if"], str):
+        return False
+    expr = step["if"].strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    if _APP_IF_ENABLED_RE.fullmatch(expr):
+        return True
+    match = _STEP_ENABLED_IF_RE.fullmatch(expr)
+    return bool(match and match.group(1).casefold() in verified_check_ids)
+
+
+def _step_app_token_id(step: Mapping[str, Any], *, verified_check_ids: frozenset[str] = frozenset()) -> str | None:
     uses = str(step.get("uses") or "").strip().casefold()
     if not uses.startswith("actions/create-github-app-token@"):
         return None
-    if not _step_if_allows_app_token(step):
+    if not _step_if_allows_app_token(step, verified_check_ids=verified_check_ids):
         return None
     with_block = step.get("with")
     if not isinstance(with_block, Mapping) or not step.get("id"):
@@ -230,7 +261,7 @@ def _workflow_dispatch_token_status(text: str, *, secret_name: str) -> str:
     if not isinstance(doc, Mapping):
         return "required"
     if _is_workflow_call_only(doc):
-        return "ok"
+        return "workflow_call_only"
     if not isinstance(doc.get("jobs"), Mapping):
         return "required"
     if any(_DYNAMIC_SECRET_BRACKET_RE.search(val) for _k, val in _iter_strings(doc)):
@@ -264,6 +295,7 @@ def _workflow_dispatch_token_status(text: str, *, secret_name: str) -> str:
             uninspectable = True
             continue
         app_ids: set[str] = set()
+        check_ids: set[str] = set()
         for step in steps or []:
             if not isinstance(step, Mapping):
                 continue
@@ -277,7 +309,9 @@ def _workflow_dispatch_token_status(text: str, *, secret_name: str) -> str:
                 for key, val in _iter_strings(step)
             ):
                 return "required"
-            if (minted_id := _step_app_token_id(step)) and _step_app_token_dispatch_capable(step):
+            if (check_id := _step_app_check_id(step)):
+                check_ids.add(check_id)
+            if (minted_id := _step_app_token_id(step, verified_check_ids=frozenset(check_ids))) and _step_app_token_dispatch_capable(step):
                 app_ids.add(minted_id)
     return "uninspectable" if uninspectable else "ok"
 
@@ -302,6 +336,7 @@ def _job_has_write_app_automerge_fallback(job: Mapping[str, Any]) -> bool:
     if not isinstance(steps, list):
         return False
     write_app_ids: set[str] = set()
+    check_ids: set[str] = set()
     automerge_steps = 0
     for step in steps:
         if not isinstance(step, Mapping):
@@ -321,7 +356,9 @@ def _job_has_write_app_automerge_fallback(job: Mapping[str, Any]) -> bool:
             )
             if not covered:
                 return False
-        if (minted_id := _step_app_token_id(step)) and _step_app_token_write_capable(step):
+        if (check_id := _step_app_check_id(step)):
+            check_ids.add(check_id)
+        if (minted_id := _step_app_token_id(step, verified_check_ids=frozenset(check_ids))) and _step_app_token_write_capable(step):
             write_app_ids.add(minted_id)
     return automerge_steps > 0
 
@@ -389,6 +426,7 @@ def workflows_requiring_dispatch_token(repo_root: Path | None, *, secret_name: s
         return None
     requiring: list[str] = []
     uninspectable = False
+    inspected_active = 0
     for path in sorted(workflows_dir.iterdir()):
         if path.suffix not in {".yml", ".yaml"} or not path.is_file():
             continue
@@ -397,13 +435,16 @@ def workflows_requiring_dispatch_token(repo_root: Path | None, *, secret_name: s
         except (OSError, UnicodeDecodeError):
             return None
         status = _workflow_dispatch_token_status(text, secret_name=secret_name)
+        if status == "workflow_call_only":
+            continue
+        inspected_active += 1
         if status == "required":
             requiring.append(f".github/workflows/{path.name}")
         elif status == "uninspectable":
             uninspectable = True
     if requiring:
         return tuple(requiring)
-    return None if uninspectable else ()
+    return None if (uninspectable or inspected_active == 0) else ()
 
 
 def _owner_surface_value(

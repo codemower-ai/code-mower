@@ -121,29 +121,41 @@ def check_branch_protection(
                 )
             patched, patch_detail = _github_api_patch_json(gh_path, patch_endpoint, payload=patch_payload, http_timeout=http_timeout)
             if patched is not None:
-                result_checks = patched.get("checks")
-                if not isinstance(result_checks, list):
+                verified_doc: Mapping[str, Any] = patched
+                if not isinstance(patched.get("checks"), list) or "strict" not in patched:
                     refreshed, _ = _github_api_json(gh_path, patch_endpoint, http_timeout=http_timeout)
-                    result_checks = refreshed.get("checks") if isinstance(refreshed, Mapping) else None
+                    if isinstance(refreshed, Mapping):
+                        verified_doc = refreshed
+                result_checks = verified_doc.get("checks")
+                verified_strict = verified_doc.get("strict")
                 verified_bindings = [
                     {"context": str(c["context"]), "app_id": c.get("app_id")}
                     for c in (result_checks if isinstance(result_checks, list) else ())
                     if isinstance(c, Mapping) and c.get("context")
                 ]
-                matching = [b for b in verified_bindings if b["context"] == required_status_context]
-                if matching and all(b["app_id"] == gate_app_id for b in matching):
+                expected_pairs = {
+                    (str(c["context"]), None if c.get("app_id") == ANY_SOURCE_PATCH_APP_ID else c.get("app_id"))
+                    for c in patch_payload["checks"]
+                }
+                actual_pairs = {(str(b["context"]), b["app_id"]) for b in verified_bindings}
+                if (
+                    isinstance(verified_strict, bool)
+                    and verified_strict == patch_payload["strict"]
+                    and len(verified_bindings) == len(patch_payload["checks"])
+                    and actual_pairs == expected_pairs
+                ):
                     return DoctorCheck(
                         name="github.branch_protection",
                         status=STATUS_PASS,
                         message=f"{slug}@{default_branch} updated {required_status_context} binding to {target_label}",
-                        detail={**base_detail, "fixed": True, "strict": patch_payload["strict"], "required_status_contexts": [str(b["context"]) for b in verified_bindings], "required_status_check_count": len(verified_bindings), "required_status_check_bindings": verified_bindings},
+                        detail={**base_detail, "fixed": True, "strict": verified_strict, "required_status_contexts": [str(b["context"]) for b in verified_bindings], "required_status_check_count": len(verified_bindings), "required_status_check_bindings": verified_bindings},
                     )
                 return DoctorCheck(
                     name="github.branch_protection",
                     status=STATUS_FAIL,
-                    message=f"PATCH succeeded for {slug}@{default_branch} but {required_status_context} binding did not verify as {target_label}",
-                    detail={**base_detail, "fix_attempted": True, "verified": False, "required_status_check_bindings": verified_bindings, "planned_patch": patch_payload},
-                    remediation=f"Inspect `{patch_endpoint}` and verify `{required_status_context}` has `app_id: {json.dumps(gate_app_id)}`.",
+                    message=f"PATCH succeeded for {slug}@{default_branch} but resulting checks or strict setting did not verify",
+                    detail={**base_detail, "fix_attempted": True, "verified": False, "strict": verified_strict, "required_status_check_bindings": verified_bindings, "planned_patch": patch_payload},
+                    remediation=f"Inspect `{patch_endpoint}` and verify `strict` and all required checks match the planned PATCH.",
                 )
             return DoctorCheck(
                 name="github.branch_protection",

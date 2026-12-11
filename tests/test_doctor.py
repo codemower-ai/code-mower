@@ -81,13 +81,17 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         ):
             inspect_fail = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", fix_branch_protection=True)
         self.assertEqual((inspect_fail.status, inspect_fail.detail["fix_aborted"]), ("fail", True))
-        relocked = {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 15368}]}
-        with (
-            mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(payload, {})),
-            mock.patch("code_mower.doctor_checks.github_branch._github_api_patch_json", return_value=(relocked, {})),
+        for bad_resp in (
+            {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 15368}]},
+            {"strict": False, "checks": verified_resp["checks"]},
+            {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": None}]},
         ):
-            unverified = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, github_app_configured=True, fix_branch_protection=True)
-        self.assertEqual((unverified.status, unverified.detail["verified"]), ("fail", False))
+            with (
+                mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(payload, {})),
+                mock.patch("code_mower.doctor_checks.github_branch._github_api_patch_json", return_value=(bad_resp, {})),
+            ):
+                unverified = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, github_app_configured=True, fix_branch_protection=True)
+            self.assertEqual((unverified.status, unverified.detail["verified"]), ("fail", False))
 
     def test_github_api_patch_json_uses_shell_false_and_stdin_json(self) -> None:
         completed = subprocess.CompletedProcess(args=[], returncode=0, stdout='{"strict": true}', stderr="")
@@ -110,9 +114,13 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             wf_dir = Path(tmp) / ".github" / "workflows"
             wf_dir.mkdir(parents=True)
-            # Standard gate workflow with permission-contents: read cannot perform auto-merge via App token.
+            # Empty .github/workflows/ directory is treated as uninspectable (retains PAT check).
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
+                empty_dir = check_human_automation_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, lanes=lanes, http_timeout=1, adoption=True, github_app_secrets_present=True, repo_root=Path(tmp))
+            self.assertEqual((empty_dir.status, empty_dir.detail["workflows_inspected"]), ("warn", False))
+            # Standard gate workflow with verified app-token-check producer + permission-contents: read passes PAT check, fails auto-merge.
             (wf_dir / "code-mower-gate.yml").write_text(
-                "jobs:\n  gate:\n    steps:\n      - id: App-Token\n        if: steps.app-token-check.outputs.enabled == 'true'\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: read\n          permission-issues: write\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
+                "jobs:\n  gate:\n    steps:\n      - id: app-token-check\n        env:\n          HAS_APP_ID: ${{ secrets.CODE_MOWER_APP_ID != '' }}\n          HAS_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY != '' }}\n        run: echo enabled=true >> $GITHUB_OUTPUT\n      - id: App-Token\n        if: steps.app-token-check.outputs.enabled == 'true'\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n        with:\n          app-id: ${{ secrets.code_mower_app_id }}\n          private-key: ${{ secrets.code_mower_app_private_key }}\n          permission-contents: read\n          permission-issues: write\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.dispatch_token }}\n          CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}\n        run: 'automerge_token=\"${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}\"'\n",
                 encoding="utf-8",
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json") as api_mock:
@@ -131,9 +139,10 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 automerge_app = check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp))
             self.assertEqual((automerge_app.status, automerge_app.detail["credential_source"], automerge_app.detail["capability_verified"]), ("pass", "github_app_fallback", False))
             self.assertIn("Contents:write", automerge_app.detail["verification_note"])
-            # Disabled (`if: false`), non-`actions/create-github-app-token@`, read-only `permission-issues: read`, or scoped App token omitting `permission-contents` does NOT waive DISPATCH_TOKEN.
+            # Disabled (`if: false`), unverified `steps.<id>.outputs.enabled`, non-`actions/create-github-app-token@`, read-only `permission-issues: read`, or scoped App token omitting `permission-contents` does NOT waive DISPATCH_TOKEN.
             for bad_step in (
                 "      - id: app-token\n        if: false\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+                "      - id: app-token\n        if: steps.unverified-check.outputs.enabled == 'true'\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
                 "      - id: app-token\n        uses: custom/not-app-token@v1\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
                 "      - id: app-token\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          permission-issues: read\n          permission-pull-requests: write\n          permission-contents: read\n",
                 "      - id: app-token\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          permission-issues: write\n          permission-pull-requests: write\n",
