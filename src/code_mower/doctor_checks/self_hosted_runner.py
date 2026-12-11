@@ -91,10 +91,10 @@ def load_runner_environment(
 
     parsed = parse_env_file(path)
     merged = dict(os.environ if environ is None else environ)
+    for name in RUNNER_ROOT_ENV_NAMES:
+        merged.pop(name, None)
     merged.update(parsed)
     if not any(str(parsed.get(name, "")).strip() for name in RUNNER_ROOT_ENV_NAMES):
-        for name in RUNNER_ROOT_ENV_NAMES:
-            merged.pop(name, None)
         merged["CODE_MOWER_RUNNER_ROOT"] = str(path.resolve().parent)
     return merged
 

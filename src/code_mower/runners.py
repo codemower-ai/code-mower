@@ -133,12 +133,21 @@ def _lstat(path: Path, kind: str | None = None) -> os.stat_result | None:
     return st
 
 
+def _load_plist_checked(path: Path) -> tuple[os.stat_result | None, dict[str, Any] | None, str | None]:
+    if not (st := _lstat(path, "reg")):
+        return None, None, f"unreadable LaunchAgent plist ({path}): not a regular file"
+    try:
+        pl = plistlib.loads(path.read_bytes())
+    except (OSError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError, ValueError) as exc:
+        return None, None, f"unreadable or malformed LaunchAgent plist ({path}): {exc}"
+    if not isinstance(pl, dict):
+        return None, None, f"malformed LaunchAgent plist ({path}): top-level object is not a dictionary"
+    return st, pl, None
+
+
 def _load_plist(path: Path) -> tuple[os.stat_result, dict[str, Any]] | None:
-    if st := _lstat(path, "reg"):
-        with suppress(OSError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError, ValueError):
-            if isinstance(pl := plistlib.loads(path.read_bytes()), dict):
-                return st, pl
-    return None
+    st, pl, _ = _load_plist_checked(path)
+    return (st, pl) if (st is not None and pl is not None) else None
 
 
 def _run_proc(argv: Sequence[str], *, run: RunFn, timeout: float, label: str, env: Mapping[str, str] | None = None, cwd: str | None = None, scrub: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -344,8 +353,8 @@ def _parse_systemd_service(text: str) -> tuple[str, str | None]:
     return wd, svc_user
 
 
-def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, systemd_dir: Path | None = None, system_systemd_dir: Path | None = None) -> tuple[list[dict[str, Any]], list[str]]:
-    by_dir, sc_plists = {}, []
+def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, systemd_dir: Path | None = None, system_systemd_dir: Path | None = None) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    by_dir, sc_plists, plist_errors = {}, [], []
     if (scan_dir := runners_dir if runners_dir is not None else (home / DEFAULT_RUNNERS_DIR if home else None)) is not None:
         try:
             children = sorted(scan_dir.iterdir()) if scan_dir.is_dir() else []
@@ -376,8 +385,11 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
         except OSError as exc:
             raise RunnerError(f"cannot inspect LaunchAgents directory {launch_agents}: {exc}") from exc
         for p in plists:
-            if loaded := _load_plist(p):
-                pl = loaded[1]
+            _, pl, pl_err = _load_plist_checked(p)
+            if pl_err is not None:
+                plist_errors.append(pl_err)
+                continue
+            if pl is not None:
                 sc_plists.append(str(p)) if (has_sc := pl.get("SessionCreate") is True) else None
                 if wd := (pl["WorkingDirectory"] if isinstance(pl.get("WorkingDirectory"), str) and pl["WorkingDirectory"].strip() else (str(Path(pl["ProgramArguments"][0]).parent) if isinstance(pl.get("ProgramArguments"), list) and pl["ProgramArguments"] and isinstance(pl["ProgramArguments"][0], str) else "")):
                     _merge(wd, "launchd", str(pl.get("Label") or p.stem), has_sc, plist_path=str(p))
@@ -410,7 +422,7 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
                 continue
             if wd:
                 _merge(wd, "systemd", unit.name)
-    return sorted(by_dir.values(), key=lambda r: (r["name"], r["directory"])), sc_plists
+    return sorted(by_dir.values(), key=lambda r: (r["name"], r["directory"])), sc_plists, plist_errors
 
 
 def _run_ssh_json(host: str, remote_argv: Sequence[str], *, run: RunFn, extras: Mapping[str, str | Path | None] | None = None, timeout: float = SSH_TIMEOUT) -> dict[str, Any]:
@@ -494,7 +506,7 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
         return _run_ssh_json(host, ["code-mower", "runners", "status", "--json"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_STATUS_SSH_TIMEOUT)
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
-    runners, sc_plists = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
+    runners, sc_plists, plist_errors = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
     for r in runners:
         r["code_mower_runner"] = _is_code_mower_runner(r, home=base_home, runners_dir=exp_runners_dir)
     cm_runners = [r for r in runners if r["code_mower_runner"]]
@@ -550,6 +562,7 @@ def run_runners_status(*, host: str | None = None, runners_dir: str | Path | Non
             other_venv_issues.append(f"runner {r['name']} interpreter ({probe_py}) version ({r_ver}) differs from CLI version ({current_version})")
     issues = [
         *([f"SessionCreate=true detected in {len(cm_sc_plists)} LaunchAgent plist(s) (blocks macOS Keychain)"] if cm_sc_plists else []),
+        *plist_errors,
         *invalid_py_issues,
         *([f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)}); pass --venv-path explicitly"] if conflicting_venvs else []),
         *(f"runner {r['name']} .env is missing {RUNNER_PYTHON_ENV_KEY}" for r in cm_runners if (r.get("configured") or r.get("service_type") != "directory") and not r.get("python_path") and not r.get("env_read_error")),

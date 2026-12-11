@@ -103,6 +103,15 @@ class RunnerEnvironmentTests(unittest.TestCase):
         self.assertEqual(loaded["CODE_MOWER_RUNNER_ROOT"], str(Path(tmp).resolve()))
         self.assertNotIn("RUNNER_ROOT", loaded)
 
+        with tempfile.TemporaryDirectory() as tmp2:
+            env_file2 = Path(tmp2) / ".env"
+            env_file2.write_text("ACTIONS_RUNNER_ROOT=/target/runner-b\n", encoding="utf-8")
+            env_file2.chmod(0o600)
+            loaded2 = load_runner_environment(env_file2, environ={"CODE_MOWER_RUNNER_ROOT": "/ambient/runner-a"})
+
+        self.assertNotIn("CODE_MOWER_RUNNER_ROOT", loaded2)
+        self.assertEqual(loaded2["ACTIONS_RUNNER_ROOT"], "/target/runner-b")
+
     def test_load_runner_environment_rejects_broad_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / ".env"

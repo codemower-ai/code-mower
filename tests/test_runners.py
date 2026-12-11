@@ -115,6 +115,7 @@ class RunnersTests(unittest.TestCase):
             self.assertEqual(runners.detect_local_runner_venv(home=home, env={"HOME": str(home)}), Path(os.path.abspath(str(venv))))
             self.assertNotIn("fixture-secret-val", json.dumps(rep) + runners.render_runners_text(rep))
             self.assertIn("SessionCreate=true", runners.render_runners_text(rep))
+            self.assertTrue(any("actions.runner.corrupted.plist" in i and "malformed LaunchAgent plist" in i for i in rep["issues"]))
             self.assertTrue(any("beta-runner" in i and "missing required service variables" in i for i in rep["issues"]))
             # Even with matching venv and no SessionCreate, missing_required_env marks status unhealthy; malformed gitHubUrl does not crash
             only_env = home / "env-check-runners/r-missing-lang"
