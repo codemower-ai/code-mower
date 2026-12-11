@@ -149,6 +149,8 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 "      - id: app-token\n        uses: custom/not-app-token@v1\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
                 "      - id: app-token\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          permission-issues: read\n          permission-pull-requests: write\n          permission-contents: read\n",
                 "      - id: app-token\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          permission-issues: write\n          permission-pull-requests: write\n",
+                "      - id: app-token\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          repositories: other-repo\n",
+                "      - id: app-token\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          owner: other-org\n",
             ):
                 (wf_dir / "code-mower-gate.yml").write_text(f"jobs:\n  gate:\n    steps:\n{bad_step}      - env:\n          GH_TOKEN: ${{{{ steps.app-token.outputs.token || secrets.DISPATCH_TOKEN }}}}\n        run: 'automerge_token=\"${{CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${{GH_TOKEN:-}}}}\"'\n", encoding="utf-8")
                 with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})):
@@ -166,9 +168,16 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
             )
             with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[(None, {"returncode": 1}), (None, {"returncode": 1})]):
                 self.assertEqual(check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp)).status, "fail")
-            # Direct write-capable GH_TOKEN on `gh pr merge --auto` passes even when an unused `on: workflow_call` reusable gate exists.
+            # Multiline `gh pr merge \\\n  --auto` without App token is recognized as an uncovered auto-merge step.
             (wf_dir / "code-mower-gate.yml").write_text(
-                "on: pull_request_target\njobs:\n  gate:\n    steps:\n      - id: app-token\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          permission-contents: write\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token }}\n        run: gh pr merge --auto\n",
+                "on: pull_request_target\njobs:\n  gate:\n    steps:\n      - run: |\n          gh pr merge 123 \\\n            --auto\n",
+                encoding="utf-8",
+            )
+            with mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", side_effect=[(None, {"returncode": 1}), (None, {"returncode": 1})]):
+                self.assertEqual(check_gate_automerge_token(gh_path="/usr/bin/gh", slug="owner/repo", config=cfg, http_timeout=1, promoted=True, github_app_secrets_present=True, repo_root=Path(tmp)).status, "fail")
+            # Direct write-capable GH_TOKEN on multiline `gh pr merge \\\n  --auto` passes even when an unused `on: workflow_call` reusable gate exists.
+            (wf_dir / "code-mower-gate.yml").write_text(
+                "on: pull_request_target\njobs:\n  gate:\n    steps:\n      - id: app-token\n        uses: actions/create-github-app-token@v2\n        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n          permission-contents: write\n          permission-pull-requests: write\n      - env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token }}\n        run: |\n          gh pr merge 123 \\\n            --auto\n",
                 encoding="utf-8",
             )
             (wf_dir / "code-mower-gate-reusable.yml").write_text(

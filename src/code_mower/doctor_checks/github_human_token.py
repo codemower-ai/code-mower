@@ -100,6 +100,30 @@ def _step_if_allows_app_token(step: Mapping[str, Any], *, verified_check_ids: fr
     return bool(match and match.group(1).casefold() in verified_check_ids)
 
 
+_CURRENT_OWNER_EXPR_RE = re.compile(r"^\$\{\{\s*github\.repository_owner\s*\}\}$", flags=re.IGNORECASE)
+_CURRENT_REPO_EXPR_RE = re.compile(
+    r"^\$\{\{\s*(?:github\.event\.repository\.name|github\.repository)\s*\}\}$",
+    flags=re.IGNORECASE,
+)
+
+
+def _step_app_token_scope_valid(with_block: Mapping[str, Any]) -> bool:
+    for raw_k, raw_v in with_block.items():
+        key = str(raw_k).casefold()
+        if key not in {"owner", "repositories"} or raw_v is None:
+            continue
+        if not isinstance(raw_v, str):
+            return False
+        val = raw_v.strip()
+        if not val:
+            continue
+        if key == "owner" and not _CURRENT_OWNER_EXPR_RE.fullmatch(val):
+            return False
+        if key == "repositories" and not _CURRENT_REPO_EXPR_RE.fullmatch(val):
+            return False
+    return True
+
+
 def _step_app_token_id(step: Mapping[str, Any], *, verified_check_ids: frozenset[str] = frozenset()) -> str | None:
     uses = str(step.get("uses") or "").strip().casefold()
     if not uses.startswith("actions/create-github-app-token@"):
@@ -107,7 +131,7 @@ def _step_app_token_id(step: Mapping[str, Any], *, verified_check_ids: frozenset
     if not _step_if_allows_app_token(step, verified_check_ids=verified_check_ids):
         return None
     with_block = step.get("with")
-    if not isinstance(with_block, Mapping) or not step.get("id"):
+    if not isinstance(with_block, Mapping) or not step.get("id") or not _step_app_token_scope_valid(with_block):
         return None
     with_text = "\n".join(text for _k, text in _iter_strings(with_block)).casefold()
     if GITHUB_APP_ID_SECRET.casefold() in with_text and GITHUB_APP_PRIVATE_KEY_SECRET.casefold() in with_text:
@@ -322,11 +346,16 @@ _AUTOMERGE_STEP_RE = re.compile(
 )
 
 
+def _matches_automerge_marker(text: str) -> bool:
+    normalized = re.sub(r"\\\s*\r?\n", " ", text)
+    return bool(_AUTOMERGE_STEP_RE.search(normalized))
+
+
 def _job_performs_automerge(job: Mapping[str, Any]) -> bool:
     if "code-mower-gate-reusable.yml" in str(job.get("uses") or ""):
         with_cfg = job.get("with") if isinstance(job.get("with"), Mapping) else {}
         return with_cfg.get("enable_auto_merge") is not False
-    return any(_AUTOMERGE_STEP_RE.search(val) for _k, val in _iter_strings(job))
+    return any(_matches_automerge_marker(val) for _k, val in _iter_strings(job))
 
 
 def _job_has_write_app_automerge_fallback(job: Mapping[str, Any]) -> bool:
@@ -342,7 +371,7 @@ def _job_has_write_app_automerge_fallback(job: Mapping[str, Any]) -> bool:
         if not isinstance(step, Mapping):
             continue
         step_entries = _iter_strings(step)
-        if any(_AUTOMERGE_STEP_RE.search(val) for _k, val in step_entries):
+        if any(_matches_automerge_marker(val) for _k, val in step_entries):
             automerge_steps += 1
             frozen = frozenset(write_app_ids)
             uses_automerge_var = any(
@@ -376,7 +405,7 @@ def _is_gate_automerge_workflow(path: Path, doc: Mapping[str, Any]) -> bool:
     is_gate = path.name in {"code-mower-gate.yml", "code-mower-gate.yaml"} or any(
         marker in text for marker in ("code_mower.gate", "code-mower gate", "code-mower/gate")
     )
-    return is_gate and bool(_AUTOMERGE_STEP_RE.search(text))
+    return is_gate and _matches_automerge_marker(text)
 
 
 def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
@@ -398,7 +427,7 @@ def gate_workflow_has_app_automerge_fallback(repo_root: Path | None) -> bool:
         try:
             doc = yaml.safe_load(raw)
         except yaml.YAMLError:
-            if path.name in {"code-mower-gate.yml", "code-mower-gate.yaml"} or _AUTOMERGE_STEP_RE.search(raw):
+            if path.name in {"code-mower-gate.yml", "code-mower-gate.yaml"} or _matches_automerge_marker(raw):
                 return False
             continue
         if not isinstance(doc, Mapping) or _is_workflow_call_only(doc) or not _is_gate_automerge_workflow(path, doc):
