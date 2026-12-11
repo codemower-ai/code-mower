@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
+import json
 import re
 from typing import Any
 
-from .models import DoctorReport
+from .models import DoctorCheck, DoctorReport
 
 
 LOCAL_PATH_REDACTION = "[local path hidden]"
@@ -68,6 +69,15 @@ _PATH_VALUE_KEY_SUFFIXES = (
     "_paths",
     "_template",
     "_templates",
+)
+_GITHUB_BRANCH_PROTECTION_REMOTE_KEYS = frozenset(
+    {
+        "patch_endpoint",
+        "planned_patch",
+        "required_status_context",
+        "required_status_contexts",
+        "required_status_check_bindings",
+    }
 )
 
 
@@ -160,26 +170,79 @@ def redact_local_paths(value: Any) -> Any:
     return value
 
 
-def share_safe_doctor_report(report: DoctorReport) -> DoctorReport:
-    """Preserve the doctor schema while redacting every local path value."""
+def _preserved_branch_protection_tokens(detail: Mapping[str, Any]) -> tuple[str, ...]:
+    tokens: list[str] = []
+    endpoint = detail.get("patch_endpoint")
+    if isinstance(endpoint, str) and endpoint.startswith("repos/") and not any(ch.isspace() for ch in endpoint):
+        tokens.append(endpoint)
+    planned_patch = detail.get("planned_patch")
+    if isinstance(planned_patch, Mapping):
+        tokens.append(json.dumps(planned_patch, sort_keys=True))
+    context = detail.get("required_status_context")
+    if isinstance(context, str) and context:
+        tokens.append(context)
+    return tuple(sorted(set(tokens), key=len, reverse=True))
 
-    checks = tuple(
-        replace(
+
+def _redact_text_preserving(value: str, preserved: Sequence[str]) -> str:
+    if not preserved:
+        return redact_local_path_text(value)
+    pattern = re.compile("|".join(re.escape(token) for token in preserved))
+    pieces: list[str] = []
+    position = 0
+    for match in pattern.finditer(value):
+        pieces.append(redact_local_path_text(value[position : match.start()]))
+        pieces.append(match.group(0))
+        position = match.end()
+    pieces.append(redact_local_path_text(value[position:]))
+    return "".join(pieces)
+
+
+def _share_safe_check(check: DoctorCheck) -> DoctorCheck:
+    if check.name == "github.branch_protection" and isinstance(check.detail, Mapping):
+        preserved = _preserved_branch_protection_tokens(check.detail)
+        detail = {
+            (redact_local_path_text(key) if isinstance(key, str) else key): (
+                item
+                if key in _GITHUB_BRANCH_PROTECTION_REMOTE_KEYS
+                else (
+                    _redact_known_path_value(item)
+                    if _is_path_value_key(key)
+                    else redact_local_paths(item)
+                )
+            )
+            for key, item in check.detail.items()
+        }
+        return replace(
             check,
-            message=redact_local_path_text(check.message),
-            detail=(
-                redact_local_paths(check.detail)
-                if isinstance(check.detail, Mapping)
-                else check.detail
-            ),
+            message=_redact_text_preserving(check.message, preserved),
+            detail=detail,
             remediation=(
-                redact_local_path_text(check.remediation)
+                _redact_text_preserving(check.remediation, preserved)
                 if check.remediation is not None
                 else None
             ),
         )
-        for check in report.checks
+    return replace(
+        check,
+        message=redact_local_path_text(check.message),
+        detail=(
+            redact_local_paths(check.detail)
+            if isinstance(check.detail, Mapping)
+            else check.detail
+        ),
+        remediation=(
+            redact_local_path_text(check.remediation)
+            if check.remediation is not None
+            else None
+        ),
     )
+
+
+def share_safe_doctor_report(report: DoctorReport) -> DoctorReport:
+    """Preserve the doctor schema while redacting every local path value."""
+
+    checks = tuple(_share_safe_check(check) for check in report.checks)
     return replace(
         report,
         config_path=LOCAL_PATH_REDACTION if report.config_path else report.config_path,

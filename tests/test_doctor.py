@@ -1,4 +1,6 @@
+import io
 import json
+from contextlib import redirect_stdout
 from pathlib import Path
 import subprocess
 import unittest
@@ -21,6 +23,7 @@ from code_mower.doctor_checks.github_human_token import (
 from code_mower.doctor_checks.github_repo import GitHubRepoMetadata, check_commit_statuses_read
 from code_mower.doctor_checks.github_trusted_authors import check_trusted_bot_authors_human_owner
 from code_mower.doctor_checks.output import render_doctor_summary, render_doctor_text
+from code_mower.doctor_checks.share_safe import doctor_report_payload, share_safe_doctor_report
 
 
 class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
@@ -104,6 +107,28 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual((non_actions_preview.status, non_actions_preview.detail["owner_action"]), ("warn", True))
         concise_out = render_doctor_summary(doctor.DoctorReport(config_path="code-mower.yml", provider_templates_path="providers.yml", profile="recommended", checks=(non_actions_preview,)))
         self.assertIn('"app_id": 6160505', concise_out)
+        # Share-safe CLI and JSON rendering preserve exact PATCH endpoint and multi-slash contexts like ci/linux/test.
+        multi_slash = {"required_status_checks": {"strict": True, "checks": [{"context": "ci/linux/test", "app_id": 15368}, {"context": "code-mower/gate", "app_id": 15368}]}}
+        with mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=(multi_slash, {})):
+            dry_multi = check_branch_protection(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", http_timeout=1, required_status_context="code-mower/gate", adoption=True, fix_branch_protection=True, dry_run=True)
+        dry_report = doctor.DoctorReport(config_path="/private/checkout/code-mower.yml", provider_templates_path="/private/providers.yml", profile="recommended", checks=(dry_multi,))
+        safe_report = share_safe_doctor_report(dry_report)
+        safe_payload = doctor_report_payload(dry_report, include_local_paths=False)
+        endpoint = "repos/owner/repo/branches/main/protection/required_status_checks"
+        self.assertEqual(safe_payload["config_path"], "[local path hidden]")
+        self.assertEqual(safe_payload["checks"][0]["detail"]["patch_endpoint"], endpoint)
+        self.assertEqual(safe_payload["checks"][0]["detail"]["planned_patch"]["checks"][0]["context"], "ci/linux/test")
+        for rendered in (render_doctor_summary(safe_report), render_doctor_text(safe_report)):
+            self.assertIn(endpoint, rendered)
+            self.assertIn('"context": "ci/linux/test"', rendered)
+            self.assertNotIn("[local path hidden] to rebind", rendered)
+        buf = io.StringIO()
+        with mock.patch("code_mower.doctor.run_doctor", return_value=dry_report), redirect_stdout(buf):
+            rc = doctor.main(["--adoption", "--packaged-starter", "--repo", "owner/repo", "--fix-branch-protection", "--dry-run"])
+        self.assertEqual(rc, 0)
+        cli_out = buf.getvalue()
+        self.assertIn(endpoint, cli_out)
+        self.assertIn('"context": "ci/linux/test"', cli_out)
         for bad_resp in (
             {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 15368}]},
             {"strict": False, "checks": verified_resp["checks"]},

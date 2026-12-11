@@ -265,6 +265,7 @@ def check_branch_protection(
             detail={
                 "repo": slug,
                 "default_branch": default_branch,
+                "patch_endpoint": patch_endpoint,
                 "promotion_todo": promotion_todo,
                 "promotion_todo_kind": "branch_protection_gate_binding",
                 "owner_action_kind": "branch_protection_gate_binding",
@@ -294,6 +295,7 @@ def check_branch_protection(
             detail={
                 "repo": slug,
                 "default_branch": default_branch,
+                "patch_endpoint": f"repos/{slug}/branches/{encoded_branch}/protection/required_status_checks",
                 "promotion_todo": adoption and not fix_branch_protection,
                 "promotion_todo_kind": "branch_protection_gate_requirement",
                 "owner_action_kind": "branch_protection_gate_requirement",
