@@ -506,7 +506,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     )
 
 
-def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path) -> str:
+def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_on: str = "P2") -> str:
     """Build a read-only local preflight adversarial audit prompt using trusted base doctrine."""
     if diff.diff_bytes > MAX_PROMPT_DIFF_BYTES:
         raise PreflightError(
@@ -519,6 +519,8 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path) -> st
         ).strip()
     except (OSError, ValueError):
         doctrine = ""
+    cutoff = fail_on.strip().upper()
+    policy_line = f"Verdict policy: any {'/'.join(s for s in ('P0', 'P1', 'P2') if FAIL_ON_RANKS[s] <= FAIL_ON_RANKS[cutoff])} -> blocked (overrides any default severity-blocking rules in the review doctrine); still retain advisory findings below {cutoff} ({'/'.join(s for s in ('P0', 'P1', 'P2', 'P3') if FAIL_ON_RANKS.get(s, 3) > FAIL_ON_RANKS[cutoff])}) in findings[].\n" if cutoff in FAIL_ON_RANKS and cutoff != "P2" else ""
     header = (
         f"You are running a local {lane} pre-flight adversarial audit ({PREFLIGHT_BANNER}).\n"
         f"Review git diff {diff.base_ref} ({diff.base_sha[:12]}...{diff.head_sha[:12]}). "
@@ -526,6 +528,7 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path) -> st
         "Inspect the entire diff thoroughly and report ALL distinct blocking and actionable findings in a single pass "
         f"(ranked by severity P0 -> P1 -> P2 -> P3, up to {audit_publication.MAX_FINDINGS} findings) — "
         "do not stop after reporting the first issue or omit additional concrete bugs across other files or hunks.\n"
+        f"{policy_line}"
         "Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', "
         "concise summary, and findings[] (severity P0|P1|P2|P3, concise plain-English title, repo-relative file, integer line, detail).\n"
     )
@@ -880,7 +883,7 @@ def run_preflight(
         request = PreflightLaneRequest(
             lane=selected_lane, base_ref=diff.base_ref, base_sha=diff.base_sha, head_sha=diff.head_sha,
             diff_text=diff.diff_text, diff_summary=diff.summary_dict(),
-            prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root),
+            prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root, fail_on=fail_on_upper),
             repo_root=root, timeout_seconds=timeout_seconds,
         )
         try:

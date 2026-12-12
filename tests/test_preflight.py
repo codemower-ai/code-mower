@@ -825,7 +825,8 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual((providers, source), (("devin",), "trailer"))
 
     def test_preflight_honors_audit_blocker_severities_critical_paths_and_fail_on_override(self) -> None:
-        p2_runner = lambda _req: {"verdict": "blocked", "findings": [{"severity": "P2", "title": "Advisory P2", "file": "app.py", "line": 2, "detail": "x"}]}  # noqa: E731
+        prompts: list[str] = []
+        p2_runner = lambda req: (prompts.append(req.prompt), {"verdict": "blocked", "findings": [{"severity": "P2", "title": "Advisory P2", "file": "app.py", "line": 2, "detail": "x"}]})[1]  # noqa: E731
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_repo(Path(tmp))
             def _commit(rel: str, text: str, msg: str, *, branch: str | None = None) -> None:
@@ -843,15 +844,15 @@ class PreflightTests(unittest.TestCase):
                 preflight._load_repo_audit_policy(repo, trusted_ref="a" * 40)
             self.assertEqual(ls_err.exception.code, "INVALID_CONFIG")
             _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "base p0/p1", branch="main")
-            self.assertEqual((run()["fail_on"], run()["verdict"], run(fail_on="p2")["verdict"]), ("P1", "pass", "blocked"))
+            prompts.clear()
+            self.assertTrue((run()["fail_on"], run()["verdict"], run(fail_on="p2")["verdict"]) == ("P1", "pass", "blocked") and "Verdict policy: any P0/P1 -> blocked (overrides any default severity-blocking rules in the review doctrine); still retain advisory findings below P1 (P2/P3) in findings[]." in prompts[0])
             with mock.patch.object(preflight, "_run_bounded_subprocess", return_value=preflight._BoundedSubprocessResult(0, b"docs/\xff.md\x00", b"", False, False, False)):
                 self.assertIsNone(preflight._collect_changed_paths_for_policy(repo, "a" * 40, "b" * 40))
             with mock.patch.object(preflight, "_collect_changed_paths_for_policy", return_value=None):
                 self.assertEqual(run()["fail_on"], "P2")
             _commit("auth/jwt.py", "TTL = 60\n", "touch auth")
             for prof_arg in (None, "solo", "team"):
-                rep = run(policy_profile=prof_arg)
-                self.assertEqual((rep["fail_on"], rep["verdict"], rep["policy_profile"], rep["policy_compliance"]["profile"]), ("P2", "blocked", "regulated", "regulated"))
+                rep = run(policy_profile=prof_arg); self.assertEqual((rep["fail_on"], rep["verdict"], rep["policy_profile"], rep["policy_compliance"]["profile"]), ("P2", "blocked", "regulated", "regulated"))  # noqa: E702
             for cfg_txt in ("audit:\n  policy_profile: team\n", "audit:\n  blocker_severities: [P0, P1, P2]\n"):
                 _commit("code-mower.yml", cfg_txt, "base cfg", branch="main"); self.assertEqual(run()["policy_compliance"]["profile"], "regulated")  # noqa: E702
             _git(repo, "checkout", "main"); _git(repo, "checkout", "-b", "feat/clean-base"); _commit("app.py", "def greet():\n    return 'v2'\n", "feat edit")  # noqa: E702
@@ -861,10 +862,8 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaises(preflight.PreflightError) as err_ctx:
                 run(policy_profile="solo")
             self.assertTrue(err_ctx.exception.code == "INVALID_CONFIG" and "SECRET_VAL" not in err_ctx.exception.message)
-            _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1, P2]\n", "base blocks p2", branch="main")
-            _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "try relax p2")
-            rep_base, rep_fail_on = run(), run(fail_on="p1")
-            self.assertEqual((rep_base["fail_on"], rep_base["verdict"], rep_fail_on["fail_on"], rep_fail_on["verdict"]), ("P2", "blocked", "P1", "pass"))
+            _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1, P2]\n", "base blocks p2", branch="main"); _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "try relax p2")  # noqa: E702
+            rep_base, rep_fail_on = run(), run(fail_on="p1"); self.assertEqual((rep_base["fail_on"], rep_base["verdict"], rep_fail_on["fail_on"], rep_fail_on["verdict"]), ("P2", "blocked", "P1", "pass"))  # noqa: E702
 
 
 if __name__ == "__main__":
