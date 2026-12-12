@@ -228,6 +228,7 @@ def check_lane_runtime(
                 missing_workflow_is_warning=missing_workflow_is_warning,
                 shareable=shareable,
                 profile_id=profile_id,
+                config=config,
             )
         )
     try:

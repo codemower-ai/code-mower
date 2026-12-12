@@ -92,7 +92,7 @@ _ALLOWED_THIN_WITH_KEYS = frozenset(
     }
 )
 _ALLOWED_STANDALONE_TOP_KEYS = frozenset({"name", "on", True, "permissions", "env", "jobs"})
-_ALLOWED_THIN_TOP_KEYS = frozenset({"name", "on", True, "permissions", "jobs"})
+_ALLOWED_THIN_TOP_KEYS = frozenset({"name", "on", True, "permissions", "concurrency", "jobs"})
 _ALLOWED_STANDALONE_JOB_KEYS = frozenset(
     {"name", "if", "runs-on", "timeout-minutes", "permissions", "concurrency", "env", "steps"}
 )
@@ -788,6 +788,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             raw_sha = with_block["head_sha"]
             if not isinstance(raw_sha, str) or " ".join(raw_sha.split()) != _STD_THIN_HEAD_SHA_EXPR:
                 raise ValueError("existing thin gate workflow customizes with.head_sha; reconcile manually")
+        rt_ref: str | None = None
         if "runtime_ref" in with_block:
             raw_rt = with_block["runtime_ref"]
             if not isinstance(raw_rt, str):
@@ -860,6 +861,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             invalid_permissions = True
         return {
             "reusable_gate_ref": reusable_ref,
+            "runtime_ref": rt_ref,
             "use_github_app_token": detected_app,
             "enable_auto_merge": detected_enable_am,
             "lane_profile": lane_profile,
@@ -931,16 +933,13 @@ def is_dispatchable_gate_workflow(workflow_text: str, *, allow_standard: bool = 
     except Exception:
         return False
     on_block = (parsed.get("on") if "on" in parsed else parsed.get(True)) if isinstance(parsed, Mapping) else None
-    wd = on_block.get("workflow_dispatch") if isinstance(on_block, Mapping) else None
-    inputs = wd.get("inputs") if isinstance(wd, Mapping) else None
+    inputs = (on_block.get("workflow_dispatch") or {}).get("inputs") if isinstance(on_block, Mapping) and isinstance(on_block.get("workflow_dispatch"), Mapping) else None
     if not isinstance(inputs, Mapping) or "pr_number" not in inputs or "head_sha" not in inputs:
         return False
     jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
     if isinstance(jobs, Mapping) and any(isinstance(j, Mapping) and isinstance(j.get("uses"), str) and j["uses"].strip().startswith(f"{REUSABLE_GATE_WORKFLOW}@") for j in jobs.values()):
         return True
     return allow_standard and ("code-mower/gate" in workflow_text or "CODE_MOWER_GATE_LANES_JSON" in workflow_text)
-
-
 def installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str:
     """Return the verified dispatchable gate workflow filename in `repo_root`, else `code-mower-gate.yml`."""
     if repo_root is not None:
