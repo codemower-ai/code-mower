@@ -1602,6 +1602,7 @@ def main(
         tracker_config=tracker_config,
         lineage_config=tracker_config,
         jira_reader=jira_reader,
+        checkout=Path.cwd(),
     )
     output = json.dumps(report, indent=2, sort_keys=True) + "\n" if args.json else render_text(report)
     print(output, end="")
