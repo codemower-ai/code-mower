@@ -4171,17 +4171,21 @@ def _match_prior_workflow_baseline(
 
 def _validate_standalone_pin_shell_lines(norm_pin: str, rel_path: str) -> None:
     err = f"unsupported shell syntax in {rel_path}; only simple single-line KEY=VALUE, export, and comment lines are supported"
-    for ln in norm_pin.splitlines():
+    if any(ch in norm_pin for ch in "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"):
+        raise UpgradeError(f"unsupported non-LF line separator in {rel_path}")
+    for ln in norm_pin.split("\n"):
         s = ln.strip()
         if not s or s.startswith("#"):
             continue
-        key, sep, raw_val = ln.partition("=")
-        if not sep:
-            no_c = re.sub(r"\s+#.*$", "", s).strip()
-            if no_c.startswith(("export ", "export\t")) and (toks := no_c.split()[1:]) and all(PIN_ENV_KEY_RE.fullmatch(t) for t in toks):
+        code_ln = _split_yaml_comment(ln)[0].strip()
+        if "=" not in code_ln:
+            if code_ln.startswith(("export ", "export\t")) and (toks := code_ln.split()[1:]) and all(PIN_ENV_KEY_RE.fullmatch(t) for t in toks):
                 continue
             raise UpgradeError(err)
-        _parse_pin_assignment_key(key)
+        key, _, raw_val = ln.partition("=")
+        parsed_key = _parse_pin_assignment_key(key)
+        if not parsed_key or not PIN_ENV_KEY_RE.fullmatch(parsed_key):
+            raise UpgradeError(err)
         code_part = _split_yaml_comment(raw_val)[0].strip()
         if not code_part:
             continue
@@ -4198,20 +4202,21 @@ def _validate_standalone_pin_shell_lines(norm_pin: str, rel_path: str) -> None:
 
 
 def _update_standalone_pin_ref_in_place(pin_text: str, pin_ref: str) -> str:
-    if "\r" in pin_text.replace("\r\n", "\n"):
-        raise UpgradeError(f"unsupported bare carriage return in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}")
     norm = pin_text.replace("\r\n", "\n")
     _validate_standalone_pin_shell_lines(norm, cm_migration.STANDALONE_PIN_RELATIVE_PATH)
-    out, lines = [], norm.splitlines(keepends=True)
-    ref_keys = [ln.partition("=")[0] for ln in lines if ln.strip() and not ln.lstrip().startswith("#") and "=" in ln and _parse_pin_assignment_key(ln.partition("=")[0]) == STANDALONE_REF_KEY]
+    parts = norm.split("\n")
+    lines = [] if not norm else ([f"{p}\n" for p in parts[:-1]] + ([] if norm.endswith("\n") else [parts[-1]]))
+    out = []
+    ref_keys = [c.partition("=")[0] for ln in lines if (c := _split_yaml_comment(ln[:-1] if ln.endswith("\n") else ln)[0].strip()) and "=" in c and _parse_pin_assignment_key(c.partition("=")[0]) == STANDALONE_REF_KEY]
     has_export_assign = any(EXPORT_KEY_PREFIX_RE.fullmatch(k.strip()) for k in ref_keys)
-    has_standalone_export = any((s := re.sub(r"\s+#.*$", "", ln.strip()).strip()).startswith(("export ", "export\t")) and "=" not in s and STANDALONE_REF_KEY in s.split()[1:] for ln in lines)
+    has_standalone_export = any((s := _split_yaml_comment(ln[:-1] if ln.endswith("\n") else ln)[0].strip()).startswith(("export ", "export\t")) and "=" not in s and STANDALONE_REF_KEY in s.split()[1:] for ln in lines)
     need_export_line, emitted_ref = has_export_assign and not has_standalone_export, False
     for ln in lines:
         eol = "\n" if ln.endswith("\n") else ""
         line_body = ln[:-1] if eol else ln
+        code_ln = _split_yaml_comment(line_body)[0].strip()
         key, sep, raw_val = line_body.partition("=")
-        if not line_body.strip() or line_body.lstrip().startswith("#") or not sep or _parse_pin_assignment_key(key) != STANDALONE_REF_KEY:
+        if not code_ln or "=" not in code_ln or not sep or _parse_pin_assignment_key(key) != STANDALONE_REF_KEY:
             out.append(ln)
         elif not emitted_ref:
             emitted_ref = True
@@ -4343,15 +4348,13 @@ def _run_pin_only_upgrade(
     pin_rel, pin_path = cm_migration.STANDALONE_PIN_RELATIVE_PATH, _validate_managed_path(repo_root, cm_migration.STANDALONE_PIN_RELATIVE_PATH)
     if pin_path.is_file():
         existing_pin = _read_utf8(pin_path, pin_rel)
-        if "\r" in existing_pin.replace("\r\n", "\n"):
-            raise UpgradeError(f"unsupported bare carriage return in {pin_rel}")
         norm_pin = existing_pin.replace("\r\n", "\n")
         _validate_standalone_pin_shell_lines(norm_pin, pin_rel)
         try:
             _parse_standalone_pin_ref_strict(norm_pin)
         except (UpgradeError, ValueError) as exc:
             raise UpgradeError(f"invalid {STANDALONE_REF_KEY} value in {pin_rel}") from exc
-        if any(ln.strip() and not ln.lstrip().startswith("#") and ("=" not in ln or _parse_pin_assignment_key(ln.partition("=")[0]) != STANDALONE_REF_KEY) for ln in norm_pin.splitlines()):
+        if any((c := _split_yaml_comment(ln)[0].strip()) and ("=" not in c or _parse_pin_assignment_key(c.partition("=")[0]) != STANDALONE_REF_KEY) for ln in norm_pin.split("\n")):
             preserved.add("standalone_pin")
         _record(pin_rel, existing_pin, _update_standalone_pin_ref_in_place(norm_pin, pin_ref), stat.S_IMODE(pin_path.stat().st_mode))
     else:
