@@ -38,7 +38,7 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             lambda _r, a: ok_ls if a[0] == "ls-tree" else (_ for _ in ()).throw(RuntimeError("show failed")),
             *[lambda _r, a, txt=txt: ok_ls if a[0] == "ls-tree" else txt for txt in (": bad\n", "audit:\n  blocker_severities: [P0, SECRET_BAD_TOKEN]\n", "audit:\n  policy_profile: SECRET_BAD_TOKEN\n  blocker_severities: [P0, P1]\n")],
         ):
-            err_buf = io.StringIO()
+            err_buf = io.StringIO(); loaded = None  # noqa: E702
             with redirect_stderr(err_buf): loaded = cfg_mod.load_trusted_blocker_severities(Path("."), sha, bad_git)  # noqa: E701
             self.assertTrue("SECRET_BAD_TOKEN" not in err_buf.getvalue() and "failing closed to P0/P1/P2" in err_buf.getvalue() and (loaded, cfg_mod.resolve_effective_blocker_severities(loaded, cfg_mod.policy_profiles.resolve_policy_profile("solo"))[1]) == (frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1", "P2"})))
         for cfg_text, exp_p in (("audit:\n  policy_profile: regulated\n  blocker_severities: [P0, P1]\n", "regulated"), ("audit:\n  policy_profile: regulated\n", "regulated"), ("audit:\n  policy_profile: team\n", "team")):
@@ -49,6 +49,4 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             for floor in (frozenset({"P0", "P1"}), frozenset({"P0", "P1", "P2"})): res, eff, _ = cfg_mod.resolve_live_blocker_policy(None, {}, floor, crit); self.assertEqual((res.profile.name if res else None, eff), ("regulated", frozenset({"P0", "P1", "P2"})))  # noqa: E701,E702
         bv, pv = cfg_mod.apply_blocker_severities_to_verdict(_Verdict("BLOCKED"), frozenset({"P0", "P1", "P2"}), policy_profile="solo"), cfg_mod.apply_blocker_severities_to_verdict(_Verdict("PASS"), frozenset({"P0", "P1", "P2"}), policy_profile="solo")
         self.assertTrue((bv.verdict, bv.mismatch_note, cfg_mod.format_verdict_policy_note(bv)) == ("BLOCKED", "", "(blocker policy: any P0/P1/P2 -> BLOCKED)") and pv.verdict == "BLOCKED" and "declared pass" in pv.mismatch_note)
-
-
 if __name__ == "__main__": unittest.main()  # noqa: E701

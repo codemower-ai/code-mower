@@ -177,7 +177,7 @@ def parse_trusted_config_blob_size(listing: str, *, max_bytes: int = MAX_TRUSTED
 
 def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) -> tuple[frozenset[str] | None, str | None]:
     try:
-        if parse_trusted_config_blob_size(run_git(local_repo, ["ls-tree", "-l", trusted_ref, "--", "code-mower.yml"])) is None:
+        if parse_trusted_config_blob_size(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", "code-mower.yml"])) is None:
             return None, None
         raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:code-mower.yml"]) or "")
         if len(raw_text.encode("utf-8")) > MAX_TRUSTED_CONFIG_BYTES:

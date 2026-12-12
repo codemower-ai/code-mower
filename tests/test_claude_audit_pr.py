@@ -940,7 +940,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
         self.assertEqual(cap._parse_args(["--repo", "o/r", "--pr", "1", "--blocker-severities", "P0,P1"]).blocker_severities, "P0,P1")
         with mock.patch.object(cap, "_run_git", side_effect=[f"100644 blob {'a' * 40} 36\tcode-mower.yml\n", "audit:\n  blocker_severities: [P0, P1]\n"]) as git_run:
             self.assertEqual(cap.code_mower_config.load_trusted_blocker_severities(Path("."), "deadbeef" * 5, cap._run_git), frozenset({"P0", "P1"}))
-        self.assertEqual(git_run.call_args_list, [mock.call(Path("."), ["ls-tree", "-l", "deadbeef" * 5, "--", "code-mower.yml"]), mock.call(Path("."), ["show", f"{'deadbeef' * 5}:code-mower.yml"])])
+        self.assertEqual(git_run.call_args_list, [mock.call(Path("."), ["ls-tree", "-l", "--full-tree", "deadbeef" * 5, "--", "code-mower.yml"]), mock.call(Path("."), ["show", f"{'deadbeef' * 5}:code-mower.yml"])])
         with mock.patch.object(cap, "_fetch_base_sha_for_diff", return_value="a" * 40), mock.patch.object(cap, "_fetch_pr_head_sha_for_diff", return_value="b" * 40), mock.patch.object(cap, "_run_git", return_value="") as gs, mock.patch.object(cap, "_run_git_bytes", return_value=b"auth/sub\x00") as gb, mock.patch.object(cap, "_run_git_limited", return_value=("", 0, False)) as gl:
             self.assertEqual(cap._build_diff_context(Path("."), 1, "origin/main", 1000, "b" * 40).policy_changed_files, ("auth/sub",))
         self.assertTrue(all("--ignore-submodules=none" in c.call_args.args[1] for c in (gs, gb, gl)))

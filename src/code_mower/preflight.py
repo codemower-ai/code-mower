@@ -777,7 +777,7 @@ def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: 
 
 
 def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
-    ls_proc = _run_git(repo_root, ("ls-tree", "-l", trusted_ref, "--", "code-mower.yml"))
+    ls_proc = _run_git(repo_root, ("ls-tree", "-l", "--full-tree", trusted_ref, "--", "code-mower.yml"))
     if ls_proc.returncode != 0:
         raise PreflightError("INVALID_CONFIG", "unable to inspect base code-mower.yml")
     try:
