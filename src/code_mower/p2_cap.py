@@ -8,14 +8,7 @@ import json
 import re
 from typing import Iterable, Sequence
 
-from .audit_publication import (
-    FINDING_ID_RE,
-    REDACTED_PATH,
-    REDACTED_VALUE,
-    contains_unsafe_finding_text,
-    sanitize_finding_file,
-    sanitize_finding_title,
-)
+from .audit_publication import FINDING_ID_RE, REDACTED_PATH, REDACTED_VALUE, contains_unsafe_finding_text, sanitize_finding_file, sanitize_finding_title
 from .config import DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_ROUND_LIMIT
 
 P2_CAP_GRADUATION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_GRADUATED:"
@@ -55,22 +48,20 @@ def _sanitize_single_line(value: str) -> str:
     return " ".join(_CONTROL_CHARS_RE.sub(" ", str(value)).split())
 
 
+def _escape_md_cell(value: str) -> str:
+    return _sanitize_single_line(value).replace("|", r"\|").replace("`", "'")
+
+
 def _valid_finding_id(value: object, *, stable_only: bool = False) -> str | None:
     if not isinstance(value, str):
         raise ValueError("finding_ids entries must be strings")
     text = value.strip()
     pattern = _STABLE_FINDING_ID_RE if stable_only else FINDING_ID_RE
-    if not text or pattern.fullmatch(text) is None or contains_unsafe_finding_text(text, check_high_entropy=False):
-        return None
-    return text
+    return text if text and pattern.fullmatch(text) and not contains_unsafe_finding_text(text, check_high_entropy=False) else None
 
 
 def _normalize_finding_ids(finding_ids: Iterable[str], *, stable_only: bool = False) -> tuple[str, ...]:
     return tuple(sorted({fid for item in finding_ids if (fid := _valid_finding_id(item, stable_only=stable_only)) is not None}))
-
-
-def _escape_md_cell(value: str) -> str:
-    return _sanitize_single_line(value).replace("|", r"\|").replace("`", "'")
 
 
 @dataclass(frozen=True)
@@ -85,6 +76,8 @@ class AuditRoundRecord:
     ci_passed: bool
     finding_ids: tuple[str, ...] = ()
     timestamp: str = ""
+    finding_files: tuple[tuple[str, str], ...] = ()
+    changed_files: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.head_sha, str) or not self.head_sha.strip():
@@ -95,10 +88,13 @@ class AuditRoundRecord:
             _check_int(val, name, min_value=0)
         if not isinstance(self.ci_passed, bool):
             raise ValueError("ci_passed must be a bool")
-        if not isinstance(self.finding_ids, tuple) or any(not isinstance(f, str) for f in self.finding_ids):
-            raise ValueError("finding_ids must be a tuple of strings")
         if not isinstance(self.timestamp, str):
             raise ValueError("timestamp must be a string")
+        for field, seq in (("finding_ids", self.finding_ids), ("changed_files", self.changed_files)):
+            if not isinstance(seq, tuple) or any(not isinstance(item, str) for item in seq):
+                raise ValueError(f"{field} must be a tuple of strings")
+        if not isinstance(self.finding_files, tuple) or any(not isinstance(p, tuple) or len(p) != 2 or not isinstance(p[0], str) or not isinstance(p[1], str) for p in self.finding_files):
+            raise ValueError("finding_files must be a tuple of (finding_id, file) string pairs")
 
 
 @dataclass(frozen=True)
@@ -138,20 +134,43 @@ class _HeadSummary:
     p2: int
     ci_passed: bool
     finding_ids: tuple[str, ...]
-    lane_stable_ids: tuple[tuple[str, frozenset[str]], ...]
+    lane_finding_files: tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
+    changed_files: frozenset[str]
     has_complete_finding_ids: bool
     has_valid_timestamp: bool
+    has_ambiguous_lane_order: bool
     sort_key: tuple[tuple[int, float], int]
+
+
+def _lane_file_map(record: AuditRoundRecord) -> dict[str, str]:
+    files: dict[str, str] = {}
+    conflicting: set[str] = set()
+    for raw_fid, raw_path in record.finding_files:
+        fid = _valid_finding_id(raw_fid, stable_only=True)
+        path = sanitize_finding_file(raw_path) if raw_path.strip() else REDACTED_PATH
+        if fid is None or path == REDACTED_PATH:
+            continue
+        if fid in files and files[fid] != path:
+            conflicting.add(fid)
+        else:
+            files[fid] = path
+    for fid in conflicting:
+        files.pop(fid, None)
+    return files
 
 
 def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: frozenset[str] | None) -> list[_HeadSummary]:
     per_head_lane: dict[str, dict[str, tuple[tuple[int, float], int, AuditRoundRecord]]] = {}
     head_first_seen: dict[str, tuple[tuple[int, float], int]] = {}
+    lane_stats: dict[tuple[str, str], list[int]] = {}
     for index, record in enumerate(records):
         sha, lane = record.head_sha.strip().lower(), record.lane.strip().lower()
         if required_lanes_norm is not None and lane not in required_lanes_norm:
             continue
         order_key = (_parse_timestamp(record.timestamp), index)
+        stat = lane_stats.setdefault((sha, lane), [0, 0])
+        stat[0] += 1
+        stat[1] += int(order_key[0][0] == 0)
         prev = head_first_seen.get(sha)
         if prev is None or (order_key[0][0] == prev[0][0] and order_key < prev) or order_key[0][0] > prev[0][0]:
             head_first_seen[sha] = order_key
@@ -162,15 +181,17 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
     summaries: list[_HeadSummary] = []
     for sha, lm in per_head_lane.items():
         lane_stable = {lane: frozenset(_normalize_finding_ids(e[2].finding_ids, stable_only=True)) for lane, e in lm.items()}
+        lane_files = {lane: _lane_file_map(e[2]) for lane, e in lm.items()}
+        changed = frozenset(p for e in lm.values() for raw in e[2].changed_files if raw.strip() and (p := sanitize_finding_file(raw)) != REDACTED_PATH)
+        complete = all(len(lane_stable[lane]) >= e[2].p2 and lane_stable[lane].issubset(lane_files[lane]) for lane, e in lm.items())
+        ambiguous = any(lane_stats[(sha, lane)][0] > 1 and lane_stats[(sha, lane)][1] > 0 for lane in lm)
         summaries.append(
             _HeadSummary(
                 sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()),
                 sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()),
                 _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids),
-                tuple((lane, lane_stable[lane]) for lane in sorted(lane_stable)),
-                all(len(lane_stable[lane]) >= e[2].p2 for lane, e in lm.items()),
-                all(e[0][0] == 1 for e in lm.values()),
-                head_first_seen[sha],
+                tuple((lane, tuple(sorted((fid, lane_files[lane][fid]) for fid in lane_stable[lane] if fid in lane_files[lane]))) for lane in sorted(lane_stable)),
+                changed, complete, all(e[0][0] == 1 for e in lm.values()), ambiguous, head_first_seen[sha],
             )
         )
     summaries.sort(key=lambda item: item.sort_key)
@@ -178,13 +199,9 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
 
 
 def evaluate_p2_cap(
-    records: Sequence[AuditRoundRecord],
-    *,
-    p2_round_limit: int | None = DEFAULT_P2_ROUND_LIMIT,
-    require_owner: bool = DEFAULT_P2_LIMIT_REQUIRE_OWNER,
-    current_head_sha: str | None = None,
-    required_lanes: Iterable[str] | None = None,
-    current_ci_passed: bool | None = None,
+    records: Sequence[AuditRoundRecord], *, p2_round_limit: int | None = DEFAULT_P2_ROUND_LIMIT,
+    require_owner: bool = DEFAULT_P2_LIMIT_REQUIRE_OWNER, current_head_sha: str | None = None,
+    required_lanes: Iterable[str] | None = None, current_ci_passed: bool | None = None,
 ) -> P2CapEvaluation:
     """Count anti-gaming P2-only rounds and evaluate graduation eligibility."""
     if p2_round_limit is not None:
@@ -199,14 +216,11 @@ def evaluate_p2_cap(
         if not cleaned:
             raise ValueError("required_lanes must not be empty when specified")
         required_lanes_norm = frozenset(cleaned)
-
     if current_head_sha is not None and (not isinstance(current_head_sha, str) or not current_head_sha.strip()):
         raise ValueError("current_head_sha must be a non-empty string")
     summaries = _aggregate_heads(records, required_lanes_norm)
     incomplete_head_timestamps = current_head_sha is None and any(not s.has_valid_timestamp for s in summaries)
-    target_sha = "" if incomplete_head_timestamps else (
-        current_head_sha.strip().lower() if current_head_sha is not None else (summaries[-1].head_sha if summaries else "")
-    )
+    target_sha = "" if incomplete_head_timestamps else (current_head_sha.strip().lower() if current_head_sha is not None else (summaries[-1].head_sha if summaries else ""))
     current_summary: _HeadSummary | None = None
     considered: list[_HeadSummary] = []
     for summary in summaries:
@@ -216,26 +230,24 @@ def evaluate_p2_cap(
             break
 
     counted_rounds, resolved_progress_count = 0, 0
-    prior_by_lane: dict[str, frozenset[str]] | None = None
+    prior_by_lane: dict[str, dict[str, str]] | None = None
     credited_resolved: set[tuple[str, str]] = set()
     for summary in considered:
-        if not summary.has_valid_timestamp:
+        if not summary.has_valid_timestamp or summary.has_ambiguous_lane_order:
             continue
         if required_lanes_norm is not None and not required_lanes_norm.issubset(summary.lanes):
             continue
         effective_ci = summary.ci_passed and current_ci_passed if summary.head_sha == target_sha and current_ci_passed is not None else summary.ci_passed
         if not effective_ci or summary.p0 > 0 or summary.p1 > 0 or summary.p2 <= 0 or not summary.has_complete_finding_ids:
             continue
-        current_by_lane = dict(summary.lane_stable_ids)
+        current_by_lane = {lane: dict(pairs) for lane, pairs in summary.lane_finding_files}
         if prior_by_lane is None:
             counted_rounds, prior_by_lane = 1, current_by_lane
         else:
             resolved = {
-                (lane, fid)
-                for lane, curr_ids in current_by_lane.items()
-                if lane in prior_by_lane
-                for fid in prior_by_lane[lane] - curr_ids
-                if (lane, fid) not in credited_resolved
+                (lane, fid) for lane, curr_map in current_by_lane.items() if lane in prior_by_lane
+                for fid, prior_path in prior_by_lane[lane].items()
+                if fid not in curr_map and prior_path in summary.changed_files and (lane, fid) not in credited_resolved
             }
             if resolved:
                 counted_rounds += 1
@@ -254,19 +266,18 @@ def evaluate_p2_cap(
         return _result(False, "current_head_sha_required")
     if current_summary is None:
         return _result(False, "current_head_not_audited")
-    if required_lanes_norm is not None and not required_lanes_norm.issubset(current_summary.lanes):
-        return _result(False, "missing_required_lanes")
-    if current_summary.p0 > 0 or current_summary.p1 > 0:
-        return _result(False, "p0_or_p1_present")
-    effective_head_ci = current_summary.ci_passed if current_ci_passed is None else (current_summary.ci_passed and current_ci_passed)
-    if not effective_head_ci:
-        return _result(False, "ci_not_passed")
-    if current_summary.p2 <= 0:
-        return _result(False, "no_p2_findings")
-    if not current_summary.has_complete_finding_ids:
-        return _result(False, "incomplete_finding_ids")
-    if counted_rounds < p2_round_limit:
-        return _result(False, "below_p2_round_limit")
+    head_ci = current_summary.ci_passed if current_ci_passed is None else (current_summary.ci_passed and current_ci_passed)
+    for failed, reason in (
+        (current_summary.has_ambiguous_lane_order, "ambiguous_current_head_order"),
+        (required_lanes_norm is not None and not required_lanes_norm.issubset(current_summary.lanes), "missing_required_lanes"),
+        (current_summary.p0 > 0 or current_summary.p1 > 0, "p0_or_p1_present"),
+        (not head_ci, "ci_not_passed"),
+        (current_summary.p2 <= 0, "no_p2_findings"),
+        (not current_summary.has_complete_finding_ids, "incomplete_finding_ids"),
+        (counted_rounds < p2_round_limit, "below_p2_round_limit"),
+    ):
+        if failed:
+            return _result(False, reason)
     return _result(False, "owner_decision_required") if require_owner else _result(True, "p2_round_limit_reached")
 
 
