@@ -862,10 +862,10 @@ def run_preflight(
     base_blockers, base_profile = code_mower_config.load_trusted_audit_policy(root, diff.base_sha, _preflight_git_show)
     eff_repo_blockers, merged_prof = code_mower_config.merge_trusted_audit_policy(repo_blockers, repo_profile.name if repo_profile is not None else None, base_blockers, base_profile if explicit_profile is None else None)
     resolved_profile = explicit_profile if explicit_profile is not None else policy_profiles.resolve_policy_profile(merged_prof)
-    default_fail_on = resolved_profile.default_fail_on
-    if eff_repo_blockers is not None or default_fail_on == "P1":
+    active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or merged_prof is not None) else None), resolved_profile.default_fail_on
+    if eff_repo_blockers is not None or active_prof is not None:
         changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
-        policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(resolved_profile.name if (explicit_profile is not None or merged_prof is not None) else None, None, eff_repo_blockers, changed)
+        policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, eff_repo_blockers, changed)
         if policy_res is not None:
             resolved_profile = policy_res.profile
         default_fail_on = "P2" if "P2" in eff_blockers else "P1"

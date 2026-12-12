@@ -845,13 +845,13 @@ class PreflightTests(unittest.TestCase):
             with mock.patch.object(preflight, "_collect_changed_paths_for_policy", return_value=None):
                 self.assertEqual(run()["fail_on"], "P2")
             _commit("auth/jwt.py", "TTL = 60\n", "touch auth")
-            for prof_arg in (None, "solo"):
+            for prof_arg in (None, "solo", "team"):
                 rep = run(policy_profile=prof_arg)
                 self.assertEqual((rep["fail_on"], rep["verdict"], rep["policy_profile"], rep["policy_compliance"]["profile"]), ("P2", "blocked", "regulated", "regulated"))
+            _commit("code-mower.yml", "audit:\n  policy_profile: team\n", "repo team"); self.assertEqual(run()["policy_compliance"]["profile"], "regulated")  # noqa: E702
             _git(repo, "checkout", "main"); _git(repo, "checkout", "-b", "feat/override-invalid-prof")  # noqa: E702
             _commit("code-mower.yml", "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, P1]\n", "invalid repo profile")
-            rep_ov = run(policy_profile="solo")
-            self.assertEqual((rep_ov["policy_profile"], rep_ov["fail_on"], rep_ov["verdict"]), ("solo", "P1", "pass"))
+            rep_ov = run(policy_profile="solo"); self.assertEqual((rep_ov["policy_profile"], rep_ov["fail_on"], rep_ov["verdict"]), ("solo", "P1", "pass"))  # noqa: E702
             _commit("code-mower.yml", "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, SECRET_VAL]\n", "invalid blockers")
             with self.assertRaises(preflight.PreflightError) as err_ctx:
                 run(policy_profile="solo")
