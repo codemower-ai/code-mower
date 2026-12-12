@@ -7,6 +7,43 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.9.0 — self-update, agent setup, runner management, private-repo findings, and doctor hardening
+
+Code Mower 1.9.0 delivers zero-friction CLI and runner upgrades, multi-agent
+onboarding, self-hosted runner fleet management, opted-in sanitized
+private-repo findings, and governance/doctor hardening on top of v1.8.0. See
+the [release notes](docs/v190-release-notes.md) and the
+[qualification contract](docs/v190-qualification.md).
+
+- Add `code-mower self-update` (`self_update.py`) to detect `uv`/`pipx`/`pip`
+  ownership safely, refuse unmanaged or non-PyPI direct-URL environments,
+  upgrade with no-downgrade defaults, and automatically upgrade a detected
+  local `audit-runner-venv` unless `--skip-runner-venv` is passed (#1220,
+  #1221, #1223, #1240).
+- Add `code-mower agent setup` / `agent status` (`agent_setup.py`) to save and
+  report default AI builder identity and commit-trailer provenance, plus
+  auto-detected builder identity in `code-mower preflight` (#1220, #1222).
+- Add `code-mower runners status / upgrade / add` (`runners.py`) for local and
+  validated SSH multi-repo self-hosted audit runner management with
+  `CODE_MOWER_PYTHON` venv containment, LaunchAgent/systemd health checks,
+  secret-free `ACTIONS_RUNNER_INPUT_TOKEN` registration, and ordered
+  `manual_follow_up` commands for service startup and GitHub API online/label
+  verification (#1223, #1240).
+- Allow private repositories to opt in to bounded PR-level finding summaries
+  (`publication.include_structured_findings: true`, keeping full review bodies
+  local with best-effort pattern-based sanitization; see
+  [docs/local-audit-runner.md](docs/local-audit-runner.md)), normalize
+  temp-worktree paths, and add `code-mower audit-findings` (`audit_findings.py`)
+  to inspect exact blocking PR findings (#1225, #1226, #1227).
+- Enforce author exclusion in `clear_stale`, preserve
+  `CODE_MOWER_BUILDER:<vendor>` detection across blank-line `Co-Authored-By:`
+  trailers (Devin), and upgrade `code-mower preflight` to a single-pass
+  exhaustive prompt (#1228, #1229, #1231, #1233).
+- Make `doctor --adoption` GitHub-App-aware: hard-fail and add
+  `--fix-branch-protection` for `app_id=15368` Commit statuses deadlocks, flag
+  human owner logins in `*_BOT_AUTHORS`, and skip unrequired `DISPATCH_TOKEN`
+  nags (#1224, #1230, #1234).
+
 ## 1.8.0 — code-mower upgrade, trailer author-exclusion, canonical agent rules, reusable gate, delta re-auditing, execution sandbox, and local replay
 
 Code Mower 1.8.0 delivers the Wave 2 adoption, governance, and audit-execution

@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 1.8.0
-previous_version: 1.7.0
-previous_wheel_sha256: be2aa3b1726dc2483b5cd7a2f3c94d2ae6d2972b11872b1291d626b7c8262705
-tag: v1.8.0
-package_spec: code-mower==1.8.0
+version: 1.9.0
+previous_version: 1.8.0
+previous_wheel_sha256: c9d5bd40f844d1dd38bac93da3ce5b8712b645c000d6cee781377f62f5609ddf
+tag: v1.9.0
+package_spec: code-mower==1.9.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v180-release-notes.md
-  qualification: docs/v180-qualification.md
-  runbook: docs/v180-release-runbook.md
+  notes: docs/v190-release-notes.md
+  qualification: docs/v190-qualification.md
+  runbook: docs/v190-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -27,6 +27,10 @@ required_modules:
   - doctor_checks/share_safe.py
   - doctor_checks/container.py
   - preflight.py
+  - self_update.py
+  - agent_setup.py
+  - audit_findings.py
+  - runners.py
   - upgrade.py
   - agent_rules.py
   - delta_audit.py
@@ -59,9 +63,9 @@ required_modules:
   - templates/slack/hosted-app-manifest.json
   - templates/upgrade_workflow_baselines.json
 required_docs:
-  - docs/v180-release-notes.md
-  - docs/v180-qualification.md
-  - docs/v180-release-runbook.md
+  - docs/v190-release-notes.md
+  - docs/v190-qualification.md
+  - docs/v190-release-runbook.md
   - docs/linux-container-runtime.md
   - docs/github-app-setup.md
   - docs/slack-setup.md
