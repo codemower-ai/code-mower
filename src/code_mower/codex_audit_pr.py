@@ -1454,6 +1454,11 @@ def _structured_verdict_prompt(review_text: str, trusted_context: str = "") -> s
     )
 
 
+def _encode_toml_basic_string(text: str) -> str:
+    """Encode text as a valid TOML basic string without UTF-16 surrogate escapes."""
+    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def _codex_review_developer_instructions(config: AuditConfig) -> str:
     guidance = code_mower_delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE
     if config.ignore_user_config:
@@ -1541,7 +1546,7 @@ def run_codex_review(
         if not prompt:
             command = _codex_exec_command(
                 config, "--sandbox", "read-only",
-                "-c", f"developer_instructions={json.dumps(_codex_review_developer_instructions(config))}",
+                "-c", f"developer_instructions={_encode_toml_basic_string(_codex_review_developer_instructions(config))}",
                 "review", "--base", config.base_ref, "--output-last-message", str(review_path),
             )
             cwd = worktree_path

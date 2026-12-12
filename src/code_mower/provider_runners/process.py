@@ -15,7 +15,10 @@ DEFAULT_HOME_ENV_KEYS = ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE
 def venv_has_python(venv_root: Path) -> bool:
     """Return True when ``venv_root/bin`` contains ``python3`` or ``python``."""
     venv_bin = venv_root / "bin"
-    return (venv_bin / "python3").is_file() or (venv_bin / "python").is_file()
+    try:
+        return (venv_bin / "python3").is_file() or (venv_bin / "python").is_file()
+    except (OSError, RuntimeError):
+        return False
 
 
 def active_python_venv_path(
@@ -28,9 +31,12 @@ def active_python_venv_path(
     if not eff_prefix or eff_prefix == eff_base or not raw_exe:
         return None
     bin_dir = Path(raw_exe).parent
-    if not (bin_dir / "python3").is_file() or str(bin_dir.parent) in ("", "."):
+    try:
+        if not (bin_dir / "python3").is_file() or str(bin_dir.parent) in ("", "."):
+            return None
+        return bin_dir.parent.resolve()
+    except (OSError, RuntimeError):
         return None
-    return bin_dir.parent.resolve()
 
 
 def _path_within_any(candidate: Path, untrusted_roots: Iterable[Path]) -> bool:
@@ -79,10 +85,13 @@ def _host_audit_runner_venv_path(env: Mapping[str, str] | None) -> Path | None:
     if not home_dir:
         return None
     candidate = Path(home_dir) / ".local" / "share" / "code-mower" / "audit-runner-venv"
-    if not candidate.exists():
+    try:
+        if not candidate.exists():
+            return None
+        abs_candidate = candidate.resolve()
+        return abs_candidate if venv_has_python(abs_candidate) else None
+    except (OSError, RuntimeError):
         return None
-    abs_candidate = candidate.resolve()
-    return abs_candidate if venv_has_python(abs_candidate) else None
 
 
 def resolve_reviewer_venv_path(
@@ -110,7 +119,11 @@ def resolve_reviewer_venv_path(
             candidate = Path(raw_value).expanduser()
             return None if _venv_within_untrusted(candidate, roots) else candidate
     if include_active_venv:
-        for candidate in (active_python_venv_path(), _host_audit_runner_venv_path(env)):
+        for resolver in (active_python_venv_path, lambda: _host_audit_runner_venv_path(env)):
+            try:
+                candidate = resolver()
+            except (OSError, RuntimeError):
+                continue
             if candidate is not None and not _venv_within_untrusted(candidate, roots):
                 return candidate
     return None

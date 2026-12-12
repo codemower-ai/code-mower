@@ -474,10 +474,12 @@ def build_delta_audit_context(
 
 
 def is_incremental_delta_usable(context: DeltaAuditContext) -> bool:
-    """Return True only when prior findings, comparison base, and incremental delta are all intact."""
+    """Return True only after a prior BLOCKED round with complete findings, matching base, and intact delta."""
     if context.prev_head_sha is None:
         return False
-    if not context.findings_available or context.findings_truncated:
+    if context.prior_verdict != "BLOCKED":
+        return False
+    if not context.findings_available or context.findings_truncated or not context.prior_findings:
         return False
     if not context.prior_base_sha or not context.current_base_sha or context.prior_base_sha != context.current_base_sha:
         return False

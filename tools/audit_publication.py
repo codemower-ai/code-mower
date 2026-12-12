@@ -66,7 +66,7 @@ FIELDS = frozenset(
         "source_job_id",
     }
 )
-OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "base_sha"})
+OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated"})
 FINDING_FIELDS = frozenset({"finding_id", "severity", "file", "line", "title"})
 FINDING_SEVERITIES = ("P0", "P1", "P2", "P3")
 FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
@@ -846,11 +846,6 @@ def validate(text, expected_digest, *, now=None):
     require(positive(value["created_at"]), "invalid artifact timestamp")
     if now is not None:
         require(0 <= now - value["created_at"] <= MAX_AGE, "artifact stale or future dated")
-    if "base_sha" in value:
-        require(
-            isinstance(value["base_sha"], str) and SHA.fullmatch(value["base_sha"]),
-            "invalid publication schema",
-        )
     if "findings" in value:
         validate_findings(value["findings"])
         if "findings_total" in value:
@@ -1419,8 +1414,6 @@ def project_local(
         "source_run_attempt": artifact.get("source_run_attempt"),
         "source_job_id": artifact.get("source_job_id"),
     }
-    if isinstance(artifact.get("base_sha"), str) and SHA.fullmatch(artifact["base_sha"]):
-        value["base_sha"] = artifact["base_sha"]
     if include_structured_findings:
         sanitized, total_valid, truncated = extract_sanitized_findings_with_metadata(
             artifact, strip_worktree_prefix=strip_worktree_prefix

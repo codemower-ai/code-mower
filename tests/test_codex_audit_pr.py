@@ -1502,14 +1502,17 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, fb_prompt)
 
         # Context-free built-in `codex exec review --base` route also receives Round-1 exhaustive guidance,
-        # and preserves opted-in user developer_instructions when ignore_user_config=False.
+        # preserves opted-in user developer_instructions when ignore_user_config=False, and encodes valid TOML.
+        import tomllib
+        toml_sample = 'Policy 🚀: keep "quotes" \\ paths\nline2\x7f'
+        self.assertEqual(tomllib.loads(f"developer_instructions = {cap._encode_toml_basic_string(toml_sample)}")["developer_instructions"], toml_sample)
         seen_cmds: list[list[str]] = []
         with tempfile.TemporaryDirectory() as tmp:
             wt = Path(tmp) / "wt"
             wt.mkdir()
             codex_home = Path(tmp) / "codex-home"
             codex_home.mkdir()
-            (codex_home / "config.toml").write_text('developer_instructions = "Keep custom policy."\n', encoding="utf-8")
+            (codex_home / "config.toml").write_text('developer_instructions = "Keep custom policy 🚀."\n', encoding="utf-8")
             def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 seen_cmds.append(list(command))
                 return subprocess.CompletedProcess(command, 0, stdout="No blockers.", stderr="")
@@ -1517,9 +1520,10 @@ class CodexAuditPrTests(unittest.TestCase):
                 cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True), wt)
                 cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True, ignore_user_config=False), wt)
         self.assertIn("review", seen_cmds[0])
-        self.assertIn(f"developer_instructions={json.dumps(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}", seen_cmds[0])
-        expected_combined = f"Keep custom policy.\n\n{delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE}"
-        self.assertIn(f"developer_instructions={json.dumps(expected_combined)}", seen_cmds[1])
+        self.assertIn(f"developer_instructions={cap._encode_toml_basic_string(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}", seen_cmds[0])
+        expected_combined = f"Keep custom policy 🚀.\n\n{delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE}"
+        encoded_arg = next(a for a in seen_cmds[1] if a.startswith("developer_instructions="))
+        self.assertEqual(tomllib.loads(encoded_arg)["developer_instructions"], expected_combined)
 
     def test_codex_subprocess_env_prepends_host_venv_and_blocks_checkout_venv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1568,6 +1572,23 @@ class CodexAuditPrTests(unittest.TestCase):
                 mock.patch.object(sys, "base_prefix", "/opt/base-python"),
             ):
                 self.assertEqual(cap._build_subprocess_env(None, include_active_venv=True)["PATH"], "/usr/bin:/bin")
+            # Lazy + fail-open host fallback: PermissionError on fallback never aborts discovery or overrides active venv.
+            from code_mower.provider_runners import process as pr_process
+            with (
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "HOME": str(root)}, clear=True),
+                mock.patch.object(pr_process, "_host_audit_runner_venv_path", side_effect=PermissionError("denied")) as host_mock,
+                mock.patch.object(sys, "executable", str(active_venv / "bin" / "python3")),
+                mock.patch.object(sys, "prefix", str(active_venv)),
+                mock.patch.object(sys, "base_prefix", "/opt/base-python"),
+            ):
+                self.assertEqual(cap._discover_venv(repo_dir), active_venv.resolve())
+                host_mock.assert_not_called()
+            with (
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "HOME": str(root)}, clear=True),
+                mock.patch.object(pr_process, "active_python_venv_path", return_value=None),
+                mock.patch.object(pr_process, "_host_audit_runner_venv_path", side_effect=PermissionError("denied")),
+            ):
+                self.assertIsNone(cap._discover_venv(repo_dir))
 
 
 if __name__ == "__main__":
