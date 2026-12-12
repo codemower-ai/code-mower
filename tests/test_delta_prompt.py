@@ -143,7 +143,6 @@ class DeltaPromptGitTests(unittest.TestCase):
                 dp.sanitize_prior_finding(bad_finding)
 
     def test_omitted_content_hardened_git_flags_and_error_distinction(self) -> None:
-        # 1) .gitattributes -diff hides edits -> fail closed with DELTA_CONTENT_OMITTED
         attr_head = _commit(self.repo, {".gitattributes": "*.py -diff\n", "src/app.py": "def run():\n    return 777\n"}, "mask py diff")
         gd_attr = dp.inspect_git_delta(self.repo, self.head1_sha, attr_head)
         self.assertEqual((gd_attr.is_ancestor, gd_attr.error), (True, "delta_content_omitted"))
@@ -151,8 +150,6 @@ class DeltaPromptGitTests(unittest.TestCase):
         self.assertEqual((plan_attr.mode, plan_attr.reason_code, plan_attr.prompt_section), ("full", "DELTA_CONTENT_OMITTED", ""))
         self.assertTrue(dp._diff_omits_content("diff --git a/a.py b/a.py\n+ok\n", ("a.py", "b.py")))
         self.assertFalse(dp._diff_omits_content("diff --git a/a.py b/a.py\n+Binary files a/x and b/x differ\n", ("a.py",)))
-
-        # 2) Verify hardened read-only git flags and env vars on every subprocess invocation
         real_popen = subprocess.Popen
         calls: list[tuple[list[str], dict[str, str]]] = []
         def _spy(cmd: list[str], *args: object, **kwargs: object) -> subprocess.Popen[bytes]:
@@ -162,11 +159,8 @@ class DeltaPromptGitTests(unittest.TestCase):
             dp.inspect_git_delta(self.repo, self.head1_sha, self.head2_sha)
         self.assertEqual(len(calls), 3)
         for cmd, env in calls:
-            self.assertIn("--no-replace-objects", cmd)
-            self.assertIn("--no-optional-locks", cmd)
+            self.assertTrue("--no-replace-objects" in cmd and "--no-optional-locks" in cmd)
             self.assertEqual((env.get("GIT_NO_REPLACE_OBJECTS"), env.get("GIT_NO_LAZY_FETCH"), env.get("GIT_TERMINAL_PROMPT")), ("1", "1", "0"))
-
-        # 3) Non-UTF-8 text patch fails closed (never mangled to U+FFFD) + C-quoted headers unescape cleanly
         _git(self.repo, "checkout", "-b", "latin1-branch", self.head2_sha)
         (self.repo / "src/latin1.txt").write_bytes(b"caf\xe9 = 1\n")
         _git(self.repo, "add", "-A")
@@ -178,8 +172,10 @@ class DeltaPromptGitTests(unittest.TestCase):
         self.assertEqual((plan_l1.mode, plan_l1.reason_code, plan_l1.prompt_section), ("full", "DELTA_CONTENT_OMITTED", ""))
         self.assertFalse(dp._diff_omits_content('diff --git "a/dir/q\\"f.py" "b/dir/q\\"f.py"\n+ok\n', ('dir/q"f.py',)))
         self.assertFalse(dp._diff_omits_content('diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n+ok\n', ("caf\u00e9.py",)))
-
-        # 4) Distinguish git inspection errors (GIT_DELTA_ERROR) from confirmed history rewrites (HISTORY_NOT_ANCESTOR)
+        self.assertFalse(dp._diff_omits_content("diff --git a/a\u2028b.py b/a\u2028b.py\n+ok\n", ("a\u2028b.py",)))
+        unidentifiable = [{"finding_id": "F1", "severity": "P1", "line": 1, "file": "/home/dev/secret.py", "title": "x = 1; y = 2"}, self.prior_findings[0]]
+        p_unid = self._plan(prior_findings=unidentifiable)
+        self.assertEqual((p_unid.mode, p_unid.reason_code, p_unid.prompt_section), ("full", "PRIOR_BLOCKER_UNIDENTIFIABLE", ""))
         err_plan = self._plan(repo_root=Path(self._tmp.name) / "missing-repo")
         self.assertEqual((err_plan.mode, err_plan.reason_code, err_plan.prompt_section), ("full", "GIT_DELTA_ERROR", ""))
         self.assertIn("git_repository_unavailable", err_plan.reason)

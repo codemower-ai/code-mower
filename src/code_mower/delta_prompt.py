@@ -241,9 +241,8 @@ def _unescape_git_c_path(raw: str) -> str | None:
 def _diff_omits_content(diff_text: str, changed_paths: Sequence[str]) -> bool:
     if not changed_paths:
         return False
-    seen_headers: set[str] = set()
-    seen_quoted: set[str] = set()
-    for line in diff_text.splitlines():
+    seen_headers, seen_quoted = set(), set()
+    for line in diff_text.split("\n"):
         if line.startswith("diff --git "):
             seen_headers.add(line)
             if (m := _GIT_C_HEADER_RE.fullmatch(line)) is not None and m.group(1) == m.group(2):
@@ -317,6 +316,10 @@ def inspect_git_delta(
     )
 
 
+def _is_unidentifiable_blocker(finding: PriorBlockingFinding) -> bool:
+    return finding.file == audit_publication.REDACTED_PATH and finding.title in {audit_publication.REDACTED_TITLE, audit_publication.REDACTED_VALUE, audit_publication.REDACTED_PATH}
+
+
 def render_delta_prompt_section(
     *, lane: str, prior_head_sha: str, current_head_sha: str, policy_digest: str,
     blocker_severities: Sequence[str], prior_findings: Sequence[PriorBlockingFinding | Mapping[str, Any]], git_delta: GitDeltaInfo,
@@ -330,8 +333,8 @@ def render_delta_prompt_section(
     if not isinstance(git_delta, GitDeltaInfo) or not git_delta.is_ancestor or git_delta.truncated or git_delta.error is not None:
         raise ValueError("git_delta must be a complete, valid ancestor delta")
     normalized = _normalize_findings(prior_findings, allowed_severities=frozenset(sevs))
-    if not normalized:
-        raise ValueError("prior_findings must not be empty")
+    if not normalized or any(_is_unidentifiable_blocker(f) for f in normalized):
+        raise ValueError("prior_findings must contain identifiable blocking findings")
     span, sevs_label = f"{prior_sha[:12]}..{current_sha[:12]}", ", ".join(sevs)
     lines = [
         "## Delta-Scoped Fix-Round Review", "",
@@ -393,5 +396,7 @@ def build_delta_review_plan(
     blocking = [f for f in normalized_all if f.severity in frozenset(prior_envelope.blocker_severities)]
     if {f.finding_id for f in blocking} != set(elig.prior_finding_ids):
         return _full("PRIOR_FINDINGS_MISMATCH", "prior blocking findings do not match prior audit envelope; running full audit", gd)
+    if any(_is_unidentifiable_blocker(f) for f in blocking):
+        return _full("PRIOR_BLOCKER_UNIDENTIFIABLE", "prior blocking finding lost both file path and title during sanitization; running full audit", gd)
     prompt = render_delta_prompt_section(lane=expected_lane, prior_head_sha=prior_envelope.head_sha, current_head_sha=current_head_sha, policy_digest=current_policy_digest, blocker_severities=prior_envelope.blocker_severities, prior_findings=blocking, git_delta=gd)
     return DeltaReviewPlan(mode="delta", reason=elig.reason, reason_code=elig.reason_code, eligibility=elig, git_delta=gd, prompt_section=prompt, prior_findings=tuple(blocking), lane=expected_lane, prior_head_sha=prior_envelope.head_sha, current_head_sha=current_head_sha, policy_digest=current_policy_digest)
