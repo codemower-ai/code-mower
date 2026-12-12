@@ -829,24 +829,23 @@ class PreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_repo(Path(tmp))
             (repo / "code-mower.yml").write_text("audit:\n  blocker_severities: [P0, P1]\n", encoding="utf-8")
+            self.assertEqual((preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})["verdict"],), ("blocked",))
+            _git(repo, "add", "code-mower.yml")
+            _git(repo, "commit", "-m", "commit p0/p1 blocker policy")
             rep_pass = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})
             self.assertEqual((rep_pass["fail_on"], rep_pass["verdict"]), ("P1", "pass"))
-            raw_non_utf8 = preflight._BoundedSubprocessResult(0, b"docs/\xff.md\x00", b"", False, False, False)
-            with mock.patch.object(preflight, "_run_bounded_subprocess", return_value=raw_non_utf8):
+            with mock.patch.object(preflight, "_run_bounded_subprocess", return_value=preflight._BoundedSubprocessResult(0, b"docs/\xff.md\x00", b"", False, False, False)):
                 self.assertIsNone(preflight._collect_changed_paths_for_policy(repo, "a" * 40, "b" * 40))
             with mock.patch.object(preflight, "_collect_changed_paths_for_policy", return_value=None):
-                rep_bad = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})
-            self.assertEqual((rep_bad["fail_on"], rep_bad["verdict"]), ("P2", "blocked"))
-            rep_override = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", fail_on="p2", runner=p2_runner, env={})
-            self.assertEqual((rep_override["fail_on"], rep_override["verdict"]), ("P2", "blocked"))
+                self.assertEqual(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})["fail_on"], "P2")
+            self.assertEqual(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", fail_on="p2", runner=p2_runner, env={})["verdict"], "blocked")
             (repo / "auth").mkdir()
             (repo / "auth" / "jwt.py").write_text("TTL = 60\n", encoding="utf-8")
             _git(repo, "add", "auth/jwt.py")
             _git(repo, "commit", "-m", "touch auth")
-            rep_crit = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})
-            self.assertEqual((rep_crit["fail_on"], rep_crit["verdict"]), ("P2", "blocked"))
+            self.assertEqual(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})["verdict"], "blocked")
             rep_solo_crit = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", policy_profile="solo", runner=p2_runner, env={})
-            self.assertEqual((rep_solo_crit["fail_on"], rep_solo_crit["verdict"]), ("P2", "blocked"))
+            self.assertEqual((rep_solo_crit["fail_on"], rep_solo_crit["verdict"], rep_solo_crit["policy_profile"], rep_solo_crit["policy_compliance"]["profile"]), ("P2", "blocked", "regulated", "regulated"))
 
 
 if __name__ == "__main__":

@@ -240,14 +240,9 @@ def apply_blocker_severities_to_verdict(parsed: Any, blocker_severities: frozens
 
 def format_verdict_policy_note(parsed: Any, *, default_arrow: str = "->") -> str:
     blockers = getattr(parsed, "blocker_severities", None)
-    if parsed.policy_profile:
-        profile = policy_profiles.resolve_policy_profile(parsed.policy_profile)
-        if blockers is None or frozenset(blockers) == frozenset(profile.blocking_severities):
-            return policy_profiles.format_comment_policy_note(parsed.policy_profile, arrow=default_arrow)
-        return f"(blocker policy: {format_blocker_policy(blockers)})"
-    if blockers is not None:
-        return f"(blocker policy: {format_blocker_policy(blockers)})"
-    return policy_profiles.format_comment_policy_note(None, arrow=default_arrow)
+    if parsed.policy_profile and (blockers is None or frozenset(blockers) == frozenset(policy_profiles.resolve_policy_profile(parsed.policy_profile).blocking_severities)):
+        return policy_profiles.format_comment_policy_note(parsed.policy_profile, arrow=default_arrow)
+    return f"(blocker policy: {format_blocker_policy(blockers)})" if blockers is not None else policy_profiles.format_comment_policy_note(None, arrow=default_arrow)
 
 
 def _as_mapping(value: Any, path: str, issues: list[ConfigIssue]) -> Mapping[str, Any]:
