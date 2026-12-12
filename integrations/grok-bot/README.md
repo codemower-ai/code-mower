@@ -11,16 +11,9 @@ Grok Bot builds (CODE_MOWER_BUILDER:grok + builder:grok-bot)
   -> code-mower/gate (enforces consensus + green CI) -> Merge
 ```
 
-- **Grok Bot owns building only:** writing scoped PRs, running advisory
-  preflight, waking on `codex-audit-blocked` / `claude-audit-blocked`, fixing
-  findings, and pushing updates.
-- **External auditors stay independent:** `builder:grok-bot` (matching
-  `code-mower.yml`) and `CODE_MOWER_BUILDER:grok` (or `CODE_MOWER_BUILDER:grok-bot`)
-  resolve cleanly in builder lineage while keeping both Claude and Codex
-  eligible under strict author-exclusion (`--builder grok` maps to `xai` /
-  `grok-build` in `agent.json`).
-- **No self-elevation:** Grok Bot never self-audits, never mutates audit labels,
-  never self-approves, and never bypasses branch protection (`--admin`).
+- **Grok Bot owns building only:** writing scoped PRs, running advisory preflight, waking on `codex-audit-blocked` / `claude-audit-blocked`, fixing findings, and pushing updates.
+- **External auditors stay independent:** `builder:grok-bot` (matching `code-mower.yml`) and `CODE_MOWER_BUILDER:grok` (or `CODE_MOWER_BUILDER:grok-bot`) keep Claude and Codex eligible under author-exclusion (`--builder grok` maps to `xai` / `grok-build`). Initial audits require `needs-claude-audit` and `needs-codex-audit` (applied via the repo's trusted dispatcher or maintainer when automatic branch-prefix labeling does not apply).
+- **No self-elevation:** Grok Bot never self-audits, never mutates audit labels, never self-approves, and never bypasses branch protection (`--admin`).
 
 ## 3-Minute Setup
 

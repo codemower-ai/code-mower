@@ -11,13 +11,9 @@ Devin Bot (builder) -> PR with CODE_MOWER_BUILDER:devin + builder:devin
   -> code-mower/gate (enforces consensus + green CI) -> Merge
 ```
 
-- **Devin Bot owns building only:** implementing scoped PRs, running advisory local
-  preflight, waking on `codex-audit-blocked` / `claude-audit-blocked`, fixing
-  findings, and pushing updates.
-- **External systems own authority:** Claude and Codex run outside Devin's
-  workspace with author-exclusion, and `code-mower/gate` is the sole merge gate.
-- **No self-elevation:** Devin never self-audits, never mutates audit labels,
-  never self-approves, and never bypasses branch protection (`--admin`).
+- **Devin Bot owns building only:** implementing scoped PRs, running advisory preflight, waking on `codex-audit-blocked` / `claude-audit-blocked`, fixing findings, and pushing updates.
+- **External systems own authority:** Claude and Codex run outside Devin's workspace with author-exclusion, and `code-mower/gate` is the sole merge gate. Initial audits require `needs-claude-audit` and `needs-codex-audit` (applied via the repo's trusted dispatcher or maintainer when automatic branch-prefix labeling does not apply).
+- **No self-elevation:** Devin never self-audits, never mutates audit labels, never self-approves, and never bypasses branch protection (`--admin`).
 
 ## 3-Minute Setup
 

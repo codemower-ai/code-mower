@@ -22,6 +22,8 @@
       },
       "findings_completeness_guard": {
         "require_triggering_lane_present": true,
+        "require_triggering_lane_verdict": "BLOCKED",
+        "on_superseding_pass_verdict": "skip_without_fallback",
         "require_findings_available": true,
         "require_findings_truncated_false": true,
         "require_non_empty_findings": true,
@@ -36,7 +38,7 @@
       "post_commit_commands": [
         "code-mower preflight --builder grok --base origin/${PR_BASE_REF}"
       ],
-      "goal": "Check out the PR branch, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD (skip stale wakeups), verify complete non-empty triggering-lane findings (fallback only to a trusted-publisher BLOCKED audit comment for exact ${PR_HEAD_SHA}, else stop and escalate to the maintainer), fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:grok, run post-commit preflight against origin/${PR_BASE_REF}, and push."
+      "goal": "Check out the PR branch, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD (skip stale wakeups), require triggering-lane verdict BLOCKED (skip without fallback if latest verdict is PASS) with complete non-empty findings (fallback only to a trusted-publisher BLOCKED audit comment for exact ${PR_HEAD_SHA}, else stop and escalate to the maintainer), fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:grok, run post-commit preflight against origin/${PR_BASE_REF}, and push."
     },
     {
       "id": "self-update-cli",
