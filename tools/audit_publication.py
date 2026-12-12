@@ -826,9 +826,8 @@ def _validate_delta_envelope_value(raw_token, value):
         isinstance(p, dict) and set(p) == DELTA_ENVELOPE_FIELDS and p["schema_version"] == "code_mower.deltaEnvelope.v1"
         and p["lane"] == value["lane"] and p["head_sha"] == value["head_sha_start"] and p["verdict"] == value["verdict"]
         and isinstance(p["base_sha"], str) and SHA.fullmatch(p["base_sha"]) is not None and isinstance(p["policy_digest"], str) and DIGEST.fullmatch(p["policy_digest"]) is not None
-        and isinstance(p["blocker_severities"], list) and bool(p["blocker_severities"]) and len(set(p["blocker_severities"])) == len(p["blocker_severities"]) and all(s in FINDING_SEVERITIES for s in p["blocker_severities"])
-        and isinstance(p["finding_ids"], list) and len(p["finding_ids"]) <= 100 and len(set(p["finding_ids"])) == len(p["finding_ids"])
-        and all(isinstance(f, str) and FINDING_ID_RE.fullmatch(f) is not None and not contains_unsafe_finding_text(f, check_high_entropy=False) for f in p["finding_ids"])
+        and isinstance(p["blocker_severities"], list) and bool(p["blocker_severities"]) and all(type(s) is str and s in FINDING_SEVERITIES for s in p["blocker_severities"]) and len(set(p["blocker_severities"])) == len(p["blocker_severities"])
+        and isinstance(p["finding_ids"], list) and len(p["finding_ids"]) <= 100 and all(type(f) is str and FINDING_ID_RE.fullmatch(f) is not None and not contains_unsafe_finding_text(f, check_high_entropy=False) for f in p["finding_ids"]) and len(set(p["finding_ids"])) == len(p["finding_ids"])
         and type(p["findings_complete"]) is bool and isinstance(p["created_at"], str) and DELTA_ENVELOPE_TS_RE.fullmatch(p["created_at"]) is not None,
         "invalid delta envelope",
     )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -10,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from code_mower import audit_publication as pub, claude_audit_pr, codex_audit_pr, delta_envelope as de, delta_prompt as dp
+from code_mower import audit_labeler_lib as labeler_lib, audit_publication as pub, claude_audit_pr, codex_audit_pr, delta_envelope as de, delta_prompt as dp
 from lineage_consumer_fixtures import complete_pr
 
 REPO, RUN_SHA = "owner/repo", "a" * 40
@@ -107,7 +109,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
                 env2 = de.parse_envelope_marker(r2.comment_body)  # type: ignore[attr-defined]
                 assert env2 is not None and r2.verdict_artifact_path is not None  # type: ignore[attr-defined]
                 self.assertEqual((r2.verdict, r2.audit_mode, r2.delta_reason_code, env2.head_sha, env2.verdict, env2.finding_ids), ("PASS", "delta", "ELIGIBLE_DELTA", self.head2, "PASS", ()))  # type: ignore[attr-defined]
-                self.assertTrue("## Delta-Scoped Fix-Round Review" in s2[0] and env1.finding_ids[0] in s2[0] and "ROUND1_FULL_ONLY_SENTINEL" not in s2[0])
+                self.assertTrue("## Delta-Scoped Fix-Round Review" in s2[0] and env1.finding_ids[0] in s2[0] and "### Current Head Context for Prior Blocking Findings" in s2[0] and "L2:     if x is None:" in s2[0] and "ROUND1_FULL_ONLY_SENTINEL" not in s2[0])
                 art2 = json.loads(r2.verdict_artifact_path.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
                 self.assertEqual((art2["audit_mode"], art2["delta_reason_code"], art2["delta_prior_head_sha"]), ("delta", "ELIGIBLE_DELTA", self.head1))
                 if lane == "codex":
@@ -124,14 +126,43 @@ class DeltaLiveWiringTests(unittest.TestCase):
         run = {"id": 800, "path": pub.WORKFLOW, "event": "repository_dispatch", "run_attempt": 1, "repository": repo_meta, "head_repository": repo_meta, "head_branch": "main", "head_sha": RUN_SHA, "name": pub.WORKFLOW_NAME, "status": "completed", "conclusion": "success", "publication_jobs": [{"run_id": 800, "name": pub.receipt_name(rich, 91), "status": "completed", "conclusion": "success"}]}
         rendered = pub.render(rich, run, 91)
         self.assertTrue(pub.attested(body=rendered, comment_id=91, repo=REPO, issue_number=42, head_sha=self.head1, run=run, repository=repo_meta))
-        r2_wf, _ = self._run("codex", self.head2, [{"user": {"login": "github-actions[bot]"}, "body": rendered}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
-        r2_meta, _ = self._run("codex", self.head2, [{"user": {"login": "github-actions[bot]"}, "body": pub.render(meta_only, run, 92)}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
-        r2_raw, _ = self._run("codex", self.head2, [{"user": {"login": "github-actions[bot]"}, "body": r1.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")  # type: ignore[attr-defined]
-        self.assertEqual((r2_wf.audit_mode, r2_wf.delta_reason_code, r2_meta.audit_mode, r2_raw.audit_mode), ("delta", "ELIGIBLE_DELTA", "full", "full"))  # type: ignore[attr-defined]
-        bad = dict(rich, delta_envelope="bm90LWpzb24=." + "0" * 64)
-        with self.assertRaises(pub.Refused) as ctx:
-            pub.validate(pub.canonical(bad), pub.digest(pub.canonical(bad)))
-        self.assertEqual(pub.refusal_code(ctx.exception), "INVALID_DELTA_ENVELOPE")
+        wf_comment = {"id": 91, "user": {"login": "github-actions[bot]"}, "body": rendered}
+        with mock.patch.object(labeler_lib, "fetch_actions_run", return_value=run), mock.patch.object(labeler_lib, "fetch_actions_run_jobs", return_value=run["publication_jobs"]), mock.patch.object(labeler_lib, "github_request_with_fallback", return_value=repo_meta):
+            r2_wf, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+        # Unattested github-actions[bot] comments (unrelated workflow, missing attestation, direct mode, metadata-only) fail closed.
+        rogue_run = {**run, "path": ".github/workflows/untrusted-pr.yml"}
+        with mock.patch.object(labeler_lib, "fetch_actions_run", return_value=rogue_run):
+            r2_rogue, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+            r2_direct_gha, _ = self._run("codex", self.head2, [{"id": 93, "user": {"login": "github-actions[bot]"}, "body": r1.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="direct", env_extra={"CODEX_BOT_AUTHORS": "github-actions[bot]"})  # type: ignore[attr-defined]
+        r2_meta, _ = self._run("codex", self.head2, [{"id": 92, "user": {"login": "github-actions[bot]"}, "body": pub.render(meta_only, run, 92)}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+        self.assertEqual((r2_wf.audit_mode, r2_wf.delta_reason_code, r2_rogue.audit_mode, r2_direct_gha.audit_mode, r2_meta.audit_mode), ("delta", "ELIGIBLE_DELTA", "full", "full", "full"))  # type: ignore[attr-defined]
+        # Nested dict/list elements in blocker_severities or finding_ids refuse cleanly (never TypeError).
+        base_env = {"schema_version": "code_mower.deltaEnvelope.v1", "base_sha": self.base_sha, "head_sha": self.head1, "policy_digest": "0" * 64, "lane": "codex", "blocker_severities": ["P1"], "finding_ids": ["F1"], "findings_complete": True, "verdict": "BLOCKED", "created_at": "2026-04-01T12:00:00Z"}
+        for bad_patch in ({"blocker_severities": [{"bad": 1}]}, {"finding_ids": [["F1"]]}):
+            raw = json.dumps(base_env | bad_patch, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            tok = f"{base64.urlsafe_b64encode(raw).decode('ascii')}.{hashlib.sha256(raw).hexdigest()}"
+            bad_val = dict(rich, delta_envelope=tok)
+            with self.subTest(bad_patch=bad_patch), self.assertRaises(pub.Refused) as ctx:
+                pub.validate(pub.canonical(bad_val), pub.digest(pub.canonical(bad_val)))
+            self.assertEqual(pub.refusal_code(ctx.exception), "INVALID_DELTA_ENVELOPE")
+            bad_local = dict(local, comment_body=f"## Codex audit (merge-authority lane)\n\n<!-- CODE_MOWER_DELTA_ENVELOPE: {tok} -->\n{codex_audit_pr.BLOCKED_TRAILER}\n")
+            self.assertNotIn("delta_envelope", pub.project_local(bad_local, repo_meta, lane="codex", now=now_ts, include_structured_findings=True))
+
+    def test_prior_blocker_context_distant_fix_and_fail_closed_unreadable(self) -> None:
+        digest = de.compute_policy_digest(blocker_severities=("P0", "P1", "P2"), policy_version="v1")
+        env = de.AuditEnvelope(base_sha=self.base_sha, head_sha=self.head1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+        # Blocker in untouched file src/untouched.py gets revision-pinned current-head context when fix lands in src/app.py.
+        plan_ok = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/untouched.py", "line": 1, "title": "Check constant"}], current_base_sha=self.base_sha, current_head_sha=self.head2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True)
+        self.assertTrue(plan_ok.is_delta and "### Current Head Context for Prior Blocking Findings" in plan_ok.prompt_section and "L1: VAL = 'ROUND1_FULL_ONLY_SENTINEL'" in plan_ok.prompt_section)
+        # Missing line, redacted path, or unreadable/missing file at current head fails closed.
+        for bad_finding in (
+            {"finding_id": "F1", "severity": "P1", "file": "src/untouched.py", "line": 0, "title": "No line"},
+            {"finding_id": "F1", "severity": "P1", "file": "/home/dev/secret.py", "line": 1, "title": "Redacted path"},
+            {"finding_id": "F1", "severity": "P1", "file": "src/missing.py", "line": 1, "title": "Missing file"},
+        ):
+            with self.subTest(bad_finding=bad_finding):
+                plan_bad = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[bad_finding], current_base_sha=self.base_sha, current_head_sha=self.head2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True)
+                self.assertEqual((plan_bad.mode, plan_bad.reason_code, plan_bad.prompt_section), ("full", "PRIOR_BLOCKER_CONTEXT_UNAVAILABLE", ""))
 
     def test_spoofed_author_cross_lane_and_all_fail_closed_fallbacks(self) -> None:
         r1_cl, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)
