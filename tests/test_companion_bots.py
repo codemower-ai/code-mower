@@ -108,6 +108,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual(guardrails["external_auditors"], ["claude", "codex"])
             self.assertIs(guardrails["require_preflight_exit_zero_before_push"], True)
             self.assertIs(guardrails["recheck_head_and_blocked_verdict_before_push"], True)
+            self.assertEqual(guardrails["push_lease_binding"], "exact_audited_head_sha")
             self.assertEqual(guardrails["on_preflight_nonzero_error"], "stop_without_pushing_and_escalate")
             self.assertEqual((preflight.EXIT_PASS, preflight.EXIT_BLOCKED, preflight.EXIT_ERROR), (0, 1, 2))
             for flag in ("allow_self_audit", "allow_audit_label_mutations", "allow_self_approve", "allow_admin_merge_bypass", "allow_repo_workflow_upgrade_prs"):
@@ -128,6 +129,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                     self.assertIn(dedup_tok.lower(), readme.lower(), f"grok README missing duplicate-dispatch note {dedup_tok!r}")
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
+                "PREFLIGHT_LANE=auto", "post_commit_env.PREFLIGHT_LANE",
                 audit_publication.WORKFLOW, "publication.include_structured_findings: true",
                 "Actions: read", "direct-comment repos without verified publication", "docs/local-audit-runner.md",
             ):
@@ -166,6 +168,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
                 "immediately before `git push`, re-confirm the remote pr head is still `<pr_head_sha>` and the same verified `blocked` verdict is still current",
+                "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin head:refs/heads/<pr_branch>",
                 "needs-claude-audit` and `needs-codex-audit` to be re-applied",
             ):
                 self.assertIn(phrase, fix_loop_norm, f"{vendor} fix-loop missing {phrase!r}")

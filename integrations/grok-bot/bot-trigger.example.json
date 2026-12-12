@@ -68,6 +68,7 @@
     "require_preflight_exit_zero_before_push": true,
     "on_preflight_nonzero_error": "stop_without_pushing_and_escalate",
     "recheck_head_and_blocked_verdict_before_push": true,
+    "push_lease_binding": "exact_audited_head_sha",
     "required_merge_check": "code-mower/gate",
     "external_auditors": ["claude", "codex"]
   }

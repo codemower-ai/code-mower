@@ -22,7 +22,7 @@ Devin Bot (builder) -> PR with CODE_MOWER_BUILDER:devin + builder:devin
    code-mower agent setup --builder devin
    ```
    Optional (PyPI-managed installs only; run separately since editable installs reject `self-update`): `code-mower self-update`.
-   Because post-commit `code-mower preflight --lane auto` invokes independent local reviewer CLIs (`claude` and/or `codex`), provision and authenticate those reviewer CLIs in Devin's workspace (or pass `--lane claude` / `--lane codex` if only one is installed locally).
+   Because post-commit `code-mower preflight --lane auto` (`PREFLIGHT_LANE=auto`) requires **both** independent local reviewer CLIs (`claude` and `codex`) installed and authenticated, provision both in Devin's workspace — or, for single-reviewer workspaces, change `post_commit_env.PREFLIGHT_LANE` in the deployed trigger to `claude` or `codex` (matching `--lane claude` / `--lane codex`).
 2. **Load the Playbook:** Copy [playbook.md](playbook.md) into Devin; it defers to each repo's `.code-mower/AGENT_RULES.md`.
 3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:devin` PRs and run scheduled CLI updates. **Prerequisite:** install `.github/workflows/local-audit-publication.yml` on the default branch (see [docs/local-audit-runner.md](../../docs/local-audit-runner.md)), enable `publication.include_structured_findings: true` in `code-mower.yml`, and grant `Actions: read` on private repos so Devin can verify publication run/receipt jobs (direct-comment repos without verified publication escalate on every blocked audit); if disabled, truncated, or unverified, Devin stops and escalates to the maintainer.
 
