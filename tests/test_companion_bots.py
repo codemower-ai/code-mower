@@ -14,7 +14,7 @@ from unittest import mock
 
 import yaml
 
-from code_mower import agent_rules, agent_setup, audit_findings, audit_labeler_lib, builder_lineage, preflight
+from code_mower import agent_rules, agent_setup, audit_findings, audit_labeler_lib, audit_publication, builder_lineage, preflight
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "scripts") not in sys.path:
@@ -85,9 +85,17 @@ class CompanionBotsContractTests(unittest.TestCase):
                     "require_fallback_trusted_publisher": True,
                     "require_fallback_latest_audit_run": True,
                     "require_fallback_blocked_verdict_for_head_sha": True,
+                    "require_workflow_attestation": {
+                        "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION",
+                        "publication_workflow": audit_publication.WORKFLOW,
+                        "audit_run_marker": "CODE_MOWER_AUDIT_RUN",
+                        "verify_fields": ["run_id", "comment_id", "body_sha256"],
+                        "applies_to": ["audit_findings_comments", "fallback_pr_comments"],
+                    },
                     "on_unrecoverable_incomplete": "stop_and_escalate_to_maintainer",
                 },
             )
+            self.assertIn("CODE_MOWER_AUDIT_PUBLICATION", audit_publication.MARKER)
             self.assertNotIn("commands", fix_t, "fix-blocked-audit must separate wakeup and post-commit commands")
             findings_cmd = "code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"
             self.assertIn(findings_cmd, fix_t["wakeup_commands"])
@@ -135,6 +143,9 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual(guardrails["max_pr_lines"], agent_rules.DEFAULT_MAX_PR_LINES)
             self.assertEqual(guardrails["required_merge_check"], "code-mower/gate")
             self.assertEqual(guardrails["external_auditors"], ["claude", "codex"])
+            self.assertIs(guardrails["require_preflight_exit_zero_before_push"], True)
+            self.assertEqual(guardrails["on_preflight_nonzero_error"], "stop_without_pushing_and_escalate")
+            self.assertEqual((preflight.EXIT_PASS, preflight.EXIT_BLOCKED, preflight.EXIT_ERROR), (0, 1, 2))
             for flag in (
                 "allow_self_audit",
                 "allow_audit_label_mutations",
@@ -164,7 +175,8 @@ class CompanionBotsContractTests(unittest.TestCase):
                 f"code-mower preflight --builder {vendor} --base origin/<base-branch>",
                 "code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json",
                 "git rev-parse HEAD", 'verdict: "BLOCKED"', "findings_available: true", "findings_truncated: false",
-                "github-actions[bot]", "CODE_MOWER_AUDIT_RUN", "code-mower self-update",
+                "github-actions[bot]", "CODE_MOWER_AUDIT_PUBLICATION", "CODE_MOWER_AUDIT_RUN",
+                "run_id", "comment_id", "body_sha256", "code-mower self-update",
                 f"code-mower agent setup --builder {vendor}", "codex-audit-blocked", "claude-audit-blocked",
                 "code-mower/gate", "Co-Authored-By:",
             ):
@@ -181,6 +193,8 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "trusted publisher",
                 "blocked` verdict for exact `<pr_head_sha>`",
                 "stop and escalate to the maintainer",
+                "require `preflight` to exit `0` before pushing",
+                "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
                 "needs-claude-audit` and `needs-codex-audit` to be re-applied",
             ):
                 self.assertIn(phrase, fix_loop_norm, f"{vendor} fix-loop missing {phrase!r}")

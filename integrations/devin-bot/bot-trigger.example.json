@@ -32,25 +32,25 @@
         "require_fallback_trusted_publisher": true,
         "require_fallback_latest_audit_run": true,
         "require_fallback_blocked_verdict_for_head_sha": true,
+        "require_workflow_attestation": {
+          "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION",
+          "publication_workflow": ".github/workflows/local-audit-publication.yml",
+          "audit_run_marker": "CODE_MOWER_AUDIT_RUN",
+          "verify_fields": ["run_id", "comment_id", "body_sha256"],
+          "applies_to": ["audit_findings_comments", "fallback_pr_comments"]
+        },
         "on_unrecoverable_incomplete": "stop_and_escalate_to_maintainer"
       },
-      "wakeup_commands": [
-        "code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"
-      ],
-      "post_commit_commands": [
-        "code-mower preflight --builder devin --base origin/${PR_BASE_REF}"
-      ],
-      "goal": "Check out the PR branch, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD (skip stale wakeups), require triggering-lane latest verdict BLOCKED (skip without fallback if PASS; stop and escalate if UNKNOWN/missing) with complete non-empty findings (fallback only to the exact latest trusted-publisher BLOCKED audit-run comment for ${PR_HEAD_SHA}, else stop and escalate to the maintainer), fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:devin, run post-commit preflight against origin/${PR_BASE_REF}, and push."
+      "wakeup_commands": ["code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"],
+      "post_commit_commands": ["code-mower preflight --builder devin --base origin/${PR_BASE_REF}"],
+      "goal": "Check out the PR branch, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD (skip stale wakeups), verify full workflow attestation (CODE_MOWER_AUDIT_PUBLICATION + CODE_MOWER_AUDIT_RUN run_id/comment_id/body_sha256) on both structured and fallback comments, require triggering-lane latest verdict BLOCKED (skip without fallback if PASS; stop and escalate if UNKNOWN/missing/unattested) with complete non-empty findings, fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:devin, require post-commit preflight exit 0 (stop without pushing on error), and push."
     },
     {
       "id": "self-update-cli",
       "event": "schedule",
       "cron": "0 9 * * 1",
       "also_on": ["code_mower_release"],
-      "commands": [
-        "code-mower agent setup --builder devin",
-        "code-mower self-update"
-      ],
+      "commands": ["code-mower agent setup --builder devin", "code-mower self-update"],
       "goal": "Run agent setup independently and update PyPI-managed Code Mower CLI installs without opening repository workflow PRs."
     }
   ],
@@ -61,6 +61,8 @@
     "allow_self_approve": false,
     "allow_admin_merge_bypass": false,
     "allow_repo_workflow_upgrade_prs": false,
+    "require_preflight_exit_zero_before_push": true,
+    "on_preflight_nonzero_error": "stop_without_pushing_and_escalate",
     "required_merge_check": "code-mower/gate",
     "external_auditors": ["claude", "codex"]
   }
