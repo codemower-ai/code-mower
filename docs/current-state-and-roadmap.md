@@ -22,18 +22,18 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v1.9.0`, with package spec
-`code-mower==1.9.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v1.10.0`, with package spec
+`code-mower==1.10.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
-version and publication state are separate facts. `v1.8.0` remains the latest
-published baseline on canonical PyPI and GitHub until `v1.9.0` publication
-completes. Observed `v1.8.0` evidence (`c8bdb82`) is recorded on the
-[v1.8.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.8.0)
-and closed [release issue #1218](https://github.com/codemower-ai/code-mower/issues/1218).
-The immutable [v1.9.0 release notes](v190-release-notes.md),
-[qualification contract](v190-qualification.md), and
-[release runbook](v190-release-runbook.md) define the `v1.9.0` acceptance
-contract tracked in [release issue #1241](https://github.com/codemower-ai/code-mower/issues/1241).
+version and publication state are separate facts. `v1.9.0` remains the latest
+published baseline on canonical PyPI and GitHub until `v1.10.0` publication
+completes. Observed `v1.9.0` evidence (`741c240`) is recorded on the
+[v1.9.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.9.0)
+and closed [release issue #1241](https://github.com/codemower-ai/code-mower/issues/1241).
+The immutable [v1.10.0 release notes](v110-release-notes.md),
+[qualification contract](v110-qualification.md), and
+[release runbook](v110-release-runbook.md) define the `v1.10.0` acceptance
+contract tracked in [release issue #1248](https://github.com/codemower-ai/code-mower/issues/1248).
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
 `v1.4.0`, `v1.4.1` and `v1.4.2` have all shipped, and the v1.4.0 and v1.4.1
@@ -136,7 +136,7 @@ future hosted-service work.
 - Graphify's bounded provider foundation shipped in v1.4.0; its complete
   qualified integration, scorecard and query behavior shipped in v1.4.1. It
   remains optional and has no default dependency.
-- Slack in v1.9.0 retains one private workspace with explicit member, repository
+- Slack in v1.10.0 retains one private workspace with explicit member, repository
   and private-channel mappings plus private start, status, answer and
   confirmed-cancel interactions. Metadata-only lifecycle summaries remain
   disabled until the hosted service advertises the exact accepted contract.
@@ -150,52 +150,45 @@ future hosted-service work.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
 
-## Current Release And `v1.9.0`
+## Current Release And `v1.10.0`
 
-`v1.8.0` is released and remains the current published package until `v1.9.0`
-completes qualification and publication. `v1.8.0` delivered PR-side
-commit-trailer author exclusion, single-command `code-mower upgrade`, canonical
-`.code-mower/AGENT_RULES.md` with an optional thin reusable `workflow_call`
-gate, live `--delta-context` delta re-auditing with `solo`/`team`/`regulated`
-policy profiles, pre-baked read-only execution-capable audit sandboxes, local
-`code-mower replay` and offline calibration benchmarking, durable SQLite
-operator storage with observe-only `ShadowOperator`, pinned ACP registry
-caching, and advisory PR-size `doctor` guardrails
-([PR #1219](https://github.com/codemower-ai/code-mower/pull/1219),
-[#1218](https://github.com/codemower-ai/code-mower/issues/1218),
-[v1.8.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.8.0)).
-
-The `v1.9.0` source line delivers zero-friction upgrades, multi-agent
-onboarding, self-hosted runner fleet management, private-repo finding
-visibility, and adoption hardening: `code-mower self-update` with automatic
-local `audit-runner-venv` upgrade
-([#1220](https://github.com/codemower-ai/code-mower/issues/1220)/[PR #1221](https://github.com/codemower-ai/code-mower/pull/1221),
-[#1223](https://github.com/codemower-ai/code-mower/issues/1223)/[PR #1240](https://github.com/codemower-ai/code-mower/pull/1240)),
-`code-mower agent setup` / `agent status` and `preflight` builder auto-detect
-([#1220](https://github.com/codemower-ai/code-mower/issues/1220)/[PR #1222](https://github.com/codemower-ai/code-mower/pull/1222)),
-`code-mower runners status / upgrade / add` for multi-repo self-hosted audit
-runner fleets
-([#1223](https://github.com/codemower-ai/code-mower/issues/1223)/[PR #1240](https://github.com/codemower-ai/code-mower/pull/1240)),
+`v1.9.0` is released and remains the current published package until `v1.10.0`
+completes qualification and publication. `v1.9.0` delivered `code-mower
+self-update` with automatic local `audit-runner-venv` upgrade, `code-mower
+agent setup` / `agent status` and `preflight` builder auto-detect, `code-mower
+runners status / upgrade / add` for multi-repo self-hosted audit runner fleets,
 opted-in sanitized findings on private repos with temp-worktree path
-normalization and `code-mower audit-findings`
-([#1225](https://github.com/codemower-ai/code-mower/issues/1225)/[PR #1226](https://github.com/codemower-ai/code-mower/pull/1226),
-[PR #1227](https://github.com/codemower-ai/code-mower/pull/1227)),
-`clear_stale` author-exclusion enforcement, blank-line `Co-Authored-By:`
-trailer resilience, and single-pass exhaustive `preflight`
-([#1228](https://github.com/codemower-ai/code-mower/issues/1228),
-[#1229](https://github.com/codemower-ai/code-mower/issues/1229),
-[#1231](https://github.com/codemower-ai/code-mower/issues/1231)/[PR #1233](https://github.com/codemower-ai/code-mower/pull/1233)),
-and GitHub-App-aware `doctor --adoption` with `--fix-branch-protection` and
-owner-login-in-`*_BOT_AUTHORS` guardrails
-([#1224](https://github.com/codemower-ai/code-mower/issues/1224),
-[#1230](https://github.com/codemower-ai/code-mower/issues/1230)/[PR #1234](https://github.com/codemower-ai/code-mower/pull/1234)).
+normalization and `code-mower audit-findings`, `clear_stale` author-exclusion
+enforcement with blank-line `Co-Authored-By:` trailer resilience and
+single-pass exhaustive `preflight`, and GitHub-App-aware `doctor --adoption`
+with `--fix-branch-protection` and owner-login-in-`*_BOT_AUTHORS` guardrails
+([PR #1242](https://github.com/codemower-ai/code-mower/pull/1242),
+[#1241](https://github.com/codemower-ai/code-mower/issues/1241),
+[v1.9.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.9.0)).
 
-[Release issue #1241](https://github.com/codemower-ai/code-mower/issues/1241)
-is the live tracker for `v1.9.0`. After the release PR merges, `#1241`
+The `v1.10.0` source line delivers fast onboarding, flexible audit severity
+policy, companion-bot integration, pin-only upgrades, and CI performance:
+1-file `thin` reusable workflow onboarding (`code-mower init --profile thin`,
+`docs/thin-onboarding.md`)
+([#1236](https://github.com/codemower-ai/code-mower/issues/1236)/[PR #1246](https://github.com/codemower-ai/code-mower/pull/1246)),
+configurable `audit.blocker_severities` with a mandatory `P0`/`P1` floor
+([#1238](https://github.com/codemower-ai/code-mower/issues/1238)/[PR #1245](https://github.com/codemower-ai/code-mower/pull/1245)),
+official Devin Bot and Grok Bot companion templates (`integrations/`)
+([#1237](https://github.com/codemower-ai/code-mower/issues/1237)/[PR #1243](https://github.com/codemower-ai/code-mower/pull/1243)),
+`code-mower upgrade --pin-only` for pin-only repositories without
+`code-mower.yml`
+([#1232](https://github.com/codemower-ai/code-mower/issues/1232)/[PR #1239](https://github.com/codemower-ai/code-mower/pull/1239)),
+and ~20x faster upgrade and workflow actionlint YAML parsing via PyYAML
+`CSafeLoader`/`CBaseLoader`
+([#1235](https://github.com/codemower-ai/code-mower/issues/1235)/[PR #1244](https://github.com/codemower-ai/code-mower/pull/1244)).
+
+[Release issue #1248](https://github.com/codemower-ai/code-mower/issues/1248)
+is the live tracker for `v1.10.0`. After the release PR merges, `#1248`
 serializes one immutable candidate build, qualification, soak decision, two
 independent installation or upgrade passes, exact-head release audits,
-publication, and canonical reinstall. The `v1.6.x`/`v1.7.0`/`v1.8.0` hosted and
-Slack evidence is revalidated because `v1.9.0` does not change those contracts.
+publication, and canonical reinstall. The `v1.6.x`/`v1.7.0`/`v1.8.0`/`v1.9.0`
+hosted and Slack evidence is revalidated because `v1.10.0` does not change
+those contracts.
 
 ## Near-Term Roadmap
 
@@ -203,19 +196,15 @@ For the multi-model `v1.6.2` through `v2.0` strategy synthesis, `#1096` re-scope
 direction, and phased execution plan, see
 [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
 
-### Active `v1.9.0` And Post-`v1.9.0` Epics
+### Active `v1.10.0` And Post-`v1.10.0` Epics
 
-1. **`v1.9.0` release preparation and qualification ([#1241](https://github.com/codemower-ai/code-mower/issues/1241)):**
-   Zero-friction upgrade, multi-agent onboarding, runner-fleet management,
-   private-repo finding visibility, and adoption-hardening capabilities
-   (`#1221` `self-update`, `#1222` `agent setup`/`status` + `preflight`
-   auto-detect, `#1226`/`#1227` private-repo sanitized findings +
-   `audit-findings`, `#1233` `clear_stale` author exclusion + blank-line
-   trailer resilience + exhaustive `preflight`, `#1234` GitHub-App-aware
-   `doctor --adoption` + `--fix-branch-protection`, and `#1240`
-   `runners status/upgrade/add` + automatic runner-venv upgrade) are merged on
-   `main` and tracked for qualification and publication in
-   [#1241](https://github.com/codemower-ai/code-mower/issues/1241).
+1. **`v1.10.0` release preparation and qualification ([#1248](https://github.com/codemower-ai/code-mower/issues/1248)):**
+   1-file thin onboarding, configurable `audit.blocker_severities`, official
+   Devin Bot and Grok Bot companion templates, `code-mower upgrade --pin-only`,
+   and `CSafeLoader`/`CBaseLoader` YAML parsing acceleration (`#1239`, `#1243`,
+   `#1244`, `#1245`, and `#1246`) are merged on `main` and tracked for
+   qualification and publication in
+   [#1248](https://github.com/codemower-ai/code-mower/issues/1248).
 2. **`v1.7.0` Single-Tenant Operator Epic ([#1096](https://github.com/codemower-ai/code-mower/issues/1096), open):**
    - **Contract frozen (`#1085` closed / [PR #1101](https://github.com/codemower-ai/code-mower/pull/1101) merged):**
      [Operator contract v1](operator-contract-v1.md) freezes the authority,

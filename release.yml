@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 1.9.0
-previous_version: 1.8.0
-previous_wheel_sha256: c9d5bd40f844d1dd38bac93da3ce5b8712b645c000d6cee781377f62f5609ddf
-tag: v1.9.0
-package_spec: code-mower==1.9.0
+version: 1.10.0
+previous_version: 1.9.0
+previous_wheel_sha256: 1c76492fb9133db2130d0c8d40041614353873a2a0847b8f9ff4b825f7e911d6
+tag: v1.10.0
+package_spec: code-mower==1.10.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v190-release-notes.md
-  qualification: docs/v190-qualification.md
-  runbook: docs/v190-release-runbook.md
+  notes: docs/v110-release-notes.md
+  qualification: docs/v110-qualification.md
+  runbook: docs/v110-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -62,10 +62,12 @@ required_modules:
   - supervisor_contract_v2.py
   - templates/slack/hosted-app-manifest.json
   - templates/upgrade_workflow_baselines.json
+  - templates/workflows/code-mower-thin.yml.j2
 required_docs:
-  - docs/v190-release-notes.md
-  - docs/v190-qualification.md
-  - docs/v190-release-runbook.md
+  - docs/v110-release-notes.md
+  - docs/v110-qualification.md
+  - docs/v110-release-runbook.md
+  - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
   - docs/github-app-setup.md
   - docs/slack-setup.md
