@@ -311,6 +311,39 @@ class DeltaAuditTests(unittest.TestCase):
         self.assertIn(delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE, fb_prompt)
         self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, fb_prompt)
 
+        # Round-trip: generated audit comment + workflow publication with base_sha activate delta narrowing only on matching base.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            sha1 = _init_repo(repo)
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            _git(repo, "add", "app.py")
+            _git(repo, "commit", "-q", "-m", "fix")
+            sha2 = _git(repo, "rev-parse", "HEAD")
+            parsed = claude_audit_pr.parse_structured_claude_verdict(
+                {
+                    "schema": claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "verdict": "blocked",
+                    "summary": "One real bug.", "findings": [{"severity": "P1", "title": "Fix bug", "file": "app.py", "line": 1, "detail": "Concrete defect."}],
+                },
+                base_sha=base_a,
+            )
+            direct_body = claude_audit_pr.format_comment(parsed, sha1)
+            ctx_match = delta_audit.build_delta_audit_context([_comment(direct_body)], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a)
+            ctx_mismatch = delta_audit.build_delta_audit_context([_comment(direct_body)], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_b)
+            self.assertTrue(delta_audit.is_incremental_delta_usable(ctx_match))
+            self.assertFalse(delta_audit.is_incremental_delta_usable(ctx_mismatch))
+            pub_val = {
+                "schema": audit_publication.SCHEMA, "repository_id": 1, "pr_number": 7, "base_sha": base_a,
+                "head_sha_start": sha1, "head_sha_end": sha1, "lane": "claude", "verdict": "BLOCKED",
+                "created_at": 1700000000, "source_run_id": 10, "source_run_attempt": 1, "source_job_id": 20,
+                "findings": [{"finding_id": "F1", "severity": "P1", "file": "app.py", "line": 1, "title": "Fix bug"}],
+                "findings_total": 1, "findings_truncated": False,
+            }
+            pub_body = audit_publication.render(pub_val, {"id": 99, "head_sha": SHA_C}, 123)
+            pub_match = delta_audit.build_delta_audit_context([_comment(pub_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, trusted_authors=("github-actions[bot]",))
+            pub_mismatch = delta_audit.build_delta_audit_context([_comment(pub_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_b, trusted_authors=("github-actions[bot]",))
+            self.assertTrue(delta_audit.is_incremental_delta_usable(pub_match))
+            self.assertFalse(delta_audit.is_incremental_delta_usable(pub_mismatch))
+
 
 if __name__ == "__main__":
     unittest.main()

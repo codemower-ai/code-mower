@@ -1501,18 +1501,25 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertIn(delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE, fb_prompt)
         self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, fb_prompt)
 
-        # Context-free built-in `codex exec review --base` route also receives Round-1 exhaustive guidance.
+        # Context-free built-in `codex exec review --base` route also receives Round-1 exhaustive guidance,
+        # and preserves opted-in user developer_instructions when ignore_user_config=False.
         seen_cmds: list[list[str]] = []
         with tempfile.TemporaryDirectory() as tmp:
             wt = Path(tmp) / "wt"
             wt.mkdir()
+            codex_home = Path(tmp) / "codex-home"
+            codex_home.mkdir()
+            (codex_home / "config.toml").write_text('developer_instructions = "Keep custom policy."\n', encoding="utf-8")
             def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 seen_cmds.append(list(command))
                 return subprocess.CompletedProcess(command, 0, stdout="No blockers.", stderr="")
-            with mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=fake_run):
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False), mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=fake_run):
                 cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True), wt)
+                cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True, ignore_user_config=False), wt)
         self.assertIn("review", seen_cmds[0])
         self.assertIn(f"developer_instructions={json.dumps(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}", seen_cmds[0])
+        expected_combined = f"Keep custom policy.\n\n{delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE}"
+        self.assertIn(f"developer_instructions={json.dumps(expected_combined)}", seen_cmds[1])
 
     def test_codex_subprocess_env_prepends_host_venv_and_blocks_checkout_venv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1528,11 +1535,14 @@ class CodexAuditPrTests(unittest.TestCase):
                 self.assertNotIn("PYTHONHOME", env)
                 disabled = cap._build_subprocess_env(None, disable_venv=True, include_active_venv=True)
                 self.assertEqual(disabled["PATH"], "/usr/bin:/bin")
-            # Checkout-local .venv and host venv with bin/ symlinked into untrusted repo are rejected.
+            # Checkout-local .venv, symlinked bin/, and bin/ executable symlinks targeting untrusted repo are rejected.
             symlink_venv = root / "symlink-bin-venv"
             symlink_venv.mkdir()
             (symlink_venv / "bin").symlink_to(repo_dir / ".venv" / "bin")
-            for bad_venv in (repo_dir / ".venv", symlink_venv):
+            exec_symlink_venv = root / "exec-symlink-venv"
+            (exec_symlink_venv / "bin").mkdir(parents=True)
+            (exec_symlink_venv / "bin" / "python").symlink_to(repo_dir / ".venv" / "bin" / "python3")
+            for bad_venv in (repo_dir / ".venv", symlink_venv, exec_symlink_venv):
                 with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(bad_venv)}, clear=True):
                     blocked = cap._build_subprocess_env(None, untrusted_roots=(repo_dir,))
                     self.assertEqual(blocked["PATH"], "/usr/bin:/bin")

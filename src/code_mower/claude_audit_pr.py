@@ -373,6 +373,8 @@ def _render_structured_prose(
     summary: str,
     findings: List[Dict[str, Any]],
     total_findings: int,
+    *,
+    base_sha: Optional[str] = None,
 ) -> str:
     lines = ["Summary:", "", _clip_text(summary, MAX_SUMMARY_CHARS), ""]
     if not findings:
@@ -415,6 +417,7 @@ def _render_structured_prose(
                 lane="claude",
                 findings=marker_findings,
                 complete=total_findings == len(findings),
+                base_sha=base_sha,
             ),
         )
 
@@ -447,6 +450,7 @@ def parse_structured_claude_verdict(
     *,
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     worktree_roots: Tuple[str, ...] = (),
+    base_sha: Optional[str] = None,
 ) -> ClaudeVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     top_keys = {"schema", "verdict", "summary", "findings"}
@@ -539,7 +543,7 @@ def parse_structured_claude_verdict(
 
     return ClaudeVerdict(
         verdict=verdict,
-        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings)),
+        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), base_sha=base_sha),
         p0_count=p_counts[0],
         p1_count=p_counts[1],
         p2_count=p_counts[2],
@@ -1330,6 +1334,7 @@ def _extract_structured_output(
     *,
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     worktree_roots: Tuple[str, ...] = (),
+    base_sha: Optional[str] = None,
 ) -> ClaudeVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     try:
@@ -1348,7 +1353,7 @@ def _extract_structured_output(
         "findings",
     } <= data.keys():
         return parse_structured_claude_verdict(
-            data, policy_profile=active_profile, worktree_roots=worktree_roots
+            data, policy_profile=active_profile, worktree_roots=worktree_roots, base_sha=base_sha
         )
     structured = data.get("structured_output")
     if structured is None:
@@ -1368,7 +1373,7 @@ def _extract_structured_output(
             f"Claude output did not include structured_output (subtype={subtype!r})"
         )
     return parse_structured_claude_verdict(
-        structured, policy_profile=active_profile, worktree_roots=worktree_roots
+        structured, policy_profile=active_profile, worktree_roots=worktree_roots, base_sha=base_sha
     )
 
 
@@ -1448,11 +1453,13 @@ def run_claude_audit(
             result.stdout,
             result.stderr,
         )
+    valid_base_sha = config.base_ref if code_mower_delta_audit.SHA_RE.fullmatch(config.base_ref) else None
     return (
         _extract_structured_output(
             result.stdout,
             policy_profile=config.policy_profile,
             worktree_roots=worktree_roots or config.worktree_roots,
+            base_sha=valid_base_sha,
         ),
         result.stdout,
         result.stderr,
@@ -2031,6 +2038,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 or None
             )
         )
+        valid_base_sha = config.base_ref if code_mower_delta_audit.SHA_RE.fullmatch(config.base_ref) else None
         artifact_path = write_audit_verdict_artifact(
             lane_id="claude-audit",
             repo=repo,
@@ -2043,6 +2051,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             quarantine_reason=quarantine_reason,
             duration_seconds=time.monotonic() - audit_started,
             findings=structured_findings,
+            **({"base_sha": valid_base_sha} if valid_base_sha else {}),
         )
         result.verdict_artifact_path = artifact_path
         if artifact_path is not None:

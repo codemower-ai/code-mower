@@ -497,6 +497,8 @@ def _render_structured_prose(
     summary: str,
     findings: List[Dict[str, Any]],
     total_findings: int,
+    *,
+    base_sha: Optional[str] = None,
 ) -> str:
     lines = [
         "Summary:",
@@ -544,6 +546,7 @@ def _render_structured_prose(
                 lane="codex",
                 findings=marker_findings,
                 complete=total_findings == len(findings),
+                base_sha=base_sha,
             ),
         )
 
@@ -576,6 +579,7 @@ def parse_structured_codex_verdict(
     *,
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     worktree_roots: Tuple[str, ...] = (),
+    base_sha: Optional[str] = None,
 ) -> CodexVerdict:
     """Validate and classify a structured Codex audit verdict.
 
@@ -698,7 +702,7 @@ def parse_structured_codex_verdict(
 
     return CodexVerdict(
         verdict=verdict,
-        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings)),
+        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), base_sha=base_sha),
         p0_count=p_counts[0],
         p1_count=p_counts[1],
         p2_count=p_counts[2],
@@ -715,6 +719,7 @@ def parse_structured_codex_verdict_text(
     *,
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     worktree_roots: Tuple[str, ...] = (),
+    base_sha: Optional[str] = None,
 ) -> CodexVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     try:
@@ -722,7 +727,7 @@ def parse_structured_codex_verdict_text(
     except json.JSONDecodeError as exc:
         return _unknown_structured_verdict(f"invalid JSON: {exc}")
     return parse_structured_codex_verdict(
-        data, policy_profile=active_profile, worktree_roots=worktree_roots
+        data, policy_profile=active_profile, worktree_roots=worktree_roots, base_sha=base_sha
     )
 
 
@@ -731,6 +736,7 @@ def load_structured_codex_verdict(
     *,
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     worktree_roots: Tuple[str, ...] = (),
+    base_sha: Optional[str] = None,
 ) -> CodexVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     if not path.exists():
@@ -754,7 +760,7 @@ def load_structured_codex_verdict(
     except OSError as exc:
         return _unknown_structured_verdict(f"could not read verdict file: {exc}")
     return parse_structured_codex_verdict_text(
-        text, policy_profile=active_profile, worktree_roots=worktree_roots
+        text, policy_profile=active_profile, worktree_roots=worktree_roots, base_sha=base_sha
     )
 
 
@@ -1447,6 +1453,23 @@ def _structured_verdict_prompt(review_text: str, trusted_context: str = "") -> s
     )
 
 
+def _codex_review_developer_instructions(config: AuditConfig) -> str:
+    guidance = code_mower_delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE
+    if config.ignore_user_config:
+        return guidance
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    cfg_path = (Path(codex_home).expanduser() if codex_home else Path.home() / ".codex") / "config.toml"
+    try:
+        if cfg_path.is_file():
+            import tomllib
+            existing = tomllib.loads(cfg_path.read_text(encoding="utf-8")).get("developer_instructions")
+            if isinstance(existing, str) and existing.strip():
+                return f"{existing.rstrip()}\n\n{guidance}"
+    except (OSError, ValueError):
+        pass
+    return guidance
+
+
 def run_codex_review(
     config: AuditConfig,
     worktree_path: Path,
@@ -1517,7 +1540,7 @@ def run_codex_review(
         if not prompt:
             command = _codex_exec_command(
                 config, "--sandbox", "read-only",
-                "-c", f"developer_instructions={json.dumps(code_mower_delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}",
+                "-c", f"developer_instructions={json.dumps(_codex_review_developer_instructions(config))}",
                 "review", "--base", config.base_ref, "--output-last-message", str(review_path),
             )
             cwd = worktree_path
@@ -1983,11 +2006,13 @@ def run_codex_verdict_structuring(
                 result.stdout,
                 result.stderr,
             )
+        valid_base_sha = config.base_ref if code_mower_delta_audit.SHA_RE.fullmatch(config.base_ref) else None
         return (
             load_structured_codex_verdict(
                 verdict_path,
                 policy_profile=config.policy_profile,
                 worktree_roots=worktree_roots or config.worktree_roots,
+                base_sha=valid_base_sha,
             ),
             result.stdout,
             result.stderr,
@@ -2667,6 +2692,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                 or None
             )
         )
+        valid_base_sha = config.base_ref if code_mower_delta_audit.SHA_RE.fullmatch(config.base_ref) else None
         artifact_path = write_audit_verdict_artifact(
             lane_id="codex-audit",
             repo=repo,
@@ -2679,6 +2705,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             quarantine_reason=quarantine_reason,
             duration_seconds=time.monotonic() - audit_started,
             findings=structured_findings,
+            **({"base_sha": valid_base_sha} if valid_base_sha else {}),
         )
         result.verdict_artifact_path = artifact_path
         if artifact_path is not None:

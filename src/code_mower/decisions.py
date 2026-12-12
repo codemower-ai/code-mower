@@ -395,6 +395,7 @@ def render_audit_findings_marker(
     lane: str,
     findings: Sequence[Mapping[str, Any]],
     complete: bool,
+    base_sha: str | None = None,
 ) -> str:
     lane_text = _normalized_lane(lane)
     entries: list[dict[str, Any]] = []
@@ -418,12 +419,14 @@ def render_audit_findings_marker(
             entry["line"] = line
         entries.append(entry)
 
-    payload = {
+    payload: dict[str, Any] = {
         "schema": AUDIT_FINDINGS_SCHEMA,
         "lane": lane_text,
         "complete": bool(complete),
         "findings": entries,
     }
+    if isinstance(base_sha, str) and re.fullmatch(r"[0-9a-f]{40}", base_sha):
+        payload["base_sha"] = base_sha
     encoded = base64.urlsafe_b64encode(
         json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ).decode("ascii")

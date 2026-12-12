@@ -45,8 +45,24 @@ def _path_within_any(candidate: Path, untrusted_roots: Iterable[Path]) -> bool:
 
 
 def _venv_within_untrusted(candidate: Path, untrusted_roots: Iterable[Path]) -> bool:
-    """Return True if ``candidate`` or its ``bin`` directory (lexical or resolved) lies inside ``untrusted_roots``."""
-    return _path_within_any(candidate, untrusted_roots) or _path_within_any(candidate / "bin", untrusted_roots)
+    """Return True if ``candidate``, its ``bin`` dir, or any entry inside ``bin`` resolves inside ``untrusted_roots``."""
+    roots = tuple(untrusted_roots)
+    if not roots:
+        return False
+    if _path_within_any(candidate, roots) or _path_within_any(candidate / "bin", roots):
+        return True
+    bin_dir = candidate.resolve() / "bin"
+    if _path_within_any(bin_dir, roots):
+        return True
+    if bin_dir.is_dir():
+        try:
+            with os.scandir(bin_dir) as entries:
+                for entry in entries:
+                    if _path_within_any(Path(entry.path), roots):
+                        return True
+        except OSError:
+            return True
+    return False
 
 
 def _host_audit_runner_venv_path(env: Mapping[str, str] | None) -> Path | None:

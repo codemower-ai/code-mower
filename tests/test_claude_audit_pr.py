@@ -933,11 +933,14 @@ class ClaudeAuditPrTests(unittest.TestCase):
                 self.assertEqual(env["PATH"].split(os.pathsep)[0], str((cfg_venv / "bin").resolve()))
                 self.assertEqual(env["VIRTUAL_ENV"], str(cfg_venv.resolve()))
                 self.assertNotIn("PYTHONHOME", env)
-            # Checkout-local .venv and host venv with bin/ symlinked into untrusted repo are rejected.
+            # Checkout-local .venv, symlinked bin/, and bin/ executable symlinks targeting untrusted repo are rejected.
             symlink_venv = root / "symlink-bin-venv"
             symlink_venv.mkdir()
             (symlink_venv / "bin").symlink_to(repo_dir / ".venv" / "bin")
-            for bad_venv in (repo_dir / ".venv", symlink_venv):
+            exec_symlink_venv = root / "exec-symlink-venv"
+            (exec_symlink_venv / "bin").mkdir(parents=True)
+            (exec_symlink_venv / "bin" / "python").symlink_to(repo_dir / ".venv" / "bin" / "python3")
+            for bad_venv in (repo_dir / ".venv", symlink_venv, exec_symlink_venv):
                 with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(bad_venv)}, clear=True):
                     blocked = cap._claude_env(include_active_venv=True, untrusted_roots=(repo_dir,))
                     self.assertEqual(blocked["PATH"], "/usr/bin:/bin")
