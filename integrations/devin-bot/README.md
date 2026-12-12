@@ -17,14 +17,12 @@ Devin Bot (builder) -> PR with CODE_MOWER_BUILDER:devin + builder:devin
 
 ## 3-Minute Setup
 
-1. **Register Devin's builder identity** (initial install: [docs/install.md](../../docs/install.md)):
+1. **Register Devin's builder identity & local preflight reviewers** (initial install: [docs/install.md](../../docs/install.md)):
    ```bash
    code-mower agent setup --builder devin
    ```
-   Optional (PyPI-managed installs only; run separately since editable installs reject `self-update`):
-   ```bash
-   code-mower self-update
-   ```
+   Optional (PyPI-managed installs only; run separately since editable installs reject `self-update`): `code-mower self-update`.
+   Because post-commit `code-mower preflight --lane auto` invokes independent local reviewer CLIs (`claude` and/or `codex`), provision and authenticate those reviewer CLIs in Devin's workspace (or pass `--lane claude` / `--lane codex` if only one is installed locally).
 2. **Load the Playbook:** Copy [playbook.md](playbook.md) into Devin; it defers to each repo's `.code-mower/AGENT_RULES.md`.
 3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:devin` PRs and run scheduled CLI updates.
 

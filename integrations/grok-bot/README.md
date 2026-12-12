@@ -17,14 +17,12 @@ Grok Bot builds (CODE_MOWER_BUILDER:grok + builder:grok-bot)
 
 ## 3-Minute Setup
 
-1. **Register Grok's builder identity** (initial install: [docs/install.md](../../docs/install.md)):
+1. **Register Grok's builder identity & local preflight reviewers** (initial install: [docs/install.md](../../docs/install.md)):
    ```bash
    code-mower agent setup --builder grok
    ```
-   Optional (PyPI-managed installs only; run separately since editable installs reject `self-update`):
-   ```bash
-   code-mower self-update
-   ```
+   Optional (PyPI-managed installs only; run separately since editable installs reject `self-update`): `code-mower self-update`.
+   Because post-commit `code-mower preflight --lane auto` invokes independent local reviewer CLIs (`claude` and/or `codex`), provision and authenticate those reviewer CLIs in Grok Bot's workspace (or pass `--lane claude` / `--lane codex` if only one is installed locally).
 2. **Attach Instructions:** Load [instructions.md](instructions.md) as your Grok Bot prompt/skill; it pairs with each repo's `.code-mower/AGENT_RULES.md`.
 3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:grok-bot` PRs and run scheduled CLI updates.
 

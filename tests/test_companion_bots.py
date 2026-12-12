@@ -77,11 +77,13 @@ class CompanionBotsContractTests(unittest.TestCase):
                     "require_triggering_lane_present": True,
                     "require_triggering_lane_verdict": "BLOCKED",
                     "on_superseding_pass_verdict": "skip_without_fallback",
+                    "on_unknown_or_missing_verdict": "stop_and_escalate_to_maintainer",
                     "require_findings_available": True,
                     "require_findings_truncated_false": True,
                     "require_non_empty_findings": True,
-                    "fallback_source": "trusted_publisher_matching_head_pr_audit_comment",
+                    "fallback_source": "trusted_publisher_latest_blocked_run_comment",
                     "require_fallback_trusted_publisher": True,
+                    "require_fallback_latest_audit_run": True,
                     "require_fallback_blocked_verdict_for_head_sha": True,
                     "on_unrecoverable_incomplete": "stop_and_escalate_to_maintainer",
                 },
@@ -152,26 +154,16 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("self-update &&", combined)
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
-            for label in ("needs-claude-audit", "needs-codex-audit"):
-                self.assertIn(label, readme, f"{vendor} README missing initial audit label {label!r}")
+            for token in ("needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex"):
+                self.assertIn(token, readme, f"{vendor} README missing {token!r}")
             for required in (
-                f"CODE_MOWER_BUILDER:{vendor}",
-                builder_label,
-                agent_rules.AGENT_RULES_PATH,
-                "600",
+                f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
                 f"code-mower preflight --builder {vendor} --base origin/<base-branch>",
                 "code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json",
-                "git rev-parse HEAD",
-                'verdict: "BLOCKED"',
-                "findings_available: true",
-                "findings_truncated: false",
-                "github-actions[bot]",
-                "code-mower self-update",
-                f"code-mower agent setup --builder {vendor}",
-                "codex-audit-blocked",
-                "claude-audit-blocked",
-                "code-mower/gate",
-                "Co-Authored-By:",
+                "git rev-parse HEAD", 'verdict: "BLOCKED"', "findings_available: true", "findings_truncated: false",
+                "github-actions[bot]", "CODE_MOWER_AUDIT_RUN", "code-mower self-update",
+                f"code-mower agent setup --builder {vendor}", "codex-audit-blocked", "claude-audit-blocked",
+                "code-mower/gate", "Co-Authored-By:",
             ):
                 self.assertIn(required, combined, f"{vendor} docs missing {required!r}")
             fix_loop = guide.split("## 4. Auto-Fix Loop on Blocked Audits", maxsplit=1)[1]
@@ -181,6 +173,8 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "remote pr head",
                 'verdict: "blocked"',
                 "skip editing and do not fall back to older blocked comments",
+                'latest verdict is `"unknown"` or missing',
+                "exact latest audit run",
                 "trusted publisher",
                 "blocked` verdict for exact `<pr_head_sha>`",
                 "stop and escalate to the maintainer",
