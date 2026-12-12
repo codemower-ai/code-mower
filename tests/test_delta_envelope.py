@@ -107,6 +107,15 @@ class AuditEnvelopeAndMarkerTests(unittest.TestCase):
                 de.AuditEnvelope.from_dict(base)
             with self.assertRaises(ValueError):
                 de.format_envelope_marker(env_ok)
+        sentinel = "PRIVATE_SENTINEL_VALUE_999"
+        for bad_payload in (
+            {**base, "finding_ids": [sentinel]}, {**base, "blocker_severities": [sentinel]},
+            {**base, "verdict": sentinel}, {**base, "schema_version": sentinel},
+            {**base, "created_at": f"2026-04-01T{sentinel}Z"}, {**base, sentinel: 1},
+        ):
+            with self.subTest(bad_payload_keys=sorted(bad_payload)), self.assertRaises(ValueError) as ctx:
+                de.AuditEnvelope.from_dict(bad_payload)
+            self.assertNotIn(sentinel, str(ctx.exception))
 
     def test_marker_roundtrip_and_tamper_rejection(self) -> None:
         env = _envelope()

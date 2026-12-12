@@ -43,9 +43,9 @@ def _require_blocker_severities(values: object, *, allow_list: bool) -> tuple[st
     if not isinstance(values, (list, tuple) if allow_list else tuple) or not values:
         raise ValueError("blocker_severities must be a non-empty sequence of severities")
     seen: set[str] = set()
-    for raw in values:
+    for idx, raw in enumerate(values):
         if type(raw) is not str or raw not in SEVERITY_RANK or raw in seen:
-            raise ValueError(f"invalid or duplicate blocker severity: {raw!r}")
+            raise ValueError(f"invalid or duplicate blocker_severities[{idx}]")
         seen.add(raw)
     return tuple(sorted(seen, key=SEVERITY_RANK.__getitem__))
 
@@ -55,14 +55,14 @@ def _require_finding_ids(values: object, *, allow_list: bool) -> tuple[str, ...]
         raise ValueError(f"finding_ids must contain at most {MAX_FINDING_IDS} finding IDs")
     seen: set[str] = set()
     items: list[str] = []
-    for raw in values:
+    for idx, raw in enumerate(values):
         if (
             type(raw) is not str
             or FINDING_ID_RE.fullmatch(raw) is None
             or audit_publication.contains_unsafe_finding_text(raw, check_high_entropy=False)
             or raw in seen
         ):
-            raise ValueError(f"invalid or duplicate finding_id: {raw!r}")
+            raise ValueError(f"invalid or duplicate finding_ids[{idx}]")
         seen.add(raw)
         items.append(raw)
     return tuple(items)
@@ -71,7 +71,10 @@ def _require_finding_ids(values: object, *, allow_list: bool) -> tuple[str, ...]
 def _require_created_at(value: object) -> str:
     if type(value) is not str or not (1 <= len(value) <= 64) or "T" not in value or any(ch.isspace() for ch in value):
         raise ValueError("invalid created_at: expected compact ISO-8601 timestamp with timezone")
-    parsed = datetime.fromisoformat(value)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError("invalid created_at: not a valid ISO-8601 timestamp") from None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError("invalid created_at: timezone offset is required")
     return value
@@ -98,13 +101,13 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, val in pairs:
         if key in obj:
-            raise ValueError(f"duplicate JSON key: {key!r}")
+            raise ValueError("duplicate JSON key")
         obj[key] = val
     return obj
 
 
 def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"disallowed JSON constant: {token!r}")
+    raise ValueError("disallowed JSON constant")
 
 
 def _is_non_negative_int(value: object) -> bool:
@@ -122,9 +125,9 @@ def compute_policy_digest(
     if isinstance(blocker_severities, (str, bytes)):
         raise ValueError("blocker_severities must be an iterable of severity strings")
     sevs: set[str] = set()
-    for item in blocker_severities:
+    for idx, item in enumerate(blocker_severities):
         if type(item) is not str or item.strip().upper() not in SEVERITY_RANK:
-            raise ValueError(f"invalid blocker severity: {item!r}")
+            raise ValueError(f"invalid blocker_severities[{idx}]")
         sevs.add(item.strip().upper())
     if not sevs:
         raise ValueError("blocker_severities must not be empty")
@@ -162,7 +165,7 @@ class AuditEnvelope:
 
     def __post_init__(self) -> None:
         if type(self.schema_version) is not str or self.schema_version != SCHEMA_VERSION:
-            raise ValueError(f"unsupported schema_version: {self.schema_version!r}")
+            raise ValueError("unsupported schema_version")
         _require_match(self.base_sha, SHA_RE, "invalid base_sha")
         _require_match(self.head_sha, SHA_RE, "invalid head_sha")
         _require_match(self.policy_digest, SHA256_RE, "invalid policy_digest")
@@ -172,7 +175,7 @@ class AuditEnvelope:
         if type(self.findings_complete) is not bool:
             raise ValueError("findings_complete must be a boolean")
         if type(self.verdict) is not str or self.verdict not in VALID_VERDICTS:
-            raise ValueError(f"invalid verdict: {self.verdict!r}")
+            raise ValueError("invalid verdict")
         _require_created_at(self.created_at)
 
     def to_dict(self) -> dict[str, Any]:
@@ -189,7 +192,7 @@ class AuditEnvelope:
             raise ValueError("envelope payload must be a JSON object")
         keys = frozenset(data.keys())
         if keys != ENVELOPE_FIELDS:
-            raise ValueError(f"envelope fields mismatch (missing={sorted(ENVELOPE_FIELDS - keys)}, extra={sorted(keys - ENVELOPE_FIELDS)})")
+            raise ValueError(f"envelope fields mismatch (missing={sorted(ENVELOPE_FIELDS - keys)}, unexpected_count={len(keys - ENVELOPE_FIELDS)})")
         return cls(
             schema_version=data["schema_version"], base_sha=data["base_sha"], head_sha=data["head_sha"],
             policy_digest=data["policy_digest"], lane=data["lane"],
