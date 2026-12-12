@@ -1819,6 +1819,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/p2_cap.py",
+      "target": "src/code_mower/p2_cap.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/package.py",
       "target": "src/code_mower/package.py"
     },

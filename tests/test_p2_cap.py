@@ -106,11 +106,33 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ]
         ev = p2_cap.evaluate_p2_cap(list(reversed(records)), p2_round_limit=6)
         self.assertEqual((ev.eligible, ev.counted_rounds, ev.resolved_progress_count, ev.remaining_finding_ids), (False, 2, 1, ("F2",)))
-        empty_rounds = [
-            p2_cap.AuditRoundRecord(f"{i:07x}" + "c" * 33, "codex", 0, 0, 1, True, (), f"2026-04-01T10:{i:02d}:00Z")
+        # Missing/incomplete finding IDs cannot establish baseline or fake fixes.
+        incomplete_rounds = [
+            p2_cap.AuditRoundRecord("1111111" + "c" * 33, "codex", 0, 0, 2, True, ("F1", "F2"), "2026-04-01T10:01:00Z"),
+            p2_cap.AuditRoundRecord("2222222" + "c" * 33, "codex", 0, 0, 2, True, ("F2",), "2026-04-01T10:02:00Z"),
+            p2_cap.AuditRoundRecord("3333333" + "c" * 33, "codex", 0, 0, 1, True, (), "2026-04-01T10:03:00Z"),
+        ]
+        ev_inc = p2_cap.evaluate_p2_cap(incomplete_rounds, p2_round_limit=2)
+        self.assertEqual((ev_inc.eligible, ev_inc.counted_rounds, ev_inc.resolved_progress_count), (False, 1, 0))
+        # Oscillation {A} <-> {B} cannot credit the same resolution repeatedly.
+        osc = [
+            p2_cap.AuditRoundRecord(f"{i:07x}" + "d" * 33, "codex", 0, 0, 1, True, ("A" if i % 2 else "B",), f"2026-04-01T10:{i:02d}:00Z")
             for i in range(1, 7)
         ]
-        self.assertEqual((p2_cap.evaluate_p2_cap(empty_rounds, p2_round_limit=6).eligible, p2_cap.evaluate_p2_cap(empty_rounds, p2_round_limit=6).counted_rounds), (False, 1))
+        ev_osc = p2_cap.evaluate_p2_cap(osc, p2_round_limit=6)
+        self.assertEqual((ev_osc.eligible, ev_osc.counted_rounds, ev_osc.resolved_progress_count), (False, 3, 2))
+        # Untimestamped P2-only verdict cannot override a timestamped P1 verdict on the same head.
+        sha = "abcdef1" + "e" * 33
+        ev_ts = p2_cap.evaluate_p2_cap(
+            [
+                *_progress_rounds(5),
+                p2_cap.AuditRoundRecord(sha, "codex", 0, 1, 1, True, ("F6",), "2026-04-01T16:00:00Z"),
+                p2_cap.AuditRoundRecord(sha, "codex", 0, 0, 1, True, ("F6",), ""),
+            ],
+            p2_round_limit=6,
+            current_head_sha=sha,
+        )
+        self.assertEqual((ev_ts.eligible, ev_ts.reason), (False, "p0_or_p1_present"))
 
     def test_record_marker_and_markdown_validation_and_escaping(self) -> None:
         with self.assertRaises(ValueError):
@@ -130,14 +152,23 @@ class P2CapEvaluatorTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             p2_cap.format_p2_cap_graduation_marker(head_sha="not-a-sha", counted_rounds=1, limit=1, followup_issue=1)
+        fake_tok = "ghp_" + "a" * 36
+        local_path = "/opt/private/secret.py"
         ev = p2_cap.evaluate_p2_cap(_progress_rounds(6), p2_round_limit=6)
         md = p2_cap.format_p2_followup_markdown(
             repo_slug="owner/repo", pr_number=1252, head_sha=sha, evaluation=ev,
-            findings=(p2_cap.P2FollowupFinding("F6", "src/app.py", 42, "edge | case\nline2", "codex"),),
+            findings=(
+                p2_cap.P2FollowupFinding("F6", "src/app.py", 42, "edge | case\nline2", "codex"),
+                p2_cap.P2FollowupFinding("F7", local_path, 9, f"leaked {fake_tok}\x1b[31m", "codex"),
+            ),
         )
         self.assertIn("### PR #1252 — P2 cap graduation (`abcdef123456`)", md)
         self.assertIn("6/6 (resolved across rounds: 5)", md)
-        self.assertIn(r"| `F6` | codex | `src/app.py:42` | edge \| case line2 |", md)
+        self.assertIn("| `F6` | codex | `src/app.py:42` | edge / case line2 |", md)
+        self.assertIn("| `F7` | codex | `[redacted-path]` |", md)
+        self.assertNotIn("/opt/private", md)
+        self.assertNotIn(fake_tok, md)
+        self.assertNotIn("\x1b", md)
         md_ids = p2_cap.format_p2_followup_markdown(repo_slug="owner/repo", pr_number=1252, head_sha=sha, evaluation=ev)
         self.assertIn("- `F6`", md_ids)
         self.assertIn("- `F7`", md_ids)

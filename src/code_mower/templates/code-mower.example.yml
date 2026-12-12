@@ -66,8 +66,8 @@ audit:
   # Precedence (union floor): team/regulated profiles and critical-path escalation still keep P2 blocking.
   # blocker_severities: ["P0", "P1", "P2"]
   # Optional bounded P2-only fix-round cap (P0/P1 always hard-block regardless of round count).
-  # Set p2_round_limit: null to disable; set p2_limit_require_owner: true for human gate instead of
-  # autonomous graduation; set p2_followup_issue to "auto" or a pinned positive issue number.
+  # Parsed and validated here (Part 1); gate graduation and follow-up issue writing wire in Part 2 (#1252).
+  # Set p2_round_limit: null to disable; p2_limit_require_owner: true for human gate; p2_followup_issue: "auto" or issue #.
   # p2_round_limit: 6
   # p2_limit_require_owner: false
   # p2_followup_issue: auto
