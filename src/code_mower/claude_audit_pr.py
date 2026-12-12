@@ -1783,15 +1783,6 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
     if private_context is not None and not private_context.ready:
         unknown_reason = "Selected context input is unavailable; authorize the selected connection and retry"
         parsed = _unknown_structured_verdict(unknown_reason)
-    elif diff_context.was_truncated:
-        unknown_reason = _diff_truncation_unknown_reason(diff_context)
-        parsed = _unknown_structured_verdict(unknown_reason)
-        print(
-            "  diff truncated by wrapper; emitting UNKNOWN instead of "
-            "asking Claude to review incomplete input",
-            file=sys.stderr,
-            flush=True,
-        )
     else:
         rendered_plan_context = None
         if config.include_plan_context:
@@ -1836,103 +1827,114 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 local_repo=local_repo, lane="claude", base_sha=config.base_ref, head_sha=head_sha_start, policy_digest=current_policy_digest,
                 blocker_severities=effective_blockers, trusted_authors=reviewer_accounts, require_publication_marker=(config.publication == "workflow" and config.merge_authority),
                 attest_actions_comment=lambda c, env: code_mower_delta_prompt.attest_prior_actions_comment(repo=repo, pr_number=pr_number, comment=c, prior_envelope=env, token=config.github_token, require_publication_marker=(config.publication == "workflow" and config.merge_authority)),
+                worktree_read_access=False,
             )
         )
         print(f"  delta review mode: {delta_plan.mode} ({delta_plan.reason_code}: {delta_plan.reason})", file=sys.stderr, flush=True)
 
-        delta_context = (
-            _delta_audit_context(
-                repo, pr_number, local_repo=local_repo, head_sha=head_sha_start,
-                token=config.github_token, trusted_authors=reviewer_accounts,
+        if diff_context.was_truncated and not delta_plan.is_delta:
+            unknown_reason = _diff_truncation_unknown_reason(diff_context)
+            parsed = _unknown_structured_verdict(unknown_reason)
+            print(
+                "  diff truncated by wrapper; emitting UNKNOWN instead of "
+                "asking Claude to review incomplete input",
+                file=sys.stderr,
+                flush=True,
             )
-            if (config.include_delta_context and not delta_plan.is_delta) else ""
-        )
-        if delta_context.strip():
-            print("  delta context: included", file=sys.stderr, flush=True)
-
-        prompt = _review_prompt(
-            repo=repo,
-            pr_number=pr_number,
-            head_sha=head_sha_start,
-            base_ref=config.base_ref,
-            branch_name=branch_name,
-            title=title,
-            diff_stat=diff_context.stat,
-            diff_text=diff_context.diff,
-            was_truncated=diff_context.was_truncated,
-            diff_diagnostics=diff_context.diagnostics(),
-            review_doctrine=review_doctrine,
-            plan_context_text=plan_text,
-            decision_registry_text=decision_registry_context,
-            delta_context_text=delta_context,
-            delta_prompt_section=delta_plan.prompt_section,
-            private_evidence_text=private_context.text if private_context is not None else "",
-            blocker_severities=effective_blockers,
-        )
-
-        attempt_prompt = prompt
-        t0 = time.time()
-        for attempt in range(1, MAX_CLAUDE_AUDIT_ATTEMPTS + 1):
-            parsed_candidate, attempt_stdout, attempt_stderr = run_claude_audit(
-                config,
-                attempt_prompt,
-            )
-            claude_stdout = attempt_stdout
-            claude_stderr = attempt_stderr
-            parsed_candidate = code_mower_config.apply_blocker_severities_to_verdict(
-                parsed_candidate, config.blocker_severities, policy_profile=effective_policy_profile
-            )
-            parsed, guardrail_reason = _apply_claude_verdict_guardrails(
-                parsed_candidate,
-                diff_context.changed_files,
-            )
-            final_fixture_reason = _fixture_structured_quarantine_reason(parsed_candidate)
-            raw_output_attempts.append(
-                {
-                    "attempt": attempt,
-                    "stdout": attempt_stdout,
-                    "stderr": attempt_stderr,
-                    "verdict": parsed_candidate.verdict,
-                    "guardrail_rejection": guardrail_reason,
-                    "max_budget_usd": config.max_budget_usd,
-                }
-            )
-            if (
-                parsed_candidate.verdict == "UNKNOWN"
-                and not budget_was_explicit
-                and _claude_cli_budget_exhausted(attempt_stdout, attempt_stderr)
-                and attempt < MAX_CLAUDE_AUDIT_ATTEMPTS
-            ):
-                raised_budget = code_mower_audit_limits.next_audit_budget_usd(
-                    str(config.max_budget_usd or DEFAULT_MAX_BUDGET_USD)
+        else:
+            delta_context = (
+                _delta_audit_context(
+                    repo, pr_number, local_repo=local_repo, head_sha=head_sha_start,
+                    token=config.github_token, trusted_authors=reviewer_accounts,
                 )
-                if raised_budget != config.max_budget_usd:
+                if (config.include_delta_context and not delta_plan.is_delta) else ""
+            )
+            if delta_context.strip():
+                print("  delta context: included", file=sys.stderr, flush=True)
+
+            prompt = _review_prompt(
+                repo=repo,
+                pr_number=pr_number,
+                head_sha=head_sha_start,
+                base_ref=config.base_ref,
+                branch_name=branch_name,
+                title=title,
+                diff_stat=diff_context.stat,
+                diff_text=diff_context.diff,
+                was_truncated=diff_context.was_truncated,
+                diff_diagnostics=diff_context.diagnostics(),
+                review_doctrine=review_doctrine,
+                plan_context_text=plan_text,
+                decision_registry_text=decision_registry_context,
+                delta_context_text=delta_context,
+                delta_prompt_section=delta_plan.prompt_section,
+                private_evidence_text=private_context.text if private_context is not None else "",
+                blocker_severities=effective_blockers,
+            )
+
+            attempt_prompt = prompt
+            t0 = time.time()
+            for attempt in range(1, MAX_CLAUDE_AUDIT_ATTEMPTS + 1):
+                parsed_candidate, attempt_stdout, attempt_stderr = run_claude_audit(
+                    config,
+                    attempt_prompt,
+                )
+                claude_stdout = attempt_stdout
+                claude_stderr = attempt_stderr
+                parsed_candidate = code_mower_config.apply_blocker_severities_to_verdict(
+                    parsed_candidate, config.blocker_severities, policy_profile=effective_policy_profile
+                )
+                parsed, guardrail_reason = _apply_claude_verdict_guardrails(
+                    parsed_candidate,
+                    diff_context.changed_files,
+                )
+                final_fixture_reason = _fixture_structured_quarantine_reason(parsed_candidate)
+                raw_output_attempts.append(
+                    {
+                        "attempt": attempt,
+                        "stdout": attempt_stdout,
+                        "stderr": attempt_stderr,
+                        "verdict": parsed_candidate.verdict,
+                        "guardrail_rejection": guardrail_reason,
+                        "max_budget_usd": config.max_budget_usd,
+                    }
+                )
+                if (
+                    parsed_candidate.verdict == "UNKNOWN"
+                    and not budget_was_explicit
+                    and _claude_cli_budget_exhausted(attempt_stdout, attempt_stderr)
+                    and attempt < MAX_CLAUDE_AUDIT_ATTEMPTS
+                ):
+                    raised_budget = code_mower_audit_limits.next_audit_budget_usd(
+                        str(config.max_budget_usd or DEFAULT_MAX_BUDGET_USD)
+                    )
+                    if raised_budget != config.max_budget_usd:
+                        print(
+                            "  Claude CLI reported budget_exhausted; retrying once "
+                            f"with max budget ${raised_budget}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        config = replace(config, max_budget_usd=raised_budget)
+                        continue
+                if guardrail_reason and attempt < MAX_CLAUDE_AUDIT_ATTEMPTS:
+                    visible_reason = "private context verdict needs validation" if private_context is not None and private_context.private else guardrail_reason
                     print(
-                        "  Claude CLI reported budget_exhausted; retrying once "
-                        f"with max budget ${raised_budget}",
+                        "  structured-verdict guardrail rejected Claude output: "
+                        f"{visible_reason}; retrying once",
                         file=sys.stderr,
                         flush=True,
                     )
-                    config = replace(config, max_budget_usd=raised_budget)
+                    attempt_prompt = _guardrail_retry_prompt(
+                        prompt,
+                        guardrail_reason,
+                        diff_context.changed_files,
+                        blocker_severities=effective_blockers,
+                    )
                     continue
-            if guardrail_reason and attempt < MAX_CLAUDE_AUDIT_ATTEMPTS:
-                visible_reason = "private context verdict needs validation" if private_context is not None and private_context.private else guardrail_reason
-                print(
-                    "  structured-verdict guardrail rejected Claude output: "
-                    f"{visible_reason}; retrying once",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                attempt_prompt = _guardrail_retry_prompt(
-                    prompt,
-                    guardrail_reason,
-                    diff_context.changed_files,
-                    blocker_severities=effective_blockers,
-                )
-                continue
-            break
-        dt = time.time() - t0
-        print(f"  claude audit completed in {dt:.0f}s", file=sys.stderr, flush=True)
+                break
+            dt = time.time() - t0
+            print(f"  claude audit completed in {dt:.0f}s", file=sys.stderr, flush=True)
     if parsed.mismatch_note:
         note = "private context verdict needs validation" if private_context is not None and private_context.private else parsed.mismatch_note
         print(f"  structured-verdict mismatch: {note}", file=sys.stderr, flush=True)

@@ -67,7 +67,8 @@ class DeltaLiveWiringTests(unittest.TestCase):
     def _run(
         self, lane: str, head_sha: str, comments: list[dict[str, object]], verdict_payload: dict[str, object], *,
         base_sha: str | None = None, publication: str = "direct", policy_profile: str | None = None,
-        comments_exc: Exception | None = None, stale_end_sha: str | None = None, dry_run: bool = False, env_extra: dict[str, str] | None = None,
+        comments_exc: Exception | None = None, stale_end_sha: str | None = None, dry_run: bool = False,
+        env_extra: dict[str, str] | None = None, diff_truncated: bool = False, review_stderr: str = "",
     ) -> tuple[object, list[str]]:
         b_sha, branch = base_sha or self.base_sha, ("codex/fix" if lane == "claude" else "claude/fix")
         pr_s, pr_e = complete_pr({"head": {"sha": head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha), complete_pr({"head": {"sha": stale_end_sha or head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha)
@@ -77,14 +78,14 @@ class DeltaLiveWiringTests(unittest.TestCase):
                 raise comments_exc
             return comments
         if lane == "claude":
-            diff_ctx = claude_audit_pr.DiffContext("2 files", "+VAL = 'ROUND1_FULL_ONLY_SENTINEL'\n+return x + 1\n", ("src/app.py", "src/untouched.py"), False, 60_000, 120_000, 64, 64, fetched_base_ref=b_sha)
+            diff_ctx = claude_audit_pr.DiffContext("2 files", "+VAL = 'ROUND1_FULL_ONLY_SENTINEL'\n+return x + 1\n", ("src/app.py", "src/untouched.py"), diff_truncated, 60_000, 120_000, 200_000 if diff_truncated else 64, 64, fetched_base_ref=b_sha)
             parsed = claude_audit_pr.parse_structured_claude_verdict(verdict_payload, policy_profile=policy_profile)
             cfg = claude_audit_pr.ClaudeAuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, publication=publication, include_plan_context=False, include_decision_context=False, policy_profile=policy_profile)
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(claude_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(claude_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda _c, p: (seen.append(p) or parsed, "{}", "")):
                 return claude_audit_pr.audit_pr(cfg, REPO, 42), seen
-        diag, parsed_cx = codex_audit_pr.ReviewContextDiagnostics(b_sha, head_sha, 2, 128, changed_files=("src/app.py", "src/untouched.py")), codex_audit_pr.parse_structured_codex_verdict(verdict_payload, policy_profile=policy_profile)
+        diag, parsed_cx = codex_audit_pr.ReviewContextDiagnostics(b_sha, head_sha, 2, 200_000 if diff_truncated else 128, hard_limit_bytes=120_000, changed_files=("src/app.py", "src/untouched.py")), codex_audit_pr.parse_structured_codex_verdict(verdict_payload, policy_profile=policy_profile)
         cfg_cx = codex_audit_pr.AuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, disable_venv=True, publication=publication, include_plan_context=False, include_decision_context=False, policy_profile=policy_profile)
-        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(codex_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(codex_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="codex-test"), mock.patch.object(codex_audit_pr, "_fetch_pr_head"), mock.patch.object(codex_audit_pr, "_fetch_base_ref", return_value=b_sha), mock.patch.object(codex_audit_pr, "_build_review_context_diagnostics", return_value=diag), mock.patch.object(codex_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(codex_audit_pr, "_remove_worktree"), mock.patch.object(codex_audit_pr, "run_codex_review", side_effect=lambda _c, _w, _t="", delta_context_text="", delta_prompt_section="": (seen.append(delta_prompt_section) or "Review prose", "")), mock.patch.object(codex_audit_pr, "run_codex_verdict_structuring", return_value=(parsed_cx, "{}", "")):
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(codex_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(codex_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="codex-test"), mock.patch.object(codex_audit_pr, "_fetch_pr_head"), mock.patch.object(codex_audit_pr, "_fetch_base_ref", return_value=b_sha), mock.patch.object(codex_audit_pr, "_build_review_context_diagnostics", return_value=diag), mock.patch.object(codex_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(codex_audit_pr, "_remove_worktree"), mock.patch.object(codex_audit_pr, "run_codex_review", side_effect=lambda _c, _w, _t="", delta_context_text="", delta_prompt_section="": (seen.append(delta_prompt_section) or "Review prose", review_stderr)), mock.patch.object(codex_audit_pr, "run_codex_verdict_structuring", return_value=(parsed_cx, "{}", "")):
             return codex_audit_pr.audit_pr(cfg_cx, REPO, 42), seen
 
     def test_invalid_git_timeout_in_build_delta_review_plan_falls_back_to_full(self) -> None:
@@ -163,6 +164,59 @@ class DeltaLiveWiringTests(unittest.TestCase):
             with self.subTest(bad_finding=bad_finding):
                 plan_bad = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[bad_finding], current_base_sha=self.base_sha, current_head_sha=self.head2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True)
                 self.assertEqual((plan_bad.mode, plan_bad.reason_code, plan_bad.prompt_section), ("full", "PRIOR_BLOCKER_CONTEXT_UNAVAILABLE", ""))
+
+    def test_round2_remapping_caller_context_codex_worktree_omission_and_truncation(self) -> None:
+        digest = de.compute_policy_digest(blocker_severities=("P0", "P1", "P2"), policy_version="v1")
+        # 1. Line shift (>25 lines) + rename remapping (>50% similarity) maps prior blocker to exact current location.
+        _git(self.repo, "checkout", "-b", "remap", self.base_sha)
+        body_40 = "".join(f"X_{i} = {i}\n" for i in range(40))
+        h_r1 = _commit(self.repo, {"src/mod.py": body_40 + "def target(x):\n    return x + 1\n"}, "mod round 1")
+        _git(self.repo, "mv", "src/mod.py", "src/renamed_mod.py")
+        (self.repo / "src/renamed_mod.py").write_text("# pad\n" * 25 + body_40 + "def target(x):\n    return x + 42  # SHIFTED_TARGET\n", encoding="utf-8")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-m", "rename and shift")
+        head_remap = _git(self.repo, "rev-parse", "HEAD")
+        env = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h_r1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+        plan_remap = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/mod.py", "line": 42, "title": "Validate input"}], current_base_sha=self.base_sha, current_head_sha=head_remap, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True)
+        self.assertTrue(plan_remap.is_delta and "prior `src/mod.py:42` -> current `src/renamed_mod.py:67`" in plan_remap.prompt_section and "L67:     return x + 42  # SHIFTED_TARGET" in plan_remap.prompt_section)
+
+        # 2. Claude external caller excerpts included when bounded; fails closed when callers exceed cap.
+        _git(self.repo, "checkout", "-b", "callers", self.base_sha)
+        h_c1 = _commit(self.repo, {"src/svc.py": "def compute_fee(x):\n    return x\n", "src/caller.py": "from src.svc import compute_fee\nOUT = compute_fee(5)  # CALLER_SENTINEL\n"}, "svc round 1")
+        h_c2 = _commit(self.repo, {"src/svc.py": "def compute_fee(x):\n    return x * 2\n"}, "svc round 2")
+        env_c = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h_c1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+        p_call = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_c, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/svc.py", "line": 2, "title": "Fix fee"}], current_base_sha=self.base_sha, current_head_sha=h_c2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
+        self.assertTrue(p_call.is_delta and "### Current Head External Caller Context" in p_call.prompt_section and "CALLER_SENTINEL" in p_call.prompt_section)
+        many_callers = {f"src/c_{i}.py": "from src.svc import compute_fee\ncompute_fee(1)\n" for i in range(15)}
+        h_c3 = _commit(self.repo, many_callers, "add many existing callers")
+        h_c4 = _commit(self.repo, {"src/svc.py": "def compute_fee(x):\n    return x * 3\n"}, "modify svc with many external callers")
+        env_c3 = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h_c3, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+        p_many = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_c3, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/svc.py", "line": 2, "title": "Fix fee"}], current_base_sha=self.base_sha, current_head_sha=h_c4, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
+        self.assertEqual((p_many.mode, p_many.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
+        _git(self.repo, "checkout", self.head2)
+
+        # 3. Codex delta runs inside PR worktree with project_doc_max_bytes=0; context-omitted Codex suppresses envelope.
+        seen_sub: dict[str, object] = {}
+        def fake_sub(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+            seen_sub.update(cmd=cmd, cwd=kw.get("cwd"), input=kw.get("input"))
+            return subprocess.CompletedProcess(cmd, 0, stdout="No blockers.", stderr="")
+        cfg = codex_audit_pr.AuditConfig("tok", {REPO: self.repo}, base_ref=self.base_sha)
+        with mock.patch.object(codex_audit_pr, "_resolve_executable_path", return_value="codex"), mock.patch.object(codex_audit_pr, "run_subprocess_with_progress", side_effect=fake_sub):
+            codex_audit_pr.run_codex_review(cfg, self.repo, "", delta_prompt_section=p_call.prompt_section)
+        self.assertEqual(seen_sub["cwd"], str(self.repo))
+        self.assertIn("project_doc_max_bytes=0", seen_sub["cmd"])  # type: ignore[arg-type]
+        self.assertIn("read-only access to the PR worktree", str(seen_sub["input"]))
+        r_omit, _ = self._run("codex", self.head1, [], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True, review_stderr=f"{codex_audit_pr.CODEX_CONTEXT_OMISSION_DIAGNOSTIC_PREFIX}context omitted: diff over hard limit\n")
+        self.assertNotIn("CODE_MOWER_DELTA_ENVELOPE", r_omit.comment_body)  # type: ignore[attr-defined]
+
+        # 4. Claude evaluates delta eligibility before full-diff hard limit; non-string schema fails closed without TypeError.
+        r1_cl, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)
+        r2_trunc, _ = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, diff_truncated=True)  # type: ignore[attr-defined]
+        r1_trunc, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, diff_truncated=True)
+        self.assertEqual((r2_trunc.verdict, r2_trunc.audit_mode, r1_trunc.verdict, r1_trunc.audit_mode), ("PASS", "delta", "UNKNOWN", "full"))  # type: ignore[attr-defined]
+        for bad_marker_obj in ({"schema": {"bad": 1}, "lane": "claude", "complete": True, "findings": []}, {"schema": "codeMower.auditFindings.v1", "lane": ["claude"], "complete": True, "findings": []}):
+            tok = base64.urlsafe_b64encode(json.dumps(bad_marker_obj).encode("utf-8")).decode("ascii")
+            self.assertIsNone(dp._decode_direct_findings_marker(f"<!-- CODE_MOWER_AUDIT_FINDINGS: {tok} -->", expected_lane="claude"))
 
     def test_spoofed_author_cross_lane_and_all_fail_closed_fallbacks(self) -> None:
         r1_cl, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)
