@@ -127,7 +127,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
                 self.assertNotIn("separate builder identity", readme.lower())
-                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases", "docs/upgrade-existing-repo.md", "actionlint"):
+                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases", "skip/exclude prs carrying `builder:grok-bot` in the cursor rule even when `builder:cursor`", "docs/upgrade-existing-repo.md", "actionlint"):
                     self.assertIn(dedup_tok.lower(), readme.lower(), f"grok README missing duplicate-dispatch note {dedup_tok!r}")
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
@@ -136,7 +136,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "code-mower-audit", "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED=true",
                 "CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN", "quiet-write token boundaries",
                 audit_publication.WORKFLOW, "publication.include_structured_findings: true",
-                "Actions: read", "direct-comment repos without verified publication", "docs/local-audit-runner.md",
+                "Actions: read", "direct-comment repos without verified publication", "context-bound Claude or Codex audits", "require manual handling", "docs/local-audit-runner.md",
             ):
                 self.assertIn(token, readme, f"{vendor} README missing {token!r}")
             for required in (
