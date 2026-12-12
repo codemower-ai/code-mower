@@ -873,6 +873,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "workflow_run_workflows": detected_wf_runs,
             "invalid_workflow_run_workflows": invalid_wf_runs,
             "invalid_job_if": invalid_job_if,
+            "job_if": " ".join(job["if"].split()) if isinstance(job.get("if"), str) else None,
             "invalid_permissions": invalid_permissions,
         }
     return None
@@ -922,21 +923,37 @@ def agent_rules_ignored_by_gitignore(repo_root: str | Path | None) -> bool:
     return dir_ignored or file_ignored
 
 
+def is_dispatchable_gate_workflow(workflow_text: str, *, allow_standard: bool = True) -> bool:
+    """Return True if `workflow_text` is a recognized Code Mower gate with `workflow_dispatch.inputs.pr_number`."""
+    try:
+        import yaml
+        parsed = yaml.safe_load(workflow_text)
+    except Exception:
+        return False
+    on_block = (parsed.get("on") if "on" in parsed else parsed.get(True)) if isinstance(parsed, Mapping) else None
+    wd = on_block.get("workflow_dispatch") if isinstance(on_block, Mapping) else None
+    inputs = wd.get("inputs") if isinstance(wd, Mapping) else None
+    if not isinstance(inputs, Mapping) or "pr_number" not in inputs:
+        return False
+    try:
+        if detect_thin_gate_caller(workflow_text) is not None:
+            return True
+    except ValueError:
+        return False
+    return allow_standard and ("code-mower/gate" in workflow_text or "CODE_MOWER_GATE_LANES_JSON" in workflow_text)
+
+
 def installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str:
-    """Return `code-mower.yml`/`.yaml` if `repo_root` has only a thin gate caller, else `code-mower-gate.yml`."""
-    if repo_root is None:
-        return Path(GATE_WORKFLOW_RELPATH).name
-    root = Path(repo_root)
-    for rel, allow_std in ((*( (r, True) for r in GATE_WORKFLOW_RELPATHS ), *( (r, False) for r in THIN_WORKFLOW_RELPATHS ))):
-        p = root / rel
-        if p.is_symlink() or not p.is_file():
-            continue
-        try:
-            t = p.read_text(encoding="utf-8")
-            if detect_thin_gate_caller(t) is not None or (allow_std and ("code-mower/gate" in t or "CODE_MOWER_GATE_LANES_JSON" in t)):
-                return p.name
-        except (OSError, UnicodeDecodeError, ValueError):
-            continue
+    """Return the verified dispatchable gate workflow filename in `repo_root`, else `code-mower-gate.yml`."""
+    if repo_root is not None:
+        root = Path(repo_root)
+        for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
+            p = root / rel
+            try:
+                if not p.is_symlink() and p.is_file() and is_dispatchable_gate_workflow(p.read_text(encoding="utf-8"), allow_standard=allow_std):
+                    return p.name
+            except (OSError, UnicodeDecodeError):
+                continue
     return Path(GATE_WORKFLOW_RELPATH).name
 
 

@@ -442,15 +442,24 @@ def _matching_checkout(checkout: str | Path | None, repo: str) -> Path | None:
 
 
 def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) -> str | None:
-    from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS
+    import base64
+    from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS, is_dispatchable_gate_workflow
     try:
         payload = gh_json_runner(["workflow", "list", "--repo", repo, "--json", "path,name,state"])
     except LaneStatusUnavailable:
         return None
     items = payload.get("workflows") if isinstance(payload, Mapping) else payload
-    active = [w for w in items if isinstance(w, Mapping) and str(w.get("state") or "active").lower() == "active"] if isinstance(items, list) else []
-    for rel in (*GATE_WORKFLOW_RELPATHS, *THIN_WORKFLOW_RELPATHS):
-        if any(_text(w.get("path")) == rel and (not _text(w.get("name")) or "code mower" in _text(w.get("name")).lower()) for w in active):
+    active = {_text(w.get("path")) for w in items if isinstance(w, Mapping) and str(w.get("state") or "active").lower() == "active"} if isinstance(items, list) else set()
+    for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
+        if rel not in active:
+            continue
+        try:
+            blob = gh_json_runner(["api", f"repos/{repo}/contents/{rel}"])
+            raw = blob.get("content") if isinstance(blob, Mapping) else None
+            text = (base64.b64decode(raw).decode("utf-8") if blob.get("encoding") == "base64" else raw) if isinstance(raw, str) else ""
+        except (LaneStatusUnavailable, ValueError, UnicodeDecodeError):
+            continue
+        if text and is_dispatchable_gate_workflow(text, allow_standard=allow_std):
             return Path(rel).name
     return None
 
