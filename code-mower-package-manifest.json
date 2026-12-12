@@ -1229,6 +1229,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/delta_prompt.py",
+      "target": "src/code_mower/delta_prompt.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/devin_api.py",
       "target": "src/code_mower/devin_api.py"
     },
