@@ -14,7 +14,7 @@ from unittest import mock
 
 import yaml
 
-from code_mower import agent_rules, agent_setup, audit_findings, audit_labeler_lib, audit_publication, builder_lineage, preflight
+from code_mower import agent_rules, agent_setup, audit_findings, audit_labeler_lib, audit_publication, builder_lineage, init, preflight
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "scripts") not in sys.path:
@@ -122,12 +122,13 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("self-update &&", combined)
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
-                for dedup_tok in ("fix_round_mentions", "fix-round-dispatch.yml", "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor"):
+                self.assertNotIn("separate builder identity", readme.lower())
+                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor"):
                     self.assertIn(dedup_tok, readme, f"grok README missing duplicate-dispatch note {dedup_tok!r}")
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
-                "local-audit-publication.yml", "publication.include_structured_findings: true",
-                "Actions: read", "docs/local-audit-runner.md",
+                audit_publication.WORKFLOW, "publication.include_structured_findings: true",
+                "Actions: read", "direct-comment repos without verified publication", "docs/local-audit-runner.md",
             ):
                 self.assertIn(token, readme, f"{vendor} README missing {token!r}")
             for required in (
