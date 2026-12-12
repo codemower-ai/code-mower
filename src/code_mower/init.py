@@ -1712,6 +1712,7 @@ def _gate_workflow_entry(
     *,
     author_exclusion_json: str,
     owner_label: str = DEFAULT_OWNER_LABEL,
+    owner_decision_label: str = "owner-decision",
     owner_sitting_label: str = "owner-sitting",
     owner_login: str = "",
     gate_override_label: str = "gate:override",
@@ -1719,6 +1720,7 @@ def _gate_workflow_entry(
     decision_authorities: str = "",
 ) -> dict[str, str]:
     from .context_contract import normalize_policy
+    from .p2_gate_bridge import p2_cap_json_from_config
     context_policy = normalize_policy(config.get('context'))
     gate_lanes = [
         _gate_lane_entry(lane_id, lane)
@@ -1731,6 +1733,7 @@ def _gate_workflow_entry(
         "copy_from": GATE_WORKFLOW_TEMPLATE,
         "package_copy_from": GATE_WORKFLOW_TEMPLATE,
         "gate_lanes_json": json.dumps(gate_lanes, separators=(",", ":"), sort_keys=True),
+        "p2_cap_json": p2_cap_json_from_config(config, owner_decision_label=owner_decision_label),
         "context_required": 'true' if context_policy and context_policy['required'] else 'false',
         "gate_author_env_assignments": _var_env_assignments(
             [lane.get("authors_env", "") for lane in gate_lanes]
@@ -2186,6 +2189,7 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
             entry.get("gate_author_env_assignments") or ""
         ),
         "__GATE_LANES_JSON__": _yaml_scalar(entry.get("gate_lanes_json") or "[]"),
+        "__P2_CAP_JSON__": _yaml_scalar(entry.get("p2_cap_json") or ""),
         "__CONTEXT_REQUIRED__": _yaml_scalar(entry.get("context_required") or "false"),
         "__GATE_OVERRIDE_LABEL_JSON__": _yaml_scalar(str(gate_override_label)),
         "__AUTO_MERGE_LABEL_JSON__": _yaml_scalar(str(auto_merge_label)),
@@ -3446,6 +3450,7 @@ def render_init_plan(
                 if lane.get("merge_authority") and _authors_env_for_lane(lid, lane)
             ))
             from .context_contract import normalize_policy as _normalize_context_policy
+            from .p2_gate_bridge import p2_cap_json_from_config as _p2_cap_json_from_config
             _ctx_pol = _normalize_context_policy(config.get("context"))
             gate_lanes_json = json.dumps(
                 [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")],
@@ -3466,6 +3471,9 @@ def render_init_plan(
                 "CODE_MOWER_DECISION_AUTHORITIES": decision_authorities,
                 "CODE_MOWER_AUTHOR_EXCLUSION_JSON": author_exclusion_json,
                 "CODE_MOWER_GATE_LANES_JSON": gate_lanes_json,
+                "CODE_MOWER_P2_CAP_JSON": _p2_cap_json_from_config(
+                    config, owner_decision_label=owner_surface["owner_decision_label"]
+                ),
             }
             try:
                 preserved_secrets = (
@@ -3520,6 +3528,7 @@ def render_init_plan(
                 selected_lanes,
                 author_exclusion_json=author_exclusion_json,
                 owner_label=owner_surface["needs_owner_label"],
+                owner_decision_label=owner_surface["owner_decision_label"],
                 owner_sitting_label=owner_surface["owner_sitting_label"],
                 owner_login=owner_surface["owner_login"],
                 gate_override_label=owner_surface["gate_override_label"],

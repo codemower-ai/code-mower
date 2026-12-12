@@ -181,7 +181,7 @@ def execute_p2_graduation(
                 canonical = io.find_open_followup_issue(repo_slug, label=P2_FOLLOWUP_LABEL)
                 if canonical is not None and _check_int(canonical, "followup_issue", min_value=1) < issue_number:
                     duplicate_number, issue_number, created_issue = issue_number, canonical, False
-                    if callable(close_fn := getattr(io, "close_issue", None)):
+                    if callable(close_fn := getattr(io, "close_issue", None)) and not io.list_issue_comments(repo_slug, duplicate_number):
                         close_fn(repo_slug, duplicate_number, comment=f"Closing duplicate follow-up tracker; converged on {repo_slug}#{canonical}.")
         else:
             issue_number = followup_target

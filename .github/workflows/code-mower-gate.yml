@@ -40,6 +40,7 @@ env:
   CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}
   CODE_MOWER_AUTHOR_EXCLUSION_JSON: "{\"authors\":{\"chatgpt-codex-connector[bot]\":\"codex\",\"claude[bot]\":\"claude\",\"cursor[bot]\":\"cursor\",\"devin-ai-integration\":\"devin\",\"devin-ai-integration[bot]\":\"devin\",\"grok-bot[bot]\":\"cursor\"},\"branch_prefixes\":{\"antigravity/\":\"antigravity\",\"cursor/\":\"cursor\",\"devin/\":\"devin\"},\"enabled\":true,\"labels\":{\"builder:antigravity\":\"antigravity\",\"builder:claude\":\"claude\",\"builder:codex\":\"codex\",\"builder:cursor\":\"cursor\",\"builder:devin\":\"devin\",\"builder:gitar\":\"gitar\",\"builder:grok-bot\":\"cursor\",\"builder:muse\":\"muse\"},\"require_verified_lineage\":true,\"trailers\":{\"antigravity\":\"antigravity\",\"claude\":\"claude\",\"codex\":\"codex\",\"cursor\":\"cursor\",\"devin\":\"devin\",\"grok-bot\":\"cursor\",\"muse\":\"muse\"}}"
   CODE_MOWER_GATE_LANES_JSON: "[{\"author_lane\":\"codex\",\"authors_env\":\"CODEX_BOT_AUTHORS\",\"blocked\":\"codex-audit-blocked\",\"bot_authors\":\"codex-audit-bot,codex-audit-bot[bot],github-actions[bot]\",\"builder_label\":\"builder:codex\",\"decision_coverage\":true,\"display_name\":\"Codex\",\"done\":\"codex-audit-done\",\"github_actions_workflows\":\".github/workflows/local-cli-audit.yml,.github/workflows/local-audit-publication.yml\",\"id\":\"codex\"},{\"author_lane\":\"claude\",\"authors_env\":\"CLAUDE_AUDIT_BOT_AUTHORS\",\"blocked\":\"claude-audit-blocked\",\"bot_authors\":\"claude-audit-bot,claude-audit-bot[bot],github-actions[bot]\",\"builder_label\":\"builder:claude\",\"decision_coverage\":true,\"display_name\":\"Claude\",\"done\":\"claude-audit-done\",\"github_actions_workflows\":\".github/workflows/local-cli-audit.yml,.github/workflows/local-audit-publication.yml\",\"id\":\"claude_audit\"}]"
+  CODE_MOWER_P2_CAP_JSON: "{\"owner_decision_label\":\"owner-decision\",\"p2_followup_issue\":\"auto\",\"p2_limit_require_owner\":false,\"p2_round_limit\":6}"
 
 jobs:
   gate:
@@ -777,7 +778,20 @@ jobs:
           elif gate_override_label and gate_override_label in labels:
               emit("success", "owner gate override")
           elif blocked:
-              emit("failure", "blocked audit: " + ", ".join(blocked))
+              required = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get("author_lane") or ln.get("id") or ""))]
+              in_flight = in_flight_lanes(required)
+              missing_nb = [ln for ln in required if latest_current_verdict(ln) != "blocked" and (str(ln.get("done") or "") not in labels or latest_current_verdict(ln) != "done")]
+              p2_dec, raw_p2 = None, os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip()
+              if raw_p2 and required and not in_flight and not missing_nb:
+                  try:
+                      if not os.path.islink("src/code_mower/p2_gate_bridge.py") and os.path.isfile("src/code_mower/p2_gate_bridge.py") and "src" not in sys.path:
+                          sys.path.append("src")
+                      from code_mower import p2_gate_bridge
+                      cids = {str(ln.get("id") or ""): d.comment_id for ln in lanes if ln.get("id") and (d := latest_current_verdict_detail(ln)) is not None}
+                      p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=os.environ["GITHUB_REPOSITORY"], pr_number=int(pr_number), head_sha=head_sha, lanes=lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_comment_author, p2_cap_json=raw_p2, decision_authorities=tuple(decision_authorities), current_verdict_comment_ids=cids, gate_context=os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate"))
+                  except Exception:
+                      p2_dec = None
+              emit(p2_dec.gate_state, p2_dec.gate_description) if p2_dec is not None else emit("failure", "blocked audit: " + ", ".join(blocked))
           else:
               excluded_builder = builder_matches[0] if builder_matches else ""
               required = [

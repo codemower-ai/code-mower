@@ -197,16 +197,27 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
 
 def _apply_renames(
     prev_fc: dict[str, int] | None, history_states: dict[str, list[dict[str, int]]],
-    lane: str, renames: Sequence[tuple[str, str]],
+    lane: str, rename_batches: Sequence[Sequence[tuple[str, str]]],
 ) -> None:
-    if not renames:
+    if not rename_batches:
         return
     targets = [prev_fc] if prev_fc is not None else []
     targets.extend(history_states.get(lane, ()))
-    for counts in targets:
-        for old_p, new_p in renames:
-            if old_p in counts:
-                counts[new_p] = counts.get(new_p, 0) + counts.pop(old_p)
+    for batch in rename_batches:
+        if not batch:
+            continue
+        for counts in targets:
+            snapshot = dict(counts)
+            seen_old: set[str] = set()
+            moves: list[tuple[str, str]] = []
+            for old_p, new_p in batch:
+                if old_p in snapshot and old_p not in seen_old:
+                    seen_old.add(old_p)
+                    moves.append((old_p, new_p))
+            for old_p in seen_old:
+                counts.pop(old_p, None)
+            for old_p, new_p in moves:
+                counts[new_p] = counts.get(new_p, 0) + snapshot[old_p]
 
 
 def _min_hist_sum(hist: Sequence[dict[str, int]], touched: frozenset[str]) -> int:
@@ -246,7 +257,7 @@ def evaluate_p2_cap(
     counted_rounds, resolved_progress_count = 0, 0
     prev_counts: dict[str, dict[str, int]] | None = None
     history_states: dict[str, list[dict[str, int]]] = {}
-    pending_renames: list[tuple[str, str]] = []
+    pending_renames: list[tuple[tuple[str, str], ...]] = []
     for summary in considered:
         if not summary.has_valid_timestamp or summary.has_ambiguous_lane_order:
             continue
@@ -256,7 +267,7 @@ def evaluate_p2_cap(
             or not effective_ci or summary.p0 > 0 or summary.p1 > 0 or summary.p2 <= 0 or not summary.has_complete_finding_ids
         ):
             if prev_counts is not None and summary.renamed_files:
-                pending_renames.extend(summary.renamed_files)
+                pending_renames.append(summary.renamed_files)
             continue
         curr_by_lane = {lane: dict(pairs) for lane, pairs in summary.lane_file_counts}
         if prev_counts is None:
@@ -264,9 +275,9 @@ def evaluate_p2_cap(
             counted_rounds, prev_counts = 1, {lane: dict(fc) for lane, fc in curr_by_lane.items()}
             history_states = {lane: [dict(fc)] for lane, fc in curr_by_lane.items()}
             continue
-        effective_renames = (*pending_renames, *summary.renamed_files)
+        effective_renames = tuple(b for b in (*pending_renames, summary.renamed_files) if b)
         pending_renames.clear()
-        touched = summary.changed_files | {p for pair in effective_renames for p in pair}
+        touched = summary.changed_files | {p for batch in effective_renames for pair in batch for p in pair}
         for lane in set(prev_counts) - set(curr_by_lane):
             _apply_renames(prev_counts[lane], history_states, lane, effective_renames)
         round_reduction = 0

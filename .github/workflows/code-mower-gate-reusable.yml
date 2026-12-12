@@ -435,7 +435,17 @@ jobs:
                       if det is not None and not lib.audit_verdict_newer_than_in_flight(v_details[ln["id"]], det):
                           in_flight.append(f"{ln['display_name']} ({det.description()})"); break
               missing = [ln["display_name"] for ln in required if ln["done"] not in labels or verdicts[ln["id"]] != "done"]
-              if blocked: gate_state, gate_desc = "failure", "blocked audit: " + ", ".join(blocked)
+              missing_nb = [ln for ln in required if verdicts[ln["id"]] != "blocked" and (ln["done"] not in labels or verdicts[ln["id"]] != "done")]
+              if blocked:
+                  p2_dec = None
+                  if required and not in_flight and not audit_runs_failed and not missing_nb:
+                      try:
+                          from code_mower import p2_gate_bridge
+                          p2_cfg_json = p2_gate_bridge.p2_cap_json_from_config(cfg, owner_decision_label=owner_surface.get("owner_decision_label", ""))
+                          cids = {lid: det.comment_id for lid, det in v_details.items() if det is not None}
+                          p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=repo, pr_number=pr_num, head_sha=head_sha, lanes=gate_lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_author, p2_cap_json=p2_cfg_json, decision_authorities=tuple(authorities), current_verdict_comment_ids=cids, gate_context=ctx)
+                      except Exception: p2_dec = None
+                  gate_state, gate_desc = (p2_dec.gate_state, p2_dec.gate_description) if p2_dec is not None else ("failure", "blocked audit: " + ", ".join(blocked))
               elif not required: gate_state, gate_desc = "failure", "no independent Code Mower audit lane remains"
               elif in_flight: gate_state, gate_desc = "pending", "audit in flight: " + ", ".join(in_flight)
               elif audit_runs_failed: gate_state, gate_desc = "pending", "unable to verify in-flight audit runs"

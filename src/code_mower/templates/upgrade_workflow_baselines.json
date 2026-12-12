@@ -79,29 +79,34 @@
     "code-mower-gate.yml.j2": [
       {
         "version": "v1.10.0",
-        "base_sha256": "45be313e1248c5cc2108cd72561a8158123c23a779a775d3d1e3c67e705a1e0d",
+        "base_sha256": "500c1b3352784ddb46c32956e54519472b618dd8e00c565b5aee2b6683020ba2",
         "target_sha256": "bda909033e7d46f5f973395586f887a5c0eaa9e60d30d9b659bf9fcd38e769c9",
         "hunks": [
           [
-            208,
-            208,
+            42,
+            43,
+            []
+          ],
+          [
+            209,
+            209,
             [
               "          gh api --paginate --slurp \"repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/timeline?per_page=100\" > \"${events_file}\"\n"
             ]
           ],
           [
-            255,
-            327,
+            256,
+            328,
             []
           ],
           [
-            704,
             705,
+            706,
             []
           ],
           [
-            710,
-            712,
+            711,
+            713,
             [
               "          def event_key(index, event):\n",
               "              created = str(event.get(\"created_at\") or \"\")\n",
@@ -109,27 +114,34 @@
             ]
           ],
           [
-            713,
             714,
+            715,
             [
               "          def is_current_head_move(event):\n"
             ]
           ],
           [
-            728,
-            732,
+            729,
+            733,
             [
               "                  if is_current_head_move(event):\n"
             ]
           ],
           [
-            741,
-            744,
+            742,
+            745,
             [
               "              and (\n",
               "                  head_move_event_key is None\n",
               "                  or override_event_key > head_move_event_key\n",
               "              )\n"
+            ]
+          ],
+          [
+            779,
+            793,
+            [
+              "              emit(\"failure\", \"blocked audit: \" + \", \".join(blocked))\n"
             ]
           ]
         ]
