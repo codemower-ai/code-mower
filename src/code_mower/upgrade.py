@@ -1797,24 +1797,25 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
         return str(next(iter(profiles)))
     from . import agent_rules as cm_agent_rules
 
-    std_gate = _validate_managed_path(repo_root, ".github/workflows/code-mower-gate.yml")
-    thin_gate = _validate_managed_path(repo_root, ".github/workflows/code-mower.yml")
-    thin_is_gate = False
-    if thin_gate.is_file():
+    std_hits = [(r, p) for r in cm_agent_rules.GATE_WORKFLOW_RELPATHS if (p := _validate_managed_path(repo_root, r)).is_file()]
+    thin_hits = [(r, p) for r in cm_agent_rules.THIN_WORKFLOW_RELPATHS if (p := _validate_managed_path(repo_root, r)).is_file()]
+    std_gate_hits, thin_gate_hits = [], []
+    for r, p in std_hits:
+        t = _read_utf8(p, r)
         try:
-            thin_is_gate = cm_agent_rules.detect_thin_gate_caller(_read_utf8(thin_gate, ".github/workflows/code-mower.yml")) is not None
+            if cm_agent_rules.detect_thin_gate_caller(t) is not None or "code-mower/gate" in t or "CODE_MOWER_GATE_LANES_JSON" in t:
+                std_gate_hits.append((r, p))
         except ValueError as exc:
             raise UpgradeError(str(exc), config_valid=True) from exc
-    std_is_gate = False
-    if std_gate.is_file():
-        std_text = _read_utf8(std_gate, ".github/workflows/code-mower-gate.yml")
+    for r, p in thin_hits:
         try:
-            std_is_gate = cm_agent_rules.detect_thin_gate_caller(std_text) is not None or "code-mower/gate" in std_text or "CODE_MOWER_GATE_LANES_JSON" in std_text
+            if cm_agent_rules.detect_thin_gate_caller(_read_utf8(p, r)) is not None:
+                thin_gate_hits.append((r, p))
         except ValueError as exc:
             raise UpgradeError(str(exc), config_valid=True) from exc
-    if std_is_gate and thin_is_gate:
-        raise UpgradeError("both .github/workflows/code-mower-gate.yml and thin .github/workflows/code-mower.yml exist; remove one so only one workflow publishes code-mower/gate", config_valid=True)
-    gate_rel, gate_path = ((".github/workflows/code-mower-gate.yml", std_gate) if std_gate.is_file() else (".github/workflows/code-mower.yml", thin_gate))
+    if (std_gate_hits and thin_gate_hits) or len(std_gate_hits) > 1 or len(thin_gate_hits) > 1:
+        raise UpgradeError("conflicting Code Mower gate workflows exist (.yml/.yaml); remove duplicates so only one workflow publishes code-mower/gate", config_valid=True)
+    gate_rel, gate_path = (std_hits[0] if std_hits else (thin_gate_hits[0] if thin_gate_hits else (".github/workflows/code-mower-gate.yml", _validate_managed_path(repo_root, ".github/workflows/code-mower-gate.yml"))))
     if gate_path.is_file():
         gate_text = _read_utf8(gate_path, gate_rel)
         try:

@@ -17,6 +17,8 @@ AGENT_RULES_POINTER = "See .code-mower/AGENT_RULES.md for Code Mower provenance,
 REUSABLE_GATE_WORKFLOW = "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml"
 GATE_WORKFLOW_RELPATH = ".github/workflows/code-mower-gate.yml"
 THIN_WORKFLOW_RELPATH = ".github/workflows/code-mower.yml"
+GATE_WORKFLOW_RELPATHS = (GATE_WORKFLOW_RELPATH, ".github/workflows/code-mower-gate.yaml")
+THIN_WORKFLOW_RELPATHS = (THIN_WORKFLOW_RELPATH, ".github/workflows/code-mower.yaml")
 MIN_PR_LINES, MAX_PR_LINES, DEFAULT_MAX_PR_LINES = 100, 5000, 600
 DEFAULT_LANE_PROFILE = "recommended"
 DEFAULT_AUTHOR_ENV_VARS: tuple[str, ...] = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS")
@@ -921,24 +923,28 @@ def agent_rules_ignored_by_gitignore(repo_root: str | Path | None) -> bool:
 
 
 def installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str:
-    """Return `code-mower.yml` if `repo_root` has only a thin gate caller, else `code-mower-gate.yml`."""
+    """Return `code-mower.yml`/`.yaml` if `repo_root` has only a thin gate caller, else `code-mower-gate.yml`."""
     if repo_root is None:
         return Path(GATE_WORKFLOW_RELPATH).name
     root = Path(repo_root)
-    thin, std = root / THIN_WORKFLOW_RELPATH, root / GATE_WORKFLOW_RELPATH
     try:
-        if not thin.is_symlink() and thin.is_file() and not std.is_file() and detect_thin_gate_caller(thin.read_text(encoding="utf-8")) is not None:
-            return thin.name
+        for rel in GATE_WORKFLOW_RELPATHS:
+            if (root / rel).is_file():
+                return Path(rel).name
+        for rel in THIN_WORKFLOW_RELPATHS:
+            p = root / rel
+            if not p.is_symlink() and p.is_file() and detect_thin_gate_caller(p.read_text(encoding="utf-8")) is not None:
+                return p.name
     except (OSError, UnicodeDecodeError, ValueError):
         pass
-    return std.name
+    return Path(GATE_WORKFLOW_RELPATH).name
 
 
 def detect_thin_gate_caller_in_repo(repo_root: str | Path | None) -> dict[str, Any] | None:
     """Detect an existing thin reusable gate caller workflow in `repo_root`, ignoring unreadable files."""
     if repo_root is None:
         return None
-    for rel_path in (GATE_WORKFLOW_RELPATH, THIN_WORKFLOW_RELPATH):
+    for rel_path in (*GATE_WORKFLOW_RELPATHS, *THIN_WORKFLOW_RELPATHS):
         gate_path = Path(repo_root) / rel_path
         try:
             if gate_path.is_symlink() or not gate_path.is_file():
