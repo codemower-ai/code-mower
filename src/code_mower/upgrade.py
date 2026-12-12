@@ -1935,10 +1935,21 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         if _existing_file(rel) is not None
     ]
     def _has_cm_wf_markers(rel: str) -> bool:
+        markers = ("CODE_MOWER_BUILDER_LANES_JSON", "tools/lanes/run_mac_lane.sh", "owner_surface.lane_runner", "lane_configs/", "code_mower.lane_runner", "dispatch_lanes")
         try:
-            return any(m in _read_utf8(_validate_managed_path(repo_root, rel), rel) for m in ("CODE_MOWER_BUILDER_LANES_JSON", "tools/lanes/run_mac_lane.sh", "owner_surface.lane_runner", "lane_configs/", "code_mower.lane_runner", "dispatch_lanes"))
+            txt = _read_utf8(_validate_managed_path(repo_root, rel), rel)
         except UpgradeError:
             return False
+        wf = None
+        if (yaml_mod := _load_yaml_module()) is not None:
+            try:
+                wf = _safe_load_yaml(yaml_mod, txt)
+            except (yaml_mod.YAMLError, RecursionError):
+                wf = None
+        if isinstance(wf, Mapping):
+            parts = [*(map(str, wf["env"]) if isinstance(wf.get("env"), Mapping) else ()), *(p for j in (wf["jobs"].values() if isinstance(wf.get("jobs"), Mapping) else ()) if isinstance(j, Mapping) for p in (str(j.get("uses") or ""), *(map(str, j["env"]) if isinstance(j.get("env"), Mapping) else ()), *(q for st in (j["steps"] if isinstance(j.get("steps"), list) else ()) if isinstance(st, Mapping) for q in (str(st.get("uses") or ""), *(map(str, st["env"]) if isinstance(st.get("env"), Mapping) else ()), *(_split_pin_comment(ln)[0] for ln in (st["run"].splitlines() if isinstance(st.get("run"), str) else ()))))))]
+            return any(m in p for p in parts for m in markers)
+        return any(m in _split_yaml_comment(ln)[0] for ln in txt.splitlines() for m in markers)
     def _read_dispatch_lanes(rel: str) -> tuple[bool, Any]:
         try:
             return _extract_workflow_env_json(_read_utf8(_validate_managed_path(repo_root, rel), rel), "CODE_MOWER_BUILDER_LANES_JSON")
@@ -2024,7 +2035,7 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
     hint = cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False)
     for x in hint.get("suggested_builders") or ():
         _add_lane(str(x))
-    if not detected and (repo_only or hint.get("status") == "warn"):
+    if not detected and not fallback_builders and (repo_only or hint.get("status") == "warn"):
         found_paths = ", ".join(item["path"] for item in repo_only) or "builder infrastructure"
         raise UpgradeError(
             f"detected builder infrastructure ({found_paths}) but could not infer enabled builder lanes; pass --builders <lanes>",
@@ -4180,17 +4191,12 @@ def _match_prior_workflow_baseline(
 
 
 def _split_pin_comment(raw: str, *, at_word_start: bool = True) -> tuple[str, str]:
-    in_s = in_d = esc = False
-    at_word = at_word_start
+    in_s, in_d, esc, at_word = False, False, False, at_word_start
     for idx, ch in enumerate(raw):
-        if in_s:
-            in_s, at_word = (ch != "'"), False
-        elif esc:
-            esc, at_word = False, False
+        if in_s or esc or in_d:
+            in_s, in_d, esc, at_word = (in_s and ch != "'"), (in_d and (esc or ch != '"')), (not in_s and not esc and ch == "\\"), False
         elif ch == "\\":
             esc, at_word = True, False
-        elif in_d:
-            in_d, at_word = (ch != '"'), False
         elif ch in ("'", '"'):
             in_s, in_d, at_word = (ch == "'"), (ch == '"'), False
         elif ch == "#" and at_word:
@@ -4201,21 +4207,19 @@ def _split_pin_comment(raw: str, *, at_word_start: bool = True) -> tuple[str, st
 
 
 def _validate_standalone_pin_shell_lines(norm_pin: str, rel_path: str) -> None:
-    err = f"unsupported shell syntax in {rel_path}; only simple single-line KEY=VALUE, export, and comment lines are supported"
+    err, key_re = f"unsupported shell syntax in {rel_path}; only simple single-line KEY=VALUE, export, and comment lines are supported", re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
     if any(ch in norm_pin for ch in "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"):
         raise UpgradeError(f"unsupported non-LF line separator in {rel_path}")
     for ln in norm_pin.split("\n"):
-        s = ln.strip()
-        if not s or s.startswith("#"):
+        if not (code_ln := _split_pin_comment(ln)[0].strip()):
             continue
-        code_ln = _split_pin_comment(ln)[0].strip()
         if "=" not in code_ln:
-            if code_ln.startswith(("export ", "export\t")) and (toks := code_ln.split()[1:]) and all(PIN_ENV_KEY_RE.fullmatch(t) for t in toks):
+            if code_ln.startswith(("export ", "export\t")) and (toks := code_ln.split()[1:]) and all(key_re.fullmatch(t) for t in toks):
                 continue
             raise UpgradeError(err)
         key, _, raw_val = ln.partition("=")
         parsed_key = _parse_pin_assignment_key(key)
-        if key != key.rstrip() or not parsed_key or not PIN_ENV_KEY_RE.fullmatch(parsed_key):
+        if key != key.rstrip() or not parsed_key or not key_re.fullmatch(parsed_key):
             raise UpgradeError(err)
         code_raw = _split_pin_comment(raw_val, at_word_start=False)[0]
         if not code_raw.strip():

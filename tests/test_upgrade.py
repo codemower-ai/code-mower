@@ -3726,7 +3726,7 @@ class UpgradeTests(unittest.TestCase):
             for raw_in, target_pin, expected_out, check_pres in (
                 (b'CODE_MOWER_STANDALONE_REF="v1.8.0"\r\n', "v1.8.0", b'CODE_MOWER_STANDALONE_REF="v1.8.0"\n', False),
                 (b'CODE_MOWER_STANDALONE_EXTRA="keep"\r\n', "v1.8.0", b'CODE_MOWER_STANDALONE_EXTRA="keep"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n', False),
-                (b'CODE_MOWER_STANDALONE_REF="v1.7.0" # old rationale\nOTHER=";"\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nTRAIL=foo\\ \nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\n  CODE_MOWER_STANDALONE_REF=#placeholder\n', "v1.9.0", b'# old rationale\nOTHER=";"\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nTRAIL=foo\\ \nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\nCODE_MOWER_STANDALONE_REF="v1.9.0"\n', True),
+                (b'CODE_MOWER_STANDALONE_REF="v1.7.0" # old rationale\nOTHER=";"\nlower_var=ok\nexport lower_var\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nTRAIL=foo\\ \nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\n  CODE_MOWER_STANDALONE_REF=#placeholder\n', "v1.9.0", b'# old rationale\nOTHER=";"\nlower_var=ok\nexport lower_var\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nTRAIL=foo\\ \nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\nCODE_MOWER_STANDALONE_REF="v1.9.0"\n', True),
                 (b"CODE_MOWER_STANDALONE_REF='v1.7.0'\nexport CODE_MOWER_STANDALONE_REF=\"v1.7.0\"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n", "v1.8.0", b'CODE_MOWER_STANDALONE_REF="v1.8.0"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n', False),
             ):
                 pin_file.write_bytes(raw_in)
@@ -3773,18 +3773,17 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as conf_ctx:
                 upgrade.run_upgrade(repo=repo, config="custom-config.yml", builders="claude", pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
             self.assertIn("custom-config.yml", str(conf_ctx.exception))
-            disp_wf, disp_yaml, mac_wf = repo / ".github" / "workflows" / "dispatch-lanes.yml", repo / ".github" / "workflows" / "dispatch-lanes.yaml", repo / ".github" / "workflows" / "lane-mac-runner.yml"
-            disp_wf.write_text("# comment mentioning CODE_MOWER_BUILDER_LANES_JSON\nname: Custom\non: workflow_dispatch\n", encoding="utf-8")
-            disp_yaml.write_text("name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: '[]'\n", encoding="utf-8")
-            self.assertEqual(upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[0]["builders"], [])
-            disp_yaml.unlink()
-            disp_wf.write_text('name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: \'[{"lane": "cursor"}]\'\n', encoding="utf-8")
-            self.assertEqual(upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[0]["builders"], ["cursor"])
-            rules_path.unlink(missing_ok=True)
-            for p in (disp_wf, mac_wf):
-                p.write_text("name: Custom\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pip install code-mower==1.7.0\n", encoding="utf-8")
-            unrel_r, unrel_c = upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
-            self.assertEqual((unrel_c, unrel_r["builders"]), (upgrade.EXIT_DRIFT, []))
+            disp_wf, disp_yaml, mac_wf, mac_sh = repo / ".github" / "workflows" / "dispatch-lanes.yml", repo / ".github" / "workflows" / "dispatch-lanes.yaml", repo / ".github" / "workflows" / "lane-mac-runner.yml", repo / "tools" / "lanes" / "run_mac_lane.sh"
+            mac_sh.parent.mkdir(parents=True, exist_ok=True)
+            for prep, exp_b in (
+                (lambda: mac_sh.write_text("#!/bin/sh\necho ok\n", encoding="utf-8"), ["claude", "codex"]),
+                (lambda: (mac_sh.unlink(), disp_wf.write_text("# comment CODE_MOWER_BUILDER_LANES_JSON\nname: C\non: workflow_dispatch\n", encoding="utf-8"), disp_yaml.write_text("name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: '[]'\n", encoding="utf-8")), []),
+                (lambda: (disp_yaml.unlink(), disp_wf.write_text('name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: \'[{"lane": "cursor"}]\'\n', encoding="utf-8")), ["cursor"]),
+                (lambda: (rules_path.unlink(missing_ok=True), [p.write_text("# tools/lanes/run_mac_lane.sh lane_configs/ dispatch_lanes\nname: C\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # tools/lanes/run_mac_lane.sh\n          pip install code-mower==1.7.0\n", encoding="utf-8") for p in (disp_wf, mac_wf)]), []),
+            ):
+                prep()
+                r_b, c_b = upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
+                self.assertEqual((c_b, r_b["builders"]), (upgrade.EXIT_DRIFT, exp_b))
             mac_wf.unlink()
             for setup_fn, extra_args, exp_token, secret in (
                 (lambda: custom_cfg.write_text("audit:\n  policy_profile: secret-invalid-profile\n", encoding="utf-8"), ["--config", "custom-config.yml"], "audit.policy_profile", "secret-invalid-profile"),
@@ -3806,12 +3805,9 @@ class UpgradeTests(unittest.TestCase):
             sym_wfs = sym_repo / ".github" / "workflows"
             sym_wfs.mkdir(parents=True)
             ext_wf.write_text("name: Ext\non: push\n", encoding="utf-8")
-            (sym_wfs / "fix-round-dispatch.yml").symlink_to(ext_wf)
-            self.assertEqual(upgrade.run_upgrade(repo=sym_repo, pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[1], upgrade.EXIT_DRIFT)
-            shutil.rmtree(sym_wfs)
-            ext_dir.mkdir()
-            sym_wfs.symlink_to(ext_dir)
-            self.assertEqual(upgrade.run_upgrade(repo=sym_repo, pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[1], upgrade.EXIT_DRIFT)
+            for prep in (lambda: (sym_wfs / "fix-round-dispatch.yml").symlink_to(ext_wf), lambda: (shutil.rmtree(sym_wfs), ext_dir.mkdir(), sym_wfs.symlink_to(ext_dir))):
+                prep()
+                self.assertEqual(upgrade.run_upgrade(repo=sym_repo, pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[1], upgrade.EXIT_DRIFT)
             (repo / "tools" / "code_mower_standalone_pin.env").unlink(missing_ok=True)
             huge_wf = f"name: HugeVer\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pip install code-mower=={'9' * 5000}\n      - run: pip install code-mower==1{'.1' * 5000}x\n      - run: echo {'code-mower[' * 8000}\n"
             wf.write_text(huge_wf, encoding="utf-8")
