@@ -219,7 +219,7 @@ def _normalize_changed_path(raw_path: Any) -> str | None:
 def _pattern_matches_path(pattern: str, path: str) -> bool:
     pat_cf, path_cf = pattern.casefold(), path.casefold()
     if pat_cf.endswith("/"):
-        return path_cf.startswith(pat_cf) or (pat_cf.count("/") == 1 and f"/{pat_cf}" in path_cf)
+        return path_cf.startswith(pat_cf) or path_cf == (r := pat_cf.rstrip("/")) or (pat_cf.count("/") == 1 and (f"/{pat_cf}" in path_cf or path_cf.endswith(f"/{r}")))
     if pat_cf.startswith(".") and "/" not in pat_cf:
         return path_cf.rsplit("/", 1)[-1].endswith(pat_cf)
     if "/" not in pat_cf:
