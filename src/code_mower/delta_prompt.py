@@ -56,7 +56,7 @@ def _safe_fence(text: str, *, min_len: int = 3) -> str:
     return "`" * max(min_len, max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0) + 1)
 
 
-def _decode_utf8_bounded(data: bytes, *, max_bytes: int, truncated: bool) -> tuple[str, int, bool]:
+def _decode_utf8_bounded(data: bytes, *, max_bytes: int, truncated: bool) -> tuple[str, int, bool, bool]:
     def _trim(raw: bytes) -> bytes:
         for back in range(1, min(4, len(raw)) + 1):
             b = raw[-back]
@@ -64,12 +64,12 @@ def _decode_utf8_bounded(data: bytes, *, max_bytes: int, truncated: bool) -> tup
                 return raw[: len(raw) - back] if back < (1 if b < 0x80 else 2 if (b & 0xE0) == 0xC0 else 3 if (b & 0xF0) == 0xE0 else 4) else raw
         return raw
 
-    text = (_trim(data) if truncated and data else data).decode("utf-8", errors="replace")
-    encoded = text.encode("utf-8")
-    if len(encoded) > max_bytes:
-        truncated, encoded = True, _trim(encoded[:max_bytes])
-        text = encoded.decode("utf-8")
-    return text, len(encoded), truncated
+    trimmed = _trim(data[:max_bytes]) if truncated and data else data
+    try:
+        text = trimmed.decode("utf-8")
+    except UnicodeDecodeError:
+        return "", len(data), truncated, True
+    return text, len(trimmed), truncated, False
 
 
 def _run_git_bounded(repo_root: Path, git_args: Sequence[str], *, max_bytes: int, timeout_seconds: float) -> tuple[int, bytes, bool, bool]:
@@ -211,16 +211,47 @@ def _normalize_findings(raw_items: object, *, allowed_severities: frozenset[str]
     return out
 
 
+_GIT_C_HEADER_RE = re.compile(r'^diff --git "a/((?:\\.|[^"\\])*)" "b/((?:\\.|[^"\\])*)"$')
+_GIT_UNESC = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unescape_git_c_path(raw: str) -> str | None:
+    buf, i, n = bytearray(), 0, len(raw)
+    while i < n:
+        if raw[i] != "\\":
+            buf.extend(raw[i].encode("utf-8"))
+            i += 1
+        elif i + 1 < n and raw[i + 1] in _GIT_UNESC:
+            buf.append(_GIT_UNESC[raw[i + 1]])
+            i += 2
+        elif i + 3 < n and all("0" <= c <= "7" for c in raw[i + 1 : i + 4]):
+            val = int(raw[i + 1 : i + 4], 8)
+            if val > 255:
+                return None
+            buf.append(val)
+            i += 4
+        else:
+            return None
+    try:
+        return buf.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def _diff_omits_content(diff_text: str, changed_paths: Sequence[str]) -> bool:
     if not changed_paths:
         return False
     seen_headers: set[str] = set()
+    seen_quoted: set[str] = set()
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             seen_headers.add(line)
+            if (m := _GIT_C_HEADER_RE.fullmatch(line)) is not None and m.group(1) == m.group(2):
+                if (unesc := _unescape_git_c_path(m.group(1))) is not None:
+                    seen_quoted.add(unesc)
         elif line.startswith("GIT binary patch") or (line.startswith(("Binary files ", "Files ")) and line.endswith(" differ")):
             return True
-    return any(f"diff --git a/{path} b/{path}" not in seen_headers for path in changed_paths)
+    return any(f"diff --git a/{path} b/{path}" not in seen_headers and path not in seen_quoted for path in changed_paths)
 
 
 def inspect_git_delta(
@@ -271,10 +302,13 @@ def inspect_git_delta(
             return _fail("git_numstat_malformed")
         if not (parts[0].isdigit() and parts[1].isdigit()):
             numstat_omitted = True
-        parsed_paths.append(parts[2].decode("utf-8", errors="replace"))
+        try:
+            parsed_paths.append(parts[2].decode("utf-8"))
+        except UnicodeDecodeError:
+            numstat_omitted = True
     paths_trunc = n_trunc or len(parsed_paths) > MAX_CHANGED_PATHS
-    diff_text, decoded_bytes, diff_trunc = _decode_utf8_bounded(d_raw, max_bytes=max_diff_bytes, truncated=d_trunc)
-    content_omitted = numstat_omitted or (not paths_trunc and not diff_trunc and _diff_omits_content(diff_text, parsed_paths))
+    diff_text, decoded_bytes, diff_trunc, decode_err = _decode_utf8_bounded(d_raw, max_bytes=max_diff_bytes, truncated=d_trunc)
+    content_omitted = numstat_omitted or decode_err or (not paths_trunc and not diff_trunc and _diff_omits_content(diff_text, parsed_paths))
     error = "git_numstat_truncated" if paths_trunc else ("git_diff_truncated" if diff_trunc else ("delta_content_omitted" if content_omitted else None))
     return GitDeltaInfo(
         is_ancestor=True, delta_bytes=max_diff_bytes + 1 if diff_trunc else max(len(d_raw), decoded_bytes),

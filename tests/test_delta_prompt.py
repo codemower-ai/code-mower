@@ -166,7 +166,20 @@ class DeltaPromptGitTests(unittest.TestCase):
             self.assertIn("--no-optional-locks", cmd)
             self.assertEqual((env.get("GIT_NO_REPLACE_OBJECTS"), env.get("GIT_NO_LAZY_FETCH"), env.get("GIT_TERMINAL_PROMPT")), ("1", "1", "0"))
 
-        # 3) Distinguish git inspection errors (GIT_DELTA_ERROR) from confirmed history rewrites (HISTORY_NOT_ANCESTOR)
+        # 3) Non-UTF-8 text patch fails closed (never mangled to U+FFFD) + C-quoted headers unescape cleanly
+        _git(self.repo, "checkout", "-b", "latin1-branch", self.head2_sha)
+        (self.repo / "src/latin1.txt").write_bytes(b"caf\xe9 = 1\n")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-m", "latin1 patch")
+        latin1_head = _git(self.repo, "rev-parse", "HEAD")
+        gd_l1 = dp.inspect_git_delta(self.repo, self.head2_sha, latin1_head)
+        self.assertEqual((gd_l1.is_ancestor, gd_l1.error, gd_l1.diff_text), (True, "delta_content_omitted", ""))
+        plan_l1 = self._plan(prior_envelope=_envelope(self.base_sha, self.head2_sha), current_head_sha=latin1_head)
+        self.assertEqual((plan_l1.mode, plan_l1.reason_code, plan_l1.prompt_section), ("full", "DELTA_CONTENT_OMITTED", ""))
+        self.assertFalse(dp._diff_omits_content('diff --git "a/dir/q\\"f.py" "b/dir/q\\"f.py"\n+ok\n', ('dir/q"f.py',)))
+        self.assertFalse(dp._diff_omits_content('diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n+ok\n', ("caf\u00e9.py",)))
+
+        # 4) Distinguish git inspection errors (GIT_DELTA_ERROR) from confirmed history rewrites (HISTORY_NOT_ANCESTOR)
         err_plan = self._plan(repo_root=Path(self._tmp.name) / "missing-repo")
         self.assertEqual((err_plan.mode, err_plan.reason_code, err_plan.prompt_section), ("full", "GIT_DELTA_ERROR", ""))
         self.assertIn("git_repository_unavailable", err_plan.reason)
