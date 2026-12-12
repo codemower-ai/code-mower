@@ -1502,8 +1502,9 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, fb_prompt)
 
         # Context-free built-in `codex exec review --base` route receives ONLY static Round-1 guidance in argv;
-        # when user config.toml has private developer_instructions (ignore_user_config=False), NEVER put private
-        # text into argv — route Round-1 guidance via stdin prompt so user config.toml stays file-backed and untouched.
+        # when user config.toml has private developer_instructions (ignore_user_config=False), keep native
+        # worktree `codex exec review --base` and omit `-c developer_instructions=...` so private user text
+        # stays file-backed and never enters argv.
         import tomllib
         toml_sample = 'Policy 🚀: keep "quotes" \\ paths\nline2\x7f'
         self.assertEqual(tomllib.loads(f"developer_instructions = {cap._encode_toml_basic_string(toml_sample)}")["developer_instructions"], toml_sample)
@@ -1515,27 +1516,14 @@ class CodexAuditPrTests(unittest.TestCase):
             codex_home.mkdir()
             (codex_home / "config.toml").write_text('developer_instructions = "Keep custom policy 🚀."\n', encoding="utf-8")
             def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-                seen_calls.append((list(command), str(kwargs.get("input") or "")))
+                seen_calls.append((list(command), str(kwargs.get("cwd") or "")))
                 return subprocess.CompletedProcess(command, 0, stdout="No blockers.", stderr="")
             with (
                 mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False),
                 mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
-                mock.patch.object(cap, "_build_codex_wrapper_review_context", return_value=review_ctx),
                 mock.patch.object(cap, "run_subprocess_with_progress", side_effect=fake_run),
             ):
                 cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True), wt)
-                cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True, ignore_user_config=False), wt)
-            # Even when wrapper diff is truncated and falls back to `codex exec review --base`, private user text
-            # never enters argv and user config.toml is not overwritten by `-c developer_instructions=...`.
-            trunc_ctx = cap._CodexWrapperReviewContext(
-                stat="big", diff="", was_truncated=True, full_diff_bytes=2000, included_diff_bytes=0, hard_limit_bytes=1000,
-            )
-            with (
-                mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False),
-                mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
-                mock.patch.object(cap, "_build_codex_wrapper_review_context", return_value=trunc_ctx),
-                mock.patch.object(cap, "run_subprocess_with_progress", side_effect=fake_run),
-            ):
                 cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True, ignore_user_config=False), wt)
             # Inline developer_instructions arg is also redacted in progress logs and CalledProcessError.
             progress_buf = StringIO()
@@ -1555,15 +1543,15 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertNotIn("Keep custom policy", logged_progress)
             self.assertIn("developer_instructions=<redacted>", logged_progress)
             self.assertIn("developer_instructions=<redacted>", err_ctx.exception.cmd)
-        # Call 0 (ignore_user_config=True): static Round-1 guidance via -c developer_instructions
-        self.assertIn("review", seen_calls[0][0])
-        self.assertIn(f"developer_instructions={cap._encode_toml_basic_string(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}", seen_calls[0][0])
-        # Call 1 (ignore_user_config=False with user config.toml): private text NEVER in argv; Round-1 guidance via stdin
-        self.assertFalse(any("Keep custom policy" in a or a.startswith("developer_instructions=") for a in seen_calls[1][0]))
-        self.assertIn(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE, seen_calls[1][1])
-        # Call 2 (truncated fallback with user config.toml): private text NEVER in argv; no -c override
-        self.assertIn("review", seen_calls[2][0])
-        self.assertFalse(any("Keep custom policy" in a or a.startswith("developer_instructions=") for a in seen_calls[2][0]))
+            # Call 0 (ignore_user_config=True): static Round-1 guidance via -c developer_instructions
+            self.assertIn("review", seen_calls[0][0])
+            self.assertEqual(seen_calls[0][1], str(wt))
+            self.assertIn(f"developer_instructions={cap._encode_toml_basic_string(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}", seen_calls[0][0])
+            # Call 1 (ignore_user_config=False with user config.toml): stays on native worktree `codex exec review --base`,
+            # private text NEVER in argv, and no `-c developer_instructions=...` override.
+            self.assertIn("review", seen_calls[1][0])
+            self.assertEqual(seen_calls[1][1], str(wt))
+            self.assertFalse(any("Keep custom policy" in a or a.startswith("developer_instructions=") for a in seen_calls[1][0]))
 
     def test_codex_subprocess_env_prepends_host_venv_and_blocks_checkout_venv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1687,6 +1675,14 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertEqual(env_sym["PATH"], "/usr/bin:/bin")
             self.assertNotIn("VIRTUAL_ENV", env_sym)
             self.assertIn("outside the audited checkout", sym_err.getvalue())
+            # Activated checkout-local .venv inherited in PATH and VIRTUAL_ENV is scrubbed even with no replacement venv.
+            inherited = {
+                "PATH": f"{repo_dir / '.venv' / 'bin'}{os.pathsep}/usr/bin:/bin",
+                "VIRTUAL_ENV": str(repo_dir / ".venv"),
+            }
+            scrubbed = pr_process.prepend_venv_to_env(dict(inherited), None, untrusted_roots=(repo_dir,))
+            self.assertEqual(scrubbed["PATH"], "/usr/bin:/bin")
+            self.assertNotIn("VIRTUAL_ENV", scrubbed)
 
 
 if __name__ == "__main__":

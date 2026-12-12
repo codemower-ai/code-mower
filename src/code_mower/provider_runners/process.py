@@ -174,6 +174,18 @@ def prepend_venv_to_env(
     warn_missing: bool = False,
 ) -> dict[str, str]:
     """Prepend ``<venv>/bin`` to ``env['PATH']`` and export ``VIRTUAL_ENV`` when valid."""
+    roots = tuple(untrusted_roots)
+    if roots:
+        existing_path = env.get("PATH")
+        if existing_path:
+            safe_entries = [
+                entry for entry in existing_path.split(os.pathsep)
+                if entry and not _path_within_any(Path(entry), roots)
+            ]
+            env["PATH"] = os.pathsep.join(safe_entries)
+        inherited_venv = env.get("VIRTUAL_ENV")
+        if inherited_venv and _venv_within_untrusted(Path(inherited_venv), roots):
+            env.pop("VIRTUAL_ENV", None)
     if venv_path is None or str(venv_path) in ("", "."):
         return env
     try:
@@ -182,7 +194,7 @@ def prepend_venv_to_env(
         if warn_missing:
             _warn_rejected_venv("reviewer venv", venv_path, f"could not expand path ({exc})")
         return env
-    if _venv_within_untrusted(expanded, untrusted_roots):
+    if _venv_within_untrusted(expanded, roots):
         if warn_missing:
             _warn_rejected_venv("reviewer venv", venv_path, "path is inside an untrusted audited checkout")
         return env
@@ -191,7 +203,7 @@ def prepend_venv_to_env(
     except (OSError, RuntimeError):
         return env
     bin_dir = abs_venv / "bin"
-    if _path_within_any(bin_dir, untrusted_roots):
+    if _path_within_any(bin_dir, roots):
         return env
     if not venv_has_python(abs_venv):
         if warn_missing:

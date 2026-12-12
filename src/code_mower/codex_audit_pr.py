@@ -1523,8 +1523,7 @@ def run_codex_review(
         prompt = ""
         context_omission_notice = ""
         untrusted_roots = (worktree_path, *(Path(r) for r in config.worktree_roots if r))
-        has_user_dev_instructions = _user_config_has_developer_instructions(config)
-        if trusted_context.strip() or config.private_evidence or delta_context_text.strip() or has_user_dev_instructions:
+        if trusted_context.strip() or config.private_evidence or delta_context_text.strip():
             wrapper_context = _build_codex_wrapper_review_context(
                 worktree_path,
                 config,
@@ -1532,11 +1531,10 @@ def run_codex_review(
             if wrapper_context.was_truncated:
                 if config.private_evidence:
                     raise ContextError("private evidence cannot be omitted from the review")
-                if trusted_context.strip() or delta_context_text.strip():
-                    context_omission_notice = _codex_context_omission_notice(
-                        diff_bytes=wrapper_context.full_diff_bytes,
-                        hard_limit_bytes=wrapper_context.hard_limit_bytes,
-                    )
+                context_omission_notice = _codex_context_omission_notice(
+                    diff_bytes=wrapper_context.full_diff_bytes,
+                    hard_limit_bytes=wrapper_context.hard_limit_bytes,
+                )
             else:
                 command = _codex_exec_command(
                     config,
@@ -1562,7 +1560,7 @@ def run_codex_review(
                 )
         if not prompt:
             review_args = ["--sandbox", "read-only"]
-            if not has_user_dev_instructions:
+            if not _user_config_has_developer_instructions(config):
                 review_args.extend([
                     "-c",
                     f"developer_instructions={_encode_toml_basic_string(code_mower_delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}",
@@ -2540,6 +2538,9 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             effective_trusted_context = ""
             effective_delta_context = ""
             effective_delta_usable = False
+            if decision_registry_context.strip():
+                policy_digest = None
+                config = replace(config, policy_digest=None)
             if config.private_evidence:
                 private_input_unavailable = True
             print(
@@ -2575,6 +2576,9 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             )
             if context_notice:
                 effective_trusted_context = ""
+                if decision_registry_context.strip():
+                    policy_digest = None
+                    config = replace(config, policy_digest=None)
                 if config.private_evidence:
                     private_input_unavailable = True
         dt = time.time() - t0
