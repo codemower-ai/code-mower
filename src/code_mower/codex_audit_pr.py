@@ -1189,7 +1189,7 @@ def _build_review_context_diagnostics(
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
-            "--find-renames",
+            "--find-renames", "--ignore-submodules=none",
             "--unified=80",
             diff_range,
         ],
@@ -1650,7 +1650,7 @@ def _build_codex_wrapper_review_context(
     diff_range = f"{config.base_ref}...HEAD"
     stat = _run_git_text(
         worktree_path,
-        ["diff", "--no-color", "--stat", "--find-renames", diff_range],
+        ["diff", "--no-color", "--stat", "--find-renames", "--ignore-submodules=none", diff_range],
     )
     diff, full_diff_bytes, was_truncated = _run_git_stdout_limited(
         worktree_path,
@@ -1661,7 +1661,7 @@ def _build_codex_wrapper_review_context(
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
-            "--find-renames",
+            "--find-renames", "--ignore-submodules=none",
             "--unified=80",
             diff_range,
         ],

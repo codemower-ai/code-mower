@@ -805,7 +805,7 @@ def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: 
         raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in code-mower.yml; expected a list including P0 and P1 from {', '.join(code_mower_config.VALID_BLOCKER_SEVERITIES)}") from exc
     if repo_profile is not None:
         blockers = (blockers or frozenset()) | frozenset(repo_profile.blocking_severities)
-    return (repo_profile if load_profile else None), blockers
+    return repo_profile, blockers
 
 
 def _build_policy_compliance(
@@ -859,7 +859,7 @@ def run_preflight(
     root = _resolve_git_toplevel(Path(repo_root).expanduser().resolve())
     diff = collect_local_diff(root, base_ref)
     repo_profile, repo_blockers = _load_repo_audit_policy(root, trusted_ref=diff.base_sha, load_profile=explicit_profile is None)
-    resolved_profile = explicit_profile if explicit_profile is not None else (repo_profile or policy_profiles.resolve_policy_profile(None))
+    resolved_profile = (max((explicit_profile, repo_profile), key=lambda p: policy_profiles.POLICY_PROFILE_STRICTNESS[p.name]) if (explicit_profile is not None and repo_profile is not None) else (explicit_profile or repo_profile or policy_profiles.resolve_policy_profile(None)))
     active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None), resolved_profile.default_fail_on
     if repo_blockers is not None or active_prof is not None:
         changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)

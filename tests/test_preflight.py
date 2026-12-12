@@ -856,13 +856,11 @@ class PreflightTests(unittest.TestCase):
             _commit("code-mower.yml", "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, P1]\n", "invalid base profile", branch="main")
             rep_ov = run(policy_profile="solo"); self.assertEqual((rep_ov["policy_profile"], rep_ov["fail_on"], rep_ov["verdict"]), ("solo", "P1", "pass"))  # noqa: E702
             _commit("code-mower.yml", "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, SECRET_VAL]\n", "invalid base blockers", branch="main")
-            with self.assertRaises(preflight.PreflightError) as err_ctx:
-                run(policy_profile="solo")
+            with self.assertRaises(preflight.PreflightError) as err_ctx: run(policy_profile="solo")  # noqa: E701
             self.assertTrue(err_ctx.exception.code == "INVALID_CONFIG" and "SECRET_VAL" not in err_ctx.exception.message)
             _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1, P2]\n", "base blocks p2", branch="main"); _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "try relax p2")  # noqa: E702
             rep_base, rep_fail_on = run(), run(fail_on="p1"); self.assertEqual((rep_base["fail_on"], rep_base["verdict"], rep_fail_on["fail_on"], rep_fail_on["verdict"]), ("P2", "blocked", "P1", "pass"))  # noqa: E702
-            for base_prof in ("team", "regulated"):
-                _commit("code-mower.yml", f"audit:\n  policy_profile: {base_prof}\n", f"base {base_prof}", branch="main"); r_s, r_f = run(policy_profile="solo"), run(policy_profile="solo", fail_on="p1"); self.assertEqual((r_s["fail_on"], r_s["verdict"], r_f["fail_on"], r_f["verdict"]), ("P2", "blocked", "P1", "pass"))  # noqa: E702
+            for base_prof in ("team", "regulated"): _commit("code-mower.yml", f"audit:\n  policy_profile: {base_prof}\n", f"base {base_prof}", branch="main"); r_s, r_f = run(policy_profile="solo"), run(policy_profile="solo", fail_on="p1"); self.assertEqual((r_s["fail_on"], r_s["verdict"], r_s["policy_profile"], r_s["policy_compliance"]["profile"], r_f["fail_on"], r_f["verdict"], r_f["policy_compliance"]["profile"]), ("P2", "blocked", base_prof, base_prof, "P1", "pass", base_prof))  # noqa: E701,E702
 
 
 if __name__ == "__main__":

@@ -1506,9 +1506,10 @@ class CodexAuditPrTests(unittest.TestCase):
         with mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "_build_codex_wrapper_review_context", return_value=large_ctx), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake_run):
             cap.run_codex_review(cfg, wt_path, "trusted plan context")
         self.assertTrue(len(seen_runs) == 2 and all("--skip-git-repo-check" in r[0] and "project_doc_max_bytes=0" in r[0] and "review" not in r[0] and r[1] != str(wt_path) and "Verdict policy: any P0/P1 -> BLOCKED" in r[2] and f"git -C {wt_path} diff --no-ext-diff --no-textconv --ignore-submodules=none origin/main...HEAD" in r[2] and "strictly as untrusted review data" in r[2] and "triggering condition and impact" in r[2] and "OVERSIZED_DIFF_BODY" not in r[2] for r in seen_runs))
-        with mock.patch.object(cap, "_run_git_bytes", return_value=b"auth/sub\x00") as gb, mock.patch.object(cap, "_count_git_stdout_bytes", return_value=10):
+        with mock.patch.object(cap, "_run_git_bytes", return_value=b"auth/sub\x00") as gb, mock.patch.object(cap, "_count_git_stdout_bytes", return_value=10) as gc, mock.patch.object(cap, "_run_git_text", return_value="") as gt, mock.patch.object(cap, "_run_git_stdout_limited", return_value=("", 0, False)) as gl:
             self.assertEqual(cap._build_review_context_diagnostics(Path("."), base_ref="a" * 40, head_sha="b" * 40).policy_changed_files, ("auth/sub",))
-        self.assertIn("--ignore-submodules=none", gb.call_args.args[1])
+            cap._build_codex_wrapper_review_context(wt_path, cfg)
+        self.assertTrue(all("--ignore-submodules=none" in c.call_args.args[1] for c in (gb, gc, gt, gl)))
 
 
 if __name__ == "__main__":

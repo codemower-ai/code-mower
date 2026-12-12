@@ -1057,7 +1057,7 @@ def _build_diff_context(
             expected_head_sha, fetched_head_ref, fetched_base_ref
         )
     diff_range = f"{fetched_base_ref}...{fetched_head_ref}"
-    stat = _run_git(local_repo, ["diff", "--stat", "--find-renames", diff_range])
+    stat = _run_git(local_repo, ["diff", "--stat", "--find-renames", "--ignore-submodules=none", diff_range])
     changed_files_raw = _run_git_bytes(
         local_repo,
         ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", diff_range],
@@ -1065,7 +1065,7 @@ def _build_diff_context(
     changed_files, changed_files_decodable = code_mower_policy_profiles.decode_nul_git_paths(changed_files_raw)
     included_diff, full_diff_bytes, was_truncated = _run_git_limited(
         local_repo,
-        ["diff", "--find-renames", "--unified=80", diff_range],
+        ["diff", "--find-renames", "--ignore-submodules=none", "--unified=80", diff_range],
         max_bytes=hard_limit,
     )
     adaptive_expanded = (
