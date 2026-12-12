@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -90,6 +91,9 @@ class ThinProfileTests(unittest.TestCase):
             cfg = load_config(ROOT / "src/code_mower/templates/code-mower.example.yml")
             cfg = {**cfg, "audit": {**cfg["audit"], "budget_usd": "4.50"}, "owner_surface": {**cfg["owner_surface"], "owner_login": "octocat", "status_issue": "42"}, "decisions": {"authorities": ["octocat"]}, "profiles": {k: v for k, v in cfg["profiles"].items() if k != "thin"}}
             (repo / "code-mower.yml").write_text(_render_provider_catalog(cfg), encoding="utf-8")
+            with mock.patch("code_mower.participants.pick_participants", side_effect=lambda init_p: tuple(init_p)) as picker_mock:
+                self.assertEqual(self._run_cli(repo, ["init", "code-mower.yml", "--profile", "thin", "--interactive", "--json"])[0], 0)
+                self.assertTrue(set(picker_mock.call_args.args[0]) >= {"codex", "claude"})
             self.assertEqual(self._run_cli(repo, ["init", "code-mower.yml", "--profile", "thin", "--apply", "--output-dir", str(stage), "--skip-actionlint", "--json"])[0], 0)
             preserved = load_config(stage / "code-mower.yml")
             self.assertTrue(validate_config(preserved) == [] and {"thin", "recommended", "deep_review"}.issubset(preserved["profiles"]) and "greptile" in preserved["lanes"])
@@ -139,8 +143,9 @@ class ThinProfileTests(unittest.TestCase):
             wf_path.unlink()
             yaml_gate = repo / ".github/workflows/code-mower-gate.yaml"
             yaml_gate.write_text("name: Old Gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: code-mower/gate\n", encoding="utf-8")
-            with self.assertRaises(ConfigError):
-                code_mower_init.render_init_plan(repo_cfg, profile_id="thin", package_mode=True, repo_root=repo)
+            for prof in ("thin", "recommended"):
+                with self.assertRaises(ConfigError):
+                    code_mower_init.render_init_plan(repo_cfg, profile_id=prof, package_mode=True, repo_root=repo)
             yaml_gate.unlink()
             (repo / ".github/workflows/code-mower.yaml").write_text(upgraded_wf, encoding="utf-8")
             with self.assertRaises(ConfigError):

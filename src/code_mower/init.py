@@ -2819,14 +2819,11 @@ def _ensure_thin_profile_in_config(config: Mapping[str, Any]) -> tuple[Mapping[s
     profiles, lanes = config.get("profiles"), config.get("lanes")
     if (isinstance(profiles, Mapping) and THIN_PROFILE_ID in profiles) or not isinstance(lanes, Mapping):
         return config, False
-    rec = profiles.get("recommended") if isinstance(profiles, Mapping) else None
-    raw_rec = rec.get("lanes") if isinstance(rec, Mapping) else None
-    thin_lanes = [str(lid) for lid in raw_rec if str(lid) in lanes] if isinstance(raw_rec, list) else []
-    thin_lanes = thin_lanes or [str(lid) for lid, ln in lanes.items() if isinstance(ln, Mapping) and ln.get("merge_authority")]
+    raw_rec = profiles["recommended"].get("lanes") if isinstance(profiles, Mapping) and isinstance(profiles.get("recommended"), Mapping) else None
+    thin_lanes = ([str(lid) for lid in raw_rec if str(lid) in lanes] if isinstance(raw_rec, list) else []) or [str(lid) for lid, ln in lanes.items() if isinstance(ln, Mapping) and ln.get("merge_authority")]
     if not thin_lanes:
         return config, False
-    updated = {**(dict(profiles) if isinstance(profiles, Mapping) else {}), THIN_PROFILE_ID: {"description": "Minimal 1-file reusable workflow + Hosted Cloud Gate onboarding profile.", "lanes": thin_lanes}}
-    return {**dict(config), "profiles": updated}, True
+    return {**dict(config), "profiles": {**(dict(profiles) if isinstance(profiles, Mapping) else {}), THIN_PROFILE_ID: {"description": "Minimal 1-file reusable workflow + Hosted Cloud Gate onboarding profile.", "lanes": thin_lanes}}}, True
 
 
 def _minimal_thin_config(config: Mapping[str, Any], profile: InitProfile, selected_lanes: Mapping[str, Mapping[str, Any]], *, policy_profile_name: str, decision_authority_list: Sequence[str]) -> dict[str, Any]:
@@ -2838,14 +2835,10 @@ def _minimal_thin_config(config: Mapping[str, Any], profile: InitProfile, select
         "audit": {"policy_profile": policy_profile_name, "max_diff_bytes": str(raw_audit.get("max_diff_bytes") or "180000"), "max_diff_hard_limit_bytes": str(raw_audit.get("max_diff_hard_limit_bytes") or "1500000")},
         "owner_surface": {k: raw_owner[k] if k in raw_owner else OWNER_SURFACE_DEFAULTS[k] for k in owner_keys},
         "decisions": {"authorities": list(decision_authority_list)}, "merge_authority_excludes_author": bool(config.get("merge_authority_excludes_author", True)),
+        **({k: copy.deepcopy(config[k]) for k in ("builder_identity", "tracker", "context", "publication", "session_defaults") if config.get(k) is not None and (k != "builder_identity" or isinstance(config[k], Mapping))}),
+        "lanes": {lid: {k: copy.deepcopy(v) for k, v in selected_lanes[lid].items() if k != "review_hygiene"} for lid in profile.lanes},
+        "profiles": {profile.profile_id: {"description": profile.description, "lanes": list(profile.lanes)}},
     }
-    if isinstance(config.get("builder_identity"), Mapping):
-        minimal["builder_identity"] = copy.deepcopy(dict(config["builder_identity"]))
-    for key in ("tracker", "context", "publication", "session_defaults"):
-        if config.get(key) is not None:
-            minimal[key] = copy.deepcopy(config[key])
-    minimal["lanes"] = {lid: {k: copy.deepcopy(v) for k, v in selected_lanes[lid].items() if k != "review_hygiene"} for lid in profile.lanes}
-    minimal["profiles"] = {profile.profile_id: {"description": profile.description, "lanes": list(profile.lanes)}}
     return minimal
 
 
@@ -3435,6 +3428,9 @@ def render_init_plan(
 
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:
         if repo_root is not None:
+            alt_gate = Path(repo_root) / ".github/workflows/code-mower-gate.yaml"
+            if alt_gate.is_symlink() or alt_gate.is_file():
+                raise ConfigError(f"existing .github/workflows/code-mower-gate.yaml conflicts with {GATE_WORKFLOW_PATH}; remove or rename it so only one workflow publishes code-mower/gate")
             for thin_rel in code_mower_agent_rules.THIN_WORKFLOW_RELPATHS:
                 thin_wf = Path(repo_root) / thin_rel
                 try:
@@ -4269,9 +4265,10 @@ def main(argv: list[str] | None = None) -> int:
             _detect_existing_reusable_gate(Path.cwd()),
         )
         if args.interactive:
+            picker_cfg = _ensure_thin_profile_in_config(config)[0] if effective_profile == THIN_PROFILE_ID else config
             selected_participants = code_mower_participants.pick_participants(
                 selected_participants or code_mower_participants.picker_initial_participants(
-                    config, profile=effective_profile,
+                    picker_cfg, profile=effective_profile,
                 ),
             )
         if selected_participants is not None:
