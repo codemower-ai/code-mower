@@ -1516,10 +1516,13 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertEqual(v.verdict, exp_verdict)
             self.assertIn(exp_header, cap.format_comment(v, "a" * 40))
         self.assertEqual(cap._parse_args(["--repo", "o/r", "--pr", "1", "--blocker-severities", "P0,P1"]).blocker_severities, "P0,P1")
-        with mock.patch.object(cap, "_run_git_text", return_value="audit:\n  blocker_severities:\n    - P0\n    - P1\n") as git_show:
+        with mock.patch.object(cap, "_run_git_text", side_effect=["code-mower.yml\n", "audit:\n  blocker_severities:\n    - P0\n    - P1\n"]) as git_run:
             loaded = cap.code_mower_config.load_trusted_blocker_severities(Path("."), "deadbeef" * 5, cap._run_git_text)
         self.assertEqual(loaded, frozenset({"P0", "P1"}))
-        git_show.assert_called_once_with(Path("."), ["show", f"{'deadbeef' * 5}:code-mower.yml"])
+        self.assertEqual(
+            git_run.call_args_list,
+            [mock.call(Path("."), ["ls-tree", "--name-only", "deadbeef" * 5, "--", "code-mower.yml"]), mock.call(Path("."), ["show", f"{'deadbeef' * 5}:code-mower.yml"])],
+        )
 
 
 if __name__ == "__main__":

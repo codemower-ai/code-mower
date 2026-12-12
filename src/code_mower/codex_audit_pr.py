@@ -2600,8 +2600,9 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             review_text,
             effective_trusted_context,
         )
-        parsed = code_mower_policy_profiles.apply_policy_profile_to_verdict(parsed, effective_policy_profile)
-        parsed = code_mower_config.apply_blocker_severities_to_verdict(parsed, config.blocker_severities)
+        parsed = code_mower_config.apply_blocker_severities_to_verdict(
+            parsed, config.blocker_severities, policy_profile=effective_policy_profile
+        )
     dt = time.time() - t0
     print(
         f"  codex verdict structuring completed in {dt:.0f}s",

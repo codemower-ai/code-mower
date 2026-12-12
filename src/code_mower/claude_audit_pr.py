@@ -1844,10 +1844,9 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             )
             claude_stdout = attempt_stdout
             claude_stderr = attempt_stderr
-            parsed_candidate = code_mower_policy_profiles.apply_policy_profile_to_verdict(
-                parsed_candidate, effective_policy_profile
+            parsed_candidate = code_mower_config.apply_blocker_severities_to_verdict(
+                parsed_candidate, config.blocker_severities, policy_profile=effective_policy_profile
             )
-            parsed_candidate = code_mower_config.apply_blocker_severities_to_verdict(parsed_candidate, config.blocker_severities)
             parsed, guardrail_reason = _apply_claude_verdict_guardrails(
                 parsed_candidate,
                 diff_context.changed_files,

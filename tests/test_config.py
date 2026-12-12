@@ -35,6 +35,45 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(bad_csv)):
                 code_mower_config.parse_blocker_severities(bad_csv, allow_csv=True)
 
+    def test_trusted_loader_fails_closed_and_combined_apply_avoids_false_mismatch(self) -> None:
+        from dataclasses import dataclass
+
+        sha = "deadbeef" * 5
+        # Confirmed absent file or omitted key returns None (allowing solo).
+        self.assertIsNone(code_mower_config.load_trusted_blocker_severities(Path("."), sha, lambda _r, _a: ""))
+        self.assertIsNone(code_mower_config.load_trusted_blocker_severities(Path("."), sha, lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else "version: 1\n"))
+        # Failed git ls-tree, failed git show, invalid YAML, or invalid severities all fail closed to P0/P1/P2.
+        def _raise(_r: Path, _a: list[str]) -> str:
+            raise RuntimeError("git failed")
+        for bad_git in (
+            _raise,
+            lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else (_ for _ in ()).throw(RuntimeError("show failed")),
+            lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else ": bad\n",
+            lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else "audit:\n  blocker_severities: [P0]\n",
+        ):
+            loaded = code_mower_config.load_trusted_blocker_severities(Path("."), sha, bad_git)
+            self.assertEqual(loaded, frozenset({"P0", "P1", "P2"}))
+            _, eff = code_mower_config.resolve_effective_blocker_severities(loaded, code_mower_config.policy_profiles.resolve_policy_profile("solo"))
+            self.assertEqual(eff, frozenset({"P0", "P1", "P2"}))
+
+        @dataclass(frozen=True)
+        class _Verdict:
+            verdict: str
+            p0_count: int = 0
+            p1_count: int = 0
+            p2_count: int = 1
+            p3_count: int = 0
+            mismatch_note: str = ""
+            policy_profile: str | None = None
+            blocker_severities: frozenset[str] | None = None
+
+        blocked_v = code_mower_config.apply_blocker_severities_to_verdict(_Verdict("BLOCKED"), frozenset({"P0", "P1", "P2"}), policy_profile="solo")
+        self.assertEqual((blocked_v.verdict, blocked_v.mismatch_note), ("BLOCKED", ""))
+        self.assertEqual(code_mower_config.format_verdict_policy_note(blocked_v), "(blocker policy: any P0/P1/P2 -> BLOCKED)")
+        pass_v = code_mower_config.apply_blocker_severities_to_verdict(_Verdict("PASS"), frozenset({"P0", "P1", "P2"}), policy_profile="solo")
+        self.assertEqual(pass_v.verdict, "BLOCKED")
+        self.assertIn("declared pass", pass_v.mismatch_note)
+
 
 if __name__ == "__main__":
     unittest.main()

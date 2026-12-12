@@ -174,12 +174,17 @@ def resolve_effective_blocker_severities(blocker_severities: Iterable[str] | Non
 
 def load_trusted_blocker_severities(local_repo: Path, trusted_ref: str, run_git: Any) -> frozenset[str] | None:
     try:
+        listing = run_git(local_repo, ["ls-tree", "--name-only", trusted_ref, "--", "code-mower.yml"])
+    except Exception as exc:
+        print(f"  blocker policy: failed to inspect {trusted_ref}:code-mower.yml (failing closed to P0/P1/P2): {exc}", file=sys.stderr, flush=True)
+        return frozenset(DEFAULT_BLOCKER_SEVERITIES)
+    if not str(listing or "").strip():
+        return None
+    try:
         return configured_blocker_severities(load_config_text(run_git(local_repo, ["show", f"{trusted_ref}:code-mower.yml"])))
-    except (ValueError, ConfigError) as exc:
-        print(f"  blocker policy: ignoring invalid audit.blocker_severities in {trusted_ref}:code-mower.yml: {exc}", file=sys.stderr, flush=True)
-        return None
-    except Exception:
-        return None
+    except Exception as exc:
+        print(f"  blocker policy: failed to read {trusted_ref}:code-mower.yml (failing closed to P0/P1/P2): {exc}", file=sys.stderr, flush=True)
+        return frozenset(DEFAULT_BLOCKER_SEVERITIES)
 
 
 def evaluate_blocker_verdict(
@@ -197,16 +202,18 @@ def evaluate_blocker_verdict(
     return None, "", profile_name
 
 
-def apply_blocker_severities_to_verdict(parsed: Any, blocker_severities: frozenset[str] | None) -> Any:
-    if blocker_severities is None or parsed.verdict == "UNKNOWN":
+def apply_blocker_severities_to_verdict(parsed: Any, blocker_severities: frozenset[str] | None, *, policy_profile: Any = None) -> Any:
+    active_profile = policy_profiles.coerce_optional_policy_profile(policy_profile if policy_profile is not None else parsed.policy_profile)
+    if parsed.verdict == "UNKNOWN" or (blocker_severities is None and active_profile is None):
         return parsed
-    active_profile = policy_profiles.resolve_policy_profile(parsed.policy_profile) if parsed.policy_profile else None
+    if blocker_severities is None:
+        return policy_profiles.apply_policy_profile_to_verdict(parsed, active_profile)
     _, effective = resolve_effective_blocker_severities(blocker_severities, active_profile)
-    verdict, note, _ = evaluate_blocker_verdict(
+    verdict, note, profile_name = evaluate_blocker_verdict(
         parsed.p0_count, parsed.p1_count, parsed.p2_count, parsed.p3_count,
         declared_verdict="pass" if parsed.verdict == "PASS" else "blocked", blocker_severities=effective, active_profile=active_profile,
     )
-    return replace(parsed, verdict=verdict or parsed.verdict, mismatch_note=parsed.mismatch_note or note, blocker_severities=effective)
+    return replace(parsed, verdict=verdict or parsed.verdict, mismatch_note=parsed.mismatch_note or note, policy_profile=profile_name, blocker_severities=effective)
 
 
 def format_verdict_policy_note(parsed: Any, *, default_arrow: str = "->") -> str:
