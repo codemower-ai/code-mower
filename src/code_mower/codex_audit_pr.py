@@ -3153,7 +3153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         disable_venv = True
     else:
         try:
-            explicit_venv = Path(args.venv_path).expanduser().resolve()
+            explicit_venv = Path(os.path.abspath(str(Path(args.venv_path).expanduser())))
         except (OSError, RuntimeError) as exc:
             print(
                 f"warning: ignoring explicit --venv-path ({args.venv_path}): "

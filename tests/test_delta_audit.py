@@ -338,25 +338,70 @@ class DeltaAuditTests(unittest.TestCase):
             ctx_mismatch = delta_audit.build_delta_audit_context([_comment(direct_body)], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_b)
             self.assertTrue(delta_audit.is_incremental_delta_usable(ctx_match))
             self.assertFalse(delta_audit.is_incremental_delta_usable(ctx_mismatch))
-            # Sealed auditPublication.v1 payload never emits base_sha so older default-branch consumers stay compatible.
+            # Stage-to-publish round-trip: v1.10 SUPPORT_PATH preserves base_sha and activates delta narrowing,
+            # while v1.8/v1.9 SUPPORT_PATH omits base_sha so older default-branch consumers never refuse the payload.
+            import time as _time
+            from datetime import datetime, timezone
+            now_ts = int(_time.time())
+            now_iso = datetime.fromtimestamp(now_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             local_art = {
                 "schema": "code_mower.auditVerdictArtifact.v1",
                 "repo": "owner/repo", "lane_id": "claude-audit", "pr_number": 7, "base_sha": base_a,
                 "head_sha_start": sha1, "head_sha_end": sha1, "verdict": "BLOCKED",
                 "trailer": claude_audit_pr.BLOCKED_TRAILER, "comment_body": direct_body,
-                "created_at": "2026-01-01T00:00:00Z", "source_run_id": 10, "source_run_attempt": 1, "source_job_id": 20,
+                "created_at": now_iso, "source_run_id": 10, "source_run_attempt": 1, "source_job_id": 20,
             }
-            projected = audit_publication.project_local(
-                local_art,
-                {"id": 1, "full_name": "owner/repo"},
-                lane="claude",
-                now=1767225600,
-                include_structured_findings=True,
+            class _StageIO:
+                repo = "owner/repo"
+                def request(self, path, method="GET", body=None):
+                    if path == "":
+                        return {"id": 1, "full_name": "owner/repo", "default_branch": "main"}
+                    if path == "/pulls/7":
+                        return {"number": 7, "state": "open", "base": {"ref": "main", "repo": {"id": 1}}, "head": {"sha": sha1, "repo": {"id": 1}}}
+                    raise AssertionError(path)
+                def pages(self, path, key):
+                    if path == "/actions/runs/10/attempts/1/jobs":
+                        return [{"id": 20, "run_id": 10, "run_attempt": 1, "name": "audit (claude)", "status": "in_progress", "runner_name": "r1"}]
+                    raise AssertionError(path)
+
+            support_v110 = repo / "support-v110"
+            (support_v110 / "tools").mkdir(parents=True)
+            (support_v110 / "tools" / "audit_publication.py").write_text(
+                (Path(audit_publication.__file__).resolve()).read_text(encoding="utf-8"), encoding="utf-8",
             )
-            self.assertNotIn("base_sha", projected)
-            pub_body = audit_publication.render(projected, {"id": 99, "head_sha": SHA_C}, 123)
-            pub_ctx = delta_audit.build_delta_audit_context([_comment(pub_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, trusted_authors=("github-actions[bot]",))
-            self.assertFalse(delta_audit.is_incremental_delta_usable(pub_ctx))
+            (support_v110 / "code-mower.yml").write_text("publication:\n  include_structured_findings: true\n", encoding="utf-8")
+            support_v19 = repo / "support-v19"
+            (support_v19 / "tools").mkdir(parents=True)
+            (support_v19 / "tools" / "audit_publication.py").write_text(
+                'OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated"})\n', encoding="utf-8",
+            )
+            (support_v19 / "code-mower.yml").write_text("publication:\n  include_structured_findings: true\n", encoding="utf-8")
+            art_file, stage_v110, stage_v19 = repo / "local.json", repo / "stage-v110.json", repo / "stage-v19.json"
+            base_stage_env = {
+                "GITHUB_EVENT_NAME": "repository_dispatch",
+                "GITHUB_WORKFLOW_REF": f"owner/repo/{audit_publication.SOURCE_WORKFLOW}@refs/heads/main",
+                "GITHUB_RUN_ID": "10", "GITHUB_RUN_ATTEMPT": "1", "RUNNER_NAME": "r1",
+                "CODE_MOWER_LOCAL_AUDIT_LANE": "claude", "PR_HEAD_SHA": sha1,
+            }
+            art_file.write_text(json.dumps(local_art), encoding="utf-8")
+            audit_publication.stage(art_file, token="t", lane="claude", io=_StageIO(), env=base_stage_env | {"SUPPORT_PATH": str(support_v110), "CODE_MOWER_AUDIT_STAGE_PATH": str(stage_v110)})
+            staged_v110_text = stage_v110.read_text(encoding="ascii")
+            validated_v110 = audit_publication.validate(staged_v110_text, audit_publication.digest(staged_v110_text), now=now_ts)
+            self.assertEqual(validated_v110.get("base_sha"), base_a)
+            pub_v110_body = audit_publication.render(validated_v110, {"id": 99, "head_sha": SHA_C}, 123)
+            pub_v110_match = delta_audit.build_delta_audit_context([_comment(pub_v110_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, trusted_authors=("github-actions[bot]",))
+            pub_v110_mismatch = delta_audit.build_delta_audit_context([_comment(pub_v110_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_b, trusted_authors=("github-actions[bot]",))
+            self.assertTrue(delta_audit.is_incremental_delta_usable(pub_v110_match))
+            self.assertFalse(delta_audit.is_incremental_delta_usable(pub_v110_mismatch))
+
+            art_file.write_text(json.dumps(local_art), encoding="utf-8")
+            audit_publication.stage(art_file, token="t", lane="claude", io=_StageIO(), env=base_stage_env | {"SUPPORT_PATH": str(support_v19), "CODE_MOWER_AUDIT_STAGE_PATH": str(stage_v19)})
+            staged_v19_text = stage_v19.read_text(encoding="ascii")
+            validated_v19 = audit_publication.validate(staged_v19_text, audit_publication.digest(staged_v19_text), now=now_ts)
+            self.assertNotIn("base_sha", validated_v19)
+            pub_v19_body = audit_publication.render(validated_v19, {"id": 99, "head_sha": SHA_C}, 123)
+            pub_v19_ctx = delta_audit.build_delta_audit_context([_comment(pub_v19_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, trusted_authors=("github-actions[bot]",))
+            self.assertFalse(delta_audit.is_incremental_delta_usable(pub_v19_ctx))
 
             # Merge-base advance (merging main into PR while main tip stays unchanged) forces full-diff fallback;
             # and a newer rejected marker cannot attach its base_sha to older validated findings.

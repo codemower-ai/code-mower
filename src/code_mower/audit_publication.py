@@ -12,6 +12,7 @@ no PR checkout, installed package, or submitted Python participates in trust.
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import json
@@ -66,7 +67,7 @@ FIELDS = frozenset(
         "source_job_id",
     }
 )
-OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated"})
+OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "base_sha"})
 FINDING_FIELDS = frozenset({"finding_id", "severity", "file", "line", "title"})
 FINDING_SEVERITIES = ("P0", "P1", "P2", "P3")
 FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
@@ -794,6 +795,47 @@ def _default_branch_include_structured_findings(io, repository):
         return False
 
 
+def _publication_tool_supports_base_sha(tool_path):
+    """Return True when the target default-branch audit_publication.py accepts optional base_sha."""
+    path = Path(tool_path)
+    try:
+        if not path.is_file() or path.is_symlink():
+            return False
+        with path.open("rb") as stream:
+            raw = stream.read(512 * 1024 + 1)
+        if len(raw) > 512 * 1024:
+            return False
+        tree = ast.parse(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return False
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "OPTIONAL_FIELDS" for t in node.targets):
+            continue
+        val = node.value
+        elts = None
+        if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "frozenset" and len(val.args) == 1:
+            if isinstance(val.args[0], (ast.Set, ast.List, ast.Tuple)):
+                elts = val.args[0].elts
+        elif isinstance(val, (ast.Set, ast.List, ast.Tuple)):
+            elts = val.elts
+        if elts is not None:
+            return any(isinstance(elt, ast.Constant) and elt.value == "base_sha" for elt in elts)
+    return False
+
+
+def resolve_include_base_sha(env, *, include_base_sha=None):
+    """Include base_sha only when explicitly requested or supported by SUPPORT_PATH's publisher."""
+    if include_base_sha is not None:
+        require(type(include_base_sha) is bool, "invalid publication config")
+        return include_base_sha
+    support_path = (env or {}).get("SUPPORT_PATH", "").strip()
+    if support_path:
+        return _publication_tool_supports_base_sha(Path(support_path) / "tools" / "audit_publication.py")
+    return False
+
+
 def resolve_include_structured_findings(env, *, include_structured_findings=None):
     if include_structured_findings is not None:
         require(type(include_structured_findings) is bool, "invalid publication config")
@@ -844,6 +886,11 @@ def validate(text, expected_digest, *, now=None):
         "audit head changed",
     )
     require(positive(value["created_at"]), "invalid artifact timestamp")
+    if "base_sha" in value:
+        require(
+            isinstance(value["base_sha"], str) and SHA.fullmatch(value["base_sha"]),
+            "invalid publication schema",
+        )
     if now is not None:
         require(0 <= now - value["created_at"] <= MAX_AGE, "artifact stale or future dated")
     if "findings" in value:
@@ -1368,9 +1415,11 @@ def project_local(
     now,
     include_structured_findings=False,
     strip_worktree_prefix=True,
+    include_base_sha=False,
 ):
     """Project fields explicitly; never upload the local artifact or its prose."""
     require(type(include_structured_findings) is bool, "invalid publication config")
+    require(type(include_base_sha) is bool, "invalid publication config")
     require(
         isinstance(artifact, dict)
         and artifact.get("schema") == "code_mower.auditVerdictArtifact.v1",
@@ -1414,6 +1463,10 @@ def project_local(
         "source_run_attempt": artifact.get("source_run_attempt"),
         "source_job_id": artifact.get("source_job_id"),
     }
+    if include_base_sha:
+        raw_base_sha = artifact.get("base_sha")
+        if isinstance(raw_base_sha, str) and SHA.fullmatch(raw_base_sha):
+            value["base_sha"] = raw_base_sha
     if include_structured_findings:
         sanitized, total_valid, truncated = extract_sanitized_findings_with_metadata(
             artifact, strip_worktree_prefix=strip_worktree_prefix
@@ -1456,7 +1509,16 @@ def unavailable_notice(path, lane):
     )
 
 
-def stage(path, *, token, lane, env=None, io=None, include_structured_findings=None):
+def stage(
+    path,
+    *,
+    token,
+    lane,
+    env=None,
+    io=None,
+    include_structured_findings=None,
+    include_base_sha=None,
+):
     """Save metadata locally; a later trusted step seals it before dispatch."""
     env = os.environ if env is None else env
     artifact = read_local(path)
@@ -1488,12 +1550,14 @@ def stage(path, *, token, lane, env=None, io=None, include_structured_findings=N
     include_findings = resolve_include_structured_findings(
         env, include_structured_findings=include_structured_findings
     )
+    include_base = resolve_include_base_sha(env, include_base_sha=include_base_sha)
     value = project_local(
         artifact,
         repository,
         lane=lane,
         now=int(time.time()),
         include_structured_findings=include_findings,
+        include_base_sha=include_base,
     )
     current_pr(io, value)
     Path(path).write_text(json.dumps(artifact, indent=2, sort_keys=True) + "\n")
@@ -1501,9 +1565,34 @@ def stage(path, *, token, lane, env=None, io=None, include_structured_findings=N
     return {"body": "Local audit staged; awaiting trusted workflow publication.", "html_url": ""}
 
 
+def _dedupe_candidates(candidates):
+    unique = []
+    seen = set()
+    for item in candidates:
+        key = canonical(item)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return tuple(unique)
+
+
+def _meta_projection_candidates(artifact, repository, *, lane, now):
+    base = project_local(artifact, repository, lane=lane, now=now, include_structured_findings=False)
+    with_base = project_local(
+        artifact, repository, lane=lane, now=now, include_structured_findings=False, include_base_sha=True
+    )
+    return _dedupe_candidates((with_base, base))
+
+
 def _rich_projection_candidates(artifact, repository, *, lane, now):
+    primary_base = project_local(
+        artifact, repository, lane=lane, now=now, include_structured_findings=True, include_base_sha=True
+    )
     primary = project_local(
         artifact, repository, lane=lane, now=now, include_structured_findings=True
+    )
+    legacy_base = project_local(
+        artifact, repository, lane=lane, now=now, include_structured_findings=True, strip_worktree_prefix=False, include_base_sha=True
     )
     legacy = project_local(
         artifact,
@@ -1513,7 +1602,7 @@ def _rich_projection_candidates(artifact, repository, *, lane, now):
         include_structured_findings=True,
         strip_worktree_prefix=False,
     )
-    return (primary,) if legacy == primary else (primary, legacy)
+    return _dedupe_candidates((primary_base, primary, legacy_base, legacy))
 
 
 def submit(
@@ -1533,13 +1622,15 @@ def submit(
     repository = io.request("")
     now_ts = int(time.time())
     if include_structured_findings is False:
-        value = project_local(
-            artifact,
-            repository,
-            lane=lane,
-            now=now_ts,
-            include_structured_findings=False,
-        )
+        meta_candidates = _meta_projection_candidates(artifact, repository, lane=lane, now=now_ts)
+        if len(meta_candidates) == 1:
+            value = meta_candidates[0]
+        else:
+            _, _, matched = _load_verified_source_with_seal_retry(
+                io, meta_candidates, repository, sleep=sleep
+            )
+            require(matched is not None, "source reviewer seal missing or ambiguous")
+            value = matched
     elif include_structured_findings is True:
         require(
             _default_branch_include_structured_findings(io, repository),
@@ -1556,25 +1647,19 @@ def submit(
             value = matched
     elif include_structured_findings is None:
         default_enabled = _default_branch_include_structured_findings(io, repository)
-        meta_value = project_local(
-            artifact,
-            repository,
-            lane=lane,
-            now=now_ts,
-            include_structured_findings=False,
-        )
+        meta_candidates = _meta_projection_candidates(artifact, repository, lane=lane, now=now_ts)
         if default_enabled:
             rich_candidates = _rich_projection_candidates(
                 artifact, repository, lane=lane, now=now_ts
             )
             _, _, matched = _load_verified_source_with_seal_retry(
-                io, (*rich_candidates, meta_value), repository, sleep=sleep
+                io, (*rich_candidates, *meta_candidates), repository, sleep=sleep
             )
             require(matched is not None, "source reviewer seal missing or ambiguous")
             value = matched
         else:
             _, lane_jobs, matched = _load_verified_source_with_seal_retry(
-                io, (meta_value,), repository, sleep=sleep
+                io, meta_candidates, repository, sleep=sleep
             )
             if matched is not None:
                 value = matched

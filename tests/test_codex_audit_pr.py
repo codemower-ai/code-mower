@@ -1612,6 +1612,37 @@ class CodexAuditPrTests(unittest.TestCase):
             help_text = " ".join(help_buf.getvalue().split())
             self.assertNotIn("<local_repo>/.venv/", help_text)
             self.assertIn("outside the audited checkout", help_text)
+            # Symlink inside audited checkout pointing to an external directory must still be rejected via --venv-path.
+            checkout_symlink = repo_dir / "evil-venv"
+            checkout_symlink.symlink_to(cfg_venv)
+            captured_configs: list[cap.AuditConfig] = []
+
+            def _capture_audit_pr(config: cap.AuditConfig, repo: str, pr_number: int) -> object:
+                captured_configs.append(config)
+                return mock.Mock(
+                    verdict="PASS", head_sha_start="a" * 40, head_sha_end="a" * 40,
+                    codex_stderr="", comment_url="", posted_comment_id=None,
+                )
+
+            with (
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True),
+                mock.patch.object(cap, "_resolve_github_token", return_value="token"),
+                mock.patch.object(cap, "audit_pr", side_effect=_capture_audit_pr),
+                redirect_stderr(StringIO()),
+            ):
+                rc = cap.main([
+                    "--repo", "owner/repo", "--pr", "1", "--no-spend-capture",
+                    "--repo-paths", f"owner/repo:{repo_dir}",
+                    "--venv-path", str(checkout_symlink),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(captured_configs), 1)
+            self.assertEqual(captured_configs[0].venv_path, Path(os.path.abspath(str(checkout_symlink))))
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True), redirect_stderr(StringIO()) as sym_err:
+                env_sym = cap._build_subprocess_env(captured_configs[0].venv_path, untrusted_roots=(repo_dir,))
+            self.assertEqual(env_sym["PATH"], "/usr/bin:/bin")
+            self.assertNotIn("VIRTUAL_ENV", env_sym)
+            self.assertIn("outside the audited checkout", sym_err.getvalue())
 
 
 if __name__ == "__main__":
