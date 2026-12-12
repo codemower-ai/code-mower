@@ -96,25 +96,31 @@ the repository checkout so `site-packages` from the retained wheel is tested
 rather than a working tree or `src/`:
 
 ```bash
-git fetch origin "$RELEASE_SHA"
-WHEEL="$CANDIDATE_DIR/code_mower-1.9.0-py3-none-any.whl"
-shasum -a 256 "$WHEEL"
-REHEARSAL_TMP="$(mktemp -d)"
-mkdir -p "$REHEARSAL_TMP/home" "$REHEARSAL_TMP/src_tests" "$REHEARSAL_TMP/wheelhouse"
-git archive "$RELEASE_SHA" tests/test_self_update.py tests/test_runners.py \
-  | tar -x -C "$REHEARSAL_TMP/src_tests"
-python3.12 -m venv "$REHEARSAL_TMP/venv"
-env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
-  PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
-  PIP_INDEX_URL=https://pypi.org/simple/ \
-  "$REHEARSAL_TMP/venv/bin/python" -P -m pip download --only-binary :all: \
-  --dest "$REHEARSAL_TMP/wheelhouse" "$WHEEL" pytest
-rm -f "$REHEARSAL_TMP/wheelhouse"/code_mower-*.whl
-env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
-  PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 PIP_NO_INDEX=1 \
-  "$REHEARSAL_TMP/venv/bin/python" -P -m pip install --no-index \
-  --find-links "$REHEARSAL_TMP/wheelhouse" "$WHEEL" pytest
 (
+  set -euo pipefail
+  git fetch origin "$RELEASE_SHA"
+  python scripts/release_candidate.py verify --dist "$CANDIDATE_DIR" \
+    --source-sha "$RELEASE_SHA" --require-candidate
+  WHEEL="$CANDIDATE_DIR/code_mower-1.9.0-py3-none-any.whl"
+  python3.12 -c \
+    'import hashlib, json, pathlib, sys; dist, wheel = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); manifest = json.loads((dist / "candidate.json").read_text(encoding="utf-8")); expected = manifest["artifacts"][wheel.name]; actual = hashlib.sha256(wheel.read_bytes()).hexdigest(); assert actual == expected, (actual, expected); print(actual)' \
+    "$CANDIDATE_DIR" "$WHEEL"
+  REHEARSAL_TMP="$(mktemp -d)"
+  trap 'rm -rf "$REHEARSAL_TMP"' EXIT
+  mkdir -p "$REHEARSAL_TMP/home" "$REHEARSAL_TMP/src_tests" "$REHEARSAL_TMP/wheelhouse"
+  git archive "$RELEASE_SHA" tests/test_self_update.py tests/test_runners.py \
+    | tar -x -C "$REHEARSAL_TMP/src_tests"
+  python3.12 -m venv "$REHEARSAL_TMP/venv"
+  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
+    PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=https://pypi.org/simple/ \
+    "$REHEARSAL_TMP/venv/bin/python" -P -m pip download --only-binary :all: \
+    --dest "$REHEARSAL_TMP/wheelhouse" "$WHEEL" pytest
+  rm -f "$REHEARSAL_TMP/wheelhouse"/code_mower-*.whl
+  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
+    PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 PIP_NO_INDEX=1 \
+    "$REHEARSAL_TMP/venv/bin/python" -P -m pip install --no-index \
+    --find-links "$REHEARSAL_TMP/wheelhouse" "$WHEEL" pytest
   cd "$REHEARSAL_TMP"
   test "$(env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/code-mower" --version)" = "code-mower 1.9.0"
   env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/code-mower" self-update --help >/dev/null
@@ -126,7 +132,6 @@ env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
     "$REHEARSAL_TMP/src_tests/tests/test_self_update.py" \
     "$REHEARSAL_TMP/src_tests/tests/test_runners.py"
 )
-rm -rf "$REHEARSAL_TMP"
 ```
 
 ## 4. Run one bounded private Slack telemetry canary
@@ -206,35 +211,44 @@ Download `code-mower==1.9.0` from canonical PyPI without cache or extra
 indexes. Verify artifact digests, `code-mower --version`, installed metadata,
 safe init, runner doctor, Board status, Graphify, and basic Slack. Then run the
 post-publication `self-update` and disposable runner-venv `runners upgrade`
-verification pinned strictly to `1.9.0` against canonical PyPI (without
-mutating any active production runner):
+verification pinned strictly to `1.9.0` against canonical PyPI on a clean VM,
+container, or macOS workstation with no pre-existing system-wide
+`/etc/systemd/system` runner units (on Linux hosts with pre-existing system
+units, `runners status` still scans `/etc/systemd/system` even under a fresh
+`HOME`), without mutating any active production runner:
 
 ```bash
-REINSTALL_BIN="$(command -v code-mower)"
-test "$("$REINSTALL_BIN" --version)" = "code-mower 1.9.0"
-TMP_RUNNER_DIR="$(mktemp -d)"
-TMP_RUNNER_HOME="$TMP_RUNNER_DIR/home"
-TMP_RUNNER_VENV="$TMP_RUNNER_DIR/audit-runner-venv"
-mkdir -p "$TMP_RUNNER_HOME"
-python3.12 -m venv "$TMP_RUNNER_VENV"
-env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
-  PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
-  PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
-  PIP_INDEX_URL=https://pypi.org/simple/ \
-  "$REINSTALL_BIN" runners upgrade --venv-path "$TMP_RUNNER_VENV" --target 1.9.0 --json
-env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
-  PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
-  "$TMP_RUNNER_VENV/bin/code-mower" runners status --venv-path "$TMP_RUNNER_VENV" --json \
-  | "$TMP_RUNNER_VENV/bin/python" -P -c \
-    'import json, os, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["healthy"] is True and data["venv_exists"] is True and data["venv_version"] == "1.9.0" and data["version_drift"] is False and data["issues"] == [] and os.path.realpath(data["venv_path"]) == os.path.realpath(sys.argv[1]), data' \
-    "$TMP_RUNNER_VENV"
-env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
-  PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
-  "$TMP_RUNNER_VENV/bin/code-mower" self-update --version 1.9.0 --check --skip-runner-venv --json \
-  | "$TMP_RUNNER_VENV/bin/python" -P -c \
-    'import json, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["current_version"] == "1.9.0" and data["target_version"] == "1.9.0" and data["status"] == "up_to_date", data'
-test "$("$TMP_RUNNER_VENV/bin/python" -P -m code_mower.cli --version)" = "code-mower 1.9.0"
-rm -rf "$TMP_RUNNER_DIR"
+(
+  set -euo pipefail
+  REINSTALL_BIN="$(command -v code-mower)"
+  test "$("$REINSTALL_BIN" --version)" = "code-mower 1.9.0"
+  TMP_RUNNER_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_RUNNER_DIR"' EXIT
+  TMP_RUNNER_HOME="$TMP_RUNNER_DIR/home"
+  TMP_RUNNER_VENV="$TMP_RUNNER_DIR/audit-runner-venv"
+  mkdir -p "$TMP_RUNNER_HOME"
+  python3.12 -m venv "$TMP_RUNNER_VENV"
+  env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
+    PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
+    PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=https://pypi.org/simple/ \
+    "$REINSTALL_BIN" runners upgrade --venv-path "$TMP_RUNNER_VENV" --target 1.9.0 --json \
+    | "$TMP_RUNNER_VENV/bin/python" -P -c \
+      'import json, os, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["status"] == "updated" and data["after_version"] == "1.9.0" and os.path.realpath(data["venv_path"]) == os.path.realpath(sys.argv[1]), data' \
+      "$TMP_RUNNER_VENV"
+  env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
+    PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
+    "$TMP_RUNNER_VENV/bin/code-mower" runners status --venv-path "$TMP_RUNNER_VENV" --json \
+    | "$TMP_RUNNER_VENV/bin/python" -P -c \
+      'import json, os, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["healthy"] is True and data["venv_exists"] is True and data["venv_version"] == "1.9.0" and data["version_drift"] is False and data["issues"] == [] and data.get("runners") == [] and os.path.realpath(data["venv_path"]) == os.path.realpath(sys.argv[1]), data' \
+      "$TMP_RUNNER_VENV"
+  env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
+    PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
+    "$TMP_RUNNER_VENV/bin/code-mower" self-update --version 1.9.0 --check --skip-runner-venv --json \
+    | "$TMP_RUNNER_VENV/bin/python" -P -c \
+      'import json, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["current_version"] == "1.9.0" and data["target_version"] == "1.9.0" and data["status"] == "up_to_date" and data["update_available"] is False, data'
+  test "$("$TMP_RUNNER_VENV/bin/python" -P -m code_mower.cli --version)" = "code-mower 1.9.0"
+)
 ```
 
 Record the release SHA, candidate, soak decision, adoption passes, publication
