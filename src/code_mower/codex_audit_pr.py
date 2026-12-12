@@ -1553,7 +1553,7 @@ def run_codex_review(
             code_mower_policy_profiles.coerce_optional_policy_profile(config.policy_profile),
         )
         has_context = bool(trusted_context.strip() or config.private_evidence or delta_context_text.strip())
-        if has_context or "P2" not in effective_blockers:
+        if has_context:
             wrapper_context = _build_codex_wrapper_review_context(
                 worktree_path,
                 config,
@@ -1561,16 +1561,10 @@ def run_codex_review(
             if wrapper_context.was_truncated:
                 if config.private_evidence:
                     raise ContextError("private evidence cannot be omitted from the review")
-                if has_context:
-                    context_omission_notice = _codex_context_omission_notice(
-                        diff_bytes=wrapper_context.full_diff_bytes,
-                        hard_limit_bytes=wrapper_context.hard_limit_bytes,
-                    )
-                if "P2" not in effective_blockers:
-                    blocking_slash, advisory_slash, policy_text = code_mower_config.blocker_severity_terms(effective_blockers)
-                    command = _codex_exec_command(config, "--sandbox", "read-only", "--output-last-message", str(review_path), "-", skip_git_repo_check=False)
-                    cwd, env = worktree_path, _build_subprocess_env(config.venv_path, temp_dir=scratch_tmp)
-                    prompt = f"You are Codex Audit, an automated Code Mower code-review lane. Review the PR changes against `{config.base_ref}` by inspecting `git diff {config.base_ref}...HEAD` and files in this read-only checkout; do not execute code.\nVerdict policy: {policy_text}. Focus on concrete {blocking_slash} regressions, security issues, data loss, broken contracts, and missing validation. {advisory_slash} findings are advisory (non-blocking) and should still be listed in the review.\nReport each finding as `- [P0|P1|P2|P3] Short title -- path/to/file:<line>` (every {blocking_slash} finding must cite an integer line >= 1). If there are no {blocking_slash} findings, state that no merge-blocking regressions were found.\n"
+                context_omission_notice = _codex_context_omission_notice(
+                    diff_bytes=wrapper_context.full_diff_bytes,
+                    hard_limit_bytes=wrapper_context.hard_limit_bytes,
+                )
             else:
                 command = _codex_exec_command(
                     config,
@@ -1579,9 +1573,9 @@ def run_codex_review(
                     "--output-last-message",
                     str(review_path),
                     "-",
-                    skip_git_repo_check=has_context,
+                    skip_git_repo_check=True,
                 )
-                cwd = tmp_dir if has_context else worktree_path
+                cwd = tmp_dir
                 prompt = _codex_wrapper_review_prompt(
                     base_ref=config.base_ref,
                     trusted_context=trusted_context,
@@ -1590,7 +1584,12 @@ def run_codex_review(
                     private_evidence_text=config.private_evidence,
                     blocker_severities=effective_blockers,
                 )
-                env = _build_subprocess_env(None if has_context else config.venv_path, temp_dir=scratch_tmp)
+                env = _build_subprocess_env(None, temp_dir=scratch_tmp)
+        if not prompt and "P2" not in effective_blockers:
+            blocking_slash, advisory_slash, policy_text = code_mower_config.blocker_severity_terms(effective_blockers)
+            command = _codex_exec_command(config, "--sandbox", "read-only", "--output-last-message", str(review_path), "-", skip_git_repo_check=False)
+            cwd, env = worktree_path, _build_subprocess_env(config.venv_path, temp_dir=scratch_tmp)
+            prompt = f"You are Codex Audit, an automated Code Mower code-review lane. Review the PR changes against `{config.base_ref}` by inspecting `git diff {config.base_ref}...HEAD` and files in this read-only checkout; do not execute code.\nVerdict policy: {policy_text}. Focus on concrete {blocking_slash} regressions, security issues, data loss, broken contracts, and missing validation. {advisory_slash} findings are advisory (non-blocking) and should still be listed in the review.\nReport each finding as `- [P0|P1|P2|P3] Short title -- path/to/file:<line>` (every {blocking_slash} finding must cite an integer line >= 1). If there are no {blocking_slash} findings, state that no merge-blocking regressions were found.\n"
         if not prompt:
             command = _codex_exec_command(
                 config,

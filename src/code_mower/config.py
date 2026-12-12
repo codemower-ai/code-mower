@@ -199,9 +199,9 @@ def load_trusted_blocker_severities(local_repo: Path, trusted_ref: str, run_git:
 
 def resolve_live_blocker_policy(policy_profile: str | None, path_profile_rules: Mapping[str, str] | None, blocker_severities: frozenset[str] | None, changed_paths: Any) -> tuple[Any, frozenset[str], frozenset[str] | None]:
     policy_res = policy_profiles.resolve_live_audit_profile(policy_profile, path_profile_rules, changed_paths)
+    if policy_res is None and blocker_severities is not None and (crit := policy_profiles.resolve_live_audit_profile("solo", None, changed_paths)) is not None and crit.profile.name == "regulated":
+        policy_res = crit
     _, effective = resolve_effective_blocker_severities(blocker_severities, policy_res.profile if policy_res is not None else None)
-    if policy_res is None and blocker_severities is not None and "P2" not in blocker_severities and (crit := policy_profiles.resolve_live_audit_profile("solo", None, changed_paths)) is not None and crit.profile.name == "regulated":
-        policy_res, effective = crit, effective | frozenset(crit.profile.blocking_severities)
     return policy_res, effective, (effective if blocker_severities is not None else None)
 
 

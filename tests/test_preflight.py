@@ -848,7 +848,8 @@ class PreflightTests(unittest.TestCase):
             for prof_arg in (None, "solo", "team"):
                 rep = run(policy_profile=prof_arg)
                 self.assertEqual((rep["fail_on"], rep["verdict"], rep["policy_profile"], rep["policy_compliance"]["profile"]), ("P2", "blocked", "regulated", "regulated"))
-            _commit("code-mower.yml", "audit:\n  policy_profile: team\n", "repo team"); self.assertEqual(run()["policy_compliance"]["profile"], "regulated")  # noqa: E702
+            for cfg_txt in ("audit:\n  policy_profile: team\n", "audit:\n  blocker_severities: [P0, P1, P2]\n"):
+                _commit("code-mower.yml", cfg_txt, "repo cfg"); self.assertEqual(run()["policy_compliance"]["profile"], "regulated")  # noqa: E702
             _git(repo, "checkout", "main"); _git(repo, "checkout", "-b", "feat/override-invalid-prof")  # noqa: E702
             _commit("code-mower.yml", "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, P1]\n", "invalid repo profile")
             rep_ov = run(policy_profile="solo"); self.assertEqual((rep_ov["policy_profile"], rep_ov["fail_on"], rep_ov["verdict"]), ("solo", "P1", "pass"))  # noqa: E702
