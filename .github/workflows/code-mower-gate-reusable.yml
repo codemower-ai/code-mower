@@ -289,10 +289,58 @@ jobs:
               _, lineage = lib.lineage_decision(target, exclusion, lib.lineage_core.Authorities(authorities), lib.lineage_core.History.from_pages([comments]), author=obs_author, labels=obs_labels, commit_messages=commit_msgs)
           except Exception as exc: publish(head_sha, "failure", f"Code Mower gate evaluation error: {exc}")
 
+          def _fetch_graphql_timeline_events():
+              if "/" not in repo: return None
+              owner, name = repo.split("/", 1)
+              q = (
+                  "query($owner: String!, $name: String!, $number: Int!) { "
+                  "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
+                  "labeled: timelineItems(last: 100, itemTypes: [LABELED_EVENT]) { "
+                  "nodes { __typename ... on LabeledEvent { createdAt actor { __typename login } label { name } } } } "
+                  "rewrites: timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]) { "
+                  "nodes { __typename ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } ... on HeadRefRestoredEvent { createdAt } } } "
+                  "commits: timelineItems(last: 100, itemTypes: [PULL_REQUEST_COMMIT]) { "
+                  "nodes { __typename ... on PullRequestCommit { commit { oid committedDate pushedDate } } } } } } }"
+              )
+              res = subprocess.run(["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr_num}", "-f", f"query={q}"], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+              if res.returncode != 0: return None
+              try: pl = json.loads(res.stdout or "{}")
+              except json.JSONDecodeError: return None
+              if not isinstance(pl, dict) or pl.get("errors"): return None
+              pr_node = (((pl.get("data") or {}).get("repository") or {}).get("pullRequest"))
+              if not isinstance(pr_node, dict): return None
+              labeled, rewrites, commits = (pr_node.get("labeled") or {}).get("nodes"), (pr_node.get("rewrites") or {}).get("nodes"), (pr_node.get("commits") or {}).get("nodes")
+              if not (isinstance(labeled, list) and isinstance(rewrites, list) and isinstance(commits, list)): return None
+              evs = []
+              for n in labeled:
+                  if not isinstance(n, dict) or n.get("__typename") != "LabeledEvent": continue
+                  act = n.get("actor") if isinstance(n.get("actor"), dict) else {}
+                  login = str(act.get("login") or "")
+                  if login and act.get("__typename") == "Bot" and not login.endswith("[bot]"): login += "[bot]"
+                  lbl, cr = (n.get("label") if isinstance(n.get("label"), dict) else {}), str(n.get("createdAt") or "")
+                  evs.append((cr, 0, {"event": "labeled", "created_at": cr, "label": {"name": str(lbl.get("name") or "")}, "actor": {"login": login}}))
+              for n in rewrites:
+                  if not isinstance(n, dict): continue
+                  tn, cr = n.get("__typename"), str(n.get("createdAt") or "")
+                  if tn == "HeadRefForcePushedEvent":
+                      oid = str(((n.get("afterCommit") if isinstance(n.get("afterCommit"), dict) else {}).get("oid")) or "")
+                      evs.append((cr, 1, {"event": "head_ref_force_pushed", "created_at": cr, "after_commit": {"sha": oid}, "commit_id": oid}))
+                  elif tn == "HeadRefRestoredEvent":
+                      evs.append((cr, 1, {"event": "head_ref_restored", "created_at": cr, "commit_id": ""}))
+              for n in commits:
+                  if not isinstance(n, dict) or n.get("__typename") != "PullRequestCommit": continue
+                  cm = n.get("commit") if isinstance(n.get("commit"), dict) else {}
+                  cr = str(cm.get("pushedDate") or cm.get("committedDate") or "")
+                  evs.append((cr, 1, {"event": "committed", "sha": str(cm.get("oid") or ""), "created_at": cr}))
+              evs.sort(key=lambda item: (item[0], item[1]))
+              return [item[2] for item in evs]
+
           try:
-              raw_events = gh_json(f"repos/{repo}/issues/{pr_num}/timeline?per_page=100", paginate=True)
-              if not isinstance(raw_events, list): raise ValueError("malformed PR timeline response")
-              events = lib.flatten_paginated_items(raw_events)
+              events = _fetch_graphql_timeline_events()
+              if events is None:
+                  raw_events = gh_json(f"repos/{repo}/issues/{pr_num}/timeline?per_page=100", paginate=True)
+                  if not isinstance(raw_events, list): raise ValueError("malformed PR timeline response")
+                  events = lib.flatten_paginated_items(raw_events)
           except Exception as exc: publish(head_sha, "failure", f"Code Mower gate timeline error: {exc}", code=1)
           tokens = (lib.GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")),)
           cache = lib.GitHubActionsAttestationCache(repo=repo, tokens=tokens)

@@ -1605,7 +1605,29 @@ def run_codex_review(
             cwd = worktree_path
             env = _build_subprocess_env(config.venv_path, temp_dir=scratch_tmp)
             cfg_n = int(env["GIT_CONFIG_COUNT"]) if str(env.get("GIT_CONFIG_COUNT") or "").isdigit() else 0
-            env.update({"GIT_CONFIG_COUNT": str(cfg_n + 1), f"GIT_CONFIG_KEY_{cfg_n}": "diff.ignoreSubmodules", f"GIT_CONFIG_VALUE_{cfg_n}": "none"})
+            git_overrides = [("diff.ignoreSubmodules", "none")]
+            cfg_cmds: list[list[str]] = []
+            gitmodules = worktree_path / ".gitmodules"
+            if gitmodules.is_file() and not gitmodules.is_symlink():
+                cfg_cmds.append(["git", "config", "--no-includes", "--file", str(gitmodules), "--name-only", "--get-regexp", r"^submodule\..*\.ignore$"])
+            if (worktree_path / ".git").exists():
+                cfg_cmds.append(["git", "-C", str(worktree_path), "config", "--local", "--no-includes", "--name-only", "--get-regexp", r"^submodule\..*\.ignore$"])
+            seen_keys: set[str] = set()
+            for cfg_cmd in cfg_cmds:
+                try:
+                    probe = subprocess.run(cfg_cmd, check=False, capture_output=True, text=True, timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                if probe.returncode == 0:
+                    for raw_key in probe.stdout.splitlines():
+                        key = raw_key.strip()
+                        if key.startswith("submodule.") and key.endswith(".ignore") and key not in seen_keys and not any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+                            seen_keys.add(key)
+                            git_overrides.append((key, "none"))
+            for offset, (key, val) in enumerate(git_overrides):
+                env[f"GIT_CONFIG_KEY_{cfg_n + offset}"] = key
+                env[f"GIT_CONFIG_VALUE_{cfg_n + offset}"] = val
+            env["GIT_CONFIG_COUNT"] = str(cfg_n + len(git_overrides))
         run_kwargs: Dict[str, Any] = {
             "progress": config.progress or AuditProgress("codex-audit"),
             "phase": "codex-review",

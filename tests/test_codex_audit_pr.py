@@ -1511,6 +1511,21 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertEqual(cap._build_review_context_diagnostics(Path("."), base_ref="a" * 40, head_sha="b" * 40).policy_changed_files, ("auth/sub",))
             cap._build_codex_wrapper_review_context(wt_path, cfg)
         self.assertTrue(all("--ignore-submodules=none" in c.call_args.args[1] for c in (gb, gc, gt, gl)))
+        with tempfile.TemporaryDirectory() as tmp:
+            gm_wt = Path(tmp) / "repo"
+            gm_wt.mkdir()
+            (gm_wt / ".gitmodules").write_text('[submodule "vendor/lib"]\n\tpath = vendor/lib\n\turl = https://example.com/lib.git\n\tignore = all\n', encoding="utf-8")
+            gm_seen: list[dict[str, str]] = []
+            def _fake_gm_run(cmd, **kw):
+                gm_seen.append(dict(kw.get("env") or {}))
+                Path(cmd[cmd.index("--output-last-message") + 1]).write_text("ok", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+            with mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake_gm_run):
+                cap.run_codex_review(cap.AuditConfig(github_token="tok", repo_paths={"o/r": gm_wt}, base_ref="origin/main"), gm_wt, "")
+            self.assertEqual(len(gm_seen), 1)
+            pairs = {(gm_seen[0].get(f"GIT_CONFIG_KEY_{i}"), gm_seen[0].get(f"GIT_CONFIG_VALUE_{i}")) for i in range(int(gm_seen[0].get("GIT_CONFIG_COUNT") or 0))}
+            self.assertIn(("diff.ignoreSubmodules", "none"), pairs)
+            self.assertIn(("submodule.vendor/lib.ignore", "none"), pairs)
 
 
 if __name__ == "__main__":

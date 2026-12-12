@@ -447,31 +447,42 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
     except LaneStatusUnavailable:
         return None, set()
     items = payload.get("workflows") if isinstance(payload, Mapping) else payload
-    by_path = {_text(w.get("path")): str(w.get("state") or "active").lower() for w in items if isinstance(w, Mapping)} if isinstance(items, list) else {}
-    maybe_truncated, found_unusable, disabled = isinstance(items, list) and len(items) >= 50, False, set()
+    if not isinstance(items, list):
+        return None, set()
+    by_path = {_text(w.get("path")): str(w.get("state") or "active").lower() for w in items if isinstance(w, Mapping)}
+    maybe_truncated, lookup_failed, blocked = len(items) >= 50, False, set()
     for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
         state = by_path.get(rel)
         if state is None and maybe_truncated:
             try:
                 meta = gh_json_runner(["api", f"repos/{repo}/actions/workflows/{Path(rel).name}"])
-                state = str(meta.get("state") or "active").lower() if isinstance(meta, Mapping) and _text(meta.get("path")) == rel else None
+                if not isinstance(meta, Mapping):
+                    lookup_failed = True
+                    continue
+                state = str(meta.get("state") or "active").lower() if _text(meta.get("path")) == rel else None
             except LaneStatusUnavailable:
-                state = None
+                lookup_failed = True
+                continue
         if state is None:
             continue
         if state != "active":
-            disabled.add(Path(rel).name)
+            blocked.add(Path(rel).name)
         try:
             blob = gh_json_runner(["api", f"repos/{repo}/contents/{rel}"])
             raw = blob.get("content") if isinstance(blob, Mapping) else None
-            text = (base64.b64decode(raw).decode("utf-8") if blob.get("encoding") == "base64" else raw) if isinstance(raw, str) else ""
+            if not isinstance(blob, Mapping) or not isinstance(raw, str):
+                lookup_failed = True
+                continue
+            text = base64.b64decode(raw).decode("utf-8") if blob.get("encoding") == "base64" else raw
         except (LaneStatusUnavailable, ValueError, UnicodeDecodeError):
+            lookup_failed = True
             continue
         recognized, dispatchable = _gate_workflow_info(text, allow_standard=allow_std) if text else (False, False)
         if recognized and dispatchable and state == "active":
-            return Path(rel).name, disabled
-        found_unusable = found_unusable or recognized
-    return ("" if found_unusable else None), disabled
+            return Path(rel).name, blocked
+        if recognized:
+            blocked.add(Path(rel).name)
+    return (None if lookup_failed else ""), blocked
 def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None, workflow_name: str | None = None) -> str:
     if not repo or not number or not head_sha or workflow_name == "":
         return ""
