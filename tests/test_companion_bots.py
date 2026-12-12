@@ -159,10 +159,8 @@ class CompanionBotsContractTests(unittest.TestCase):
                 self.assertIn(required, combined, f"{vendor} docs missing {required!r}")
             fix_loop = guide.split("## 4. Auto-Fix Loop on Blocked Audits", maxsplit=1)[1]
             fix_loop_norm = " ".join(fix_loop.lower().split())
-            self.assertNotIn("or its exact two-part check", fix_loop_norm)
-            self.assertNotIn("code_mower_audit_findings", combined.lower())
-            self.assertNotIn("complete: true", combined.lower())
-            self.assertNotIn('is_shallow="$(git rev-parse --is-shallow-repository)" &&', combined)
+            for banned in ("or its exact two-part check", "code_mower_audit_findings", "complete: true", "origin head:refs/heads/", 'is_shallow="$(git rev-parse --is-shallow-repository)" &&'):
+                self.assertNotIn(banned, combined.lower())
             for phrase in (
                 "skip the stale wakeup", "remote pr head", "manual substitute", "confirm the pr is still open (`state == open`)",
                 "limit automated fix rounds strictly to prs targeting the repository's default branch (`base.ref == default_branch`",
@@ -186,8 +184,8 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "immediately before `git push`, re-confirm the **remote** pr state and **local** fix commit separately",
                 "the pr is still open (`state == open`), still targets the default branch (`base.ref == default_branch`, catching retargeted prs)",
                 f"the **remote** pr head still equals `<pr_head_sha>`, `{builder_label}` and `<lane>-audit-blocked` are still present",
-                "**local** `head` is the preflighted fix commit and a fast-forward descendant of `<pr_head_sha>`",
-                "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin head:refs/heads/<pr_branch>",
+                "**local** `<preflighted_sha>` is the exact commit verified by `preflight` and a fast-forward descendant of `<pr_head_sha>`",
+                "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin <preflighted_sha>:refs/heads/<pr_branch>",
                 "clear stale `<lane>-audit-blocked` labels before re-applying `needs-claude-audit` and `needs-codex-audit`",
                 "automatic rearm via `pull_request.synchronize` requires pushing with an event-generating github app token or pat (actions' default `github_token` suppresses downstream workflow events)",
             ):
