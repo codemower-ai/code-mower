@@ -1555,7 +1555,8 @@ def run_codex_review(
             config.blocker_severities,
             code_mower_policy_profiles.coerce_optional_policy_profile(config.policy_profile),
         )
-        if trusted_context.strip() or config.private_evidence or delta_context_text.strip() or "P2" not in effective_blockers:
+        has_context = bool(trusted_context.strip() or config.private_evidence or delta_context_text.strip())
+        if has_context or "P2" not in effective_blockers:
             wrapper_context = _build_codex_wrapper_review_context(
                 worktree_path,
                 config,
@@ -1575,9 +1576,9 @@ def run_codex_review(
                     "--output-last-message",
                     str(review_path),
                     "-",
-                    skip_git_repo_check=True,
+                    skip_git_repo_check=has_context,
                 )
-                cwd = tmp_dir
+                cwd = tmp_dir if has_context else worktree_path
                 prompt = _codex_wrapper_review_prompt(
                     base_ref=config.base_ref,
                     trusted_context=trusted_context,
@@ -1586,7 +1587,7 @@ def run_codex_review(
                     private_evidence_text=config.private_evidence,
                     blocker_severities=effective_blockers,
                 )
-                env = _build_subprocess_env(None, temp_dir=scratch_tmp)
+                env = _build_subprocess_env(None if has_context else config.venv_path, temp_dir=scratch_tmp)
         if not prompt:
             command = _codex_exec_command(
                 config,

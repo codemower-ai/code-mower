@@ -849,13 +849,11 @@ def run_preflight(
     diff = collect_local_diff(root, base_ref)
     if fail_on_explicit is not None:
         fail_on_upper = fail_on_explicit
-    elif repo_blockers is not None:
-        if explicit_profile is None and repo_profile is None:
-            names_proc = _run_git(root, ("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", f"{diff.base_sha}...{diff.head_sha}"), max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES)
-            changed = tuple(p for p in names_proc.stdout.split("\x00") if p) if names_proc.returncode == 0 else None
-            _, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(None, None, repo_blockers, changed)
-        else:
-            _, eff_blockers = code_mower_config.resolve_effective_blocker_severities(repo_blockers, resolved_profile)
+    elif repo_blockers is not None or resolved_profile.default_fail_on == "P1":
+        names_proc = _run_git(root, ("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", f"{diff.base_sha}...{diff.head_sha}"), max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES)
+        changed = tuple(p for p in names_proc.stdout.split("\x00") if p) if names_proc.returncode == 0 else None
+        active_prof = resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None
+        _, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, repo_blockers, changed)
         fail_on_upper = "P2" if "P2" in eff_blockers else "P1"
     else:
         fail_on_upper = resolved_profile.default_fail_on

@@ -1501,16 +1501,18 @@ class CodexAuditPrTests(unittest.TestCase):
         with mock.patch.object(cap, "_run_git_text", side_effect=["code-mower.yml\n", "audit:\n  blocker_severities:\n    - P0\n    - P1\n"]) as git_run:
             self.assertEqual(cap.code_mower_config.load_trusted_blocker_severities(Path("."), "deadbeef" * 5, cap._run_git_text), frozenset({"P0", "P1"}))
         self.assertEqual(git_run.call_args_list, [mock.call(Path("."), ["ls-tree", "--name-only", "deadbeef" * 5, "--", "code-mower.yml"]), mock.call(Path("."), ["show", f"{'deadbeef' * 5}:code-mower.yml"])])
-        seen_inputs: list[str] = []
+        seen_runs: list[tuple[list[str], str, str]] = []
         wrapper_ctx = cap._CodexWrapperReviewContext("a.py | 1 +\n", "+x = 2\n", False, 7, 7, 1000)
-        cfg = cap.AuditConfig(github_token="tok", repo_paths={"o/r": Path(".")}, base_ref="origin/main", blocker_severities=frozenset({"P0", "P1"}))
+        wt_path = Path("worktree-checkout")
+        cfg = cap.AuditConfig(github_token="tok", repo_paths={"o/r": wt_path}, base_ref="origin/main", blocker_severities=frozenset({"P0", "P1"}))
         def _fake_run(cmd, **kw):
-            seen_inputs.append(str(kw.get("input") or ""))
+            seen_runs.append((list(cmd), str(kw.get("cwd") or ""), str(kw.get("input") or "")))
             Path(cmd[cmd.index("--output-last-message") + 1]).write_text("ok", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, "ok", "")
         with mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "_build_codex_wrapper_review_context", return_value=wrapper_ctx), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake_run):
-            cap.run_codex_review(cfg, Path("."), "")
-        self.assertTrue(len(seen_inputs) == 1 and "Verdict policy: any P0/P1 -> BLOCKED" in seen_inputs[0])
+            cap.run_codex_review(cfg, wt_path, "")
+        self.assertEqual(len(seen_runs), 1)
+        self.assertTrue("--skip-git-repo-check" not in seen_runs[0][0] and seen_runs[0][1] == str(wt_path) and "Verdict policy: any P0/P1 -> BLOCKED" in seen_runs[0][2])
 
 
 if __name__ == "__main__":

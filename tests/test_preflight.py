@@ -839,6 +839,8 @@ class PreflightTests(unittest.TestCase):
             _git(repo, "commit", "-m", "touch auth")
             rep_crit = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})
             self.assertEqual((rep_crit["fail_on"], rep_crit["verdict"]), ("P2", "blocked"))
+            rep_solo_crit = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", policy_profile="solo", runner=p2_runner, env={})
+            self.assertEqual((rep_solo_crit["fail_on"], rep_solo_crit["verdict"]), ("P2", "blocked"))
 
 
 if __name__ == "__main__":
