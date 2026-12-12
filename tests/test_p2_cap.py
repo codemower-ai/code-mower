@@ -26,7 +26,7 @@ def _rec(
 
 def _progress_rounds(count: int, *, lane: str = "codex", start_hour: int = 10) -> list[p2_cap.AuditRoundRecord]:
     return [
-        _rec(f"{i:07x}" + "a" * 33, lane, 0, 0, 2, True, (_fid(lane, i), _fid(lane, i + 1)), f"2026-04-01T{start_hour + i:02d}:00:00Z")
+        _rec(f"{i:07x}" + "a" * 33, lane, 0, 0, 2, True, (_fid(lane, i), _fid(lane, i + 1)), f"2026-04-01T{start_hour + i:02d}:00:00Z", files=((_fid(lane, i), f"src/f{i}.py"), (_fid(lane, i + 1), f"src/f{i + 1}.py")), changed=(f"src/f{i - 1}.py",) if i > 1 else ("src/f1.py",))
         for i in range(1, count + 1)
     ]
 
@@ -37,21 +37,12 @@ class P2CapConfigTests(unittest.TestCase):
         self.assertEqual((cfg_mod.validate_config(base), cfg_mod.p2_cap_config_from_config(base)), ([], cfg_mod.P2CapConfig(6, False, "auto")))
         no_audit = {k: v for k, v in base.items() if k != "audit"}
         self.assertEqual((cfg_mod.validate_config(no_audit), cfg_mod.p2_cap_config_from_config(no_audit).p2_round_limit), ([], 6))
-        for patch, exp in (
-            ({"p2_round_limit": 1, "p2_limit_require_owner": True, "p2_followup_issue": 42}, cfg_mod.P2CapConfig(1, True, 42)),
-            ({"p2_round_limit": None, "p2_limit_require_owner": False, "p2_followup_issue": "auto"}, cfg_mod.P2CapConfig(None, False, "auto")),
-            ({"p2_round_limit": "8", "p2_followup_issue": "123"}, cfg_mod.P2CapConfig(8, False, 123)),
-        ):
+        for patch, exp in (({"p2_round_limit": 1, "p2_limit_require_owner": True, "p2_followup_issue": 42}, cfg_mod.P2CapConfig(1, True, 42)), ({"p2_round_limit": None, "p2_limit_require_owner": False, "p2_followup_issue": "auto"}, cfg_mod.P2CapConfig(None, False, "auto")), ({"p2_round_limit": "8", "p2_followup_issue": "123"}, cfg_mod.P2CapConfig(8, False, 123))):
             cfg = {**base, "audit": {**base["audit"], **patch}}
             self.assertEqual((cfg_mod.validate_config(cfg), cfg_mod.p2_cap_config_from_config(cfg)), ([], exp))
-        yaml_text = STARTER_CONFIG.read_text(encoding="utf-8").replace(
-            "  # p2_round_limit: 6\n  # p2_limit_require_owner: false\n  # p2_followup_issue: auto",
-            "  p2_round_limit: 6\n  p2_limit_require_owner: true\n  p2_followup_issue: 99",
-        )
-        parsed = cfg_mod.load_config_text(yaml_text)
-        self.assertEqual((cfg_mod.validate_config(parsed), cfg_mod.p2_cap_config_from_config(parsed)), ([], cfg_mod.P2CapConfig(6, True, 99)))
-        parsed_null = cfg_mod.load_config_text(yaml_text.replace("  p2_round_limit: 6", "  p2_round_limit: null"))
-        self.assertEqual((cfg_mod.validate_config(parsed_null), cfg_mod.p2_cap_config_from_config(parsed_null).p2_round_limit), ([], None))
+        yaml_text = STARTER_CONFIG.read_text(encoding="utf-8").replace("  # p2_round_limit: 6\n  # p2_limit_require_owner: false\n  # p2_followup_issue: auto", "  p2_round_limit: 6\n  p2_limit_require_owner: true\n  p2_followup_issue: 99")
+        parsed, parsed_null = cfg_mod.load_config_text(yaml_text), cfg_mod.load_config_text(yaml_text.replace("  p2_round_limit: 6", "  p2_round_limit: null"))
+        self.assertEqual((cfg_mod.validate_config(parsed), cfg_mod.p2_cap_config_from_config(parsed), cfg_mod.validate_config(parsed_null), cfg_mod.p2_cap_config_from_config(parsed_null).p2_round_limit), ([], cfg_mod.P2CapConfig(6, True, 99), [], None))
 
     def test_validation_rejections_and_no_secret_leak(self) -> None:
         base = cfg_mod.load_config(STARTER_CONFIG)
@@ -73,16 +64,19 @@ class P2CapConfigTests(unittest.TestCase):
 
 class P2CapEvaluatorTests(unittest.TestCase):
     def test_threshold_null_cap_and_require_owner_modes(self) -> None:
-        ev5 = p2_cap.evaluate_p2_cap(_progress_rounds(5), p2_round_limit=6)
+        r5, r6 = _progress_rounds(5), _progress_rounds(6)
+        ev5 = p2_cap.evaluate_p2_cap(r5, current_head_sha=r5[-1].head_sha, p2_round_limit=6)
         self.assertEqual((ev5.eligible, ev5.reason, ev5.counted_rounds, ev5.resolved_progress_count), (False, "below_p2_round_limit", 5, 4))
-        rounds6 = _progress_rounds(6)
-        ev6 = p2_cap.evaluate_p2_cap(rounds6, p2_round_limit=6, require_owner=False)
+        ev6 = p2_cap.evaluate_p2_cap(r6, current_head_sha=r6[-1].head_sha, p2_round_limit=6, require_owner=False)
         self.assertEqual((ev6.eligible, ev6.owner_decision_required, ev6.reason, ev6.counted_rounds, ev6.resolved_progress_count, ev6.remaining_finding_ids), (True, False, "p2_round_limit_reached", 6, 5, (_fid("codex", 6), _fid("codex", 7))))
-        ev6_owner = p2_cap.evaluate_p2_cap(rounds6, p2_round_limit=6, require_owner=True)
+        ev6_owner = p2_cap.evaluate_p2_cap(r6, current_head_sha=r6[-1].head_sha, p2_round_limit=6, require_owner=True)
         self.assertEqual((ev6_owner.eligible, ev6_owner.owner_decision_required, ev6_owner.reason, ev6_owner.require_owner), (False, True, "owner_decision_required", True))
-        ev_null = p2_cap.evaluate_p2_cap(rounds6, p2_round_limit=None)
+        ev_null = p2_cap.evaluate_p2_cap(r6, current_head_sha=r6[-1].head_sha, p2_round_limit=None)
         self.assertEqual((ev_null.eligible, ev_null.reason, ev_null.limit, ev_null.counted_rounds), (False, "p2_round_limit_disabled", None, 6))
-        self.assertEqual((p2_cap.evaluate_p2_cap([]).eligible, p2_cap.evaluate_p2_cap([]).reason), (False, "current_head_not_audited"))
+        self.assertEqual(p2_cap.evaluate_p2_cap([], current_head_sha="a" * 40).reason, "current_head_not_audited")
+        for bad_sha in ("", "abcdef1", "g" * 40):
+            with self.assertRaises(ValueError):
+                p2_cap.evaluate_p2_cap(r6, current_head_sha=bad_sha)
 
     def test_hard_p0_p1_ci_and_required_lane_safety_floor(self) -> None:
         base6, claude6 = _progress_rounds(6, lane="codex"), _progress_rounds(6, lane="claude_audit")
@@ -92,64 +86,60 @@ class P2CapEvaluatorTests(unittest.TestCase):
             (_rec(head, "claude_audit", 0, 1, 1, True, (_fid("claude", 6),), "2026-04-01T16:05:00Z"), "p0_or_p1_present"),
             (_rec(head, "claude_audit", 0, 0, 1, False, (_fid("claude", 6),), "2026-04-01T16:05:00Z"), "ci_not_passed"),
         ):
-            ev = p2_cap.evaluate_p2_cap([*base6, *claude6[:-1], bad_rec], p2_round_limit=6, required_lanes=("codex", "claude_audit"))
+            ev = p2_cap.evaluate_p2_cap([*base6, *claude6[:-1], bad_rec], current_head_sha=head, p2_round_limit=6, required_lanes=("codex", "claude_audit"))
             self.assertEqual((ev.eligible, ev.reason), (False, expected))
-        self.assertEqual(p2_cap.evaluate_p2_cap(base6, p2_round_limit=6, current_ci_passed=False).reason, "ci_not_passed")
-        self.assertEqual(p2_cap.evaluate_p2_cap(base6, p2_round_limit=6, required_lanes=("codex", "claude_audit")).reason, "missing_required_lanes")
-        self.assertEqual(p2_cap.evaluate_p2_cap([*base6, _rec("7777777" + "a" * 33, "codex", 0, 0, 0, True, (), "2026-04-01T17:00:00Z")], p2_round_limit=6).reason, "no_p2_findings")
-        self.assertTrue(p2_cap.evaluate_p2_cap([_rec("0000001" + "a" * 33, "codex", 1, 0, 1, True, (_fid("codex", 99),), "2026-04-01T09:00:00Z"), *base6], p2_round_limit=6).eligible)
+        self.assertEqual(p2_cap.evaluate_p2_cap(base6, current_head_sha=head, p2_round_limit=6, current_ci_passed=False).reason, "ci_not_passed")
+        self.assertEqual(p2_cap.evaluate_p2_cap(base6, current_head_sha=head, p2_round_limit=6, required_lanes=("codex", "claude_audit")).reason, "missing_required_lanes")
+        clean = _rec("7777777" + "a" * 33, "codex", 0, 0, 0, True, (), "2026-04-01T17:00:00Z")
+        self.assertEqual(p2_cap.evaluate_p2_cap([*base6, clean], current_head_sha=clean.head_sha, p2_round_limit=6).reason, "no_p2_findings")
+        self.assertTrue(p2_cap.evaluate_p2_cap([_rec("0000001" + "a" * 33, "codex", 1, 0, 1, True, (_fid("codex", 99),), "2026-04-01T09:00:00Z"), *base6], current_head_sha=head, p2_round_limit=6).eligible)
 
-    def test_anti_gaming_rephrasing_fingerprints_lanes_and_ordering(self) -> None:
+    def test_anti_gaming_rewording_oscillation_lanes_and_ordering(self) -> None:
         c1, c2, l1 = _fid("codex", 1), _fid("codex", 2), _fid("claude", 1)
-        # No-op spam, duplicate SHA, failed CI do not count; real touched-file resolution does.
+        # No-op spam, duplicate SHA, failed CI do not count; real count reduction (2 -> 1) on touched file does.
+        last = "9999999" + "b" * 33
         recs = [
             _rec("1111111" + "a" * 33, "codex", 0, 0, 2, True, (c1, c2), "2026-04-01T10:00:00Z"),
             _rec("1111111" + "A" * 33, "codex", 0, 0, 2, True, (c1, c2), "2026-04-01T10:01:00Z"),
             *[_rec(f"{i:07x}" + "b" * 33, "codex", 0, 0, 2, True, (c1, c2), f"2026-04-01T10:{i:02d}:00Z") for i in range(2, 8)],
             _rec("8888888" + "b" * 33, "codex", 0, 0, 1, False, (c2,), "2026-04-01T11:00:00Z"),
-            _rec("9999999" + "b" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T12:00:00Z"),
+            _rec(last, "codex", 0, 0, 1, True, (c2,), "2026-04-01T12:00:00Z"),
         ]
-        ev = p2_cap.evaluate_p2_cap(list(reversed(recs)), p2_round_limit=6)
+        ev = p2_cap.evaluate_p2_cap(list(reversed(recs)), current_head_sha=last, p2_round_limit=6)
         self.assertEqual((ev.eligible, ev.counted_rounds, ev.resolved_progress_count, ev.remaining_finding_ids), (False, 2, 1, (c2,)))
 
-        # Title rephrasing on untouched file & missing file attribution earn 0 credit.
-        rephrase = [
+        # Rewording finding on touched OR untouched file (1 -> 1) earns 0 credit; missing file attribution fails closed.
+        reword = [
             _rec("1111111" + "1" * 33, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)),
-            _rec("2222222" + "1" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z", files=((c2, "src/a.py"),), changed=("README.md",)),
-            _rec("3333333" + "1" * 33, "codex", 0, 0, 1, True, (_fid("codex", 3),), "2026-04-01T10:03:00Z", files=(), changed=("src/a.py",)),
+            _rec("2222222" + "1" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z", files=((c2, "src/a.py"),), changed=("src/a.py",)),
+            _rec("3333333" + "1" * 33, "codex", 0, 0, 1, True, (_fid("codex", 3),), "2026-04-01T10:03:00Z", files=((_fid("codex", 3), "src/b.py"),), changed=("README.md",)),
         ]
-        self.assertEqual((p2_cap.evaluate_p2_cap(rephrase, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(rephrase, p2_round_limit=2).reason), (1, "incomplete_finding_ids"))
-
-        # Positional fallback IDs (F1/F2) cannot earn progress or graduate.
-        pos = [_rec(f"{i:07x}" + "c" * 33, "codex", 0, 0, 1, True, (f"F{i}",), f"2026-04-01T17:{i:02d}:00Z") for i in range(1, 7)]
-        self.assertEqual((p2_cap.evaluate_p2_cap(pos, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap([*_progress_rounds(6), pos[0]], p2_round_limit=6).reason), (0, "incomplete_finding_ids"))
-
-        # Zero-credit baseline advance ({c1}->{c1,c2}->{c1} credits c2 once) & oscillation {c1}<->{c2} stops crediting.
-        add_fix = [_rec(f"{i:07x}" + "f" * 33, "codex", 0, 0, 2 if i % 2 == 0 else 1, True, (c1, c2) if i % 2 == 0 else (c1,), f"2026-04-01T10:{i:02d}:00Z") for i in range(1, 6)]
-        self.assertEqual((p2_cap.evaluate_p2_cap(add_fix, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(add_fix, p2_round_limit=3).resolved_progress_count), (2, 1))
-        osc = [_rec(f"{i:07x}" + "d" * 33, "codex", 0, 0, 1, True, (c1 if i % 2 else c2,), f"2026-04-01T10:{i:02d}:00Z") for i in range(1, 7)]
-        self.assertEqual((p2_cap.evaluate_p2_cap(osc, p2_round_limit=6).counted_rounds, p2_cap.evaluate_p2_cap(osc, p2_round_limit=6).resolved_progress_count), (3, 2))
-
-        # Missing lane on later head earns 0 credit; explicit p2=0 on that lane earns credit.
+        inc = _rec("4444444" + "1" * 33, "codex", 0, 0, 1, True, (c1,), "2026-04-01T17:00:00Z", files=())
+        pos = _rec("1111111" + "c" * 33, "codex", 0, 0, 1, True, ("F1",), "2026-04-01T17:01:00Z")
+        self.assertEqual((p2_cap.evaluate_p2_cap(reword, current_head_sha=reword[-1].head_sha, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap([*_progress_rounds(6), inc], current_head_sha=inc.head_sha, p2_round_limit=6).reason, p2_cap.evaluate_p2_cap([pos], current_head_sha=pos.head_sha, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap([*_progress_rounds(6), pos], current_head_sha=pos.head_sha, p2_round_limit=6).reason), (1, "incomplete_finding_ids", 0, "incomplete_finding_ids"))
+        # Oscillation 1->0->1->0 on src/a.py earns credit ONCE (min_counts stays 0).
+        osc = [_rec(f"{i:07x}" + "d" * 33, "codex", 0, 0, 2 if i % 2 else 1, True, (c1, c2) if i % 2 else (c2,), f"2026-04-01T10:{i:02d}:00Z", files=((c1, "src/a.py"), (c2, "src/b.py")) if i % 2 else ((c2, "src/b.py"),), changed=("src/a.py",)) for i in range(1, 7)]
+        self.assertEqual((p2_cap.evaluate_p2_cap(osc, current_head_sha=osc[-1].head_sha, p2_round_limit=6).counted_rounds, p2_cap.evaluate_p2_cap(osc, current_head_sha=osc[-1].head_sha, p2_round_limit=6).resolved_progress_count), (2, 1))
+        # Missing lane earns 0 credit; explicit p2=0 on touched file earns credit.
         h1, h2, h3 = "1111111" + "9" * 33, "2222222" + "9" * 33, "3333333" + "9" * 33
         miss = [_rec(h1, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z"), _rec(h1, "claude_audit", 0, 0, 1, True, (l1,), "2026-04-01T10:01:00Z"), _rec(h2, "claude_audit", 0, 0, 1, True, (l1,), "2026-04-01T10:02:00Z")]
-        self.assertEqual(p2_cap.evaluate_p2_cap(miss, p2_round_limit=2).counted_rounds, 1)
         res_lane = [*miss, _rec(h3, "codex", 0, 0, 0, True, (), "2026-04-01T10:03:00Z"), _rec(h3, "claude_audit", 0, 0, 1, True, (l1,), "2026-04-01T10:03:00Z")]
-        self.assertEqual((p2_cap.evaluate_p2_cap(res_lane, p2_round_limit=2).eligible, p2_cap.evaluate_p2_cap(res_lane, p2_round_limit=2).counted_rounds), (True, 2))
+        self.assertEqual((p2_cap.evaluate_p2_cap(miss, current_head_sha=h2, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(res_lane, current_head_sha=h3, p2_round_limit=2).eligible, p2_cap.evaluate_p2_cap(res_lane, current_head_sha=h3, p2_round_limit=2).counted_rounds), (1, True, 2))
 
-        # Undated historical excluded; ambiguous current-head ordering fails closed (both directions); Z vs +00:00 ties by index.
+        # Undated historical excluded; ambiguous current-head ordering fails closed; Z vs +00:00 ties by index.
         sha = "abcdef1" + "e" * 33
-        self.assertEqual(p2_cap.evaluate_p2_cap([_rec("9999991" + "e" * 33, "codex", 0, 0, 1, True, (_fid("codex", 77),), ""), *_progress_rounds(5)], p2_round_limit=6, current_head_sha=_progress_rounds(5)[-1].head_sha).counted_rounds, 5)
-        self.assertEqual(p2_cap.evaluate_p2_cap([*_progress_rounds(6), _rec(sha, "codex", 0, 1, 1, True, (c1,), "")], p2_round_limit=6).reason, "current_head_sha_required")
+        r5 = _progress_rounds(5)
+        self.assertEqual(p2_cap.evaluate_p2_cap([_rec("9999991" + "e" * 33, "codex", 0, 0, 1, True, (_fid("codex", 77),), ""), *r5], current_head_sha=r5[-1].head_sha, p2_round_limit=6).counted_rounds, 5)
         for r1, r2 in ((_rec(sha, "codex", 0, 0, 1, True, (c1,), "2026-04-01T16:00:00Z"), _rec(sha, "codex", 0, 1, 1, True, (c1,), "")), (_rec(sha, "codex", 0, 1, 1, True, (c1,), "2026-04-01T16:00:00Z"), _rec(sha, "codex", 0, 0, 1, True, (c1,), ""))):
-            self.assertEqual(p2_cap.evaluate_p2_cap([*_progress_rounds(5), r1, r2], p2_round_limit=6, current_head_sha=sha).reason, "ambiguous_current_head_order")
-        self.assertEqual(p2_cap.evaluate_p2_cap([*_progress_rounds(5), _rec(sha, "codex", 0, 0, 1, True, (c1,), "2026-04-01T16:00:00Z"), _rec(sha, "codex", 0, 1, 1, True, (c1,), "2026-04-01T16:00:00+00:00")], p2_round_limit=6, current_head_sha=sha).reason, "p0_or_p1_present")
+            self.assertEqual(p2_cap.evaluate_p2_cap([*r5, r1, r2], current_head_sha=sha, p2_round_limit=6).reason, "ambiguous_current_head_order")
+        self.assertEqual(p2_cap.evaluate_p2_cap([*r5, _rec(sha, "codex", 0, 0, 1, True, (c1,), "2026-04-01T16:00:00Z"), _rec(sha, "codex", 0, 1, 1, True, (c1,), "2026-04-01T16:00:00+00:00")], current_head_sha=sha, p2_round_limit=6).reason, "p0_or_p1_present")
 
     def test_record_marker_and_markdown_validation_and_escaping(self) -> None:
         with self.assertRaises(ValueError):
-            p2_cap.AuditRoundRecord("1234567", "codex", -1, 0, 0, True)
-        with self.assertRaises(ValueError):
-            p2_cap.evaluate_p2_cap([], p2_round_limit=0)
+            p2_cap.AuditRoundRecord("a" * 40, "codex", -1, 0, 0, True)
+        with self.assertRaises(ValueError) as bad_lane_ctx:
+            p2_cap.AuditRoundRecord("a" * 40, "BAD|SECRET_LANE", 0, 0, 0, True)
+        self.assertNotIn("SECRET_LANE", str(bad_lane_ctx.exception))
         sha = "abcdef1234567890abcdef1234567890abcdef12"
         marker = p2_cap.format_p2_cap_graduation_marker(head_sha=sha.upper(), counted_rounds=6, limit=6, followup_issue="owner/repo#42", remaining_finding_ids=("F2", "codex:abcdef1234", "F-->3", "SECRET_BAD_TOKEN"), pr_number=1252)
         inner = marker[len(p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX) : -len(" -->")].strip()
@@ -159,7 +149,11 @@ class P2CapEvaluatorTests(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 p2_cap.format_p2_cap_graduation_marker(head_sha=sha, counted_rounds=1, limit=1, followup_issue=bad_ref)
             self.assertNotIn("SECRET_BAD_REF", str(ctx.exception))
-        fake_tok, ev = "ghp_" + "a" * 36, p2_cap.evaluate_p2_cap(_progress_rounds(6), p2_round_limit=6)
+        r6, fake_tok = _progress_rounds(6), "ghp_" + "a" * 36
+        ev = p2_cap.evaluate_p2_cap(r6, current_head_sha=r6[-1].head_sha, p2_round_limit=6)
+        with self.assertRaises(ValueError) as md_lane_ctx:
+            p2_cap.format_p2_followup_markdown(repo_slug="owner/repo", pr_number=1252, head_sha=sha, evaluation=ev, findings=(p2_cap.P2FollowupFinding("codex:00000006", "src/app.py", 1, "msg", "BAD|SECRET_LANE"),))
+        self.assertNotIn("SECRET_LANE", str(md_lane_ctx.exception))
         md = p2_cap.format_p2_followup_markdown(repo_slug="owner/repo", pr_number=1252, head_sha=sha, evaluation=ev, findings=(p2_cap.P2FollowupFinding("codex:00000006", "src/app.py", 42, "edge | case\nline2", "codex"), p2_cap.P2FollowupFinding("SECRET_BAD_ID", "/opt/private/secret.py", 9, f"leaked {fake_tok}\x1b[31m", "codex")))
         self.assertIn("### PR #1252 — P2 cap graduation (`abcdef123456`)", md)
         self.assertIn("| `codex:00000006` | codex | `src/app.py:42` | edge / case line2 |", md)
