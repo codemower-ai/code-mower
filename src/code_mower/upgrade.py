@@ -4144,7 +4144,7 @@ def run_upgrade(
             profile_id=profile_id,
             config_path=portable_config_path,
             package_command="code-mower",
-            builders=builder_lanes,
+            builders=() if profile_id == getattr(init_mod, "THIN_PROFILE_ID", "thin") and builders is None else builder_lanes,
             repo_root=repo_root,
             source_kind="explicit_repository_config",
             reusable_gate_ref=pin if profile_id == getattr(init_mod, "THIN_PROFILE_ID", "thin") and pin else None,

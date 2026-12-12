@@ -2912,6 +2912,7 @@ def render_init_plan(
             code_mower_agent_rules.validate_reusable_ref(reusable_gate_ref)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
+    explicit_builders = bool(builders)
     if not builders:
         owner = config.get("owner_surface")
         if isinstance(owner, Mapping) and "lane_runner_builders" in owner:
@@ -3088,7 +3089,7 @@ def render_init_plan(
         generated_files.append(adoption_config_entry)
 
     if is_thin_profile:
-        if builders:
+        if explicit_builders:
             raise ConfigError("--builders is not supported with --profile thin; use --profile recommended for builder-loop workflows")
         for lane_id, lane in selected_lanes.items():
             labels.extend(str(_labels_for(lane)[k]) for k in ("needs", "done", "blocked"))

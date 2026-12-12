@@ -927,16 +927,16 @@ def installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str
     if repo_root is None:
         return Path(GATE_WORKFLOW_RELPATH).name
     root = Path(repo_root)
-    try:
-        for rel in GATE_WORKFLOW_RELPATHS:
-            if (root / rel).is_file():
-                return Path(rel).name
-        for rel in THIN_WORKFLOW_RELPATHS:
-            p = root / rel
-            if not p.is_symlink() and p.is_file() and detect_thin_gate_caller(p.read_text(encoding="utf-8")) is not None:
+    for rel, allow_std in ((*( (r, True) for r in GATE_WORKFLOW_RELPATHS ), *( (r, False) for r in THIN_WORKFLOW_RELPATHS ))):
+        p = root / rel
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            t = p.read_text(encoding="utf-8")
+            if detect_thin_gate_caller(t) is not None or (allow_std and ("code-mower/gate" in t or "CODE_MOWER_GATE_LANES_JSON" in t)):
                 return p.name
-    except (OSError, UnicodeDecodeError, ValueError):
-        pass
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
     return Path(GATE_WORKFLOW_RELPATH).name
 
 

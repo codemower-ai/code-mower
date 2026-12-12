@@ -449,10 +449,9 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
         return None
     items = payload.get("workflows") if isinstance(payload, Mapping) else payload
     active = [w for w in items if isinstance(w, Mapping) and str(w.get("state") or "active").lower() == "active"] if isinstance(items, list) else []
-    for rels, require_name in ((GATE_WORKFLOW_RELPATHS, False), (THIN_WORKFLOW_RELPATHS, True)):
-        for rel in rels:
-            if any(_text(w.get("path")) == rel and (not require_name or not _text(w.get("name")) or "code mower" in _text(w.get("name")).lower()) for w in active):
-                return Path(rel).name
+    for rel in (*GATE_WORKFLOW_RELPATHS, *THIN_WORKFLOW_RELPATHS):
+        if any(_text(w.get("path")) == rel and (not _text(w.get("name")) or "code mower" in _text(w.get("name")).lower()) for w in active):
+            return Path(rel).name
     return None
 
 

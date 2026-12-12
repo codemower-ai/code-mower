@@ -84,7 +84,7 @@ class ThinProfileTests(unittest.TestCase):
             repo, stage, stage2 = Path(tmp) / "existing", Path(tmp) / "stage", Path(tmp) / "stage2"
             repo.mkdir()
             cfg = load_config(ROOT / "src/code_mower/templates/code-mower.example.yml")
-            cfg = {**cfg, "audit": {**cfg["audit"], "budget_usd": "4.50"}, "owner_surface": {**cfg["owner_surface"], "owner_login": "octocat", "status_issue": "42"}, "decisions": {"authorities": ["octocat"]}, "profiles": {k: v for k, v in cfg["profiles"].items() if k != "thin"}}
+            cfg = {**cfg, "audit": {**cfg["audit"], "budget_usd": "4.50"}, "owner_surface": {**cfg["owner_surface"], "owner_login": "octocat", "status_issue": "42", "lane_runner_builders": ["codex"]}, "decisions": {"authorities": ["octocat"]}, "profiles": {k: v for k, v in cfg["profiles"].items() if k != "thin"}}
             (repo / "code-mower.yml").write_text(_render_provider_catalog(cfg), encoding="utf-8")
             with mock.patch("code_mower.participants.pick_participants", side_effect=lambda init_p: tuple(init_p)) as picker_mock:
                 self.assertEqual(self._run_cli(repo, ["init", "code-mower.yml", "--profile", "thin", "--interactive", "--json"])[0], 0)
@@ -115,7 +115,7 @@ class ThinProfileTests(unittest.TestCase):
             sub.mkdir(parents=True)
             try:
                 os.chdir(sub)
-                for target_repo, remote_wfs, expected_wf in (("owner/repo", [], "code-mower.yml"), ("owner/repo", [{"path": ".github/workflows/code-mower-gate.yml", "name": "Code Mower gate", "state": "active"}], "code-mower-gate.yml"), ("owner/remote-thin", [{"path": ".github/workflows/code-mower.yml", "name": "Code Mower", "state": "active"}], "code-mower.yml"), ("owner/other", [{"path": ".github/workflows/code-mower.yml", "name": "Custom CI", "state": "active"}], "code-mower-gate.yml")):
+                for target_repo, remote_wfs, expected_wf in (("owner/repo", [], "code-mower.yml"), ("owner/repo", [{"path": ".github/workflows/code-mower-gate.yml", "name": "Code Mower gate", "state": "active"}], "code-mower-gate.yml"), ("owner/remote-thin", [{"path": ".github/workflows/code-mower-gate.yml", "name": "Unrelated Gate", "state": "active"}, {"path": ".github/workflows/code-mower.yml", "name": "Code Mower", "state": "active"}], "code-mower.yml"), ("owner/other", [{"path": ".github/workflows/code-mower.yml", "name": "Custom CI", "state": "active"}], "code-mower-gate.yml")):
                     buf = io.StringIO()
                     with contextlib.redirect_stdout(buf):
                         self.assertEqual(lane_status.main(["status", "--repo", target_repo, "--json"], gh_json_runner=lambda a, w=remote_wfs: pr_stub if a[:2] == ["pr", "list"] else w if a[:2] == ["workflow", "list"] else [], command_runner=lambda c: subprocess.CompletedProcess(c, 1, "", "")), 0)
@@ -131,7 +131,7 @@ class ThinProfileTests(unittest.TestCase):
             self.assertRaises(ConfigError, code_mower_init.render_init_plan, repo_cfg, profile_id="thin", package_mode=True, repo_root=repo)
             self.assertRaises(code_mower_upgrade.UpgradeError, code_mower_upgrade.run_upgrade, repo=repo, check=True, no_actionlint=True)
             std_wf.write_text("name: Unrelated Gate\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")
-            self.assertEqual((code_mower_upgrade._resolve_profile(repo.resolve(), repo_cfg, None), code_mower_init.render_init_plan(repo_cfg, profile_id="thin", package_mode=True, repo_root=repo).data["profile"]["id"]), ("thin", "thin"))
+            self.assertEqual((code_mower_upgrade._resolve_profile(repo.resolve(), repo_cfg, None), code_mower_init.render_init_plan(repo_cfg, profile_id="thin", package_mode=True, repo_root=repo).data["profile"]["id"], agent_rules.installed_gate_workflow_filename(repo)), ("thin", "thin", "code-mower.yml"))
             wf_path.write_text("name: Custom CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")
             std_wf.write_text(upgraded_wf.replace('lane_profile: "thin"', 'lane_profile: "recommended"'), encoding="utf-8")
             self.assertEqual(code_mower_upgrade._resolve_profile(repo.resolve(), repo_cfg, None), "recommended")
