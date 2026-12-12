@@ -1949,8 +1949,11 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         joined = "\n".join(chunks)
         return any(m in joined for m in ("CODE_MOWER_BUILDER_LANES_JSON", "tools/lanes/run_mac_lane.sh", "owner_surface.lane_runner", "code_mower.lane_runner")) or ("lane_configs/" in joined and any(cm in joined for cm in ("code_mower", "code-mower", "CODE_MOWER_")))
     def _read_dispatch_lanes(rel: str) -> tuple[bool, Any]:
+        txt = _read_utf8(_validate_managed_path(repo_root, rel), rel)
+        if pin_only and not any("CODE_MOWER_BUILDER_LANES_JSON" in _split_yaml_comment(ln)[0] for ln in txt.splitlines()):
+            return False, None
         try:
-            return _extract_workflow_env_json(_read_utf8(_validate_managed_path(repo_root, rel), rel), "CODE_MOWER_BUILDER_LANES_JSON")
+            return _extract_workflow_env_json(txt, "CODE_MOWER_BUILDER_LANES_JSON")
         except (ValueError, RecursionError) as exc:
             raise UpgradeError(f"invalid CODE_MOWER_BUILDER_LANES_JSON or YAML in {rel}; pass --builders <lanes>", config_valid=True) from exc
     unrelated_dispatch, parsed_dispatch = set(), {}

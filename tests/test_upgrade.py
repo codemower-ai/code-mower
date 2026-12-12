@@ -3697,13 +3697,10 @@ class UpgradeTests(unittest.TestCase):
             self.assertTrue((dry_c, pin_file.read_text(encoding="utf-8"), wf.read_text(encoding="utf-8")) == (upgrade.EXIT_OK, orig_pin, orig_wf) and not (repo / ".code-mower" / "AGENT_RULES.md").exists() and "Advisory manual review hints (2):" in upgrade.render_upgrade_text(dry_r))
             app_r, app_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", pin_only=True, no_actionlint=True)
             self.assertEqual((app_c, app_r["status"], wf.read_text(encoding="utf-8")), (upgrade.EXIT_OK, "ok", orig_wf))
-            pin_txt = pin_file.read_text(encoding="utf-8")
-            self.assertTrue('CODE_MOWER_STANDALONE_REF="v1.8.0" # keep' in pin_txt and 'CODE_MOWER_STANDALONE_EXTRA="keep"' in pin_txt and (repo / ".code-mower" / "AGENT_RULES.md").is_file())
+            self.assertTrue('CODE_MOWER_STANDALONE_REF="v1.8.0" # keep' in (pin_txt := pin_file.read_text(encoding="utf-8")) and 'CODE_MOWER_STANDALONE_EXTRA="keep"' in pin_txt and (repo / ".code-mower" / "AGENT_RULES.md").is_file())
             rc, raw = self._run_upgrade_cli("--repo", str(repo), "--pin", "v1.8.0", "--pin-only", "--check", "--json", "--no-actionlint")
             payload = json.loads(raw)
-            self.assertTrue((rc, payload["status"], len(payload["manual_review"]), payload["summary"]["preserved"]) == (upgrade.EXIT_OK, "ok", 2, 1) and any(f["path"] == ".github/workflows/custom.yml" and f["status"] == "preserved" for f in payload["files"]) and all(item["advisory"] is True for item in payload["manual_review"]))
-            txt = upgrade.render_upgrade_text(payload)
-            self.assertTrue("Note: `--pin-only` updates only" in txt and "managed pin-only files are up to date" in txt)
+            self.assertTrue((rc, payload["status"], len(payload["manual_review"]), payload["summary"]["preserved"]) == (upgrade.EXIT_OK, "ok", 2, 1) and any(f["path"] == ".github/workflows/custom.yml" and f["status"] == "preserved" for f in payload["files"]) and all(item["advisory"] is True for item in payload["manual_review"]) and "Note: `--pin-only` updates only" in (txt := upgrade.render_upgrade_text(payload)) and "managed pin-only files are up to date" in txt)
             rules_file = repo / ".code-mower" / "AGENT_RULES.md"
             custom_rules = rules_file.read_text(encoding="utf-8") + "\n## Repo-Specific Customizations\n- Keep custom note.\n"
             rules_file.write_text(custom_rules, encoding="utf-8")
@@ -3746,8 +3743,7 @@ class UpgradeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "pin_only_variants"
             (repo / ".github" / "workflows").mkdir(parents=True)
-            wf = repo / ".github" / "workflows" / "ci.yml"
-            orig_wf = "name: CI\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pip install code-mower==1.8.0rc1\n      - run: pip install code-mower==1.7.0\n"
+            wf, orig_wf = repo / ".github" / "workflows" / "ci.yml", "name: CI\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pip install code-mower==1.8.0rc1\n      - run: pip install code-mower==1.7.0\n"
             wf.write_text(orig_wf, encoding="utf-8")
             pre_r, pre_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0-rc.1", pin_only=True, no_actionlint=True)
             self.assertTrue((pre_c, pre_r["package_version"], pre_r["summary"]["skipped"]) == (upgrade.EXIT_OK, "1.8.0rc1", 1) and [(m["line"], m["found_version"], m["target_version"]) for m in pre_r["manual_review"]] == [(8, "1.7.0", "1.8.0rc1")] and wf.read_text(encoding="utf-8") == orig_wf)
@@ -3780,7 +3776,7 @@ class UpgradeTests(unittest.TestCase):
                 (lambda: (mac_sh.unlink(), disp_wf.write_text("# comment CODE_MOWER_BUILDER_LANES_JSON\nname: C\non: workflow_dispatch\n", encoding="utf-8"), disp_yaml.write_text("name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: '[]'\n", encoding="utf-8")), []),
                 (lambda: (disp_yaml.unlink(), disp_wf.write_text('name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: \'[{"lane": "cursor"}]\'\n', encoding="utf-8")), ["cursor"]),
                 (lambda: (rules_path.unlink(missing_ok=True), disp_wf.write_text("# tools/lanes/run_mac_lane.sh lane_configs/\nname: C\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pip install code-mower==1.7.0\n", encoding="utf-8"), mac_wf.write_text("# tools/lanes/run_mac_lane.sh\nname: C\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # tools/lanes/run_mac_lane.sh\n          cat lane_configs/prod.yml\n", encoding="utf-8")), []),
-                (lambda: mac_wf.write_text("name: BadScalar\non: workflow_dispatch\nenv:\n  BAD: 0x_\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cat lane_configs/prod.yml\n", encoding="utf-8"), []),
+                (lambda: [p.write_text("# CODE_MOWER_BUILDER_LANES_JSON\nname: BadScalar\non: workflow_dispatch\nenv:\n  BAD: 0x_\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cat lane_configs/prod.yml\n", encoding="utf-8") for p in (disp_wf, mac_wf)], []),
             ):
                 prep()
                 r_b, c_b = upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
