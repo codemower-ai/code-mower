@@ -207,7 +207,6 @@ jobs:
           with open(sys.argv[1], "w", encoding="utf-8") as handle:
               json.dump(result, handle)
           PY
-          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/timeline?per_page=100" > "${events_file}"
           gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" > "${pr_file}"
           python3 - "${pr_file}" "${commits_file}" <<'PY'
           import json, os, subprocess, sys
@@ -255,6 +254,78 @@ jobs:
           if [ -z "${HEAD_SHA:-}" ]; then
             echo "::notice::No PR head SHA available for Code Mower gate."
             exit 0
+          fi
+          if ! python3 - "${events_file}" "${labels_file}" <<'PY'
+          import json, os, subprocess, sys
+          from datetime import datetime
+          repo, pr_raw, head_sha, override_label = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("PR_NUMBER", ""), os.environ.get("HEAD_SHA", ""), os.environ.get("CODE_MOWER_GATE_OVERRIDE_LABEL", "gate:override")
+          if "/" not in repo or not pr_raw.isdigit(): raise SystemExit(1)
+          try:
+              raw_labels = json.load(open(sys.argv[2], encoding="utf-8"))
+              live_labels = {str(it["name"]) for pg in (raw_labels if isinstance(raw_labels, list) else []) for it in (pg if isinstance(pg, list) else [pg]) if isinstance(it, dict) and it.get("name")}
+          except Exception: raise SystemExit(1)
+          need_override, (owner, name) = bool(override_label and override_label in live_labels), repo.split("/", 1)
+          item_types = "[LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]" if need_override else "[HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]"
+          query = "query($owner: String!, $name: String!, $number: Int!, $before: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { timelineItems(last: 100, before: $before, itemTypes: " + item_types + ") { pageInfo { hasPreviousPage startCursor } nodes { __typename ... on LabeledEvent { createdAt actor { __typename login } label { name } } ... on UnlabeledEvent { createdAt actor { __typename login } label { name } } ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } ... on HeadRefRestoredEvent { createdAt } ... on PullRequestCommit { commit { oid } } } } } } }"
+          pages, cursor, found_override, found_head_move, found_rewrite = [], "", not need_override, not need_override, False
+          for _ in range(20):
+              completed = subprocess.run(["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={int(pr_raw)}", "-f", f"query={query}"] + (["-f", f"before={cursor}"] if cursor else []), check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+              if completed.returncode != 0: raise SystemExit(1)
+              try: payload = json.loads(completed.stdout or "{}")
+              except json.JSONDecodeError: raise SystemExit(1)
+              ti = ((((payload.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("timelineItems")) if isinstance(payload, dict) and not payload.get("errors") else None
+              if not isinstance(ti, dict) or not isinstance(ti.get("nodes"), list) or not isinstance(ti.get("pageInfo"), dict): raise SystemExit(1)
+              page_events = []
+              for node in ti["nodes"]:
+                  if not isinstance(node, dict): continue
+                  tname, created = node.get("__typename"), str(node.get("createdAt") or "")
+                  if tname in ("LabeledEvent", "UnlabeledEvent"):
+                      actor = node.get("actor") if isinstance(node.get("actor"), dict) else {}
+                      login = str(actor.get("login") or "") + ("[bot]" if actor.get("__typename") == "Bot" and str(actor.get("login") or "") and not str(actor.get("login") or "").endswith("[bot]") else "")
+                      lbl, ev_name = str(((node.get("label") if isinstance(node.get("label"), dict) else {}).get("name")) or ""), ("labeled" if tname == "LabeledEvent" else "unlabeled")
+                      found_override = found_override or (ev_name == "labeled" and need_override and lbl == override_label)
+                      page_events.append({"event": ev_name, "created_at": created, "label": {"name": lbl}, "actor": {"login": login}})
+                  elif tname == "HeadRefForcePushedEvent":
+                      oid = str(((node.get("afterCommit") if isinstance(node.get("afterCommit"), dict) else {}).get("oid")) or "")
+                      found_rewrite, found_head_move = True, found_head_move or bool(head_sha and oid == head_sha)
+                      page_events.append({"event": "head_ref_force_pushed", "created_at": created, "after_commit": {"sha": oid}, "commit_id": oid})
+                  elif tname == "HeadRefRestoredEvent":
+                      found_rewrite = True; page_events.append({"event": "head_ref_restored", "created_at": created, "commit_id": ""})
+                  elif tname == "PullRequestCommit":
+                      oid = str(((node.get("commit") if isinstance(node.get("commit"), dict) else {}).get("oid")) or "")
+                      found_head_move = found_head_move or bool(head_sha and oid == head_sha)
+                      page_events.append({"event": "committed", "sha": oid})
+              pages.append(page_events)
+              if not ti["pageInfo"].get("hasPreviousPage") or (found_override and found_head_move and found_rewrite): break
+              cursor = str(ti["pageInfo"].get("startCursor") or "")
+              if not cursor: raise SystemExit(1)
+          gql_events = [ev for page in reversed(pages) for ev in page]
+          if need_override and not found_override and not (found_head_move or found_rewrite): raise SystemExit(1)
+          if need_override and not found_head_move:
+              def _ts(s):
+                  try: dt = datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None; return dt if dt is not None and dt.tzinfo is not None else None
+                  except ValueError: return None
+              last_ov = max((i for i, e in enumerate(gql_events) if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == override_label), default=-1)
+              last_mv = max((i for i, e in enumerate(gql_events) if e.get("event") == "head_ref_restored" or (e.get("event") == "committed" and e.get("sha") == head_sha) or (e.get("event") == "head_ref_force_pushed" and e.get("commit_id") == head_sha)), default=-1)
+              ov_dt = _ts(str(gql_events[last_ov].get("created_at") or "")) if last_ov >= 0 else None
+              if last_ov >= 0 and last_mv < last_ov and ov_dt is not None:
+                  rc = subprocess.run(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{int(pr_raw)}/timeline?per_page=100"], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                  if rc.returncode == 0:
+                      try:
+                          rp, rest_sha, later_mv = json.loads(rc.stdout or "[]"), [], False
+                          for e in (it for pg in (rp if isinstance(rp, list) else []) for it in (pg if isinstance(pg, list) else [pg]) if isinstance(it, dict)):
+                              en, dt, af = str(e.get("event") or ""), _ts(str(e.get("created_at") or "")), e.get("after_commit")
+                              af_sha = str(af.get("sha") or af.get("id") or "") if isinstance(af, dict) else str(af or "")
+                              is_sha = (en == "committed" and str(e.get("sha") or "") == head_sha) or (en == "head_ref_force_pushed" and (af_sha == head_sha or str(e.get("commit_id") or "") == head_sha)) or (en == "head_ref_restored" and str(e.get("commit_id") or "") == head_sha)
+                              if is_sha or en == "head_ref_restored":
+                                  if dt is None or dt >= ov_dt: later_mv = True
+                                  elif is_sha: rest_sha.append(e)
+                          if rest_sha and not later_mv: gql_events = [rest_sha[-1]] + gql_events
+                      except Exception: pass
+          with open(sys.argv[1], "w", encoding="utf-8") as handle: json.dump([gql_events], handle)
+          PY
+          then
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/timeline?per_page=100" > "${events_file}"
           fi
           if python3 - "${workflow_runs_file}" <<'PY'
           import json
@@ -632,16 +703,16 @@ jobs:
           override_actor = ""
           override_event_key = None
           head_move_event_key = None
+          sha_head_move_seen = False
           def timeline_sha(value):
               if isinstance(value, dict):
                   return str(value.get("sha") or value.get("id") or "")
               return str(value or "")
 
-          def event_key(index, event):
-              created = str(event.get("created_at") or "")
-              return (created, index)
+          def event_key(index, _event):
+              return index
 
-          def is_current_head_move(event):
+          def is_sha_head_move(event):
               event_name = str(event.get("event") or "")
               if event_name == "committed":
                   return str(event.get("sha") or "") == head_sha
@@ -656,7 +727,10 @@ jobs:
 
           if gate_override_label:
               for index, event in enumerate(events):
-                  if is_current_head_move(event):
+                  if is_sha_head_move(event):
+                      sha_head_move_seen = True
+                      head_move_event_key = event_key(index, event)
+                  elif str(event.get("event") or "") == "head_ref_restored":
                       head_move_event_key = event_key(index, event)
                   if event.get("event") != "labeled":
                       continue
@@ -666,10 +740,9 @@ jobs:
                   override_event_key = event_key(index, event)
           override_current_head = (
               override_event_key is not None
-              and (
-                  head_move_event_key is None
-                  or override_event_key > head_move_event_key
-              )
+              and sha_head_move_seen
+              and head_move_event_key is not None
+              and override_event_key > head_move_event_key
           )
           has_history_rewrite_event = any(
               str(event.get("event") or "") in {"head_ref_force_pushed", "head_ref_restored"}

@@ -355,6 +355,16 @@ class AgentRulesTests(unittest.TestCase):
                 f"  ep_post = next((a for a in args if a.startswith('repos/')), '')\n"
                 f"  if '/comments' in ep_post: Path({str(comment_post)!r}).write_text(sys.stdin.read()); sys.exit(0)\n"
                 f"  Path({str(posted)!r}).write_text(json.dumps(args)); sys.exit(0)\n"
+                f"if args[:2] == ['api', 'graphql']:\n"
+                f"  gql = os.environ.get('MOCK_GQL_OVERRIDE', '')\n"
+                f"  if gql == 'owner': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'PullRequestCommit','commit':{{'oid':{sha!r}}}}},{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}}]}}}}}}}}}})); sys.exit(0)\n"
+                f"  if gql == 'stale_commit': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}},{{'__typename':'PullRequestCommit','commit':{{'oid':{sha!r}}}}}]}}}}}}}}}})); sys.exit(0)\n"
+                f"  if gql == 'stale_restored': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:01:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}},{{'__typename':'HeadRefRestoredEvent','createdAt':'2026-01-01T00:02:00Z'}}]}}}}}}}}}})); sys.exit(0)\n"
+                f"  if gql == 'no_head': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'HeadRefRestoredEvent','createdAt':'2026-01-01T00:01:00Z'}},{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}}]}}}}}}}}}})); sys.exit(0)\n"
+                f"  if gql == 'no_head_rando': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'rando'}},'label':{{'name':'gate:override'}}}}]}}}}}}}}}})); sys.exit(0)\n"
+                f"  if gql == 'head_no_ov': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'PullRequestCommit','commit':{{'oid':{sha!r}}}}}]}}}}}}}}}})); sys.exit(0)\n"
+                f"  if gql == 'errors': print(json.dumps({{'errors':[{{'message':'boom'}}]}})); sys.exit(0)\n"
+                f"  sys.exit(1)\n"
                 f"ep = next((a for a in args if a.startswith('repos/')), '')\n"
                 f"lbls = [n for n in os.environ.get('MOCK_LABELS', 'claude-audit-done').split(',') if n]\n"
                 f"if '/compare/' in ep: print(os.environ.get('MOCK_HISTORY_REWRITE', 'ahead'))\n"
@@ -369,6 +379,7 @@ class AgentRulesTests(unittest.TestCase):
                 f"  elif mode == 'owner': print(json.dumps([[{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:00:00Z'}},{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}}]]))\n"
                 f"  elif mode == 'stale': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:00:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}},{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:01:00Z'}}]]))\n"
                 f"  elif mode == 'nonowner': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'rando'}},'label':{{'name':'gate:override'}}}}]]))\n"
+                f"  elif mode == 'commit_no_ts': print(json.dumps([[{{'event':'committed','sha':{sha!r},'committer':{{'date':'2026-01-01T00:00:00Z'}}}}]]))\n"
                 f"  else: print('[]')\n"
                 f"elif '/comments' in ep:\n"
                 f"  if os.environ.get('MOCK_COMMENTS_FAIL') == '1': sys.exit(1)\n"
@@ -418,6 +429,11 @@ class AgentRulesTests(unittest.TestCase):
                 ov = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "gate:override", "MOCK_OVERRIDE": mode}, text=True, capture_output=True, check=False)
                 self.assertEqual(ov.returncode, 0, ov.stderr)
                 self.assertIn(expect, posted.read_text(encoding="utf-8"), msg=mode)
+            # 5b) GraphQL timelineItems preferred over truncated REST timeline (and GraphQL errors fall back to REST)
+            for gql_mode, rest_mode, expect in (("owner", "", "state=success"), ("stale_commit", "owner", "state=failure"), ("stale_restored", "owner", "state=failure"), ("head_no_ov", "owner", "state=failure"), ("no_head", "owner", "state=success"), ("no_head", "commit_no_ts", "state=failure"), ("no_head_rando", "owner", "state=failure"), ("no_head", "", "state=failure"), ("errors", "owner", "state=success")):
+                ov = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "gate:override", "MOCK_GQL_OVERRIDE": gql_mode, "MOCK_OVERRIDE": rest_mode}, text=True, capture_output=True, check=False)
+                self.assertEqual(ov.returncode, 0, ov.stderr)
+                self.assertIn(expect, posted.read_text(encoding="utf-8"), msg=f"{gql_mode}/{rest_mode}")
             # 5b) _owner_surface_config parity: gate_override_label: null / auto_merge_label: "" restore defaults; gate_override_label: "" disables override
             base_cfg_txt = (ROOT / "code-mower.yml").read_text(encoding="utf-8")
             null_cfg = td / "null-cfg.yml"
