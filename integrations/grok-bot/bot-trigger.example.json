@@ -26,7 +26,8 @@
           "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION",
           "publication_workflow": ".github/workflows/local-audit-publication.yml",
           "audit_run_marker": "CODE_MOWER_AUDIT_RUN",
-          "verify_fields": ["run_id", "comment_id", "body_sha256"]
+          "verify_fields": ["run_id", "comment_id", "body_sha256"],
+          "verify_receipt_job": true
         },
         "require_triggering_lane_verdict": "BLOCKED",
         "on_superseding_pass_verdict": "skip_without_editing",
@@ -34,12 +35,16 @@
         "require_complete_non_empty_findings": true,
         "require_findings_truncated_false": true,
         "allow_comment_fallback": false,
-        "on_omitted_or_truncated_findings": "stop_and_escalate_to_maintainer"
+        "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer"
       },
-      "wakeup_commands": ["gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments"],
+      "wakeup_commands": [
+        "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments",
+        "gh api repos/${REPO}/actions/runs/${RUN_ID}",
+        "gh api --paginate repos/${REPO}/actions/runs/${RUN_ID}/jobs"
+      ],
       "optional_inspection_commands": ["code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"],
       "post_commit_commands": ["code-mower preflight --builder grok --base origin/${PR_BASE_REF}"],
-      "goal": "Check out the PR branch, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD (skip stale wakeups), select the latest attested publication comment for ${PR_HEAD_SHA} (CODE_MOWER_AUDIT_PUBLICATION + CODE_MOWER_AUDIT_RUN run_id/comment_id/body_sha256), require verdict BLOCKED (skip if PASS; stop and escalate if UNKNOWN/missing/unattested/omitted/truncated with no fallback), fix P0/P1/P2 findings extracted directly from that verified comment with tests, commit with CODE_MOWER_BUILDER:grok, require post-commit preflight exit 0 (stop without pushing on error), and push."
+      "goal": "Check out the PR branch, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD (skip stale wakeups), verify the latest publication comment via completed local-audit-publication.yml run + receipt job binding comment_id and body_sha256, require verdict BLOCKED (skip if PASS; stop and escalate if UNKNOWN/missing/unattested/omitted/truncated or if minimized finding titles lack detail to verify the defect without guessing), fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:grok, require post-commit preflight exit 0 (stop without pushing on error), and push."
     },
     {
       "id": "self-update-cli",

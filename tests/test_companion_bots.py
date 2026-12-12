@@ -80,6 +80,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                         "publication_workflow": audit_publication.WORKFLOW,
                         "audit_run_marker": "CODE_MOWER_AUDIT_RUN",
                         "verify_fields": ["run_id", "comment_id", "body_sha256"],
+                        "verify_receipt_job": True,
                     },
                     "require_triggering_lane_verdict": "BLOCKED",
                     "on_superseding_pass_verdict": "skip_without_editing",
@@ -87,16 +88,19 @@ class CompanionBotsContractTests(unittest.TestCase):
                     "require_complete_non_empty_findings": True,
                     "require_findings_truncated_false": True,
                     "allow_comment_fallback": False,
-                    "on_omitted_or_truncated_findings": "stop_and_escalate_to_maintainer",
+                    "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer",
                 },
             )
             self.assertNotIn("fallback_source", fix_t["findings_source_guard"])
             self.assertIn("CODE_MOWER_AUDIT_PUBLICATION", audit_publication.MARKER)
             self.assertNotIn("commands", fix_t, "fix-blocked-audit must separate wakeup and post-commit commands")
-            self.assertIn("gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments", fix_t["wakeup_commands"])
-            self.assertTrue(
-                all("preflight" not in cmd and "audit-findings" not in cmd for cmd in fix_t["wakeup_commands"]),
-                f"{vendor} wakeup_commands must fetch attested PR comments directly without preflight or unattested audit-findings",
+            self.assertEqual(
+                fix_t["wakeup_commands"],
+                [
+                    "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments",
+                    "gh api repos/${REPO}/actions/runs/${RUN_ID}",
+                    "gh api --paginate repos/${REPO}/actions/runs/${RUN_ID}/jobs",
+                ],
             )
             findings_cmd = "code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"
             self.assertIn(findings_cmd, fix_t["optional_inspection_commands"])
@@ -164,13 +168,16 @@ class CompanionBotsContractTests(unittest.TestCase):
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
-                "local-audit-publication.yml", "publication.include_structured_findings: true", "docs/local-audit-runner.md",
+                "local-audit-publication.yml", "publication.include_structured_findings: true",
+                "Actions: read", "docs/local-audit-runner.md",
             ):
                 self.assertIn(token, readme, f"{vendor} README missing {token!r}")
             for required in (
                 f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
                 f"code-mower preflight --builder {vendor} --base origin/<base-branch>",
                 "gh api --paginate repos/owner/repo/issues/<N>/comments",
+                "gh api repos/owner/repo/actions/runs/<RUN_ID>",
+                "gh api --paginate repos/owner/repo/actions/runs/<RUN_ID>/jobs",
                 "code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json",
                 "git rev-parse HEAD", '"BLOCKED"', "findings_truncated: false", "complete: true",
                 "CODE_MOWER_AUDIT_PUBLICATION", "CODE_MOWER_AUDIT_FINDINGS", "CODE_MOWER_AUDIT_RUN",
@@ -182,15 +189,13 @@ class CompanionBotsContractTests(unittest.TestCase):
             fix_loop = guide.split("## 4. Auto-Fix Loop on Blocked Audits", maxsplit=1)[1]
             fix_loop_norm = " ".join(fix_loop.lower().split())
             for phrase in (
-                "skip the stale wakeup",
-                "remote pr head",
-                "latest verified comment",
-                "verify its verdict is `\"blocked\"`",
-                "**skip editing** as superseded",
-                'if `"unknown"`, missing, or unattested, **stop and escalate to the maintainer**',
-                "that exact verified comment",
-                "no fallback to older or unattested comments",
+                "skip the stale wakeup", "remote pr head", "latest verified comment", "successful receipt job",
+                'verify its verdict is `"blocked"`', "**skip editing** as superseded",
+                'if `"unknown"`, missing, or receipt/attestation fails, **stop and escalate to the maintainer**',
+                "that exact verified comment", "no fallback to older or unattested comments",
                 "optional human-readable convenience cli only",
+                "(severity, file, line, finding_id, minimized title)",
+                "if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**",
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
                 "needs-claude-audit` and `needs-codex-audit` to be re-applied",
