@@ -184,8 +184,11 @@ def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) 
         cfg = load_config_text(run_git(local_repo, ["show", f"{trusted_ref}:code-mower.yml"]))
         blockers = configured_blocker_severities(cfg)
         raw_audit = cfg.get("audit")
-        profile = policy_profiles.policy_profile_from_config(cfg).name if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
-        return blockers, profile
+        profile_obj = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
+        if profile_obj is not None:
+            prof_blockers = frozenset(profile_obj.blocking_severities)
+            blockers = (blockers | prof_blockers) if blockers is not None else prof_blockers
+        return blockers, (profile_obj.name if profile_obj is not None else None)
     except Exception as exc:
         print(f"  blocker policy: failed to read {trusted_ref}:code-mower.yml (failing closed to P0/P1/P2): {exc}", file=sys.stderr, flush=True)
         return frozenset(DEFAULT_BLOCKER_SEVERITIES), None
@@ -193,6 +196,19 @@ def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) 
 
 def load_trusted_blocker_severities(local_repo: Path, trusted_ref: str, run_git: Any) -> frozenset[str] | None:
     return load_trusted_audit_policy(local_repo, trusted_ref, run_git)[0]
+
+
+def resolve_live_blocker_policy(
+    policy_profile: str | None, path_profile_rules: Mapping[str, str] | None,
+    blocker_severities: frozenset[str] | None, changed_paths: Any,
+) -> tuple[Any, frozenset[str], frozenset[str] | None]:
+    policy_res = policy_profiles.resolve_live_audit_profile(policy_profile, path_profile_rules, changed_paths)
+    _, effective = resolve_effective_blocker_severities(blocker_severities, policy_res.profile if policy_res is not None else None)
+    if policy_res is None and blocker_severities is not None and "P2" not in blocker_severities:
+        crit_res = policy_profiles.resolve_live_audit_profile("solo", None, changed_paths)
+        if crit_res is not None and crit_res.profile.name == "regulated":
+            effective = effective | frozenset(crit_res.profile.blocking_severities)
+    return policy_res, effective, (effective if blocker_severities is not None else None)
 
 
 def merge_trusted_audit_policy(

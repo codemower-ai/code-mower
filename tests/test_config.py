@@ -57,14 +57,17 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             _, eff = code_mower_config.resolve_effective_blocker_severities(loaded, code_mower_config.policy_profiles.resolve_policy_profile("solo"))
             self.assertEqual(eff, frozenset({"P0", "P1", "P2"}))
 
-        # Trusted code-mower.yml with policy_profile: regulated + blocker_severities: [P0, P1] keeps P2 blocking even with no CLI profile.
-        reg_cfg = "audit:\n  policy_profile: regulated\n  blocker_severities: [P0, P1]\n"
-        t_blockers, t_profile = code_mower_config.load_trusted_audit_policy(Path("."), sha, lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else reg_cfg)
-        self.assertEqual((t_blockers, t_profile), (frozenset({"P0", "P1"}), "regulated"))
-        m_blockers, m_profile = code_mower_config.merge_trusted_audit_policy(None, None, t_blockers, t_profile)
-        self.assertEqual((m_blockers, m_profile), (frozenset({"P0", "P1"}), "regulated"))
-        _, eff_reg = code_mower_config.resolve_effective_blocker_severities(m_blockers, code_mower_config.policy_profiles.resolve_policy_profile(m_profile))
-        self.assertEqual(eff_reg, frozenset({"P0", "P1", "P2"}))
+        # Trusted policy_profile: regulated preserves P2 floor with/without blocker_severities or looser path rules.
+        for cfg_text in ("audit:\n  policy_profile: regulated\n  blocker_severities: [P0, P1]\n", "audit:\n  policy_profile: regulated\n"):
+            t_b, t_p = code_mower_config.load_trusted_audit_policy(Path("."), sha, lambda _r, a, c=cfg_text: "code-mower.yml\n" if a[0] == "ls-tree" else c)
+            self.assertEqual((t_b, t_p), (frozenset({"P0", "P1", "P2"}), "regulated"))
+            m_b, m_p = code_mower_config.merge_trusted_audit_policy(None, None, t_b, t_p)
+            _, eff_doc, upd_doc = code_mower_config.resolve_live_blocker_policy(m_p, {"docs/": "solo"}, m_b, ("docs/readme.md",))
+            self.assertEqual((eff_doc, upd_doc), (frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1", "P2"})))
+        # Advisory [P0, P1] promotes critical/missing paths to P0/P1/P2 while keeping ordinary paths P0/P1.
+        self.assertEqual(code_mower_config.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), ("src/app.py",))[1], frozenset({"P0", "P1"}))
+        for crit_paths in ((".github/workflows/ci.yml",), ("auth/jwt.py",), None, ()):
+            self.assertEqual(code_mower_config.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), crit_paths)[1], frozenset({"P0", "P1", "P2"}))
 
         @dataclass(frozen=True)
         class _Verdict:

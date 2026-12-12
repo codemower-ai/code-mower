@@ -26,7 +26,8 @@ ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->
 STRICT_FINDINGS_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->$")
 SOLO_POLICY_HEADER_RE = re.compile(
     r"^\s*Findings:\s*P0=\d+,\s*P1=\d+,\s*P2=\d+,\s*P3=\d+\s*"
-    r"\(policy profile:\s*solo\s*(?:\u2014|--|-)\s*P0/P1 block;\s*P2/P3 advisory\)\s*$"
+    r"(?:\(policy profile:\s*solo\s*(?:\u2014|--|-)\s*P0/P1 block;\s*P2/P3 advisory\)"
+    r"|\(blocker policy:\s*any P0/P1\s*(?:->|\u2192)\s*BLOCKED\))\s*$"
 )
 VALID_FINDINGS_SCHEMAS = frozenset({"codeMower.auditFindings.v1", "code_mower.auditFindings.v1"})
 DELTA_CONVERGENCE_SCHEMA = "code_mower.deltaConvergence.v1"

@@ -1489,6 +1489,10 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertIn("(blocker policy: any P0/P1 -> BLOCKED)", comment)
         self.assertIn("Advisory one", comment)
         self.assertIn(cap.DONE_TRAILER, comment)
+        prior = cap.code_mower_delta_audit.extract_prior_findings_from_comments(
+            [{"user": {"login": "codex-audit-bot[bot]"}, "body": comment}], lane="codex", current_head_sha="b" * 40
+        )
+        self.assertEqual((prior.prior_verdict, len(prior.findings)), ("PASS", 2))
         p1_block = cap.parse_structured_codex_verdict(
             {"schema": cap.CODEX_AUDIT_SCHEMA_ID, "verdict": "pass", "summary": "One P1.",
              "findings": [{"severity": "P1", "title": "Crash", "file": "src/a.py", "line": 5, "detail": "Fails."}]},

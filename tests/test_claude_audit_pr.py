@@ -935,6 +935,10 @@ class ClaudeAuditPrTests(unittest.TestCase):
         self.assertIn("(blocker policy: any P0/P1 -> BLOCKED)", comment)
         self.assertIn("Advisory one", comment)
         self.assertIn(cap.DONE_TRAILER, comment)
+        prior = cap.code_mower_delta_audit.extract_prior_findings_from_comments(
+            [{"user": {"login": "claude-audit-bot[bot]"}, "body": comment}], lane="claude", current_head_sha="b" * 40
+        )
+        self.assertEqual((prior.prior_verdict, len(prior.findings)), ("PASS", 2))
         p1_block = cap.parse_structured_claude_verdict(
             _payload(verdict="pass", summary="One P1.", findings=[_finding(severity="P1", file="src/a.py", line=5, title="Crash")]),
             blocker_severities={"P0", "P1"},

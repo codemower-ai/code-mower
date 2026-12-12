@@ -1735,18 +1735,15 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             flush=True,
         )
     config = replace(config, max_budget_usd=effective_budget_usd)
-    policy_res = code_mower_policy_profiles.resolve_live_audit_profile(
-        config.policy_profile, config.path_profile_rules, diff_context.policy_changed_files
+    policy_res, effective_blockers, updated_blockers = code_mower_config.resolve_live_blocker_policy(
+        config.policy_profile, config.path_profile_rules, config.blocker_severities, diff_context.policy_changed_files
     )
     effective_policy_profile = policy_res.profile if policy_res is not None else None
     if policy_res is not None:
         config = replace(config, policy_profile=policy_res.profile.name)
         print(f"  policy profile: {policy_res.profile.name} ({policy_res.reason})", file=sys.stderr, flush=True)
-    _, effective_blockers = code_mower_config.resolve_effective_blocker_severities(
-        config.blocker_severities, effective_policy_profile
-    )
-    if config.blocker_severities is not None:
-        config = replace(config, blocker_severities=effective_blockers)
+    if updated_blockers is not None:
+        config = replace(config, blocker_severities=updated_blockers)
 
     from code_mower.provider_runners.verdict_artifacts import collect_path_roots
     repo_roots = collect_path_roots(local_repo)
