@@ -155,16 +155,31 @@ independent evidence, and rollback plan on #1241 before publication.
 
 ## 6. Owner decision, unchanged tag, and publication
 
-After qualification, recheck the release PR, independent review, CI,
-authoritative gate, candidate digests, adoption passes, and current PyPI state.
+Before creating tag `v1.9.0` or dispatching publication, complete and verify
+all pre-tag gates on #1241 (matching [PyPI Release Runbook](pypi-release.md)):
+
+1. Recheck the merged release PR, independent exact-head review, full Python
+   3.12 through 3.14 CI, authoritative gate, candidate digests, soak decision,
+   two independent installation or upgrade passes, and current PyPI state.
+2. Complete independent cross-vendor exact-candidate audits and verification
+   bound to the exact retained merge-SHA candidate (`$RELEASE_SHA` and
+   `$CANDIDATE_RUN_ID`), and re-run release identity on that exact
+   `$RELEASE_SHA` checkout (`python src/code_mower/release_identity.py --tag v1.9.0`).
+3. Obtain explicit repository-owner approval on #1241 authorizing pushing the
+   annotated `v1.9.0` tag and publishing the retained candidate to canonical
+   PyPI.
 
 ### Tag and publish unchanged bytes
 
-Tag the release merge SHA and run no-publish verification first:
+Only after completing the exact-candidate audits, re-checking release identity
+on `$RELEASE_SHA`, and recording explicit owner approval on #1241, tag the
+release merge SHA and run no-publish verification first:
 
 ```bash
 git fetch origin "$RELEASE_SHA"
 test "$(gh pr view "$RELEASE_PR" --repo "$REPO" --json mergeCommit --jq '.mergeCommit.oid')" = "$RELEASE_SHA"
+test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+python src/code_mower/release_identity.py --tag v1.9.0
 git tag -a v1.9.0 "$RELEASE_SHA" -m 'Code Mower v1.9.0'
 git push origin refs/tags/v1.9.0
 test "$(git rev-list -n 1 v1.9.0)" = "$RELEASE_SHA"

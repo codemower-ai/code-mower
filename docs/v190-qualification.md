@@ -28,7 +28,7 @@ not edit qualified source to insert later results or private data.
 | Adoption doctor hardening | GitHub-App-aware `doctor --adoption` (`app_id=15368` deadlock detection, `--fix-branch-protection`, owner-in-`*_BOT_AUTHORS` guard, unrequired `DISPATCH_TOKEN` suppression, #1234) passes offline unit and pure-stdlib checks |
 | Release-event binding | Release-event runs derive the unique attempt-1 candidate run via paginated `scripts/release_candidate.py resolve-run` (verifying `total_count` completeness and remote tag peel) with zero reliance on retired cross-release variables |
 | Unchanged product boundary | Board, Graphify, Slack, lifecycle telemetry, cloud schemas, provider authority, GitHub App gate, and privacy behavior remain compatible with v1.8.0 |
-| Publish and reinstall | No-publish verification consumes the retained candidate; publication does not rebuild; GitHub and PyPI assets match byte-for-byte; release-event publication jobs remain disabled; canonical reinstall matches release identity |
+| Publish and reinstall | Exact-candidate cross-vendor audits, release-identity re-verification on `$RELEASE_SHA`, soak decision, and explicit repository-owner approval on #1241 precede tagging `v1.9.0`; no-publish verification consumes the retained candidate; publication does not rebuild; GitHub and PyPI assets match byte-for-byte; release-event publication jobs remain disabled; canonical reinstall matches release identity |
 
 The candidate normally soaks for at least 24 hours and receives two independent
 clean install or upgrade passes. A shortened soak is permitted only if #1241

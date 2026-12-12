@@ -61,15 +61,23 @@ hosted-service boundaries.
 ## Upgrade
 
 Because `v1.8.0` does not yet include the `self-update` subcommand, upgrade one
-stable tool environment to `v1.9.0` after publication using your existing
-installer (`uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==1.9.0`
-or `uv tool upgrade code-mower`, `pipx upgrade code-mower`, or
-`python -m pip install --upgrade code-mower==1.9.0`), then refresh existing
-repositories with `code-mower upgrade`:
+stable tool environment to `v1.9.0` after publication using the exact pinned
+reinstall command for the installer that owns `code-mower` (matching
+[Upgrade An Existing Repository](upgrade-existing-repo.md)):
+
+- **uv tool:** `uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==1.9.0`
+- **pipx:** `PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==1.9.0` (with `export CODE_MOWER_PYTHON="$(command -v python3.12)"`)
+- **pip (dedicated venv):** `python3.12 -m pip install --no-cache-dir --upgrade code-mower==1.9.0`
+
+Confirm `hash -r`, `command -v code-mower` still identifies that installer, and
+`code-mower --version` prints `code-mower 1.9.0` before refreshing repository
+setup with `code-mower upgrade`:
 
 ```bash
 uv tool install --python 3.12 --reinstall --refresh-package code-mower \
   code-mower==1.9.0
+hash -r
+command -v code-mower
 code-mower --version
 code-mower upgrade --pin v1.9.0 --dry-run
 code-mower doctor --adoption --repo OWNER/REPO --concise
