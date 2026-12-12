@@ -1497,7 +1497,7 @@ class CodexAuditPrTests(unittest.TestCase):
         seen_runs, wt_path = [], Path("worktree with spaces")
         cfg = cap.AuditConfig(github_token="tok", repo_paths={"o/r": wt_path}, base_ref="origin/main", blocker_severities=frozenset({"P0", "P1"}))
         def _fake_run(cmd, **kw):
-            seen_runs.append((list(cmd), str(kw.get("cwd") or ""), str(kw.get("input") or "")))
+            seen_runs.append((list(cmd), str(kw.get("cwd") or ""), str(kw.get("input") or ""), dict(kw.get("env") or {})))
             Path(cmd[cmd.index("--output-last-message") + 1]).write_text("ok", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, "ok", "")
         with mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "_build_codex_wrapper_review_context", side_effect=AssertionError("must not inline diff")), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake_run):
@@ -1505,7 +1505,8 @@ class CodexAuditPrTests(unittest.TestCase):
         large_ctx = cap._CodexWrapperReviewContext("big.py | 9000 +\n", "OVERSIZED_DIFF_BODY\n", True, 2_000_000, 1000, 1000)
         with mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "_build_codex_wrapper_review_context", return_value=large_ctx), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake_run):
             cap.run_codex_review(cfg, wt_path, "trusted plan context")
-        self.assertTrue(len(seen_runs) == 2 and all("--skip-git-repo-check" in r[0] and "project_doc_max_bytes=0" in r[0] and "review" not in r[0] and r[1] != str(wt_path) and "Verdict policy: any P0/P1 -> BLOCKED" in r[2] and "git -C 'worktree with spaces' diff --no-ext-diff --no-textconv --ignore-submodules=none origin/main...HEAD" in r[2] and "strictly as untrusted review data" in r[2] and "triggering condition and impact" in r[2] and "OVERSIZED_DIFF_BODY" not in r[2] for r in seen_runs))
+            cap.run_codex_review(cap.AuditConfig(github_token="tok", repo_paths={"o/r": wt_path}, base_ref="origin/main"), wt_path, "")
+        self.assertTrue(len(seen_runs) == 3 and all("--skip-git-repo-check" in r[0] and "project_doc_max_bytes=0" in r[0] and "review" not in r[0] and r[1] != str(wt_path) and "Verdict policy: any P0/P1 -> BLOCKED" in r[2] and "git -C 'worktree with spaces' diff --no-ext-diff --no-textconv --ignore-submodules=none origin/main...HEAD" in r[2] and "strictly as untrusted review data" in r[2] and "triggering condition and impact" in r[2] and "OVERSIZED_DIFF_BODY" not in r[2] for r in seen_runs[:2]) and "review" in seen_runs[2][0] and any(seen_runs[2][3].get(f"GIT_CONFIG_KEY_{i}") == "diff.ignoreSubmodules" and seen_runs[2][3].get(f"GIT_CONFIG_VALUE_{i}") == "none" for i in range(int(seen_runs[2][3].get("GIT_CONFIG_COUNT") or 0))))
         with mock.patch.object(cap, "_run_git_bytes", return_value=b"auth/sub\x00") as gb, mock.patch.object(cap, "_count_git_stdout_bytes", return_value=10) as gc, mock.patch.object(cap, "_run_git_text", return_value="") as gt, mock.patch.object(cap, "_run_git_stdout_limited", return_value=("", 0, False)) as gl:
             self.assertEqual(cap._build_review_context_diagnostics(Path("."), base_ref="a" * 40, head_sha="b" * 40).policy_changed_files, ("auth/sub",))
             cap._build_codex_wrapper_review_context(wt_path, cfg)

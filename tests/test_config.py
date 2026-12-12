@@ -1,15 +1,11 @@
 """Focused tests for audit.blocker_severities config schema and helpers (#1238)."""
 from __future__ import annotations
-
 import io, unittest  # noqa: E401
 from contextlib import redirect_stderr
 from dataclasses import dataclass
 from pathlib import Path
 from code_mower import config as cfg_mod
-
 STARTER_CONFIG = Path(__file__).resolve().parents[1] / "src" / "code_mower" / "templates" / "code-mower.example.yml"
-
-
 @dataclass(frozen=True)
 class _Verdict:
     verdict: str; p0_count: int = 0; p1_count: int = 0; p2_count: int = 1; p3_count: int = 0; mismatch_note: str = ""; policy_profile: str | None = None; blocker_severities: frozenset[str] | None = None  # noqa: E702

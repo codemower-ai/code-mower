@@ -1604,6 +1604,8 @@ def run_codex_review(
             )
             cwd = worktree_path
             env = _build_subprocess_env(config.venv_path, temp_dir=scratch_tmp)
+            cfg_n = int(env["GIT_CONFIG_COUNT"]) if str(env.get("GIT_CONFIG_COUNT") or "").isdigit() else 0
+            env.update({"GIT_CONFIG_COUNT": str(cfg_n + 1), f"GIT_CONFIG_KEY_{cfg_n}": "diff.ignoreSubmodules", f"GIT_CONFIG_VALUE_{cfg_n}": "none"})
         run_kwargs: Dict[str, Any] = {
             "progress": config.progress or AuditProgress("codex-audit"),
             "phase": "codex-review",
