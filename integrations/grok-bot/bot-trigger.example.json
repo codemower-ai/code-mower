@@ -9,6 +9,7 @@
     {
       "id": "fix-blocked-audit",
       "event": "pull_request.labeled",
+      "execution_trust_boundary": {"trusted_runtime": "external_webhook_or_default_branch_pull_request_target", "allow_pr_head_workflow_with_secrets": false, "isolate_verifier_and_push_credentials_from_pr_code": true},
       "match": {"pr_labels_all": ["builder:grok-bot"], "added_label_in": ["codex-audit-blocked", "claude-audit-blocked"], "require_default_base_branch": true, "require_pr_state": "open"},
       "stale_event_policy": "skip_if_head_sha_mismatch",
       "head_sha_binding": {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": true, "require_remote_pr_head_match": true, "require_local_head_match": true, "require_live_builder_label_present": true, "require_live_lane_still_blocked": true, "label_settle_retry_seconds": 30},

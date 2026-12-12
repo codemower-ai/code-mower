@@ -51,7 +51,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             triggers = {t["id"]: t for t in cfg["triggers"]}
             self.assertEqual(set(triggers), {"fix-blocked-audit", "self-update-cli"})
             fix_t = triggers["fix-blocked-audit"]
-            self.assertEqual((fix_t["event"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["match"]["require_default_base_branch"], fix_t["match"]["require_pr_state"], fix_t["stale_event_policy"]), ("pull_request.labeled", [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, True, "open", "skip_if_head_sha_mismatch"))
+            self.assertEqual((fix_t["event"], fix_t["execution_trust_boundary"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["match"]["require_default_base_branch"], fix_t["match"]["require_pr_state"], fix_t["stale_event_policy"]), ("pull_request.labeled", {"trusted_runtime": "external_webhook_or_default_branch_pull_request_target", "allow_pr_head_workflow_with_secrets": False, "isolate_verifier_and_push_credentials_from_pr_code": True}, [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, True, "open", "skip_if_head_sha_mismatch"))
             self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_builder_label_present": True, "require_live_lane_still_blocked": True, "label_settle_retry_seconds": 30})
             self.assertEqual(fix_t["findings_source_guard"], {
                 "authoritative_source": "latest_attested_publication_comment",
@@ -134,6 +134,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "code-mower-audit", "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED=true",
                 "CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN", "quiet-write token boundaries",
                 "*_LABEL_TOKEN", "injects only the single secret selected in the workflow", "no runtime fallback from `*_LABEL_TOKEN` to `DISPATCH_TOKEN`", "populate the exact secret referenced in the generated labeler workflow", "keeping label removals and `<lane>-audit-done` writes quiet",
+                "trusted default-branch workflow", "`pull_request_target` on `labeled`", "keep verifier and push credentials strictly isolated out of any job that executes PR code", "review_hygiene", "explicit trusted rearm path", "event-generating push token",
                 audit_publication.WORKFLOW, "publication.include_structured_findings: true",
                 "Actions: read", "direct-comment repos without verified publication", "context-bound Claude or Codex audits", "require manual handling", "docs/local-audit-runner.md",
             ):
