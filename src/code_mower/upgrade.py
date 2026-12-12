@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import datetime
 import difflib
-import functools
 import hashlib
 import json
 import os
@@ -124,20 +123,7 @@ CODE_MOWER_WORKFLOW_MARKERS = (
 
 
 _NO_DATE_YAML_LOADERS: dict[type[Any], type[Any]] = {}
-
-
-@functools.lru_cache(maxsize=256)
-def _load_yaml_cached(load_fn: Any, loader_cls: type[Any], text: str) -> Any:
-    return load_fn(text, Loader=loader_cls)
-
-
-def _load_yaml_with_cache(yaml_mod: Any, loader_cls: type[Any], text: str) -> Any:
-    load_fn = yaml_mod.load
-    try:
-        hash((load_fn, loader_cls))
-    except TypeError:
-        return load_fn(text, Loader=loader_cls)
-    return _load_yaml_cached(load_fn, loader_cls, text)
+_UNSET = object()
 
 
 def _no_date_loader_cls(base_loader: type[Any]) -> type[Any]:
@@ -158,11 +144,11 @@ def _no_date_loader_cls(base_loader: type[Any]) -> type[Any]:
 def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
     fast_base = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
     try:
-        return _load_yaml_with_cache(yaml_mod, _no_date_loader_cls(fast_base), text)
+        return yaml_mod.load(text, Loader=_no_date_loader_cls(fast_base))
     except yaml_mod.YAMLError:
         if fast_base is yaml_mod.SafeLoader:
             raise
-        return _load_yaml_with_cache(yaml_mod, _no_date_loader_cls(yaml_mod.SafeLoader), text)
+        return yaml_mod.load(text, Loader=_no_date_loader_cls(yaml_mod.SafeLoader))
 
 
 def _load_yaml_module() -> Any | None:
@@ -1665,21 +1651,35 @@ def _sanitize_lint_error_message(msg: str, workflows: Sequence[tuple[str, str]])
 def _base_load_yaml(yaml_mod: Any, text: str) -> Any:
     fast_loader = getattr(yaml_mod, "CBaseLoader", yaml_mod.BaseLoader)
     try:
-        return _load_yaml_with_cache(yaml_mod, fast_loader, text)
+        return yaml_mod.load(text, Loader=fast_loader)
     except yaml_mod.YAMLError:
         if fast_loader is yaml_mod.BaseLoader:
             raise
-        return _load_yaml_with_cache(yaml_mod, yaml_mod.BaseLoader, text)
+        return yaml_mod.load(text, Loader=yaml_mod.BaseLoader)
 
 
-def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expressions: bool = False) -> list[str]:
-    yaml_mod = _load_yaml_module()
+def _extract_workflow_env_scalars(
+    text: str,
+    env_key: str,
+    *,
+    include_expressions: bool = False,
+    parsed_wf: Any = _UNSET,
+) -> list[str]:
     found: list[str] = []
-    if yaml_mod is not None:
-        try:
-            wf = _base_load_yaml(yaml_mod, text)
-        except yaml_mod.YAMLError:
+    if parsed_wf is not _UNSET:
+        wf = parsed_wf
+        use_yaml = True
+    else:
+        yaml_mod = _load_yaml_module()
+        use_yaml = yaml_mod is not None
+        if yaml_mod is not None:
+            try:
+                wf = _base_load_yaml(yaml_mod, text)
+            except yaml_mod.YAMLError:
+                wf = None
+        else:
             wf = None
+    if use_yaml:
         if isinstance(wf, Mapping):
             env_maps: list[Mapping[str, Any]] = []
             if isinstance(wf.get("env"), Mapping):
@@ -2145,12 +2145,19 @@ def _detect_standalone_pin(
     src_wfs: set[str] = set()
     wf_dir = repo_root / ".github" / "workflows"
     if not (repo_root / ".github").is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
+        yaml_mod = _load_yaml_module()
         for wf in sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"}):
             if wf.is_symlink() or not wf.is_file():
                 continue
             wf_text = _read_utf8(wf, wf.name)
+            parsed_wf: Any = _UNSET
+            if yaml_mod is not None:
+                try:
+                    parsed_wf = _base_load_yaml(yaml_mod, wf_text)
+                except yaml_mod.YAMLError:
+                    parsed_wf = None
             is_managed = wf.name in managed_wf_set
-            for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY, include_expressions=True):
+            for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY, include_expressions=True, parsed_wf=parsed_wf):
                 if "${{" in cand_url:
                     if is_managed:
                         raise UpgradeError(
@@ -2171,7 +2178,7 @@ def _detect_standalone_pin(
                             config_valid=True,
                         )
                     recovered_url = validated_url
-            for src_dir in _extract_workflow_env_scalars(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR", include_expressions=True):
+            for src_dir in _extract_workflow_env_scalars(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR", include_expressions=True, parsed_wf=parsed_wf):
                 if "${{" in src_dir:
                     if is_managed:
                         raise UpgradeError(
@@ -2195,7 +2202,7 @@ def _detect_standalone_pin(
                         )
                     recovered_src = src_dir
             cand_refs = [
-                *_extract_workflow_env_scalars(wf_text, STANDALONE_REF_KEY, include_expressions=True),
+                *_extract_workflow_env_scalars(wf_text, STANDALONE_REF_KEY, include_expressions=True, parsed_wf=parsed_wf),
                 *_extract_workflow_shell_refs(wf_text, include_expressions=True),
             ]
             for cand_ref in cand_refs:
