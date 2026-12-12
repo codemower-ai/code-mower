@@ -228,6 +228,7 @@ class PolicyProfilesTests(unittest.TestCase):
                 return {"verdict": "blocked", "findings": [{"severity": "P2", "title": "Advisory under solo", "file": "app.py", "line": 2, "detail": "x"}]}
 
             (repo / "code-mower.yml").write_text("audit:\n  policy_profile: solo\n", encoding="utf-8")
+            _git(repo, "add", "code-mower.yml"); _git(repo, "commit", "-m", "chore: set solo profile")  # noqa: E702
 
             # Without --policy-profile, run_preflight() loads solo from code-mower.yml (P2 is advisory -> pass).
             rc_cfg, out_cfg, _ = _run_preflight_main(
@@ -248,6 +249,7 @@ class PolicyProfilesTests(unittest.TestCase):
 
             # Invalid audit.policy_profile in code-mower.yml fails closed (exit 2, INVALID_POLICY_PROFILE).
             (repo / "code-mower.yml").write_text("audit:\n  policy_profile: invalid\n", encoding="utf-8")
+            _git(repo, "add", "code-mower.yml"); _git(repo, "commit", "-m", "chore: set invalid profile")  # noqa: E702
             rc_invalid, out_invalid, _ = _run_preflight_main(
                 ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--json"], runner=p2_runner
             )

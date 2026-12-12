@@ -773,21 +773,6 @@ def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: 
     return paths if ok else None
 
 
-def _parse_repo_audit_cfg(cfg: Mapping[str, Any], *, allow_blockers: bool, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
-    raw_audit, repo_profile = cfg.get("audit"), None
-    if load_profile and isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit:
-        try:
-            repo_profile = policy_profiles.policy_profile_from_config(cfg)
-        except ValueError as exc:
-            raise PreflightError("INVALID_POLICY_PROFILE", f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}") from exc
-    if not allow_blockers:
-        return repo_profile, None
-    try:
-        return repo_profile, code_mower_config.configured_blocker_severities(cfg)
-    except ValueError as exc:
-        raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in code-mower.yml; expected a list including P0 and P1 from {', '.join(code_mower_config.VALID_BLOCKER_SEVERITIES)}") from exc
-
-
 def _preflight_git_show(repo_root: Path, args: Sequence[str]) -> str:
     proc = _run_git(repo_root, args, max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES)
     if proc.returncode != 0:
@@ -795,33 +780,32 @@ def _preflight_git_show(repo_root: Path, args: Sequence[str]) -> str:
     return proc.stdout
 
 
-def _load_repo_audit_policy(repo_root: Path, *, head_sha: str | None = None, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
-    if head_sha:
-        ls_proc = _run_git(repo_root, ("ls-tree", "--name-only", head_sha, "--", "code-mower.yml"))
-        if ls_proc.returncode == 0 and ls_proc.stdout.strip():
-            show_proc = _run_git(repo_root, ("show", f"{head_sha}:code-mower.yml"), max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES)
-            if show_proc.returncode != 0:
-                raise PreflightError("INVALID_CONFIG", "unable to read committed code-mower.yml")
-            try:
-                return _parse_repo_audit_cfg(code_mower_config.load_config_text(show_proc.stdout), allow_blockers=True, load_profile=load_profile)
-            except code_mower_config.ConfigError as exc:
-                raise PreflightError("INVALID_CONFIG", "unable to parse repository code-mower.yml") from exc
-    config_path = repo_root / "code-mower.yml"
-    if config_path.is_symlink():
-        raise PreflightError("INVALID_CONFIG", "repository code-mower.yml must be a regular file")
-    if not config_path.exists():
-        return None, None
-    if not config_path.is_file():
-        raise PreflightError("INVALID_CONFIG", "repository code-mower.yml must be a regular file")
+def _load_repo_audit_policy(repo_root: Path, *, head_sha: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
+    ls_proc = _run_git(repo_root, ("ls-tree", "-l", head_sha, "--", "code-mower.yml"))
+    if ls_proc.returncode != 0:
+        raise PreflightError("INVALID_CONFIG", "unable to inspect committed code-mower.yml")
     try:
-        if config_path.stat().st_size > audit_publication.MAX_CONFIG_BYTES:
-            raise PreflightError("INVALID_CONFIG", "repository code-mower.yml exceeds maximum config size")
-        cfg = code_mower_config.load_config(config_path)
-    except PreflightError:
-        raise
-    except (code_mower_config.ConfigError, OSError) as exc:
+        if code_mower_config.parse_trusted_config_blob_size(ls_proc.stdout, max_bytes=audit_publication.MAX_CONFIG_BYTES) is None:
+            return None, None
+    except ValueError as exc:
+        raise PreflightError("INVALID_CONFIG", str(exc)) from exc
+    show_proc = _run_git(repo_root, ("show", f"{head_sha}:code-mower.yml"), max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES)
+    if show_proc.returncode != 0:
+        raise PreflightError("INVALID_CONFIG", "unable to read committed code-mower.yml")
+    try:
+        cfg = code_mower_config.load_config_text(show_proc.stdout)
+    except code_mower_config.ConfigError as exc:
         raise PreflightError("INVALID_CONFIG", "unable to parse repository code-mower.yml") from exc
-    return _parse_repo_audit_cfg(cfg, allow_blockers=head_sha is None, load_profile=load_profile)
+    raw_audit, repo_profile = cfg.get("audit"), None
+    if load_profile and isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit:
+        try:
+            repo_profile = policy_profiles.policy_profile_from_config(cfg)
+        except ValueError as exc:
+            raise PreflightError("INVALID_POLICY_PROFILE", f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}") from exc
+    try:
+        return repo_profile, code_mower_config.configured_blocker_severities(cfg)
+    except ValueError as exc:
+        raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in code-mower.yml; expected a list including P0 and P1 from {', '.join(code_mower_config.VALID_BLOCKER_SEVERITIES)}") from exc
 
 
 def _build_policy_compliance(

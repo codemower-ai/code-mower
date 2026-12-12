@@ -832,9 +832,13 @@ class PreflightTests(unittest.TestCase):
                 p = repo / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text, encoding="utf-8")  # noqa: E702
                 _git(repo, "add", rel); _git(repo, "commit", "-m", msg)  # noqa: E702
             run = lambda **kw: preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={}, **kw)  # noqa: E731
-            (repo / "code-mower.yml").write_text("audit:\n  blocker_severities: [P0, P1]\n", encoding="utf-8")
-            self.assertEqual(run()["verdict"], "blocked")
-            _git(repo, "add", "code-mower.yml"); _git(repo, "commit", "-m", "commit p0/p1")  # noqa: E702
+            (repo / "code-mower.yml").write_text("audit:\n  policy_profile: solo\n  blocker_severities: [P0, P1]\n", encoding="utf-8")
+            self.assertEqual((run()["policy_profile"], run()["fail_on"], run()["verdict"]), ("team", "P2", "blocked"))
+            with mock.patch.object(preflight, "_run_git", return_value=subprocess.CompletedProcess(["git"], 1, "", "err")):
+                with self.assertRaises(preflight.PreflightError) as ls_err:
+                    preflight._load_repo_audit_policy(repo, head_sha="a" * 40)
+            self.assertEqual(ls_err.exception.code, "INVALID_CONFIG")
+            _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "commit p0/p1")
             self.assertEqual((run()["fail_on"], run()["verdict"], run(fail_on="p2")["verdict"]), ("P1", "pass", "blocked"))
             with mock.patch.object(preflight, "_run_bounded_subprocess", return_value=preflight._BoundedSubprocessResult(0, b"docs/\xff.md\x00", b"", False, False, False)):
                 self.assertIsNone(preflight._collect_changed_paths_for_policy(repo, "a" * 40, "b" * 40))

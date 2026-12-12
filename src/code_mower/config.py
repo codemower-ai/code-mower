@@ -42,6 +42,7 @@ ALL_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 VALID_BLOCKER_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2")
 MANDATORY_BLOCKER_SEVERITIES: frozenset[str] = frozenset({"P0", "P1"})
 DEFAULT_BLOCKER_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2")
+MAX_TRUSTED_CONFIG_BYTES = 128 * 1024
 ALLOWED_PUBLICATION_KEYS = {"include_structured_findings"}
 BUILDER_IDENTITY_SECTIONS = {
     "labels",
@@ -167,17 +168,31 @@ def resolve_effective_blocker_severities(blocker_severities: Iterable[str] | Non
     return (parsed, parsed | prof if prof is not None else parsed) if parsed is not None else (None, prof or frozenset(DEFAULT_BLOCKER_SEVERITIES))
 
 
+def parse_trusted_config_blob_size(listing: str, *, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> int | None:
+    text = str(listing or "").strip()
+    if not text:
+        return None
+    parts = text.split(None, 4)
+    if len(text.splitlines()) != 1 or len(parts) != 5 or not parts[0].startswith("100") or parts[1] != "blob" or parts[4] != "code-mower.yml":
+        raise ValueError("repository code-mower.yml must be a regular file")
+    size = int(parts[3])
+    if not (0 <= size <= max_bytes):
+        raise ValueError("repository code-mower.yml exceeds maximum config size")
+    return size
+
+
 def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) -> tuple[frozenset[str] | None, str | None]:
     try:
-        listing = run_git(local_repo, ["ls-tree", "--name-only", trusted_ref, "--", "code-mower.yml"])
-        if not str(listing or "").strip():
+        if parse_trusted_config_blob_size(run_git(local_repo, ["ls-tree", "-l", trusted_ref, "--", "code-mower.yml"])) is None:
             return None, None
-        cfg = load_config_text(run_git(local_repo, ["show", f"{trusted_ref}:code-mower.yml"]))
+        raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:code-mower.yml"]) or "")
+        if len(raw_text.encode("utf-8")) > MAX_TRUSTED_CONFIG_BYTES:
+            raise ValueError("base config exceeds max size")
+        cfg = load_config_text(raw_text)
         blockers, raw_audit = configured_blocker_severities(cfg), cfg.get("audit")
         profile_obj = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
         if profile_obj is not None and profile_obj.name == "regulated":
-            prof_b = frozenset(profile_obj.blocking_severities)
-            blockers = (blockers | prof_b) if blockers is not None else prof_b
+            blockers = (blockers | frozenset(profile_obj.blocking_severities)) if blockers is not None else frozenset(profile_obj.blocking_severities)
         return blockers, (profile_obj.name if profile_obj is not None else None)
     except Exception:
         print("  blocker policy: invalid audit policy config in base code-mower.yml; failing closed to P0/P1/P2", file=sys.stderr, flush=True)
