@@ -140,8 +140,7 @@ def _load_yaml_with_cache(yaml_mod: Any, loader_cls: type[Any], text: str) -> An
     return _load_yaml_cached(load_fn, loader_cls, text)
 
 
-def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
-    base_loader = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
+def _no_date_loader_cls(base_loader: type[Any]) -> type[Any]:
     loader_cls = _NO_DATE_YAML_LOADERS.get(base_loader)
     if loader_cls is None:
         class _NoDateSafeLoader(base_loader):
@@ -153,7 +152,17 @@ def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
         }
         _NO_DATE_YAML_LOADERS[base_loader] = _NoDateSafeLoader
         loader_cls = _NoDateSafeLoader
-    return _load_yaml_with_cache(yaml_mod, loader_cls, text)
+    return loader_cls
+
+
+def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
+    fast_base = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
+    try:
+        return _load_yaml_with_cache(yaml_mod, _no_date_loader_cls(fast_base), text)
+    except yaml_mod.YAMLError:
+        if fast_base is yaml_mod.SafeLoader:
+            raise
+        return _load_yaml_with_cache(yaml_mod, _no_date_loader_cls(yaml_mod.SafeLoader), text)
 
 
 def _load_yaml_module() -> Any | None:
@@ -1654,8 +1663,13 @@ def _sanitize_lint_error_message(msg: str, workflows: Sequence[tuple[str, str]])
 
 
 def _base_load_yaml(yaml_mod: Any, text: str) -> Any:
-    loader_cls = getattr(yaml_mod, "CBaseLoader", yaml_mod.BaseLoader)
-    return _load_yaml_with_cache(yaml_mod, loader_cls, text)
+    fast_loader = getattr(yaml_mod, "CBaseLoader", yaml_mod.BaseLoader)
+    try:
+        return _load_yaml_with_cache(yaml_mod, fast_loader, text)
+    except yaml_mod.YAMLError:
+        if fast_loader is yaml_mod.BaseLoader:
+            raise
+        return _load_yaml_with_cache(yaml_mod, yaml_mod.BaseLoader, text)
 
 
 def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expressions: bool = False) -> list[str]:
