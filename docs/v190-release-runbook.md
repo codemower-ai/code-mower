@@ -246,17 +246,19 @@ plus installed package `RECORD`/metadata integrity after each upgrade:
   (`healthy`, `venv_version == "1.9.0"`, `version_drift == false`,
   `issues == []`, `runners == []`).
 - **Live automatic runner-venv upgrade via `self-update`:** in a separate
-  disposable `HOME` containing an installer-owned `1.9.0` CLI environment and a
+  disposable `HOME` containing a disposable pip-owned virtualenv `1.9.0` CLI
+  (so `PIP_CONFIG_FILE=/dev/null` and `PIP_INDEX_URL=https://pypi.org/simple/`
+  strictly govern the upgrade rather than `uv`'s system-level config) and a
   second disposable runner venv at `~/.local/share/code-mower/audit-runner-venv`
   seeded with digest-verified `code-mower==1.8.0`, run
   `code-mower self-update --version 1.9.0 --json` (without `--check` or
   `--skip-runner-venv`) under the same canonical-PyPI-only scrubbed pip
   environment; assert that `self-update` automatically discovers and upgrades
   the disposable runner venv from `1.8.0` to `1.9.0` (confirmed via
-  `code-mower runners status --json` and installed package `RECORD`/metadata
-  parity), and confirm a subsequent pinned
-  `code-mower self-update --version 1.9.0 --check --json` reports
-  `current_version == "1.9.0"`, `target_version == "1.9.0"`, and
+  `code-mower runners status --json` and by verifying installed package files
+  and digests against the retained wheel in `candidate.json`), and confirm a
+  subsequent pinned `code-mower self-update --version 1.9.0 --check --json`
+  reports `current_version == "1.9.0"`, `target_version == "1.9.0"`, and
   `status == "up_to_date"`.
 
 Record the release SHA, candidate, soak decision, adoption passes, publication

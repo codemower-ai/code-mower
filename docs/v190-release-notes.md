@@ -48,9 +48,14 @@ hosted-service boundaries.
   health, online status, and expected labels via the GitHub API before enabling
   workflow dispatch.
 - **Opted-in sanitized findings on private repos, temp-worktree path normalization, and `code-mower audit-findings` (#1225, #1226, #1227).**
-  Allows private repositories to opt in to sanitized PR-level finding summaries
-  without leaking raw source snippets or local checkout paths, normalizes
-  temporary worktree paths in published audit findings, and adds
+  Allows private repositories to opt in to bounded PR-level finding summaries
+  via `publication.include_structured_findings: true` in trusted default-branch
+  `code-mower.yml` (off by default): full review bodies remain local on the
+  audit host while applying best-effort pattern-based sanitization as
+  defense-in-depth (model-generated finding titles can still contain sensitive
+  context where even minimized metadata is unacceptable; see
+  [Local Audit Runner](local-audit-runner.md) for opt-in guidance). Also
+  normalizes temporary worktree paths in published audit findings and adds
   `code-mower audit-findings` (`audit_findings.py`) to inspect exact sanitized
   verdicts and blocking findings for a PR head SHA directly from the CLI.
 - **`clear_stale` author exclusion, blank-line trailer resilience, and single-pass exhaustive `preflight` (#1228, #1229, #1231, #1233).**

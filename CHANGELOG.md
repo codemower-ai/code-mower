@@ -29,10 +29,12 @@ the [release notes](docs/v190-release-notes.md) and the
   secret-free `ACTIONS_RUNNER_INPUT_TOKEN` registration, and ordered
   `manual_follow_up` commands for service startup and GitHub API online/label
   verification (#1223, #1240).
-- Allow opted-in sanitized PR-level findings on private repositories with
-  temp-worktree path normalization and add `code-mower audit-findings`
-  (`audit_findings.py`) to inspect exact blocking PR findings (#1225, #1226,
-  #1227).
+- Allow private repositories to opt in to bounded PR-level finding summaries
+  (`publication.include_structured_findings: true`, keeping full review bodies
+  local with best-effort pattern-based sanitization; see
+  [docs/local-audit-runner.md](docs/local-audit-runner.md)), normalize
+  temp-worktree paths, and add `code-mower audit-findings` (`audit_findings.py`)
+  to inspect exact blocking PR findings (#1225, #1226, #1227).
 - Enforce author exclusion in `clear_stale`, preserve
   `CODE_MOWER_BUILDER:<vendor>` detection across blank-line `Co-Authored-By:`
   trailers (Devin), and upgrade `code-mower preflight` to a single-pass
