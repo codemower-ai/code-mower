@@ -840,16 +840,13 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual((run()["policy_profile"], run()["fail_on"], run()["verdict"]), ("team", "P2", "blocked"))
             _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "pr-only relax")
             self.assertEqual((run()["fail_on"], run()["verdict"], run(fail_on="p1")["verdict"], run(policy_profile="solo")["verdict"]), ("P2", "blocked", "pass", "pass"))
-            with mock.patch.object(preflight, "_run_git", return_value=subprocess.CompletedProcess(["git"], 1, "", "err")), self.assertRaises(preflight.PreflightError) as ls_err:
-                preflight._load_repo_audit_policy(repo, trusted_ref="a" * 40)
+            with mock.patch.object(preflight, "_run_git", return_value=subprocess.CompletedProcess(["git"], 1, "", "err")), self.assertRaises(preflight.PreflightError) as ls_err: preflight._load_repo_audit_policy(repo, trusted_ref="a" * 40)  # noqa: E701
             self.assertEqual(ls_err.exception.code, "INVALID_CONFIG")
             _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "base p0/p1", branch="main")
             prompts.clear()
             self.assertTrue((run()["fail_on"], run()["verdict"], run(fail_on="p2")["verdict"]) == ("P1", "pass", "blocked") and "Verdict policy: any P0/P1 -> blocked (overrides any default severity-blocking rules in the review doctrine); still retain advisory findings below P1 (P2/P3) in findings[]." in prompts[0])
-            with mock.patch.object(preflight, "_run_bounded_subprocess", return_value=preflight._BoundedSubprocessResult(0, b"docs/\xff.md\x00", b"", False, False, False)):
-                self.assertIsNone(preflight._collect_changed_paths_for_policy(repo, "a" * 40, "b" * 40))
-            with mock.patch.object(preflight, "_collect_changed_paths_for_policy", return_value=None):
-                self.assertEqual(run()["fail_on"], "P2")
+            with mock.patch.object(preflight, "_run_bounded_subprocess", return_value=preflight._BoundedSubprocessResult(0, b"docs/\xff.md\x00", b"", False, False, False)): self.assertIsNone(preflight._collect_changed_paths_for_policy(repo, "a" * 40, "b" * 40))  # noqa: E701
+            with mock.patch.object(preflight, "_collect_changed_paths_for_policy", return_value=None): self.assertEqual(run()["fail_on"], "P2")  # noqa: E701
             _commit("auth/jwt.py", "TTL = 60\n", "touch auth")
             for prof_arg in (None, "solo", "team"):
                 rep = run(policy_profile=prof_arg); self.assertEqual((rep["fail_on"], rep["verdict"], rep["policy_profile"], rep["policy_compliance"]["profile"]), ("P2", "blocked", "regulated", "regulated"))  # noqa: E702
@@ -864,6 +861,8 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(err_ctx.exception.code == "INVALID_CONFIG" and "SECRET_VAL" not in err_ctx.exception.message)
             _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1, P2]\n", "base blocks p2", branch="main"); _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "try relax p2")  # noqa: E702
             rep_base, rep_fail_on = run(), run(fail_on="p1"); self.assertEqual((rep_base["fail_on"], rep_base["verdict"], rep_fail_on["fail_on"], rep_fail_on["verdict"]), ("P2", "blocked", "P1", "pass"))  # noqa: E702
+            _commit("code-mower.yml", "audit:\n  policy_profile: regulated\n", "base regulated", branch="main")
+            r_reg_solo, r_reg_f1 = run(policy_profile="solo"), run(policy_profile="solo", fail_on="p1"); self.assertEqual((r_reg_solo["fail_on"], r_reg_solo["verdict"], r_reg_f1["fail_on"], r_reg_f1["verdict"]), ("P2", "blocked", "P1", "pass"))  # noqa: E702
 
 
 if __name__ == "__main__":

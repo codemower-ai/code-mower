@@ -793,15 +793,19 @@ def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: 
     except code_mower_config.ConfigError as exc:
         raise PreflightError("INVALID_CONFIG", "unable to parse repository code-mower.yml") from exc
     raw_audit, repo_profile = cfg.get("audit"), None
-    if load_profile and isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit:
+    if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit:
         try:
             repo_profile = policy_profiles.policy_profile_from_config(cfg)
         except ValueError as exc:
-            raise PreflightError("INVALID_POLICY_PROFILE", f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}") from exc
+            if load_profile:
+                raise PreflightError("INVALID_POLICY_PROFILE", f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}") from exc
     try:
-        return repo_profile, code_mower_config.configured_blocker_severities(cfg)
+        blockers = code_mower_config.configured_blocker_severities(cfg)
     except ValueError as exc:
         raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in code-mower.yml; expected a list including P0 and P1 from {', '.join(code_mower_config.VALID_BLOCKER_SEVERITIES)}") from exc
+    if repo_profile is not None and repo_profile.name == "regulated":
+        blockers = (blockers or frozenset()) | frozenset(repo_profile.blocking_severities)
+    return (repo_profile if load_profile else None), blockers
 
 
 def _build_policy_compliance(

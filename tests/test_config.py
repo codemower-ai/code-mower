@@ -28,14 +28,11 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
         for bad in ([], ["P0"], ["P1"], ["P0", "P2"], ["P1", "P2"], ["P0", "P1", "P3"], ["P0", "P1", "P2", "P3"], ["P0", "P1", "SECRET_BAD_TOKEN"], ["P0", 1], "P0,P1", None, 123, True, {}):
             cfg = {**base, "audit": {**base.get("audit", {}), "blocker_severities": bad}}
             issues = [i for i in cfg_mod.validate_config(cfg) if i.path == "audit.blocker_severities"]
-            self.assertTrue(len(issues) == 1 and "SECRET_BAD_TOKEN" not in issues[0].message, msg=repr(bad))
-            with self.assertRaises(ValueError, msg=repr(bad)) as val_ctx:
-                cfg_mod.configured_blocker_severities(cfg)
-            self.assertNotIn("SECRET_BAD_TOKEN", str(val_ctx.exception))
+            with self.assertRaises(ValueError, msg=repr(bad)) as val_ctx: cfg_mod.configured_blocker_severities(cfg)  # noqa: E701
+            self.assertTrue(len(issues) == 1 and "SECRET_BAD_TOKEN" not in issues[0].message and "SECRET_BAD_TOKEN" not in str(val_ctx.exception), msg=repr(bad))
         self.assertEqual(cfg_mod.parse_blocker_severities("P0,P1", allow_csv=True), frozenset({"P0", "P1"}))
         for bad_csv in ("", "P0", "P0,P1,P3", "P0,SECRET_BAD_TOKEN", "P0,,P1"):
-            with self.assertRaises(ValueError, msg=repr(bad_csv)) as exc_ctx:
-                cfg_mod.parse_blocker_severities(bad_csv, allow_csv=True)
+            with self.assertRaises(ValueError, msg=repr(bad_csv)) as exc_ctx: cfg_mod.parse_blocker_severities(bad_csv, allow_csv=True)  # noqa: E701
             self.assertNotIn("SECRET_BAD_TOKEN", str(exc_ctx.exception))
 
     def test_trusted_loader_fail_closed_critical_paths_and_combined_apply(self) -> None:
