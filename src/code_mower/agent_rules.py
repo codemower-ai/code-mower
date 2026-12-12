@@ -16,6 +16,9 @@ AGENT_RULES_PATH = ".code-mower/AGENT_RULES.md"
 AGENT_RULES_POINTER = "See .code-mower/AGENT_RULES.md for Code Mower provenance, preflight, and PR conventions."
 REUSABLE_GATE_WORKFLOW = "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml"
 GATE_WORKFLOW_RELPATH = ".github/workflows/code-mower-gate.yml"
+THIN_WORKFLOW_RELPATH = ".github/workflows/code-mower.yml"
+GATE_WORKFLOW_RELPATHS = (GATE_WORKFLOW_RELPATH, ".github/workflows/code-mower-gate.yaml")
+THIN_WORKFLOW_RELPATHS = (THIN_WORKFLOW_RELPATH, ".github/workflows/code-mower.yaml")
 MIN_PR_LINES, MAX_PR_LINES, DEFAULT_MAX_PR_LINES = 100, 5000, 600
 DEFAULT_LANE_PROFILE = "recommended"
 DEFAULT_AUTHOR_ENV_VARS: tuple[str, ...] = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS")
@@ -90,6 +93,7 @@ _ALLOWED_THIN_WITH_KEYS = frozenset(
 )
 _ALLOWED_STANDALONE_TOP_KEYS = frozenset({"name", "on", True, "permissions", "env", "jobs"})
 _ALLOWED_THIN_TOP_KEYS = frozenset({"name", "on", True, "permissions", "jobs"})
+_STD_THIN_CONCURRENCY_GROUP = "code-mower-thin-gate-${{ (github.event_name == 'pull_request_target' && github.event.action == 'synchronize' && needs.resolve.outputs.pr_number && format('sync-pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live')) || (needs.resolve.outputs.pr_number && format('pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live')) || format('run-{0}', github.run_id) }}"
 _ALLOWED_STANDALONE_JOB_KEYS = frozenset(
     {"name", "if", "runs-on", "timeout-minutes", "permissions", "concurrency", "env", "steps"}
 )
@@ -739,7 +743,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
     if not isinstance(jobs, Mapping):
         return None
     prefix = f"{REUSABLE_GATE_WORKFLOW}@"
-    for job in jobs.values():
+    for job_id, job in jobs.items():
         if not isinstance(job, Mapping):
             continue
         uses = job.get("uses")
@@ -753,7 +757,10 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
                     f"expected {REUSABLE_GATE_WORKFLOW}@<vX.Y.Z|40-hex-sha>; reconcile manually"
                 )
             continue
-        if len(jobs) > 1:
+        extra_jobs = set(jobs) - {job_id}
+        managed_resolve = (lambda t: {k: v for k, v in (yaml.safe_load(t).get("jobs") or {}).get("resolve", {}).items() if k != "if"})((Path(__file__).resolve().parent / "templates/workflows/code-mower-thin.yml.j2").read_text(encoding="utf-8")) if extra_jobs == {"resolve"} else None
+        has_resolve = extra_jobs == {"resolve"} and isinstance(rj := jobs.get("resolve"), Mapping) and {k: v for k, v in rj.items() if k != "if"} == managed_resolve and job.get("needs") == "resolve" and job.get("if") == "needs.resolve.outputs.run == 'true'" and isinstance(c := job.get("concurrency"), Mapping) and set(c) == {"group", "cancel-in-progress"} and c.get("cancel-in-progress") is False and " ".join(str(c.get("group") or "").split()) == _STD_THIN_CONCURRENCY_GROUP
+        if extra_jobs and not has_resolve:
             raise ValueError(
                 f"existing thin gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"
             )
@@ -762,7 +769,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             raise ValueError(
                 f"existing thin gate workflow defines unsupported top-level keys ({', '.join(sorted(map(str, extra_top)))}); reconcile manually"
             )
-        extra_job = set(job) - _ALLOWED_THIN_JOB_KEYS
+        extra_job = set(job) - (_ALLOWED_THIN_JOB_KEYS | ({"needs", "concurrency"} if has_resolve else set()))
         if extra_job:
             raise ValueError(
                 f"existing thin gate job defines unsupported keys ({', '.join(sorted(map(str, extra_job)))}); reconcile manually"
@@ -779,12 +786,13 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             )
         if "pr_number" in with_block:
             raw_pr = with_block["pr_number"]
-            if not isinstance(raw_pr, str) or " ".join(raw_pr.split()) != _STD_THIN_PR_NUMBER_EXPR:
+            if not isinstance(raw_pr, str) or " ".join(raw_pr.split()) != ("${{ needs.resolve.outputs.pr_number || github.event.inputs.pr_number || '' }}" if has_resolve else _STD_THIN_PR_NUMBER_EXPR):
                 raise ValueError("existing thin gate workflow customizes with.pr_number; reconcile manually")
         if "head_sha" in with_block:
             raw_sha = with_block["head_sha"]
-            if not isinstance(raw_sha, str) or " ".join(raw_sha.split()) != _STD_THIN_HEAD_SHA_EXPR:
+            if not isinstance(raw_sha, str) or " ".join(raw_sha.split()) != ("${{ needs.resolve.outputs.head_sha || github.event.inputs.head_sha || '' }}" if has_resolve else _STD_THIN_HEAD_SHA_EXPR):
                 raise ValueError("existing thin gate workflow customizes with.head_sha; reconcile manually")
+        rt_ref: str | None = None
         if "runtime_ref" in with_block:
             raw_rt = with_block["runtime_ref"]
             if not isinstance(raw_rt, str):
@@ -849,7 +857,8 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             detected_wf_runs = _extract_workflow_run_workflows(parsed, is_thin_caller=True)
         except ValueError:
             invalid_wf_runs = True
-        invalid_job_if = "if" in job and not _is_standard_thin_caller_job_if(job.get("if"))
+        guard_job = jobs["resolve"] if has_resolve else job
+        invalid_job_if = "if" in guard_job and not _is_standard_thin_caller_job_if(guard_job.get("if"))
         invalid_permissions = False
         try:
             _validate_gate_permissions(parsed, jobs_to_check=(job,))
@@ -857,6 +866,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             invalid_permissions = True
         return {
             "reusable_gate_ref": reusable_ref,
+            "runtime_ref": rt_ref,
             "use_github_app_token": detected_app,
             "enable_auto_merge": detected_enable_am,
             "lane_profile": lane_profile,
@@ -869,7 +879,9 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "invalid_author_inputs": invalid_author_inputs,
             "workflow_run_workflows": detected_wf_runs,
             "invalid_workflow_run_workflows": invalid_wf_runs,
+            "has_required_triggers": not invalid_wf_runs and all(_gate_workflow_info(workflow_text, allow_standard=False)),
             "invalid_job_if": invalid_job_if,
+            "job_if": (lambda s: s[3:-2].strip() if s.startswith("${{") and s.endswith("}}") else s)(" ".join(guard_job["if"].split())) if isinstance(guard_job.get("if"), str) else None,
             "invalid_permissions": invalid_permissions,
         }
     return None
@@ -919,17 +931,48 @@ def agent_rules_ignored_by_gitignore(repo_root: str | Path | None) -> bool:
     return dir_ignored or file_ignored
 
 
+def _gate_workflow_info(workflow_text: str, *, allow_standard: bool = True) -> tuple[bool, bool]:
+    try:
+        import yaml
+        parsed = yaml.safe_load(workflow_text)
+    except Exception:
+        return False, False
+    jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
+    thin_job = next((j for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("uses"), str) and j["uses"].strip().startswith(f"{REUSABLE_GATE_WORKFLOW}@")), None) if isinstance(jobs, Mapping) else None
+    recognized = thin_job is not None or (allow_standard and ("code-mower/gate" in workflow_text or "CODE_MOWER_GATE_LANES_JSON" in workflow_text))
+    on_block = (parsed.get("on") if "on" in parsed else parsed.get(True)) if isinstance(parsed, Mapping) else None
+    inputs = (on_block.get("workflow_dispatch") or {}).get("inputs") if isinstance(on_block, Mapping) and isinstance(on_block.get("workflow_dispatch"), Mapping) else None
+    forwards = thin_job is None or (isinstance(w := thin_job.get("with"), Mapping) and isinstance(w.get("pr_number"), str) and "inputs.pr_number" in w["pr_number"] and isinstance(w.get("head_sha"), str) and "inputs.head_sha" in w["head_sha"])
+    return recognized, isinstance(inputs, Mapping) and "pr_number" in inputs and "head_sha" in inputs and forwards
+def installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str:
+    """Return the verified dispatchable gate workflow filename in `repo_root`, else `code-mower-gate.yml`."""
+    if repo_root is not None:
+        root = Path(repo_root)
+        for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
+            p = root / rel
+            try:
+                if not p.is_symlink() and p.is_file() and all(_gate_workflow_info(p.read_text(encoding="utf-8"), allow_standard=allow_std)):
+                    return p.name
+            except (OSError, UnicodeDecodeError):
+                continue
+    return Path(GATE_WORKFLOW_RELPATH).name
+
+
 def detect_thin_gate_caller_in_repo(repo_root: str | Path | None) -> dict[str, Any] | None:
     """Detect an existing thin reusable gate caller workflow in `repo_root`, ignoring unreadable files."""
     if repo_root is None:
         return None
-    gate_path = Path(repo_root) / GATE_WORKFLOW_RELPATH
-    try:
-        if gate_path.is_symlink() or not gate_path.is_file():
-            return None
-        return detect_thin_gate_caller(gate_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError):
-        return None
+    for rel_path in (*GATE_WORKFLOW_RELPATHS, *THIN_WORKFLOW_RELPATHS):
+        gate_path = Path(repo_root) / rel_path
+        try:
+            if gate_path.is_symlink() or not gate_path.is_file():
+                continue
+            detected = detect_thin_gate_caller(gate_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        if detected is not None:
+            return detected
+    return None
 
 
 def _is_disabled_gha_if(raw_if: Any) -> bool:

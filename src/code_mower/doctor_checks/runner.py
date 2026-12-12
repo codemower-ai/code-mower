@@ -366,6 +366,7 @@ def run_doctor(
                 ),
                 quiet_local_skips=packaged_observer_plan,
                 shareable=packaged_observer_plan,
+                profile_id=profile,
             )
         )
     if "devin-readiness" in enabled_stages:

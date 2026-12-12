@@ -528,6 +528,15 @@ FIRST_USER_COMMANDS = (
 )
 
 
+def _has_profile_value(argv: list[str], target: str) -> bool:
+    for idx, arg in enumerate(argv):
+        if arg == f"--profile={target}":
+            return True
+        if arg == "--profile" and idx + 1 < len(argv) and argv[idx + 1] == target:
+            return True
+    return False
+
+
 def _init_main(argv: list[str]) -> int:
     if argv[:1] == ["project-context"]:
         return code_mower_work_orders.project_context_main(["init", *argv[1:]])
@@ -546,7 +555,10 @@ def _init_main(argv: list[str]) -> int:
     # options render from the packaged starter instead of failing on a
     # missing file. A tracked code-mower.yml always wins.
     if (
-        any(_has_option(argv, option) for option in STARTER_FALLBACK_INIT_OPTIONS)
+        (
+            any(_has_option(argv, option) for option in STARTER_FALLBACK_INIT_OPTIONS)
+            or _has_profile_value(argv, code_mower_init.THIN_PROFILE_ID)
+        )
         and not Path("code-mower.yml").is_file()
     ):
         return code_mower_init.main(argv)

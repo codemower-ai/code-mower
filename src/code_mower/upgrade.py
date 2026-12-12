@@ -1795,9 +1795,19 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
         return profile_arg
     if len(profiles) == 1:
         return str(next(iter(profiles)))
-    gate_rel = ".github/workflows/code-mower-gate.yml"
-    gate_path = _validate_managed_path(repo_root, gate_rel)
-    if gate_path.is_file():
+    from . import agent_rules as cm_agent_rules
+    wf_ok = not (repo_root / ".github").is_symlink() and not (repo_root / ".github" / "workflows").is_symlink()
+    std_hits = [(r, _validate_managed_path(repo_root, r)) for r in cm_agent_rules.GATE_WORKFLOW_RELPATHS if wf_ok and not (repo_root / r).is_symlink() and (repo_root / r).is_file()]
+    thin_hits = [(r, _validate_managed_path(repo_root, r)) for r in cm_agent_rules.THIN_WORKFLOW_RELPATHS if wf_ok and not (repo_root / r).is_symlink() and (repo_root / r).is_file()]
+    try:
+        std_gate_hits = [(r, p) for r, p in std_hits if (t := _read_utf8(p, r)) and (cm_agent_rules.detect_thin_gate_caller(t) is not None or "code-mower/gate" in t or "CODE_MOWER_GATE_LANES_JSON" in t)]
+        thin_gate_hits = [(r, p) for r, p in thin_hits if cm_agent_rules.detect_thin_gate_caller(_read_utf8(p, r)) is not None]
+    except ValueError as exc:
+        raise UpgradeError(str(exc), config_valid=True) from exc
+    if (std_gate_hits and thin_gate_hits) or len(std_gate_hits) > 1 or len(thin_gate_hits) > 1:
+        raise UpgradeError("conflicting Code Mower gate workflows exist (.yml/.yaml); remove duplicates so only one workflow publishes code-mower/gate", config_valid=True)
+    gate_rel, gate_path = std_gate_hits[0] if std_gate_hits else (thin_gate_hits[0] if thin_gate_hits else (std_hits[0] if std_hits else (None, None)))
+    if gate_path is not None and gate_path.is_file():
         gate_text = _read_utf8(gate_path, gate_rel)
         try:
             from . import agent_rules as cm_agent_rules
@@ -3829,7 +3839,10 @@ def _validate_existing_workflow_against_target(
             f"cannot overwrite custom workflow job(s) ({', '.join(extra_jobs)}) in {rel_path}; reconcile manually",
             config_valid=True,
         )
-    if custom_job_uses := sorted(jid for jid, u in ex_jobs.items() if jid in gen_jobs and u != gen_jobs[jid]):
+    from . import agent_rules as cm_agent_rules
+    reusable_prefix = f"{cm_agent_rules.REUSABLE_GATE_WORKFLOW}@"
+    is_thin_pin = entry.get("source") in {"thin-workflow-template", "thin-reusable-gate-caller"} and pin is not None
+    if custom_job_uses := sorted(jid for jid, u in ex_jobs.items() if jid in gen_jobs and u != gen_jobs[jid] and not (is_thin_pin and isinstance(u, str) and isinstance(gen_jobs[jid], str) and u.startswith(reusable_prefix) and gen_jobs[jid].startswith(reusable_prefix))):
         raise UpgradeError(
             f"cannot overwrite custom job-level uses workflow in job(s) ({', '.join(custom_job_uses)}) of {rel_path}; reconcile manually",
             config_valid=True,
@@ -3962,6 +3975,11 @@ def _validate_existing_workflow_against_target(
             builders_explicit=builders_explicit,
             default_cron=default_crons.get(Path(rel_path).name),
         )
+        if structural_diffs == ["job 'gate' with"] and is_thin_pin and (yaml_mod := _load_yaml_module()) is not None:
+            ex_with = (_safe_load_yaml(yaml_mod, existing).get("jobs") or {}).get("gate", {}).get("with") or {}
+            gen_with = (_safe_load_yaml(yaml_mod, target_rendered).get("jobs") or {}).get("gate", {}).get("with") or {}
+            if {k: v for k, v in ex_with.items() if k != "runtime_ref"} == {k: v for k, v in gen_with.items() if k != "runtime_ref"}:
+                structural_diffs = []
         if structural_diffs:
             raise UpgradeError(
                 f"cannot overwrite customized workflow configuration ({', '.join(structural_diffs)}) in {rel_path}; reconcile manually or pass --replace-workflows",
@@ -4115,7 +4133,10 @@ def run_upgrade(
         raise UpgradeError(f"invalid config:\n{cm_config._format_issues(issues)}")
     init_mod = cm_migration._load_init_module()
     profile_id = _resolve_profile(repo_root, loaded_cfg, profile)
-    builder_lanes = _detect_builders(repo_root, loaded_cfg, builders, init_mod)
+    is_thin_profile = profile_id == getattr(init_mod, "THIN_PROFILE_ID", "thin")
+    if is_thin_profile and builders is not None:
+        raise UpgradeError("--builders is not supported with --profile thin", config_valid=True)
+    builder_lanes = () if is_thin_profile else _detect_builders(repo_root, loaded_cfg, builders, init_mod)
     owner_cfg = loaded_cfg.get("owner_surface")
     builders_explicit = builders is not None or (
         isinstance(owner_cfg, Mapping) and "lane_runner_builders" in owner_cfg
@@ -4130,6 +4151,7 @@ def run_upgrade(
             builders=builder_lanes,
             repo_root=repo_root,
             source_kind="explicit_repository_config",
+            reusable_gate_ref=pin if is_thin_profile and pin else None,
         )
     except cm_config.ConfigError as exc:
         raise UpgradeError(str(exc), config_valid=True) from exc
@@ -4139,11 +4161,7 @@ def run_upgrade(
     workflow_baselines = _load_workflow_baselines(source_root, pkg_root)
     entries = {str(e["path"]): e for e in plan.data["generated_files"]}
     managed_workflow_names = {Path(p).name for p in entries if _is_github_workflow_path(p)}
-    pin_ref, existing_url, extra_pin_settings, pin_preserved = _detect_standalone_pin(
-        repo_root,
-        pin,
-        managed_workflows=managed_workflow_names,
-    )
+    pin_ref, existing_url, extra_pin_settings, pin_preserved = (None, None, (), False) if is_thin_profile else _detect_standalone_pin(repo_root, pin, managed_workflows=managed_workflow_names)
     migrated_pin_vals: dict[str, str] = {}
     if pin_ref is not None:
         migrated_pin_vals[STANDALONE_REF_KEY] = pin_ref
@@ -4229,12 +4247,13 @@ def run_upgrade(
                     overrides=head_overrides,
                     allow_removed=replace_workflows,
                 )
-                head_rendered, app_ok = _preserve_github_app_token_step(
-                    existing,
-                    head_rendered,
-                    rel_path,
-                    overrides=head_overrides,
-                )
+                if entry.get("source") not in {"thin-workflow-template", "thin-reusable-gate-caller"}:
+                    head_rendered, app_ok = _preserve_github_app_token_step(
+                        existing,
+                        head_rendered,
+                        rel_path,
+                        overrides=head_overrides,
+                    )
                 _validate_existing_workflow_against_target(
                     existing,
                     head_rendered,

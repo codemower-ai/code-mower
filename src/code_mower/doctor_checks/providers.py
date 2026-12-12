@@ -214,6 +214,7 @@ def check_lane_runtime(
     check_checkout_files: bool = True,
     quiet_local_skips: bool = False,
     shareable: bool = False,
+    profile_id: str | None = None,
 ) -> list[DoctorCheck]:
     hygiene_source = source_lane if source_lane is not None else lane
     checks = []
@@ -226,6 +227,8 @@ def check_lane_runtime(
                 repo_root=repo_root,
                 missing_workflow_is_warning=missing_workflow_is_warning,
                 shareable=shareable,
+                profile_id=profile_id,
+                config=config,
             )
         )
     try:

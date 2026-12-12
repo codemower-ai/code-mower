@@ -314,6 +314,11 @@
     },
     {
       "kind": "doc",
+      "source": "docs/thin-onboarding.md",
+      "target": "docs/thin-onboarding.md"
+    },
+    {
+      "kind": "doc",
       "source": "docs/troubleshooting.md",
       "target": "docs/troubleshooting.md"
     },
@@ -2360,6 +2365,11 @@
     {
       "kind": "workflow",
       "source": "generated",
+      "target": "src/code_mower/templates/workflows/code-mower-thin.yml.j2"
+    },
+    {
+      "kind": "workflow",
+      "source": "generated",
       "target": "src/code_mower/templates/workflows/dispatch-lanes.yml.j2"
     },
     {
@@ -2686,6 +2696,11 @@
       "kind": "workflow",
       "source": "generated",
       "target": "templates/workflows/code-mower-gate.yml.j2"
+    },
+    {
+      "kind": "workflow",
+      "source": "generated",
+      "target": "templates/workflows/code-mower-thin.yml.j2"
     },
     {
       "kind": "workflow",

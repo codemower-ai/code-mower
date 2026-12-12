@@ -427,13 +427,58 @@ def _next_action(
     return "inspect PR"
 
 
-def _gate_rerun_command(repo: str, number: int, head_sha: str) -> str:
-    if not repo or not number or not head_sha:
+def _matching_checkout(checkout: str | Path | None, repo: str) -> Path | None:
+    from .init import _detect_github_repo_slug
+    slug = _detect_github_repo_slug(Path(checkout)) if checkout is not None and repo else ""
+    if not slug or slug.lower() != repo.strip().lower():
+        return None
+    try:
+        top = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--show-toplevel"], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        return Path(top.stdout.strip()) if top.returncode == 0 and top.stdout.strip() else Path(checkout)
+    except OSError:
+        return Path(checkout)
+
+
+def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) -> tuple[str | None, set[str]]:
+    import base64
+    from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS, _gate_workflow_info
+    try:
+        payload = gh_json_runner(["workflow", "list", "--repo", repo, "--all", "--json", "path,name,state"])
+    except LaneStatusUnavailable:
+        return None, set()
+    items = payload.get("workflows") if isinstance(payload, Mapping) else payload
+    by_path = {_text(w.get("path")): str(w.get("state") or "active").lower() for w in items if isinstance(w, Mapping)} if isinstance(items, list) else {}
+    maybe_truncated, found_unusable, disabled = isinstance(items, list) and len(items) >= 50, False, set()
+    for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
+        state = by_path.get(rel)
+        if state is None and maybe_truncated:
+            try:
+                meta = gh_json_runner(["api", f"repos/{repo}/actions/workflows/{Path(rel).name}"])
+                state = str(meta.get("state") or "active").lower() if isinstance(meta, Mapping) and _text(meta.get("path")) == rel else None
+            except LaneStatusUnavailable:
+                state = None
+        if state is None:
+            continue
+        if state != "active":
+            disabled.add(Path(rel).name)
+        try:
+            blob = gh_json_runner(["api", f"repos/{repo}/contents/{rel}"])
+            raw = blob.get("content") if isinstance(blob, Mapping) else None
+            text = (base64.b64decode(raw).decode("utf-8") if blob.get("encoding") == "base64" else raw) if isinstance(raw, str) else ""
+        except (LaneStatusUnavailable, ValueError, UnicodeDecodeError):
+            continue
+        recognized, dispatchable = _gate_workflow_info(text, allow_standard=allow_std) if text else (False, False)
+        if recognized and dispatchable and state == "active":
+            return Path(rel).name, disabled
+        found_unusable = found_unusable or recognized
+    return ("" if found_unusable else None), disabled
+def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None, workflow_name: str | None = None) -> str:
+    if not repo or not number or not head_sha or workflow_name == "":
         return ""
-    return (
-        "gh workflow run code-mower-gate.yml "
-        f"--repo {repo} -f pr_number={number} -f head_sha={head_sha}"
-    )
+    if workflow_name is None:
+        from .agent_rules import installed_gate_workflow_filename
+        workflow_name = installed_gate_workflow_filename(_matching_checkout(repo_root, repo))
+    return f"gh workflow run {workflow_name} --repo {repo} -f pr_number={number} -f head_sha={head_sha}"
 
 
 def _stale(
@@ -549,6 +594,9 @@ def _summarize_pr(
     pr: Mapping[str, Any],
     now: datetime,
     stale_minutes: int,
+    *,
+    repo_root: str | Path | None = None,
+    gate_workflow: str | None = None,
 ) -> dict[str, Any]:
     labels = _label_groups(pr)
     checks = _checks(pr.get("statusCheckRollup"))
@@ -575,7 +623,7 @@ def _summarize_pr(
         "stale": stale,
         "next_action": next_action,
         "next_detail": next_detail,
-        "gate_rerun_command": _gate_rerun_command(repo, number, head_sha),
+        "gate_rerun_command": _gate_rerun_command(repo, number, head_sha, repo_root=repo_root, workflow_name=gate_workflow),
     }
 
 
@@ -620,6 +668,8 @@ def _remote(
     workflow_limit: int,
     stale_minutes: int,
     lineage_config: Mapping[str, Any] | None = None,
+    *,
+    checkout: str | Path | None = None,
 ) -> dict[str, Any]:
     errors: list[str] = []
     try:
@@ -631,8 +681,14 @@ def _remote(
         raw_prs = []
         errors.append(f"pull_requests: {exc}")
     raw_prs = raw_prs if isinstance(raw_prs, list) else []
+    gate_wf: str | None = None
+    if raw_prs:
+        from .agent_rules import installed_gate_workflow_filename
+        remote_wf, disabled_wfs = _remote_gate_workflow_filename(repo, gh_json_runner)
+        local_wf = installed_gate_workflow_filename(_matching_checkout(checkout, repo)) if remote_wf is None else remote_wf
+        gate_wf = "" if remote_wf is None and local_wf in disabled_wfs else local_wf
     prs = [
-        _summarize_pr(repo, pr, now, stale_minutes)
+        _summarize_pr(repo, pr, now, stale_minutes, repo_root=checkout, gate_workflow=gate_wf)
         for pr in raw_prs
         if isinstance(pr, Mapping)
     ]
@@ -1378,7 +1434,7 @@ def collect_status(
         "schema": LANE_STATUS_SCHEMA,
         "repo": repo,
         "generated_at": observed_at.isoformat().replace("+00:00", "Z"),
-        "remote": _remote(repo, gh_json_runner, observed_at, pr_limit, workflow_limit, stale_minutes, lineage_config),
+        "remote": _remote(repo, gh_json_runner, observed_at, pr_limit, workflow_limit, stale_minutes, lineage_config, checkout=checkout),
         "local_boards": inventory_collector(
             command_runner=command_runner,
             show_local_paths=show_local_paths,
@@ -1591,6 +1647,7 @@ def main(
         tracker_config=tracker_config,
         lineage_config=tracker_config,
         jira_reader=jira_reader,
+        checkout=Path.cwd(),
     )
     output = json.dumps(report, indent=2, sort_keys=True) + "\n" if args.json else render_text(report)
     print(output, end="")

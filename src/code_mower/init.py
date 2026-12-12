@@ -331,6 +331,9 @@ OWNER_SURFACE_WORKFLOW_FILES = (
 AGENT_RULES_PATH = code_mower_agent_rules.AGENT_RULES_PATH
 GATE_WORKFLOW_PATH = ".github/workflows/code-mower-gate.yml"
 GATE_WORKFLOW_TEMPLATE = "templates/workflows/code-mower-gate.yml.j2"
+THIN_PROFILE_ID = "thin"
+THIN_WORKFLOW_PATH = code_mower_agent_rules.THIN_WORKFLOW_RELPATH
+THIN_WORKFLOW_TEMPLATE = "templates/workflows/code-mower-thin.yml.j2"
 DEFAULT_OWNER_LABEL = "needs-owner"
 
 
@@ -2321,9 +2324,18 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__TRAILER_PREFIX__": str(entry.get("trailer_prefix") or ""),
         "__WEEKLY_STATUS_CRON__": _yaml_scalar(entry.get("weekly_status_cron") or ""),
         "__WORKFLOW_NAME__": str(entry.get("workflow_name") or "Code Mower labeler"),
+        "__REUSABLE_REF__": str(entry.get("reusable_ref") or ""), "__LANE_PROFILE__": str(entry.get("lane_profile") or THIN_PROFILE_ID),
+        "__POLICY_PROFILE__": str(entry.get("policy_profile") or "team"), "__USE_GITHUB_APP_TOKEN__": str(entry.get("use_github_app_token_yaml") or "true"),
+        "__ENABLE_AUTO_MERGE__": str(entry.get("enable_auto_merge_yaml") or "true"), "__AUDIT_BOT_AUTHORS_JSON__": str(entry.get("audit_bot_authors_json") or '"{}"'),
+        "__WORKFLOW_RUN_WORKFLOWS__": str(entry.get("workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"'),
     }
     for placeholder, value in replacements.items():
         rendered = rendered.replace(placeholder, value)
+    if entry.get("source") == "thin-workflow-template":
+        if isinstance(entry.get("rendered_author_lines"), str):
+            rendered = rendered.replace(f"      audit_bot_authors_json: {replacements['__AUDIT_BOT_AUTHORS_JSON__']}\n", entry["rendered_author_lines"])
+        if isinstance(entry.get("rendered_secrets_block"), str):
+            rendered = rendered.replace("    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n", entry["rendered_secrets_block"])
     return rendered
 
 
@@ -2343,6 +2355,7 @@ def _workflow_template_needs_render(source: str) -> bool:
         "owner-notify-workflow-template",
         "self-hosted-local-audit-workflow-template",
         "saas-reviewer-labeler-workflow-template",
+        "thin-workflow-template",
         "trailer-comment-labeler-workflow-template",
         "weekly-status-workflow-template",
     }
@@ -2795,6 +2808,34 @@ def implicit_starter_apply_error(*, profile_id: str, output_dir: str) -> str:
     )
 
 
+def _default_thin_reusable_ref() -> str:
+    from . import __version__
+    m = re.match(r"^(\d+\.\d+\.\d+)", str(__version__).strip())
+    return code_mower_agent_rules.validate_reusable_ref(f"v{m.group(1)}" if m else "v1.8.0")
+
+
+def _is_code_mower_gate_file(path: Path) -> bool:
+    if not (path.is_symlink() or path.is_file()):
+        return False
+    try:
+        t = "" if path.is_symlink() else path.read_text(encoding="utf-8")
+        return path.is_symlink() or code_mower_agent_rules.detect_thin_gate_caller(t) is not None or "code-mower/gate" in t or "CODE_MOWER_GATE_LANES_JSON" in t
+    except (OSError, UnicodeDecodeError, ValueError):
+        return True
+def _ensure_thin_profile_in_config(config: Mapping[str, Any]) -> tuple[Mapping[str, Any], bool]:
+    profiles, lanes = config.get("profiles"), config.get("lanes")
+    if (isinstance(profiles, Mapping) and THIN_PROFILE_ID in profiles) or not isinstance(lanes, Mapping):
+        return config, False
+    raw_rec = profiles["recommended"].get("lanes") if isinstance(profiles, Mapping) and isinstance(profiles.get("recommended"), Mapping) else None
+    thin_lanes = ([str(lid) for lid in raw_rec if str(lid) in lanes] if isinstance(raw_rec, list) else []) or [str(lid) for lid, ln in lanes.items() if isinstance(ln, Mapping) and ln.get("merge_authority")]
+    return ({**dict(config), "profiles": {**(dict(profiles) if isinstance(profiles, Mapping) else {}), THIN_PROFILE_ID: {"description": "Minimal 1-file reusable workflow + Hosted Cloud Gate onboarding profile.", "lanes": thin_lanes}}}, True) if thin_lanes else (config, False)
+
+
+def _minimal_thin_config(config: Mapping[str, Any], profile: InitProfile, selected_lanes: Mapping[str, Mapping[str, Any]], *, policy_profile_name: str, decision_authority_list: Sequence[str]) -> dict[str, Any]:
+    raw_audit, raw_owner = (config.get("audit") if isinstance(config.get("audit"), Mapping) else {}), (config.get("owner_surface") if isinstance(config.get("owner_surface"), Mapping) else {})
+    return {"version": 1, "project": copy.deepcopy(dict(config["project"])), "repositories": copy.deepcopy(list(config["repositories"])), "audit": {"policy_profile": policy_profile_name, "max_diff_bytes": str(raw_audit.get("max_diff_bytes") or "180000"), "max_diff_hard_limit_bytes": str(raw_audit.get("max_diff_hard_limit_bytes") or "1500000")}, "owner_surface": {k: raw_owner[k] if k in raw_owner else OWNER_SURFACE_DEFAULTS[k] for k in ("owner_login", "needs_owner_label", "owner_sitting_label", "gate_override_label", "auto_merge_label")}, "decisions": {"authorities": list(decision_authority_list)}, "merge_authority_excludes_author": bool(config.get("merge_authority_excludes_author", True)), **({k: copy.deepcopy(config[k]) for k in ("builder_identity", "tracker", "context", "publication", "session_defaults") if config.get(k) is not None and (k != "builder_identity" or isinstance(config[k], Mapping))}), "lanes": {lid: {k: copy.deepcopy(v) for k, v in selected_lanes[lid].items() if k != "review_hygiene"} for lid in profile.lanes}, "profiles": {profile.profile_id: {"description": profile.description, "lanes": list(profile.lanes)}}}
+
+
 def _detect_existing_reusable_gate(repo_root: str | Path | None) -> dict[str, Any] | None:
     try:
         return code_mower_agent_rules.detect_thin_gate_caller_in_repo(repo_root)
@@ -2850,13 +2891,22 @@ def render_init_plan(
 ) -> RenderedPlan:
     detected_gate = _detect_existing_reusable_gate(repo_root)
     profile_id = _resolve_effective_profile_id(config, profile_id, detected_gate)
-    if use_github_app_token not in (None, False) and reusable_gate_ref is None and detected_gate is None:
+    thin_profile_synthesized = False
+    if profile_id == THIN_PROFILE_ID:
+        config, thin_profile_synthesized = _ensure_thin_profile_in_config(config)
+    if (
+        use_github_app_token not in (None, False)
+        and profile_id != THIN_PROFILE_ID
+        and reusable_gate_ref is None
+        and detected_gate is None
+    ):
         raise ConfigError("--use-github-app-token requires --reusable-gate-ref")
     if reusable_gate_ref is not None:
         try:
             code_mower_agent_rules.validate_reusable_ref(reusable_gate_ref)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
+    explicit_builders = bool(builders)
     if not builders:
         owner = config.get("owner_surface")
         if isinstance(owner, Mapping) and "lane_runner_builders" in owner:
@@ -2910,6 +2960,7 @@ def render_init_plan(
     if issues:
         raise ConfigError(f"invalid Code Mower config:\n{_format_issues(issues)}")
 
+    pre_normalized_config = config
     from .provider_capabilities import normalize_config
     config = normalize_config(config)
     profile = _profile(config, profile_id)
@@ -3004,6 +3055,14 @@ def render_init_plan(
         )
     )
 
+    resolved_source_kind = source_kind or config_source_kind(config_path)
+    is_thin_profile = profile.profile_id == THIN_PROFILE_ID
+    from .policy_profiles import policy_profile_from_config
+    try:
+        policy_profile_name = policy_profile_from_config(config).name
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+
     if ADOPTION_CONFIG_PATH not in generated_paths:
         generated_paths.add(ADOPTION_CONFIG_PATH)
         adoption_config_entry: dict[str, Any] = {
@@ -3013,14 +3072,83 @@ def render_init_plan(
         }
         if Path(config_path).name == "code-mower.example.yml":
             adoption_config_entry["package_copy_from"] = "templates/code-mower.example.yml"
-        if (
-            participants is not None
-            or transport_selection is not None
-            or tracker is not None
-            or context_changed
-        ):
+        if is_thin_profile and resolved_source_kind == "packaged_starter":
+            adoption_config_entry["config_data"] = _minimal_thin_config(
+                config, profile, selected_lanes, policy_profile_name=policy_profile_name, decision_authority_list=decision_authority_list,
+            )
+        elif thin_profile_synthesized:
+            adoption_config_entry["config_data"] = pre_normalized_config
+        elif participants is not None or transport_selection is not None or tracker is not None or context_changed:
             adoption_config_entry["config_data"] = config
         generated_files.append(adoption_config_entry)
+
+    if is_thin_profile:
+        if explicit_builders:
+            raise ConfigError("--builders is not supported with --profile thin; use --profile recommended for builder-loop workflows")
+        for lane_id, lane in selected_lanes.items():
+            labels.extend(str(_labels_for(lane)[k]) for k in ("needs", "done", "blocked"))
+            (merge_authority_lanes if lane.get("merge_authority") else informational_lanes if lane.get("informational") else []).append(lane_id)
+        if not merge_authority_lanes:
+            raise ConfigError(f"profile {profile.profile_id!r} requires at least one merge-authority lane")
+        labels.extend(lbl for lbl in (owner_surface["needs_owner_label"], owner_surface["owner_decision_label"], owner_surface["owner_sitting_label"], owner_surface["gate_override_label"], owner_surface["auto_merge_label"], *_builder_labels_by_lane(author_exclusion).values()) if lbl)
+        for rel in code_mower_agent_rules.GATE_WORKFLOW_RELPATHS if repo_root is not None else ():
+            if _is_code_mower_gate_file(Path(repo_root) / rel):
+                raise ConfigError(f"existing {rel} conflicts with thin {THIN_WORKFLOW_PATH}; remove {rel} first so only one workflow publishes code-mower/gate")
+        for thin_rel in code_mower_agent_rules.THIN_WORKFLOW_RELPATHS if repo_root is not None else ():
+            tp = Path(repo_root) / thin_rel
+            if not (tp.is_symlink() or tp.is_file()):
+                continue
+            if thin_rel != THIN_WORKFLOW_PATH or tp.is_symlink():
+                raise ConfigError(f"existing {thin_rel} conflicts with thin {THIN_WORKFLOW_PATH}; move or remove it before using --profile thin")
+            try:
+                is_known = code_mower_agent_rules.detect_thin_gate_caller(tp.read_text(encoding="utf-8")) is not None
+            except (OSError, UnicodeDecodeError, ValueError):
+                is_known = False
+            if not is_known:
+                raise ConfigError(f"existing {thin_rel} is not a recognized Code Mower thin gate caller; move or reconcile it before using --profile thin")
+        if detected_gate is not None:
+            for flag, label in (("invalid_secrets", "secrets configuration"), ("invalid_author_inputs", "audit author inputs"), ("invalid_workflow_run_workflows", "on: trigger configuration"), ("invalid_job_if", "job if: condition"), ("invalid_permissions", "permissions"), ("invalid_policy_profile", "policy_profile input")):
+                if detected_gate.get(flag):
+                    raise ConfigError(f"existing thin gate workflow has unsupported {label}; reconcile manually")
+            if isinstance(det_pol := detected_gate.get("policy_profile"), str) and det_pol != policy_profile_name:
+                raise ConfigError(f"existing thin gate workflow specifies policy_profile {det_pol!r}, differing from code-mower.yml ({policy_profile_name!r}); update audit.policy_profile or reconcile manually")
+            if detected_gate.get("job_if") and detected_gate["job_if"] != code_mower_agent_rules._STD_GATE_JOB_IF_SIMPLE:
+                raise ConfigError("existing thin gate workflow uses a narrow issue_comment guard that filters out audit verdict edits/deletions; update it to the broad PR issue_comment guard or regenerate with --profile thin")
+        eff_ref = reusable_gate_ref or (str(detected_gate["reusable_gate_ref"]) if detected_gate else _default_thin_reusable_ref())
+        eff_app, eff_am = (use_github_app_token if use_github_app_token is not None else (detected_gate["use_github_app_token"] if detected_gate else True)), (detected_gate["enable_auto_merge"] if detected_gate else True)
+        gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
+        wf_runs = (detected_gate.get("workflow_run_workflows") if detected_gate else None) or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS
+        preserved_secrets, preserved_authors = (detected_gate.get("secrets"), detected_gate.get("author_inputs")) if detected_gate is not None else (None, None)
+        fill_default_app = use_github_app_token not in (None, False) or detected_gate is None
+        try:
+            pinned_ref, v_app, v_am = code_mower_agent_rules.validate_reusable_ref(eff_ref), code_mower_agent_rules._validate_bool_or_expr(eff_app, field="use_github_app_token"), code_mower_agent_rules._validate_bool_or_expr(eff_am, field="enable_auto_merge")
+            v_wf_runs, v_auths = code_mower_agent_rules._validate_workflow_run_workflows(wf_runs), code_mower_agent_rules._validate_decision_authorities(decision_authority_list)
+            ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am, policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars, decision_authorities=decision_authority_list, secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app, author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs)
+            rules_text = code_mower_agent_rules.render_agent_rules_markdown(builders=builders, policy_profile=policy_profile_name) if include_agent_rules else ""
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        am_yaml = ("true" if v_am else "false") if type(v_am) is bool else v_am
+        author_lines, sep, sec_tail = ref_caller.split(f"      enable_auto_merge: {am_yaml}\n", 1)[1].partition("    secrets:\n")
+        secrets_block = f"{sep}{sec_tail}" if sep else ""
+        optional_secrets = sorted(set(re.findall(r"\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}", secrets_block)))
+        workflow_targets.add(THIN_WORKFLOW_PATH)
+        generated_paths.add(THIN_WORKFLOW_PATH)
+        workflows.append({"lane": "code-mower-gate", "driver": "gate", "target": THIN_WORKFLOW_PATH})
+        generated_files.append({"path": THIN_WORKFLOW_PATH, "source": "thin-workflow-template", "copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_first": True, "reusable_ref": pinned_ref, "lane_profile": profile.profile_id, "policy_profile": policy_profile_name, "use_github_app_token": v_app, "use_github_app_token_yaml": ("true" if v_app else "false") if type(v_app) is bool else v_app, "enable_auto_merge": v_am, "enable_auto_merge_yaml": am_yaml, "rendered_author_lines": author_lines, "rendered_secrets_block": secrets_block, "decision_authorities": v_auths, "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs)})
+        if include_agent_rules and AGENT_RULES_PATH not in generated_paths:
+            generated_paths.add(AGENT_RULES_PATH)
+            generated_files.append({"path": AGENT_RULES_PATH, "source": "agent-rules-canonical", "pointer_snippet": code_mower_agent_rules.render_agent_pointer_snippet(), "rendered_text": rules_text})
+            if code_mower_agent_rules.agent_rules_ignored_by_gitignore(repo_root):
+                warnings.append(f"{AGENT_RULES_PATH}: currently ignored by .gitignore; unignore it so rules can be committed")
+        audit_settings, has_root = code_mower_audit_limits.audit_limits_from_config(config), root_adoption_config_present(repo_root)
+        display_cfg = PACKAGED_STARTER_CONFIG_NAME if resolved_source_kind == "packaged_starter" else config_path
+        data = {"mode": "dry-run", "profile": {"id": profile.profile_id, "description": profile.description, "lanes": list(profile.lanes)}, "config_source": {"kind": resolved_source_kind, "requested_path": display_cfg, "root_config_present": has_root}, "setup_drift_hint": setup_drift_next_step(profile_id=profile.profile_id) if resolved_source_kind == "packaged_starter" and has_root else "", "participant_selection": selection_changes, "transport_selection": {"product": transport_selection[0], "transport": transport_selection[1]} if transport_selection is not None else None, "labels": sorted(set(labels)), "workflows": workflows, "generated_files": generated_files, "required_secrets": sorted(required_secrets), "optional_secrets": sorted(optional_secrets), "required_variables": sorted(required_variables), "human_automation_token": {"required": False, "secret": owner_surface["dispatch_token_env"], "expires_var": owner_surface["dispatch_token_expires_var"], "scopes": list(HUMAN_AUTOMATION_TOKEN_SCOPES)}, "builder_loop": {"enabled": False, "builders": list(builders), "role_eligibility": builder_eligibility, "lanes": [], "ready_label": owner_surface["ready_label"], "owner_labels": [], "wip_cap": owner_surface["builder_wip_cap"], "runner_labels": list(_lane_runner_label_items(owner_surface["lane_runner_labels"])), "runner_enabled_var": owner_surface["lane_runner_enabled_var"]}, "adoption_config": {"path": ADOPTION_CONFIG_PATH, "fields_to_edit": list(ADOPTION_CONFIG_FIELDS), "trusted_author_variables": sorted(dict.fromkeys(gate_author_vars)), "pilot_doctor_command": "code-mower doctor --adoption --profile thin --repo OWNER/REPO --json"}, "repositories": _repository_entries(config), "additional_repositories": list(add_repositories), "audit": {"budget_usd": audit_settings.budget_usd, "budget_description": audit_settings.budget_description, "max_diff_bytes": audit_settings.max_diff_bytes, "max_diff_hard_limit_bytes": audit_settings.max_diff_hard_limit_bytes}, "merge_authority_lanes": merge_authority_lanes, "informational_lanes": informational_lanes, "merge_authority_excludes_author": json.loads(author_exclusion_json)["enabled"], "tracker": "jira_cloud" if isinstance(config.get("tracker"), Mapping) and config["tracker"].get("kind") == "jira_cloud" else "github", "smoke_tests": smoke_tests, "warnings": warnings}
+        lines = ["Code Mower init dry-run", f"Profile: {profile.profile_id}", f"Reusable gate ref: {pinned_ref}", "Generated files:", *(f"- {e['path']} ({e['source']})" for e in generated_files), "Optional secrets:", *(f"- {s}" for s in sorted(optional_secrets)), *(("", "Warnings:", *(f"- {w}" for w in warnings)) if warnings else ())]
+        if graphify:
+            g = {"mode": "guidance_only", "package_spec": "graphifyy==0.9.58", "wheel_sha256": "e239803288e91c723d6e30540860bd6d5a1dc3f0914b9fc1104b0233e98aaeb8", "guidance": "https://github.com/codemower-ai/code-mower/blob/v1.4.1/docs/graphify-setup.md", "instructions": "Acquire the exact wheel in a separate environment and verify its SHA-256 before installation. Review docs/graphify-setup.md and the containment requirements before any explicit code-only/no-cluster build. This selector installs, invokes and indexes nothing; it does not enable context."}
+            data["optional_integrations"] = {"graphify": g}
+            lines.extend(["", "Optional Graphify setup (guidance only):", f"- separate-environment pin: {g['package_spec']}", f"- wheel SHA-256: {g['wheel_sha256']}", f"- {g['instructions']}", f"- setup guide: {g['guidance']}"])
+        return RenderedPlan(text="\n".join(lines) + "\n", data=data)
 
     for target, source in (
         (".github/workflows/builder-lineage-producer.yml", "workflows/builder-lineage-producer.yml.j2"),
@@ -3261,6 +3389,12 @@ def render_init_plan(
         effective_enable_auto_merge = True
 
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:
+        if repo_root is not None:
+            if _is_code_mower_gate_file(Path(repo_root) / ".github/workflows/code-mower-gate.yaml"):
+                raise ConfigError(f"existing .github/workflows/code-mower-gate.yaml conflicts with {GATE_WORKFLOW_PATH}; remove or rename it so only one workflow publishes code-mower/gate")
+            for thin_rel in code_mower_agent_rules.THIN_WORKFLOW_RELPATHS:
+                if _is_code_mower_gate_file(Path(repo_root) / thin_rel):
+                    raise ConfigError(f"existing {thin_rel} conflicts with {GATE_WORKFLOW_PATH}; remove {thin_rel} first so only one workflow publishes code-mower/gate")
         workflow_targets.add(GATE_WORKFLOW_PATH)
         workflows.append(
             {
@@ -4025,7 +4159,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.builders and not args.dry_run and not args.apply:
         args.dry_run = True
-    if (args.graphify or args.interactive or args.participants is not None or args.set_transport is not None
+    if (args.profile == THIN_PROFILE_ID or args.graphify or args.interactive or args.participants is not None or args.set_transport is not None
             or args.context_connection is not None
             or args.context_required is not None or args.without_context) and not args.dry_run and not args.apply:
         args.dry_run = True
@@ -4087,9 +4221,10 @@ def main(argv: list[str] | None = None) -> int:
             _detect_existing_reusable_gate(Path.cwd()),
         )
         if args.interactive:
+            picker_cfg = _ensure_thin_profile_in_config(config)[0] if effective_profile == THIN_PROFILE_ID else config
             selected_participants = code_mower_participants.pick_participants(
                 selected_participants or code_mower_participants.picker_initial_participants(
-                    config, profile=effective_profile,
+                    picker_cfg, profile=effective_profile,
                 ),
             )
         if selected_participants is not None:

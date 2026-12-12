@@ -23,6 +23,8 @@ def check_review_hygiene(
     repo_root: Path | None = None,
     missing_workflow_is_warning: bool = False,
     shareable: bool = False,
+    profile_id: str | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> DoctorCheck:
     """Verify that merge-authority lanes have stale terminal-label protection."""
 
@@ -34,6 +36,15 @@ def check_review_hygiene(
             lane=lane_id,
             message="lane is not merge authority; stale terminal-label guard is optional",
         )
+    thin_prof = config.get("profiles").get("thin") if profile_id is None and isinstance(config, Mapping) and isinstance(config.get("profiles"), Mapping) else None
+    if (profile_id == "thin" or (profile_id is None and isinstance(thin_prof, Mapping) and isinstance(thin_prof.get("lanes"), (list, tuple)) and lane_id in thin_prof["lanes"])) and repo_root is not None:
+        from .. import agent_rules as cm_agent_rules
+        try:
+            det = cm_agent_rules.detect_thin_gate_caller_in_repo(repo_root)
+        except ValueError:
+            det = None
+        if det and det.get("lane_profile") == "thin" and bool(det.get("runtime_ref")) and bool(det.get("has_required_triggers")) and det.get("job_if") == cm_agent_rules._STD_GATE_JOB_IF_SIMPLE and not any(det.get(k) for k in ("invalid_secrets", "invalid_author_inputs", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows", "invalid_lane_profile", "invalid_policy_profile")):
+            return DoctorCheck(name="provider.review_hygiene", status=STATUS_PASS, lane=lane_id, message="thin profile uses reusable gate revision-bound verdict verification", detail={"merge_authority": True, "thin_gate_caller": True})
 
     review_hygiene = lane.get("review_hygiene")
     if not isinstance(review_hygiene, Mapping):
