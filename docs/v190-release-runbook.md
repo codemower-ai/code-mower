@@ -53,6 +53,9 @@ gh run download "$CANDIDATE_RUN_ID" --repo "$REPO" \
   --name code-mower-candidate --dir "$CANDIDATE_DIR"
 python scripts/release_candidate.py verify --dist "$CANDIDATE_DIR" \
   --source-sha "$RELEASE_SHA" --require-candidate
+python -c \
+  'import json, pathlib, sys; from scripts.release_candidate import verify_rehearsal; dist = pathlib.Path(sys.argv[1]); verify_rehearsal(dist, json.loads((dist / "candidate.json").read_text(encoding="utf-8")))' \
+  "$CANDIDATE_DIR"
 ```
 
 `candidate.json` and `rehearsal.json` must bind the release PR, source SHA,
@@ -98,37 +101,43 @@ rather than a working tree or `src/`:
 ```bash
 (
   set -euo pipefail
+  PY312="$(command -v python3.12)"
   git fetch origin "$RELEASE_SHA"
   python scripts/release_candidate.py verify --dist "$CANDIDATE_DIR" \
     --source-sha "$RELEASE_SHA" --require-candidate
+  python -c \
+    'import json, pathlib, sys; from scripts.release_candidate import verify_rehearsal; dist = pathlib.Path(sys.argv[1]); verify_rehearsal(dist, json.loads((dist / "candidate.json").read_text(encoding="utf-8")))' \
+    "$CANDIDATE_DIR"
   WHEEL="$CANDIDATE_DIR/code_mower-1.9.0-py3-none-any.whl"
-  python3.12 -c \
-    'import hashlib, json, pathlib, sys; dist, wheel = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); manifest = json.loads((dist / "candidate.json").read_text(encoding="utf-8")); expected = manifest["artifacts"][wheel.name]; actual = hashlib.sha256(wheel.read_bytes()).hexdigest(); assert actual == expected, (actual, expected); print(actual)' \
-    "$CANDIDATE_DIR" "$WHEEL"
   REHEARSAL_TMP="$(mktemp -d)"
   trap 'rm -rf "$REHEARSAL_TMP"' EXIT
   mkdir -p "$REHEARSAL_TMP/home" "$REHEARSAL_TMP/src_tests" "$REHEARSAL_TMP/wheelhouse"
+  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
+    "$PY312" -I -c \
+    'import hashlib, json, pathlib, sys; dist, wheel = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); manifest = json.loads((dist / "candidate.json").read_text(encoding="utf-8")); expected = manifest["artifacts"][wheel.name]; actual = hashlib.sha256(wheel.read_bytes()).hexdigest(); assert actual == expected, (actual, expected); print(actual)' \
+    "$CANDIDATE_DIR" "$WHEEL"
   git archive "$RELEASE_SHA" tests/test_self_update.py tests/test_runners.py \
     | tar -x -C "$REHEARSAL_TMP/src_tests"
-  python3.12 -m venv "$REHEARSAL_TMP/venv"
+  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
+    "$PY312" -I -m venv "$REHEARSAL_TMP/venv"
   env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
     PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
     PIP_INDEX_URL=https://pypi.org/simple/ \
-    "$REHEARSAL_TMP/venv/bin/python" -P -m pip download --only-binary :all: \
+    "$REHEARSAL_TMP/venv/bin/python" -I -m pip download --only-binary :all: \
     --dest "$REHEARSAL_TMP/wheelhouse" "$WHEEL" pytest
   rm -f "$REHEARSAL_TMP/wheelhouse"/code_mower-*.whl
   env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
     PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 PIP_NO_INDEX=1 \
-    "$REHEARSAL_TMP/venv/bin/python" -P -m pip install --no-index \
+    "$REHEARSAL_TMP/venv/bin/python" -I -m pip install --no-index \
     --find-links "$REHEARSAL_TMP/wheelhouse" "$WHEEL" pytest
   cd "$REHEARSAL_TMP"
   test "$(env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/code-mower" --version)" = "code-mower 1.9.0"
   env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/code-mower" self-update --help >/dev/null
   env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/code-mower" runners --help >/dev/null
-  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/python" -P -c \
+  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/python" -I -c \
     'import pathlib, sys, code_mower; p = pathlib.Path(code_mower.__file__).resolve(); assert p.is_relative_to(pathlib.Path(sys.argv[1]).resolve()), p' \
     "$REHEARSAL_TMP/venv"
-  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/python" -P -m pytest -q \
+  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/python" -I -m pytest -q \
     "$REHEARSAL_TMP/src_tests/tests/test_self_update.py" \
     "$REHEARSAL_TMP/src_tests/tests/test_runners.py"
 )
@@ -179,6 +188,11 @@ release merge SHA and run no-publish verification first:
 git fetch origin "$RELEASE_SHA"
 test "$(gh pr view "$RELEASE_PR" --repo "$REPO" --json mergeCommit --jq '.mergeCommit.oid')" = "$RELEASE_SHA"
 test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+python scripts/release_candidate.py verify --dist "$CANDIDATE_DIR" \
+  --source-sha "$RELEASE_SHA" --require-candidate
+python -c \
+  'import json, pathlib, sys; from scripts.release_candidate import verify_rehearsal; dist = pathlib.Path(sys.argv[1]); verify_rehearsal(dist, json.loads((dist / "candidate.json").read_text(encoding="utf-8")))' \
+  "$CANDIDATE_DIR"
 python src/code_mower/release_identity.py --tag v1.9.0
 git tag -a v1.9.0 "$RELEASE_SHA" -m 'Code Mower v1.9.0'
 git push origin refs/tags/v1.9.0
@@ -235,48 +249,54 @@ units, `runners status` still scans `/etc/systemd/system` even under a fresh
 ```bash
 (
   set -euo pipefail
+  PY312="$(command -v python3.12)"
   REINSTALL_BIN="$(command -v code-mower)"
-  test "$("$REINSTALL_BIN" --version)" = "code-mower 1.9.0"
   TMP_RUNNER_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_RUNNER_DIR"' EXIT
   TMP_RUNNER_HOME="$TMP_RUNNER_DIR/home"
   TMP_RUNNER_VENV="$TMP_RUNNER_DIR/audit-runner-venv"
   mkdir -p "$TMP_RUNNER_HOME" "$TMP_RUNNER_DIR/v180"
-  python3.12 -m venv "$TMP_RUNNER_VENV"
+  test "$(env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" "$REINSTALL_BIN" --version)" = "code-mower 1.9.0"
+  env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" \
+    "$PY312" -I -m venv "$TMP_RUNNER_VENV"
   env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" \
     PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
     PIP_INDEX_URL=https://pypi.org/simple/ \
-    "$TMP_RUNNER_VENV/bin/python" -P -m pip download --only-binary :all: --no-deps \
+    "$TMP_RUNNER_VENV/bin/python" -I -m pip download --only-binary :all: --no-deps \
     --dest "$TMP_RUNNER_DIR/v180" code-mower==1.8.0
   V180_WHEEL="$TMP_RUNNER_DIR/v180/code_mower-1.8.0-py3-none-any.whl"
-  python3.12 -c \
+  env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" \
+    "$PY312" -I -c \
     'import hashlib, pathlib, sys; expected = "c9d5bd40f844d1dd38bac93da3ce5b8712b645c000d6cee781377f62f5609ddf"; actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); assert actual == expected, (actual, expected)' \
     "$V180_WHEEL"
   env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" \
     PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
     PIP_INDEX_URL=https://pypi.org/simple/ \
-    "$TMP_RUNNER_VENV/bin/python" -P -m pip install "$V180_WHEEL"
-  test "$("$TMP_RUNNER_VENV/bin/python" -P -m code_mower.cli --version)" = "code-mower 1.8.0"
+    "$TMP_RUNNER_VENV/bin/python" -I -m pip install "$V180_WHEEL"
+  test "$(env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" "$TMP_RUNNER_VENV/bin/python" -I -m code_mower.cli --version)" = "code-mower 1.8.0"
   env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
     PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
     PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
     PIP_INDEX_URL=https://pypi.org/simple/ \
     "$REINSTALL_BIN" runners upgrade --venv-path "$TMP_RUNNER_VENV" --target 1.9.0 --json \
-    | "$TMP_RUNNER_VENV/bin/python" -P -c \
+    | env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" \
+      "$TMP_RUNNER_VENV/bin/python" -I -c \
       'import json, os, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["status"] == "updated" and data["before_version"] == "1.8.0" and data["after_version"] == "1.9.0" and os.path.realpath(data["venv_path"]) == os.path.realpath(sys.argv[1]), data' \
       "$TMP_RUNNER_VENV"
   env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
     PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
     "$TMP_RUNNER_VENV/bin/code-mower" runners status --venv-path "$TMP_RUNNER_VENV" --json \
-    | "$TMP_RUNNER_VENV/bin/python" -P -c \
+    | env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" \
+      "$TMP_RUNNER_VENV/bin/python" -I -c \
       'import json, os, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["healthy"] is True and data["venv_exists"] is True and data["venv_version"] == "1.9.0" and data["version_drift"] is False and data["issues"] == [] and data.get("runners") == [] and os.path.realpath(data["venv_path"]) == os.path.realpath(sys.argv[1]), data' \
       "$TMP_RUNNER_VENV"
   env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
     PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
     "$TMP_RUNNER_VENV/bin/code-mower" self-update --version 1.9.0 --check --skip-runner-venv --json \
-    | "$TMP_RUNNER_VENV/bin/python" -P -c \
+    | env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" \
+      "$TMP_RUNNER_VENV/bin/python" -I -c \
       'import json, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["current_version"] == "1.9.0" and data["target_version"] == "1.9.0" and data["status"] == "up_to_date" and data["update_available"] is False, data'
-  test "$("$TMP_RUNNER_VENV/bin/python" -P -m code_mower.cli --version)" = "code-mower 1.9.0"
+  test "$(env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" "$TMP_RUNNER_VENV/bin/python" -I -m code_mower.cli --version)" = "code-mower 1.9.0"
 )
 ```
 
