@@ -84,8 +84,10 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual((mock_fetch.call_args.kwargs["repo"], mock_fetch.call_args.kwargs["pr"], mock_fetch.call_args.kwargs["sha"]), ("owner/repo", "42", sample_sha))
 
             self.assertEqual(fix_t["post_commit_env"], {"PREFLIGHT_LANE": "auto"})
+            unshallow_cmd = 'if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then git fetch --no-tags --unshallow origin; fi'
+            fetch_base_cmd = 'git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"'
             preflight_cmd = f"code-mower preflight --builder {vendor} --base origin/${{DEFAULT_BRANCH}} --lane ${{PREFLIGHT_LANE}}"
-            self.assertIn(preflight_cmd, fix_t["post_commit_commands"])
+            self.assertEqual(fix_t["post_commit_commands"], [unshallow_cmd, fetch_base_cmd, preflight_cmd])
             pf_argv = [tok.replace("${DEFAULT_BRANCH}", "main").replace("${PREFLIGHT_LANE}", "claude") for tok in shlex.split(preflight_cmd)[2:]]
             parsed_pf = preflight._build_parser().parse_args(pf_argv)
             self.assertEqual((parsed_pf.builder, parsed_pf.base, parsed_pf.lane), (vendor, "origin/main", "claude"))
@@ -139,6 +141,9 @@ class CompanionBotsContractTests(unittest.TestCase):
                 f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
                 f'code-mower preflight --builder {vendor} --base origin/<target-ref> --lane "${{PREFLIGHT_LANE:-auto}}"',
                 f'code-mower preflight --builder {vendor} --base origin/<default-branch> --lane "${{PREFLIGHT_LANE:-auto}}"',
+                'if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then git fetch --no-tags --unshallow origin; fi',
+                'git fetch --no-tags origin "+refs/heads/<target-ref>:refs/remotes/origin/<target-ref>"',
+                'git fetch --no-tags origin "+refs/heads/<default-branch>:refs/remotes/origin/<default-branch>"',
                 "gh api repos/owner/repo", "gh api --paginate repos/owner/repo/issues/<N>/comments",
                 "gh api repos/owner/repo/actions/runs/<RUN_ID>", "gh api --paginate --slurp repos/owner/repo/actions/runs/<RUN_ID>/jobs",
                 "code_mower.audit_publication.attested()", 'run["publication_jobs"]', "python -I",
@@ -183,10 +188,11 @@ class CompanionBotsContractTests(unittest.TestCase):
             ):
                 self.assertIn(phrase, fix_loop_norm, f"{vendor} fix-loop missing {phrase!r}")
             commit_idx = fix_loop.index("Commit first:")
+            unshallow_idx = fix_loop.index('git fetch --no-tags --unshallow origin')
+            fetch_idx = fix_loop.index('git fetch --no-tags origin "+refs/heads/<default-branch>:refs/remotes/origin/<default-branch>"')
             preflight_idx = fix_loop.index(f'code-mower preflight --builder {vendor} --base origin/<default-branch> --lane "${{PREFLIGHT_LANE:-auto}}"')
             push_idx = fix_loop.index("**Push:**")
-            self.assertLess(commit_idx, preflight_idx, f"{vendor} fix-loop must commit before running preflight")
-            self.assertLess(preflight_idx, push_idx, f"{vendor} fix-loop must run preflight before pushing")
+            self.assertTrue(commit_idx < unshallow_idx < fetch_idx < preflight_idx < push_idx, f"{vendor} fix-loop must commit -> unshallow -> fetch base -> preflight -> push")
             for pattern in (r"never\s+\*{0,2}self-audit", r"never\s+\*{0,2}mutate\s+audit\s+labels", r"never\s+\*{0,2}self-approve", r"never\s+use\s+`?gh\s+pr\s+merge\s+--admin`?"):
                 self.assertRegex(guide.lower(), re.compile(pattern), f"{vendor} guide missing guardrail {pattern}")
             self.assertIn("no blank line", guide.lower())

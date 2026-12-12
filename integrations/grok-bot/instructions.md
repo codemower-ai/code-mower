@@ -31,13 +31,11 @@ repository governed by Code Mower.
 
 ## 3. PR Size Budget & Advisory Preflight
 
-- Keep every PR at `<= 600` changed lines (`<= 15` files); split larger work
-  into sequential stacked PRs.
-- Run focused local tests and linters, commit your changes, then run advisory
-  preflight after committing and before every push (for manual local preflight
-  against a non-default target branch, pass `--base origin/<target-ref>`; set
-  `PREFLIGHT_LANE=claude` or `codex` in single-reviewer workspaces):
+- Keep every PR at `<= 600` changed lines (`<= 15` files); split larger work into sequential stacked PRs.
+- Run focused local tests and linters, commit your changes, then fetch target-branch/merge-base history (unshallowing if shallow) and run advisory preflight after committing and before every push (for manual local preflight against a non-default target branch, pass `--base origin/<target-ref>`; set `PREFLIGHT_LANE=claude` or `codex` in single-reviewer workspaces):
   ```bash
+  if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then git fetch --no-tags --unshallow origin; fi
+  git fetch --no-tags origin "+refs/heads/<target-ref>:refs/remotes/origin/<target-ref>"
   code-mower preflight --builder grok --base origin/<target-ref> --lane "${PREFLIGHT_LANE:-auto}"
   ```
 - Fix every blocking finding (exit `1`), recommit (preserving `CODE_MOWER_BUILDER:grok`), and rerun preflight until it exits `0`; on exit `2` or any non-zero CLI/auth/execution error, **stop without pushing** and report the blocker to the maintainer.
@@ -58,8 +56,10 @@ When `codex-audit-blocked` or `claude-audit-blocked` is applied to a `builder:gr
    Do not trust `github-actions[bot]` login + timestamp or any manual substitute check: flatten every page's `jobs` array from `/actions/runs/<RUN_ID>/jobs` into `run["publication_jobs"]` (mirroring `audit_publication.load_run()`), then verify the **latest comment** for the triggering lane exclusively by calling `code_mower.audit_publication.attested()` directly from a **trusted, isolated host installation outside the PR checkout** (e.g., `python -I` from the host's pinned PyPI install, outside the PR repo dir — never import from an editable checkout inside the PR workspace, and pass GitHub API responses strictly as data). `attested()` verifies repository, default branch, `repository_dispatch` event, `run_attempt == 1`, completed `.github/workflows/local-audit-publication.yml` run, receipt job `receipt_name(metadata, comment_id)` binding `comment_id` to canonical `CODE_MOWER_AUDIT_PUBLICATION` metadata SHA-256 for exact `<PR_HEAD_SHA>`, and canonical rendered body matching `CODE_MOWER_AUDIT_RUN` `run_id`/`comment_id`/`body_sha256`. Confirm no newer trusted direct-comment verdict (`BLOCKED` or `PASS`) for the triggering lane on `<PR_HEAD_SHA>` supersedes the selected `attested()` publication (if a newer direct-comment verdict supersedes it, **stop and escalate to the maintainer** and never act on older findings). Verify its verdict is `"BLOCKED"`: if the latest attested verdict for `<PR_HEAD_SHA>` is already `"PASS"`, **skip editing** as superseded; if `"UNKNOWN"`, missing, or `attested()` fails, **stop and escalate to the maintainer**. After `attested()` succeeds, extract metadata with `code_mower.audit_publication.metadata(body)` from the `CODE_MOWER_AUDIT_PUBLICATION` payload and act **only** on complete, non-truncated findings (`findings` non-empty, `findings_truncated is False`, and if `findings_total` is present `findings_total == len(findings)`). If findings are omitted/metadata-only or truncated, **stop immediately and escalate to the maintainer** (no fallback to older or unattested comments). (`code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json` is an optional human-readable convenience CLI only, not an unattested source of truth for automated edits.)
 3. **Fix findings and verify locally:** Published structured findings carry only `(severity, file, line, finding_id, minimized title)` while full review prose stays on the audit runner host. Address every blocking `P0`, `P1`, and `P2` finding cleanly with targeted tests and linters; if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**.
 4. **Commit first:** Commit your fix with `CODE_MOWER_BUILDER:grok` in the final trailer paragraph (directly above `Co-Authored-By:` with no blank line).
-5. **Run preflight after committing and before pushing:**
+5. **Fetch target branch/merge history and run preflight after committing and before pushing:**
    ```bash
+   if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then git fetch --no-tags --unshallow origin; fi
+   git fetch --no-tags origin "+refs/heads/<default-branch>:refs/remotes/origin/<default-branch>"
    code-mower preflight --builder grok --base origin/<default-branch> --lane "${PREFLIGHT_LANE:-auto}"
    ```
    Require `preflight` to exit `0` before pushing: on exit `1` (blocking findings), fix, recommit, and rerun; on exit `2` or any other non-zero CLI/auth/execution error, **stop without pushing** and report the blocker to the maintainer.
@@ -69,8 +69,5 @@ When `codex-audit-blocked` or `claude-audit-blocked` is applied to a `builder:gr
 
 - **Never self-audit** your own PR or strip/mislabel builder provenance.
 - **Never mutate audit labels** (`*-audit-pass`, `*-audit-blocked`, `*-audit-needs-*`).
-- **Never self-approve**, never use `gh pr merge --admin`, and never bypass
-  branch protection. Wait for `code-mower/gate` (`SUCCESS`) and green required
-  CI checks before merge.
-- **Never open per-agent workflow upgrade PRs**; repo workflows are upgraded
-  centrally via `code-mower upgrade`.
+- **Never self-approve**, never use `gh pr merge --admin`, and never bypass branch protection. Wait for `code-mower/gate` (`SUCCESS`) and green required CI checks before merge.
+- **Never open per-agent workflow upgrade PRs**; repo workflows are upgraded centrally via `code-mower upgrade`.
