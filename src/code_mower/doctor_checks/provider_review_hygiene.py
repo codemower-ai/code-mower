@@ -36,8 +36,8 @@ def check_review_hygiene(
             lane=lane_id,
             message="lane is not merge authority; stale terminal-label guard is optional",
         )
-    thin_lanes = (((config.get("profiles") or {}).get("thin") or {}).get("lanes") or ()) if isinstance(config, Mapping) and isinstance(config.get("profiles"), Mapping) else ()
-    if (profile_id == "thin" or (profile_id is None and lane_id in thin_lanes)) and repo_root is not None:
+    thin_prof = config.get("profiles").get("thin") if profile_id is None and isinstance(config, Mapping) and isinstance(config.get("profiles"), Mapping) else None
+    if (profile_id == "thin" or (profile_id is None and isinstance(thin_prof, Mapping) and isinstance(thin_prof.get("lanes"), (list, tuple)) and lane_id in thin_prof["lanes"])) and repo_root is not None:
         from .. import agent_rules as cm_agent_rules
         try:
             det = cm_agent_rules.detect_thin_gate_caller_in_repo(repo_root)

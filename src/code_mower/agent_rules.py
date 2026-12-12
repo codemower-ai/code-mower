@@ -786,11 +786,11 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             )
         if "pr_number" in with_block:
             raw_pr = with_block["pr_number"]
-            if not isinstance(raw_pr, str) or " ".join(raw_pr.split()) != _STD_THIN_PR_NUMBER_EXPR:
+            if not isinstance(raw_pr, str) or " ".join(raw_pr.split()) != ("${{ needs.resolve.outputs.pr_number || github.event.inputs.pr_number || '' }}" if has_resolve else _STD_THIN_PR_NUMBER_EXPR):
                 raise ValueError("existing thin gate workflow customizes with.pr_number; reconcile manually")
         if "head_sha" in with_block:
             raw_sha = with_block["head_sha"]
-            if not isinstance(raw_sha, str) or " ".join(raw_sha.split()) != _STD_THIN_HEAD_SHA_EXPR:
+            if not isinstance(raw_sha, str) or " ".join(raw_sha.split()) != ("${{ needs.resolve.outputs.head_sha || github.event.inputs.head_sha || '' }}" if has_resolve else _STD_THIN_HEAD_SHA_EXPR):
                 raise ValueError("existing thin gate workflow customizes with.head_sha; reconcile manually")
         rt_ref: str | None = None
         if "runtime_ref" in with_block:
