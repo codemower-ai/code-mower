@@ -7,8 +7,9 @@ import dataclasses
 import hashlib
 import json
 import unittest
+from unittest import mock
 
-from code_mower import delta_envelope as de
+from code_mower import audit_publication, delta_envelope as de
 
 BASE_1, BASE_2, HEAD_1, HEAD_2 = "1" * 40, "2" * 40, "a" * 40, "b" * 40
 TS = "2026-04-01T12:00:00Z"
@@ -23,8 +24,8 @@ def _policy(**overrides: object) -> str:
 def _envelope(**overrides: object) -> de.AuditEnvelope:
     kw: dict[str, object] = dict(
         base_sha=BASE_1, head_sha=HEAD_1, policy_digest=_policy(), lane="claude",
-        blocker_severities=("P0", "P1", "P2"), finding_ids=("F1", "claude:deadbeef"),
-        verdict="BLOCKED", created_at=TS,
+        blocker_severities=("P0", "P1", "P2"), finding_ids=("F1", "codex:89de0e492c4cd3d1c344"),
+        findings_complete=True, verdict="BLOCKED", created_at=TS,
     )
     kw.update(overrides)
     return de.AuditEnvelope(**kw)  # type: ignore[arg-type]
@@ -89,14 +90,23 @@ class AuditEnvelopeAndMarkerTests(unittest.TestCase):
         mutations = [
             {"schema_version": "code_mower.deltaEnvelope.v2"}, {"base_sha": "A" * 40}, {"head_sha": "short"},
             {"policy_digest": "f" * 63}, {"lane": "Claude!"}, {"blocker_severities": []},
-            {"blocker_severities": ["P0", "P0"]}, {"blocker_severities": "P0"}, {"finding_ids": ["bad id"]},
-            {"finding_ids": ["F1", "F1"]}, {"finding_ids": [f"F{i}" for i in range(de.MAX_FINDING_IDS + 1)]},
+            {"blocker_severities": ["P0", "P0"]}, {"blocker_severities": "P0"},
+            {"finding_ids": ["bad id"]}, {"finding_ids": ["F0"]}, {"finding_ids": ["secret_token_abc"]},
+            {"finding_ids": ["claude:nothex!"]}, {"finding_ids": ["F1", "F1"]},
+            {"finding_ids": [f"F{i}" for i in range(1, de.MAX_FINDING_IDS + 2)]},
+            {"findings_complete": 1}, {"findings_complete": "true"}, {"findings_complete": None},
             {"verdict": "UNKNOWN"}, {"created_at": "2026-04-01T12:00:00"},
             {"created_at": "2026-04-01 12:00:00Z"}, {"created_at": "not-a-timestamp"},
         ]
         for patch in mutations:
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 de.AuditEnvelope.from_dict({**base, **patch})
+        env_ok = _envelope()
+        with mock.patch.object(audit_publication, "contains_unsafe_finding_text", return_value=True):
+            with self.assertRaises(ValueError):
+                de.AuditEnvelope.from_dict(base)
+            with self.assertRaises(ValueError):
+                de.format_envelope_marker(env_ok)
 
     def test_marker_roundtrip_and_tamper_rejection(self) -> None:
         env = _envelope()
@@ -106,7 +116,8 @@ class AuditEnvelopeAndMarkerTests(unittest.TestCase):
         flipped_token = ("A" if token[0] != "A" else "B") + token[1:]
         flipped_digest = ("0" if digest[0] != "0" else "1") + digest[1:]
         dup_key_raw = json.dumps(env.to_dict()).replace('"lane":', '"lane":"claude","lane":', 1).encode("utf-8")
-        missing_field = {k: v for k, v in env.to_dict().items() if k != "policy_digest"}
+        missing_field = {k: v for k, v in env.to_dict().items() if k != "findings_complete"}
+        non_bool_complete = {**env.to_dict(), "findings_complete": 1}
         bad_markers = [
             "", "no marker here", f"{marker}\n{marker}", f"CODE_MOWER_DELTA_ENVELOPE\n{marker}",
             f"<!-- {de.ENVELOPE_MARKER_NAME}: {flipped_token}.{digest} -->",
@@ -114,7 +125,8 @@ class AuditEnvelopeAndMarkerTests(unittest.TestCase):
             f"<!-- {de.ENVELOPE_MARKER_NAME}: {token} -->",
             f"<!-- {de.ENVELOPE_MARKER_NAME}: !!!.{digest} -->",
             f"<!-- {de.ENVELOPE_MARKER_NAME}: {'A' * (de.MAX_MARKER_TOKEN_BYTES + 4)}.{digest} -->",
-            _signed_marker(dup_key_raw), _signed_marker(json.dumps(missing_field).encode("utf-8")), _signed_marker(b"\xff\xfe"),
+            _signed_marker(dup_key_raw), _signed_marker(json.dumps(missing_field).encode("utf-8")),
+            _signed_marker(json.dumps(non_bool_complete).encode("utf-8")), _signed_marker(b"\xff\xfe"),
         ]
         for body in bad_markers:
             with self.subTest(body=body[:60]):
@@ -137,7 +149,7 @@ class DeltaEligibilityTests(unittest.TestCase):
     def test_happy_path_and_exact_thresholds(self) -> None:
         res = self._eval(current_blocker_severities=["P2", "P0", "P1"])
         self.assertEqual((res.mode, res.is_delta, res.reason_code), ("delta", True, "ELIGIBLE_DELTA"))
-        self.assertEqual((res.prior_head_sha, res.prior_finding_ids), (HEAD_1, ("F1", "claude:deadbeef")))
+        self.assertEqual((res.prior_head_sha, res.prior_finding_ids), (HEAD_1, ("F1", "codex:89de0e492c4cd3d1c344")))
         self.assertIn(HEAD_1[:12], res.reason)
         self.assertEqual(self._eval(delta_bytes=de.DEFAULT_MAX_DELTA_BYTES, delta_files=de.DEFAULT_MAX_DELTA_FILES).mode, "delta")
         self.assertEqual(self._eval(delta_bytes=0, delta_files=0).mode, "delta")
@@ -186,6 +198,7 @@ class DeltaEligibilityTests(unittest.TestCase):
             ("INVALID_DELTA_METRICS", {"delta_files": False}),
             ("DELTA_BYTES_EXCEEDED", {"delta_bytes": de.DEFAULT_MAX_DELTA_BYTES + 1}),
             ("DELTA_FILES_EXCEEDED", {"delta_files": de.DEFAULT_MAX_DELTA_FILES + 1}),
+            ("INCOMPLETE_PRIOR_FINDINGS", {"prior_envelope": _envelope(findings_complete=False)}),
             ("EMPTY_PRIOR_FINDINGS", {"prior_envelope": _envelope(finding_ids=())}),
         ]
         for expected_code, overrides in cases:

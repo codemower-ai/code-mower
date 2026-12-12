@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
+from . import audit_publication
+
 SCHEMA_VERSION = "code_mower.deltaEnvelope.v1"
 POLICY_DIGEST_SCHEMA = "code_mower.deltaPolicyDigest.v1"
 ENVELOPE_MARKER_NAME = "CODE_MOWER_DELTA_ENVELOPE"
@@ -21,12 +23,12 @@ DEFAULT_MAX_DELTA_BYTES, DEFAULT_MAX_DELTA_FILES = 60_000, 25
 MAX_FINDING_IDS, MAX_MARKER_TOKEN_BYTES, MAX_DECODED_PAYLOAD_BYTES = 100, 32 * 1024, 24 * 1024
 VALID_VERDICTS = frozenset({"PASS", "BLOCKED"})
 SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
-ENVELOPE_FIELDS = frozenset({"schema_version", "base_sha", "head_sha", "policy_digest", "lane", "blocker_severities", "finding_ids", "verdict", "created_at"})
+ENVELOPE_FIELDS = frozenset({"schema_version", "base_sha", "head_sha", "policy_digest", "lane", "blocker_severities", "finding_ids", "findings_complete", "verdict", "created_at"})
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 LANE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-FINDING_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+FINDING_ID_RE = audit_publication.FINDING_ID_RE
 ANY_ENVELOPE_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE\b[^>]*-->", flags=re.IGNORECASE)
 STRICT_ENVELOPE_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+)\.([0-9a-f]{64})\s*-->$")
 
@@ -54,7 +56,12 @@ def _require_finding_ids(values: object, *, allow_list: bool) -> tuple[str, ...]
     seen: set[str] = set()
     items: list[str] = []
     for raw in values:
-        if type(raw) is not str or FINDING_ID_RE.fullmatch(raw) is None or raw in seen:
+        if (
+            type(raw) is not str
+            or FINDING_ID_RE.fullmatch(raw) is None
+            or audit_publication.contains_unsafe_finding_text(raw, check_high_entropy=False)
+            or raw in seen
+        ):
             raise ValueError(f"invalid or duplicate finding_id: {raw!r}")
         seen.add(raw)
         items.append(raw)
@@ -148,6 +155,7 @@ class AuditEnvelope:
     lane: str
     blocker_severities: tuple[str, ...]
     finding_ids: tuple[str, ...]
+    findings_complete: bool
     verdict: str
     created_at: str
     schema_version: str = SCHEMA_VERSION
@@ -161,6 +169,8 @@ class AuditEnvelope:
         _require_match(self.lane, LANE_RE, "invalid lane identifier")
         object.__setattr__(self, "blocker_severities", _require_blocker_severities(self.blocker_severities, allow_list=False))
         _require_finding_ids(self.finding_ids, allow_list=False)
+        if type(self.findings_complete) is not bool:
+            raise ValueError("findings_complete must be a boolean")
         if type(self.verdict) is not str or self.verdict not in VALID_VERDICTS:
             raise ValueError(f"invalid verdict: {self.verdict!r}")
         _require_created_at(self.created_at)
@@ -170,7 +180,7 @@ class AuditEnvelope:
             "schema_version": self.schema_version, "base_sha": self.base_sha, "head_sha": self.head_sha,
             "policy_digest": self.policy_digest, "lane": self.lane,
             "blocker_severities": list(self.blocker_severities), "finding_ids": list(self.finding_ids),
-            "verdict": self.verdict, "created_at": self.created_at,
+            "findings_complete": self.findings_complete, "verdict": self.verdict, "created_at": self.created_at,
         }
 
     @classmethod
@@ -185,7 +195,7 @@ class AuditEnvelope:
             policy_digest=data["policy_digest"], lane=data["lane"],
             blocker_severities=_require_blocker_severities(data["blocker_severities"], allow_list=True),
             finding_ids=_require_finding_ids(data["finding_ids"], allow_list=True),
-            verdict=data["verdict"], created_at=data["created_at"],
+            findings_complete=data["findings_complete"], verdict=data["verdict"], created_at=data["created_at"],
         )
 
 
@@ -298,6 +308,8 @@ def evaluate_delta_eligibility(
         return _full("DELTA_BYTES_EXCEEDED", f"delta_bytes ({delta_bytes}) exceeds limit ({max_delta_bytes}); running full audit")
     if delta_files > max_delta_files:
         return _full("DELTA_FILES_EXCEEDED", f"delta_files ({delta_files}) exceeds limit ({max_delta_files}); running full audit")
+    if prior_envelope.findings_complete is not True:
+        return _full("INCOMPLETE_PRIOR_FINDINGS", "prior envelope findings are truncated or incomplete; running full audit")
     if not prior_envelope.finding_ids:
         return _full("EMPTY_PRIOR_FINDINGS", "prior envelope has no blocking finding IDs; running full audit")
     return DeltaEligibility(
