@@ -57,7 +57,11 @@ def _is_parsed_gate_publisher(text: str) -> bool:
                 and (
                     "CODE_MOWER_GATE_LANES_JSON" in run_text
                     or "CODE_MOWER_GATE_CONTEXT" in run_text
-                    or ("code-mower/gate" in run_text and "/statuses/" in run_text)
+                    or (
+                        "code-mower/gate" in run_text
+                        and "/statuses/" in run_text
+                        and any(tok in run_text for tok in ("-X POST", "-XPOST", "--method POST", "--method=POST", "createCommitStatus", '"POST"', "'POST'"))
+                    )
                 )
             ):
                 return True

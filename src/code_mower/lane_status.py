@@ -477,6 +477,8 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
                 lookup_failed = True
                 continue
         if state is None:
+            if not maybe_truncated:
+                blocked.add(Path(rel).name)
             continue
         if state != "active":
             blocked.add(Path(rel).name)

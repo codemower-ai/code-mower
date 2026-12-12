@@ -1514,7 +1514,7 @@ class CodexAuditPrTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             gm_wt = Path(tmp) / "repo"
             gm_wt.mkdir()
-            (gm_wt / ".gitmodules").write_text('[submodule "vendor/lib"]\n\tpath = vendor/lib\n\turl = https://example.com/lib.git\n\tignore = all\n', encoding="utf-8")
+            (gm_wt / ".gitmodules").write_bytes(b'[submodule "vendor/lib"]\n\tpath = vendor/lib\n\turl = https://example.com/lib.git\n\tignore = all\n[submodule "vendor/nonutf8\xff"]\n\tpath = vendor/nonutf8\n\tignore = all\n')
             gm_seen: list[dict[str, str]] = []
             def _fake_gm_run(cmd, **kw):
                 gm_seen.append(dict(kw.get("env") or {}))
@@ -1526,6 +1526,7 @@ class CodexAuditPrTests(unittest.TestCase):
             pairs = {(gm_seen[0].get(f"GIT_CONFIG_KEY_{i}"), gm_seen[0].get(f"GIT_CONFIG_VALUE_{i}")) for i in range(int(gm_seen[0].get("GIT_CONFIG_COUNT") or 0))}
             self.assertIn(("diff.ignoreSubmodules", "none"), pairs)
             self.assertIn(("submodule.vendor/lib.ignore", "none"), pairs)
+            self.assertIn((cap.os.fsdecode(b"submodule.vendor/nonutf8\xff.ignore"), "none"), pairs)
 
 
 if __name__ == "__main__":

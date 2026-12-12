@@ -1609,18 +1609,20 @@ def run_codex_review(
             cfg_cmds: list[list[str]] = []
             gitmodules = worktree_path / ".gitmodules"
             if gitmodules.is_file() and not gitmodules.is_symlink():
-                cfg_cmds.append(["git", "config", "--no-includes", "--file", str(gitmodules), "--name-only", "--get-regexp", r"^submodule\..*\.ignore$"])
+                cfg_cmds.append(["git", "config", "--no-includes", "--file", str(gitmodules), "-z", "--name-only", "--list"])
             if (worktree_path / ".git").exists():
-                cfg_cmds.append(["git", "-C", str(worktree_path), "config", "--local", "--no-includes", "--name-only", "--get-regexp", r"^submodule\..*\.ignore$"])
+                cfg_cmds.append(["git", "-C", str(worktree_path), "config", "--local", "--no-includes", "-z", "--name-only", "--list"])
             seen_keys: set[str] = set()
             for cfg_cmd in cfg_cmds:
                 try:
-                    probe = subprocess.run(cfg_cmd, check=False, capture_output=True, text=True, timeout=5)
+                    probe = subprocess.run(cfg_cmd, check=False, capture_output=True, text=False, timeout=5)
                 except (OSError, subprocess.TimeoutExpired):
                     continue
-                if probe.returncode == 0:
-                    for raw_key in probe.stdout.splitlines():
-                        key = raw_key.strip()
+                if probe.returncode == 0 and probe.stdout:
+                    for raw_key in probe.stdout.split(b"\x00"):
+                        if not raw_key:
+                            continue
+                        key = os.fsdecode(raw_key).strip()
                         if key.startswith("submodule.") and key.endswith(".ignore") and key not in seen_keys and not any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
                             seen_keys.add(key)
                             git_overrides.append((key, "none"))
