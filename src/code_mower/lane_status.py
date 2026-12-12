@@ -439,16 +439,16 @@ def _matching_checkout(checkout: str | Path | None, repo: str) -> Path | None:
         return Path(checkout)
 
 
-def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) -> str | None:
+def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) -> tuple[str | None, set[str]]:
     import base64
     from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS, _gate_workflow_info
     try:
         payload = gh_json_runner(["workflow", "list", "--repo", repo, "--all", "--json", "path,name,state"])
     except LaneStatusUnavailable:
-        return None
+        return None, set()
     items = payload.get("workflows") if isinstance(payload, Mapping) else payload
     by_path = {_text(w.get("path")): str(w.get("state") or "active").lower() for w in items if isinstance(w, Mapping)} if isinstance(items, list) else {}
-    maybe_truncated, found_unusable = isinstance(items, list) and len(items) >= 50, False
+    maybe_truncated, found_unusable, disabled = isinstance(items, list) and len(items) >= 50, False, set()
     for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
         state = by_path.get(rel)
         if state is None and maybe_truncated:
@@ -459,6 +459,8 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
                 state = None
         if state is None:
             continue
+        if state != "active":
+            disabled.add(Path(rel).name)
         try:
             blob = gh_json_runner(["api", f"repos/{repo}/contents/{rel}"])
             raw = blob.get("content") if isinstance(blob, Mapping) else None
@@ -467,9 +469,9 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
             continue
         recognized, dispatchable = _gate_workflow_info(text, allow_standard=allow_std) if text else (False, False)
         if recognized and dispatchable and state == "active":
-            return Path(rel).name
+            return Path(rel).name, disabled
         found_unusable = found_unusable or recognized
-    return "" if found_unusable else None
+    return ("" if found_unusable else None), disabled
 def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None, workflow_name: str | None = None) -> str:
     if not repo or not number or not head_sha or workflow_name == "":
         return ""
@@ -682,8 +684,9 @@ def _remote(
     gate_wf: str | None = None
     if raw_prs:
         from .agent_rules import installed_gate_workflow_filename
-        remote_wf = _remote_gate_workflow_filename(repo, gh_json_runner)
-        gate_wf = remote_wf if remote_wf is not None else installed_gate_workflow_filename(_matching_checkout(checkout, repo))
+        remote_wf, disabled_wfs = _remote_gate_workflow_filename(repo, gh_json_runner)
+        local_wf = installed_gate_workflow_filename(_matching_checkout(checkout, repo)) if remote_wf is None else remote_wf
+        gate_wf = "" if remote_wf is None and local_wf in disabled_wfs else local_wf
     prs = [
         _summarize_pr(repo, pr, now, stale_minutes, repo_root=checkout, gate_workflow=gate_wf)
         for pr in raw_prs
