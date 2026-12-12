@@ -52,7 +52,7 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             m_b, m_p = cfg_mod.merge_trusted_audit_policy(None, None, t_b, t_p)
             self.assertEqual((t_b, t_p, cfg_mod.resolve_live_blocker_policy(m_p, {"docs/": "solo"}, m_b, ("docs/readme.md",))[1]), (frozenset({"P0", "P1", "P2"}), "regulated", frozenset({"P0", "P1", "P2"})))
         t_tb, t_tp = cfg_mod.load_trusted_audit_policy(Path("."), sha, lambda _r, a: ok_ls if a[0] == "ls-tree" else "audit:\n  policy_profile: team\n")
-        self.assertEqual((t_tb, t_tp, cfg_mod.resolve_live_blocker_policy(t_tp, {"docs/": "solo"}, t_tb, ("docs/readme.md",))[1], cfg_mod.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), ("src/app.py",))[1]), (None, "team", frozenset({"P0", "P1"}), frozenset({"P0", "P1"})))
+        self.assertEqual((t_tb, t_tp, cfg_mod.resolve_live_blocker_policy(t_tp, {"docs/": "solo"}, t_tb, ("docs/readme.md",))[1], cfg_mod.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), ("src/app.py",))[1]), (frozenset({"P0", "P1", "P2"}), "team", frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1"})))
         for crit in ((".github/workflows/ci.yml",), ("auth/jwt.py",), ("src/code_mower/config.py",), None, ()):
             for floor in (frozenset({"P0", "P1"}), frozenset({"P0", "P1", "P2"})):
                 res, eff, _ = cfg_mod.resolve_live_blocker_policy(None, {}, floor, crit); self.assertEqual((res.profile.name if res else None, eff), ("regulated", frozenset({"P0", "P1", "P2"})))  # noqa: E702
