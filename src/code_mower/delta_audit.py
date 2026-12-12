@@ -38,12 +38,6 @@ DEFAULT_MAX_DIFF_BYTES, MAX_NAME_ONLY_BYTES, MAX_CHANGED_FILES = 60_000, 256 * 1
 MAX_MARKER_TOKEN_BYTES, MAX_DECODED_PAYLOAD_BYTES = 64 * 1024, 64 * 1024
 DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE = (
-    "Round-1 exhaustive review: enumerate ALL distinct P0/P1/P2 findings in this single pass "
-    "(ranked by severity P0 -> P1 -> P2, with no artificial count cap) rather than stopping after "
-    "the first 1-2 findings so the author can address every real blocker before follow-up review "
-    "rounds. Keep every finding concrete and evidence-backed; do not pad with speculative nits."
-)
 DELTA_AUDIT_REVIEWER_GUIDANCE = (
     "1. Verify whether each prior blocking finding listed in the delta context data is resolved in the current PR.\n"
     "2. Focus primary scrutiny on newly changed code since the prior round.\n"

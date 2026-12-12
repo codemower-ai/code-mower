@@ -32,14 +32,7 @@ from .github_pr import (
     fetch_pull_request_files,
     post_pr_comment,
 )
-from .process import (
-    DEFAULT_HOME_ENV_KEYS,
-    active_python_venv_path,
-    build_allowlisted_child_env,
-    prepend_venv_to_env,
-    resolve_reviewer_venv_path,
-    venv_has_python,
-)
+from .process import DEFAULT_HOME_ENV_KEYS, build_allowlisted_child_env
 from .pr_worktree import (
     FetchedHeadMismatch,
     create_temp_worktree,
@@ -131,10 +124,6 @@ __all__ = [
     "remove_worktree",
     "verify_checkout_at_head",
     "working_tree_status",
-    "active_python_venv_path",
     "build_allowlisted_child_env",
-    "prepend_venv_to_env",
-    "resolve_reviewer_venv_path",
-    "venv_has_python",
     "write_audit_verdict_artifact",
 ]
