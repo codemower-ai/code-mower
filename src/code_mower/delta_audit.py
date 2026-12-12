@@ -49,8 +49,9 @@ DELTA_AUDIT_REVIEWER_GUIDANCE = (
     "2. Scope your audit to the incremental delta hunk (newly changed code since the prior audited SHA) "
     "and any P0/P1/P2 regressions it introduces — including regressions caused by the delta whose best "
     "reported line is an unchanged caller or consumer line in the PR diff.\n"
-    "3. Do not re-litigate unrelated pre-existing P2/P3 nits on unchanged code unaffected by the delta; "
-    "on unaffected unchanged lines, only report an unresolved prior blocking finding or a newly exposed P0/P1 defect."
+    "3. Do not re-litigate unrelated pre-existing stylistic/speculative P2/P3 nits on unchanged code unaffected by the delta; "
+    "on unaffected unchanged lines, still report any unresolved prior blocking finding, any newly exposed P0/P1 defect, "
+    "or any finding made newly blocking by updated blocker policy or expired decision overrides."
 )
 DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE = (
     "1. Verify whether each prior blocking finding listed in the delta context data is resolved in the current PR.\n"
@@ -473,8 +474,14 @@ def build_delta_audit_context(
     )
 
 
-def is_incremental_delta_usable(context: DeltaAuditContext) -> bool:
+def is_incremental_delta_usable(
+    context: DeltaAuditContext,
+    *,
+    policy_context_unchanged: bool = True,
+) -> bool:
     """Return True only after a prior BLOCKED round with complete findings, matching base, and intact delta."""
+    if not policy_context_unchanged:
+        return False
     if context.prev_head_sha is None:
         return False
     if context.prior_verdict != "BLOCKED":

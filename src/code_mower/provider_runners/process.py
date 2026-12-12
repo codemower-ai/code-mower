@@ -39,16 +39,29 @@ def active_python_venv_path(
         return None
 
 
-def _path_within_any(candidate: Path, untrusted_roots: Iterable[Path]) -> bool:
+def _resolve_for_trust_check(path: Path, *, require_exists: bool = False) -> Path:
+    """Resolve ``path`` with ``strict=True`` so symlink loops fail on Python 3.12+ and 3.13+."""
     try:
-        cand_forms = (Path(os.path.abspath(str(candidate))), candidate.resolve())
+        return path.resolve(strict=True)
+    except FileNotFoundError:
+        if require_exists or path.is_symlink():
+            raise
+        return path.resolve(strict=False)
+
+
+def _path_within_any(candidate: Path, untrusted_roots: Iterable[Path], *, require_exists: bool = False) -> bool:
+    try:
+        cand_forms = (
+            Path(os.path.abspath(str(candidate))),
+            _resolve_for_trust_check(candidate, require_exists=require_exists),
+        )
     except (OSError, RuntimeError):
         return True
     for root in untrusted_roots:
         if not str(root) or str(root) == ".":
             continue
         try:
-            root_forms = (Path(os.path.abspath(str(root))), root.resolve())
+            root_forms = (Path(os.path.abspath(str(root))), _resolve_for_trust_check(root))
         except (OSError, RuntimeError):
             return True
         if any(c == r or c.is_relative_to(r) for c in cand_forms for r in root_forms):
@@ -64,7 +77,7 @@ def _venv_within_untrusted(candidate: Path, untrusted_roots: Iterable[Path]) -> 
     if _path_within_any(candidate, roots) or _path_within_any(candidate / "bin", roots):
         return True
     try:
-        bin_dir = candidate.resolve() / "bin"
+        bin_dir = _resolve_for_trust_check(candidate) / "bin"
     except (OSError, RuntimeError):
         return True
     if _path_within_any(bin_dir, roots):
@@ -73,7 +86,7 @@ def _venv_within_untrusted(candidate: Path, untrusted_roots: Iterable[Path]) -> 
         try:
             with os.scandir(bin_dir) as entries:
                 for entry in entries:
-                    if _path_within_any(Path(entry.path), roots):
+                    if _path_within_any(Path(entry.path), roots, require_exists=True):
                         return True
         except (OSError, RuntimeError):
             return True

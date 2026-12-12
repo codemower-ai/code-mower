@@ -1519,6 +1519,25 @@ class CodexAuditPrTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False), mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=fake_run):
                 cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True), wt)
                 cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True, ignore_user_config=False), wt)
+            # Private user developer_instructions must be redacted in progress logs and CalledProcessError/TimeoutExpired.
+            progress_buf = StringIO()
+            failing_cfg = cap.AuditConfig(
+                github_token="", repo_paths={}, disable_venv=True, ignore_user_config=False,
+                progress=cap.AuditProgress("codex-audit", stream=progress_buf, heartbeat_seconds=0),
+            )
+            with (
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False),
+                mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
+                mock.patch.object(cap.subprocess, "run", return_value=subprocess.CompletedProcess(["codex"], 1, stdout="", stderr="fail")),
+            ):
+                with self.assertRaises(subprocess.CalledProcessError) as err_ctx:
+                    cap.run_codex_review(failing_cfg, wt)
+            import urllib.parse
+            logged_progress = urllib.parse.unquote(progress_buf.getvalue())
+            self.assertNotIn("Keep custom policy", logged_progress)
+            self.assertIn("developer_instructions=<redacted>", logged_progress)
+            self.assertNotIn("Keep custom policy", str(err_ctx.exception))
+            self.assertIn("developer_instructions=<redacted>", err_ctx.exception.cmd)
         self.assertIn("review", seen_cmds[0])
         self.assertIn(f"developer_instructions={cap._encode_toml_basic_string(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}", seen_cmds[0])
         expected_combined = f"Keep custom policy 🚀.\n\n{delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE}"
@@ -1551,7 +1570,11 @@ class CodexAuditPrTests(unittest.TestCase):
             (loop_venv / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
             (loop_venv / "bin" / "loop_a").symlink_to(loop_venv / "bin" / "loop_b")
             (loop_venv / "bin" / "loop_b").symlink_to(loop_venv / "bin" / "loop_a")
-            for bad_venv in (repo_dir / ".venv", symlink_venv, exec_symlink_venv, loop_venv):
+            dangling_venv = root / "dangling-venv"
+            (dangling_venv / "bin").mkdir(parents=True)
+            (dangling_venv / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+            (dangling_venv / "bin" / "broken").symlink_to(root / "does-not-exist-target")
+            for bad_venv in (repo_dir / ".venv", symlink_venv, exec_symlink_venv, loop_venv, dangling_venv):
                 with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(bad_venv)}, clear=True):
                     blocked = cap._build_subprocess_env(None, untrusted_roots=(repo_dir,))
                     self.assertEqual(blocked["PATH"], "/usr/bin:/bin")

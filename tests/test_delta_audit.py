@@ -311,6 +311,8 @@ class DeltaAuditTests(unittest.TestCase):
         delta_prompt = claude_audit_pr._review_prompt(**kwargs, delta_context_text="## Prior Round Context\n- [P1] F1", delta_usable=True)
         self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, delta_prompt)
         self.assertNotIn(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE, delta_prompt)
+        self.assertIn("updated blocker policy or expired decision overrides", delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE)
+        self.assertFalse(delta_audit.is_incremental_delta_usable(usable_ctx, policy_context_unchanged=False))
         fb_prompt = claude_audit_pr._review_prompt(**kwargs, delta_context_text="## Prior Round Context\n- [P1] F1", delta_usable=False)
         self.assertIn(delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE, fb_prompt)
         self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, fb_prompt)

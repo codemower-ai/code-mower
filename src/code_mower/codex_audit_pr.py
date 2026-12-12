@@ -1459,6 +1459,14 @@ def _encode_toml_basic_string(text: str) -> str:
     return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
+def _redact_codex_command(command: List[str]) -> List[str]:
+    """Mask inline ``developer_instructions=...`` values before logging or raising errors."""
+    return [
+        "developer_instructions=<redacted>" if arg.startswith("developer_instructions=") else arg
+        for arg in command
+    ]
+
+
 def _codex_review_developer_instructions(config: AuditConfig) -> str:
     guidance = code_mower_delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE
     if config.ignore_user_config:
@@ -1554,10 +1562,12 @@ def run_codex_review(
                 config.venv_path, temp_dir=scratch_tmp, disable_venv=config.disable_venv,
                 include_active_venv=not config.disable_venv, untrusted_roots=untrusted_roots,
             )
+        redacted_command = _redact_codex_command(command)
         run_kwargs: Dict[str, Any] = {
             "progress": config.progress or AuditProgress("codex-audit"),
             "phase": "codex-review",
             "run": subprocess.run,
+            "redacted_command": redacted_command,
             "cwd": str(cwd),
             "capture_output": True,
             "text": True,
@@ -1566,14 +1576,22 @@ def run_codex_review(
         }
         if prompt:
             run_kwargs["input"] = prompt
-        result = run_subprocess_with_progress(
-            command,
-            **run_kwargs,
-        )
+        try:
+            result = run_subprocess_with_progress(
+                command,
+                **run_kwargs,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise subprocess.TimeoutExpired(
+                redacted_command,
+                exc.timeout,
+                output=exc.output,
+                stderr=exc.stderr,
+            ) from None
         if result.returncode != 0:
             raise subprocess.CalledProcessError(
                 result.returncode,
-                command,
+                redacted_command,
                 output=result.stdout,
                 stderr=result.stderr,
             )
