@@ -1675,10 +1675,10 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertEqual(env_sym["PATH"], "/usr/bin:/bin")
             self.assertNotIn("VIRTUAL_ENV", env_sym)
             self.assertIn("outside the audited checkout", sym_err.getvalue())
-            # Activated checkout-local .venv inherited in PATH and VIRTUAL_ENV is scrubbed even with no replacement venv.
+            # Activated checkout-local .venv and relative/empty PATH entries are scrubbed even with no replacement venv.
             inherited = {
-                "PATH": f"{repo_dir / '.venv' / 'bin'}{os.pathsep}/usr/bin:/bin",
-                "VIRTUAL_ENV": str(repo_dir / ".venv"),
+                "PATH": os.pathsep.join(["", ".", ".venv/bin", str(repo_dir / ".venv" / "bin"), "/usr/bin", "/bin"]),
+                "VIRTUAL_ENV": ".venv",
             }
             scrubbed = pr_process.prepend_venv_to_env(dict(inherited), None, untrusted_roots=(repo_dir,))
             self.assertEqual(scrubbed["PATH"], "/usr/bin:/bin")

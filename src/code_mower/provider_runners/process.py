@@ -180,11 +180,11 @@ def prepend_venv_to_env(
         if existing_path:
             safe_entries = [
                 entry for entry in existing_path.split(os.pathsep)
-                if entry and not _path_within_any(Path(entry), roots)
+                if entry and os.path.isabs(entry) and not _path_within_any(Path(entry), roots)
             ]
             env["PATH"] = os.pathsep.join(safe_entries)
         inherited_venv = env.get("VIRTUAL_ENV")
-        if inherited_venv and _venv_within_untrusted(Path(inherited_venv), roots):
+        if inherited_venv and (not os.path.isabs(inherited_venv) or _venv_within_untrusted(Path(inherited_venv), roots)):
             env.pop("VIRTUAL_ENV", None)
     if venv_path is None or str(venv_path) in ("", "."):
         return env

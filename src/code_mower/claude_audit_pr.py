@@ -1848,7 +1848,8 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 print("  decision registry: included", file=sys.stderr, flush=True)
 
         policy_digest = code_mower_delta_audit.compute_policy_digest(
-            policy_profile=config.policy_profile,
+            policy_profile=effective_policy_profile or config.policy_profile,
+            path_profile_rules=config.path_profile_rules,
             decision_context=decision_registry_context,
         )
         config = replace(config, policy_digest=policy_digest)

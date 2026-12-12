@@ -280,10 +280,27 @@ class DeltaAuditTests(unittest.TestCase):
         self.assertIn("audit the full PR diff", delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE)
         self.assertNotIn(f"up to {audit_publication.MAX_FINDINGS}", delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE)
 
+        from code_mower import policy_profiles
         base_a, base_b = "1" * 40, "2" * 40
         pol_a = delta_audit.compute_policy_digest(policy_profile="team", decision_context="DEC-1 active")
         pol_b = delta_audit.compute_policy_digest(policy_profile="regulated", decision_context="DEC-1 active")
         self.assertNotEqual(pol_a, pol_b)
+        same_name_strict = policy_profiles.PolicyProfile(
+            name="team", blocking_severities=("P0", "P1"), advisory_severities=("P2", "P3"),
+            default_fail_on="P1", require_independent_peers=1,
+        )
+        same_name_wide = policy_profiles.PolicyProfile(
+            name="team", blocking_severities=("P0", "P1", "P2"), advisory_severities=("P3",),
+            default_fail_on="P2", require_independent_peers=1,
+        )
+        self.assertNotEqual(
+            delta_audit.compute_policy_digest(policy_profile=same_name_strict),
+            delta_audit.compute_policy_digest(policy_profile=same_name_wide),
+        )
+        self.assertNotEqual(
+            delta_audit.compute_policy_digest(policy_profile="team", path_profile_rules={"auth/": "regulated"}),
+            delta_audit.compute_policy_digest(policy_profile="team", path_profile_rules={"src/": "regulated"}),
+        )
         intact = delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=False, changed_files=("a.py",), diff_text="+x\n", diff_bytes=3)
         blocker = (delta_audit.PriorFinding("F1", "P1", "a.py", 1, "Bug"),)
         usable_ctx = delta_audit.DeltaAuditContext(
@@ -349,6 +366,14 @@ class DeltaAuditTests(unittest.TestCase):
             self.assertTrue(delta_audit.is_incremental_delta_usable(ctx_match))
             self.assertFalse(delta_audit.is_incremental_delta_usable(ctx_base_mismatch))
             self.assertFalse(delta_audit.is_incremental_delta_usable(ctx_policy_mismatch))
+            # Same-head retry must never narrow using an older blocked round (both direct and sealed comments).
+            same_head_direct = claude_audit_pr.format_comment(parsed, sha2)
+            ctx_retry_direct = delta_audit.build_delta_audit_context(
+                [_comment(direct_body), _comment(same_head_direct)],
+                repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, current_policy_digest=pol_a,
+            )
+            self.assertTrue(ctx_retry_direct.same_head_retry)
+            self.assertFalse(delta_audit.is_incremental_delta_usable(ctx_retry_direct))
             # Stage-to-publish round-trip: v1.10 SUPPORT_PATH preserves base_sha + policy_digest,
             # while v1.8/v1.9 SUPPORT_PATH omits both so older default-branch consumers never refuse the payload.
             import time as _time
@@ -408,6 +433,15 @@ class DeltaAuditTests(unittest.TestCase):
             self.assertTrue(delta_audit.is_incremental_delta_usable(pub_v110_match))
             self.assertFalse(delta_audit.is_incremental_delta_usable(pub_v110_base_mismatch))
             self.assertFalse(delta_audit.is_incremental_delta_usable(pub_v110_policy_mismatch))
+            same_head_pub_val = dict(validated_v110, head_sha_start=sha2, head_sha_end=sha2)
+            same_head_pub_body = audit_publication.render(same_head_pub_val, {"id": 100, "head_sha": SHA_C}, 124)
+            ctx_retry_sealed = delta_audit.build_delta_audit_context(
+                [_comment(pub_v110_body, author="github-actions[bot]"), _comment(same_head_pub_body, author="github-actions[bot]")],
+                repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, current_policy_digest=pol_a,
+                trusted_authors=("github-actions[bot]",),
+            )
+            self.assertTrue(ctx_retry_sealed.same_head_retry)
+            self.assertFalse(delta_audit.is_incremental_delta_usable(ctx_retry_sealed))
 
             art_file.write_text(json.dumps(local_art), encoding="utf-8")
             audit_publication.stage(art_file, token="t", lane="claude", io=_StageIO(), env=base_stage_env | {"SUPPORT_PATH": str(support_v19), "CODE_MOWER_AUDIT_STAGE_PATH": str(stage_v19)})

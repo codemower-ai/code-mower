@@ -2499,7 +2499,8 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             local_repo, base_ref=config.base_ref, head_sha=head_sha_start
         )
         policy_digest = code_mower_delta_audit.compute_policy_digest(
-            policy_profile=config.policy_profile,
+            policy_profile=effective_policy_profile or config.policy_profile,
+            path_profile_rules=config.path_profile_rules,
             decision_context=decision_registry_context,
         )
         config = replace(config, merge_base_sha=merge_base_sha, policy_digest=policy_digest)
