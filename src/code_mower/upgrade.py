@@ -1795,19 +1795,26 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
         return profile_arg
     if len(profiles) == 1:
         return str(next(iter(profiles)))
+    from . import agent_rules as cm_agent_rules
+
     std_gate = _validate_managed_path(repo_root, ".github/workflows/code-mower-gate.yml")
     thin_gate = _validate_managed_path(repo_root, ".github/workflows/code-mower.yml")
-    if std_gate.is_file() and thin_gate.is_file():
-        raise UpgradeError(
-            "both .github/workflows/code-mower-gate.yml and .github/workflows/code-mower.yml exist; "
-            "remove one so only one workflow publishes code-mower/gate",
-            config_valid=True,
-        )
-    gate_rel, gate_path = (
-        (".github/workflows/code-mower-gate.yml", std_gate)
-        if std_gate.is_file()
-        else (".github/workflows/code-mower.yml", thin_gate)
-    )
+    thin_is_gate = False
+    if thin_gate.is_file():
+        try:
+            thin_is_gate = cm_agent_rules.detect_thin_gate_caller(_read_utf8(thin_gate, ".github/workflows/code-mower.yml")) is not None
+        except ValueError as exc:
+            raise UpgradeError(str(exc), config_valid=True) from exc
+    std_is_gate = False
+    if std_gate.is_file():
+        std_text = _read_utf8(std_gate, ".github/workflows/code-mower-gate.yml")
+        try:
+            std_is_gate = cm_agent_rules.detect_thin_gate_caller(std_text) is not None or "code-mower/gate" in std_text or "CODE_MOWER_GATE_LANES_JSON" in std_text
+        except ValueError as exc:
+            raise UpgradeError(str(exc), config_valid=True) from exc
+    if std_is_gate and thin_is_gate:
+        raise UpgradeError("both .github/workflows/code-mower-gate.yml and thin .github/workflows/code-mower.yml exist; remove one so only one workflow publishes code-mower/gate", config_valid=True)
+    gate_rel, gate_path = ((".github/workflows/code-mower-gate.yml", std_gate) if std_gate.is_file() else (".github/workflows/code-mower.yml", thin_gate))
     if gate_path.is_file():
         gate_text = _read_utf8(gate_path, gate_rel)
         try:

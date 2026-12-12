@@ -427,14 +427,19 @@ def _next_action(
     return "inspect PR"
 
 
-def _gate_rerun_command(
-    repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None
-) -> str:
+def _matching_checkout(checkout: str | Path | None, repo: str) -> Path | None:
+    if checkout is None or not repo:
+        return None
+    from .init import _detect_github_repo_slug
+    slug = _detect_github_repo_slug(Path(checkout))
+    return Path(checkout) if slug and slug.lower() == repo.strip().lower() else None
+
+
+def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None) -> str:
     if not repo or not number or not head_sha:
         return ""
     from .agent_rules import installed_gate_workflow_filename
-
-    wf_name = installed_gate_workflow_filename(repo_root)
+    wf_name = installed_gate_workflow_filename(_matching_checkout(repo_root, repo))
     return f"gh workflow run {wf_name} --repo {repo} -f pr_number={number} -f head_sha={head_sha}"
 
 
@@ -551,6 +556,8 @@ def _summarize_pr(
     pr: Mapping[str, Any],
     now: datetime,
     stale_minutes: int,
+    *,
+    repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     labels = _label_groups(pr)
     checks = _checks(pr.get("statusCheckRollup"))
@@ -577,7 +584,7 @@ def _summarize_pr(
         "stale": stale,
         "next_action": next_action,
         "next_detail": next_detail,
-        "gate_rerun_command": _gate_rerun_command(repo, number, head_sha),
+        "gate_rerun_command": _gate_rerun_command(repo, number, head_sha, repo_root=repo_root),
     }
 
 
@@ -622,6 +629,8 @@ def _remote(
     workflow_limit: int,
     stale_minutes: int,
     lineage_config: Mapping[str, Any] | None = None,
+    *,
+    checkout: str | Path | None = None,
 ) -> dict[str, Any]:
     errors: list[str] = []
     try:
@@ -634,7 +643,7 @@ def _remote(
         errors.append(f"pull_requests: {exc}")
     raw_prs = raw_prs if isinstance(raw_prs, list) else []
     prs = [
-        _summarize_pr(repo, pr, now, stale_minutes)
+        _summarize_pr(repo, pr, now, stale_minutes, repo_root=checkout)
         for pr in raw_prs
         if isinstance(pr, Mapping)
     ]
@@ -1380,7 +1389,7 @@ def collect_status(
         "schema": LANE_STATUS_SCHEMA,
         "repo": repo,
         "generated_at": observed_at.isoformat().replace("+00:00", "Z"),
-        "remote": _remote(repo, gh_json_runner, observed_at, pr_limit, workflow_limit, stale_minutes, lineage_config),
+        "remote": _remote(repo, gh_json_runner, observed_at, pr_limit, workflow_limit, stale_minutes, lineage_config, checkout=checkout),
         "local_boards": inventory_collector(
             command_runner=command_runner,
             show_local_paths=show_local_paths,

@@ -3442,6 +3442,14 @@ def render_init_plan(
         effective_enable_auto_merge = True
 
     if merge_authority_lanes and GATE_WORKFLOW_PATH not in generated_paths:
+        if repo_root is not None:
+            thin_wf = Path(repo_root) / THIN_WORKFLOW_PATH
+            try:
+                has_thin_gate = not thin_wf.is_symlink() and thin_wf.is_file() and code_mower_agent_rules.detect_thin_gate_caller(thin_wf.read_text(encoding="utf-8")) is not None
+            except (OSError, UnicodeDecodeError, ValueError):
+                has_thin_gate = False
+            if has_thin_gate:
+                raise ConfigError(f"existing thin {THIN_WORKFLOW_PATH} conflicts with {GATE_WORKFLOW_PATH}; remove {THIN_WORKFLOW_PATH} first so only one workflow publishes code-mower/gate")
         workflow_targets.add(GATE_WORKFLOW_PATH)
         workflows.append(
             {

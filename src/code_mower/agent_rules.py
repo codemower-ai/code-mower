@@ -921,13 +921,14 @@ def agent_rules_ignored_by_gitignore(repo_root: str | Path | None) -> bool:
 
 
 def installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str:
-    """Return the installed gate workflow filename (`code-mower.yml` for thin setups, else `code-mower-gate.yml`)."""
-    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    """Return `code-mower.yml` if `repo_root` has only a thin gate caller, else `code-mower-gate.yml`."""
+    if repo_root is None:
+        return Path(GATE_WORKFLOW_RELPATH).name
+    root = Path(repo_root)
     thin, std = root / THIN_WORKFLOW_RELPATH, root / GATE_WORKFLOW_RELPATH
     try:
-        if not thin.is_symlink() and thin.is_file() and not std.is_file():
-            if detect_thin_gate_caller(thin.read_text(encoding="utf-8")) is not None:
-                return thin.name
+        if not thin.is_symlink() and thin.is_file() and not std.is_file() and detect_thin_gate_caller(thin.read_text(encoding="utf-8")) is not None:
+            return thin.name
     except (OSError, UnicodeDecodeError, ValueError):
         pass
     return std.name
