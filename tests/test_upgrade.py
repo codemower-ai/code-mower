@@ -3774,9 +3774,11 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.run_upgrade(repo=repo, config="custom-config.yml", builders="claude", pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
             self.assertIn("custom-config.yml", str(conf_ctx.exception))
             disp_wf, mac_wf = repo / ".github" / "workflows" / "dispatch-lanes.yml", repo / ".github" / "workflows" / "lane-mac-runner.yml"
+            disp_wf.write_text('name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: \'[{"lane": "cursor"}]\'\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n', encoding="utf-8")
+            self.assertEqual(upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[0]["builders"], ["cursor"])
             rules_path.unlink(missing_ok=True)
             for p in (disp_wf, mac_wf):
-                p.write_text("name: Custom\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo custom\n", encoding="utf-8")
+                p.write_text("name: Custom\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pip install code-mower==1.7.0\n", encoding="utf-8")
             unrel_r, unrel_c = upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
             self.assertEqual((unrel_c, unrel_r["builders"]), (upgrade.EXIT_DRIFT, []))
             mac_wf.unlink()
@@ -3810,8 +3812,7 @@ class UpgradeTests(unittest.TestCase):
             huge_wf = f"name: HugeVer\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pip install code-mower=={'9' * 5000}\n      - run: pip install code-mower==1{'.1' * 5000}x\n      - run: echo {'code-mower[' * 8000}\n"
             wf.write_text(huge_wf, encoding="utf-8")
             import time
-            t0 = time.monotonic()
-            adv = upgrade._scan_workflow_pin_advisories(huge_wf, "1.8.0", rel_path=".github/workflows/ci.yml")
+            t0, adv = time.monotonic(), upgrade._scan_workflow_pin_advisories(huge_wf, "1.8.0", rel_path=".github/workflows/ci.yml")
             hrc, hval = self._run_upgrade_cli("--repo", str(repo), "--config", "custom-config.yml", "--pin", "v1.8.0", "--pin-only", "--check", "--json", "--no-actionlint", "--builders", "claude")
             self.assertTrue((time.monotonic() - t0) < 2.0 and [m["found_version"] for m in adv] == ["<redacted>", "<redacted>"] and hrc == upgrade.EXIT_DRIFT and [m["found_version"] for m in json.loads(hval)["manual_review"]] == ["<redacted>", "<redacted>"])
 

@@ -1934,7 +1934,7 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         for rel in (".github/workflows/dispatch-lanes.yml", ".github/workflows/dispatch-lanes.yaml")
         if _existing_file(rel) is not None
     ]
-    def _has_cm_wf_markers(rel: str, markers: tuple[str, ...] = CODE_MOWER_WORKFLOW_MARKERS) -> bool:
+    def _has_cm_wf_markers(rel: str, markers: tuple[str, ...] = ("CODE_MOWER_BUILDER_LANES_JSON", "tools/lanes/run_mac_lane.sh", "owner_surface.lane_runner", "lane_configs/", "code_mower.lane_runner", "dispatch_lanes")) -> bool:
         try:
             return any(m in _read_utf8(_validate_managed_path(repo_root, rel), rel) for m in markers)
         except UpgradeError:
@@ -4420,7 +4420,7 @@ def _run_pin_only_upgrade(
                 invalid_rules_meta = True
     init_mod = cm_migration._load_init_module()
     has_cfg_builders = isinstance(loaded_cfg.get("owner_surface"), Mapping) and "lane_runner_builders" in loaded_cfg["owner_surface"]
-    builder_lanes = existing_builders if (builders is None and not has_cfg_builders and existing_builders) else _detect_builders(repo_root, loaded_cfg, builders, init_mod, config_label=cfg_rel or "code-mower.yml", pin_only=True)
+    builder_lanes = _detect_builders(repo_root, loaded_cfg, builders, init_mod, config_label=cfg_rel or "code-mower.yml", pin_only=True) or (existing_builders if (builders is None and not has_cfg_builders) else ())
     rendered_rules = cm_agent_rules.render_agent_rules_markdown(max_pr_lines=max_pr_lines, builders=builder_lanes, policy_profile=policy_profile)
     is_canonical = not invalid_rules_meta and (
         existing_rules is None or force or _matches_known_agent_rules_baseline(existing_rules, max_pr_lines=max_pr_lines, builders=existing_builders, policy_profile=existing_policy, cm_agent_rules=cm_agent_rules, baselines=_load_workflow_baselines(_resolve_template_source_root(init_mod, repo_root), Path(init_mod.__file__).resolve().parent))
