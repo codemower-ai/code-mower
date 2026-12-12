@@ -60,7 +60,7 @@
     "allow_admin_merge_bypass": false,
     "allow_repo_workflow_upgrade_prs": false,
     "require_preflight_exit_zero_before_push": true,
-    "on_preflight_nonzero_error": "stop_without_pushing_and_escalate",
+    "preflight_exit_handling": {"0": "allow_push", "1": "fix_recommit_and_rerun_preflight", "other_nonzero": "stop_without_pushing_and_escalate"},
     "recheck_head_and_blocked_verdict_before_push": true,
     "push_lease_binding": "exact_audited_head_sha",
     "required_merge_check": "code-mower/gate",

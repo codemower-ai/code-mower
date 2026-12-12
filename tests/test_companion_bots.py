@@ -111,7 +111,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertIs(guardrails["require_preflight_exit_zero_before_push"], True)
             self.assertIs(guardrails["recheck_head_and_blocked_verdict_before_push"], True)
             self.assertEqual(guardrails["push_lease_binding"], "exact_audited_head_sha")
-            self.assertEqual(guardrails["on_preflight_nonzero_error"], "stop_without_pushing_and_escalate")
+            self.assertEqual(guardrails["preflight_exit_handling"], {"0": "allow_push", "1": "fix_recommit_and_rerun_preflight", "other_nonzero": "stop_without_pushing_and_escalate"})
             self.assertEqual((preflight.EXIT_PASS, preflight.EXIT_BLOCKED, preflight.EXIT_ERROR), (0, 1, 2))
             for flag in ("allow_fork_prs", "allow_self_audit", "allow_audit_label_mutations", "allow_self_approve", "allow_admin_merge_bypass", "allow_repo_workflow_upgrade_prs"):
                 self.assertIs(guardrails[flag], False, f"{vendor} guardrail {flag} must be false")
@@ -181,7 +181,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "the **remote** pr head still equals `<pr_head_sha>`",
                 "**local** `head` is the preflighted fix commit and a fast-forward descendant of `<pr_head_sha>`",
                 "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin head:refs/heads/<pr_branch>",
-                "needs-claude-audit` and `needs-codex-audit` to be re-applied",
+                "clear stale `<lane>-audit-blocked` labels before re-applying `needs-claude-audit` and `needs-codex-audit`",
             ):
                 self.assertIn(phrase, fix_loop_norm, f"{vendor} fix-loop missing {phrase!r}")
             commit_idx = fix_loop.index("Commit first:")
