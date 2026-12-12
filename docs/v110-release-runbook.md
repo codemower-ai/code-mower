@@ -86,17 +86,23 @@ Use disposable environments and the retained wheel for:
 - the checkout-free remote observer and safe init paths (including
   `code-mower init --profile thin --dry-run`);
 - offline installed-wheel verification in a clean temporary Python 3.12 venv
-  under a scrubbed `env -i` environment with `PYTHONPATH` unset: verify the
-  retained `code_mower-1.10.0-py3-none-any.whl` SHA-256 against
-  `candidate.json`, install the retained wheel offline from pre-staged local
-  dependency wheels, confirm `code-mower --version` (`code-mower 1.10.0`) and
-  `site-packages` import containment outside the checkout, and run
-  `git archive "$RELEASE_SHA"`-extracted `tests/test_self_update.py`,
-  `tests/test_runners.py`, `tests/test_preflight.py`,
-  `tests/test_codex_audit_pr.py`, and `tests/test_claude_audit_pr.py` via
-  `python -P -m pytest` (reserving live PyPI `self-update` and `runners
-  upgrade` checks for post-publication Section 7, since pre-publication PyPI
-  still serves `1.9.0`);
+  under a scrubbed `env -i` environment with `PYTHONPATH` unset: first verify
+  the retained `code_mower-1.10.0-py3-none-any.whl` SHA-256 against
+  `candidate.json`, install only the retained wheel and its runtime
+  dependencies offline from a pre-staged local wheelhouse (with any
+  `code_mower-*.whl` removed from the wheelhouse), and complete the
+  base-install check (`code-mower --version` prints `code-mower 1.10.0`,
+  `code_mower.__file__` resolves from the venv `site-packages` outside the
+  checkout, and `code-mower self-update --help` / `runners --help` / `init
+  --help` succeed with no test or optional extras installed); then, separately
+  after the base-install check, install pre-staged `pytest` and its dependency
+  wheels offline from the local wheelhouse (`--no-index --find-links`) into
+  that rehearsal venv and run `git archive "$RELEASE_SHA"`-extracted
+  `tests/test_self_update.py`, `tests/test_runners.py`,
+  `tests/test_preflight.py`, `tests/test_codex_audit_pr.py`, and
+  `tests/test_claude_audit_pr.py` via `python -P -m pytest` (reserving live
+  PyPI `self-update` and `runners upgrade` checks for post-publication Section
+  7, since pre-publication PyPI still serves `1.9.0`);
 - 1-file `thin` reusable workflow profile (`code-mower init --profile thin`,
   `templates/workflows/code-mower-thin.yml.j2`, `docs/thin-onboarding.md`,
   #1246) via exact-`$RELEASE_SHA` `tests/test_thin_profile.py`;
