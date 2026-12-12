@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
+import hashlib
+import json
 import math
 import os
 import re
@@ -10,15 +14,21 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from . import audit_publication, delta_envelope
 
 DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
+LIVE_DELTA_POLICY_VERSION = "code_mower.liveDeltaPolicy.v1"
 MAX_NUMSTAT_BYTES, MAX_CHANGED_PATHS, MAX_CHANGED_PATH_CHARS = 256 * 1024, 200, 240
+_HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MULTILINE)
+_ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
+_STRICT_FINDINGS_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->$")
+_VALID_FINDINGS_SCHEMAS = frozenset({"codeMower.auditFindings.v1", "code_mower.auditFindings.v1"})
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _SAFE_GIT_ARGS = (
     "--no-replace-objects", "--no-optional-locks",
@@ -376,6 +386,10 @@ def build_delta_review_plan(
     pre = delta_envelope.evaluate_delta_eligibility(**common, delta_bytes=0, delta_files=0, is_ancestor=True)
     if not pre.is_delta:
         return _fallback(pre)
+    if isinstance(git_timeout_seconds, bool) or not isinstance(git_timeout_seconds, (int, float)) or not math.isfinite(git_timeout_seconds) or git_timeout_seconds <= 0:
+        return _full("INVALID_TIMEOUT", "git_timeout_seconds must be a finite positive number; running full audit")
+    if not isinstance(repo_root, (str, os.PathLike)):
+        return _full("GIT_DELTA_ERROR", "git delta inspection failed (invalid_repo_root); running full audit")
     assert prior_envelope is not None
     gd = inspect_git_delta(repo_root, prior_envelope.head_sha, current_head_sha, max_diff_bytes=max_delta_bytes, timeout_seconds=git_timeout_seconds)
     if not gd.is_ancestor and gd.error != "not_ancestor":
@@ -400,3 +414,127 @@ def build_delta_review_plan(
         return _full("PRIOR_BLOCKER_UNIDENTIFIABLE", "prior blocking finding lost both file path and title during sanitization; running full audit", gd)
     prompt = render_delta_prompt_section(lane=expected_lane, prior_head_sha=prior_envelope.head_sha, current_head_sha=current_head_sha, policy_digest=current_policy_digest, blocker_severities=prior_envelope.blocker_severities, prior_findings=blocking, git_delta=gd)
     return DeltaReviewPlan(mode="delta", reason=elig.reason, reason_code=elig.reason_code, eligibility=elig, git_delta=gd, prompt_section=prompt, prior_findings=tuple(blocking), lane=expected_lane, prior_head_sha=prior_envelope.head_sha, current_head_sha=current_head_sha, policy_digest=current_policy_digest)
+
+
+def full_fallback_plan(*, reason_code: str, reason: str, lane: str | None = None, current_head_sha: str | None = None, policy_digest: str | None = None) -> DeltaReviewPlan:
+    safe_lane = lane if type(lane) is str and delta_envelope.LANE_RE.fullmatch(lane) else None
+    safe_head = current_head_sha if type(current_head_sha) is str and delta_envelope.SHA_RE.fullmatch(current_head_sha) else None
+    safe_digest = policy_digest if type(policy_digest) is str and delta_envelope.SHA256_RE.fullmatch(policy_digest) else None
+    elig = delta_envelope.DeltaEligibility(mode="full", reason=reason, reason_code=reason_code)
+    return DeltaReviewPlan(mode="full", reason=reason, reason_code=reason_code, eligibility=elig, git_delta=None, prompt_section="", lane=safe_lane, current_head_sha=safe_head, policy_digest=safe_digest)
+
+
+def compute_live_policy_digest(*, lane: str, blocker_severities: Iterable[str], policy_profile: str | None, prompt_inputs: Sequence[str] = (), audit_config: Mapping[str, Any] | None = None) -> str:
+    return delta_envelope.compute_policy_digest(blocker_severities=blocker_severities, policy_version=LIVE_DELTA_POLICY_VERSION, prompt_version=hashlib.sha256("\x00".join(prompt_inputs).encode("utf-8")).hexdigest(), audit_config={"lane": lane, "policy_profile": policy_profile or "", **(dict(audit_config) if audit_config else {})})
+
+
+def _decode_direct_findings_marker(body: str, *, expected_lane: str) -> tuple[dict[str, Any], ...] | None:
+    matches = list(_ANY_FINDINGS_MARKER_RE.finditer(body)) if body.upper().count("CODE_MOWER_AUDIT_FINDINGS") == 1 else []
+    strict = _STRICT_FINDINGS_MARKER_RE.fullmatch(matches[0].group(0)) if len(matches) == 1 else None
+    if strict is None or not (1 <= len(strict.group(1)) <= 64 * 1024):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode((strict.group(1) + "=" * (-len(strict.group(1)) % 4)).encode("ascii"))
+        p = audit_publication.decode(raw.decode("utf-8"), 64 * 1024) if len(raw) <= 64 * 1024 else None
+    except (binascii.Error, ValueError, UnicodeDecodeError, audit_publication.Refused):
+        return None
+    if not isinstance(p, dict) or p.get("schema") not in _VALID_FINDINGS_SCHEMAS or str(p.get("lane") or "").strip().lower() != expected_lane or p.get("complete") is not True or not isinstance(p.get("findings"), list) or any(not isinstance(i, Mapping) for i in p["findings"]):
+        return None
+    return tuple(dict(i) for i in p["findings"])
+
+
+def extract_prior_delta_state(
+    comments: Iterable[Mapping[str, Any]] | None, *, lane: str, current_head_sha: str,
+    trusted_authors: Collection[str] | None, require_publication_marker: bool = False,
+) -> tuple[delta_envelope.AuditEnvelope | None, tuple[dict[str, Any], ...] | None]:
+    """Extract the most recent trusted prior audit envelope and findings for `lane`."""
+    if type(lane) is not str or delta_envelope.LANE_RE.fullmatch(lane) is None or type(current_head_sha) is not str or delta_envelope.SHA_RE.fullmatch(current_head_sha) is None or comments is None or trusted_authors is None or isinstance(trusted_authors, (str, bytes)):
+        return None, None
+    trusted_set = frozenset(a.strip().casefold() for a in trusted_authors if isinstance(a, str) and a.strip())
+    if not trusted_set:
+        return None, None
+    up = lane.upper()
+    done_tr, block_tr, requeue_tr = f"<!-- {up}_AUDIT_STATE: {lane}-audit-done -->", f"<!-- {up}_AUDIT_STATE: {lane}-audit-blocked -->", f"<!-- {up}_AUDIT_STATE: needs-{lane}-audit -->"
+    for comment in reversed(list(comments)):
+        if not isinstance(comment, Mapping):
+            continue
+        user, body = comment.get("user"), comment.get("body")
+        login = user.get("login") if isinstance(user, Mapping) else None
+        if not isinstance(login, str) or login.strip().casefold() not in trusted_set or not isinstance(body, str) or not body:
+            continue
+        if audit_publication.MARKER in body:
+            try:
+                meta = audit_publication.metadata(body)
+            except audit_publication.Refused:
+                if done_tr in body or block_tr in body:
+                    return None, None
+                continue
+            if meta.get("lane") != lane:
+                continue
+            env, pub_token = delta_envelope.parse_envelope_marker(body), meta.get("delta_envelope")
+            if env is None or env.lane != lane or env.head_sha != meta["head_sha_start"] or env.verdict != meta["verdict"] or not isinstance(pub_token, str) or delta_envelope.format_envelope_marker(env) != f"<!-- {delta_envelope.ENVELOPE_MARKER_NAME}: {pub_token} -->" or audit_publication.reservation(meta) not in body or audit_publication.trailer(meta) not in body:
+                return None, None
+            raw_f = meta.get("findings")
+            return env, (tuple(dict(i) for i in raw_f) if isinstance(raw_f, list) and meta.get("findings_truncated") is not True and all(isinstance(i, Mapping) for i in raw_f) else None)
+        has_done, has_block, has_req = body.count(done_tr), body.count(block_tr), body.count(requeue_tr)
+        if has_done == 0 and has_block == 0:
+            continue
+        if require_publication_marker or has_req > 0 or (has_done + has_block) != 1:
+            return None, None
+        verdict = "PASS" if has_done == 1 else "BLOCKED"
+        env, shas = delta_envelope.parse_envelope_marker(body), _HEAD_SHA_LINE_RE.findall(body)
+        if env is None or env.lane != lane or env.verdict != verdict or len(shas) != 1 or shas[0] != env.head_sha:
+            return None, None
+        return env, (_decode_direct_findings_marker(body, expected_lane=lane) if verdict == "BLOCKED" else ())
+    return None, None
+
+
+def build_fresh_envelope_marker(
+    *, base_sha: str, head_sha: str, policy_digest: str, lane: str, blocker_severities: Iterable[str],
+    findings: Sequence[Mapping[str, Any]], total_findings: int, rendered_limit: int, verdict: str, created_at: str | None = None,
+) -> str:
+    if verdict not in delta_envelope.VALID_VERDICTS:
+        return ""
+    try:
+        sevs = _require_blocker_severities(tuple(blocker_severities))
+        sev_set, ids, seen, complete = frozenset(sevs), [], set(), (total_findings <= rendered_limit and total_findings >= len(findings))
+        for item in findings:
+            if str(item.get("severity") or "").strip().upper() not in sev_set:
+                continue
+            fid = item.get("finding_id")
+            if type(fid) is not str or delta_envelope.FINDING_ID_RE.fullmatch(fid) is None or audit_publication.contains_unsafe_finding_text(fid, check_high_entropy=False) or fid in seen:
+                complete = False
+                continue
+            seen.add(fid)
+            ids.append(fid)
+        if len(ids) > delta_envelope.MAX_FINDING_IDS:
+            ids, complete = ids[: delta_envelope.MAX_FINDING_IDS], False
+        return delta_envelope.format_envelope_marker(delta_envelope.AuditEnvelope(
+            base_sha=base_sha.strip().lower() if isinstance(base_sha, str) else base_sha, head_sha=head_sha.strip().lower() if isinstance(head_sha, str) else head_sha,
+            policy_digest=policy_digest, lane=lane, blocker_severities=sevs, finding_ids=tuple(ids),
+            findings_complete=complete and not (verdict == "BLOCKED" and not ids), verdict=verdict, created_at=created_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ))
+    except (ValueError, TypeError):
+        return ""
+
+
+def resolve_live_delta_plan(*, fetch_comments: Any, local_repo: Path, lane: str, base_sha: str, head_sha: str, policy_digest: str, blocker_severities: Iterable[str], trusted_authors: Collection[str], require_publication_marker: bool = False) -> DeltaReviewPlan:
+    norm_base, norm_head = (base_sha.strip().lower() if isinstance(base_sha, str) else ""), (head_sha.strip().lower() if isinstance(head_sha, str) else "")
+    try:
+        comments = fetch_comments()
+    except Exception:
+        return full_fallback_plan(reason_code="PRIOR_COMMENTS_UNAVAILABLE", reason="could not fetch PR comments for delta eligibility; running full audit", lane=lane, current_head_sha=norm_head, policy_digest=policy_digest)
+    prior_env, prior_findings = extract_prior_delta_state(comments, lane=lane, current_head_sha=norm_head, trusted_authors=trusted_authors, require_publication_marker=require_publication_marker)
+    return build_delta_review_plan(repo_root=local_repo, prior_envelope=prior_env, prior_findings=prior_findings, current_base_sha=norm_base, current_head_sha=norm_head, current_policy_digest=policy_digest, current_blocker_severities=tuple(blocker_severities), expected_lane=lane)
+
+
+def record_delta_artifact_metadata(artifact_path: Path | None, plan: DeltaReviewPlan) -> None:
+    if artifact_path is None:
+        return
+    try:
+        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            payload.update({"audit_mode": plan.mode, "delta_reason": plan.reason, "delta_reason_code": plan.reason_code, **({"delta_prior_head_sha": plan.prior_head_sha} if plan.prior_head_sha else {}), **({"delta_policy_digest": plan.policy_digest} if plan.policy_digest else {})})
+            artifact_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except (OSError, json.JSONDecodeError):
+        pass

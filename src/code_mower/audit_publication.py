@@ -66,7 +66,12 @@ FIELDS = frozenset(
         "source_job_id",
     }
 )
-OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated"})
+OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "delta_envelope"})
+MAX_DELTA_ENVELOPE_CHARS = 1536
+DELTA_ENVELOPE_FIELDS = frozenset({"schema_version", "base_sha", "head_sha", "policy_digest", "lane", "blocker_severities", "finding_ids", "findings_complete", "verdict", "created_at"})
+DELTA_ENVELOPE_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+\.[0-9a-f]{64})\s*-->")
+DELTA_ENVELOPE_VALUE_RE = re.compile(r"^[A-Za-z0-9_\-=]+\.[0-9a-f]{64}$")
+DELTA_ENVELOPE_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
 FINDING_FIELDS = frozenset({"finding_id", "severity", "file", "line", "title"})
 FINDING_SEVERITIES = ("P0", "P1", "P2", "P3")
 FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
@@ -186,6 +191,7 @@ REFUSAL_CODES = {
     "invalid JSON": "INVALID_JSON",
     "invalid artifact timestamp": "INVALID_ARTIFACT_TIMESTAMP",
     "invalid comment size": "INVALID_COMMENT_SIZE",
+    "invalid delta envelope": "INVALID_DELTA_ENVELOPE",
     "invalid dispatch schema": "INVALID_DISPATCH_SCHEMA",
     "invalid local artifact": "INVALID_LOCAL_ARTIFACT",
     "invalid local artifact timestamp": "INVALID_LOCAL_ARTIFACT_TIMESTAMP",
@@ -807,6 +813,27 @@ def resolve_include_structured_findings(env, *, include_structured_findings=None
     return read_publication_include_structured_findings(Path("code-mower.yml"))
 
 
+def _validate_delta_envelope_value(raw_token, value):
+    require(isinstance(raw_token, str) and 1 <= len(raw_token) <= MAX_DELTA_ENVELOPE_CHARS and DELTA_ENVELOPE_VALUE_RE.fullmatch(raw_token) is not None, "invalid delta envelope")
+    token, expected_digest = raw_token.rsplit(".", 1)
+    try:
+        raw = base64.urlsafe_b64decode(token.encode("ascii"))
+        require(len(raw) <= MAX_DELTA_ENVELOPE_CHARS and base64.urlsafe_b64encode(raw).decode("ascii") == token and hashlib.sha256(raw).hexdigest() == expected_digest, "invalid delta envelope")
+        p = decode(raw.decode("utf-8"), MAX_DELTA_ENVELOPE_CHARS)
+    except (ValueError, UnicodeDecodeError, Refused):
+        raise Refused("invalid delta envelope") from None
+    require(
+        isinstance(p, dict) and set(p) == DELTA_ENVELOPE_FIELDS and p["schema_version"] == "code_mower.deltaEnvelope.v1"
+        and p["lane"] == value["lane"] and p["head_sha"] == value["head_sha_start"] and p["verdict"] == value["verdict"]
+        and isinstance(p["base_sha"], str) and SHA.fullmatch(p["base_sha"]) is not None and isinstance(p["policy_digest"], str) and DIGEST.fullmatch(p["policy_digest"]) is not None
+        and isinstance(p["blocker_severities"], list) and bool(p["blocker_severities"]) and len(set(p["blocker_severities"])) == len(p["blocker_severities"]) and all(s in FINDING_SEVERITIES for s in p["blocker_severities"])
+        and isinstance(p["finding_ids"], list) and len(p["finding_ids"]) <= 100 and len(set(p["finding_ids"])) == len(p["finding_ids"])
+        and all(isinstance(f, str) and FINDING_ID_RE.fullmatch(f) is not None and not contains_unsafe_finding_text(f, check_high_entropy=False) for f in p["finding_ids"])
+        and type(p["findings_complete"]) is bool and isinstance(p["created_at"], str) and DELTA_ENVELOPE_TS_RE.fullmatch(p["created_at"]) is not None,
+        "invalid delta envelope",
+    )
+
+
 def validate(text, expected_digest, *, now=None):
     value = decode(text)
     require(
@@ -866,6 +893,9 @@ def validate(text, expected_digest, *, now=None):
                 value.get("findings_truncated") is not False,
                 "invalid publication findings",
             )
+    if "delta_envelope" in value:
+        require("findings" in value, "invalid delta envelope")
+        _validate_delta_envelope_value(value["delta_envelope"], value)
     return value
 
 
@@ -1097,6 +1127,10 @@ def render(value, run, comment_id, *, opt_in_label=FINDINGS_OPT_IN_LABEL):
         )
     else:
         details_block = "Review details remain in the local audit artifact.\n"
+    envelope_line = ""
+    if "delta_envelope" in value:
+        _validate_delta_envelope_value(value["delta_envelope"], value)
+        envelope_line = f"<!-- CODE_MOWER_DELTA_ENVELOPE: {value['delta_envelope']} -->\n"
     body = (
         f"## {value['lane'].title()} audit (merge-authority lane)\n\n"
         f"Head SHA: `{value['head_sha_start']}`\nVerdict: {value['verdict']}\n"
@@ -1104,7 +1138,7 @@ def render(value, run, comment_id, *, opt_in_label=FINDINGS_OPT_IN_LABEL):
         f"Publication workflow: `{WORKFLOW}` at `{run['head_sha']}`\n"
         f"{MARKER}{canonical(value)} -->\n{reservation(value)}\n"
         f"<!-- CODE_MOWER_AUDIT_RUN: run_id={run['id']} comment_id={comment_id} -->\n"
-        f"{trailer(value)}\n"
+        f"{envelope_line}{trailer(value)}\n"
     )
     body_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     return body.replace(
@@ -1421,6 +1455,15 @@ def project_local(
         value["findings"] = sanitized
         value["findings_total"] = total_valid
         value["findings_truncated"] = truncated
+        if not truncated and isinstance(body, str) and body.upper().count("CODE_MOWER_DELTA_ENVELOPE") == 1:
+            matches = DELTA_ENVELOPE_MARKER_RE.findall(body)
+            if len(matches) == 1:
+                try:
+                    _validate_delta_envelope_value(matches[0], value)
+                    if len(canonical(dict(value, delta_envelope=matches[0])).encode("utf-8")) <= MAX_BYTES:
+                        value["delta_envelope"] = matches[0]
+                except Refused:
+                    pass
     text = canonical(value)
     validate(text, digest(text), now=now)
     require(

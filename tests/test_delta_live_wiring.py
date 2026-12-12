@@ -1,0 +1,166 @@
+"""End-to-end mocked live runner tests for sound delta-only fix-round audits (#1250 Part 3)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from code_mower import audit_publication as pub, claude_audit_pr, codex_audit_pr, delta_envelope as de, delta_prompt as dp
+from lineage_consumer_fixtures import complete_pr
+
+REPO, RUN_SHA = "owner/repo", "a" * 40
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args], cwd=str(repo), check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _commit(repo: Path, files: dict[str, str], msg: str) -> str:
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _payload(schema: str, verdict: str, findings: list[dict[str, object]]) -> dict[str, object]:
+    return {"schema": schema, "verdict": verdict, "summary": "Reviewed pull request diff thoroughly and recorded structured findings.", "findings": findings}
+
+
+def _blocker() -> dict[str, object]:
+    return {"severity": "P1", "title": "Validate user input", "file": "src/app.py", "line": 2, "detail": "Missing input validation allows invalid state transitions."}
+
+
+class DeltaLiveWiringTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-b", "main")
+        self.base_sha = _commit(self.repo, {"src/app.py": "def run(x):\n    return x\n", "src/untouched.py": "VAL = 1\n"}, "base")
+        self.head1 = _commit(self.repo, {"src/app.py": "def run(x):\n    return x + 1\n", "src/untouched.py": "VAL = 'ROUND1_FULL_ONLY_SENTINEL'\n"}, "round 1")
+        self.head2 = _commit(self.repo, {"src/app.py": "def run(x):\n    if x is None:\n        raise ValueError('bad')\n    return x + 1\n"}, "round 2 fix")
+        _git(self.repo, "checkout", "-b", "base2", self.base_sha)
+        self.base_sha2 = _commit(self.repo, {"README.md": "rebased base\n"}, "base2")
+        _git(self.repo, "checkout", "-b", "rewritten", self.base_sha)
+        self.head_fp = _commit(self.repo, {"src/app.py": "def run(x):\n    return x + 99\n"}, "force push")
+        _git(self.repo, "checkout", "main")
+        (self.repo / "src/blob.bin").write_bytes(b"\x00\x01\x02\xffbinary")
+        _git(self.repo, "add", "src/blob.bin")
+        _git(self.repo, "commit", "-m", "add binary")
+        self.head_bin = _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, "checkout", self.head2)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run(
+        self, lane: str, head_sha: str, comments: list[dict[str, object]], verdict_payload: dict[str, object], *,
+        base_sha: str | None = None, publication: str = "direct", policy_profile: str | None = None,
+        comments_exc: Exception | None = None, stale_end_sha: str | None = None, dry_run: bool = False, env_extra: dict[str, str] | None = None,
+    ) -> tuple[object, list[str]]:
+        b_sha, branch = base_sha or self.base_sha, ("codex/fix" if lane == "claude" else "claude/fix")
+        pr_s, pr_e = complete_pr({"head": {"sha": head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha), complete_pr({"head": {"sha": stale_end_sha or head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha)
+        env, seen = {"PYTEST_CURRENT_TEST": "delta-live-test", "CODE_MOWER_VERDICT_ARTIFACT_DIR": str(self.root / "artifacts"), "GITHUB_RUN_ID": "", **(env_extra or {})}, []
+        def fake_comments(*_a: object, **kw: object) -> list[dict[str, object]]:
+            if comments_exc is not None and "page_cap" in kw:
+                raise comments_exc
+            return comments
+        if lane == "claude":
+            diff_ctx = claude_audit_pr.DiffContext("2 files", "+VAL = 'ROUND1_FULL_ONLY_SENTINEL'\n+return x + 1\n", ("src/app.py", "src/untouched.py"), False, 60_000, 120_000, 64, 64, fetched_base_ref=b_sha)
+            parsed = claude_audit_pr.parse_structured_claude_verdict(verdict_payload, policy_profile=policy_profile)
+            cfg = claude_audit_pr.ClaudeAuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, publication=publication, include_plan_context=False, include_decision_context=False, policy_profile=policy_profile)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(claude_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(claude_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda _c, p: (seen.append(p) or parsed, "{}", "")):
+                return claude_audit_pr.audit_pr(cfg, REPO, 42), seen
+        diag, parsed_cx = codex_audit_pr.ReviewContextDiagnostics(b_sha, head_sha, 2, 128, changed_files=("src/app.py", "src/untouched.py")), codex_audit_pr.parse_structured_codex_verdict(verdict_payload, policy_profile=policy_profile)
+        cfg_cx = codex_audit_pr.AuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, disable_venv=True, publication=publication, include_plan_context=False, include_decision_context=False, policy_profile=policy_profile)
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(codex_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(codex_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="codex-test"), mock.patch.object(codex_audit_pr, "_fetch_pr_head"), mock.patch.object(codex_audit_pr, "_fetch_base_ref", return_value=b_sha), mock.patch.object(codex_audit_pr, "_build_review_context_diagnostics", return_value=diag), mock.patch.object(codex_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(codex_audit_pr, "_remove_worktree"), mock.patch.object(codex_audit_pr, "run_codex_review", side_effect=lambda _c, _w, _t="", delta_context_text="", delta_prompt_section="": (seen.append(delta_prompt_section) or "Review prose", "")), mock.patch.object(codex_audit_pr, "run_codex_verdict_structuring", return_value=(parsed_cx, "{}", "")):
+            return codex_audit_pr.audit_pr(cfg_cx, REPO, 42), seen
+
+    def test_invalid_git_timeout_in_build_delta_review_plan_falls_back_to_full(self) -> None:
+        digest = de.compute_policy_digest(blocker_severities=("P0", "P1", "P2"), policy_version="v1")
+        env = de.AuditEnvelope(base_sha=self.base_sha, head_sha=self.head1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+        findings = [{"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 2, "title": "Validate input"}]
+        for bad in (0, -1, -0.5, float("nan"), float("inf"), True, "15", None):
+            with self.subTest(timeout=bad):
+                plan = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=findings, current_base_sha=self.base_sha, current_head_sha=self.head2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", git_timeout_seconds=bad)  # type: ignore[arg-type]
+                self.assertEqual((plan.mode, plan.reason_code, plan.prompt_section), ("full", "INVALID_TIMEOUT", ""))
+
+    def test_claude_and_codex_end_to_end_full_then_delta_and_artifact_provenance(self) -> None:
+        for lane, schema, bot in (("claude", claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "claude-audit-bot[bot]"), ("codex", codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "codex-audit-bot[bot]")):
+            with self.subTest(lane=lane):
+                r1, s1 = self._run(lane, self.head1, [], _payload(schema, "blocked", [_blocker()]))
+                env1 = de.parse_envelope_marker(r1.comment_body)  # type: ignore[attr-defined]
+                assert env1 is not None and r1.verdict_artifact_path is not None  # type: ignore[attr-defined]
+                self.assertEqual((r1.verdict, r1.audit_mode, r1.delta_reason_code, env1.lane, env1.head_sha, env1.findings_complete), ("BLOCKED", "full", "MISSING_PRIOR_ENVELOPE", lane, self.head1, True))  # type: ignore[attr-defined]
+                art1 = json.loads(r1.verdict_artifact_path.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
+                self.assertEqual((art1["audit_mode"], art1["delta_reason_code"]), ("full", "MISSING_PRIOR_ENVELOPE"))
+                r2, s2 = self._run(lane, self.head2, [{"user": {"login": bot}, "body": r1.comment_body}], _payload(schema, "pass", []))  # type: ignore[attr-defined]
+                env2 = de.parse_envelope_marker(r2.comment_body)  # type: ignore[attr-defined]
+                assert env2 is not None and r2.verdict_artifact_path is not None  # type: ignore[attr-defined]
+                self.assertEqual((r2.verdict, r2.audit_mode, r2.delta_reason_code, env2.head_sha, env2.verdict, env2.finding_ids), ("PASS", "delta", "ELIGIBLE_DELTA", self.head2, "PASS", ()))  # type: ignore[attr-defined]
+                self.assertTrue("## Delta-Scoped Fix-Round Review" in s2[0] and env1.finding_ids[0] in s2[0] and "ROUND1_FULL_ONLY_SENTINEL" not in s2[0])
+                art2 = json.loads(r2.verdict_artifact_path.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
+                self.assertEqual((art2["audit_mode"], art2["delta_reason_code"], art2["delta_prior_head_sha"]), ("delta", "ELIGIBLE_DELTA", self.head1))
+                if lane == "codex":
+                    self.assertTrue(s1[0] == "" and "BEGIN DELTA FIX-ROUND REVIEW" in codex_audit_pr._codex_delta_review_prompt(base_ref=self.base_sha, trusted_context="", delta_prompt_section=s2[0]))
+
+    def test_workflow_publication_preserves_envelope_and_round_trips_into_delta(self) -> None:
+        r1, _ = self._run("codex", self.head1, [], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), publication="workflow")
+        art_path = r1.verdict_artifact_path  # type: ignore[attr-defined]
+        assert art_path is not None
+        local = json.loads(art_path.read_text(encoding="utf-8")) | {"source_run_id": 700, "source_run_attempt": 1, "source_job_id": 701, "quarantined": False, "quarantine_reason": ""}
+        repo_meta, now_ts = {"id": 1234, "full_name": REPO, "default_branch": "main"}, int(os.path.getmtime(art_path)) + 1
+        meta_only, rich = pub.project_local(local, repo_meta, lane="codex", now=now_ts, include_structured_findings=False), pub.project_local(local, repo_meta, lane="codex", now=now_ts, include_structured_findings=True)
+        self.assertTrue("delta_envelope" not in meta_only and "delta_envelope" in rich)
+        run = {"id": 800, "path": pub.WORKFLOW, "event": "repository_dispatch", "run_attempt": 1, "repository": repo_meta, "head_repository": repo_meta, "head_branch": "main", "head_sha": RUN_SHA, "name": pub.WORKFLOW_NAME, "status": "completed", "conclusion": "success", "publication_jobs": [{"run_id": 800, "name": pub.receipt_name(rich, 91), "status": "completed", "conclusion": "success"}]}
+        rendered = pub.render(rich, run, 91)
+        self.assertTrue(pub.attested(body=rendered, comment_id=91, repo=REPO, issue_number=42, head_sha=self.head1, run=run, repository=repo_meta))
+        r2_wf, _ = self._run("codex", self.head2, [{"user": {"login": "github-actions[bot]"}, "body": rendered}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+        r2_meta, _ = self._run("codex", self.head2, [{"user": {"login": "github-actions[bot]"}, "body": pub.render(meta_only, run, 92)}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+        r2_raw, _ = self._run("codex", self.head2, [{"user": {"login": "github-actions[bot]"}, "body": r1.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")  # type: ignore[attr-defined]
+        self.assertEqual((r2_wf.audit_mode, r2_wf.delta_reason_code, r2_meta.audit_mode, r2_raw.audit_mode), ("delta", "ELIGIBLE_DELTA", "full", "full"))  # type: ignore[attr-defined]
+        bad = dict(rich, delta_envelope="bm90LWpzb24=." + "0" * 64)
+        with self.assertRaises(pub.Refused) as ctx:
+            pub.validate(pub.canonical(bad), pub.digest(pub.canonical(bad)))
+        self.assertEqual(pub.refusal_code(ctx.exception), "INVALID_DELTA_ENVELOPE")
+
+    def test_spoofed_author_cross_lane_and_all_fail_closed_fallbacks(self) -> None:
+        r1_cl, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)
+        r1_cx, _ = self._run("codex", self.head1, [], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)
+        r1_pass, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True)
+        bodies = {"claude": r1_cl.comment_body, "codex": r1_cx.comment_body}  # type: ignore[attr-defined]
+        for lane, other, schema, bot, env_var, trailer in (("claude", "codex", claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "claude-audit-bot[bot]", "CLAUDE_AUDIT_BOT_AUTHORS", claude_audit_pr.BLOCKED_TRAILER), ("codex", "claude", codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "codex-audit-bot[bot]", "CODEX_BOT_AUTHORS", codex_audit_pr.BLOCKED_TRAILER)):
+            trusted = [{"user": {"login": bot}, "body": bodies[lane]}]
+            cases = [
+                ("spoofed", self.head2, [{"user": {"login": "pr-contributor"}, "body": bodies[lane]}], {}, "MISSING_PRIOR_ENVELOPE"),
+                ("empty_authors", self.head2, trusted, {"env_extra": {env_var: ""}}, "MISSING_PRIOR_ENVELOPE"),
+                ("cross_lane", self.head2, [{"user": {"login": bot}, "body": bodies[other]}], {}, "MISSING_PRIOR_ENVELOPE"),
+                ("newer_no_env", self.head2, [*trusted, {"user": {"login": bot}, "body": f"## Audit\nHead SHA: `{self.head1}`\n{trailer}\n"}], {}, "MISSING_PRIOR_ENVELOPE"),
+                ("malformed_env", self.head2, [{"user": {"login": bot}, "body": bodies[lane].replace("CODE_MOWER_DELTA_ENVELOPE: ", "CODE_MOWER_DELTA_ENVELOPE: X")}], {}, "MISSING_PRIOR_ENVELOPE"),
+                ("base_changed", self.head2, trusted, {"base_sha": self.base_sha2}, "BASE_SHA_CHANGED"),
+                ("policy_changed", self.head2, trusted, {"policy_profile": "solo"}, "POLICY_DIGEST_CHANGED"),
+                ("force_push", self.head_fp, trusted, {}, "HISTORY_NOT_ANCESTOR"),
+                ("binary_delta", self.head_bin, trusted, {}, "DELTA_CONTENT_OMITTED"),
+                ("comments_err", self.head2, trusted, {"comments_exc": RuntimeError("api down")}, "PRIOR_COMMENTS_UNAVAILABLE"),
+                *([] if lane == "codex" else [("prior_pass", self.head2, [{"user": {"login": bot}, "body": r1_pass.comment_body}], {}, "PRIOR_VERDICT_NOT_BLOCKED")]),  # type: ignore[attr-defined]
+            ]
+            for label, head, comments, kw, code in cases:
+                with self.subTest(lane=lane, case=label):
+                    res, seen = self._run(lane, head, comments, _payload(schema, "pass", []), dry_run=True, **kw)  # type: ignore[arg-type]
+                    self.assertEqual((res.audit_mode, res.delta_reason_code), ("full", code))  # type: ignore[attr-defined]
+                    self.assertNotIn("## Delta-Scoped Fix-Round Review", seen[0])
+            for res in (self._run(lane, self.head1, [], _payload(schema, "pass", []), stale_end_sha=self.head2, dry_run=True)[0], self._run(lane, self.head1, [], {"bad": "schema"}, dry_run=True)[0]):
+                self.assertNotIn("CODE_MOWER_DELTA_ENVELOPE", res.comment_body)  # type: ignore[attr-defined]
+
+
+if __name__ == "__main__":
+    unittest.main()
