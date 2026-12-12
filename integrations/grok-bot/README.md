@@ -24,9 +24,13 @@ Grok Bot builds (CODE_MOWER_BUILDER:grok + builder:grok-bot)
 
 ## 3-Minute Setup
 
-1. **Install or update the CLI and register Grok** (initial install: [docs/install.md](../../docs/install.md)):
+1. **Register Grok's builder identity** (initial install: [docs/install.md](../../docs/install.md)):
    ```bash
-   code-mower self-update && code-mower agent setup --builder grok
+   code-mower agent setup --builder grok
+   ```
+   Optional (PyPI-managed installs only; run separately since editable installs reject `self-update`):
+   ```bash
+   code-mower self-update
    ```
 2. **Attach Instructions:** Load [instructions.md](instructions.md) as your Grok Bot prompt/skill; it pairs with each repo's `.code-mower/AGENT_RULES.md`.
 3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:grok-bot` PRs and run scheduled CLI updates.
@@ -35,4 +39,4 @@ Grok Bot builds (CODE_MOWER_BUILDER:grok + builder:grok-bot)
 
 - [instructions.md](instructions.md) — Turnkey Grok Bot skill (provenance, preflight, blocked-audit fix rounds, guardrails).
 - [bot-trigger.example.json](bot-trigger.example.json) — Declarative triggers for audit wakeups and weekly/release `code-mower self-update`.
-- **Upgrades:** Grok Bot updates its own CLI via `code-mower self-update && code-mower agent setup --builder grok`. Repo workflows (`.github/workflows/`) upgrade centrally via `code-mower upgrade` — never per-agent workflow PRs.
+- **Upgrades:** Run `code-mower self-update` (PyPI-managed installs) and `code-mower agent setup --builder grok` as separate steps. Repo workflows (`.github/workflows/`) upgrade centrally via `code-mower upgrade` — never per-agent workflow PRs.

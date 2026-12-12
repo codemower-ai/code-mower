@@ -78,7 +78,9 @@ class CompanionBotsContractTests(unittest.TestCase):
                     "require_findings_available": True,
                     "require_findings_truncated_false": True,
                     "require_non_empty_findings": True,
-                    "fallback_source": "matching_head_pr_audit_comment",
+                    "fallback_source": "trusted_publisher_matching_head_pr_audit_comment",
+                    "require_fallback_trusted_publisher": True,
+                    "require_fallback_blocked_verdict_for_head_sha": True,
                     "on_unrecoverable_incomplete": "stop_and_escalate_to_maintainer",
                 },
             )
@@ -145,6 +147,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             readme = (REPO_ROOT / rel_dir / "README.md").read_text(encoding="utf-8")
             guide = (REPO_ROOT / rel_dir / guide_name).read_text(encoding="utf-8")
             combined = f"{readme}\n{guide}"
+            self.assertNotIn("self-update &&", combined)
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
             for required in (
@@ -157,6 +160,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "git rev-parse HEAD",
                 "findings_available: true",
                 "findings_truncated: false",
+                "github-actions[bot]",
                 "code-mower self-update",
                 f"code-mower agent setup --builder {vendor}",
                 "codex-audit-blocked",
@@ -166,10 +170,9 @@ class CompanionBotsContractTests(unittest.TestCase):
             ):
                 self.assertIn(required, combined, f"{vendor} docs missing {required!r}")
             fix_loop = guide.split("## 4. Auto-Fix Loop on Blocked Audits", maxsplit=1)[1]
-            self.assertIn("skip the stale wakeup", fix_loop.lower())
-            self.assertIn("remote pr head", fix_loop.lower())
-            self.assertIn("matching-head", fix_loop.lower())
-            self.assertIn("stop and escalate to the maintainer", fix_loop.lower())
+            fix_loop_norm = " ".join(fix_loop.lower().split())
+            for phrase in ("skip the stale wakeup", "remote pr head", "trusted publisher", "blocked` verdict for exact `<pr_head_sha>`", "stop and escalate to the maintainer"):
+                self.assertIn(phrase, fix_loop_norm, f"{vendor} fix-loop missing {phrase!r}")
             commit_idx = fix_loop.index("Commit first:")
             preflight_idx = fix_loop.index(f"code-mower preflight --builder {vendor} --base origin/<base-branch>")
             push_idx = fix_loop.index("**Push:**")

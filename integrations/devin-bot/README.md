@@ -21,9 +21,13 @@ Devin Bot (builder) -> PR with CODE_MOWER_BUILDER:devin + builder:devin
 
 ## 3-Minute Setup
 
-1. **Install or update the CLI and register Devin** (initial install: [docs/install.md](../../docs/install.md)):
+1. **Register Devin's builder identity** (initial install: [docs/install.md](../../docs/install.md)):
    ```bash
-   code-mower self-update && code-mower agent setup --builder devin
+   code-mower agent setup --builder devin
+   ```
+   Optional (PyPI-managed installs only; run separately since editable installs reject `self-update`):
+   ```bash
+   code-mower self-update
    ```
 2. **Load the Playbook:** Copy [playbook.md](playbook.md) into Devin; it defers to each repo's `.code-mower/AGENT_RULES.md`.
 3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:devin` PRs and run scheduled CLI updates.
@@ -32,4 +36,4 @@ Devin Bot (builder) -> PR with CODE_MOWER_BUILDER:devin + builder:devin
 
 - [playbook.md](playbook.md) — Devin Playbook (provenance, preflight, blocked-audit fix rounds, guardrails).
 - [bot-trigger.example.json](bot-trigger.example.json) — Declarative triggers for audit wakeups and weekly/release `code-mower self-update`.
-- **Upgrades:** Devin updates its own CLI via `code-mower self-update && code-mower agent setup --builder devin`. Repo workflows (`.github/workflows/`) upgrade centrally via `code-mower upgrade` — never per-agent workflow PRs.
+- **Upgrades:** Run `code-mower self-update` (PyPI-managed installs) and `code-mower agent setup --builder devin` as separate steps. Repo workflows (`.github/workflows/`) upgrade centrally via `code-mower upgrade` — never per-agent workflow PRs.
