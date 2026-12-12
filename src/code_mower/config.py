@@ -201,7 +201,8 @@ def resolve_live_blocker_policy(policy_profile: str | None, path_profile_rules: 
     policy_res = policy_profiles.resolve_live_audit_profile(policy_profile, path_profile_rules, changed_paths)
     if policy_res is None and blocker_severities is not None and (crit := policy_profiles.resolve_live_audit_profile("solo", None, changed_paths)) is not None and crit.profile.name == "regulated":
         policy_res = crit
-    _, effective = resolve_effective_blocker_severities(blocker_severities, policy_res.profile if policy_res is not None else None)
+    floor = (blocker_severities | frozenset(policy_profiles.resolve_policy_profile(policy_profile).blocking_severities)) if (blocker_severities is not None and policy_profile is not None) else blocker_severities
+    _, effective = resolve_effective_blocker_severities(floor, policy_res.profile if policy_res is not None else None)
     return policy_res, effective, (effective if blocker_severities is not None else None)
 
 
