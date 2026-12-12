@@ -1237,10 +1237,11 @@ def _build_subprocess_env(
     *,
     temp_dir: Optional[Path] = None,
     disable_venv: bool = False,
+    include_reviewer_venv: bool = False,
     include_active_venv: bool = False,
     untrusted_roots: Tuple[Path, ...] = (),
 ) -> Dict[str, str]:
-    """Return an env dict for the `codex review` subprocess with trusted host venv PATH parity."""
+    """Return an env dict for Codex subprocesses; reviewer venv injection is strictly opt-in."""
     env = dict(os.environ)
     from code_mower.provider_runners.github_auth import provider_unset_env_names
     for sensitive in provider_unset_env_names(env):
@@ -1250,14 +1251,16 @@ def _build_subprocess_env(
         if abs_temp.is_dir():
             temp_str = str(abs_temp)
             env["TMPDIR"] = env["TEMP"] = env["TMP"] = env["PYTEST_DEBUG_TEMPROOT"] = temp_str
-    effective_venv = _resolve_reviewer_venv_path(
-        venv_path,
-        untrusted_roots=untrusted_roots,
-        disable_venv=disable_venv,
-        env=os.environ,
-        env_var_names=("CODEX_AUDIT_VENV_PATH",),
-        include_active_venv=include_active_venv,
-    )
+    effective_venv: Optional[Path] = None
+    if include_reviewer_venv or venv_path is not None:
+        effective_venv = _resolve_reviewer_venv_path(
+            venv_path,
+            untrusted_roots=untrusted_roots,
+            disable_venv=disable_venv,
+            env=os.environ,
+            env_var_names=("CODEX_AUDIT_VENV_PATH",),
+            include_active_venv=include_active_venv,
+        )
     return _prepend_venv_to_env(
         env,
         effective_venv,
@@ -1319,7 +1322,13 @@ def preflight_codex_cli(config: AuditConfig) -> str:
         env_name="CODEX_CLI_PATH",
     )
 
-    env = _build_subprocess_env(None)
+    untrusted_roots = tuple(Path(p) for p in (*config.repo_paths.values(), *config.worktree_roots) if p)
+    env = _build_subprocess_env(
+        None,
+        disable_venv=True,
+        include_reviewer_venv=False,
+        untrusted_roots=untrusted_roots,
+    )
     version = subprocess.run(
         [config.codex_cli_path, "--version"],
         capture_output=True,
@@ -1518,7 +1527,7 @@ def run_codex_review(
         review_path = tmp_dir / "review.txt"
         prompt = ""
         context_omission_notice = ""
-        untrusted_roots = (worktree_path, *(Path(r) for r in config.worktree_roots if r))
+        untrusted_roots = (worktree_path, *(Path(p) for p in (*config.repo_paths.values(), *config.worktree_roots) if p))
         if trusted_context.strip() or config.private_evidence or delta_context_text.strip():
             wrapper_context = _build_codex_wrapper_review_context(
                 worktree_path,
@@ -1553,6 +1562,7 @@ def run_codex_review(
                     config.venv_path,
                     temp_dir=scratch_tmp,
                     disable_venv=config.disable_venv,
+                    include_reviewer_venv=not config.disable_venv,
                     include_active_venv=not config.disable_venv,
                     untrusted_roots=untrusted_roots,
                 )
@@ -1570,6 +1580,7 @@ def run_codex_review(
                 config.venv_path,
                 temp_dir=scratch_tmp,
                 disable_venv=config.disable_venv,
+                include_reviewer_venv=not config.disable_venv,
                 include_active_venv=not config.disable_venv,
                 untrusted_roots=untrusted_roots,
             )
@@ -2027,7 +2038,14 @@ def run_codex_verdict_structuring(
             capture_output=True,
             text=True,
             timeout=config.timeout,
-            env=_build_subprocess_env(None),
+            env=_build_subprocess_env(
+                None,
+                disable_venv=True,
+                include_reviewer_venv=False,
+                untrusted_roots=tuple(
+                    Path(p) for p in (*config.repo_paths.values(), *(worktree_roots or config.worktree_roots)) if p
+                ),
+            ),
         )
         if result.returncode != 0:
             return (

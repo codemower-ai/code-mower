@@ -1554,11 +1554,15 @@ class CodexAuditPrTests(unittest.TestCase):
                 d.mkdir(parents=True)
                 (d / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
             with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "PYTHONHOME": "/stale/py", "CODEX_AUDIT_VENV_PATH": str(cfg_venv)}, clear=True):
-                env = cap._build_subprocess_env(None, untrusted_roots=(repo_dir,))
+                env = cap._build_subprocess_env(None, include_reviewer_venv=True, untrusted_roots=(repo_dir,))
                 self.assertEqual(env["PATH"].split(os.pathsep)[0], str((cfg_venv / "bin").resolve()))
                 self.assertEqual(env["VIRTUAL_ENV"], str(cfg_venv.resolve()))
                 self.assertNotIn("PYTHONHOME", env)
-                disabled = cap._build_subprocess_env(None, disable_venv=True, include_active_venv=True)
+                # Default opt-in guard: without include_reviewer_venv=True, CODEX_AUDIT_VENV_PATH is NOT injected.
+                opt_out = cap._build_subprocess_env(None, untrusted_roots=(repo_dir,))
+                self.assertEqual(opt_out["PATH"], "/usr/bin:/bin")
+                self.assertNotIn("VIRTUAL_ENV", opt_out)
+                disabled = cap._build_subprocess_env(None, disable_venv=True, include_reviewer_venv=True, include_active_venv=True)
                 self.assertEqual(disabled["PATH"], "/usr/bin:/bin")
             # Checkout-local .venv, symlinked bin/, bin/ executable symlinks into repo, and symlink loops are rejected cleanly.
             symlink_venv = root / "symlink-bin-venv"
@@ -1578,7 +1582,7 @@ class CodexAuditPrTests(unittest.TestCase):
             (dangling_venv / "bin" / "broken").symlink_to(root / "does-not-exist-target")
             for bad_venv in (repo_dir / ".venv", symlink_venv, exec_symlink_venv, loop_venv, dangling_venv):
                 with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(bad_venv)}, clear=True):
-                    blocked = cap._build_subprocess_env(None, untrusted_roots=(repo_dir,))
+                    blocked = cap._build_subprocess_env(None, include_reviewer_venv=True, untrusted_roots=(repo_dir,))
                     self.assertEqual(blocked["PATH"], "/usr/bin:/bin")
                     self.assertIsNone(cap._discover_venv(repo_dir))
             with (
@@ -1587,7 +1591,7 @@ class CodexAuditPrTests(unittest.TestCase):
                 mock.patch.object(sys, "prefix", str(active_venv)),
                 mock.patch.object(sys, "base_prefix", "/opt/base-python"),
             ):
-                env_active = cap._build_subprocess_env(None, include_active_venv=True, untrusted_roots=(repo_dir,))
+                env_active = cap._build_subprocess_env(None, include_reviewer_venv=True, include_active_venv=True, untrusted_roots=(repo_dir,))
                 self.assertEqual(env_active["PATH"].split(os.pathsep)[0], str((active_venv / "bin").resolve()))
                 self.assertEqual(cap._discover_venv(repo_dir), active_venv.resolve())
             with (
@@ -1596,7 +1600,7 @@ class CodexAuditPrTests(unittest.TestCase):
                 mock.patch.object(sys, "prefix", str(active_venv)),
                 mock.patch.object(sys, "base_prefix", "/opt/base-python"),
             ):
-                self.assertEqual(cap._build_subprocess_env(None, include_active_venv=True)["PATH"], "/usr/bin:/bin")
+                self.assertEqual(cap._build_subprocess_env(None, include_reviewer_venv=True, include_active_venv=True)["PATH"], "/usr/bin:/bin")
             # Lazy + fail-open host fallback: PermissionError on fallback never aborts discovery or overrides active venv.
             from code_mower.provider_runners import process as pr_process
             with (
@@ -1686,6 +1690,44 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertEqual(only_untrusted["PATH"], expected_defpath)
             empty_path = pr_process.prepend_venv_to_env({"PATH": ""}, None, untrusted_roots=(repo_dir,))
             self.assertEqual(empty_path["PATH"], expected_defpath)
+            # Secondary Codex subprocesses (preflight_codex_cli & run_codex_verdict_structuring) never inject
+            # CODEX_AUDIT_VENV_PATH and scrub inherited checkout .venv from PATH and VIRTUAL_ENV.
+            seen_envs: list[dict[str, str]] = []
+
+            def _record_subproc(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                seen_envs.append(dict(kwargs["env"]))  # type: ignore[arg-type]
+                if "--version" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="codex-cli 0.1.0\n", stderr="")
+                if "exec" in cmd and "--help" in cmd and "review" not in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout="exec --sandbox --output-last-message --output-schema --skip-git-repo-check --ignore-user-config [PROMPT] read from stdin `-`",
+                        stderr="",
+                    )
+                if "review" in cmd and "--help" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="review --base --output-last-message", stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="stop")
+
+            sec_cfg = cap.AuditConfig(github_token="", repo_paths={"owner/repo": repo_dir})
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "PATH": f"{repo_dir / '.venv' / 'bin'}{os.pathsep}/usr/bin:/bin",
+                        "VIRTUAL_ENV": str(repo_dir / ".venv"),
+                        "CODEX_AUDIT_VENV_PATH": str(repo_dir / ".venv"),
+                    },
+                    clear=True,
+                ),
+                mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
+                mock.patch.object(cap.subprocess, "run", side_effect=_record_subproc),
+            ):
+                cap.preflight_codex_cli(sec_cfg)
+                cap.run_codex_verdict_structuring(sec_cfg, "review prose")
+            self.assertGreaterEqual(len(seen_envs), 2)
+            for sub_env in seen_envs:
+                self.assertEqual(sub_env["PATH"], "/usr/bin:/bin")
+                self.assertNotIn("VIRTUAL_ENV", sub_env)
 
 
 if __name__ == "__main__":

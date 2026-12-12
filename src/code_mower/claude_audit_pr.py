@@ -838,6 +838,7 @@ def _claude_env(
     venv_path: Optional[Path] = None,
     *,
     disable_venv: bool = False,
+    include_reviewer_venv: bool = False,
     include_active_venv: bool = False,
     untrusted_roots: Tuple[Path, ...] = (),
 ) -> Dict[str, str]:
@@ -847,14 +848,16 @@ def _claude_env(
         unset_github_tokens=True,
         scrub_auth_overrides=not preserve_auth_overrides,
     )
-    resolved_venv = _resolve_reviewer_venv_path(
-        venv_path,
-        untrusted_roots=untrusted_roots,
-        disable_venv=disable_venv,
-        env=os.environ,
-        env_var_names=("CLAUDE_AUDIT_VENV_PATH", "CODEX_AUDIT_VENV_PATH"),
-        include_active_venv=include_active_venv,
-    )
+    resolved_venv: Optional[Path] = None
+    if include_reviewer_venv or venv_path is not None:
+        resolved_venv = _resolve_reviewer_venv_path(
+            venv_path,
+            untrusted_roots=untrusted_roots,
+            disable_venv=disable_venv,
+            env=os.environ,
+            env_var_names=("CLAUDE_AUDIT_VENV_PATH", "CODEX_AUDIT_VENV_PATH"),
+            include_active_venv=include_active_venv,
+        )
     return _prepend_venv_to_env(env, resolved_venv, untrusted_roots=untrusted_roots)
 
 
@@ -1417,8 +1420,11 @@ def run_claude_audit(
                 env=_claude_env(
                     config.venv_path,
                     disable_venv=config.disable_venv,
+                    include_reviewer_venv=not config.disable_venv,
                     include_active_venv=not config.disable_venv,
-                    untrusted_roots=tuple(Path(r) for r in (worktree_roots or config.worktree_roots) if r),
+                    untrusted_roots=tuple(
+                        Path(p) for p in (*config.repo_paths.values(), *(worktree_roots or config.worktree_roots)) if p
+                    ),
                 ),
             )
         except subprocess.TimeoutExpired as exc:
