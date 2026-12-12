@@ -7,6 +7,45 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.10.0 — thin 1-file profile, configurable blocker severities, companion bot templates, pin-only upgrades, and fast YAML parsing
+
+Code Mower 1.10.0 delivers `<3`-minute 1-file thin onboarding, configurable
+`audit.blocker_severities` policy with a mandatory `P0`/`P1` floor, official
+Devin Bot and Grok Bot companion templates, `code-mower upgrade --pin-only`,
+and ~20x faster upgrade and workflow actionlint YAML parsing on top of v1.9.0.
+See the [release notes](docs/v110-release-notes.md) and the
+[qualification contract](docs/v110-qualification.md).
+
+- Add `code-mower init --profile thin` (`templates/workflows/code-mower-thin.yml.j2`,
+  `docs/thin-onboarding.md`) generating only `.github/workflows/code-mower.yml`,
+  minimal `code-mower.yml` (preserving existing config in-place when adding
+  `profiles.thin`), and `.code-mower/AGENT_RULES.md` with zero `tools/*.py`
+  mirrors, plus `upgrade --pin`, `.yml`/`.yaml` gate coexistence and
+  policy-profile parity guards, thin-aware `lane_status` rerun commands, and
+  `doctor --adoption --profile thin` (#1236, #1246).
+- Add configurable `audit.blocker_severities` in trusted default-branch
+  `code-mower.yml` (`config.py`, `codex_audit_pr.py`, `claude_audit_pr.py`,
+  `preflight.py`, `delta_audit.py`, `policy_profiles.py`) with a mandatory
+  `P0`/`P1` floor, `P3` rejection, critical-path escalation under advisory
+  `P2`, and fail-closed unreadable policy handling (#1238, #1245).
+- Add official Devin Bot and Grok Bot companion templates under
+  `integrations/devin-bot/` and `integrations/grok-bot/` with contract tests
+  (`tests/test_companion_bots.py`), external auditor separation of duties,
+  head-SHA-bound `audit-findings` wakeups, and post-commit preflight ordering
+  (#1237, #1243).
+- Add `code-mower upgrade --pin <ref> --pin-only` (`upgrade.py`) to update
+  `tools/code_mower_standalone_pin.env` (with strict single-line POSIX shell
+  validation and LF canonicalization) and `.code-mower/AGENT_RULES.md`
+  (preserving local customizations unless `--force` is passed) without
+  requiring `code-mower.yml`, keeping custom workflows read-only with advisory
+  `manual_review` hints for outdated `code-mower==<version>` pins (#1232,
+  #1239).
+- Speed up upgrade and workflow actionlint YAML parsing ~19.9x (`214s -> 11s`
+  on `tests/test_upgrade.py`) via PyYAML `CSafeLoader` / `CBaseLoader`,
+  bounded LRU caching, and identical-workflow short-circuiting across
+  `upgrade.py`, `workflow_actionlint.py`, and `tools/workflow_actionlint.py`
+  (#1235, #1244).
+
 ## 1.9.0 — self-update, agent setup, runner management, private-repo findings, and doctor hardening
 
 Code Mower 1.9.0 delivers zero-friction CLI and runner upgrades, multi-agent
