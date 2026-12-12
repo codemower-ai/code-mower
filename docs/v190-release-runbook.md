@@ -44,11 +44,15 @@ gh workflow run release-candidate.yml --repo "$REPO" --ref main \
   -f expected_sha="$RELEASE_SHA" -f release_pr="$RELEASE_PR"
 ```
 
-Resolve the unique attempt-1 candidate run via paginated `gh api` plus
-`scripts/release_candidate.py resolve-run`, then download and verify it before
-qualification begins:
+Check out the exact merge SHA first so local `scripts/release_candidate.py` and
+`release.yml` match `v1.9.0`, then resolve the unique attempt-1 candidate run
+via paginated `gh api` plus `scripts/release_candidate.py resolve-run`,
+download it, and verify it before qualification begins:
 
 ```bash
+git fetch origin "$RELEASE_SHA"
+git checkout --detach "$RELEASE_SHA"
+test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
 CANDIDATE_RUNS_JSON="$(gh api --paginate --slurp \
   "repos/$REPO/actions/workflows/release-candidate.yml/runs?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main&status=success&per_page=100")"
 CANDIDATE_RUN_ID="$(printf '%s\n' "$CANDIDATE_RUNS_JSON" \
@@ -214,10 +218,21 @@ gh workflow run release.yml --repo "$REPO" --ref v1.9.0 \
   -f publish_testpypi=false -f publish_pypi=false
 ```
 
-Verify the tag, SHA, candidate identity, digests, inventories, and rehearsal.
-Re-verify candidate uniqueness immediately before publishing the same candidate:
+Wait for that exact no-publish verification run (`VERIFY_RUN_ID`) to complete
+with `conclusion == "success"` (confirming `release-identity`,
+`build-distributions`, and `verify-distributions` succeeded while both publish
+jobs were skipped), re-verify candidate uniqueness, and only then dispatch
+production publication of the same candidate:
 
 ```bash
+PY312="$(command -v python3.12)"
+VERIFY_RUN_ID=REPLACE_WITH_NO_PUBLISH_VERIFY_RUN_ID
+gh run watch "$VERIFY_RUN_ID" --repo "$REPO" --exit-status
+gh run view "$VERIFY_RUN_ID" --repo "$REPO" \
+  --json headSha,headBranch,event,status,conclusion,jobs \
+  | env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
+    'import json, sys; run = json.load(sys.stdin); jobs = {j["name"]: j["conclusion"] for j in run["jobs"]}; assert run["headSha"] == sys.argv[1] and run["headBranch"] == "v1.9.0" and run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success" and jobs.get("release-identity") == "success" and jobs.get("build-distributions") == "success" and jobs.get("verify-distributions") == "success" and jobs.get("publish-testpypi") == "skipped" and jobs.get("publish-pypi") == "skipped", (run, jobs)' \
+    "$RELEASE_SHA"
 CANDIDATE_RUNS_JSON="$(gh api --paginate --slurp \
   "repos/$REPO/actions/workflows/release-candidate.yml/runs?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main&status=success&per_page=100")"
 test "$(printf '%s\n' "$CANDIDATE_RUNS_JSON" \
