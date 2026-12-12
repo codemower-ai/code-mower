@@ -226,19 +226,40 @@ Compare downloaded GitHub and canonical PyPI assets byte-for-byte.
 
 On a clean VM, container, or macOS workstation with no pre-existing system-wide
 runner units, download `code-mower==1.9.0` from canonical PyPI without cache or
-extra indexes. Verify artifact digests, `code-mower --version`, installed
-metadata, safe init, runner doctor, Board status, Graphify, and basic Slack. In
-an isolated environment without mutating any active production runner, seed a
-disposable runner venv with digest-verified `code-mower==1.8.0`
-(`previous_wheel_sha256` from `release.yml`), upgrade it via the reinstalled
-`1.9.0` CLI (`code-mower runners upgrade --venv-path <tmp-venv> --target 1.9.0 --json`)
-confirming `before_version == "1.8.0"` and `after_version == "1.9.0"`, confirm
-clean `code-mower runners status --venv-path <tmp-venv> --json` (`healthy`,
-`venv_version == "1.9.0"`, `version_drift == false`, `issues == []`,
-`runners == []`), and confirm pinned
-`code-mower self-update --version 1.9.0 --check --skip-runner-venv --json`
-reports `current_version == "1.9.0"`, `target_version == "1.9.0"`, and
-`status == "up_to_date"`. Record the release SHA, candidate, soak decision,
-adoption passes, publication and release-event run IDs, artifact digests, and
-reinstall evidence on #1241 and the GitHub Release. Close #1241 only after the
-public package and release evidence agree.
+extra indexes. Verify artifact digests against `candidate.json`, installed
+package `RECORD`/metadata integrity, `code-mower --version`, safe init, runner
+doctor, Board status, Graphify, and basic Slack. Run every Section 7 upgrade
+(`runners upgrade` and `self-update`) inside a scrubbed `env -i` environment
+with pip config and caches disabled and canonical PyPI as the sole index
+(`PIP_CONFIG_FILE=/dev/null`, `PIP_NO_CACHE_DIR=1`,
+`PIP_INDEX_URL=https://pypi.org/simple/`, with no extra index, find-links,
+`PIP_PYTHON`, or `PYTHONPATH` set), without mutating any active production
+runner, and verify the canonical PyPI wheel digest against `candidate.json`
+plus installed package `RECORD`/metadata integrity after each upgrade:
+
+- **Explicit runner-venv upgrade:** seed a disposable runner venv with
+  digest-verified `code-mower==1.8.0` (`previous_wheel_sha256` from
+  `release.yml`), upgrade it via the reinstalled `1.9.0` CLI
+  (`code-mower runners upgrade --venv-path <tmp-venv> --target 1.9.0 --json`)
+  confirming `before_version == "1.8.0"` and `after_version == "1.9.0"`, and
+  confirm clean `code-mower runners status --venv-path <tmp-venv> --json`
+  (`healthy`, `venv_version == "1.9.0"`, `version_drift == false`,
+  `issues == []`, `runners == []`).
+- **Live automatic runner-venv upgrade via `self-update`:** in a separate
+  disposable `HOME` containing an installer-owned `1.9.0` CLI environment and a
+  second disposable runner venv at `~/.local/share/code-mower/audit-runner-venv`
+  seeded with digest-verified `code-mower==1.8.0`, run
+  `code-mower self-update --version 1.9.0 --json` (without `--check` or
+  `--skip-runner-venv`) under the same canonical-PyPI-only scrubbed pip
+  environment; assert that `self-update` automatically discovers and upgrades
+  the disposable runner venv from `1.8.0` to `1.9.0` (confirmed via
+  `code-mower runners status --json` and installed package `RECORD`/metadata
+  parity), and confirm a subsequent pinned
+  `code-mower self-update --version 1.9.0 --check --json` reports
+  `current_version == "1.9.0"`, `target_version == "1.9.0"`, and
+  `status == "up_to_date"`.
+
+Record the release SHA, candidate, soak decision, adoption passes, publication
+and release-event run IDs, artifact digests, and reinstall evidence on #1241
+and the GitHub Release. Close #1241 only after the public package and release
+evidence agree.
