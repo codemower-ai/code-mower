@@ -116,7 +116,6 @@ def load_config(path: Path) -> Mapping[str, Any]:
 
 
 def parse_blocker_severities(raw: Any, *, allow_csv: bool = False, field_name: str = "audit.blocker_severities") -> frozenset[str]:
-    """Validate and normalize blocking severities with mandatory P0/P1 floor."""
     valid = ", ".join(VALID_BLOCKER_SEVERITIES)
     if raw is None:
         return frozenset(DEFAULT_BLOCKER_SEVERITIES)
@@ -143,8 +142,7 @@ def parse_blocker_severities(raw: Any, *, allow_csv: bool = False, field_name: s
 
 def blocker_severity_terms(severities: Iterable[str] | None = None, *, arrow: str = "->") -> tuple[str, str, str]:
     parsed = parse_blocker_severities(severities)
-    blocking = "/".join(s for s in VALID_BLOCKER_SEVERITIES if s in parsed)
-    advisory = "/".join(s for s in ALL_SEVERITIES if s not in parsed)
+    blocking, advisory = "/".join(s for s in VALID_BLOCKER_SEVERITIES if s in parsed), "/".join(s for s in ALL_SEVERITIES if s not in parsed)
     return blocking, advisory, f"any {blocking} {arrow} BLOCKED"
 
 
@@ -158,12 +156,9 @@ def configured_blocker_severities(config: Mapping[str, Any]) -> frozenset[str] |
     raw_audit = config.get("audit")
     if raw_audit is None or (isinstance(raw_audit, Mapping) and "blocker_severities" not in raw_audit):
         return None
-    if not isinstance(raw_audit, Mapping):
-        raise ValueError("audit must be a mapping")
-    raw = raw_audit.get("blocker_severities")
-    if not isinstance(raw, list):
+    if not isinstance(raw_audit, Mapping) or not isinstance(raw_audit.get("blocker_severities"), list):
         raise ValueError(f"audit.blocker_severities must be a list of severities from {', '.join(VALID_BLOCKER_SEVERITIES)}")
-    return parse_blocker_severities(raw, field_name="audit.blocker_severities")
+    return parse_blocker_severities(raw_audit["blocker_severities"], field_name="audit.blocker_severities")
 
 
 def resolve_effective_blocker_severities(blocker_severities: Iterable[str] | None, active_profile: Any = None) -> tuple[frozenset[str] | None, frozenset[str]]:
@@ -184,8 +179,8 @@ def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) 
             prof_b = frozenset(profile_obj.blocking_severities)
             blockers = (blockers | prof_b) if blockers is not None else prof_b
         return blockers, (profile_obj.name if profile_obj is not None else None)
-    except Exception as exc:
-        print(f"  blocker policy: failed to read {trusted_ref}:code-mower.yml (failing closed to P0/P1/P2): {exc}", file=sys.stderr, flush=True)
+    except Exception:
+        print("  blocker policy: invalid audit policy config in base code-mower.yml; failing closed to P0/P1/P2", file=sys.stderr, flush=True)
         return frozenset(DEFAULT_BLOCKER_SEVERITIES), None
 
 
@@ -209,10 +204,7 @@ def merge_trusted_audit_policy(current_blockers: frozenset[str] | None, current_
     return merged_blockers, merged_profile
 
 
-def evaluate_blocker_verdict(
-    p0: int, p1: int, p2: int, p3: int, *, declared_verdict: str,
-    blocker_severities: Iterable[str] | None = None, active_profile: Any = None,
-) -> tuple[str | None, str, str | None]:
+def evaluate_blocker_verdict(p0: int, p1: int, p2: int, p3: int, *, declared_verdict: str, blocker_severities: Iterable[str] | None = None, active_profile: Any = None) -> tuple[str | None, str, str | None]:
     parsed, effective = resolve_effective_blocker_severities(blocker_severities, active_profile)
     if parsed is None:
         return policy_profiles.evaluate_verdict_counts(p0, p1, p2, p3, declared_verdict=declared_verdict, policy_profile=active_profile)
@@ -231,10 +223,7 @@ def apply_blocker_severities_to_verdict(parsed: Any, blocker_severities: frozens
     if blocker_severities is None:
         return policy_profiles.apply_policy_profile_to_verdict(parsed, active_profile)
     _, effective = resolve_effective_blocker_severities(blocker_severities, active_profile)
-    verdict, note, profile_name = evaluate_blocker_verdict(
-        parsed.p0_count, parsed.p1_count, parsed.p2_count, parsed.p3_count,
-        declared_verdict="pass" if parsed.verdict == "PASS" else "blocked", blocker_severities=effective, active_profile=active_profile,
-    )
+    verdict, note, profile_name = evaluate_blocker_verdict(parsed.p0_count, parsed.p1_count, parsed.p2_count, parsed.p3_count, declared_verdict="pass" if parsed.verdict == "PASS" else "blocked", blocker_severities=effective, active_profile=active_profile)
     return replace(parsed, verdict=verdict or parsed.verdict, mismatch_note=parsed.mismatch_note or note, policy_profile=profile_name, blocker_severities=effective)
 
 

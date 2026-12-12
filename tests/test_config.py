@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import unittest
+from contextlib import redirect_stderr
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,10 +46,14 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             lambda _r, _a: (_ for _ in ()).throw(RuntimeError("git failed")),
             lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else (_ for _ in ()).throw(RuntimeError("show failed")),
             lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else ": bad\n",
-            lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else "audit:\n  blocker_severities: [P0]\n",
-            lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, P1]\n",
+            lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else "audit:\n  blocker_severities: [P0, SECRET_BAD_TOKEN]\n",
+            lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else "audit:\n  policy_profile: SECRET_BAD_TOKEN\n  blocker_severities: [P0, P1]\n",
         ):
-            loaded = cfg_mod.load_trusted_blocker_severities(Path("."), sha, bad_git)
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                loaded = cfg_mod.load_trusted_blocker_severities(Path("."), sha, bad_git)
+            self.assertNotIn("SECRET_BAD_TOKEN", err_buf.getvalue())
+            self.assertIn("failing closed to P0/P1/P2", err_buf.getvalue())
             self.assertEqual((loaded, cfg_mod.resolve_effective_blocker_severities(loaded, cfg_mod.policy_profiles.resolve_policy_profile("solo"))[1]), (frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1", "P2"})))
         for cfg_text in ("audit:\n  policy_profile: regulated\n  blocker_severities: [P0, P1]\n", "audit:\n  policy_profile: regulated\n"):
             t_b, t_p = cfg_mod.load_trusted_audit_policy(Path("."), sha, lambda _r, a, c=cfg_text: "code-mower.yml\n" if a[0] == "ls-tree" else c)

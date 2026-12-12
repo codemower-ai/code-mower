@@ -297,8 +297,7 @@ class ClaudeVerdict:
     @property
     def blocker_count(self) -> int:
         if self.blocker_severities is not None:
-            counts = {"P0": self.p0_count, "P1": self.p1_count, "P2": self.p2_count, "P3": self.p3_count}
-            return sum(counts[sev] for sev in self.blocker_severities)
+            return sum({"P0": self.p0_count, "P1": self.p1_count, "P2": self.p2_count, "P3": self.p3_count}[s] for s in self.blocker_severities)
         return code_mower_policy_profiles.blocker_count_for_severities(
             self.p0_count, self.p1_count, self.p2_count, self.p3_count, policy_profile=self.policy_profile
         )
@@ -448,9 +447,7 @@ def parse_structured_claude_verdict(
     worktree_roots: Tuple[str, ...] = (),
 ) -> ClaudeVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
-    parsed_blockers, effective_blockers = code_mower_config.resolve_effective_blocker_severities(
-        blocker_severities, active_profile
-    )
+    parsed_blockers, effective_blockers = code_mower_config.resolve_effective_blocker_severities(blocker_severities, active_profile)
     top_keys = {"schema", "verdict", "summary", "findings"}
     finding_keys = {"severity", "title", "file", "line", "detail"}
 
@@ -597,10 +594,7 @@ def _claude_verdict_guardrail_reason(
 
         file_path = _normalize_diff_path(finding.get("file"))
         severity = str(finding.get("severity") or "")
-        active_blockers = (
-            parsed.blocker_severities
-            or (frozenset(code_mower_policy_profiles.resolve_policy_profile(parsed.policy_profile).blocking_severities) if parsed.policy_profile else BLOCKER_SEVERITIES)
-        )
+        active_blockers = parsed.blocker_severities or (frozenset(code_mower_policy_profiles.resolve_policy_profile(parsed.policy_profile).blocking_severities) if parsed.policy_profile else BLOCKER_SEVERITIES)
         if (
             severity in active_blockers
             and (not file_path or not _diff_file_matches(file_path, allowed_files))
@@ -1690,9 +1684,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         config, base_ref=diff_context.fetched_base_ref or config.base_ref
     )
     trusted_blockers, trusted_profile = code_mower_config.load_trusted_audit_policy(local_repo, config.base_ref, _run_git)
-    merged_blockers, merged_profile = code_mower_config.merge_trusted_audit_policy(
-        config.blocker_severities, config.policy_profile, trusted_blockers, trusted_profile
-    )
+    merged_blockers, merged_profile = code_mower_config.merge_trusted_audit_policy(config.blocker_severities, config.policy_profile, trusted_blockers, trusted_profile)
     if merged_blockers != config.blocker_severities or merged_profile != config.policy_profile:
         config = replace(config, blocker_severities=merged_blockers, policy_profile=merged_profile)
         if merged_blockers is not None:

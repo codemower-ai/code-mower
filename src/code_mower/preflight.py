@@ -773,22 +773,29 @@ def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: 
     return paths if ok else None
 
 
-def _parse_repo_audit_cfg(cfg: Mapping[str, Any], *, allow_blockers: bool) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
-    raw_audit = cfg.get("audit")
-    try:
-        repo_profile = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
-    except ValueError as exc:
-        raise PreflightError("INVALID_POLICY_PROFILE", f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}") from exc
+def _parse_repo_audit_cfg(cfg: Mapping[str, Any], *, allow_blockers: bool, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
+    raw_audit, repo_profile = cfg.get("audit"), None
+    if load_profile and isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit:
+        try:
+            repo_profile = policy_profiles.policy_profile_from_config(cfg)
+        except ValueError as exc:
+            raise PreflightError("INVALID_POLICY_PROFILE", f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}") from exc
     if not allow_blockers:
         return repo_profile, None
     try:
         return repo_profile, code_mower_config.configured_blocker_severities(cfg)
     except ValueError as exc:
-        raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in code-mower.yml: {exc}") from exc
+        raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in code-mower.yml; expected a list including P0 and P1 from {', '.join(code_mower_config.VALID_BLOCKER_SEVERITIES)}") from exc
 
 
-def _load_repo_audit_policy(repo_root: Path, *, head_sha: str | None = None) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
-    """Load `audit.policy_profile` and `audit.blocker_severities` from committed `head_sha` (never weakening from unstaged edits)."""
+def _preflight_git_show(repo_root: Path, args: Sequence[str]) -> str:
+    proc = _run_git(repo_root, args, max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES)
+    if proc.returncode != 0:
+        raise RuntimeError("git failed")
+    return proc.stdout
+
+
+def _load_repo_audit_policy(repo_root: Path, *, head_sha: str | None = None, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
     if head_sha:
         ls_proc = _run_git(repo_root, ("ls-tree", "--name-only", head_sha, "--", "code-mower.yml"))
         if ls_proc.returncode == 0 and ls_proc.stdout.strip():
@@ -796,7 +803,7 @@ def _load_repo_audit_policy(repo_root: Path, *, head_sha: str | None = None) -> 
             if show_proc.returncode != 0:
                 raise PreflightError("INVALID_CONFIG", "unable to read committed code-mower.yml")
             try:
-                return _parse_repo_audit_cfg(code_mower_config.load_config_text(show_proc.stdout), allow_blockers=True)
+                return _parse_repo_audit_cfg(code_mower_config.load_config_text(show_proc.stdout), allow_blockers=True, load_profile=load_profile)
             except code_mower_config.ConfigError as exc:
                 raise PreflightError("INVALID_CONFIG", "unable to parse repository code-mower.yml") from exc
     config_path = repo_root / "code-mower.yml"
@@ -814,7 +821,7 @@ def _load_repo_audit_policy(repo_root: Path, *, head_sha: str | None = None) -> 
         raise
     except (code_mower_config.ConfigError, OSError) as exc:
         raise PreflightError("INVALID_CONFIG", "unable to parse repository code-mower.yml") from exc
-    return _parse_repo_audit_cfg(cfg, allow_blockers=head_sha is None)
+    return _parse_repo_audit_cfg(cfg, allow_blockers=head_sha is None, load_profile=load_profile)
 
 
 def _build_policy_compliance(
@@ -867,17 +874,17 @@ def run_preflight(
 
     root = _resolve_git_toplevel(Path(repo_root).expanduser().resolve())
     diff = collect_local_diff(root, base_ref)
-    repo_profile, repo_blockers = _load_repo_audit_policy(root, head_sha=diff.head_sha)
-    resolved_profile = explicit_profile if explicit_profile is not None else (repo_profile or policy_profiles.resolve_policy_profile(None))
-    if repo_blockers is not None or resolved_profile.default_fail_on == "P1":
+    repo_profile, repo_blockers = _load_repo_audit_policy(root, head_sha=diff.head_sha, load_profile=explicit_profile is None)
+    base_blockers, base_profile = code_mower_config.load_trusted_audit_policy(root, diff.base_sha, _preflight_git_show)
+    eff_repo_blockers, merged_prof = code_mower_config.merge_trusted_audit_policy(repo_blockers, repo_profile.name if repo_profile is not None else None, base_blockers, base_profile if explicit_profile is None else None)
+    resolved_profile = explicit_profile if explicit_profile is not None else policy_profiles.resolve_policy_profile(merged_prof)
+    default_fail_on = resolved_profile.default_fail_on
+    if eff_repo_blockers is not None or default_fail_on == "P1":
         changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
-        active_prof = resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None
-        policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, repo_blockers, changed)
+        policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(resolved_profile.name if (explicit_profile is not None or merged_prof is not None) else None, None, eff_repo_blockers, changed)
         if policy_res is not None:
             resolved_profile = policy_res.profile
         default_fail_on = "P2" if "P2" in eff_blockers else "P1"
-    else:
-        default_fail_on = resolved_profile.default_fail_on
     fail_on_upper = fail_on_explicit if fail_on_explicit is not None else default_fail_on
     builder_providers, builder_families, builder_source = resolve_builder_identities(
         repo_root=root, builder=builder, env=env, head_sha=diff.head_sha

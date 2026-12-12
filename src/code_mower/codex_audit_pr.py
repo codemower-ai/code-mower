@@ -339,8 +339,7 @@ class CodexVerdict:
     @property
     def blocker_count(self) -> int:
         if self.blocker_severities is not None:
-            counts = {"P0": self.p0_count, "P1": self.p1_count, "P2": self.p2_count, "P3": self.p3_count}
-            return sum(counts[sev] for sev in self.blocker_severities)
+            return sum({"P0": self.p0_count, "P1": self.p1_count, "P2": self.p2_count, "P3": self.p3_count}[s] for s in self.blocker_severities)
         return code_mower_policy_profiles.blocker_count_for_severities(
             self.p0_count, self.p1_count, self.p2_count, self.p3_count, policy_profile=self.policy_profile
         )
@@ -587,9 +586,7 @@ def parse_structured_codex_verdict(
     posting a trailer-bearing PR comment.
     """
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
-    parsed_blockers, effective_blockers = code_mower_config.resolve_effective_blocker_severities(
-        blocker_severities, active_profile
-    )
+    parsed_blockers, effective_blockers = code_mower_config.resolve_effective_blocker_severities(blocker_severities, active_profile)
     top_keys = {"schema", "verdict", "summary", "findings"}
     finding_keys = {"severity", "title", "file", "line", "detail"}
 
@@ -2278,9 +2275,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
     )
     config = replace(config, base_ref=pinned_base)
     trusted_blockers, trusted_profile = code_mower_config.load_trusted_audit_policy(local_repo, config.base_ref, _run_git_text)
-    merged_blockers, merged_profile = code_mower_config.merge_trusted_audit_policy(
-        config.blocker_severities, config.policy_profile, trusted_blockers, trusted_profile
-    )
+    merged_blockers, merged_profile = code_mower_config.merge_trusted_audit_policy(config.blocker_severities, config.policy_profile, trusted_blockers, trusted_profile)
     if merged_blockers != config.blocker_severities or merged_profile != config.policy_profile:
         config = replace(config, blocker_severities=merged_blockers, policy_profile=merged_profile)
         if merged_blockers is not None:
@@ -2601,9 +2596,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             review_text,
             effective_trusted_context,
         )
-        parsed = code_mower_config.apply_blocker_severities_to_verdict(
-            parsed, config.blocker_severities, policy_profile=effective_policy_profile
-        )
+        parsed = code_mower_config.apply_blocker_severities_to_verdict(parsed, config.blocker_severities, policy_profile=effective_policy_profile)
     dt = time.time() - t0
     print(
         f"  codex verdict structuring completed in {dt:.0f}s",
