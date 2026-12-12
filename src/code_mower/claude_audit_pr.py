@@ -1370,7 +1370,16 @@ def run_claude_audit(
     worktree_roots: Tuple[str, ...] = (),
 ) -> Tuple[ClaudeVerdict, str, str]:
     max_budget_usd = str(config.max_budget_usd or DEFAULT_MAX_BUDGET_USD)
-    resolved_cli = shutil.which(config.claude_cli_path)
+    env = _claude_env(
+        config.venv_path,
+        disable_venv=config.disable_venv,
+        include_reviewer_venv=not config.disable_venv,
+        include_active_venv=not config.disable_venv,
+        untrusted_roots=tuple(
+            Path(p) for p in (*config.repo_paths.values(), *(worktree_roots or config.worktree_roots)) if p
+        ),
+    )
+    resolved_cli = shutil.which(config.claude_cli_path, path=env.get("PATH"))
     if resolved_cli is not None:
         resolved_cli = str(Path(resolved_cli).expanduser().resolve())
     if resolved_cli is None:
@@ -1417,15 +1426,7 @@ def run_claude_audit(
                 text=True,
                 capture_output=True,
                 timeout=config.timeout,
-                env=_claude_env(
-                    config.venv_path,
-                    disable_venv=config.disable_venv,
-                    include_reviewer_venv=not config.disable_venv,
-                    include_active_venv=not config.disable_venv,
-                    untrusted_roots=tuple(
-                        Path(p) for p in (*config.repo_paths.values(), *(worktree_roots or config.worktree_roots)) if p
-                    ),
-                ),
+                env=env,
             )
         except subprocess.TimeoutExpired as exc:
             return (

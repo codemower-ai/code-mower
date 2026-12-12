@@ -1728,6 +1728,40 @@ class CodexAuditPrTests(unittest.TestCase):
             for sub_env in seen_envs:
                 self.assertEqual(sub_env["PATH"], "/usr/bin:/bin")
                 self.assertNotIn("VIRTUAL_ENV", sub_env)
+            # 1) Fake `codex` inside `<local_repo>/bin` ahead of host PATH must be ignored in favor of host binary.
+            host_bin, repo_bin = root / "host-bin", repo_dir / "bin"
+            for bdir in (host_bin, repo_bin):
+                bdir.mkdir(parents=True, exist_ok=True)
+                exe = bdir / "codex"
+                exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(exe, 0o755)
+            seen_bins: list[str] = []
+
+            def _record_bin(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                seen_bins.append(cmd[0])
+                return _record_subproc(cmd, **kwargs)
+
+            bin_cfg = cap.AuditConfig(github_token="", repo_paths={"owner/repo": repo_dir}, codex_cli_path="codex")
+            with (
+                mock.patch.dict(os.environ, {"PATH": f"{repo_bin}{os.pathsep}{host_bin}{os.pathsep}/usr/bin:/bin"}, clear=True),
+                mock.patch.object(cap.subprocess, "run", side_effect=_record_bin),
+            ):
+                cap.preflight_codex_cli(bin_cfg)
+            self.assertTrue(seen_bins)
+            self.assertEqual(Path(seen_bins[0]).resolve(), (host_bin / "codex").resolve())
+            # 2) Rejected inherited external VIRTUAL_ENV (symlink into checkout) strips BOTH VIRTUAL_ENV and its bin/ from PATH.
+            ext_scrub = pr_process.prepend_venv_to_env(
+                {
+                    "PATH": f"{exec_symlink_venv / 'bin'}{os.pathsep}/usr/bin:/bin",
+                    "VIRTUAL_ENV": str(exec_symlink_venv),
+                },
+                None,
+                untrusted_roots=(repo_dir,),
+            )
+            self.assertEqual(ext_scrub["PATH"], "/usr/bin:/bin")
+            self.assertNotIn("VIRTUAL_ENV", ext_scrub)
+            # 3) Path(".") in untrusted_roots is resolved (never skipped).
+            self.assertTrue(pr_process._path_within_any(Path.cwd() / ".venv", (Path("."),)))
 
 
 if __name__ == "__main__":

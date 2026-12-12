@@ -1292,7 +1292,9 @@ def _read_last_message_file(path: Path, fallback: str = "") -> str:
         return fallback
 
 
-def _resolve_executable_path(path_text: str, *, label: str, env_name: str) -> str:
+def _resolve_executable_path(
+    path_text: str, *, label: str, env_name: str, search_path: Optional[str] = None,
+) -> str:
     """Resolve either a filesystem path or a command name from PATH."""
     expanded = Path(path_text).expanduser()
     if os.sep in path_text or (os.altsep and os.altsep in path_text):
@@ -1302,7 +1304,7 @@ def _resolve_executable_path(path_text: str, *, label: str, env_name: str) -> st
             f"{label} not found at {path_text}. Install it or override {env_name}."
         )
 
-    resolved = shutil.which(path_text)
+    resolved = shutil.which(path_text, path=search_path)
     if resolved:
         return resolved
     raise FileNotFoundError(
@@ -1316,18 +1318,18 @@ def preflight_codex_cli(config: AuditConfig) -> str:
     We track and log the installed CLI version rather than hard-pinning,
     but fail fast if the relevant `exec`/`exec review` flags disappear.
     """
-    config.codex_cli_path = _resolve_executable_path(
-        config.codex_cli_path,
-        label="Codex CLI",
-        env_name="CODEX_CLI_PATH",
-    )
-
     untrusted_roots = tuple(Path(p) for p in (*config.repo_paths.values(), *config.worktree_roots) if p)
     env = _build_subprocess_env(
         None,
         disable_venv=True,
         include_reviewer_venv=False,
         untrusted_roots=untrusted_roots,
+    )
+    config.codex_cli_path = _resolve_executable_path(
+        config.codex_cli_path,
+        label="Codex CLI",
+        env_name="CODEX_CLI_PATH",
+        search_path=env.get("PATH"),
     )
     version = subprocess.run(
         [config.codex_cli_path, "--version"],
@@ -1514,11 +1516,6 @@ def run_codex_review(
     built-in review is a hard audit failure rather than a structured
     verdict failure.
     """
-    config.codex_cli_path = _resolve_executable_path(
-        config.codex_cli_path,
-        label="Codex CLI",
-        env_name="CODEX_CLI_PATH",
-    )
     tmp_dir = _make_secure_temp_dir("codex-audit-review-")
     try:
         scratch_tmp = tmp_dir / "tmp"
@@ -1528,6 +1525,20 @@ def run_codex_review(
         prompt = ""
         context_omission_notice = ""
         untrusted_roots = (worktree_path, *(Path(p) for p in (*config.repo_paths.values(), *config.worktree_roots) if p))
+        env = _build_subprocess_env(
+            config.venv_path,
+            temp_dir=scratch_tmp,
+            disable_venv=config.disable_venv,
+            include_reviewer_venv=not config.disable_venv,
+            include_active_venv=not config.disable_venv,
+            untrusted_roots=untrusted_roots,
+        )
+        config.codex_cli_path = _resolve_executable_path(
+            config.codex_cli_path,
+            label="Codex CLI",
+            env_name="CODEX_CLI_PATH",
+            search_path=env.get("PATH"),
+        )
         if trusted_context.strip() or config.private_evidence or delta_context_text.strip():
             wrapper_context = _build_codex_wrapper_review_context(
                 worktree_path,
@@ -1558,14 +1569,6 @@ def run_codex_review(
                     delta_context_text=delta_context_text,
                     private_evidence_text=config.private_evidence,
                 )
-                env = _build_subprocess_env(
-                    config.venv_path,
-                    temp_dir=scratch_tmp,
-                    disable_venv=config.disable_venv,
-                    include_reviewer_venv=not config.disable_venv,
-                    include_active_venv=not config.disable_venv,
-                    untrusted_roots=untrusted_roots,
-                )
         if not prompt:
             review_args = ["--sandbox", "read-only"]
             if not _user_config_has_developer_instructions(config):
@@ -1576,14 +1579,6 @@ def run_codex_review(
             review_args.extend(["review", "--base", config.base_ref, "--output-last-message", str(review_path)])
             command = _codex_exec_command(config, *review_args)
             cwd = worktree_path
-            env = _build_subprocess_env(
-                config.venv_path,
-                temp_dir=scratch_tmp,
-                disable_venv=config.disable_venv,
-                include_reviewer_venv=not config.disable_venv,
-                include_active_venv=not config.disable_venv,
-                untrusted_roots=untrusted_roots,
-            )
         redacted_command = _redact_codex_command(command)
         run_kwargs: Dict[str, Any] = {
             "progress": config.progress or AuditProgress("codex-audit"),
@@ -2003,10 +1998,19 @@ def run_codex_verdict_structuring(
     worktree_roots: Tuple[str, ...] = (),
 ) -> Tuple[CodexVerdict, str, str]:
     """Convert review prose to a schema-validated verdict JSON artifact."""
+    env = _build_subprocess_env(
+        None,
+        disable_venv=True,
+        include_reviewer_venv=False,
+        untrusted_roots=tuple(
+            Path(p) for p in (*config.repo_paths.values(), *(worktree_roots or config.worktree_roots)) if p
+        ),
+    )
     config.codex_cli_path = _resolve_executable_path(
         config.codex_cli_path,
         label="Codex CLI",
         env_name="CODEX_CLI_PATH",
+        search_path=env.get("PATH"),
     )
     if not CODEX_AUDIT_VERDICT_SCHEMA_PATH.exists():
         raise FileNotFoundError(
@@ -2038,14 +2042,7 @@ def run_codex_verdict_structuring(
             capture_output=True,
             text=True,
             timeout=config.timeout,
-            env=_build_subprocess_env(
-                None,
-                disable_venv=True,
-                include_reviewer_venv=False,
-                untrusted_roots=tuple(
-                    Path(p) for p in (*config.repo_paths.values(), *(worktree_roots or config.worktree_roots)) if p
-                ),
-            ),
+            env=env,
         )
         if result.returncode != 0:
             return (

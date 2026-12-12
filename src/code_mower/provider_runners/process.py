@@ -58,7 +58,7 @@ def _path_within_any(candidate: Path, untrusted_roots: Iterable[Path], *, requir
     except (OSError, RuntimeError):
         return True
     for root in untrusted_roots:
-        if not str(root) or str(root) == ".":
+        if not str(root).strip():
             continue
         try:
             root_forms = (Path(os.path.abspath(str(root))), _resolve_for_trust_check(root))
@@ -176,22 +176,30 @@ def prepend_venv_to_env(
     """Prepend ``<venv>/bin`` to ``env['PATH']`` and export ``VIRTUAL_ENV`` when valid."""
     roots = tuple(untrusted_roots)
     if roots:
+        rejected_venv_bins: list[Path] = []
+        inherited_venv = env.get("VIRTUAL_ENV")
+        if inherited_venv and (not os.path.isabs(inherited_venv) or _venv_within_untrusted(Path(inherited_venv), roots)):
+            env.pop("VIRTUAL_ENV", None)
+            venv_p = Path(inherited_venv)
+            rejected_venv_bins.append(venv_p / "bin")
+            try:
+                rejected_venv_bins.append(venv_p.resolve() / "bin")
+            except (OSError, RuntimeError):
+                pass
+        blocked_path_roots = (*roots, *rejected_venv_bins)
         existing_path = env.get("PATH") or ""
         safe_entries = [
             entry for entry in existing_path.split(os.pathsep)
-            if entry and os.path.isabs(entry) and not _path_within_any(Path(entry), roots)
+            if entry and os.path.isabs(entry) and not _path_within_any(Path(entry), blocked_path_roots)
         ]
         if safe_entries:
             env["PATH"] = os.pathsep.join(safe_entries)
         else:
             default_entries = [
                 entry for entry in os.defpath.split(os.pathsep)
-                if entry and os.path.isabs(entry) and not _path_within_any(Path(entry), roots)
+                if entry and os.path.isabs(entry) and not _path_within_any(Path(entry), blocked_path_roots)
             ]
             env["PATH"] = os.pathsep.join(default_entries) if default_entries else "/usr/bin:/bin"
-        inherited_venv = env.get("VIRTUAL_ENV")
-        if inherited_venv and (not os.path.isabs(inherited_venv) or _venv_within_untrusted(Path(inherited_venv), roots)):
-            env.pop("VIRTUAL_ENV", None)
     if venv_path is None or str(venv_path) in ("", "."):
         return env
     try:
