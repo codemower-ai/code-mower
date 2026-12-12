@@ -4169,10 +4169,39 @@ def _match_prior_workflow_baseline(
     return None
 
 
+def _validate_standalone_pin_shell_lines(norm_pin: str, rel_path: str) -> None:
+    err = f"unsupported shell syntax in {rel_path}; only simple single-line KEY=VALUE, export, and comment lines are supported"
+    for ln in norm_pin.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        key, sep, raw_val = ln.partition("=")
+        if not sep:
+            no_c = re.sub(r"\s+#.*$", "", s).strip()
+            if no_c.startswith(("export ", "export\t")) and (toks := no_c.split()[1:]) and all(PIN_ENV_KEY_RE.fullmatch(t) for t in toks):
+                continue
+            raise UpgradeError(err)
+        _parse_pin_assignment_key(key)
+        code_part = _split_yaml_comment(raw_val)[0].strip()
+        if not code_part:
+            continue
+        if code_part.endswith("\\") or (not (code_part.startswith("'") and code_part.endswith("'")) and ("$(" in code_part or "`" in code_part)):
+            raise UpgradeError(err)
+        try:
+            lx = shlex.shlex(code_part, posix=True, punctuation_chars=";|&<>")
+            lx.whitespace_split, lx.commenters = True, ""
+            toks = list(lx)
+        except ValueError as exc:
+            raise UpgradeError(err) from exc
+        if len(toks) > 1 or (toks and toks[0] in {";", "|", "&", "<", ">", "<<", ">>", "&&", "||"}):
+            raise UpgradeError(err)
+
+
 def _update_standalone_pin_ref_in_place(pin_text: str, pin_ref: str) -> str:
     if "\r" in pin_text.replace("\r\n", "\n"):
         raise UpgradeError(f"unsupported bare carriage return in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}")
     norm = pin_text.replace("\r\n", "\n")
+    _validate_standalone_pin_shell_lines(norm, cm_migration.STANDALONE_PIN_RELATIVE_PATH)
     out, lines = [], norm.splitlines(keepends=True)
     ref_keys = [ln.partition("=")[0] for ln in lines if ln.strip() and not ln.lstrip().startswith("#") and "=" in ln and _parse_pin_assignment_key(ln.partition("=")[0]) == STANDALONE_REF_KEY]
     has_export_assign = any(EXPORT_KEY_PREFIX_RE.fullmatch(k.strip()) for k in ref_keys)
@@ -4317,6 +4346,7 @@ def _run_pin_only_upgrade(
         if "\r" in existing_pin.replace("\r\n", "\n"):
             raise UpgradeError(f"unsupported bare carriage return in {pin_rel}")
         norm_pin = existing_pin.replace("\r\n", "\n")
+        _validate_standalone_pin_shell_lines(norm_pin, pin_rel)
         try:
             _parse_standalone_pin_ref_strict(norm_pin)
         except (UpgradeError, ValueError) as exc:
@@ -4385,7 +4415,11 @@ def _run_pin_only_upgrade(
 
     github_dir, wf_dir = repo_root / ".github", repo_root / ".github" / "workflows"
     if not github_dir.is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
-        custom_wfs = sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"} and not p.is_symlink() and p.is_file())
+        try:
+            custom_wfs = sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"} and not p.is_symlink() and p.is_file())
+        except OSError:
+            warnings.append(".github/workflows: skipped advisory workflow scan (unreadable directory)")
+            custom_wfs = []
         if custom_wfs:
             preserved.add("custom_workflows")
             wf_reason = "custom workflow not modified by --pin-only (SHA/non-release pin not mapped to PyPI version)" if target_version is None else "custom workflow not modified by --pin-only"
