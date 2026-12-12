@@ -52,6 +52,14 @@ DELTA_AUDIT_REVIEWER_GUIDANCE = (
     "(avoid oscillating or raising new P2 nits on already-settled unchanged lines); "
     "only flag an unchanged line if it is an unresolved prior blocking finding or a newly exposed P0/P1 defect."
 )
+DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE = (
+    "1. Verify whether each prior blocking finding listed in the delta context data is resolved in the current PR.\n"
+    "2. Because the incremental delta is unavailable, history-rewritten, or truncated (or prior structured findings "
+    "are incomplete), audit the full PR diff rather than restricting scrutiny to a partial incremental hunk.\n"
+    "3. Enumerate ALL distinct remaining or newly introduced P0/P1/P2 findings in this single pass "
+    f"(ranked by severity P0 -> P1 -> P2, up to {audit_publication.MAX_FINDINGS} findings) while keeping every "
+    "finding concrete and evidence-backed."
+)
 _SAFE_GIT_ARGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.pager=cat", "-c", "protocol.file.allow=never")
 _DIFF_FLAGS = ("diff", "--no-color", "--no-textconv", "--no-relative", "--no-ext-diff", "--ignore-submodules=none")
 
@@ -418,6 +426,23 @@ def build_delta_audit_context(
     )
 
 
+def is_incremental_delta_usable(context: DeltaAuditContext) -> bool:
+    """Return True only when prior structured findings and the full incremental delta are intact."""
+    if context.prev_head_sha is None:
+        return False
+    if not context.findings_available or context.findings_truncated:
+        return False
+    delta = context.delta
+    if delta is None or delta.history_rewritten or delta.truncated or delta.changed_files_truncated:
+        return False
+    return True
+
+
+def reviewer_guidance_for_delta_context(context: DeltaAuditContext) -> str:
+    """Select delta-scoped vs full-diff fallback reviewer guidance for a prior-round context."""
+    return DELTA_AUDIT_REVIEWER_GUIDANCE if is_incremental_delta_usable(context) else DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE
+
+
 def render_delta_audit_section(context: DeltaAuditContext, *, include_guidance: bool = True) -> str:
     """Render a deterministic, prompt-injection-resistant delta re-audit section."""
     if context.prev_head_sha is None:
@@ -437,7 +462,7 @@ def render_delta_audit_section(context: DeltaAuditContext, *, include_guidance: 
     if context.prior_verdict:
         lines.insert(4, f"- Prior verdict: `{context.prior_verdict}`")
     if include_guidance:
-        lines.extend(["", "### Reviewer Guidance", *DELTA_AUDIT_REVIEWER_GUIDANCE.splitlines()])
+        lines.extend(["", "### Reviewer Guidance", *reviewer_guidance_for_delta_context(context).splitlines()])
     lines.extend(["", "### Prior Findings"])
     sorted_findings = sorted(context.prior_findings, key=lambda f: (SEVERITY_RANK[f.severity], f.finding_id))
     if not context.findings_available:

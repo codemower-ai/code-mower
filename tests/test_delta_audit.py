@@ -276,19 +276,34 @@ class DeltaAuditTests(unittest.TestCase):
         self.assertIn("enumerate ALL distinct P0/P1/P2 findings", delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)
         self.assertIn(f"up to {audit_publication.MAX_FINDINGS}", delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)
         self.assertIn("incremental delta hunk", delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE)
-        self.assertIn("Do not re-litigate unchanged, out-of-scope code", delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE)
+        self.assertIn("audit the full PR diff", delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE)
 
-        kwargs = dict(
-            repo="owner/repo", pr_number=1, head_sha=SHA_B, base_ref="origin/main",
-            branch_name="feat/x", title="T", diff_stat="1 file", diff_text="+a", was_truncated=False,
+        usable_ctx = delta_audit.DeltaAuditContext(
+            lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A,
+            delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=False, changed_files=("a.py",), diff_text="+x\n", diff_bytes=3),
         )
+        self.assertTrue(delta_audit.is_incremental_delta_usable(usable_ctx))
+        self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, delta_audit.render_delta_audit_section(usable_ctx))
+        for fallback_ctx in (
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=True)),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=False, truncated=True)),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, findings_available=False, prior_verdict="BLOCKED"),
+        ):
+            self.assertFalse(delta_audit.is_incremental_delta_usable(fallback_ctx))
+            rendered = delta_audit.render_delta_audit_section(fallback_ctx)
+            self.assertIn(delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE, rendered)
+            self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, rendered)
+
+        kwargs = dict(repo="owner/repo", pr_number=1, head_sha=SHA_B, base_ref="origin/main", branch_name="feat/x", title="T", diff_stat="1 file", diff_text="+a", was_truncated=False)
         r1_prompt = claude_audit_pr._review_prompt(**kwargs)
         self.assertIn(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE, r1_prompt)
         self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, r1_prompt)
-
-        delta_prompt = claude_audit_pr._review_prompt(**kwargs, delta_context_text="## Prior Round Context\n- [P1] F1")
+        delta_prompt = claude_audit_pr._review_prompt(**kwargs, delta_context_text="## Prior Round Context\n- [P1] F1", delta_usable=True)
         self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, delta_prompt)
         self.assertNotIn(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE, delta_prompt)
+        fb_prompt = claude_audit_pr._review_prompt(**kwargs, delta_context_text="## Prior Round Context\n- [P1] F1", delta_usable=False)
+        self.assertIn(delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE, fb_prompt)
+        self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, fb_prompt)
 
 
 if __name__ == "__main__":

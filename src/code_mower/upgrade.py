@@ -131,6 +131,15 @@ def _load_yaml_cached(load_fn: Any, loader_cls: type[Any], text: str) -> Any:
     return load_fn(text, Loader=loader_cls)
 
 
+def _load_yaml_with_cache(yaml_mod: Any, loader_cls: type[Any], text: str) -> Any:
+    load_fn = yaml_mod.load
+    try:
+        hash((load_fn, loader_cls))
+    except TypeError:
+        return load_fn(text, Loader=loader_cls)
+    return _load_yaml_cached(load_fn, loader_cls, text)
+
+
 def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
     base_loader = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
     loader_cls = _NO_DATE_YAML_LOADERS.get(base_loader)
@@ -144,11 +153,7 @@ def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
         }
         _NO_DATE_YAML_LOADERS[base_loader] = _NoDateSafeLoader
         loader_cls = _NoDateSafeLoader
-    load_fn = yaml_mod.load
-    try:
-        return _load_yaml_cached(load_fn, loader_cls, text)
-    except TypeError:
-        return load_fn(text, Loader=loader_cls)
+    return _load_yaml_with_cache(yaml_mod, loader_cls, text)
 
 
 def _load_yaml_module() -> Any | None:
@@ -1650,11 +1655,7 @@ def _sanitize_lint_error_message(msg: str, workflows: Sequence[tuple[str, str]])
 
 def _base_load_yaml(yaml_mod: Any, text: str) -> Any:
     loader_cls = getattr(yaml_mod, "CBaseLoader", yaml_mod.BaseLoader)
-    load_fn = yaml_mod.load
-    try:
-        return _load_yaml_cached(load_fn, loader_cls, text)
-    except TypeError:
-        return load_fn(text, Loader=loader_cls)
+    return _load_yaml_with_cache(yaml_mod, loader_cls, text)
 
 
 def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expressions: bool = False) -> list[str]:

@@ -19,41 +19,55 @@ def venv_has_python(venv_root: Path) -> bool:
 
 
 def active_python_venv_path(
-    *,
-    executable: str | Path | None = None,
-    prefix: str | None = None,
-    base_prefix: str | None = None,
+    *, executable: str | Path | None = None, prefix: str | None = None, base_prefix: str | None = None,
 ) -> Path | None:
     """Return the active Python venv root when running inside a venv with ``bin/python3``."""
     eff_prefix = sys.prefix if prefix is None else prefix
     eff_base = sys.base_prefix if base_prefix is None else base_prefix
-    if not eff_prefix or eff_prefix == eff_base:
-        return None
     raw_exe = sys.executable if executable is None else executable
-    if not raw_exe:
+    if not eff_prefix or eff_prefix == eff_base or not raw_exe:
         return None
-    # Keep the symlink directory inside the venv rather than resolving the python binary target.
     bin_dir = Path(raw_exe).parent
-    if not (bin_dir / "python3").is_file():
+    if not (bin_dir / "python3").is_file() or str(bin_dir.parent) in ("", "."):
         return None
-    venv_root = bin_dir.parent
-    if str(venv_root) in ("", "."):
+    return bin_dir.parent.resolve()
+
+
+def _path_within_any(candidate: Path, untrusted_roots: Iterable[Path]) -> bool:
+    cand_forms = (Path(os.path.abspath(str(candidate))), candidate.resolve())
+    for root in untrusted_roots:
+        if not str(root) or str(root) == ".":
+            continue
+        root_forms = (Path(os.path.abspath(str(root))), root.resolve())
+        if any(c == r or c.is_relative_to(r) for c in cand_forms for r in root_forms):
+            return True
+    return False
+
+
+def _host_audit_runner_venv_path(env: Mapping[str, str] | None) -> Path | None:
+    home_dir = (env.get("HOME", "") if env is not None else "").strip()
+    if not home_dir:
         return None
-    return venv_root.resolve()
+    candidate = Path(home_dir) / ".local" / "share" / "code-mower" / "audit-runner-venv"
+    if not candidate.exists():
+        return None
+    abs_candidate = candidate.resolve()
+    return abs_candidate if venv_has_python(abs_candidate) else None
 
 
 def resolve_reviewer_venv_path(
     explicit_venv: Path | None = None,
     *,
-    local_repo: Path | None = None,
+    untrusted_roots: Iterable[Path] = (),
     disable_venv: bool = False,
     env: Mapping[str, str] | None = None,
     env_var_names: Iterable[str] = ("CODEX_AUDIT_VENV_PATH",),
     include_active_venv: bool = True,
 ) -> Path | None:
-    """Resolve the Python venv to prepend to reviewer subprocess PATH."""
+    """Resolve a trusted host-side Python venv outside ``untrusted_roots``."""
+    roots = tuple(untrusted_roots)
     if explicit_venv is not None:
-        return explicit_venv
+        return None if _path_within_any(explicit_venv, roots) else explicit_venv
     if disable_venv:
         return None
     if env is not None:
@@ -63,13 +77,12 @@ def resolve_reviewer_venv_path(
             raw_value = env.get(var_name, "").strip()
             if not raw_value:
                 return None
-            return Path(raw_value).expanduser()
-    if local_repo is not None:
-        candidate = (local_repo / ".venv").resolve()
-        if venv_has_python(candidate):
-            return candidate
+            candidate = Path(raw_value).expanduser()
+            return None if _path_within_any(candidate, roots) else candidate
     if include_active_venv:
-        return active_python_venv_path()
+        for candidate in (active_python_venv_path(), _host_audit_runner_venv_path(env)):
+            if candidate is not None and not _path_within_any(candidate, roots):
+                return candidate
     return None
 
 
@@ -77,17 +90,17 @@ def prepend_venv_to_env(
     env: dict[str, str],
     venv_path: Path | None,
     *,
+    untrusted_roots: Iterable[Path] = (),
     warn_missing: bool = False,
 ) -> dict[str, str]:
     """Prepend ``<venv>/bin`` to ``env['PATH']`` and export ``VIRTUAL_ENV`` when valid."""
-    if venv_path is None or str(venv_path) in ("", "."):
+    if venv_path is None or str(venv_path) in ("", ".") or _path_within_any(venv_path, untrusted_roots):
         return env
     abs_venv = venv_path.resolve()
     if not venv_has_python(abs_venv):
         if warn_missing:
             warnings.warn(
-                f"venv path {abs_venv} has no bin/python3 or bin/python; "
-                "leaving subprocess environment unchanged",
+                f"venv path {abs_venv} has no bin/python3 or bin/python; leaving subprocess environment unchanged",
                 RuntimeWarning,
                 stacklevel=2,
             )

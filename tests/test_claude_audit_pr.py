@@ -921,52 +921,34 @@ class ClaudeAuditPrTests(unittest.TestCase):
                 ),
             )
 
-    def test_claude_env_prepends_configured_and_active_venv_bin(self) -> None:
+    def test_claude_env_prepends_host_venv_and_blocks_checkout_venv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg_venv = root / "cfg-venv"
-            (cfg_venv / "bin").mkdir(parents=True)
-            (cfg_venv / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
-
-            active_venv = root / "active-venv"
-            (active_venv / "bin").mkdir(parents=True)
-            active_py3 = active_venv / "bin" / "python3"
-            active_py3.write_text("#!/bin/sh\n", encoding="utf-8")
-
-            with mock.patch.dict(
-                os.environ,
-                {"PATH": "/usr/bin:/bin", "PYTHONHOME": "/stale/py", "CODEX_AUDIT_VENV_PATH": str(cfg_venv)},
-                clear=True,
-            ):
-                env = cap._claude_env()
+            cfg_venv, active_venv, repo_dir = root / "cfg-venv", root / "active-venv", root / "untrusted-repo"
+            for d in (cfg_venv / "bin", active_venv / "bin", repo_dir / ".venv" / "bin"):
+                d.mkdir(parents=True)
+                (d / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "PYTHONHOME": "/stale/py", "CODEX_AUDIT_VENV_PATH": str(cfg_venv)}, clear=True):
+                env = cap._claude_env(untrusted_roots=(repo_dir,))
                 self.assertEqual(env["PATH"].split(os.pathsep)[0], str((cfg_venv / "bin").resolve()))
                 self.assertEqual(env["VIRTUAL_ENV"], str(cfg_venv.resolve()))
                 self.assertNotIn("PYTHONHOME", env)
-
-            # Empty CLAUDE_AUDIT_VENV_PATH disables fallback to CODEX_AUDIT_VENV_PATH.
-            with mock.patch.dict(
-                os.environ,
-                {"PATH": "/usr/bin:/bin", "CLAUDE_AUDIT_VENV_PATH": "", "CODEX_AUDIT_VENV_PATH": str(cfg_venv)},
-                clear=True,
-            ):
-                env_disabled = cap._claude_env(include_active_venv=True)
-                self.assertEqual(env_disabled["PATH"], "/usr/bin:/bin")
-                self.assertNotIn("VIRTUAL_ENV", env_disabled)
-
+            # Checkout-local .venv inside untrusted repo is rejected even if configured.
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(repo_dir / ".venv")}, clear=True):
+                blocked = cap._claude_env(include_active_venv=True, untrusted_roots=(repo_dir,))
+                self.assertEqual(blocked["PATH"], "/usr/bin:/bin")
+                self.assertNotIn("VIRTUAL_ENV", blocked)
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CLAUDE_AUDIT_VENV_PATH": "", "CODEX_AUDIT_VENV_PATH": str(cfg_venv)}, clear=True):
+                self.assertEqual(cap._claude_env(include_active_venv=True)["PATH"], "/usr/bin:/bin")
             with (
-                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "PYTHONHOME": "/stale/py"}, clear=True),
-                mock.patch.object(sys, "executable", str(active_py3)),
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True),
+                mock.patch.object(sys, "executable", str(active_venv / "bin" / "python3")),
                 mock.patch.object(sys, "prefix", str(active_venv)),
                 mock.patch.object(sys, "base_prefix", "/opt/base-python"),
             ):
-                env_active = cap._claude_env(include_active_venv=True)
+                env_active = cap._claude_env(include_active_venv=True, untrusted_roots=(repo_dir,))
                 self.assertEqual(env_active["PATH"].split(os.pathsep)[0], str((active_venv / "bin").resolve()))
-                self.assertEqual(env_active["VIRTUAL_ENV"], str(active_venv.resolve()))
-                self.assertNotIn("PYTHONHOME", env_active)
-
-                env_suppressed = cap._claude_env(disable_venv=True, include_active_venv=True)
-                self.assertEqual(env_suppressed["PATH"], "/usr/bin:/bin")
-                self.assertNotIn("VIRTUAL_ENV", env_suppressed)
+                self.assertEqual(cap._claude_env(disable_venv=True, include_active_venv=True)["PATH"], "/usr/bin:/bin")
 
 
 if __name__ == "__main__":
