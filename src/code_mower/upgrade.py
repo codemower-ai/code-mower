@@ -4163,9 +4163,9 @@ def _match_prior_workflow_baseline(
     return None
 
 
-def _split_pin_comment(raw: str) -> tuple[str, str]:
+def _split_pin_comment(raw: str, *, at_word_start: bool = True) -> tuple[str, str]:
     in_s = in_d = esc = False
-    at_word = True
+    at_word = at_word_start
     for idx, ch in enumerate(raw):
         if in_s:
             in_s, at_word = (ch != "'"), False
@@ -4201,27 +4201,30 @@ def _validate_standalone_pin_shell_lines(norm_pin: str, rel_path: str) -> None:
         parsed_key = _parse_pin_assignment_key(key)
         if key != key.rstrip() or not parsed_key or not PIN_ENV_KEY_RE.fullmatch(parsed_key):
             raise UpgradeError(err)
-        code_raw = _split_pin_comment(raw_val)[0]
-        if code_raw[:1].isspace() and code_raw.strip():
+        code_raw = _split_pin_comment(raw_val, at_word_start=False)[0]
+        if not code_raw.strip():
+            continue
+        if code_raw[:1].isspace():
             raise UpgradeError(err)
-        code_part = code_raw.strip()
-        in_s = in_d = esc = False
-        for ch in code_part:
+        in_s = in_d = esc = saw_ws = False
+        for ch in code_raw:
             if in_s:
                 in_s = ch != "'"
             elif esc:
                 esc = False
-            elif ch == "\\":
+            elif ch == "\\" and not saw_ws:
                 esc = True
             elif in_d:
                 if ch == '"':
                     in_d = False
                 elif ch in "`$":
                     raise UpgradeError(err)
+            elif ch.isspace():
+                saw_ws = True
+            elif saw_ws or ch in ";|&<>()`$":
+                raise UpgradeError(err)
             elif ch in ("'", '"'):
                 in_s, in_d = (ch == "'"), (ch == '"')
-            elif ch in ";|&<>()`$" or ch.isspace():
-                raise UpgradeError(err)
         if in_s or in_d or esc:
             raise UpgradeError(err)
 
@@ -4245,11 +4248,11 @@ def _update_standalone_pin_ref_in_place(pin_text: str, pin_ref: str) -> str:
         if not code_ln or "=" not in code_ln or not sep or _parse_pin_assignment_key(key) != STANDALONE_REF_KEY:
             out.append(ln)
         elif idx == last_ref_idx:
-            _, comment = _split_pin_comment(raw_val)
+            _, comment = _split_pin_comment(raw_val, at_word_start=False)
             out.append(f'{STANDALONE_REF_KEY}="{pin_ref}"{f" {comment.lstrip()}" if comment else ""}{eol or ("\n" if need_export_line else "")}')
             if need_export_line:
                 out.append(f"export {STANDALONE_REF_KEY}\n")
-        elif dropped := _split_pin_comment(raw_val)[1]:
+        elif dropped := _split_pin_comment(raw_val, at_word_start=False)[1]:
             out.append(f"{dropped.lstrip()}{eol or '\n'}")
     if not ref_indices:
         out.append(f'{"\n" if out and not out[-1].endswith("\n") else ""}{STANDALONE_REF_KEY}="{pin_ref}"\n')
@@ -4259,8 +4262,7 @@ def _update_standalone_pin_ref_in_place(pin_text: str, pin_ref: str) -> str:
 def _package_version_for_pin_ref(pin_ref: str) -> str | None:
     from .release_identity import version_for_tag
     try:
-        version, _ = version_for_tag(pin_ref if pin_ref.startswith("v") else f"v{pin_ref}")
-        return version
+        return version_for_tag(pin_ref)[0]
     except ValueError:
         return None
 
@@ -4295,14 +4297,13 @@ def _matches_known_agent_rules_baseline(
     norm_sha, extra = hashlib.sha256(norm.encode("utf-8")).hexdigest(), (baselines or {}).get("agent_rules")
     for item in (*AGENT_RULES_HISTORICAL_TEMPLATES, *(extra if isinstance(extra, Sequence) and not isinstance(extra, (str, bytes)) else ())):
         if isinstance(item, str):
-            if item == norm_sha:
+            if item == norm_sha or item.replace("\r\n", "\n") == norm:
                 return True
             try:
                 if item.format(**fmt_ctx) == norm:
                     return True
             except (KeyError, ValueError):
-                if item.replace("\r\n", "\n") == norm:
-                    return True
+                pass
     return False
 
 
@@ -4315,9 +4316,7 @@ def _scan_workflow_pin_advisories(text: str, target_version: str, *, rel_path: s
         code_part, _ = _split_yaml_comment(raw_line)
         for m in WORKFLOW_LITERAL_PIN_RE.finditer(code_part):
             found_raw, nxt = m.group("raw"), code_part[m.end() : m.end() + 1]
-            if "*" in found_raw or (nxt and nxt not in " \t'\",;)}]|&#") or not (found_raw[0].isdigit() or (found_raw[0] in ("v", "V") and len(found_raw) > 1 and found_raw[1].isdigit())) or COMPOUND_SPEC_TAIL_RE.match(code_part, m.end()):
-                continue
-            if _literal_pin_matches_target(found_raw, target_version):
+            if "*" in found_raw or (nxt and nxt not in " \t'\",;)}]|&#") or not (found_raw[0].isdigit() or (found_raw[0] in ("v", "V") and len(found_raw) > 1 and found_raw[1].isdigit())) or COMPOUND_SPEC_TAIL_RE.match(code_part, m.end()) or _literal_pin_matches_target(found_raw, target_version):
                 continue
             disp = _safe_advisory_pin_version(found_raw)
             if (lineno, disp) not in seen:
@@ -4420,10 +4419,9 @@ def _run_pin_only_upgrade(
     has_cfg_builders = isinstance(loaded_cfg.get("owner_surface"), Mapping) and "lane_runner_builders" in loaded_cfg["owner_surface"]
     builder_lanes = existing_builders if (builders is None and not has_cfg_builders and existing_builders) else _detect_builders(repo_root, loaded_cfg, builders, init_mod, config_label=cfg_rel or "code-mower.yml", skip_symlink_workflows=True)
     rendered_rules = cm_agent_rules.render_agent_rules_markdown(max_pr_lines=max_pr_lines, builders=builder_lanes, policy_profile=policy_profile)
-    is_canonical = not invalid_rules_meta
-    if existing_rules is not None and not force and is_canonical:
-        wf_baselines = _load_workflow_baselines(_resolve_template_source_root(init_mod, repo_root), Path(init_mod.__file__).resolve().parent)
-        is_canonical = _matches_known_agent_rules_baseline(existing_rules, max_pr_lines=max_pr_lines, builders=existing_builders, policy_profile=existing_policy, cm_agent_rules=cm_agent_rules, baselines=wf_baselines)
+    is_canonical = not invalid_rules_meta and (
+        existing_rules is None or force or _matches_known_agent_rules_baseline(existing_rules, max_pr_lines=max_pr_lines, builders=existing_builders, policy_profile=existing_policy, cm_agent_rules=cm_agent_rules, baselines=_load_workflow_baselines(_resolve_template_source_root(init_mod, repo_root), Path(init_mod.__file__).resolve().parent))
+    )
     if existing_rules is not None and not force and not is_canonical:
         counts["preserved"] += 1
         preserved.add(rules_rel)

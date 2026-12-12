@@ -3739,9 +3739,9 @@ class UpgradeTests(unittest.TestCase):
             pin_file.write_bytes(b'CODE_MOWER_STANDALONE_EXTRA="keep"\r\n')
             crlf_r, crlf_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
             self.assertEqual((crlf_c, crlf_r["summary"]["updated"], pin_file.read_bytes()), (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_EXTRA="keep"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n'))
-            pin_file.write_bytes(b'CODE_MOWER_STANDALONE_REF="v1.7.0" # old rationale\nOTHER=";"\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\n  CODE_MOWER_STANDALONE_REF=\'v1.8.0\'\n')
+            pin_file.write_bytes(b'CODE_MOWER_STANDALONE_REF="v1.7.0" # old rationale\nOTHER=";"\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nTRAIL=foo\\ \nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\n  CODE_MOWER_STANDALONE_REF=#placeholder\n')
             canon_r, canon_c = upgrade.run_upgrade(repo=repo, pin="v1.9.0", builders="codex", pin_only=True, no_actionlint=True)
-            self.assertTrue((canon_c, canon_r["summary"]["updated"], pin_file.read_bytes()) == (upgrade.EXIT_OK, 1, b'# old rationale\nOTHER=";"\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\nCODE_MOWER_STANDALONE_REF="v1.9.0"\n') and "standalone_pin" in canon_r["preserved_customizations"])
+            self.assertTrue((canon_c, canon_r["summary"]["updated"], pin_file.read_bytes()) == (upgrade.EXIT_OK, 1, b'# old rationale\nOTHER=";"\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nTRAIL=foo\\ \nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\nCODE_MOWER_STANDALONE_REF="v1.9.0"\n') and "standalone_pin" in canon_r["preserved_customizations"])
             pin_file.write_bytes(b"CODE_MOWER_STANDALONE_REF='v1.7.0'\nexport CODE_MOWER_STANDALONE_REF=\"v1.7.0\"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n")
             dup_r, dup_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
             self.assertEqual((dup_c, dup_r["summary"]["updated"], pin_file.read_bytes()), (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_REF="v1.8.0"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n'))
@@ -3763,8 +3763,9 @@ class UpgradeTests(unittest.TestCase):
             wf.write_text(orig_wf, encoding="utf-8")
             pre_r, pre_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0-rc.1", pin_only=True, no_actionlint=True)
             self.assertTrue((pre_c, pre_r["package_version"], pre_r["summary"]["skipped"]) == (upgrade.EXIT_OK, "1.8.0rc1", 1) and [(m["line"], m["found_version"], m["target_version"]) for m in pre_r["manual_review"]] == [(8, "1.7.0", "1.8.0rc1")] and wf.read_text(encoding="utf-8") == orig_wf)
-            sha_r, sha_c = upgrade.run_upgrade(repo=repo, pin="0123456789abcdef0123456789abcdef01234567", pin_only=True, check=True, no_actionlint=True)
-            self.assertTrue((sha_c, sha_r["package_version"], sha_r["manual_review"]) == (upgrade.EXIT_OK, None, []) and any("not mapped to PyPI versions" in w for w in sha_r["warnings"]) and any(f["path"] == ".github/workflows/ci.yml" and f["status"] == "preserved" for f in sha_r["files"]))
+            for non_rel in ("0123456789abcdef0123456789abcdef01234567", "1.8.0"):
+                sha_r, sha_c = upgrade.run_upgrade(repo=repo, pin=non_rel, pin_only=True, check=True, no_actionlint=True)
+                self.assertTrue((sha_c, sha_r["package_version"], sha_r["manual_review"]) == (upgrade.EXIT_OK, None, []) and any("not mapped to PyPI versions" in w for w in sha_r["warnings"]) and any(f["path"] == ".github/workflows/ci.yml" and f["status"] == "preserved" for f in sha_r["files"]))
             (repo / "code-mower.yml").mkdir()
             custom_cfg = repo / "custom-config.yml"
             custom_cfg.write_text("audit:\n  policy_profile: regulated\nowner_surface:\n  lane_runner_builders:\n    - claude\n    - codex\n", encoding="utf-8")
