@@ -92,8 +92,8 @@ _ALLOWED_THIN_WITH_KEYS = frozenset(
     }
 )
 _ALLOWED_STANDALONE_TOP_KEYS = frozenset({"name", "on", True, "permissions", "env", "jobs"})
-_ALLOWED_THIN_TOP_KEYS = frozenset({"name", "on", True, "permissions", "concurrency", "jobs"})
-_STD_THIN_CONCURRENCY_GROUP = "code-mower-gate-${{ (github.event_name == 'pull_request_target' && github.event.action == 'synchronize' && format('sync-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || (github.event_name == 'workflow_dispatch' && github.event.inputs.head_sha != '' && format('dispatch-pr-{0}-{1}', github.event.inputs.pr_number, github.event.inputs.head_sha)) || format('pr-{0}', github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number || github.run_id) }}"
+_ALLOWED_THIN_TOP_KEYS = frozenset({"name", "on", True, "permissions", "jobs"})
+_STD_THIN_CONCURRENCY_GROUP = "code-mower-gate-${{ needs.resolve.outputs.pr_number && format('pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live') || format('run-{0}', github.run_id) }}"
 _ALLOWED_STANDALONE_JOB_KEYS = frozenset(
     {"name", "if", "runs-on", "timeout-minutes", "permissions", "concurrency", "env", "steps"}
 )
@@ -743,7 +743,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
     if not isinstance(jobs, Mapping):
         return None
     prefix = f"{REUSABLE_GATE_WORKFLOW}@"
-    for job in jobs.values():
+    for job_id, job in jobs.items():
         if not isinstance(job, Mapping):
             continue
         uses = job.get("uses")
@@ -757,7 +757,9 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
                     f"expected {REUSABLE_GATE_WORKFLOW}@<vX.Y.Z|40-hex-sha>; reconcile manually"
                 )
             continue
-        if len(jobs) > 1:
+        extra_jobs = set(jobs) - {job_id}
+        has_resolve = extra_jobs == {"resolve"} and isinstance(rj := jobs.get("resolve"), Mapping) and rj.get("runs-on") == "ubuntu-latest" and isinstance(rj.get("outputs"), Mapping) and set(rj["outputs"]) == {"run", "pr_number", "head_sha"} and isinstance(rj.get("steps"), list) and len(rj["steps"]) == 1 and isinstance(rj["steps"][0], Mapping) and rj["steps"][0].get("id") == "resolve" and job.get("needs") == "resolve" and job.get("if") == "needs.resolve.outputs.run == 'true'" and isinstance(c := job.get("concurrency"), Mapping) and set(c) == {"group", "cancel-in-progress"} and c.get("cancel-in-progress") is False and " ".join(str(c.get("group") or "").split()) == _STD_THIN_CONCURRENCY_GROUP
+        if extra_jobs and not has_resolve:
             raise ValueError(
                 f"existing thin gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"
             )
@@ -766,9 +768,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             raise ValueError(
                 f"existing thin gate workflow defines unsupported top-level keys ({', '.join(sorted(map(str, extra_top)))}); reconcile manually"
             )
-        if "concurrency" in parsed and not (isinstance(conc := parsed["concurrency"], Mapping) and set(conc) == {"group", "cancel-in-progress"} and conc.get("cancel-in-progress") is False and isinstance(conc.get("group"), str) and " ".join(conc["group"].split()) == _STD_THIN_CONCURRENCY_GROUP):
-            raise ValueError("existing thin gate workflow defines custom top-level concurrency; reconcile manually")
-        extra_job = set(job) - _ALLOWED_THIN_JOB_KEYS
+        extra_job = set(job) - (_ALLOWED_THIN_JOB_KEYS | ({"needs", "concurrency"} if has_resolve else set()))
         if extra_job:
             raise ValueError(
                 f"existing thin gate job defines unsupported keys ({', '.join(sorted(map(str, extra_job)))}); reconcile manually"
@@ -856,7 +856,8 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             detected_wf_runs = _extract_workflow_run_workflows(parsed, is_thin_caller=True)
         except ValueError:
             invalid_wf_runs = True
-        invalid_job_if = "if" in job and not _is_standard_thin_caller_job_if(job.get("if"))
+        guard_job = jobs["resolve"] if has_resolve else job
+        invalid_job_if = "if" in guard_job and not _is_standard_thin_caller_job_if(guard_job.get("if"))
         invalid_permissions = False
         try:
             _validate_gate_permissions(parsed, jobs_to_check=(job,))
@@ -879,7 +880,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "invalid_workflow_run_workflows": invalid_wf_runs,
             "has_required_triggers": not invalid_wf_runs and all(_gate_workflow_info(workflow_text, allow_standard=False)),
             "invalid_job_if": invalid_job_if,
-            "job_if": (lambda s: s[3:-2].strip() if s.startswith("${{") and s.endswith("}}") else s)(" ".join(job["if"].split())) if isinstance(job.get("if"), str) else None,
+            "job_if": (lambda s: s[3:-2].strip() if s.startswith("${{") and s.endswith("}}") else s)(" ".join(guard_job["if"].split())) if isinstance(guard_job.get("if"), str) else None,
             "invalid_permissions": invalid_permissions,
         }
     return None

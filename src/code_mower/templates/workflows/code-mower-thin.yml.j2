@@ -1,37 +1,42 @@
 # Code Mower 1-file thin reusable gate caller workflow (zero tools/*.py mirrors).
 name: Code Mower
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
-  issue_comment:
-    types: [created, edited, deleted]
-  workflow_run:
-    workflows: [__WORKFLOW_RUN_WORKFLOWS__]
-    types: [completed]
+  pull_request_target: {types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]}
+  issue_comment: {types: [created, edited, deleted]}
+  workflow_run: {workflows: [__WORKFLOW_RUN_WORKFLOWS__], types: [completed]}
   workflow_dispatch:
     inputs:
-      pr_number:
-        description: "Pull request number"
-        required: true
-        type: string
-      head_sha:
-        description: "Pull request head SHA"
-        required: false
-        type: string
-permissions:
-  actions: read
-  contents: read
-  issues: write
-  pull-requests: write
-  statuses: write
-concurrency:
-  group: code-mower-gate-${{ (github.event_name == 'pull_request_target' && github.event.action == 'synchronize' && format('sync-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || (github.event_name == 'workflow_dispatch' && github.event.inputs.head_sha != '' && format('dispatch-pr-{0}-{1}', github.event.inputs.pr_number, github.event.inputs.head_sha)) || format('pr-{0}', github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number || github.run_id) }}
-  cancel-in-progress: false
+      pr_number: {description: "Pull request number", required: true, type: string}
+      head_sha: {description: "Pull request head SHA", required: false, type: string}
+permissions: {actions: read, contents: read, issues: write, pull-requests: write, statuses: write}
 jobs:
-  gate:
+  resolve:
     if: >-
       (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event_name != 'issue_comment' || github.event.issue.pull_request)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {pull-requests: read}
+    outputs: {run: "${{ steps.resolve.outputs.run }}", pr_number: "${{ steps.resolve.outputs.pr_number }}", head_sha: "${{ steps.resolve.outputs.head_sha }}"}
+    steps:
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number || '') }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.event.inputs.head_sha || '' }}
+        run: |
+          case "${PR_NUMBER}" in ''|*[!0-9]*) echo "run=true" >> "$GITHUB_OUTPUT"; exit 0 ;; esac
+          LIVE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .head.sha 2>/dev/null || true)"
+          [[ "${LIVE_SHA}" =~ ^[0-9a-f]{40}$ ]] || LIVE_SHA=""
+          if [ -n "${EXPECTED_SHA}" ] && [ -n "${LIVE_SHA}" ] && [ "${EXPECTED_SHA}" != "${LIVE_SHA}" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          OUT_SHA="${LIVE_SHA:-${EXPECTED_SHA}}"; [[ "${OUT_SHA}" =~ ^[0-9a-f]{40}$ ]] || OUT_SHA=""
+          { echo "run=true"; echo "pr_number=${PR_NUMBER}"; echo "head_sha=${OUT_SHA}"; } >> "$GITHUB_OUTPUT"
+  gate:
+    needs: resolve
+    if: needs.resolve.outputs.run == 'true'
+    concurrency:
+      group: code-mower-gate-${{ needs.resolve.outputs.pr_number && format('pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live') || format('run-{0}', github.run_id) }}
+      cancel-in-progress: false
     uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@__REUSABLE_REF__
     with:
       runtime_ref: "__REUSABLE_REF__"

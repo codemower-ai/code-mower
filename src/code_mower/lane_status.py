@@ -470,8 +470,6 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
             return Path(rel).name
         found_unusable = found_unusable or recognized
     return "" if found_unusable else None
-
-
 def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None, workflow_name: str | None = None) -> str:
     if not repo or not number or not head_sha or workflow_name == "":
         return ""

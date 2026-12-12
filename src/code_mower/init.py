@@ -3093,23 +3093,21 @@ def render_init_plan(
         if not merge_authority_lanes:
             raise ConfigError(f"profile {profile.profile_id!r} requires at least one merge-authority lane")
         labels.extend(lbl for lbl in (owner_surface["needs_owner_label"], owner_surface["owner_decision_label"], owner_surface["owner_sitting_label"], owner_surface["gate_override_label"], owner_surface["auto_merge_label"], *_builder_labels_by_lane(author_exclusion).values()) if lbl)
-        if repo_root is not None:
-            root_path = Path(repo_root)
-            for gate_rel in code_mower_agent_rules.GATE_WORKFLOW_RELPATHS:
-                if _is_code_mower_gate_file(root_path / gate_rel):
-                    raise ConfigError(f"existing {gate_rel} conflicts with thin {THIN_WORKFLOW_PATH}; remove {gate_rel} first so only one workflow publishes code-mower/gate")
-            for thin_rel in code_mower_agent_rules.THIN_WORKFLOW_RELPATHS:
-                tp = root_path / thin_rel
-                if not (tp.is_symlink() or tp.is_file()):
-                    continue
-                if thin_rel != THIN_WORKFLOW_PATH or tp.is_symlink():
-                    raise ConfigError(f"existing {thin_rel} conflicts with thin {THIN_WORKFLOW_PATH}; move or remove it before using --profile thin")
-                try:
-                    is_known = code_mower_agent_rules.detect_thin_gate_caller(tp.read_text(encoding="utf-8")) is not None
-                except (OSError, UnicodeDecodeError, ValueError):
-                    is_known = False
-                if not is_known:
-                    raise ConfigError(f"existing {thin_rel} is not a recognized Code Mower thin gate caller; move or reconcile it before using --profile thin")
+        for rel in code_mower_agent_rules.GATE_WORKFLOW_RELPATHS if repo_root is not None else ():
+            if _is_code_mower_gate_file(Path(repo_root) / rel):
+                raise ConfigError(f"existing {rel} conflicts with thin {THIN_WORKFLOW_PATH}; remove {rel} first so only one workflow publishes code-mower/gate")
+        for thin_rel in code_mower_agent_rules.THIN_WORKFLOW_RELPATHS if repo_root is not None else ():
+            tp = Path(repo_root) / thin_rel
+            if not (tp.is_symlink() or tp.is_file()):
+                continue
+            if thin_rel != THIN_WORKFLOW_PATH or tp.is_symlink():
+                raise ConfigError(f"existing {thin_rel} conflicts with thin {THIN_WORKFLOW_PATH}; move or remove it before using --profile thin")
+            try:
+                is_known = code_mower_agent_rules.detect_thin_gate_caller(tp.read_text(encoding="utf-8")) is not None
+            except (OSError, UnicodeDecodeError, ValueError):
+                is_known = False
+            if not is_known:
+                raise ConfigError(f"existing {thin_rel} is not a recognized Code Mower thin gate caller; move or reconcile it before using --profile thin")
         if detected_gate is not None:
             for flag, label in (("invalid_secrets", "secrets configuration"), ("invalid_author_inputs", "audit author inputs"), ("invalid_workflow_run_workflows", "on: trigger configuration"), ("invalid_job_if", "job if: condition"), ("invalid_permissions", "permissions"), ("invalid_policy_profile", "policy_profile input")):
                 if detected_gate.get(flag):
@@ -3117,8 +3115,7 @@ def render_init_plan(
             if isinstance(det_pol := detected_gate.get("policy_profile"), str) and det_pol != policy_profile_name:
                 raise ConfigError(f"existing thin gate workflow specifies policy_profile {det_pol!r}, differing from code-mower.yml ({policy_profile_name!r}); update audit.policy_profile or reconcile manually")
         eff_ref = reusable_gate_ref or (str(detected_gate["reusable_gate_ref"]) if detected_gate else _default_thin_reusable_ref())
-        eff_app: bool | str = use_github_app_token if use_github_app_token is not None else (detected_gate["use_github_app_token"] if detected_gate else True)
-        eff_am: bool | str = detected_gate["enable_auto_merge"] if detected_gate else True
+        eff_app, eff_am = (use_github_app_token if use_github_app_token is not None else (detected_gate["use_github_app_token"] if detected_gate else True)), (detected_gate["enable_auto_merge"] if detected_gate else True)
         gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
         wf_runs = (detected_gate.get("workflow_run_workflows") if detected_gate else None) or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS
         preserved_secrets, preserved_authors = (detected_gate.get("secrets"), detected_gate.get("author_inputs")) if detected_gate is not None else (None, None)
