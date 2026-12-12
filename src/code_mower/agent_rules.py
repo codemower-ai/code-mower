@@ -93,6 +93,7 @@ _ALLOWED_THIN_WITH_KEYS = frozenset(
 )
 _ALLOWED_STANDALONE_TOP_KEYS = frozenset({"name", "on", True, "permissions", "env", "jobs"})
 _ALLOWED_THIN_TOP_KEYS = frozenset({"name", "on", True, "permissions", "concurrency", "jobs"})
+_STD_THIN_CONCURRENCY_GROUP = "code-mower-gate-${{ (github.event_name == 'pull_request_target' && github.event.action == 'synchronize' && format('sync-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || (github.event_name == 'workflow_dispatch' && github.event.inputs.head_sha != '' && format('dispatch-pr-{0}-{1}', github.event.inputs.pr_number, github.event.inputs.head_sha)) || format('pr-{0}', github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number || github.run_id) }}"
 _ALLOWED_STANDALONE_JOB_KEYS = frozenset(
     {"name", "if", "runs-on", "timeout-minutes", "permissions", "concurrency", "env", "steps"}
 )
@@ -765,6 +766,8 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             raise ValueError(
                 f"existing thin gate workflow defines unsupported top-level keys ({', '.join(sorted(map(str, extra_top)))}); reconcile manually"
             )
+        if "concurrency" in parsed and not (isinstance(conc := parsed["concurrency"], Mapping) and set(conc) == {"group", "cancel-in-progress"} and conc.get("cancel-in-progress") is False and isinstance(conc.get("group"), str) and " ".join(conc["group"].split()) == _STD_THIN_CONCURRENCY_GROUP):
+            raise ValueError("existing thin gate workflow defines custom top-level concurrency; reconcile manually")
         extra_job = set(job) - _ALLOWED_THIN_JOB_KEYS
         if extra_job:
             raise ValueError(
@@ -933,10 +936,12 @@ def _gate_workflow_info(workflow_text: str, *, allow_standard: bool = True) -> t
     except Exception:
         return False, False
     jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
-    recognized = (isinstance(jobs, Mapping) and any(isinstance(j, Mapping) and isinstance(j.get("uses"), str) and j["uses"].strip().startswith(f"{REUSABLE_GATE_WORKFLOW}@") for j in jobs.values())) or (allow_standard and ("code-mower/gate" in workflow_text or "CODE_MOWER_GATE_LANES_JSON" in workflow_text))
+    thin_job = next((j for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("uses"), str) and j["uses"].strip().startswith(f"{REUSABLE_GATE_WORKFLOW}@")), None) if isinstance(jobs, Mapping) else None
+    recognized = thin_job is not None or (allow_standard and ("code-mower/gate" in workflow_text or "CODE_MOWER_GATE_LANES_JSON" in workflow_text))
     on_block = (parsed.get("on") if "on" in parsed else parsed.get(True)) if isinstance(parsed, Mapping) else None
     inputs = (on_block.get("workflow_dispatch") or {}).get("inputs") if isinstance(on_block, Mapping) and isinstance(on_block.get("workflow_dispatch"), Mapping) else None
-    return recognized, isinstance(inputs, Mapping) and "pr_number" in inputs and "head_sha" in inputs
+    forwards = thin_job is None or (isinstance(w := thin_job.get("with"), Mapping) and isinstance(w.get("pr_number"), str) and "inputs.pr_number" in w["pr_number"] and isinstance(w.get("head_sha"), str) and "inputs.head_sha" in w["head_sha"])
+    return recognized, isinstance(inputs, Mapping) and "pr_number" in inputs and "head_sha" in inputs and forwards
 def installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str:
     """Return the verified dispatchable gate workflow filename in `repo_root`, else `code-mower-gate.yml`."""
     if repo_root is not None:

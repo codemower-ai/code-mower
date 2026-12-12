@@ -38,7 +38,7 @@ class ThinProfileTests(unittest.TestCase):
             loaded, wf_text = load_config(cfg_path), wf_path.read_text(encoding="utf-8")
             parsed_wf = yaml.safe_load(wf_text)
             gate_job, detected = parsed_wf["jobs"]["gate"], agent_rules.detect_thin_gate_caller(wf_text)
-            self.assertTrue(parsed_wf["concurrency"]["cancel-in-progress"] is False and "dispatch-pr-" in parsed_wf["concurrency"]["group"] and self._run_cli(out_dir, ["config", "validate", str(cfg_path)])[0] == 0 and validate_config(loaded) == [] and loaded["merge_authority_excludes_author"] and loaded["profiles"]["thin"]["lanes"] == ["codex", "claude_audit"] and "secrets: inherit" not in wf_text and "github.event_name != 'issue_comment' || github.event.issue.pull_request" in " ".join(gate_job["if"].split()) and "CODE_MOWER_DECISION" not in gate_job["if"] and detected is not None and not any(detected[k] for k in ("invalid_secrets", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows")))
+            self.assertTrue(parsed_wf["concurrency"]["cancel-in-progress"] is False and "sync-pr-" in parsed_wf["concurrency"]["group"] and "dispatch-pr-" in parsed_wf["concurrency"]["group"] and self._run_cli(out_dir, ["config", "validate", str(cfg_path)])[0] == 0 and validate_config(loaded) == [] and loaded["merge_authority_excludes_author"] and loaded["profiles"]["thin"]["lanes"] == ["codex", "claude_audit"] and "secrets: inherit" not in wf_text and "github.event_name != 'issue_comment' || github.event.issue.pull_request" in " ".join(gate_job["if"].split()) and "CODE_MOWER_DECISION" not in gate_job["if"] and detected is not None and not any(detected[k] for k in ("invalid_secrets", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows")))
             self.assertEqual((gate_job["uses"], gate_job["with"]["runtime_ref"], gate_job["with"]["lane_profile"], gate_job["with"]["use_github_app_token"], gate_job["secrets"]["CODE_MOWER_APP_ID"], gate_job["secrets"]["CODE_MOWER_APP_PRIVATE_KEY"]), (f"{agent_rules.REUSABLE_GATE_WORKFLOW}@{EXPECTED_PIN}", EXPECTED_PIN, "thin", True, "${{ secrets.CODE_MOWER_APP_ID }}", "${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}"))
             if actionlint_bin := shutil.which("actionlint"):
                 self.assertEqual(subprocess.run([actionlint_bin, str(wf_path)], capture_output=True, text=True, check=False).returncode, 0)
@@ -63,7 +63,7 @@ class ThinProfileTests(unittest.TestCase):
             up_text = (repo / ".github/workflows/code-mower.yml").read_text(encoding="utf-8")
             self.assertTrue([c for c in doc_rep.checks if c.name == "provider.review_hygiene" and c.status == "pass"] and not [c for c in doc_rep.checks if c.status == "fail"] and f"{agent_rules.REUSABLE_GATE_WORKFLOW}@v1.10.1" in up_text and 'runtime_ref: "v1.10.1"' in up_text and not (repo / "tools").exists())
             self.assertEqual((doctor_checks.check_review_hygiene("codex", {"merge_authority": True, "review_hygiene": {"workflow": ".github/workflows/missing.yml", "token_env": "GITHUB_TOKEN"}}, repo_root=repo, profile_id="thin").status, doctor_checks.check_review_hygiene("codex", {"merge_authority": True}, repo_root=repo, profile_id=None, config=load_config(repo / "code-mower.yml")).status), ("pass", "pass"))
-            for bad_wf in (up_text.replace('      runtime_ref: "v1.10.1"\n', ""), up_text.replace('lane_profile: "thin"', 'lane_profile: "recommended"'), up_text.replace("      head_sha:\n        description: \"Pull request head SHA\"\n        required: false\n        type: string\n", "")):
+            for bad_wf in (up_text.replace('      runtime_ref: "v1.10.1"\n', ""), up_text.replace('lane_profile: "thin"', 'lane_profile: "recommended"'), up_text.replace("      head_sha:\n        description: \"Pull request head SHA\"\n        required: false\n        type: string\n", ""), up_text.replace("|| github.event.inputs.head_sha ", "")):
                 (repo / ".github/workflows/code-mower.yml").write_text(bad_wf, encoding="utf-8")
                 self.assertEqual(doctor_checks.check_review_hygiene("codex", {"merge_authority": True}, repo_root=repo, profile_id="thin").status, "fail")
     def test_thin_preserves_existing_config_custom_bindings_and_guards(self) -> None:
@@ -78,9 +78,7 @@ class ThinProfileTests(unittest.TestCase):
                 self.assertTrue(set(picker_mock.call_args.args[0]) >= {"codex", "claude"})
             self.assertEqual((self._run_cli(repo, ["init", "code-mower.yml", "--profile", "thin", "--apply", "--output-dir", str(stage), "--skip-actionlint", "--json"])[0], validate_config(preserved := load_config(stage / "code-mower.yml"))), (0, []))
             self.assertTrue({"thin", "recommended", "deep_review"}.issubset(preserved["profiles"]) and "greptile" in preserved["lanes"] and (preserved["audit"]["budget_usd"], preserved["owner_surface"]["owner_login"], preserved["owner_surface"]["status_issue"], preserved["decisions"]["authorities"]) == ("4.50", "octocat", "42", ["octocat"]))
-            for rel in ("code-mower.yml", ".code-mower/AGENT_RULES.md"):
-                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(stage / rel, repo / rel)
+            [((repo / rel).parent.mkdir(parents=True, exist_ok=True), shutil.copy2(stage / rel, repo / rel)) for rel in ("code-mower.yml", ".code-mower/AGENT_RULES.md")]
             wf_path = repo / ".github/workflows/code-mower.yml"
             wf_path.parent.mkdir(parents=True)
             narrow_if = agent_rules.render_thin_gate_caller_workflow(reusable_ref=EXPECTED_PIN, use_github_app_token=True, policy_profile="team", lane_profile="thin", decision_authorities=("octocat", "alice")).split("  gate:\n", 1)[1].split(f"    uses: {agent_rules.REUSABLE_GATE_WORKFLOW}@", 1)[0]
@@ -111,7 +109,7 @@ class ThinProfileTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
             repo_cfg, std_wf, yaml_gate = load_config(repo / "code-mower.yml"), repo / ".github/workflows/code-mower-gate.yml", repo / ".github/workflows/code-mower-gate.yaml"
-            for pth, txt, prof in ((None, None, "recommended"), (wf_path, upgraded_wf.replace('policy_profile: "team"', 'policy_profile: "regulated"'), "thin"), (wf_path, upgraded_wf, None), (std_wf, "name: Old Gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: code-mower/gate\n", "thin")):
+            for pth, txt, prof in ((None, None, "recommended"), (wf_path, upgraded_wf.replace("cancel-in-progress: false", "cancel-in-progress: true"), "thin"), (wf_path, upgraded_wf.replace('policy_profile: "team"', 'policy_profile: "regulated"'), "thin"), (wf_path, upgraded_wf, None), (std_wf, "name: Old Gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: code-mower/gate\n", "thin")):
                 if pth:
                     pth.write_text(txt, encoding="utf-8")
                 if prof:

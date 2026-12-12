@@ -25,7 +25,7 @@ permissions:
   pull-requests: write
   statuses: write
 concurrency:
-  group: code-mower-gate-${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.head_sha != '' && format('dispatch-pr-{0}-{1}', github.event.inputs.pr_number, github.event.inputs.head_sha)) || format('pr-{0}', github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number || github.run_id) }}
+  group: code-mower-gate-${{ (github.event_name == 'pull_request_target' && github.event.action == 'synchronize' && format('sync-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || (github.event_name == 'workflow_dispatch' && github.event.inputs.head_sha != '' && format('dispatch-pr-{0}-{1}', github.event.inputs.pr_number, github.event.inputs.head_sha)) || format('pr-{0}', github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number || github.run_id) }}
   cancel-in-progress: false
 jobs:
   gate:
