@@ -52,7 +52,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual(set(triggers), {"fix-blocked-audit", "self-update-cli"})
             fix_t = triggers["fix-blocked-audit"]
             self.assertEqual((fix_t["event"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["match"]["require_default_base_branch"], fix_t["match"]["require_pr_state"], fix_t["stale_event_policy"]), ("pull_request.labeled", [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, True, "open", "skip_if_head_sha_mismatch"))
-            self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_lane_still_blocked": True, "label_settle_retry_seconds": 30})
+            self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_builder_label_present": True, "require_live_lane_still_blocked": True, "label_settle_retry_seconds": 30})
             self.assertEqual(fix_t["findings_source_guard"], {
                 "authoritative_source": "latest_attested_publication_comment",
                 "require_workflow_attestation": {
@@ -133,6 +133,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "coordinated default-branch upgrade", "driver: local_cli", "docs/upgrade-existing-repo.md", "actionlint",
                 "code-mower-audit", "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED=true",
                 "CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN", "quiet-write token boundaries",
+                "*_LABEL_TOKEN", "effective credential for `<lane>-audit-blocked` additions is event-generating", "keeping label removals and `<lane>-audit-done` writes quiet",
                 audit_publication.WORKFLOW, "publication.include_structured_findings: true",
                 "Actions: read", "direct-comment repos without verified publication", "context-bound Claude or Codex audits", "require manual handling", "docs/local-audit-runner.md",
             ):
@@ -164,7 +165,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "skip the stale wakeup", "remote pr head", "manual substitute", "confirm the pr is still open (`state == open`)",
                 "limit automated fix rounds strictly to prs targeting the repository's default branch (`base.ref == default_branch`",
                 "reject fork prs (`head.repo.full_name != base.repo.full_name`)", "matches the pr's `head.repo` and `head.ref`",
-                "`<lane>-audit-blocked` without `<lane>-audit-done` or `needs-<lane>-audit`", "coexists with either `<lane>-audit-done` or `needs-<lane>-audit`", "retry the live label check with a bounded timeout up to 30s", "`code-mower/gate` is not `success`",
+                f"the live pr still carries `{builder_label}` and `<lane>-audit-blocked` without `<lane>-audit-done` or `needs-<lane>-audit`", "coexists with either `<lane>-audit-done` or `needs-<lane>-audit`", "retry the live label check with a bounded timeout up to 30s", "`code-mower/gate` is not `success`",
                 "no newer trusted context/requeue comment supersedes the attested publication",
                 'flatten every page\'s `jobs` array from `/actions/runs/<run_id>/jobs` into `run["publication_jobs"]`',
                 "trusted, isolated host installation outside the pr checkout",
@@ -181,7 +182,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
                 "immediately before `git push`, re-confirm the **remote** pr state and **local** fix commit separately",
                 "the pr is still open (`state == open`), still targets the default branch (`base.ref == default_branch`, catching retargeted prs)",
-                "the **remote** pr head still equals `<pr_head_sha>`",
+                f"the **remote** pr head still equals `<pr_head_sha>`, `{builder_label}` and `<lane>-audit-blocked` are still present",
                 "**local** `head` is the preflighted fix commit and a fast-forward descendant of `<pr_head_sha>`",
                 "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin head:refs/heads/<pr_branch>",
                 "clear stale `<lane>-audit-blocked` labels before re-applying `needs-claude-audit` and `needs-codex-audit`",
