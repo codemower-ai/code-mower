@@ -2336,11 +2336,21 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
     }
     for placeholder, value in replacements.items():
         rendered = rendered.replace(placeholder, value)
-    if entry.get("source") == "thin-workflow-template" and entry.get("use_github_app_token") is False:
-        rendered = "".join(
-            line for line in rendered.splitlines(keepends=True)
-            if "CODE_MOWER_APP_ID:" not in line and "CODE_MOWER_APP_PRIVATE_KEY:" not in line
-        )
+    if entry.get("source") == "thin-workflow-template":
+        if isinstance(entry.get("rendered_author_lines"), str):
+            rendered = rendered.replace(
+                f"      audit_bot_authors_json: {replacements['__AUDIT_BOT_AUTHORS_JSON__']}\n",
+                entry["rendered_author_lines"],
+            )
+        if isinstance(entry.get("rendered_secrets_block"), str):
+            default_secrets = (
+                "    secrets:\n"
+                "      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n"
+                "      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+                "      CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n"
+                "      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n"
+            )
+            rendered = rendered.replace(default_secrets, entry["rendered_secrets_block"])
     return rendered
 
 
@@ -2980,6 +2990,7 @@ def render_init_plan(
     if issues:
         raise ConfigError(f"invalid Code Mower config:\n{_format_issues(issues)}")
 
+    pre_normalized_config = config
     from .provider_capabilities import normalize_config
     config = normalize_config(config)
     profile = _profile(config, profile_id)
@@ -3091,14 +3102,7 @@ def render_init_plan(
         }
         if Path(config_path).name == "code-mower.example.yml":
             adoption_config_entry["package_copy_from"] = "templates/code-mower.example.yml"
-        if is_thin_profile and (
-            resolved_source_kind == "packaged_starter"
-            or thin_profile_synthesized
-            or participants is not None
-            or transport_selection is not None
-            or tracker is not None
-            or context_changed
-        ):
+        if is_thin_profile and resolved_source_kind == "packaged_starter":
             adoption_config_entry["config_data"] = _minimal_thin_config(
                 config,
                 profile,
@@ -3106,6 +3110,8 @@ def render_init_plan(
                 policy_profile_name=policy_profile_name,
                 decision_authority_list=decision_authority_list,
             )
+        elif thin_profile_synthesized:
+            adoption_config_entry["config_data"] = pre_normalized_config
         elif (
             participants is not None
             or transport_selection is not None
@@ -3143,17 +3149,32 @@ def render_init_plan(
         eff_am: bool | str = detected_gate["enable_auto_merge"] if detected_gate else True
         gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
         wf_runs = (detected_gate.get("workflow_run_workflows") if detected_gate else None) or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS
+        preserved_secrets = detected_gate.get("secrets") if detected_gate is not None else None
+        preserved_authors = detected_gate.get("author_inputs") if detected_gate is not None else None
+        fill_default_app = use_github_app_token not in (None, False) or detected_gate is None
         try:
             pinned_ref = code_mower_agent_rules.validate_reusable_ref(eff_ref)
             v_app = code_mower_agent_rules._validate_bool_or_expr(eff_app, field="use_github_app_token")
             v_am = code_mower_agent_rules._validate_bool_or_expr(eff_am, field="enable_auto_merge")
             v_wf_runs = code_mower_agent_rules._validate_workflow_run_workflows(wf_runs)
-            v_authors = code_mower_agent_rules._render_default_authors_expr(code_mower_agent_rules._validate_author_env_vars(gate_author_vars))
             v_auths = code_mower_agent_rules._validate_decision_authorities(decision_authority_list)
+            ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(
+                reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am,
+                policy_profile=policy_profile_name, lane_profile=profile.profile_id,
+                author_env_vars=gate_author_vars, decision_authorities=decision_authority_list,
+                secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app,
+                author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs,
+            )
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
+        am_yaml = ("true" if v_am else "false") if type(v_am) is bool else v_am
+        tail = ref_caller.split(f"      enable_auto_merge: {am_yaml}\n", 1)[1]
+        author_lines, sep, sec_tail = tail.partition("    secrets:\n")
+        secrets_block = f"{sep}{sec_tail}" if sep else ""
         if v_app is not False:
-            required_secrets.update(("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"))
+            required_secrets.update(
+                code_mower_agent_rules.app_secret_names_from_mappings(preserved_secrets, fill_defaults=fill_default_app)
+            )
         workflow_targets.add(THIN_WORKFLOW_PATH)
         workflows.append({"lane": "code-mower-gate", "driver": "gate", "target": THIN_WORKFLOW_PATH})
         generated_paths.add(THIN_WORKFLOW_PATH)
@@ -3163,8 +3184,8 @@ def render_init_plan(
             "reusable_ref": pinned_ref, "lane_profile": profile.profile_id, "policy_profile": policy_profile_name,
             "use_github_app_token": v_app, "use_github_app_token_yaml": ("true" if v_app else "false") if type(v_app) is bool else v_app,
             "enable_auto_merge": v_am, "enable_auto_merge_yaml": ("true" if v_am else "false") if type(v_am) is bool else v_am,
-            "audit_bot_authors_json": v_authors, "decision_authorities": v_auths,
-            "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs),
+            "rendered_author_lines": author_lines, "rendered_secrets_block": secrets_block,
+            "decision_authorities": v_auths, "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs),
         })
         if include_agent_rules and AGENT_RULES_PATH not in generated_paths:
             try:

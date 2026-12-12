@@ -110,6 +110,59 @@ class ThinProfileTests(unittest.TestCase):
             self.assertIn('runtime_ref: "v1.10.0"', wf_text)
             self.assertFalse((repo / "tools").exists())
 
+    def test_thin_preserves_existing_config_and_custom_caller_bindings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, stage = Path(tmp) / "existing", Path(tmp) / "stage"
+            repo.mkdir()
+            existing_cfg = load_config(ROOT / "src/code_mower/templates/code-mower.example.yml")
+            existing_cfg = {
+                **existing_cfg,
+                "audit": {**existing_cfg["audit"], "budget_usd": "4.50"},
+                "owner_surface": {**existing_cfg["owner_surface"], "owner_login": "octocat", "status_issue": "42"},
+                "decisions": {"authorities": ["octocat"]},
+                "profiles": {k: v for k, v in existing_cfg["profiles"].items() if k != "thin"},
+            }
+            from code_mower.package_rendering import _render_provider_catalog
+            (repo / "code-mower.yml").write_text(_render_provider_catalog(existing_cfg), encoding="utf-8")
+            rc, _, err = self._run_cli(repo, ["init", "code-mower.yml", "--profile", "thin", "--apply", "--output-dir", str(stage), "--skip-actionlint", "--json"])
+            self.assertEqual(rc, 0, msg=err)
+            preserved = load_config(stage / "code-mower.yml")
+            self.assertEqual(validate_config(preserved), [])
+            self.assertIn("thin", preserved["profiles"])
+            self.assertIn("recommended", preserved["profiles"])
+            self.assertIn("deep_review", preserved["profiles"])
+            self.assertIn("greptile", preserved["lanes"])
+            self.assertEqual(preserved["audit"]["budget_usd"], "4.50")
+            self.assertEqual((preserved["owner_surface"]["owner_login"], preserved["owner_surface"]["status_issue"]), ("octocat", "42"))
+            self.assertEqual(preserved["decisions"]["authorities"], ["octocat"])
+
+            # Install config + customized thin caller and verify init + upgrade --pin preserve custom secret & author bindings.
+            shutil.copy2(stage / "code-mower.yml", repo / "code-mower.yml")
+            (repo / ".code-mower").mkdir()
+            shutil.copy2(stage / ".code-mower/AGENT_RULES.md", repo / ".code-mower/AGENT_RULES.md")
+            wf_path = repo / ".github/workflows/code-mower.yml"
+            wf_path.parent.mkdir(parents=True)
+            custom_wf = (stage / ".github/workflows/code-mower.yml").read_text(encoding="utf-8")
+            custom_wf = custom_wf.replace("secrets.CODE_MOWER_APP_ID", "secrets.CUSTOM_APP_ID").replace("secrets.CODE_MOWER_APP_PRIVATE_KEY", "secrets.CUSTOM_APP_KEY")
+            custom_wf = custom_wf.replace("      audit_bot_authors_json:", '      claude_audit_bot_authors: "custom-claude[bot]"\n      audit_bot_authors_json:')
+            wf_path.write_text(custom_wf, encoding="utf-8")
+
+            stage2 = Path(tmp) / "stage2"
+            rc2, out2, err2 = self._run_cli(repo, ["init", "code-mower.yml", "--profile", "thin", "--apply", "--output-dir", str(stage2), "--skip-actionlint", "--json"])
+            self.assertEqual(rc2, 0, msg=err2)
+            plan_json = json.loads((stage2 / "code-mower-init-plan.json").read_text(encoding="utf-8"))
+            self.assertTrue({"CUSTOM_APP_ID", "CUSTOM_APP_KEY"}.issubset(plan_json["required_secrets"]))
+            self.assertNotIn("CODE_MOWER_APP_ID", plan_json["required_secrets"])
+            reinit_wf = (stage2 / ".github/workflows/code-mower.yml").read_text(encoding="utf-8")
+            for expected in ("secrets.CUSTOM_APP_ID", "secrets.CUSTOM_APP_KEY", 'claude_audit_bot_authors: "custom-claude[bot]"'):
+                self.assertIn(expected, reinit_wf)
+            shutil.copy2(stage2 / ".github/workflows/code-mower.yml", wf_path)
+
+            self.assertEqual(code_mower_upgrade.run_upgrade(repo=repo, pin="v1.10.0", no_actionlint=True)[1], 0)
+            upgraded_wf = wf_path.read_text(encoding="utf-8")
+            for expected in (f"{agent_rules.REUSABLE_GATE_WORKFLOW}@v1.10.0", "secrets.CUSTOM_APP_ID", "secrets.CUSTOM_APP_KEY", 'claude_audit_bot_authors: "custom-claude[bot]"'):
+                self.assertIn(expected, upgraded_wf)
+
 
 if __name__ == "__main__":
     unittest.main()
