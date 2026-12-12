@@ -20,8 +20,12 @@ from . import audit_publication, delta_envelope
 DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
 MAX_NUMSTAT_BYTES, MAX_CHANGED_PATHS, MAX_CHANGED_PATH_CHARS = 256 * 1024, 200, 240
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_SAFE_GIT_ARGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.pager=cat", "-c", "protocol.file.allow=never")
-_DIFF_FLAGS = ("diff", "--no-color", "--no-textconv", "--no-relative", "--no-ext-diff", "--ignore-submodules=none")
+_SAFE_GIT_ARGS = (
+    "--no-replace-objects", "--no-optional-locks",
+    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+    "-c", "diff.external=", "-c", "core.pager=cat", "-c", "protocol.file.allow=never", "-c", "core.quotePath=false",
+)
+_DIFF_FLAGS = ("diff", "--no-color", "--no-textconv", "--no-relative", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/")
 
 
 def _require_match(value: object, pattern: re.Pattern[str], message: str) -> str:
@@ -69,7 +73,10 @@ def _decode_utf8_bounded(data: bytes, *, max_bytes: int, truncated: bool) -> tup
 
 
 def _run_git_bounded(repo_root: Path, git_args: Sequence[str], *, max_bytes: int, timeout_seconds: float) -> tuple[int, bytes, bool, bool]:
-    env = {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "LC_ALL": "C"}
+    env = {
+        "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C",
+    }
     env.update({k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TMP", "TEMP") if k in os.environ})
     proc = subprocess.Popen(["git", *_SAFE_GIT_ARGS, *git_args], cwd=str(repo_root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=(os.name == "posix"))
     chunks: list[bytes] = []
@@ -204,6 +211,18 @@ def _normalize_findings(raw_items: object, *, allowed_severities: frozenset[str]
     return out
 
 
+def _diff_omits_content(diff_text: str, changed_paths: Sequence[str]) -> bool:
+    if not changed_paths:
+        return False
+    seen_headers: set[str] = set()
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            seen_headers.add(line)
+        elif line.startswith("GIT binary patch") or (line.startswith(("Binary files ", "Files ")) and line.endswith(" differ")):
+            return True
+    return any(f"diff --git a/{path} b/{path}" not in seen_headers for path in changed_paths)
+
+
 def inspect_git_delta(
     repo_root: str | os.PathLike[str], prior_head_sha: str, current_head_sha: str, *,
     max_diff_bytes: int = delta_envelope.DEFAULT_MAX_DELTA_BYTES, timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
@@ -233,7 +252,7 @@ def inspect_git_delta(
         anc_rc, _, _, anc_to = _step(("merge-base", "--is-ancestor", prior, current), 0)
         if anc_to or anc_rc != 0:
             return _fail("git_timeout" if anc_to else ("not_ancestor" if anc_rc == 1 else "git_commit_unavailable"))
-        n_rc, n_raw, n_trunc, n_to = _step((*_DIFF_FLAGS, "--no-renames", "--numstat", "-z", f"{prior}..{current}", "--"), MAX_NUMSTAT_BYTES)
+        n_rc, n_raw, n_trunc, n_to = _step((*_DIFF_FLAGS, "--numstat", "-z", f"{prior}..{current}", "--"), MAX_NUMSTAT_BYTES)
         if n_to or (not n_trunc and n_rc != 0):
             return _fail("git_timeout" if n_to else "git_numstat_failed")
         d_rc, d_raw, d_trunc, d_to = _step((*_DIFF_FLAGS, "--unified=3", f"{prior}..{current}", "--"), max_diff_bytes)
@@ -245,18 +264,22 @@ def inspect_git_delta(
     if n_trunc and records:
         records = records[:-1]
     parsed_paths: list[str] = []
+    numstat_omitted = False
     for rec in records:
         parts = rec.split(b"\t", 2)
         if len(parts) != 3 or not parts[2]:
             return _fail("git_numstat_malformed")
+        if not (parts[0].isdigit() and parts[1].isdigit()):
+            numstat_omitted = True
         parsed_paths.append(parts[2].decode("utf-8", errors="replace"))
     paths_trunc = n_trunc or len(parsed_paths) > MAX_CHANGED_PATHS
     diff_text, decoded_bytes, diff_trunc = _decode_utf8_bounded(d_raw, max_bytes=max_diff_bytes, truncated=d_trunc)
+    content_omitted = numstat_omitted or (not paths_trunc and not diff_trunc and _diff_omits_content(diff_text, parsed_paths))
+    error = "git_numstat_truncated" if paths_trunc else ("git_diff_truncated" if diff_trunc else ("delta_content_omitted" if content_omitted else None))
     return GitDeltaInfo(
         is_ancestor=True, delta_bytes=max_diff_bytes + 1 if diff_trunc else max(len(d_raw), decoded_bytes),
         delta_files=len(parsed_paths) + (1 if n_trunc else 0), changed_paths=tuple(parsed_paths[:MAX_CHANGED_PATHS]),
-        diff_text=diff_text, truncated=paths_trunc or diff_trunc,
-        error="git_numstat_truncated" if paths_trunc else ("git_diff_truncated" if diff_trunc else None),
+        diff_text=diff_text, truncated=paths_trunc or diff_trunc, error=error,
     )
 
 
@@ -318,11 +341,15 @@ def build_delta_review_plan(
         return _fallback(pre)
     assert prior_envelope is not None
     gd = inspect_git_delta(repo_root, prior_envelope.head_sha, current_head_sha, max_diff_bytes=max_delta_bytes, timeout_seconds=git_timeout_seconds)
+    if not gd.is_ancestor and gd.error != "not_ancestor":
+        return _full("GIT_DELTA_ERROR", f"git delta inspection failed ({gd.error or 'unknown'}); running full audit", gd)
     elig = delta_envelope.evaluate_delta_eligibility(**common, delta_bytes=gd.delta_bytes, delta_files=gd.delta_files, is_ancestor=gd.is_ancestor)
     if not elig.is_delta:
         return _fallback(elig, gd)
+    if gd.error == "delta_content_omitted":
+        return _full("DELTA_CONTENT_OMITTED", "git delta omitted binary or -diff file content; running full audit", gd)
     if gd.error is not None or gd.truncated:
-        return _full("GIT_DELTA_UNAVAILABLE", "git delta inspection incomplete or failed; running full audit", gd)
+        return _full("GIT_DELTA_ERROR", f"git delta inspection incomplete ({gd.error or 'truncated'}); running full audit", gd)
     if prior_findings is None:
         return _full("PRIOR_FINDINGS_MISMATCH", "prior blocking findings are missing; running full audit", gd)
     try:
