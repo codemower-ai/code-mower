@@ -97,9 +97,9 @@ class CompanionBotsContractTests(unittest.TestCase):
 
             upd_t = triggers["self-update-cli"]
             self.assertEqual(upd_t["event"], "schedule")
-            self.assertIn("code-mower self-update", upd_t["commands"])
             setup_cmd = f"code-mower agent setup --builder {vendor}"
-            self.assertIn(setup_cmd, upd_t["commands"])
+            self.assertEqual(upd_t["commands"], [setup_cmd])
+            self.assertEqual(upd_t["optional_self_update"], {"command": "code-mower self-update", "when": "pypi_managed_installs_only"})
             parsed_setup = agent_setup._build_parser().parse_args(shlex.split(setup_cmd)[2:])
             self.assertEqual((parsed_setup.command, parsed_setup.builder), ("setup", vendor))
 
@@ -132,6 +132,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
                 "PREFLIGHT_LANE=auto", "post_commit_env.PREFLIGHT_LANE",
+                "coordinated default-branch upgrade", "docs/upgrade-existing-repo.md", "actionlint",
                 audit_publication.WORKFLOW, "publication.include_structured_findings: true",
                 "Actions: read", "direct-comment repos without verified publication", "docs/local-audit-runner.md",
             ):

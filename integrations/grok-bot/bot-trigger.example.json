@@ -45,8 +45,9 @@
       "event": "schedule",
       "cron": "0 9 * * 1",
       "also_on": ["code_mower_release"],
-      "commands": ["code-mower agent setup --builder grok", "code-mower self-update"],
-      "goal": "Run agent setup independently and update PyPI-managed Code Mower CLI installs without opening repository workflow PRs."
+      "commands": ["code-mower agent setup --builder grok"],
+      "optional_self_update": {"command": "code-mower self-update", "when": "pypi_managed_installs_only"},
+      "goal": "Run agent setup unconditionally and run self-update only on PyPI-managed installs (skipping editable installs) without opening repository workflow PRs."
     }
   ],
   "guardrails": {
