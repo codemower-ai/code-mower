@@ -1,4 +1,4 @@
-"""Tests for live P2-cap gate wiring, workflow rendering, and PR #1258 deferred polish (#1252)."""
+"""Tests for live P2-cap gate wiring, workflow rendering, and PR #1258/1260 fixes (#1252)."""
 
 from __future__ import annotations
 
@@ -24,8 +24,8 @@ LANES = [
 
 
 class _FakeIO:
-    def __init__(self, *, open_issue: int | None = None, comments: dict[int, list[p2_graduation.FollowupIssueComment]] | None = None, next_issue: int = 500, race_open_issue: int | None = None) -> None:
-        self.open_issue, self.next_issue, self.race_open_issue, self.comments, self.closed, self.next_cid = open_issue, next_issue, race_open_issue, {k: list(v) for k, v in (comments or {}).items()}, [], 1000
+    def __init__(self, *, open_issue: int | None = None, comments: dict[int, list[p2_graduation.FollowupIssueComment]] | None = None, next_issue: int = 500, race_open_issue: int | None = None, author: str = "github-actions[bot]") -> None:
+        self.open_issue, self.next_issue, self.race_open_issue, self.author, self.comments, self.closed, self.next_cid = open_issue, next_issue, race_open_issue, author, {k: list(v) for k, v in (comments or {}).items()}, [], 1000
     def find_open_followup_issue(self, _r: str, *, label: str) -> int | None: return self.open_issue
     def get_issue(self, _r: str, n: int) -> p2_graduation.FollowupIssueInfo | None: return p2_graduation.FollowupIssueInfo(n, "open", False)
     def create_followup_issue(self, _r: str, *, title: str, body: str, label: str) -> int:
@@ -37,7 +37,7 @@ class _FakeIO:
     def list_issue_comments(self, _r: str, n: int) -> Sequence[p2_graduation.FollowupIssueComment]: return tuple(self.comments.get(n, ()))
     def post_issue_comment(self, _r: str, n: int, body: str) -> int:
         cid, self.next_cid = self.next_cid, self.next_cid + 1
-        self.comments.setdefault(n, []).append(p2_graduation.FollowupIssueComment(body, "github-actions[bot]", cid))
+        self.comments.setdefault(n, []).append(p2_graduation.FollowupIssueComment(body, self.author, cid))
         return cid
 
 
@@ -83,58 +83,82 @@ class P2GateWiringTests(unittest.TestCase):
         res = p2_graduation.execute_p2_graduation(ev, repo=REPO, pr_number=1252, head_sha=h1, followup_issue_config="auto", io=io_busy, trusted_authors=("github-actions[bot]",))
         self.assertEqual((res.followup_issue_ref, io_busy.closed, len(io_busy.comments[500])), (f"{REPO}#500", [], 1))
 
-    def test_init_renders_p2_cap_json_and_parser_fails_closed(self) -> None:
+    def test_init_renders_p2_cap_json_ci_triggers_and_parser_fails_closed(self) -> None:
         base = config.load_config(STARTER_CFG)
-        for patch, exp in (({}, {"owner_decision_label": "owner-decision", "p2_followup_issue": "auto", "p2_limit_require_owner": False, "p2_round_limit": 6}), ({"p2_round_limit": None, "p2_limit_require_owner": True, "p2_followup_issue": 42}, {"owner_decision_label": "owner-decision", "p2_followup_issue": 42, "p2_limit_require_owner": True, "p2_round_limit": None})):
-            plan = init.render_init_plan({**base, "audit": {**base["audit"], **patch}}, "recommended")
+        for patch, exp, exp_wfs in (({}, {"owner_decision_label": "owner-decision", "p2_followup_issue": "auto", "p2_limit_require_owner": False, "p2_round_limit": 6}, ["Code Mower Local CLI Audits", "Code Mower CI"]), ({"p2_round_limit": None, "p2_limit_require_owner": True, "p2_followup_issue": 42}, {"owner_decision_label": "owner-decision", "p2_followup_issue": 42, "p2_limit_require_owner": True, "p2_round_limit": None}, ["Code Mower Local CLI Audits"])):
+            plan = init.render_init_plan({**base, "audit": {**base["audit"], **patch}}, "recommended", repo_root=ROOT)
             entry = next(e for e in plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
-            self.assertEqual(json.loads(yaml.safe_load(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), entry))["env"]["CODE_MOWER_P2_CAP_JSON"]), exp)
+            parsed_wf = yaml.safe_load(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), entry))
+            self.assertEqual((json.loads(parsed_wf["env"]["CODE_MOWER_P2_CAP_JSON"]), (parsed_wf.get("on") or parsed_wf.get(True))["workflow_run"]["workflows"], parsed_wf["permissions"]["checks"]), (exp, exp_wfs, "read"))
         for bad in (None, "", "{bad", "[]", "{}", '{"p2_round_limit":0}', '{"p2_round_limit":true}', '{"p2_round_limit":6,"p2_limit_require_owner":"yes"}', '{"p2_round_limit":6,"owner_decision_label":"bad\\nlbl"}'):
             self.assertIsNone(p2_gate_bridge.parse_p2_cap_json(bad))
 
-    def test_bridge_graduation_idempotency_owner_mode_and_fail_closed_guards(self) -> None:
+    def test_bridge_graduation_app_dedup_owner_mode_compare_reset_and_fail_closed(self) -> None:
         comments, diffs = _rounds_fixture(6)
-        head, io, posted, labeled = _sha(6), _FakeIO(open_issue=None, next_issue=888), [], []
+        head, app_actor = _sha(6), "code-mower-app[bot]"
+        io, posted, labeled = _FakeIO(open_issue=None, next_issue=888, author=app_actor), [], []
         cfg_json = json.dumps({"p2_round_limit": 6, "p2_limit_require_owner": False, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"})
         def trust(_ln: object, a: str, _b: str, _cid: object, _s: str | None) -> bool: return a in {"codex-audit-bot", "claude-audit-bot", "github-actions[bot]"}
-        dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=comments, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg_json, io=io, compare_heads=lambda _r, p, c: diffs.get((p, c), ((), ())), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: posted.append(b), add_pr_label=lambda _r, _p, lbl: labeled.append(lbl))
+        dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=comments, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg_json, io=io, compare_heads=lambda _r, p, c: diffs.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: posted.append(b), add_pr_label=lambda _r, _p, lbl: labeled.append(lbl), posting_actor_login=app_actor)
         assert dec is not None
         self.assertEqual((dec.gate_state, dec.gate_description, dec.followup_issue_ref, len(posted), len(io.comments[888])), ("success", "P0/P1 clean; P2 cap 6/6 reached (logged to #888)", f"{REPO}#888", 1, 1))
-        dec2 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=[*comments, {"id": 999, "user": {"login": "github-actions[bot]"}, "body": posted[0]}], labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg_json, io=io, compare_heads=lambda _r, p, c: diffs.get((p, c), ((), ())), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: posted.append(b))
+        # App actor rerun deduplicates both follow-up issue comment and PR graduation comment.
+        dec2 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=[*comments, {"id": 999, "user": {"login": app_actor}, "body": posted[0]}], labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg_json, io=io, compare_heads=lambda _r, p, c: diffs.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: posted.append(b), posting_actor_login=app_actor)
         self.assertEqual((dec2.gate_state if dec2 else "", len(posted), len(io.comments[888])), ("success", 1, 1))
+        # GraphQL viewer actor resolution for GitHub App token vs Actions token.
+        self.assertEqual((p2_gate_bridge._resolve_posting_actor_login(app_token_active=False), p2_gate_bridge._resolve_posting_actor_login(app_token_active=True, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, '{"data":{"viewer":{"__typename":"Bot","login":"code-mower-app"}}}', "")), p2_gate_bridge._resolve_posting_actor_login(app_token_active=True, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 1, "", "err"))), ("github-actions[bot]", "code-mower-app[bot]", None))
+        # Owner-decision mode emits pending, applies label, and deduplicates comment.
         owner_cfg, owner_posts = json.dumps({"p2_round_limit": 6, "p2_limit_require_owner": True, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"}), []
-        od1 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=comments, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=owner_cfg, io=_FakeIO(), compare_heads=lambda _r, p, c: diffs.get((p, c), ((), ())), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: owner_posts.append(b), add_pr_label=lambda _r, _p, lbl: labeled.append(lbl))
-        od2 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=[*comments, {"id": 998, "user": {"login": "github-actions[bot]"}, "body": owner_posts[0]}], labels={"claude-audit-done", "owner-decision"}, trusted_comment_author=trust, p2_cap_json=owner_cfg, io=_FakeIO(), compare_heads=lambda _r, p, c: diffs.get((p, c), ((), ())), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: owner_posts.append(b), add_pr_label=lambda _r, _p, lbl: labeled.append(lbl))
+        od1 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=comments, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=owner_cfg, io=_FakeIO(), compare_heads=lambda _r, p, c: diffs.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: owner_posts.append(b), add_pr_label=lambda _r, _p, lbl: labeled.append(lbl))
+        od2 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=[*comments, {"id": 998, "user": {"login": "github-actions[bot]"}, "body": owner_posts[0]}], labels={"claude-audit-done", "owner-decision"}, trusted_comment_author=trust, p2_cap_json=owner_cfg, io=_FakeIO(), compare_heads=lambda _r, p, c: diffs.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: owner_posts.append(b), add_pr_label=lambda _r, _p, lbl: labeled.append(lbl))
         self.assertEqual((od1.gate_state if od1 else "", od1.gate_description if od1 else "", labeled, len(owner_posts), od2.gate_state if od2 else ""), ("pending", "P2 cap 6/6 reached; owner decision required", ["owner-decision"], 1, "pending"))
+        # Unverified/diverged compare boundary resets progress; P1, untrusted, CI fail, null limit, truncated pub fail closed.
         p1_comments, _ = _rounds_fixture(6, p1_on_last=1)
         pub_trunc = f"{audit_publication.MARKER}" + json.dumps({"schema": audit_publication.SCHEMA, "repository_id": 1, "pr_number": 1252, "head_sha_start": head, "head_sha_end": head, "lane": "codex", "verdict": "BLOCKED", "created_at": "2026-04-01T16:00:00Z", "source_run_id": 1, "source_run_attempt": 1, "source_job_id": 1, "findings_truncated": True}) + " -->"
-        for case_comments, case_trust, case_ci, case_cfg, case_cids in ((p1_comments, trust, lambda _r, _s: True, cfg_json, None), (comments, lambda *_a: False, lambda _r, _s: True, cfg_json, None), (comments, trust, lambda _r, s: s != head, cfg_json, None), (comments, trust, lambda _r, _s: True, json.dumps({"p2_round_limit": None}), None), (comments, trust, lambda _r, _s: True, cfg_json, {"codex": 9999, "claude_audit": 206})):
-            self.assertIsNone(p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=case_comments, labels={"claude-audit-done"}, trusted_comment_author=case_trust, p2_cap_json=case_cfg, current_verdict_comment_ids=case_cids, io=_FakeIO(), compare_heads=lambda _r, p, c: diffs.get((p, c), ((), ())), check_ci_passed=case_ci))
+        for case_comments, case_trust, case_ci, case_cfg, case_cids, case_cmp in (
+            (p1_comments, trust, lambda _r, _s: True, cfg_json, None, lambda _r, p, c: diffs.get((p, c))),
+            (comments, lambda *_a: False, lambda _r, _s: True, cfg_json, None, lambda _r, p, c: diffs.get((p, c))),
+            (comments, trust, lambda _r, s: s != head, cfg_json, None, lambda _r, p, c: diffs.get((p, c))),
+            (comments, trust, lambda _r, _s: True, json.dumps({"p2_round_limit": None}), None, lambda _r, p, c: diffs.get((p, c))),
+            (comments, trust, lambda _r, _s: True, cfg_json, {"codex": 9999, "claude_audit": 206}, lambda _r, p, c: diffs.get((p, c))),
+            (comments, trust, lambda _r, _s: True, cfg_json, None, lambda _r, p, c: None if c == _sha(4) else diffs.get((p, c))),
+        ):
+            self.assertIsNone(p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=case_comments, labels={"claude-audit-done"}, trusted_comment_author=case_trust, p2_cap_json=case_cfg, current_verdict_comment_ids=case_cids, io=_FakeIO(), compare_heads=case_cmp, check_ci_passed=case_ci))
         self.assertEqual(p2_gate_bridge._parse_audit_comment_findings(pub_trunc, verdict="blocked", lane_id="codex")[0], 1)
 
-    def test_gh_compare_ci_helpers_and_live_gate_workflow_script(self) -> None:
+    def test_ci_check_runs_app_isolation_and_standalone_gate_without_src(self) -> None:
         h1, h2 = _sha(1), _sha(2)
-        def fake_runner(cmd: Sequence[str], _stdin: str | None, _t: float) -> subprocess.CompletedProcess[str]:
-            ep = cmd[-1]
-            if "/compare/" in ep:
-                return subprocess.CompletedProcess(cmd, 0, '{"status":"ahead","files":[{"filename":"src/b.py","previous_filename":"src/a.py","status":"renamed"}]}' if ep.endswith(f"...{h2}") else '{"status":"diverged","files":[{"filename":"src/x.py","status":"modified"}]}', "")
-            if "/actions/runs" in ep:
-                return subprocess.CompletedProcess(cmd, 0, '{"total_count":2,"workflow_runs":[{"id":1,"workflow_id":10,"path":".github/workflows/ci.yml","status":"completed","conclusion":"failure"},{"id":2,"workflow_id":10,"path":".github/workflows/ci.yml","status":"completed","conclusion":"success"},{"id":3,"workflow_id":20,"path":".github/workflows/code-mower-gate.yml","status":"in_progress","conclusion":null}]}', "")
-            if ep.endswith("/status"):
-                return subprocess.CompletedProcess(cmd, 0, '{"statuses":[{"context":"code-mower/gate","state":"failure"},{"context":"ci/lint","state":"success"}]}', "")
-            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 403: Resource not accessible by integration") if "/check-runs" in ep else subprocess.CompletedProcess(cmd, 0, "{}", "")
-        self.assertEqual((p2_gate_bridge._gh_compare_heads(REPO, h1, h2, runner=fake_runner), p2_gate_bridge._gh_compare_heads(REPO, h2, h1, runner=fake_runner)), ((("src/a.py", "src/b.py"), (("src/a.py", "src/b.py"),)), ((), ())))
-        self.assertTrue(p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=fake_runner))
-        self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, '{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":10,"path":".github/workflows/ci.yml","status":"in_progress","conclusion":null}]}' if "/actions/runs" in c[-1] else '{"statuses":[]}', "")))
+        def mk_runner(checks_resp: tuple[int, str, str]):
+            def _run(cmd: Sequence[str], _s: str | None, _t: float) -> subprocess.CompletedProcess[str]:
+                ep = cmd[-1]
+                if "/compare/" in ep:
+                    return subprocess.CompletedProcess(cmd, 0, '{"status":"ahead","files":[{"filename":"src/b.py","previous_filename":"src/a.py","status":"renamed"}]}' if ep.endswith(f"...{h2}") else '{"status":"diverged","files":[{"filename":"src/x.py","status":"modified"}]}', "")
+                if "/actions/runs" in ep:
+                    return subprocess.CompletedProcess(cmd, 0, '{"total_count":2,"workflow_runs":[{"id":1,"workflow_id":10,"path":".github/workflows/ci.yml","status":"completed","conclusion":"failure"},{"id":2,"workflow_id":10,"path":".github/workflows/ci.yml","status":"completed","conclusion":"success"},{"id":3,"workflow_id":20,"path":".github/workflows/code-mower-gate.yml","status":"in_progress","conclusion":null}]}', "")
+                if ep.endswith("/status"):
+                    return subprocess.CompletedProcess(cmd, 0, '{"statuses":[{"context":"code-mower/gate","state":"failure"},{"context":"ci/lint","state":"success"}]}', "")
+                return subprocess.CompletedProcess(cmd, *checks_resp) if "/check-runs" in ep else subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return _run
+        # Compare returns None on diverged; check-runs fails closed on 403 and isolates same-name checks across different apps.
+        ok_checks = (0, '{"total_count":3,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"failure","app":{"id":10,"slug":"ci-a"}},{"id":2,"name":"lint","status":"completed","conclusion":"success","app":{"id":10,"slug":"ci-a"}},{"id":3,"name":"publish Code Mower gate status","status":"in_progress","conclusion":null,"app":{"id":15368,"slug":"github-actions"}}]}', "")
+        cross_app_fail = (0, '{"total_count":2,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"failure","app":{"id":10,"slug":"ci-a"}},{"id":2,"name":"lint","status":"completed","conclusion":"success","app":{"id":20,"slug":"ci-b"}}]}', "")
+        self.assertEqual((p2_gate_bridge._gh_compare_heads(REPO, h1, h2, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_compare_heads(REPO, h2, h1, runner=mk_runner(ok_checks))), ((("src/a.py", "src/b.py"), (("src/a.py", "src/b.py"),)), None))
+        self.assertEqual((p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner((1, "", "HTTP 403"))), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(cross_app_fail))), (True, False, False))
+        # Materialize a standalone repo via init.apply_init_plan and execute generated gate WITHOUT src/ on PYTHONPATH!
         for wf in (GATE_TMPL, GATE_WF, REUSABLE_WF):
-            self.assertIn("evaluate_and_graduate_from_gate", wf.read_text(encoding="utf-8"))
-        raw_wf = GATE_TMPL.read_text(encoding="utf-8").replace("{% raw %}", "").replace("{% endraw %}", "").replace("__GATE_AUTHOR_ENV_ASSIGNMENTS__", '          CLAUDE_AUDIT_BOT_AUTHORS: ""')
-        run_text = next(s for s in yaml.safe_load(raw_wf)["jobs"]["gate"]["steps"] if s.get("name") == "Publish Code Mower gate status")["run"]
-        py_script = run_text.split('python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
+            txt = wf.read_text(encoding="utf-8")
+            self.assertTrue("evaluate_and_graduate_from_gate" in txt and "checks: read" in txt)
+        self.assertIn("Code Mower CI", GATE_WF.read_text(encoding="utf-8"))
         comments2, _ = _rounds_fixture(2)
         with tempfile.TemporaryDirectory() as tmp:
             td, bin_dir = Path(tmp), Path(tmp) / "bin"
             bin_dir.mkdir()
+            plan = init.render_init_plan(config.load_config(STARTER_CFG), "recommended")
+            init.apply_init_plan(plan, td)
+            for helper in ("tools/file_locks.py", "tools/p2_cap.py", "tools/p2_graduation.py", "tools/p2_gate_bridge.py"):
+                self.assertTrue((td / helper).is_file(), helper)
+            run_text = next(s for s in yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))["jobs"]["gate"]["steps"] if s.get("name") == "Publish Code Mower gate status")["run"]
+            py_script = run_text.split('python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
             for fn, obj in (("labels.json", [[{"name": "claude-audit-done"}, {"name": "codex-audit-blocked"}]]), ("comments.json", [comments2]), ("events.json", []), ("runs.json", []), ("pr.json", {"number": 1252, "head": {"ref": "feat/p2", "sha": h2}, "base": {"repo": {"full_name": REPO}}, "user": {"login": "dev"}, "labels": [{"name": "claude-audit-done"}, {"name": "codex-audit-blocked"}], "commits": 2})):
                 (td / fn).write_text(json.dumps(obj), encoding="utf-8")
             gh_bin = bin_dir / "gh"
@@ -147,12 +171,14 @@ class P2GateWiringTests(unittest.TestCase):
                               "elif a[0] == 'api' and 'POST' in a: print(json.dumps({'id':555}))\n"
                               "else: print('[]')\n", encoding="utf-8")
             gh_bin.chmod(0o755)
-            base_env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "PYTHONPATH": str(ROOT / "src"), "GITHUB_REPOSITORY": REPO, "PR_NUMBER": "1252", "HEAD_SHA": h2, "CODE_MOWER_GATE_LANES_JSON": json.dumps(LANES), "CODE_MOWER_AUTHOR_EXCLUSION_JSON": '{"enabled":false}', "CODE_MOWER_P2_CAP_JSON": json.dumps({"p2_round_limit": 2, "p2_limit_require_owner": False, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"}), "XDG_RUNTIME_DIR": str(td)}
-            args = [sys.executable, "-c", py_script, *(str(td / fn) for fn in ("labels.json", "comments.json", "events.json", "pr.json", "runs.json"))]
-            ok = subprocess.run(args, env=base_env, text=True, capture_output=True, check=False)
-            fail_disabled = subprocess.run(args, env={**base_env, "CODE_MOWER_P2_CAP_JSON": ""}, text=True, capture_output=True, check=False)
-            self.assertEqual((ok.returncode, fail_disabled.returncode), (0, 0), msg=ok.stderr + fail_disabled.stderr)
-            self.assertTrue("gate_state=success" in ok.stdout and "P0/P1 clean; P2 cap 2/2 reached (logged to #77)" in ok.stdout and "gate_state=failure" in fail_disabled.stdout and "blocked audit: Codex" in fail_disabled.stdout)
+            clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            base_env = {**clean_env, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "GITHUB_REPOSITORY": REPO, "PR_NUMBER": "1252", "HEAD_SHA": h2, "CODE_MOWER_GATE_LANES_JSON": json.dumps(LANES), "CODE_MOWER_AUTHOR_EXCLUSION_JSON": '{"enabled":false}', "CODE_MOWER_P2_CAP_JSON": json.dumps({"p2_round_limit": 2, "p2_limit_require_owner": False, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"}), "AUDIT_RUNS_FETCH_FAILED": "false", "XDG_RUNTIME_DIR": str(td)}
+            args = [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, ''); {py_script}", *(str(td / fn) for fn in ("labels.json", "comments.json", "events.json", "pr.json", "runs.json"))]
+            ok = subprocess.run(args, cwd=td, env=base_env, text=True, capture_output=True, check=False)
+            fail_runs = subprocess.run(args, cwd=td, env={**base_env, "AUDIT_RUNS_FETCH_FAILED": "true"}, text=True, capture_output=True, check=False)
+            fail_disabled = subprocess.run(args, cwd=td, env={**base_env, "CODE_MOWER_P2_CAP_JSON": ""}, text=True, capture_output=True, check=False)
+            self.assertEqual((ok.returncode, fail_runs.returncode, fail_disabled.returncode), (0, 0, 0), msg=ok.stderr + fail_runs.stderr + fail_disabled.stderr)
+            self.assertTrue("gate_state=success" in ok.stdout and "P0/P1 clean; P2 cap 2/2 reached (logged to #77)" in ok.stdout and "gate_state=failure" in fail_runs.stdout and "gate_state=failure" in fail_disabled.stdout)
 
 
 if __name__ == "__main__":

@@ -38,8 +38,16 @@ _STANDARD_APP_TOKEN_PERMISSIONS: dict[str, str] = {
     "permission-pull-requests": "write",
     "permission-statuses": "write",
 }
+_LEGACY_GATE_PERMISSIONS: dict[str, str] = {
+    "actions": "read",
+    "contents": "read",
+    "issues": "write",
+    "pull-requests": "write",
+    "statuses": "write",
+}
 _STANDARD_GATE_PERMISSIONS: dict[str, str] = {
     "actions": "read",
+    "checks": "read",
     "contents": "read",
     "issues": "write",
     "pull-requests": "write",
@@ -681,7 +689,7 @@ def render_thin_gate_caller_workflow(
         "  issue_comment:\n    types: [created, edited, deleted]\n"
         f"  workflow_run:\n    workflows: [{wf_runs_yaml}]\n    types: [completed]\n"
         "  workflow_dispatch:\n    inputs:\n      pr_number:\n        description: \"Pull request number\"\n        required: true\n        type: string\n      head_sha:\n        description: \"Pull request head SHA\"\n        required: false\n        type: string\n"
-        "permissions:\n  actions: read\n  contents: read\n  issues: write\n  pull-requests: write\n  statuses: write\n"
+        "permissions:\n  actions: read\n  checks: read\n  contents: read\n  issues: write\n  pull-requests: write\n  statuses: write\n"
         "jobs:\n  gate:\n"
         "    if: >-\n"
         "      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) &&\n"
@@ -704,7 +712,7 @@ def _validate_gate_permissions(
     parsed: Mapping[str, Any], *, jobs_to_check: Sequence[Mapping[str, Any]]
 ) -> None:
     def _check_perm_map(raw: Any, scope: str) -> None:
-        if not isinstance(raw, Mapping) or {str(k): v for k, v in raw.items()} != _STANDARD_GATE_PERMISSIONS:
+        if not isinstance(raw, Mapping) or {str(k): v for k, v in raw.items()} not in (_STANDARD_GATE_PERMISSIONS, _LEGACY_GATE_PERMISSIONS):
             raise ValueError(
                 f"existing gate workflow has custom {scope} permissions that differ from the standard gate; reconcile manually"
             )

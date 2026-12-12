@@ -67,6 +67,7 @@ on:
         required: false
 permissions:
   actions: read
+  checks: read
   contents: read
   issues: write
   pull-requests: write
@@ -138,6 +139,8 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/runtime/src
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GATE_APP_TOKEN_ACTIVE: ${{ steps.app-token.outputs.token != '' && 'true' || 'false' }}
           CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ inputs.enable_auto_merge && 'true' || 'false' }}
           CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}

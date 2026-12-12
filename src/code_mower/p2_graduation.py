@@ -12,7 +12,18 @@ import re
 import subprocess
 from typing import Callable, Collection, Iterable, Protocol, Sequence
 
-from .config import parse_p2_followup_issue
+try:
+    from .config import parse_p2_followup_issue
+except ImportError:  # pragma: no cover - standalone tools/ copy fallback
+    _POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+    def parse_p2_followup_issue(raw: object, *, field_name: str = "audit.p2_followup_issue") -> str | int:
+        if isinstance(raw, str) and raw == "auto":
+            return "auto"
+        if not isinstance(raw, bool) and isinstance(raw, int) and raw >= 1:
+            return raw
+        if isinstance(raw, str) and _POS_INT_RE.fullmatch(raw):
+            return int(raw, 10)
+        raise ValueError(f"{field_name} must be 'auto' or a positive integer issue number")
 from .file_locks import exclusive_file_lock
 from .p2_cap import (
     P2_FOLLOWUP_LABEL, P2CapEvaluation, P2FollowupFinding, _SAFE_REPO_SLUG_RE,

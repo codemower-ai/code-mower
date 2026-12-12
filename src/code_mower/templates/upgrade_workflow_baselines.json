@@ -79,34 +79,54 @@
     "code-mower-gate.yml.j2": [
       {
         "version": "v1.10.0",
-        "base_sha256": "500c1b3352784ddb46c32956e54519472b618dd8e00c565b5aee2b6683020ba2",
+        "base_sha256": "6c1b5cafd05b9f53bd7824da35111c72aa9a5260b943e965a647f725c8f83e53",
         "target_sha256": "bda909033e7d46f5f973395586f887a5c0eaa9e60d30d9b659bf9fcd38e769c9",
         "hunks": [
           [
-            42,
-            43,
+            22,
+            23,
             []
           ],
           [
-            209,
-            209,
+            43,
+            44,
+            []
+          ],
+          [
+            120,
+            122,
+            []
+          ],
+          [
+            212,
+            212,
             [
               "          gh api --paginate --slurp \"repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/timeline?per_page=100\" > \"${events_file}\"\n"
             ]
           ],
           [
-            256,
-            328,
+            260,
+            333,
             []
           ],
           [
-            705,
-            706,
+            457,
+            458,
+            []
+          ],
+          [
+            460,
+            461,
             []
           ],
           [
             711,
-            713,
+            712,
+            []
+          ],
+          [
+            717,
+            719,
             [
               "          def event_key(index, event):\n",
               "              created = str(event.get(\"created_at\") or \"\")\n",
@@ -114,22 +134,22 @@
             ]
           ],
           [
-            714,
-            715,
+            720,
+            721,
             [
               "          def is_current_head_move(event):\n"
             ]
           ],
           [
-            729,
-            733,
+            735,
+            739,
             [
               "                  if is_current_head_move(event):\n"
             ]
           ],
           [
-            742,
-            745,
+            748,
+            751,
             [
               "              and (\n",
               "                  head_move_event_key is None\n",
@@ -138,8 +158,8 @@
             ]
           ],
           [
-            779,
-            793,
+            785,
+            803,
             [
               "              emit(\"failure\", \"blocked audit: \" + \", \".join(blocked))\n"
             ]

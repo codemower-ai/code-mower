@@ -264,6 +264,10 @@ PRODUCT_SUPPORT_FILES = (
         "product-support-helper",
         "0644",
     ),
+    ("tools/file_locks.py", "file_locks.py", "product-support-helper", "0644"),
+    ("tools/p2_cap.py", "p2_cap.py", "product-support-helper", "0644"),
+    ("tools/p2_graduation.py", "p2_graduation.py", "product-support-helper", "0644"),
+    ("tools/p2_gate_bridge.py", "p2_gate_bridge.py", "product-support-helper", "0644"),
     (
         "tools/safe_gh_comment.py",
         "templates/product-support/safe_gh_comment.py",
@@ -1706,6 +1710,31 @@ def _fix_round_rules(
     return tuple(rules_by_lane[lane] for lane in sorted(rules_by_lane))
 
 
+def _discover_pr_ci_workflows(repo_root: str | Path | None) -> tuple[str, ...]:
+    if repo_root is None:
+        return ()
+    wf_dir = Path(repo_root) / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return ()
+    skip_prefixes = ("code-mower-", "local-cli-audit", "local-audit-", "dispatch-lanes", "lane-mac-runner", "needs-owner-", "weekly-status", "release", "cloud-dogfood")
+    names: list[str] = []
+    for path in sorted(wf_dir.iterdir()):
+        if path.is_symlink() or not path.is_file() or path.suffix not in {".yml", ".yaml"} or path.name.startswith(skip_prefixes) or path.stem.endswith(("-audit-labeler", "-clear-stale")):
+            continue
+        try:
+            parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(parsed, Mapping):
+            continue
+        on_val = parsed.get("on") if "on" in parsed else parsed.get(True)
+        has_pr = on_val == "pull_request" or (isinstance(on_val, list) and "pull_request" in on_val) or (isinstance(on_val, Mapping) and "pull_request" in on_val)
+        wf_name = str(parsed.get("name") or "").strip()
+        if has_pr and wf_name and not any(ord(c) < 32 or ord(c) == 127 for c in wf_name) and wf_name not in names:
+            names.append(wf_name)
+    return tuple(names)
+
+
 def _gate_workflow_entry(
     config: Mapping[str, Any],
     selected_lanes: Mapping[str, Mapping[str, Any]],
@@ -1718,6 +1747,7 @@ def _gate_workflow_entry(
     gate_override_label: str = "gate:override",
     auto_merge_label: str = "code-mower:auto-merge",
     decision_authorities: str = "",
+    workflow_run_workflows: Sequence[str] = (),
 ) -> dict[str, str]:
     from .context_contract import normalize_policy
     from .p2_gate_bridge import p2_cap_json_from_config
@@ -1727,6 +1757,7 @@ def _gate_workflow_entry(
         for lane_id, lane in selected_lanes.items()
         if lane.get("merge_authority")
     ]
+    wf_names = list(dict.fromkeys(("Code Mower Local CLI Audits", *(w for w in workflow_run_workflows if w))))
     return {
         "path": GATE_WORKFLOW_PATH,
         "source": "code-mower-gate-workflow-template",
@@ -1734,6 +1765,7 @@ def _gate_workflow_entry(
         "package_copy_from": GATE_WORKFLOW_TEMPLATE,
         "gate_lanes_json": json.dumps(gate_lanes, separators=(",", ":"), sort_keys=True),
         "p2_cap_json": p2_cap_json_from_config(config, owner_decision_label=owner_decision_label),
+        "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in wf_names),
         "context_required": 'true' if context_policy and context_policy['required'] else 'false',
         "gate_author_env_assignments": _var_env_assignments(
             [lane.get("authors_env", "") for lane in gate_lanes]
@@ -2332,6 +2364,7 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__POLICY_PROFILE__": str(entry.get("policy_profile") or "team"), "__USE_GITHUB_APP_TOKEN__": str(entry.get("use_github_app_token_yaml") or "true"),
         "__ENABLE_AUTO_MERGE__": str(entry.get("enable_auto_merge_yaml") or "true"), "__AUDIT_BOT_AUTHORS_JSON__": str(entry.get("audit_bot_authors_json") or '"{}"'),
         "__WORKFLOW_RUN_WORKFLOWS__": str(entry.get("workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"'),
+        'workflows: ["Code Mower Local CLI Audits"]': "workflows: [" + str(entry.get("workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"') + "]",
     }
     for placeholder, value in replacements.items():
         rendered = rendered.replace(placeholder, value)
@@ -3523,6 +3556,8 @@ def render_init_plan(
                 "enable_auto_merge": effective_enable_auto_merge, "rendered_text": thin_text,
             }
         else:
+            from .config import p2_cap_config_from_config as _p2_cap_cfg
+            ci_wfs = _discover_pr_ci_workflows(repo_root) if _p2_cap_cfg(config).p2_round_limit is not None else ()
             gate_entry = _gate_workflow_entry(
                 config,
                 selected_lanes,
@@ -3534,6 +3569,7 @@ def render_init_plan(
                 gate_override_label=owner_surface["gate_override_label"],
                 auto_merge_label=owner_surface["auto_merge_label"],
                 decision_authorities=decision_authorities,
+                workflow_run_workflows=ci_wfs,
             )
         generated_files.append(gate_entry)
 
