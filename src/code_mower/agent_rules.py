@@ -920,6 +920,19 @@ def agent_rules_ignored_by_gitignore(repo_root: str | Path | None) -> bool:
     return dir_ignored or file_ignored
 
 
+def installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str:
+    """Return the installed gate workflow filename (`code-mower.yml` for thin setups, else `code-mower-gate.yml`)."""
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    thin, std = root / THIN_WORKFLOW_RELPATH, root / GATE_WORKFLOW_RELPATH
+    try:
+        if not thin.is_symlink() and thin.is_file() and not std.is_file():
+            if detect_thin_gate_caller(thin.read_text(encoding="utf-8")) is not None:
+                return thin.name
+    except (OSError, UnicodeDecodeError, ValueError):
+        pass
+    return std.name
+
+
 def detect_thin_gate_caller_in_repo(repo_root: str | Path | None) -> dict[str, Any] | None:
     """Detect an existing thin reusable gate caller workflow in `repo_root`, ignoring unreadable files."""
     if repo_root is None:

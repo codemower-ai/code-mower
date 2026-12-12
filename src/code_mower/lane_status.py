@@ -427,13 +427,15 @@ def _next_action(
     return "inspect PR"
 
 
-def _gate_rerun_command(repo: str, number: int, head_sha: str) -> str:
+def _gate_rerun_command(
+    repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None
+) -> str:
     if not repo or not number or not head_sha:
         return ""
-    return (
-        "gh workflow run code-mower-gate.yml "
-        f"--repo {repo} -f pr_number={number} -f head_sha={head_sha}"
-    )
+    from .agent_rules import installed_gate_workflow_filename
+
+    wf_name = installed_gate_workflow_filename(repo_root)
+    return f"gh workflow run {wf_name} --repo {repo} -f pr_number={number} -f head_sha={head_sha}"
 
 
 def _stale(

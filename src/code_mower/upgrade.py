@@ -1795,10 +1795,18 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
         return profile_arg
     if len(profiles) == 1:
         return str(next(iter(profiles)))
-    gate_rel, gate_path = next(
-        ((r, p) for r in (".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower.yml")
-         if (p := _validate_managed_path(repo_root, r)).is_file()),
-        (".github/workflows/code-mower-gate.yml", _validate_managed_path(repo_root, ".github/workflows/code-mower-gate.yml")),
+    std_gate = _validate_managed_path(repo_root, ".github/workflows/code-mower-gate.yml")
+    thin_gate = _validate_managed_path(repo_root, ".github/workflows/code-mower.yml")
+    if std_gate.is_file() and thin_gate.is_file():
+        raise UpgradeError(
+            "both .github/workflows/code-mower-gate.yml and .github/workflows/code-mower.yml exist; "
+            "remove one so only one workflow publishes code-mower/gate",
+            config_valid=True,
+        )
+    gate_rel, gate_path = (
+        (".github/workflows/code-mower-gate.yml", std_gate)
+        if std_gate.is_file()
+        else (".github/workflows/code-mower.yml", thin_gate)
     )
     if gate_path.is_file():
         gate_text = _read_utf8(gate_path, gate_rel)
