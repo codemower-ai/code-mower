@@ -35,6 +35,14 @@ def check_review_hygiene(
             lane=lane_id,
             message="lane is not merge authority; stale terminal-label guard is optional",
         )
+    if profile_id == "thin" and repo_root is not None:
+        from .. import agent_rules as cm_agent_rules
+        try:
+            det = cm_agent_rules.detect_thin_gate_caller_in_repo(repo_root)
+        except ValueError:
+            det = None
+        if det and det.get("lane_profile") == "thin" and not any(det.get(k) for k in ("invalid_secrets", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows", "invalid_lane_profile", "invalid_policy_profile")):
+            return DoctorCheck(name="provider.review_hygiene", status=STATUS_PASS, lane=lane_id, message="thin profile uses reusable gate revision-bound verdict verification", detail={"merge_authority": True, "thin_gate_caller": True})
 
     review_hygiene = lane.get("review_hygiene")
     if not isinstance(review_hygiene, Mapping):
@@ -59,14 +67,6 @@ def check_review_hygiene(
     }
 
     if missing:
-        if profile_id == "thin" and repo_root is not None:
-            from .. import agent_rules as cm_agent_rules
-            try:
-                det = cm_agent_rules.detect_thin_gate_caller_in_repo(repo_root)
-            except ValueError:
-                det = None
-            if det and not any(det.get(k) for k in ("invalid_secrets", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows", "invalid_lane_profile", "invalid_policy_profile")):
-                return DoctorCheck(name="provider.review_hygiene", status=STATUS_PASS, lane=lane_id, message="thin profile uses reusable gate revision-bound verdict verification", detail={**detail, "thin_gate_caller": True})
         return DoctorCheck(
             name="provider.review_hygiene",
             status=STATUS_FAIL,

@@ -46,8 +46,8 @@ class ThinProfileTests(unittest.TestCase):
         plan_sha = code_mower_init.render_init_plan(starter_cfg, profile_id="thin", package_mode=True, repo_root=None, reusable_gate_ref=VALID_SHA, use_github_app_token=False)
         self.assertTrue(plan_sha.data["required_secrets"] == [] and "CODE_MOWER_APP_ID" not in plan_sha.data["optional_secrets"])
         self.assertRaises(ConfigError, code_mower_init.render_init_plan, starter_cfg, profile_id="thin", package_mode=True, repo_root=None, builders=("codex",))
-        g_plan = code_mower_init.render_init_plan(starter_cfg, profile_id="thin", package_mode=True, repo_root=None, graphify=True)
-        self.assertTrue("graphify" in g_plan.data.get("optional_integrations", {}) and "Optional Graphify setup" in g_plan.text and len(g_plan.data["generated_files"]) == 3)
+        g_plan, w_plan = code_mower_init.render_init_plan(starter_cfg, profile_id="thin", package_mode=True, repo_root=None, graphify=True), code_mower_init.render_init_plan(starter_cfg, profile_id="thin", package_mode=True, repo_root=None, participants=("codex",))
+        self.assertTrue("graphify" in g_plan.data.get("optional_integrations", {}) and "Optional Graphify setup" in g_plan.text and len(g_plan.data["generated_files"]) == 3 and "Warnings:" in w_plan.text and "claude_audit" in w_plan.text)
         with tempfile.TemporaryDirectory() as tmp:
             out, repo, stage = Path(tmp) / "out", Path(tmp) / "thin-repo", Path(tmp) / "stage"
             code_mower_init.apply_init_plan(plan_sha, out, source_root=ROOT)
@@ -55,15 +55,15 @@ class ThinProfileTests(unittest.TestCase):
             self.assertTrue(f"{agent_rules.REUSABLE_GATE_WORKFLOW}@{VALID_SHA}" in wf_text and "use_github_app_token: false" in wf_text and "CODE_MOWER_APP_ID:" not in wf_text)
             self.assertRaises(ConfigError, code_mower_init.render_init_plan, starter_cfg, profile_id="thin", package_mode=True, repo_root=None, reusable_gate_ref="main")
             repo.mkdir()
-            self.assertEqual(self._run_cli(repo, ["init", "--profile", "thin", "--apply", "--output-dir", str(stage), "--skip-actionlint", "--json"])[0], 0)
-            for rel in ("code-mower.yml", ".github/workflows/code-mower.yml", ".code-mower/AGENT_RULES.md"):
-                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(stage / rel, repo / rel)
+            self.assertEqual((self._run_cli(repo, ["init", "--profile", "thin", "--apply", "--output-dir", str(stage), "--skip-actionlint", "--json"])[0], [((repo / rel).parent.mkdir(parents=True, exist_ok=True), shutil.copy2(stage / rel, repo / rel)) for rel in ("code-mower.yml", ".github/workflows/code-mower.yml", ".code-mower/AGENT_RULES.md")] and 0), (0, 0))
             (repo / ".github/workflows/other.yml").write_text("name: Other\non: push\nenv:\n  CODE_MOWER_STANDALONE_REF: invalid-pin\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")
             self.assertEqual((code_mower_upgrade.run_upgrade(repo=repo, check=True, no_actionlint=True)[1], code_mower_upgrade.run_upgrade(repo=repo, pin="v1.10.1", no_actionlint=True)[1]), (0, 0))
             doc_rep = doctor_checks.run_doctor(config_path=repo / "code-mower.yml", provider_templates_path=ROOT / "src/code_mower/templates/providers.yml", profile="thin", adoption=True, probe_runtime=False, github=False)
             up_text = (repo / ".github/workflows/code-mower.yml").read_text(encoding="utf-8")
             self.assertTrue([c for c in doc_rep.checks if c.name == "provider.review_hygiene" and c.status == "pass"] and not [c for c in doc_rep.checks if c.status == "fail"] and f"{agent_rules.REUSABLE_GATE_WORKFLOW}@v1.10.1" in up_text and 'runtime_ref: "v1.10.1"' in up_text and not (repo / "tools").exists())
+            self.assertEqual(doctor_checks.check_review_hygiene("codex", {"merge_authority": True, "review_hygiene": {"workflow": ".github/workflows/missing.yml", "token_env": "GITHUB_TOKEN"}}, repo_root=repo, profile_id="thin").status, "pass")
+            (repo / ".github/workflows/code-mower.yml").write_text(up_text.replace('lane_profile: "thin"', 'lane_profile: "recommended"'), encoding="utf-8")
+            self.assertEqual(doctor_checks.check_review_hygiene("codex", {"merge_authority": True}, repo_root=repo, profile_id="thin").status, "fail")
     def test_thin_preserves_existing_config_custom_bindings_and_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo, stage, stage2 = Path(tmp) / "existing", Path(tmp) / "stage", Path(tmp) / "stage2"

@@ -3153,6 +3153,8 @@ def render_init_plan(
             g = {"mode": "guidance_only", "package_spec": "graphifyy==0.9.58", "wheel_sha256": "e239803288e91c723d6e30540860bd6d5a1dc3f0914b9fc1104b0233e98aaeb8", "guidance": "https://github.com/codemower-ai/code-mower/blob/v1.4.1/docs/graphify-setup.md", "instructions": "Acquire the exact wheel in a separate environment and verify its SHA-256 before installation. Review docs/graphify-setup.md and the containment requirements before any explicit code-only/no-cluster build. This selector installs, invokes and indexes nothing; it does not enable context."}
             data["optional_integrations"] = {"graphify": g}
             lines.extend(["", "Optional Graphify setup (guidance only):", f"- separate-environment pin: {g['package_spec']}", f"- wheel SHA-256: {g['wheel_sha256']}", f"- {g['instructions']}", f"- setup guide: {g['guidance']}"])
+        if warnings:
+            lines.extend(["", "Warnings:", *(f"- {w}" for w in warnings)])
         return RenderedPlan(text="\n".join(lines) + "\n", data=data)
 
     for target, source in (
