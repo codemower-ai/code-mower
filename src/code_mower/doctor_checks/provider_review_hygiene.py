@@ -17,7 +17,6 @@ from .common import (
 
 def _is_parsed_gate_publisher(text: str) -> bool:
     from .. import agent_rules as cm_agent_rules
-
     try:
         if cm_agent_rules.detect_thin_gate_caller(text) is not None:
             return True
@@ -25,13 +24,10 @@ def _is_parsed_gate_publisher(text: str) -> bool:
         return True
     try:
         import yaml
-
         parsed = yaml.safe_load(text)
     except Exception:
         return False
-    if not isinstance(parsed, Mapping):
-        return False
-    jobs = parsed.get("jobs")
+    jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
     if not isinstance(jobs, Mapping):
         return False
     write_verbs = ("-X POST", "-XPOST", "--method POST", "--method=POST", "createCommitStatus", '"POST"', "'POST'")
@@ -39,16 +35,13 @@ def _is_parsed_gate_publisher(text: str) -> bool:
         if not isinstance(job, Mapping):
             continue
         for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
-            if not isinstance(step, Mapping):
-                continue
-            run_text = step.get("run")
-            if (
-                isinstance(run_text, str)
-                and "/statuses/" in run_text
-                and any(v in run_text for v in write_verbs)
-                and ("code-mower/gate" in run_text or "CODE_MOWER_GATE_CONTEXT" in run_text)
-            ):
-                return True
+            run_text = step.get("run") if isinstance(step, Mapping) else None
+            if isinstance(run_text, str) and "/statuses/" in run_text and ("code-mower/gate" in run_text or "CODE_MOWER_GATE_CONTEXT" in run_text):
+                explicit_post = any(v in run_text for v in write_verbs)
+                gh_post = "gh api" in run_text and not any(g in run_text for g in ("-X GET", "-XGET", "--method GET", "--method=GET")) and any(f in run_text for f in (" -f ", " -f\"", " -f'", " -F ", " -F\"", " -F'", "--field", "--raw-field", "--input"))
+                curl_post = "curl " in run_text and not any(g in run_text for g in ("-X GET", "-XGET", "--request GET", " -G ")) and any(f in run_text for f in (" -d ", " -d'", " -d\"", "--data", "--json"))
+                if explicit_post or gh_post or curl_post:
+                    return True
     return False
 
 

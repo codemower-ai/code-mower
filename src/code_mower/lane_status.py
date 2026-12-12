@@ -495,8 +495,7 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
         recognized, dispatchable = _gate_workflow_info(text, allow_standard=allow_std) if text else (False, False)
         if recognized and dispatchable and state == "active":
             return Path(rel).name, blocked
-        if recognized:
-            blocked.add(Path(rel).name)
+        blocked.add(Path(rel).name)
     return (None if lookup_failed else ""), blocked
 def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None, workflow_name: str | None = None) -> str:
     if not repo or not number or not head_sha or workflow_name == "":

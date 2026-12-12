@@ -303,7 +303,7 @@ jobs:
                       if head_sha and oid == head_sha: found_head_move = True
                       page_events.append({"event": "head_ref_force_pushed", "created_at": created, "after_commit": {"sha": oid}, "commit_id": oid})
                   elif tname == "HeadRefRestoredEvent":
-                      found_rewrite, found_head_move = True, True
+                      found_rewrite = True
                       page_events.append({"event": "head_ref_restored", "created_at": created, "commit_id": ""})
                   elif tname == "PullRequestCommit":
                       oid = str(((node.get("commit") if isinstance(node.get("commit"), dict) else {}).get("oid")) or "")
@@ -313,9 +313,13 @@ jobs:
               if not ti["pageInfo"].get("hasPreviousPage") or (found_override and found_head_move and found_rewrite): break
               cursor = str(ti["pageInfo"].get("startCursor") or "")
               if not cursor: raise SystemExit(1)
-          if need_override and not (found_override and found_head_move): raise SystemExit(1)
+          gql_events = [ev for page in reversed(pages) for ev in page]
+          if need_override and not (found_override and found_head_move):
+              last_ov = max((i for i, e in enumerate(gql_events) if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == override_label), default=-1)
+              last_mv = max((i for i, e in enumerate(gql_events) if e.get("event") == "head_ref_restored" or (e.get("event") == "committed" and e.get("sha") == head_sha) or (e.get("event") == "head_ref_force_pushed" and e.get("commit_id") == head_sha)), default=-1)
+              if not (last_ov >= 0 and last_mv > last_ov): raise SystemExit(1)
           with open(sys.argv[1], "w", encoding="utf-8") as handle:
-              json.dump([[ev for page in reversed(pages) for ev in page]], handle)
+              json.dump([gql_events], handle)
           PY
           then
             gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/timeline?per_page=100" > "${events_file}"
@@ -696,6 +700,7 @@ jobs:
           override_actor = ""
           override_event_key = None
           head_move_event_key = None
+          sha_head_move_seen = False
           def timeline_sha(value):
               if isinstance(value, dict):
                   return str(value.get("sha") or value.get("id") or "")
@@ -704,7 +709,7 @@ jobs:
           def event_key(index, _event):
               return index
 
-          def is_current_head_move(event):
+          def is_sha_head_move(event):
               event_name = str(event.get("event") or "")
               if event_name == "committed":
                   return str(event.get("sha") or "") == head_sha
@@ -714,12 +719,15 @@ jobs:
                       or str(event.get("commit_id") or "") == head_sha
                   )
               if event_name == "head_ref_restored":
-                  return True
+                  return str(event.get("commit_id") or "") == head_sha
               return False
 
           if gate_override_label:
               for index, event in enumerate(events):
-                  if is_current_head_move(event):
+                  if is_sha_head_move(event):
+                      sha_head_move_seen = True
+                      head_move_event_key = event_key(index, event)
+                  elif str(event.get("event") or "") == "head_ref_restored":
                       head_move_event_key = event_key(index, event)
                   if event.get("event") != "labeled":
                       continue
@@ -729,6 +737,7 @@ jobs:
                   override_event_key = event_key(index, event)
           override_current_head = (
               override_event_key is not None
+              and sha_head_move_seen
               and head_move_event_key is not None
               and override_event_key > head_move_event_key
           )

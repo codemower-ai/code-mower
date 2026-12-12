@@ -79,7 +79,7 @@
     "code-mower-gate.yml.j2": [
       {
         "version": "v1.10.0",
-        "base_sha256": "623534f62c379bd944dceb49291fcbae6e0dbe77cac29c814fbfe61010b4e8e4",
+        "base_sha256": "b0c593e2e2aa55743e3ca5be4ecbd75392da45e44a3eee35f51e3801b423c91a",
         "target_sha256": "bda909033e7d46f5f973395586f887a5c0eaa9e60d30d9b659bf9fcd38e769c9",
         "hunks": [
           [
@@ -91,12 +91,17 @@
           ],
           [
             255,
-            320,
+            324,
             []
           ],
           [
+            701,
             702,
-            704,
+            []
+          ],
+          [
+            707,
+            709,
             [
               "          def event_key(index, event):\n",
               "              created = str(event.get(\"created_at\") or \"\")\n",
@@ -104,15 +109,22 @@
             ]
           ],
           [
-            715,
-            716,
+            710,
+            711,
             [
-              "                  return str(event.get(\"commit_id\") or \"\") == head_sha\n"
+              "          def is_current_head_move(event):\n"
             ]
           ],
           [
-            730,
-            732,
+            725,
+            729,
+            [
+              "                  if is_current_head_move(event):\n"
+            ]
+          ],
+          [
+            738,
+            741,
             [
               "              and (\n",
               "                  head_move_event_key is None\n",

@@ -335,7 +335,7 @@ jobs:
                           if head_sha and oid == head_sha: found_head_move = True
                           page_evs.append({"event": "head_ref_force_pushed", "created_at": cr, "after_commit": {"sha": oid}, "commit_id": oid})
                       elif tn == "HeadRefRestoredEvent":
-                          found_rewrite, found_head_move = True, True
+                          found_rewrite = True
                           page_evs.append({"event": "head_ref_restored", "created_at": cr, "commit_id": ""})
                       elif tn == "PullRequestCommit":
                           oid = str(((n.get("commit") if isinstance(n.get("commit"), dict) else {}).get("oid")) or "")
@@ -345,8 +345,12 @@ jobs:
                   if not ti["pageInfo"].get("hasPreviousPage") or (found_override and found_head_move and found_rewrite): break
                   cursor = str(ti["pageInfo"].get("startCursor") or "")
                   if not cursor: return None
-              if need_override and not (found_override and found_head_move): return None
-              return [ev for page in reversed(pages) for ev in page]
+              gql_events = [ev for page in reversed(pages) for ev in page]
+              if need_override and not (found_override and found_head_move):
+                  last_ov = max((i for i, e in enumerate(gql_events) if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == gate_override_label), default=-1)
+                  last_mv = max((i for i, e in enumerate(gql_events) if e.get("event") == "head_ref_restored" or (e.get("event") == "committed" and e.get("sha") == head_sha) or (e.get("event") == "head_ref_force_pushed" and e.get("commit_id") == head_sha)), default=-1)
+                  if not (last_ov >= 0 and last_mv > last_ov): return None
+              return gql_events
 
           try:
               events = _fetch_graphql_timeline_events()
@@ -373,17 +377,19 @@ jobs:
           if not gate_state and gate_override_label and gate_override_label in labels:
               owner_login = os.environ.get("OWNER_LOGIN_OVERRIDE", "").strip() or owner_surface["owner_login"]
               override_owner = (owner_login if owner_login and owner_login.lower() != "todo_owner_login" else repo.split("/", 1)[0]).lower()
-              override_actor, override_key, head_move_key = "", None, None
+              override_actor, override_key, head_move_key, sha_head_seen = "", None, None, False
               for idx, ev in enumerate(events):
                   if not isinstance(ev, dict): continue
                   ev_name, key = str(ev.get("event") or ""), idx
                   after = ev.get("after_commit")
                   after_sha = str(after.get("sha") or after.get("id") or "") if isinstance(after, dict) else str(after or "")
-                  if (ev_name == "committed" and str(ev.get("sha") or "") == head_sha) or (ev_name == "head_ref_force_pushed" and (after_sha == head_sha or str(ev.get("commit_id") or "") == head_sha)) or ev_name == "head_ref_restored":
+                  if (ev_name == "committed" and str(ev.get("sha") or "") == head_sha) or (ev_name == "head_ref_force_pushed" and (after_sha == head_sha or str(ev.get("commit_id") or "") == head_sha)) or (ev_name == "head_ref_restored" and str(ev.get("commit_id") or "") == head_sha):
+                      sha_head_seen, head_move_key = True, key
+                  elif ev_name == "head_ref_restored":
                       head_move_key = key
                   if ev_name == "labeled" and str(((ev.get("label") or {}).get("name")) or "") == gate_override_label:
                       override_actor, override_key = str(((ev.get("actor") or {}).get("login")) or "").lower(), key
-              override_current = override_key is not None and head_move_key is not None and override_key > head_move_key
+              override_current = override_key is not None and sha_head_seen and head_move_key is not None and override_key > head_move_key
               if override_actor != override_owner: gate_state, gate_desc = "failure", f"{gate_override_label} was not owner-applied"
               elif override_clear_failed: gate_state, gate_desc = "failure", f"{gate_override_label} could not be cleared after head change"
               elif not override_current: gate_state, gate_desc = "failure", f"{gate_override_label} is stale for current head"
