@@ -1,7 +1,6 @@
 # Code Mower Grok Bot Instructions
 
-Attach these instructions as a system prompt or skill for Grok Bot on any
-repository governed by Code Mower.
+Attach these instructions as a system prompt or skill for Grok Bot on any repository governed by Code Mower.
 
 ## 1. Repository Rules First
 
@@ -31,7 +30,8 @@ repository governed by Code Mower.
 - Run focused local tests and linters, commit your changes, then fetch target-branch/merge-base history (unshallowing if shallow) and run advisory preflight after committing and before every push (for manual local preflight against a non-default target branch, pass `--base origin/<target-ref>`; set `PREFLIGHT_LANE=claude` or `codex` in single-reviewer workspaces):
   ```bash
   set -e
-  is_shallow="$(git rev-parse --is-shallow-repository)" && ([ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin)
+  is_shallow="$(git rev-parse --is-shallow-repository)"
+  [ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin
   git fetch --no-tags origin "+refs/heads/<target-ref>:refs/remotes/origin/<target-ref>"
   code-mower preflight --builder grok --base origin/<target-ref> --lane "${PREFLIGHT_LANE:-auto}"
   ```
@@ -56,12 +56,13 @@ When `codex-audit-blocked` or `claude-audit-blocked` is applied to a `builder:gr
 5. **Fetch target branch/merge history and run preflight after committing and before pushing (fail-fast):**
    ```bash
    set -e
-   is_shallow="$(git rev-parse --is-shallow-repository)" && ([ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin)
+   is_shallow="$(git rev-parse --is-shallow-repository)"
+   [ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin
    git fetch --no-tags origin "+refs/heads/<default-branch>:refs/remotes/origin/<default-branch>"
    code-mower preflight --builder grok --base origin/<default-branch> --lane "${PREFLIGHT_LANE:-auto}"
    ```
    Execute fail-fast (`set -e`): if unshallow or `git fetch` exits non-zero, **stop immediately without running preflight or pushing** and escalate to the maintainer (never run preflight against a stale `origin/<default-branch>`). Require `preflight` to exit `0` before pushing: on exit `1` (blocking findings), fix, recommit, and rerun; on exit `2` or any other non-zero CLI/auth/execution error, **stop without pushing** and report the blocker to the maintainer.
-6. **Push:** Immediately before `git push`, re-confirm the **remote** PR state and **local** fix commit separately: (a) the PR is still open (`state == open`), still targets the default branch (`base.ref == default_branch`, catching retargeted PRs), is not a fork (`head.repo.full_name == base.repo.full_name`), the push remote matches the PR's `head.repo` + `head.ref`, the **remote** PR head still equals `<PR_HEAD_SHA>`, `builder:grok-bot` and `<lane>-audit-blocked` are still present (removing `builder:grok-bot` aborts any delayed or running fix round), `<lane>-audit-done` and `needs-<lane>-audit` are absent, `code-mower/gate` is not `SUCCESS` for `<PR_HEAD_SHA>`, the same verified `BLOCKED` verdict is still current, the lane is not `UNKNOWN`, and no newer trusted context/requeue comment supersedes the attested publication; and (b) **local** `HEAD` is the preflighted fix commit and a fast-forward descendant of `<PR_HEAD_SHA>` (if any check fails, **stop without pushing** and escalate if superseded). Otherwise push using compare-and-swap lease binding: `git push --force-with-lease=refs/heads/<PR_BRANCH>:<PR_HEAD_SHA> origin HEAD:refs/heads/<PR_BRANCH>` so Git atomically rejects the push if the remote branch moved or was reset. Fresh audits for the new head SHA require the repo's trusted rearm path (trusted dispatcher, maintainer request, or configured auto-rearm workflow — never self-applied by Grok Bot) to clear stale `<lane>-audit-blocked` labels before re-applying `needs-claude-audit` and `needs-codex-audit` (so a subsequent block emits a fresh `pull_request.labeled` event).
+6. **Push:** Immediately before `git push`, re-confirm the **remote** PR state and **local** fix commit separately: (a) the PR is still open (`state == open`), still targets the default branch (`base.ref == default_branch`, catching retargeted PRs), is not a fork (`head.repo.full_name == base.repo.full_name`), the push remote matches the PR's `head.repo` + `head.ref`, the **remote** PR head still equals `<PR_HEAD_SHA>`, `builder:grok-bot` and `<lane>-audit-blocked` are still present (removing `builder:grok-bot` aborts any delayed or running fix round), `<lane>-audit-done` and `needs-<lane>-audit` are absent, `code-mower/gate` is not `SUCCESS` for `<PR_HEAD_SHA>`, the same verified `BLOCKED` verdict is still current, the lane is not `UNKNOWN`, and no newer trusted context/requeue comment supersedes the attested publication; and (b) **local** `HEAD` is the preflighted fix commit and a fast-forward descendant of `<PR_HEAD_SHA>` (if any check fails, **stop without pushing** and escalate if superseded). Otherwise push using compare-and-swap lease binding: `git push --force-with-lease=refs/heads/<PR_BRANCH>:<PR_HEAD_SHA> origin HEAD:refs/heads/<PR_BRANCH>` so Git atomically rejects the push if the remote branch moved or was reset. Fresh audits for the new head SHA require the repo's trusted rearm path (trusted dispatcher, maintainer request, or configured auto-rearm workflow — never self-applied by Grok Bot) to clear stale `<lane>-audit-blocked` labels before re-applying `needs-claude-audit` and `needs-codex-audit` (so a subsequent block emits a fresh `pull_request.labeled` event); automatic rearm via `pull_request.synchronize` requires pushing with an event-generating GitHub App token or PAT (Actions' default `GITHUB_TOKEN` suppresses downstream workflow events), or an explicitly arranged trusted rearm.
 
 ## 5. Strict Authority Guardrails (Never Violate)
 

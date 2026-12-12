@@ -84,7 +84,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual((mock_fetch.call_args.kwargs["repo"], mock_fetch.call_args.kwargs["pr"], mock_fetch.call_args.kwargs["sha"]), ("owner/repo", "42", sample_sha))
 
             self.assertEqual((fix_t["post_commit_env"], fix_t["post_commit_execution"]), ({"PREFLIGHT_LANE": "auto"}, {"fail_fast": True, "on_fetch_or_unshallow_error": "stop_without_pushing_and_escalate"}))
-            unshallow_cmd = 'is_shallow="$(git rev-parse --is-shallow-repository)" && ([ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin)'
+            unshallow_cmd = 'set -e; is_shallow="$(git rev-parse --is-shallow-repository)"; [ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin'
             fetch_base_cmd = 'git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"'
             preflight_cmd = f"code-mower preflight --builder {vendor} --base origin/${{DEFAULT_BRANCH}} --lane ${{PREFLIGHT_LANE}}"
             self.assertEqual(fix_t["post_commit_commands"], [unshallow_cmd, fetch_base_cmd, preflight_cmd])
@@ -142,7 +142,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
                 f'code-mower preflight --builder {vendor} --base origin/<target-ref> --lane "${{PREFLIGHT_LANE:-auto}}"',
                 f'code-mower preflight --builder {vendor} --base origin/<default-branch> --lane "${{PREFLIGHT_LANE:-auto}}"',
-                'set -e', 'is_shallow="$(git rev-parse --is-shallow-repository)" && ([ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin)',
+                'set -e', 'is_shallow="$(git rev-parse --is-shallow-repository)"', '[ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin',
                 'git fetch --no-tags origin "+refs/heads/<target-ref>:refs/remotes/origin/<target-ref>"',
                 'git fetch --no-tags origin "+refs/heads/<default-branch>:refs/remotes/origin/<default-branch>"',
                 "gh api repos/owner/repo", "gh api --paginate repos/owner/repo/issues/<N>/comments",
@@ -161,6 +161,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("or its exact two-part check", fix_loop_norm)
             self.assertNotIn("code_mower_audit_findings", combined.lower())
             self.assertNotIn("complete: true", combined.lower())
+            self.assertNotIn('is_shallow="$(git rev-parse --is-shallow-repository)" &&', combined)
             for phrase in (
                 "skip the stale wakeup", "remote pr head", "manual substitute", "confirm the pr is still open (`state == open`)",
                 "limit automated fix rounds strictly to prs targeting the repository's default branch (`base.ref == default_branch`",
@@ -187,6 +188,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "**local** `head` is the preflighted fix commit and a fast-forward descendant of `<pr_head_sha>`",
                 "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin head:refs/heads/<pr_branch>",
                 "clear stale `<lane>-audit-blocked` labels before re-applying `needs-claude-audit` and `needs-codex-audit`",
+                "automatic rearm via `pull_request.synchronize` requires pushing with an event-generating github app token or pat (actions' default `github_token` suppresses downstream workflow events)",
             ):
                 self.assertIn(phrase, fix_loop_norm, f"{vendor} fix-loop missing {phrase!r}")
             commit_idx = fix_loop.index("Commit first:")
@@ -202,17 +204,11 @@ class CompanionBotsContractTests(unittest.TestCase):
     def test_attested_publication_comment_and_receipt_roundtrip(self) -> None:
         head_sha, repo_meta = "a" * 40, {"id": 101, "full_name": "owner/repo", "default_branch": "main"}
         value = {
-            "schema": audit_publication.SCHEMA, "repository_id": 101, "pr_number": 42,
-            "head_sha_start": head_sha, "head_sha_end": head_sha, "lane": "codex", "verdict": "BLOCKED",
-            "created_at": 1_700_000_000, "source_run_id": 400, "source_run_attempt": 1, "source_job_id": 401,
-            "findings": [{"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 12, "title": "Fix nil check"}],
-            "findings_total": 1, "findings_truncated": False,
+            "schema": audit_publication.SCHEMA, "repository_id": 101, "pr_number": 42, "head_sha_start": head_sha, "head_sha_end": head_sha,
+            "lane": "codex", "verdict": "BLOCKED", "created_at": 1_700_000_000, "source_run_id": 400, "source_run_attempt": 1, "source_job_id": 401,
+            "findings": [{"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 12, "title": "Fix nil check"}], "findings_total": 1, "findings_truncated": False,
         }
-        raw_run = {
-            "id": 500, "path": audit_publication.WORKFLOW, "name": audit_publication.WORKFLOW_NAME,
-            "event": "repository_dispatch", "run_attempt": 1, "repository": repo_meta, "head_repository": repo_meta,
-            "head_branch": "main", "head_sha": "b" * 40, "status": "completed", "conclusion": "success",
-        }
+        raw_run = {"id": 500, "path": audit_publication.WORKFLOW, "name": audit_publication.WORKFLOW_NAME, "event": "repository_dispatch", "run_attempt": 1, "repository": repo_meta, "head_repository": repo_meta, "head_branch": "main", "head_sha": "b" * 40, "status": "completed", "conclusion": "success"}
         job_pages = [
             {"jobs": [{"run_id": 500, "status": "completed", "conclusion": "success", "name": "publish"}]},
             {"jobs": [{"run_id": 500, "status": "completed", "conclusion": "success", "name": audit_publication.receipt_name(value, 777)}]},
