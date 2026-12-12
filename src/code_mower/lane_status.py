@@ -441,19 +441,19 @@ def _matching_checkout(checkout: str | Path | None, repo: str) -> Path | None:
         return Path(checkout)
 
 
-def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) -> str:
+def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) -> str | None:
     from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS
     try:
         payload = gh_json_runner(["workflow", "list", "--repo", repo, "--json", "path,name,state"])
     except LaneStatusUnavailable:
-        return "code-mower-gate.yml"
+        return None
     items = payload.get("workflows") if isinstance(payload, Mapping) else payload
     active = [w for w in items if isinstance(w, Mapping) and str(w.get("state") or "active").lower() == "active"] if isinstance(items, list) else []
     for rels, require_name in ((GATE_WORKFLOW_RELPATHS, False), (THIN_WORKFLOW_RELPATHS, True)):
         for rel in rels:
             if any(_text(w.get("path")) == rel and (not require_name or not _text(w.get("name")) or "code mower" in _text(w.get("name")).lower()) for w in active):
                 return Path(rel).name
-    return "code-mower-gate.yml"
+    return None
 
 
 def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None, workflow_name: str | None = None) -> str:
@@ -668,8 +668,7 @@ def _remote(
     gate_wf: str | None = None
     if raw_prs:
         from .agent_rules import installed_gate_workflow_filename
-        matched = _matching_checkout(checkout, repo)
-        gate_wf = installed_gate_workflow_filename(matched) if matched is not None else _remote_gate_workflow_filename(repo, gh_json_runner)
+        gate_wf = _remote_gate_workflow_filename(repo, gh_json_runner) or installed_gate_workflow_filename(_matching_checkout(checkout, repo))
     prs = [
         _summarize_pr(repo, pr, now, stale_minutes, repo_root=checkout, gate_workflow=gate_wf)
         for pr in raw_prs

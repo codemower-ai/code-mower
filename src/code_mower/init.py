@@ -3088,6 +3088,8 @@ def render_init_plan(
         generated_files.append(adoption_config_entry)
 
     if is_thin_profile:
+        if builders:
+            raise ConfigError("--builders is not supported with --profile thin; use --profile recommended for builder-loop workflows")
         for lane_id, lane in selected_lanes.items():
             labels.extend(str(_labels_for(lane)[k]) for k in ("needs", "done", "blocked"))
             if lane.get("merge_authority"):
@@ -3101,8 +3103,15 @@ def render_init_plan(
         if repo_root is not None:
             root_path = Path(repo_root)
             for gate_rel in code_mower_agent_rules.GATE_WORKFLOW_RELPATHS:
-                if (root_path / gate_rel).is_file() or (root_path / gate_rel).is_symlink():
-                    raise ConfigError(f"existing {gate_rel} conflicts with thin {THIN_WORKFLOW_PATH}; remove {gate_rel} first so only one workflow publishes code-mower/gate")
+                gp = root_path / gate_rel
+                if gp.is_symlink() or gp.is_file():
+                    try:
+                        gt = "" if gp.is_symlink() else gp.read_text(encoding="utf-8")
+                        is_gate = gp.is_symlink() or code_mower_agent_rules.detect_thin_gate_caller(gt) is not None or "code-mower/gate" in gt or "CODE_MOWER_GATE_LANES_JSON" in gt
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        is_gate = True
+                    if is_gate:
+                        raise ConfigError(f"existing {gate_rel} conflicts with thin {THIN_WORKFLOW_PATH}; remove {gate_rel} first so only one workflow publishes code-mower/gate")
             for thin_rel in code_mower_agent_rules.THIN_WORKFLOW_RELPATHS:
                 tp = root_path / thin_rel
                 if tp.is_symlink() or tp.is_file():
@@ -3126,40 +3135,24 @@ def render_init_plan(
         eff_am: bool | str = detected_gate["enable_auto_merge"] if detected_gate else True
         gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
         wf_runs = (detected_gate.get("workflow_run_workflows") if detected_gate else None) or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS
-        preserved_secrets = detected_gate.get("secrets") if detected_gate is not None else None
-        preserved_authors = detected_gate.get("author_inputs") if detected_gate is not None else None
+        preserved_secrets, preserved_authors = (detected_gate.get("secrets"), detected_gate.get("author_inputs")) if detected_gate is not None else (None, None)
         fill_default_app = use_github_app_token not in (None, False) or detected_gate is None
         try:
             pinned_ref = code_mower_agent_rules.validate_reusable_ref(eff_ref)
-            v_app = code_mower_agent_rules._validate_bool_or_expr(eff_app, field="use_github_app_token")
-            v_am = code_mower_agent_rules._validate_bool_or_expr(eff_am, field="enable_auto_merge")
-            v_wf_runs = code_mower_agent_rules._validate_workflow_run_workflows(wf_runs)
-            v_auths = code_mower_agent_rules._validate_decision_authorities(decision_authority_list)
-            ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(
-                reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am,
-                policy_profile=policy_profile_name, lane_profile=profile.profile_id,
-                author_env_vars=gate_author_vars, decision_authorities=decision_authority_list,
-                secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app,
-                author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs,
-            )
+            v_app, v_am = code_mower_agent_rules._validate_bool_or_expr(eff_app, field="use_github_app_token"), code_mower_agent_rules._validate_bool_or_expr(eff_am, field="enable_auto_merge")
+            v_wf_runs, v_auths = code_mower_agent_rules._validate_workflow_run_workflows(wf_runs), code_mower_agent_rules._validate_decision_authorities(decision_authority_list)
+            ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am, policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars, decision_authorities=decision_authority_list, secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app, author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
         am_yaml = ("true" if v_am else "false") if type(v_am) is bool else v_am
-        tail = ref_caller.split(f"      enable_auto_merge: {am_yaml}\n", 1)[1]
-        author_lines, sep, sec_tail = tail.partition("    secrets:\n")
+        author_lines, sep, sec_tail = ref_caller.split(f"      enable_auto_merge: {am_yaml}\n", 1)[1].partition("    secrets:\n")
         secrets_block = f"{sep}{sec_tail}" if sep else ""
         if v_app is not False:
             required_secrets.update(code_mower_agent_rules.app_secret_names_from_mappings(preserved_secrets, fill_defaults=fill_default_app))
         workflow_targets.add(THIN_WORKFLOW_PATH)
         workflows.append({"lane": "code-mower-gate", "driver": "gate", "target": THIN_WORKFLOW_PATH})
         generated_paths.add(THIN_WORKFLOW_PATH)
-        generated_files.append({
-            "path": THIN_WORKFLOW_PATH, "source": "thin-workflow-template", "copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_first": True,
-            "reusable_ref": pinned_ref, "lane_profile": profile.profile_id, "policy_profile": policy_profile_name,
-            "use_github_app_token": v_app, "use_github_app_token_yaml": ("true" if v_app else "false") if type(v_app) is bool else v_app,
-            "enable_auto_merge": v_am, "enable_auto_merge_yaml": am_yaml, "rendered_author_lines": author_lines, "rendered_secrets_block": secrets_block,
-            "decision_authorities": v_auths, "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs),
-        })
+        generated_files.append({"path": THIN_WORKFLOW_PATH, "source": "thin-workflow-template", "copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_first": True, "reusable_ref": pinned_ref, "lane_profile": profile.profile_id, "policy_profile": policy_profile_name, "use_github_app_token": v_app, "use_github_app_token_yaml": ("true" if v_app else "false") if type(v_app) is bool else v_app, "enable_auto_merge": v_am, "enable_auto_merge_yaml": am_yaml, "rendered_author_lines": author_lines, "rendered_secrets_block": secrets_block, "decision_authorities": v_auths, "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs)})
         if include_agent_rules and AGENT_RULES_PATH not in generated_paths:
             try:
                 rules_text = code_mower_agent_rules.render_agent_rules_markdown(builders=builders, policy_profile=policy_profile_name)
@@ -3186,7 +3179,12 @@ def render_init_plan(
             "merge_authority_lanes": merge_authority_lanes, "informational_lanes": informational_lanes, "merge_authority_excludes_author": json.loads(author_exclusion_json)["enabled"],
             "tracker": "jira_cloud" if isinstance(config.get("tracker"), Mapping) and config["tracker"].get("kind") == "jira_cloud" else "github", "smoke_tests": smoke_tests, "warnings": warnings,
         }
-        return RenderedPlan(text="\n".join(["Code Mower init dry-run", f"Profile: {profile.profile_id}", f"Reusable gate ref: {pinned_ref}", "Generated files:", *(f"- {e['path']} ({e['source']})" for e in generated_files), "Required secrets:", *(f"- {s}" for s in sorted(required_secrets))]) + "\n", data=data)
+        lines = ["Code Mower init dry-run", f"Profile: {profile.profile_id}", f"Reusable gate ref: {pinned_ref}", "Generated files:", *(f"- {e['path']} ({e['source']})" for e in generated_files), "Required secrets:", *(f"- {s}" for s in sorted(required_secrets))]
+        if graphify:
+            g = {"mode": "guidance_only", "package_spec": "graphifyy==0.9.58", "wheel_sha256": "e239803288e91c723d6e30540860bd6d5a1dc3f0914b9fc1104b0233e98aaeb8", "guidance": "https://github.com/codemower-ai/code-mower/blob/v1.4.1/docs/graphify-setup.md", "instructions": "Acquire the exact wheel in a separate environment and verify its SHA-256 before installation. Review docs/graphify-setup.md and the containment requirements before any explicit code-only/no-cluster build. This selector installs, invokes and indexes nothing; it does not enable context."}
+            data["optional_integrations"] = {"graphify": g}
+            lines.extend(["", "Optional Graphify setup (guidance only):", f"- separate-environment pin: {g['package_spec']}", f"- wheel SHA-256: {g['wheel_sha256']}", f"- {g['instructions']}", f"- setup guide: {g['guidance']}"])
+        return RenderedPlan(text="\n".join(lines) + "\n", data=data)
 
     for target, source in (
         (".github/workflows/builder-lineage-producer.yml", "workflows/builder-lineage-producer.yml.j2"),

@@ -42,13 +42,9 @@ class ThinProfileTests(unittest.TestCase):
             rc_apply, out_apply, err_apply = self._run_cli(workspace, ["init", "--profile", "thin", "--apply", "--output-dir", str(out_dir), "--json"])
             self.assertTrue(rc_apply == 0 and json.loads(out_apply)["placeholder_files"] == [] and not (out_dir / "tools").exists(), msg=err_apply)
             self.assertEqual((sorted(p.name for p in (out_dir / ".github/workflows").iterdir()), sorted(p.name for p in (out_dir / ".code-mower").iterdir())), (["code-mower.yml"], ["AGENT_RULES.md"]))
-            cfg_path = out_dir / "code-mower.yml"
-            self.assertEqual(self._run_cli(out_dir, ["config", "validate", str(cfg_path)])[0], 0)
-            loaded = load_config(cfg_path)
-            self.assertTrue(validate_config(loaded) == [] and loaded["merge_authority_excludes_author"] and loaded["profiles"]["thin"]["lanes"] == ["codex", "claude_audit"])
-            wf_path = out_dir / ".github/workflows/code-mower.yml"
-            wf_text = wf_path.read_text(encoding="utf-8")
-            self.assertNotIn("secrets: inherit", wf_text)
+            cfg_path, wf_path = out_dir / "code-mower.yml", out_dir / ".github/workflows/code-mower.yml"
+            loaded, wf_text = load_config(cfg_path), wf_path.read_text(encoding="utf-8")
+            self.assertTrue(self._run_cli(out_dir, ["config", "validate", str(cfg_path)])[0] == 0 and validate_config(loaded) == [] and loaded["merge_authority_excludes_author"] and loaded["profiles"]["thin"]["lanes"] == ["codex", "claude_audit"] and "secrets: inherit" not in wf_text)
             gate_job = yaml.safe_load(wf_text)["jobs"]["gate"]
             self.assertEqual((gate_job["uses"], gate_job["with"]["runtime_ref"], gate_job["with"]["lane_profile"], gate_job["with"]["use_github_app_token"], gate_job["secrets"]["CODE_MOWER_APP_ID"], gate_job["secrets"]["CODE_MOWER_APP_PRIVATE_KEY"]), (f"{agent_rules.REUSABLE_GATE_WORKFLOW}@{EXPECTED_PIN}", EXPECTED_PIN, "thin", True, "${{ secrets.CODE_MOWER_APP_ID }}", "${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}"))
             self.assertTrue("github.event_name != 'issue_comment' || github.event.issue.pull_request" in " ".join(gate_job["if"].split()) and "CODE_MOWER_DECISION" not in gate_job["if"])
@@ -61,6 +57,9 @@ class ThinProfileTests(unittest.TestCase):
         starter_cfg = load_config(ROOT / "src/code_mower/templates/code-mower.example.yml")
         plan_sha = code_mower_init.render_init_plan(starter_cfg, profile_id="thin", package_mode=True, repo_root=None, reusable_gate_ref=VALID_SHA, use_github_app_token=False)
         self.assertNotIn("CODE_MOWER_APP_ID", plan_sha.data["required_secrets"])
+        self.assertRaises(ConfigError, code_mower_init.render_init_plan, starter_cfg, profile_id="thin", package_mode=True, repo_root=None, builders=("codex",))
+        g_plan = code_mower_init.render_init_plan(starter_cfg, profile_id="thin", package_mode=True, repo_root=None, graphify=True)
+        self.assertTrue("graphify" in g_plan.data.get("optional_integrations", {}) and "Optional Graphify setup" in g_plan.text and len(g_plan.data["generated_files"]) == 3)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             code_mower_init.apply_init_plan(plan_sha, out, source_root=ROOT)
@@ -112,35 +111,33 @@ class ThinProfileTests(unittest.TestCase):
                 subprocess.run(git_cmd, cwd=repo, check=True)
             self.assertIn("gh workflow run code-mower-gate.yml ", lane_status._gate_rerun_command("owner/repo", 7, VALID_SHA))
             pr_stub = [{"number": 7, "title": "t", "url": "u", "headRefName": "b", "headRefOid": VALID_SHA, "author": {"login": "dev"}, "isDraft": False, "mergeStateStatus": "CLEAN", "updatedAt": "2026-01-01T00:00:00Z", "labels": [], "statusCheckRollup": []}]
-            sub = repo / "sub" / "dir"
+            sub, prev_cwd = repo / "sub" / "dir", Path.cwd()
             sub.mkdir(parents=True)
-            prev_cwd = Path.cwd()
             try:
                 os.chdir(sub)
-                wf_stub = {"owner/remote-thin": [{"path": ".github/workflows/code-mower.yml", "name": "Code Mower", "state": "active"}], "owner/other": [{"path": ".github/workflows/code-mower.yml", "name": "Custom CI", "state": "active"}]}
-                for target_repo, expected_wf in (("owner/repo", "code-mower.yml"), ("owner/remote-thin", "code-mower.yml"), ("owner/other", "code-mower-gate.yml")):
+                for target_repo, remote_wfs, expected_wf in (("owner/repo", [], "code-mower.yml"), ("owner/repo", [{"path": ".github/workflows/code-mower-gate.yml", "name": "Code Mower gate", "state": "active"}], "code-mower-gate.yml"), ("owner/remote-thin", [{"path": ".github/workflows/code-mower.yml", "name": "Code Mower", "state": "active"}], "code-mower.yml"), ("owner/other", [{"path": ".github/workflows/code-mower.yml", "name": "Custom CI", "state": "active"}], "code-mower-gate.yml")):
                     buf = io.StringIO()
                     with contextlib.redirect_stdout(buf):
-                        self.assertEqual(lane_status.main(["status", "--repo", target_repo, "--json"], gh_json_runner=lambda a, r=target_repo: pr_stub if a[:2] == ["pr", "list"] else wf_stub.get(r, []) if a[:2] == ["workflow", "list"] else [], command_runner=lambda c: subprocess.CompletedProcess(c, 1, "", "")), 0)
+                        self.assertEqual(lane_status.main(["status", "--repo", target_repo, "--json"], gh_json_runner=lambda a, w=remote_wfs: pr_stub if a[:2] == ["pr", "list"] else w if a[:2] == ["workflow", "list"] else [], command_runner=lambda c: subprocess.CompletedProcess(c, 1, "", "")), 0)
                     self.assertIn(f"gh workflow run {expected_wf} ", json.loads(buf.getvalue())["remote"]["pull_requests"][0]["gate_rerun_command"])
             finally:
                 os.chdir(prev_cwd)
-            repo_cfg = load_config(repo / "code-mower.yml")
+            repo_cfg, std_wf, yaml_gate = load_config(repo / "code-mower.yml"), repo / ".github/workflows/code-mower-gate.yml", repo / ".github/workflows/code-mower-gate.yaml"
             self.assertRaises(ConfigError, code_mower_init.render_init_plan, repo_cfg, profile_id="recommended", package_mode=True, repo_root=repo)
             wf_path.write_text(upgraded_wf.replace('policy_profile: "team"', 'policy_profile: "regulated"'), encoding="utf-8")
             self.assertRaises(ConfigError, code_mower_init.render_init_plan, repo_cfg, profile_id="thin", package_mode=True, repo_root=repo)
             wf_path.write_text(upgraded_wf, encoding="utf-8")
-            std_wf = repo / ".github/workflows/code-mower-gate.yml"
             std_wf.write_text("name: Old Gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: code-mower/gate\n", encoding="utf-8")
             self.assertRaises(ConfigError, code_mower_init.render_init_plan, repo_cfg, profile_id="thin", package_mode=True, repo_root=repo)
             self.assertRaises(code_mower_upgrade.UpgradeError, code_mower_upgrade.run_upgrade, repo=repo, check=True, no_actionlint=True)
+            std_wf.write_text("name: Unrelated Gate\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")
+            self.assertEqual((code_mower_upgrade._resolve_profile(repo.resolve(), repo_cfg, None), code_mower_init.render_init_plan(repo_cfg, profile_id="thin", package_mode=True, repo_root=repo).data["profile"]["id"]), ("thin", "thin"))
             wf_path.write_text("name: Custom CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")
             std_wf.write_text(upgraded_wf.replace('lane_profile: "thin"', 'lane_profile: "recommended"'), encoding="utf-8")
             self.assertEqual(code_mower_upgrade._resolve_profile(repo.resolve(), repo_cfg, None), "recommended")
             std_wf.unlink()
             self.assertRaises(ConfigError, code_mower_init.render_init_plan, repo_cfg, profile_id="thin", package_mode=True, repo_root=repo)
             wf_path.unlink()
-            yaml_gate = repo / ".github/workflows/code-mower-gate.yaml"
             yaml_gate.write_text("name: Old Gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: code-mower/gate\n", encoding="utf-8")
             for prof in ("thin", "recommended"):
                 self.assertRaises(ConfigError, code_mower_init.render_init_plan, repo_cfg, profile_id=prof, package_mode=True, repo_root=repo)

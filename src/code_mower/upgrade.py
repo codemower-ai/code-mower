@@ -1805,7 +1805,7 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
         raise UpgradeError(str(exc), config_valid=True) from exc
     if (std_gate_hits and thin_gate_hits) or len(std_gate_hits) > 1 or len(thin_gate_hits) > 1:
         raise UpgradeError("conflicting Code Mower gate workflows exist (.yml/.yaml); remove duplicates so only one workflow publishes code-mower/gate", config_valid=True)
-    gate_rel, gate_path = std_hits[0] if std_hits else (thin_gate_hits[0] if thin_gate_hits else (".github/workflows/code-mower-gate.yml", _validate_managed_path(repo_root, ".github/workflows/code-mower-gate.yml")))
+    gate_rel, gate_path = std_gate_hits[0] if std_gate_hits else (thin_gate_hits[0] if thin_gate_hits else (".github/workflows/code-mower-gate.yml", _validate_managed_path(repo_root, ".github/workflows/code-mower-gate.yml")))
     if gate_path.is_file():
         gate_text = _read_utf8(gate_path, gate_rel)
         try:
