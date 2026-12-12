@@ -30,15 +30,15 @@ def _check_sha(head_sha: str) -> str:
     return sha
 
 
-def _parse_timestamp(value: str) -> tuple[int, float, str]:
+def _parse_timestamp(value: str) -> tuple[int, float]:
     text = value.strip()
     if not text:
-        return (0, 0.0, "")
+        return (0, 0.0)
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
-        return (0, 0.0, text)
-    return (1, (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp(), text)
+        return (0, 0.0)
+    return (1, (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp())
 
 
 def _sanitize_single_line(value: str) -> str:
@@ -125,12 +125,12 @@ class _HeadSummary:
     ci_passed: bool
     finding_ids: tuple[str, ...]
     has_complete_finding_ids: bool
-    sort_key: tuple[tuple[int, float, str], int]
+    sort_key: tuple[tuple[int, float], int]
 
 
 def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: frozenset[str] | None) -> list[_HeadSummary]:
-    per_head_lane: dict[str, dict[str, tuple[tuple[int, float, str], int, AuditRoundRecord]]] = {}
-    head_first_seen: dict[str, tuple[tuple[int, float, str], int]] = {}
+    per_head_lane: dict[str, dict[str, tuple[tuple[int, float], int, AuditRoundRecord]]] = {}
+    head_first_seen: dict[str, tuple[tuple[int, float], int]] = {}
     for index, record in enumerate(records):
         sha, lane = record.head_sha.strip().lower(), record.lane.strip().lower()
         if required_lanes_norm is not None and lane not in required_lanes_norm:
@@ -202,10 +202,11 @@ def evaluate_p2_cap(
         current_ids = frozenset(summary.finding_ids)
         if prior_ids is None:
             counted_rounds, prior_ids = 1, current_ids
-        elif resolved := (prior_ids - current_ids) - credited_resolved:
-            counted_rounds += 1
-            resolved_progress_count += len(resolved)
-            credited_resolved.update(resolved)
+        else:
+            if resolved := (prior_ids - current_ids) - credited_resolved:
+                counted_rounds += 1
+                resolved_progress_count += len(resolved)
+                credited_resolved.update(resolved)
             prior_ids = current_ids
 
     remaining_ids = current_summary.finding_ids if current_summary is not None else ()
@@ -226,6 +227,8 @@ def evaluate_p2_cap(
         return _result(False, "ci_not_passed")
     if current_summary.p2 <= 0:
         return _result(False, "no_p2_findings")
+    if not current_summary.has_complete_finding_ids:
+        return _result(False, "incomplete_finding_ids")
     if counted_rounds < p2_round_limit:
         return _result(False, "below_p2_round_limit")
     return _result(False, "owner_decision_required") if require_owner else _result(True, "p2_round_limit_reached")

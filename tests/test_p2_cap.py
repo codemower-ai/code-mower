@@ -93,46 +93,53 @@ class P2CapEvaluatorTests(unittest.TestCase):
         prior_p0 = p2_cap.AuditRoundRecord("0000001" + "a" * 33, "codex", 1, 0, 2, True, ("P0-1",), "2026-04-01T09:00:00Z")
         self.assertTrue(p2_cap.evaluate_p2_cap([prior_p0, *base6], p2_round_limit=6).eligible)
 
-    def test_anti_gaming_rejects_noop_spam_duplicate_shas_and_empty_ids(self) -> None:
+    def test_anti_gaming_progress_oscillation_completeness_and_timestamps(self) -> None:
+        # No-op/duplicate/failed-CI commits do not count; real resolution does.
         records = [
             p2_cap.AuditRoundRecord("1111111" + "a" * 33, "codex", 0, 0, 2, True, ("F1", "F2"), "2026-04-01T10:00:00Z"),
             p2_cap.AuditRoundRecord("1111111" + "A" * 33, "codex", 0, 0, 2, True, ("F1", "F2"), "2026-04-01T10:01:00Z"),
-            *[
-                p2_cap.AuditRoundRecord(f"{i:07x}" + "b" * 33, "codex", 0, 0, 2, True, ("F1", "F2", f"NEW{i}"), f"2026-04-01T10:{i:02d}:00Z")
-                for i in range(2, 8)
-            ],
-            p2_cap.AuditRoundRecord("8888888" + "b" * 33, "codex", 0, 0, 2, False, ("F2",), "2026-04-01T11:00:00Z"),
+            *[p2_cap.AuditRoundRecord(f"{i:07x}" + "b" * 33, "codex", 0, 0, 2, True, ("F1", "F2"), f"2026-04-01T10:{i:02d}:00Z") for i in range(2, 8)],
+            p2_cap.AuditRoundRecord("8888888" + "b" * 33, "codex", 0, 0, 1, False, ("F2",), "2026-04-01T11:00:00Z"),
             p2_cap.AuditRoundRecord("9999999" + "b" * 33, "codex", 0, 0, 1, True, ("F2",), "2026-04-01T12:00:00Z"),
         ]
         ev = p2_cap.evaluate_p2_cap(list(reversed(records)), p2_round_limit=6)
         self.assertEqual((ev.eligible, ev.counted_rounds, ev.resolved_progress_count, ev.remaining_finding_ids), (False, 2, 1, ("F2",)))
-        # Missing/incomplete finding IDs cannot establish baseline or fake fixes.
-        incomplete_rounds = [
-            p2_cap.AuditRoundRecord("1111111" + "c" * 33, "codex", 0, 0, 2, True, ("F1", "F2"), "2026-04-01T10:01:00Z"),
-            p2_cap.AuditRoundRecord("2222222" + "c" * 33, "codex", 0, 0, 2, True, ("F2",), "2026-04-01T10:02:00Z"),
-            p2_cap.AuditRoundRecord("3333333" + "c" * 33, "codex", 0, 0, 1, True, (), "2026-04-01T10:03:00Z"),
+
+        # Baseline advances on zero-credit rounds ({A}->{A,B}->{A} credits B once, not on repeat).
+        added_then_fixed = [
+            p2_cap.AuditRoundRecord("1111111" + "f" * 33, "codex", 0, 0, 1, True, ("A",), "2026-04-01T10:01:00Z"),
+            p2_cap.AuditRoundRecord("2222222" + "f" * 33, "codex", 0, 0, 2, True, ("A", "B"), "2026-04-01T10:02:00Z"),
+            p2_cap.AuditRoundRecord("3333333" + "f" * 33, "codex", 0, 0, 1, True, ("A",), "2026-04-01T10:03:00Z"),
+            p2_cap.AuditRoundRecord("4444444" + "f" * 33, "codex", 0, 0, 2, True, ("A", "B"), "2026-04-01T10:04:00Z"),
+            p2_cap.AuditRoundRecord("5555555" + "f" * 33, "codex", 0, 0, 1, True, ("A",), "2026-04-01T10:05:00Z"),
         ]
-        ev_inc = p2_cap.evaluate_p2_cap(incomplete_rounds, p2_round_limit=2)
-        self.assertEqual((ev_inc.eligible, ev_inc.counted_rounds, ev_inc.resolved_progress_count), (False, 1, 0))
+        ev_add = p2_cap.evaluate_p2_cap(added_then_fixed, p2_round_limit=3)
+        self.assertEqual((ev_add.eligible, ev_add.counted_rounds, ev_add.resolved_progress_count), (False, 2, 1))
+
+        # Incomplete finding IDs cannot count or graduate even after cap is met on earlier heads.
+        inc_head = p2_cap.AuditRoundRecord("7777777" + "c" * 33, "codex", 0, 0, 2, True, ("F6",), "2026-04-01T17:00:00Z")
+        ev_inc_grad = p2_cap.evaluate_p2_cap([*_progress_rounds(6), inc_head], p2_round_limit=6)
+        self.assertEqual((ev_inc_grad.eligible, ev_inc_grad.reason), (False, "incomplete_finding_ids"))
+        ev_inc_owner = p2_cap.evaluate_p2_cap([*_progress_rounds(6), inc_head], p2_round_limit=6, require_owner=True)
+        self.assertEqual((ev_inc_owner.eligible, ev_inc_owner.owner_decision_required, ev_inc_owner.reason), (False, False, "incomplete_finding_ids"))
+
         # Oscillation {A} <-> {B} cannot credit the same resolution repeatedly.
-        osc = [
-            p2_cap.AuditRoundRecord(f"{i:07x}" + "d" * 33, "codex", 0, 0, 1, True, ("A" if i % 2 else "B",), f"2026-04-01T10:{i:02d}:00Z")
-            for i in range(1, 7)
-        ]
+        osc = [p2_cap.AuditRoundRecord(f"{i:07x}" + "d" * 33, "codex", 0, 0, 1, True, ("A" if i % 2 else "B",), f"2026-04-01T10:{i:02d}:00Z") for i in range(1, 7)]
         ev_osc = p2_cap.evaluate_p2_cap(osc, p2_round_limit=6)
         self.assertEqual((ev_osc.eligible, ev_osc.counted_rounds, ev_osc.resolved_progress_count), (False, 3, 2))
-        # Untimestamped P2-only verdict cannot override a timestamped P1 verdict on the same head.
+
+        # Untimestamped cannot override timestamped; equal UTC instants (Z vs +00:00) break ties by index.
         sha = "abcdef1" + "e" * 33
         ev_ts = p2_cap.evaluate_p2_cap(
-            [
-                *_progress_rounds(5),
-                p2_cap.AuditRoundRecord(sha, "codex", 0, 1, 1, True, ("F6",), "2026-04-01T16:00:00Z"),
-                p2_cap.AuditRoundRecord(sha, "codex", 0, 0, 1, True, ("F6",), ""),
-            ],
-            p2_round_limit=6,
-            current_head_sha=sha,
+            [*_progress_rounds(5), p2_cap.AuditRoundRecord(sha, "codex", 0, 1, 1, True, ("F6",), "2026-04-01T16:00:00Z"), p2_cap.AuditRoundRecord(sha, "codex", 0, 0, 1, True, ("F6",), "")],
+            p2_round_limit=6, current_head_sha=sha,
         )
         self.assertEqual((ev_ts.eligible, ev_ts.reason), (False, "p0_or_p1_present"))
+        ev_eq = p2_cap.evaluate_p2_cap(
+            [*_progress_rounds(5), p2_cap.AuditRoundRecord(sha, "codex", 0, 0, 1, True, ("F6",), "2026-04-01T16:00:00Z"), p2_cap.AuditRoundRecord(sha, "codex", 0, 1, 1, True, ("F6",), "2026-04-01T16:00:00+00:00")],
+            p2_round_limit=6, current_head_sha=sha,
+        )
+        self.assertEqual((ev_eq.eligible, ev_eq.reason), (False, "p0_or_p1_present"))
 
     def test_record_marker_and_markdown_validation_and_escaping(self) -> None:
         with self.assertRaises(ValueError):
