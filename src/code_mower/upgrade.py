@@ -1796,26 +1796,16 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
     if len(profiles) == 1:
         return str(next(iter(profiles)))
     from . import agent_rules as cm_agent_rules
-
     std_hits = [(r, p) for r in cm_agent_rules.GATE_WORKFLOW_RELPATHS if (p := _validate_managed_path(repo_root, r)).is_file()]
     thin_hits = [(r, p) for r in cm_agent_rules.THIN_WORKFLOW_RELPATHS if (p := _validate_managed_path(repo_root, r)).is_file()]
-    std_gate_hits, thin_gate_hits = [], []
-    for r, p in std_hits:
-        t = _read_utf8(p, r)
-        try:
-            if cm_agent_rules.detect_thin_gate_caller(t) is not None or "code-mower/gate" in t or "CODE_MOWER_GATE_LANES_JSON" in t:
-                std_gate_hits.append((r, p))
-        except ValueError as exc:
-            raise UpgradeError(str(exc), config_valid=True) from exc
-    for r, p in thin_hits:
-        try:
-            if cm_agent_rules.detect_thin_gate_caller(_read_utf8(p, r)) is not None:
-                thin_gate_hits.append((r, p))
-        except ValueError as exc:
-            raise UpgradeError(str(exc), config_valid=True) from exc
+    try:
+        std_gate_hits = [(r, p) for r, p in std_hits if (t := _read_utf8(p, r)) and (cm_agent_rules.detect_thin_gate_caller(t) is not None or "code-mower/gate" in t or "CODE_MOWER_GATE_LANES_JSON" in t)]
+        thin_gate_hits = [(r, p) for r, p in thin_hits if cm_agent_rules.detect_thin_gate_caller(_read_utf8(p, r)) is not None]
+    except ValueError as exc:
+        raise UpgradeError(str(exc), config_valid=True) from exc
     if (std_gate_hits and thin_gate_hits) or len(std_gate_hits) > 1 or len(thin_gate_hits) > 1:
         raise UpgradeError("conflicting Code Mower gate workflows exist (.yml/.yaml); remove duplicates so only one workflow publishes code-mower/gate", config_valid=True)
-    gate_rel, gate_path = (std_hits[0] if std_hits else (thin_gate_hits[0] if thin_gate_hits else (".github/workflows/code-mower-gate.yml", _validate_managed_path(repo_root, ".github/workflows/code-mower-gate.yml"))))
+    gate_rel, gate_path = std_hits[0] if std_hits else (thin_gate_hits[0] if thin_gate_hits else (".github/workflows/code-mower-gate.yml", _validate_managed_path(repo_root, ".github/workflows/code-mower-gate.yml")))
     if gate_path.is_file():
         gate_text = _read_utf8(gate_path, gate_rel)
         try:
@@ -3849,21 +3839,9 @@ def _validate_existing_workflow_against_target(
             config_valid=True,
         )
     from . import agent_rules as cm_agent_rules
-
     reusable_prefix = f"{cm_agent_rules.REUSABLE_GATE_WORKFLOW}@"
-    if custom_job_uses := sorted(
-        jid for jid, u in ex_jobs.items()
-        if jid in gen_jobs
-        and u != gen_jobs[jid]
-        and not (
-            entry.get("source") in {"thin-workflow-template", "thin-reusable-gate-caller"}
-            and pin is not None
-            and isinstance(u, str)
-            and isinstance(gen_jobs[jid], str)
-            and u.startswith(reusable_prefix)
-            and gen_jobs[jid].startswith(reusable_prefix)
-        )
-    ):
+    is_thin_pin = entry.get("source") in {"thin-workflow-template", "thin-reusable-gate-caller"} and pin is not None
+    if custom_job_uses := sorted(jid for jid, u in ex_jobs.items() if jid in gen_jobs and u != gen_jobs[jid] and not (is_thin_pin and isinstance(u, str) and isinstance(gen_jobs[jid], str) and u.startswith(reusable_prefix) and gen_jobs[jid].startswith(reusable_prefix))):
         raise UpgradeError(
             f"cannot overwrite custom job-level uses workflow in job(s) ({', '.join(custom_job_uses)}) of {rel_path}; reconcile manually",
             config_valid=True,
@@ -3996,12 +3974,7 @@ def _validate_existing_workflow_against_target(
             builders_explicit=builders_explicit,
             default_cron=default_crons.get(Path(rel_path).name),
         )
-        if (
-            structural_diffs == ["job 'gate' with"]
-            and pin is not None
-            and entry.get("source") in {"thin-workflow-template", "thin-reusable-gate-caller"}
-            and (yaml_mod := _load_yaml_module()) is not None
-        ):
+        if structural_diffs == ["job 'gate' with"] and is_thin_pin and (yaml_mod := _load_yaml_module()) is not None:
             ex_with = (_safe_load_yaml(yaml_mod, existing).get("jobs") or {}).get("gate", {}).get("with") or {}
             gen_with = (_safe_load_yaml(yaml_mod, target_rendered).get("jobs") or {}).get("gate", {}).get("with") or {}
             if {k: v for k, v in ex_with.items() if k != "runtime_ref"} == {k: v for k, v in gen_with.items() if k != "runtime_ref"}:

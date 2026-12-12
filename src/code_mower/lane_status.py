@@ -432,15 +432,37 @@ def _matching_checkout(checkout: str | Path | None, repo: str) -> Path | None:
         return None
     from .init import _detect_github_repo_slug
     slug = _detect_github_repo_slug(Path(checkout))
-    return Path(checkout) if slug and slug.lower() == repo.strip().lower() else None
+    if not slug or slug.lower() != repo.strip().lower():
+        return None
+    try:
+        top = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--show-toplevel"], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        return Path(top.stdout.strip()) if top.returncode == 0 and top.stdout.strip() else Path(checkout)
+    except OSError:
+        return Path(checkout)
 
 
-def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None) -> str:
+def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) -> str:
+    from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS
+    try:
+        payload = gh_json_runner(["workflow", "list", "--repo", repo, "--json", "path,name,state"])
+    except LaneStatusUnavailable:
+        return "code-mower-gate.yml"
+    items = payload.get("workflows") if isinstance(payload, Mapping) else payload
+    active = [w for w in items if isinstance(w, Mapping) and str(w.get("state") or "active").lower() == "active"] if isinstance(items, list) else []
+    for rels, require_name in ((GATE_WORKFLOW_RELPATHS, False), (THIN_WORKFLOW_RELPATHS, True)):
+        for rel in rels:
+            if any(_text(w.get("path")) == rel and (not require_name or not _text(w.get("name")) or "code mower" in _text(w.get("name")).lower()) for w in active):
+                return Path(rel).name
+    return "code-mower-gate.yml"
+
+
+def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None, workflow_name: str | None = None) -> str:
     if not repo or not number or not head_sha:
         return ""
-    from .agent_rules import installed_gate_workflow_filename
-    wf_name = installed_gate_workflow_filename(_matching_checkout(repo_root, repo))
-    return f"gh workflow run {wf_name} --repo {repo} -f pr_number={number} -f head_sha={head_sha}"
+    if not workflow_name:
+        from .agent_rules import installed_gate_workflow_filename
+        workflow_name = installed_gate_workflow_filename(_matching_checkout(repo_root, repo))
+    return f"gh workflow run {workflow_name} --repo {repo} -f pr_number={number} -f head_sha={head_sha}"
 
 
 def _stale(
@@ -558,6 +580,7 @@ def _summarize_pr(
     stale_minutes: int,
     *,
     repo_root: str | Path | None = None,
+    gate_workflow: str | None = None,
 ) -> dict[str, Any]:
     labels = _label_groups(pr)
     checks = _checks(pr.get("statusCheckRollup"))
@@ -584,7 +607,7 @@ def _summarize_pr(
         "stale": stale,
         "next_action": next_action,
         "next_detail": next_detail,
-        "gate_rerun_command": _gate_rerun_command(repo, number, head_sha, repo_root=repo_root),
+        "gate_rerun_command": _gate_rerun_command(repo, number, head_sha, repo_root=repo_root, workflow_name=gate_workflow),
     }
 
 
@@ -642,8 +665,13 @@ def _remote(
         raw_prs = []
         errors.append(f"pull_requests: {exc}")
     raw_prs = raw_prs if isinstance(raw_prs, list) else []
+    gate_wf: str | None = None
+    if raw_prs:
+        from .agent_rules import installed_gate_workflow_filename
+        matched = _matching_checkout(checkout, repo)
+        gate_wf = installed_gate_workflow_filename(matched) if matched is not None else _remote_gate_workflow_filename(repo, gh_json_runner)
     prs = [
-        _summarize_pr(repo, pr, now, stale_minutes, repo_root=checkout)
+        _summarize_pr(repo, pr, now, stale_minutes, repo_root=checkout, gate_workflow=gate_wf)
         for pr in raw_prs
         if isinstance(pr, Mapping)
     ]

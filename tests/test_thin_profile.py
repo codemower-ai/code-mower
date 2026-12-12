@@ -51,6 +51,7 @@ class ThinProfileTests(unittest.TestCase):
             self.assertNotIn("secrets: inherit", wf_text)
             gate_job = yaml.safe_load(wf_text)["jobs"]["gate"]
             self.assertEqual((gate_job["uses"], gate_job["with"]["runtime_ref"], gate_job["with"]["lane_profile"], gate_job["with"]["use_github_app_token"], gate_job["secrets"]["CODE_MOWER_APP_ID"], gate_job["secrets"]["CODE_MOWER_APP_PRIVATE_KEY"]), (f"{agent_rules.REUSABLE_GATE_WORKFLOW}@{EXPECTED_PIN}", EXPECTED_PIN, "thin", True, "${{ secrets.CODE_MOWER_APP_ID }}", "${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}"))
+            self.assertTrue("github.event_name != 'issue_comment' || github.event.issue.pull_request" in " ".join(gate_job["if"].split()) and "CODE_MOWER_DECISION" not in gate_job["if"])
             detected = agent_rules.detect_thin_gate_caller(wf_text)
             self.assertTrue(detected is not None and not any(detected[k] for k in ("invalid_secrets", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows")))
             if actionlint_bin := shutil.which("actionlint"):
@@ -111,13 +112,16 @@ class ThinProfileTests(unittest.TestCase):
                 subprocess.run(git_cmd, cwd=repo, check=True)
             self.assertIn("gh workflow run code-mower-gate.yml ", lane_status._gate_rerun_command("owner/repo", 7, VALID_SHA))
             pr_stub = [{"number": 7, "title": "t", "url": "u", "headRefName": "b", "headRefOid": VALID_SHA, "author": {"login": "dev"}, "isDraft": False, "mergeStateStatus": "CLEAN", "updatedAt": "2026-01-01T00:00:00Z", "labels": [], "statusCheckRollup": []}]
+            sub = repo / "sub" / "dir"
+            sub.mkdir(parents=True)
             prev_cwd = Path.cwd()
             try:
-                os.chdir(repo)
-                for target_repo, expected_wf in (("owner/repo", "code-mower.yml"), ("owner/other", "code-mower-gate.yml")):
+                os.chdir(sub)
+                wf_stub = {"owner/remote-thin": [{"path": ".github/workflows/code-mower.yml", "name": "Code Mower", "state": "active"}], "owner/other": [{"path": ".github/workflows/code-mower.yml", "name": "Custom CI", "state": "active"}]}
+                for target_repo, expected_wf in (("owner/repo", "code-mower.yml"), ("owner/remote-thin", "code-mower.yml"), ("owner/other", "code-mower-gate.yml")):
                     buf = io.StringIO()
                     with contextlib.redirect_stdout(buf):
-                        self.assertEqual(lane_status.main(["status", "--repo", target_repo, "--json"], gh_json_runner=lambda a: pr_stub if a[:2] == ["pr", "list"] else [], command_runner=lambda c: subprocess.CompletedProcess(c, 1, "", "")), 0)
+                        self.assertEqual(lane_status.main(["status", "--repo", target_repo, "--json"], gh_json_runner=lambda a, r=target_repo: pr_stub if a[:2] == ["pr", "list"] else wf_stub.get(r, []) if a[:2] == ["workflow", "list"] else [], command_runner=lambda c: subprocess.CompletedProcess(c, 1, "", "")), 0)
                     self.assertIn(f"gh workflow run {expected_wf} ", json.loads(buf.getvalue())["remote"]["pull_requests"][0]["gate_rerun_command"])
             finally:
                 os.chdir(prev_cwd)
