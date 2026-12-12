@@ -1,0 +1,71 @@
+{
+  "schema": "code_mower.companionBotTrigger.v1",
+  "vendor": "devin",
+  "builder_label": "builder:devin",
+  "commit_trailer": "CODE_MOWER_BUILDER:devin",
+  "playbook": "integrations/devin-bot/playbook.md",
+  "agent_rules": ".code-mower/AGENT_RULES.md",
+  "triggers": [
+    {
+      "id": "fix-blocked-audit",
+      "event": "pull_request.labeled",
+      "execution_trust_boundary": {"trusted_runtime": "external_webhook_or_default_branch_pull_request_target", "allow_pr_head_workflow_with_secrets": false, "isolate_verifier_and_push_credentials_from_pr_code": true},
+      "match": {"pr_labels_all": ["builder:devin"], "added_label_in": ["codex-audit-blocked", "claude-audit-blocked"], "require_default_base_branch": true, "require_pr_state": "open"},
+      "stale_event_policy": "skip_if_head_sha_mismatch",
+      "head_sha_binding": {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": true, "isolate_checkout_per_wakeup": true, "require_remote_pr_head_match": true, "require_local_head_match": true, "require_live_builder_label_present": true, "require_live_lane_still_blocked": true, "label_settle_retry_seconds": 30},
+      "findings_source_guard": {
+        "authoritative_source": "latest_attested_publication_comment",
+        "require_workflow_attestation": {
+          "verifier": "code_mower.audit_publication.attested",
+          "verifier_isolation": "trusted_host_install_outside_pr_checkout_python_I",
+          "allow_manual_substitute": false,
+          "flatten_paginated_jobs_into": "run.publication_jobs",
+          "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION",
+          "publication_workflow": ".github/workflows/local-audit-publication.yml",
+          "receipt_job_binding": "comment_id_and_canonical_metadata_sha256",
+          "audit_run_marker": "CODE_MOWER_AUDIT_RUN",
+          "body_binding_fields": ["run_id", "comment_id", "body_sha256"]
+        },
+        "require_triggering_lane_verdict": "BLOCKED",
+        "require_no_active_requeue_or_context_change": true,
+        "on_superseding_pass_verdict": "skip_without_editing",
+        "on_unknown_missing_unattested_or_superseded_by_direct_verdict": "stop_and_escalate_to_maintainer",
+        "require_complete_non_empty_findings": true,
+        "require_findings_truncated_false": true,
+        "allow_comment_fallback": false,
+        "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer"
+      },
+      "wakeup_commands": ["gh api repos/${REPO}", "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments", "gh api repos/${REPO}/actions/runs/${RUN_ID}", "gh api --paginate --slurp repos/${REPO}/actions/runs/${RUN_ID}/jobs"],
+      "optional_inspection_commands": ["code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"],
+      "post_commit_env": {"PREFLIGHT_LANE": "auto"},
+      "post_commit_execution": {"fail_fast": true, "on_fetch_or_unshallow_error": "stop_without_pushing_and_escalate", "require_preflight_json_head_sha_match": true, "on_preflight_head_sha_mismatch": "stop_without_pushing_and_escalate"},
+      "post_commit_commands": ["set -e; is_shallow=\"$(git rev-parse --is-shallow-repository)\"; [ \"$is_shallow\" != \"true\" ] || git fetch --no-tags --unshallow origin", "git fetch --no-tags origin \"+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}\"", "code-mower preflight --builder devin --base origin/${DEFAULT_BRANCH} --lane ${PREFLIGHT_LANE} --json"],
+      "goal": "Run each fix-round wakeup in its own isolated clone or git worktree (separate working tree and Git index; never share a mutable checkout across concurrent Claude/Codex wakeups), limit automated fix rounds to open default-branch same-repo PRs (state == open, base.ref == default_branch; reject forks), verify push remote matches PR head.repo + head.ref, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD and live PR still carries builder:devin and blocked lane (no done/needs-<lane>-audit, not UNKNOWN, no superseding context/requeue comment; retrying up to 30s if blocked coexists with done or needs-<lane>-audit while settling), verify the latest publication comment via isolated audit_publication.attested(), require verdict BLOCKED with complete non-empty findings, fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:devin and record PREFLIGHTED_SHA, fail-fast unshallow if needed and fetch origin/${DEFAULT_BRANCH} for merge-base resolution (stopping without running preflight or pushing if fetch/unshallow fails), require post-commit preflight (--base origin/${DEFAULT_BRANCH} --lane ${PREFLIGHT_LANE} --json) exit 0 and verify report head_sha == PREFLIGHTED_SHA (stopping and escalating on mismatch), immediately before push re-confirm state == open, base.ref == default_branch, builder:devin still present, and remote PR head still equals ${PR_HEAD_SHA} with live blocked/gate/context checks intact AND local PREFLIGHTED_SHA is the exact preflighted fast-forward descendant of ${PR_HEAD_SHA}, and push \"${PREFLIGHTED_SHA}:refs/heads/${PR_BRANCH}\" (never mutable HEAD) with compare-and-swap lease using an event-generating GitHub App token or PAT (or explicitly arranged trusted rearm) so pull_request.synchronize can rearm audits."
+    },
+    {
+      "id": "self-update-cli",
+      "event": "schedule",
+      "cron": "0 9 * * 1",
+      "also_on": ["code_mower_release"],
+      "commands": ["code-mower agent setup --builder devin"],
+      "optional_self_update": {"command": "code-mower self-update", "when": "pypi_managed_installs_only"},
+      "goal": "Run agent setup unconditionally and run self-update only on PyPI-managed installs (skipping editable installs) without opening repository workflow PRs."
+    }
+  ],
+  "guardrails": {
+    "max_pr_lines": 600,
+    "allow_fork_prs": false,
+    "require_push_remote_matches_pr_head_repo": true,
+    "allow_self_audit": false,
+    "allow_audit_label_mutations": false,
+    "allow_self_approve": false,
+    "allow_admin_merge_bypass": false,
+    "allow_repo_workflow_upgrade_prs": false,
+    "require_preflight_exit_zero_before_push": true,
+    "preflight_exit_handling": {"0": "allow_push", "1": "fix_recommit_and_rerun_preflight", "other_nonzero": "stop_without_pushing_and_escalate"},
+    "recheck_head_and_blocked_verdict_before_push": true,
+    "push_lease_binding": "exact_audited_head_sha",
+    "required_merge_check": "code-mower/gate",
+    "external_auditors": ["claude", "codex"]
+  }
+}
