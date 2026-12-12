@@ -6,7 +6,7 @@ true 3-vendor loop with independent external auditors.
 ## 3-Vendor Separation of Duties
 
 ```text
-Grok Bot builds (CODE_MOWER_BUILDER:grok + builder:grok)
+Grok Bot builds (CODE_MOWER_BUILDER:grok + builder:grok-bot)
   -> External Claude + Codex audit (independent Anthropic + OpenAI lanes)
   -> code-mower/gate (enforces consensus + green CI) -> Merge
 ```
@@ -14,9 +14,11 @@ Grok Bot builds (CODE_MOWER_BUILDER:grok + builder:grok)
 - **Grok Bot owns building only:** writing scoped PRs, running advisory
   preflight, waking on `codex-audit-blocked` / `claude-audit-blocked`, fixing
   findings, and pushing updates.
-- **External auditors stay independent:** `grok` maps to the `xai` builder
-  family (`grok-build` in `agent.json`), leaving both Claude and Codex eligible
-  under strict author-exclusion.
+- **External auditors stay independent:** `builder:grok-bot` (matching
+  `code-mower.yml`) and `CODE_MOWER_BUILDER:grok` (or `CODE_MOWER_BUILDER:grok-bot`)
+  resolve cleanly in builder lineage while keeping both Claude and Codex
+  eligible under strict author-exclusion (`--builder grok` maps to `xai` /
+  `grok-build` in `agent.json`).
 - **No self-elevation:** Grok Bot never self-audits, never mutates audit labels,
   never self-approves, and never bypasses branch protection (`--admin`).
 
@@ -27,7 +29,7 @@ Grok Bot builds (CODE_MOWER_BUILDER:grok + builder:grok)
    code-mower self-update && code-mower agent setup --builder grok
    ```
 2. **Attach Instructions:** Load [instructions.md](instructions.md) as your Grok Bot prompt/skill; it pairs with each repo's `.code-mower/AGENT_RULES.md`.
-3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:grok` PRs and run scheduled CLI updates.
+3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:grok-bot` PRs and run scheduled CLI updates.
 
 ## Files & Upgrade Boundary
 

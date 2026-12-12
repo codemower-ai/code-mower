@@ -12,7 +12,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from code_mower import agent_rules, agent_setup, audit_findings, builder_lineage, preflight
+import yaml
+
+from code_mower import agent_rules, agent_setup, audit_findings, audit_labeler_lib, builder_lineage, preflight
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "scripts") not in sys.path:
@@ -20,15 +22,15 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 import privacy_scan  # noqa: E402
 
 BOTS = (
-    ("devin", "integrations/devin-bot", "playbook.md", "playbook"),
-    ("grok", "integrations/grok-bot", "instructions.md", "instructions"),
+    ("devin", "builder:devin", "integrations/devin-bot", "playbook.md", "playbook"),
+    ("grok", "builder:grok-bot", "integrations/grok-bot", "instructions.md", "instructions"),
 )
 FORBIDDEN_HOME_PREFIX = "/" + "Users/"
 
 
 class CompanionBotsContractTests(unittest.TestCase):
     def test_files_exist_and_pass_privacy_hygiene(self) -> None:
-        for _vendor, rel_dir, guide_name, _guide_key in BOTS:
+        for _vendor, _label, rel_dir, guide_name, _guide_key in BOTS:
             for filename in ("README.md", guide_name, "bot-trigger.example.json"):
                 path = REPO_ROOT / rel_dir / filename
                 self.assertTrue(path.is_file(), f"missing companion file: {path}")
@@ -39,11 +41,11 @@ class CompanionBotsContractTests(unittest.TestCase):
                 self.assertEqual(findings, [], f"privacy scan findings in {path}: {findings}")
 
     def test_trigger_configs_match_schema_guardrails_and_cli_parsers(self) -> None:
-        for vendor, rel_dir, guide_name, guide_key in BOTS:
+        for vendor, builder_label, rel_dir, guide_name, guide_key in BOTS:
             cfg = json.loads((REPO_ROOT / rel_dir / "bot-trigger.example.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["schema"], "code_mower.companionBotTrigger.v1")
             self.assertEqual(cfg["vendor"], vendor)
-            self.assertEqual(cfg["builder_label"], f"builder:{vendor}")
+            self.assertEqual(cfg["builder_label"], builder_label)
             self.assertEqual(cfg["commit_trailer"], f"CODE_MOWER_BUILDER:{vendor}")
             self.assertEqual(cfg[guide_key], f"{rel_dir}/{guide_name}")
             self.assertTrue((REPO_ROOT / cfg[guide_key]).is_file())
@@ -54,7 +56,7 @@ class CompanionBotsContractTests(unittest.TestCase):
 
             fix_t = triggers["fix-blocked-audit"]
             self.assertEqual(fix_t["event"], "pull_request.labeled")
-            self.assertEqual(fix_t["match"]["pr_labels_all"], [f"builder:{vendor}"])
+            self.assertEqual(fix_t["match"]["pr_labels_all"], [builder_label])
             self.assertEqual(
                 set(fix_t["match"]["added_label_in"]),
                 {"codex-audit-blocked", "claude-audit-blocked"},
@@ -67,6 +69,17 @@ class CompanionBotsContractTests(unittest.TestCase):
                     "checkout_pr_branch_first": True,
                     "require_remote_pr_head_match": True,
                     "require_local_head_match": True,
+                },
+            )
+            self.assertEqual(
+                fix_t["findings_completeness_guard"],
+                {
+                    "require_triggering_lane_present": True,
+                    "require_findings_available": True,
+                    "require_findings_truncated_false": True,
+                    "require_non_empty_findings": True,
+                    "fallback_source": "matching_head_pr_audit_comment",
+                    "on_unrecoverable_incomplete": "stop_and_escalate_to_maintainer",
                 },
             )
             self.assertNotIn("commands", fix_t, "fix-blocked-audit must separate wakeup and post-commit commands")
@@ -126,18 +139,24 @@ class CompanionBotsContractTests(unittest.TestCase):
                 self.assertIs(guardrails[flag], False, f"{vendor} guardrail {flag} must be false")
 
     def test_markdown_guides_cover_workflow_and_forbid_self_elevation(self) -> None:
-        for vendor, rel_dir, guide_name, _guide_key in BOTS:
+        lane_sample = audit_findings._lane_entry("codex", "BLOCKED", None, None)
+        self.assertTrue({"verdict", "findings_available", "findings_truncated", "findings"} <= set(lane_sample))
+        for vendor, builder_label, rel_dir, guide_name, _guide_key in BOTS:
             readme = (REPO_ROOT / rel_dir / "README.md").read_text(encoding="utf-8")
             guide = (REPO_ROOT / rel_dir / guide_name).read_text(encoding="utf-8")
             combined = f"{readme}\n{guide}"
+            if vendor == "grok":
+                self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
             for required in (
                 f"CODE_MOWER_BUILDER:{vendor}",
-                f"builder:{vendor}",
+                builder_label,
                 agent_rules.AGENT_RULES_PATH,
                 "600",
                 f"code-mower preflight --builder {vendor} --base origin/<base-branch>",
                 "code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json",
                 "git rev-parse HEAD",
+                "findings_available: true",
+                "findings_truncated: false",
                 "code-mower self-update",
                 f"code-mower agent setup --builder {vendor}",
                 "codex-audit-blocked",
@@ -149,6 +168,8 @@ class CompanionBotsContractTests(unittest.TestCase):
             fix_loop = guide.split("## 4. Auto-Fix Loop on Blocked Audits", maxsplit=1)[1]
             self.assertIn("skip the stale wakeup", fix_loop.lower())
             self.assertIn("remote pr head", fix_loop.lower())
+            self.assertIn("matching-head", fix_loop.lower())
+            self.assertIn("stop and escalate to the maintainer", fix_loop.lower())
             commit_idx = fix_loop.index("Commit first:")
             preflight_idx = fix_loop.index(f"code-mower preflight --builder {vendor} --base origin/<base-branch>")
             push_idx = fix_loop.index("**Push:**")
@@ -164,9 +185,12 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertIn("no blank line", guide.lower())
 
     def test_builder_vendors_preserve_external_claude_and_codex_auditors(self) -> None:
-        for vendor, _rel_dir, _guide_name, _guide_key in BOTS:
-            canonical = agent_setup.canonicalize_builder(vendor)
-            self.assertTrue(canonical)
+        identities = [
+            audit_labeler_lib.lineage_identity(yaml.safe_load((REPO_ROOT / cfg_path).read_text(encoding="utf-8")))
+            for cfg_path in ("code-mower.yml", "src/code_mower/templates/code-mower.example.yml")
+        ]
+        for vendor, builder_label, _rel_dir, _guide_name, _guide_key in BOTS:
+            self.assertTrue(agent_setup.canonicalize_builder(vendor))
             _provider, family = preflight.normalize_builder_vendor(vendor)
             self.assertNotIn(family, {"anthropic", "openai"})
             self.assertIsNotNone(builder_lineage.normalize_builder_trailer_token(vendor))
@@ -175,6 +199,11 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual(builder_lineage.extract_commit_builder_trailers(valid_msg), (vendor,))
             prose_after_msg = f"feat: sample\n\nCODE_MOWER_BUILDER:{vendor}\n\nTrailing prose breaks trailer block.\n"
             self.assertEqual(builder_lineage.extract_commit_builder_trailers(prose_after_msg), ())
+            for ident in identities:
+                label_map = dict(ident.labels)
+                self.assertIn(builder_label, label_map)
+                resolved = builder_lineage.commit_builder_lanes([valid_msg], trailer_map=dict(ident.trailers))
+                self.assertEqual(resolved, frozenset({label_map[builder_label]}))
 
 
 if __name__ == "__main__":

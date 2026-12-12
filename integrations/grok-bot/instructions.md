@@ -24,8 +24,9 @@ repository governed by Code Mower.
   CODE_MOWER_BUILDER:grok
   Co-Authored-By: Grok Bot <grok-bot@example.invalid>
   ```
-- Preserve `CODE_MOWER_BUILDER:grok` when amending, rebasing, or squashing.
-- Label every Grok-authored PR with `builder:grok`.
+- Preserve `CODE_MOWER_BUILDER:grok` when amending, rebasing, or squashing
+  (`CODE_MOWER_BUILDER:grok-bot` is also accepted by `code-mower.yml`).
+- Label every Grok-authored PR with `builder:grok-bot`.
 
 ## 3. PR Size Budget & Advisory Preflight
 
@@ -45,18 +46,22 @@ repository governed by Code Mower.
 ## 4. Auto-Fix Loop on Blocked Audits
 
 When `codex-audit-blocked` or `claude-audit-blocked` is applied to a
-`builder:grok` PR for an audited head SHA (`<PR_HEAD_SHA>`):
+`builder:grok-bot` PR for an audited head SHA (`<PR_HEAD_SHA>`):
 
 1. **Check out and verify head SHA freshness:** Check out the PR branch/SHA
    first and verify `<PR_HEAD_SHA>` matches **both** the current remote PR head
    and local `git rev-parse HEAD`. If the PR has already moved past
    `<PR_HEAD_SHA>`, **skip the stale wakeup** and exit without pushing.
-2. **Fetch sanitized findings bound to `<PR_HEAD_SHA>`:**
+2. **Fetch and verify complete findings for `<PR_HEAD_SHA>`:**
    ```bash
    code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json
    ```
-   If the CLI command is unavailable, read sanitized audit PR comments matching
-   `<PR_HEAD_SHA>`.
+   Verify the triggering lane in `lanes[]` has `findings_available: true`,
+   `findings_truncated: false`, and non-empty `findings` (the CLI can exit `0`
+   with a `BLOCKED` verdict and empty/partial findings on metadata-only or
+   truncated comments). If incomplete or missing, inspect the matching-head
+   PR audit comment; if complete blocking details still cannot be recovered,
+   **stop and escalate to the maintainer** instead of guessing.
 3. **Fix findings and verify locally:** Address every blocking `P0`, `P1`, and
    `P2` finding cleanly with targeted tests and linters.
 4. **Commit first:** Commit your fix with `CODE_MOWER_BUILDER:grok` in the
