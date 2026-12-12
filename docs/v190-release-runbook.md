@@ -66,15 +66,16 @@ Use disposable environments and the retained wheel for:
 - a fresh install without uv or pipx using Python 3.12;
 - an upgrade from v1.8.0 with state preservation and disposable rollback;
 - the checkout-free remote observer and safe init paths;
-- offline verification of `code-mower self-update` (`self_update.py`, #1221,
-  #1240) and `code-mower runners status / upgrade / add` (`runners.py`, #1240)
-  via `pytest tests/test_self_update.py tests/test_runners.py` (with stubbed
-  PyPI/installer responses) plus installed-wheel rehearsal covering automatic
-  local `audit-runner-venv` upgrade, `--skip-runner-venv` opt-out, fail-closed
-  handling of unmanaged or non-PyPI tool environments, `CODE_MOWER_PYTHON` venv
-  containment, and secret-free token handling (do not run live PyPI
-  `code-mower self-update` or `code-mower runners upgrade` before publication,
-  while canonical PyPI still serves `1.8.0` and reports `version_mismatch`);
+- installed-wheel offline verification of `code-mower self-update`
+  (`self_update.py`, #1221, #1240) and `code-mower runners status / upgrade /
+  add` (`runners.py`, #1240) covering automatic local `audit-runner-venv`
+  upgrade, `--skip-runner-venv` opt-out, fail-closed handling of unmanaged or
+  non-PyPI tool environments, `CODE_MOWER_PYTHON` venv containment, and
+  secret-free token handling using a clean temporary venv installed from the
+  retained wheel and executed outside the repository checkout (do not run live
+  PyPI `code-mower self-update` or `code-mower runners upgrade` before
+  publication, while canonical PyPI still serves `1.8.0` and reports
+  `version_mismatch`);
 - `code-mower agent setup` / `agent status` (`agent_setup.py`, #1222) and
   `preflight` builder auto-detect plus single-pass exhaustive findings (#1233);
 - opted-in sanitized private-repo findings with temp-worktree path
@@ -88,6 +89,31 @@ Use disposable environments and the retained wheel for:
 - Board, Graphify, GitHub App gate, basic Slack lifecycle, metadata-only
   privacy, and capability-gated lifecycle-summary regression checks; and
 - two independent installation or upgrade passes in clean environments.
+
+Run the installed-wheel offline rehearsal for `self-update` and `runners` from
+outside the repository checkout so `site-packages` from the retained wheel is
+tested rather than `src/`:
+
+```bash
+REPO_ROOT="$PWD"
+WHEEL="$CANDIDATE_DIR/code_mower-1.9.0-py3-none-any.whl"
+shasum -a 256 "$WHEEL"
+REHEARSAL_TMP="$(mktemp -d)"
+python3.12 -m venv "$REHEARSAL_TMP/venv"
+"$REHEARSAL_TMP/venv/bin/python" -m pip install --no-cache-dir "$WHEEL" pytest
+(
+  cd "$REHEARSAL_TMP"
+  test "$(env -u PYTHONPATH "$REHEARSAL_TMP/venv/bin/code-mower" --version)" = "code-mower 1.9.0"
+  env -u PYTHONPATH "$REHEARSAL_TMP/venv/bin/code-mower" self-update --help >/dev/null
+  env -u PYTHONPATH "$REHEARSAL_TMP/venv/bin/code-mower" runners --help >/dev/null
+  env -u PYTHONPATH "$REHEARSAL_TMP/venv/bin/python" -P -c \
+    'import pathlib, sys, code_mower; p = pathlib.Path(code_mower.__file__).resolve(); assert p.is_relative_to(pathlib.Path(sys.argv[1]).resolve()), p' \
+    "$REHEARSAL_TMP/venv"
+  env -u PYTHONPATH "$REHEARSAL_TMP/venv/bin/python" -P -m pytest -q \
+    "$REPO_ROOT/tests/test_self_update.py" "$REPO_ROOT/tests/test_runners.py"
+)
+rm -rf "$REHEARSAL_TMP"
+```
 
 ## 4. Run one bounded private Slack telemetry canary
 
@@ -164,10 +190,29 @@ byte-for-byte.
 
 Download `code-mower==1.9.0` from canonical PyPI without cache or extra
 indexes. Verify artifact digests, `code-mower --version`, installed metadata,
-safe init, runner doctor, Board status, Graphify, basic Slack, and live
-post-publication `code-mower self-update --check` / `code-mower runners status`
-(and `code-mower runners upgrade` on any self-hosted runner venv) against
-canonical PyPI. Record the release SHA, candidate, soak decision, adoption
-passes, publication and release-event run IDs, artifact digests, and reinstall
-evidence on #1241 and the GitHub Release. Close #1241 only after the public
-package and release evidence agree.
+safe init, runner doctor, Board status, Graphify, and basic Slack. Then run the
+post-publication `self-update` and disposable runner-venv `runners upgrade`
+verification pinned strictly to `1.9.0` against canonical PyPI (without
+mutating any active production runner):
+
+```bash
+TMP_RUNNER_DIR="$(mktemp -d)"
+TMP_RUNNER_VENV="$TMP_RUNNER_DIR/audit-runner-venv"
+python3.12 -m venv "$TMP_RUNNER_VENV"
+env -u PIP_NO_INDEX -u PIP_EXTRA_INDEX_URL -u PIP_FIND_LINKS \
+  PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
+  PIP_INDEX_URL=https://pypi.org/simple/ \
+  code-mower self-update --check --skip-runner-venv --json
+env -u PIP_NO_INDEX -u PIP_EXTRA_INDEX_URL -u PIP_FIND_LINKS \
+  PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
+  PIP_INDEX_URL=https://pypi.org/simple/ \
+  code-mower runners upgrade --venv-path "$TMP_RUNNER_VENV" --target 1.9.0 --json
+code-mower runners status --venv-path "$TMP_RUNNER_VENV" --json
+test "$("$TMP_RUNNER_VENV/bin/python" -P -m code_mower.cli --version)" = "code-mower 1.9.0"
+rm -rf "$TMP_RUNNER_DIR"
+```
+
+Record the release SHA, candidate, soak decision, adoption passes, publication
+and release-event run IDs, artifact digests, and reinstall evidence on #1241
+and the GitHub Release. Close #1241 only after the public package and release
+evidence agree.
