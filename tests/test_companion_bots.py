@@ -156,7 +156,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             for phrase in (
                 "skip the stale wakeup", "remote pr head", "manual substitute",
                 "reject fork prs (`head.repo.full_name != base.repo.full_name`)", "matches the pr's `head.repo` and `head.ref`",
-                "`<lane>-audit-blocked` without `<lane>-audit-done` or `needs-<lane>-audit`", "retry the live label check with a bounded timeout up to 30s", "`code-mower/gate` is not `success`",
+                "`<lane>-audit-blocked` without `<lane>-audit-done` or `needs-<lane>-audit`", "coexists with either `<lane>-audit-done` or `needs-<lane>-audit`", "retry the live label check with a bounded timeout up to 30s", "`code-mower/gate` is not `success`",
                 "no newer trusted context/requeue comment supersedes the attested publication",
                 'flatten every page\'s `jobs` array from `/actions/runs/<run_id>/jobs` into `run["publication_jobs"]`',
                 "trusted, isolated host installation outside the pr checkout",
@@ -171,7 +171,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**",
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
-                "immediately before `git push`, re-confirm the pr is not a fork (`head.repo.full_name == base.repo.full_name`), the push remote matches the pr's `head.repo` + `head.ref`, the remote pr head is still `<pr_head_sha>`, the same verified `blocked` verdict is still current, `needs-<lane>-audit` is absent, the lane is not `unknown`, and no newer trusted context/requeue comment supersedes the attested publication",
+                "immediately before `git push`, repeat the full step-1 live-state check: re-confirm the pr is not a fork (`head.repo.full_name == base.repo.full_name`), the push remote matches the pr's `head.repo` + `head.ref`, the remote pr head is still `<pr_head_sha>`, `<lane>-audit-blocked` is still present, `<lane>-audit-done` and `needs-<lane>-audit` are absent, `code-mower/gate` is not `success` for `<pr_head_sha>`, the same verified `blocked` verdict is still current, the lane is not `unknown`, and no newer trusted context/requeue comment supersedes the attested publication",
                 "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin head:refs/heads/<pr_branch>",
                 "needs-claude-audit` and `needs-codex-audit` to be re-applied",
             ):
