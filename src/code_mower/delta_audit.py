@@ -40,25 +40,26 @@ DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE = (
     "Single-pass exhaustive review (Round 1): enumerate ALL distinct P0/P1/P2 findings "
-    f"in this single pass (ranked by severity P0 -> P1 -> P2, up to {audit_publication.MAX_FINDINGS} "
-    "findings) rather than stopping after 1-2 issues and dribbling remaining defects across "
-    "follow-up rounds. Keep every finding concrete and evidence-backed; do not pad with speculative nits."
+    "in this single pass (ranked by severity P0 -> P1 -> P2, with no artificial count cap) "
+    "rather than stopping after 1-2 issues and dribbling remaining defects across follow-up "
+    "rounds. Keep every finding concrete and evidence-backed; do not pad with speculative nits."
 )
 DELTA_AUDIT_REVIEWER_GUIDANCE = (
     "1. Verify whether each prior blocking finding listed in the delta context data is resolved in the current PR.\n"
     "2. Scope your audit to the incremental delta hunk (newly changed code since the prior audited SHA) "
-    "and any regressions it introduces.\n"
-    "3. Do not re-litigate unchanged, out-of-scope code from earlier rounds "
-    "(avoid oscillating or raising new P2 nits on already-settled unchanged lines); "
-    "only flag an unchanged line if it is an unresolved prior blocking finding or a newly exposed P0/P1 defect."
+    "and any P0/P1/P2 regressions it introduces — including regressions caused by the delta whose best "
+    "reported line is an unchanged caller or consumer line in the PR diff.\n"
+    "3. Do not re-litigate unrelated pre-existing P2/P3 nits on unchanged code unaffected by the delta; "
+    "on unaffected unchanged lines, only report an unresolved prior blocking finding or a newly exposed P0/P1 defect."
 )
 DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE = (
     "1. Verify whether each prior blocking finding listed in the delta context data is resolved in the current PR.\n"
-    "2. Because the incremental delta is unavailable, history-rewritten, or truncated (or prior structured findings "
-    "are incomplete), audit the full PR diff rather than restricting scrutiny to a partial incremental hunk.\n"
+    "2. Because the incremental delta cannot be proven complete for the current comparison base "
+    "(unavailable, base changed or unrecorded, history rewritten, or truncated) or prior structured findings "
+    "are incomplete, audit the full PR diff rather than restricting scrutiny to a partial incremental hunk.\n"
     "3. Enumerate ALL distinct remaining or newly introduced P0/P1/P2 findings in this single pass "
-    f"(ranked by severity P0 -> P1 -> P2, up to {audit_publication.MAX_FINDINGS} findings) while keeping every "
-    "finding concrete and evidence-backed."
+    "(ranked by severity P0 -> P1 -> P2, with no artificial count cap) while keeping every finding concrete "
+    "and evidence-backed."
 )
 _SAFE_GIT_ARGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.pager=cat", "-c", "protocol.file.allow=never")
 _DIFF_FLAGS = ("diff", "--no-color", "--no-textconv", "--no-relative", "--no-ext-diff", "--ignore-submodules=none")
@@ -144,12 +145,18 @@ class DeltaAuditContext:
     findings_available: bool = True
     prior_verdict: str | None = None
     delta: IncrementalDelta | None = None
+    prior_base_sha: str | None = None
+    current_base_sha: str | None = None
 
     def __post_init__(self) -> None:
         _validate_lane(self.lane)
         _validate_sha(self.current_head_sha, "current_head_sha")
         if self.prev_head_sha is not None:
             _validate_sha(self.prev_head_sha, "prev_head_sha")
+        if self.prior_base_sha is not None:
+            _validate_sha(self.prior_base_sha, "prior_base_sha")
+        if self.current_base_sha is not None:
+            _validate_sha(self.current_base_sha, "current_base_sha")
         if self.prior_verdict is not None and self.prior_verdict not in {"PASS", "BLOCKED"}:
             raise ValueError(f"invalid prior_verdict: {self.prior_verdict!r}")
         if self.delta is not None and (self.prev_head_sha is None or self.delta.prev_sha != self.prev_head_sha or self.delta.head_sha != self.current_head_sha):
@@ -408,29 +415,79 @@ def compute_incremental_delta(
     )
 
 
+def _extract_prior_base_sha(
+    comments: Sequence[Mapping[str, Any]], *, lane: str, prev_head_sha: str, trusted_authors: Collection[str] | None,
+) -> str | None:
+    trusted_set = None if trusted_authors is None else frozenset(a.strip().casefold() for a in trusted_authors if isinstance(a, str) and a.strip())
+    up = lane.upper()
+    state_trs = (f"<!-- {up}_AUDIT_STATE: {lane}-audit-done -->", f"<!-- {up}_AUDIT_STATE: {lane}-audit-blocked -->")
+    for comment in reversed(comments):
+        if not isinstance(comment, Mapping):
+            continue
+        if trusted_set is not None:
+            login = comment.get("user", {}).get("login") if isinstance(comment.get("user"), Mapping) else None
+            if not isinstance(login, str) or login.strip().casefold() not in trusted_set:
+                continue
+        body = comment.get("body")
+        if not isinstance(body, str) or not body:
+            continue
+        if audit_publication.MARKER in body:
+            try:
+                meta = audit_publication.metadata(body)
+            except audit_publication.Refused:
+                continue
+            if meta.get("lane") == lane and meta.get("head_sha_start") == prev_head_sha:
+                raw_base = meta.get("base_sha")
+                return raw_base if isinstance(raw_base, str) and SHA_RE.fullmatch(raw_base) else None
+        markers = list(ANY_FINDINGS_MARKER_RE.finditer(body))
+        strict = STRICT_FINDINGS_MARKER_RE.fullmatch(markers[0].group(0)) if len(markers) == 1 else None
+        if strict is not None and 1 <= len(strict.group(1)) <= MAX_MARKER_TOKEN_BYTES:
+            try:
+                raw = base64.urlsafe_b64decode((strict.group(1) + "=" * (-len(strict.group(1)) % 4)).encode("ascii"))
+                payload = audit_publication.decode(raw.decode("utf-8"), MAX_DECODED_PAYLOAD_BYTES) if len(raw) <= MAX_DECODED_PAYLOAD_BYTES else None
+            except (binascii.Error, ValueError, UnicodeDecodeError, audit_publication.Refused):
+                payload = None
+            if isinstance(payload, dict) and str(payload.get("lane") or "").strip().lower() == lane:
+                header_shas = HEAD_SHA_LINE_RE.findall(body)
+                c_sha = payload.get("head_sha") or (header_shas[0] if len(header_shas) == 1 else None)
+                if c_sha == prev_head_sha:
+                    raw_base = payload.get("base_sha")
+                    return raw_base if isinstance(raw_base, str) and SHA_RE.fullmatch(raw_base) else None
+        if any(tr in body for tr in state_trs) and HEAD_SHA_LINE_RE.findall(body) == [prev_head_sha]:
+            return None
+    return None
+
+
 def build_delta_audit_context(
     comments: Iterable[Mapping[str, Any]], *, repo_path: Path, lane: str, current_head_sha: str,
+    current_base_sha: str | None = None,
     max_findings: int = DEFAULT_MAX_FINDINGS, max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES,
     timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, trusted_authors: Collection[str] | None = None,
 ) -> DeltaAuditContext:
     """Build complete delta re-audit context from PR comments and local git repo."""
     normalized_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
-    extracted = extract_prior_findings_from_comments(comments, lane=normalized_lane, current_head_sha=current_sha, max_findings=max_findings, trusted_authors=trusted_authors)
+    validated_base = _validate_sha(current_base_sha, "current_base_sha") if current_base_sha is not None else None
+    comment_list = list(comments)
+    extracted = extract_prior_findings_from_comments(comment_list, lane=normalized_lane, current_head_sha=current_sha, max_findings=max_findings, trusted_authors=trusted_authors)
     if extracted.prev_head_sha is None:
-        return DeltaAuditContext(lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=None)
+        return DeltaAuditContext(lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=None, current_base_sha=validated_base)
+    prior_base = _extract_prior_base_sha(comment_list, lane=normalized_lane, prev_head_sha=extracted.prev_head_sha, trusted_authors=trusted_authors)
     delta = compute_incremental_delta(repo_path, prev_sha=extracted.prev_head_sha, head_sha=current_sha, max_diff_bytes=max_diff_bytes, timeout_seconds=timeout_seconds)
     return DeltaAuditContext(
         lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=extracted.prev_head_sha,
         prior_findings=extracted.findings, findings_truncated=extracted.truncated,
         findings_available=extracted.findings_available, prior_verdict=extracted.prior_verdict, delta=delta,
+        prior_base_sha=prior_base, current_base_sha=validated_base,
     )
 
 
 def is_incremental_delta_usable(context: DeltaAuditContext) -> bool:
-    """Return True only when prior structured findings and the full incremental delta are intact."""
+    """Return True only when prior findings, comparison base, and incremental delta are all intact."""
     if context.prev_head_sha is None:
         return False
     if not context.findings_available or context.findings_truncated:
+        return False
+    if not context.prior_base_sha or not context.current_base_sha or context.prior_base_sha != context.current_base_sha:
         return False
     delta = context.delta
     if delta is None or delta.history_rewritten or delta.truncated or delta.changed_files_truncated:

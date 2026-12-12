@@ -274,20 +274,26 @@ class DeltaAuditTests(unittest.TestCase):
 
     def test_round1_exhaustive_and_delta_scoped_prompt_guidance(self) -> None:
         self.assertIn("enumerate ALL distinct P0/P1/P2 findings", delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)
-        self.assertIn(f"up to {audit_publication.MAX_FINDINGS}", delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)
-        self.assertIn("incremental delta hunk", delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE)
+        self.assertIn("no artificial count cap", delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)
+        self.assertNotIn(f"up to {audit_publication.MAX_FINDINGS}", delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)
+        self.assertIn("unchanged caller or consumer line", delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE)
         self.assertIn("audit the full PR diff", delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE)
+        self.assertNotIn(f"up to {audit_publication.MAX_FINDINGS}", delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE)
 
+        base_a, base_b = "1" * 40, "2" * 40
+        intact = delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=False, changed_files=("a.py",), diff_text="+x\n", diff_bytes=3)
         usable_ctx = delta_audit.DeltaAuditContext(
-            lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A,
-            delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=False, changed_files=("a.py",), diff_text="+x\n", diff_bytes=3),
+            lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact,
+            prior_base_sha=base_a, current_base_sha=base_a,
         )
         self.assertTrue(delta_audit.is_incremental_delta_usable(usable_ctx))
         self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, delta_audit.render_delta_audit_section(usable_ctx))
         for fallback_ctx in (
-            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=True)),
-            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=False, truncated=True)),
-            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, findings_available=False, prior_verdict="BLOCKED"),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_base_sha=base_a, current_base_sha=base_b),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=True), prior_base_sha=base_a, current_base_sha=base_a),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=False, truncated=True), prior_base_sha=base_a, current_base_sha=base_a),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, findings_available=False, prior_verdict="BLOCKED", prior_base_sha=base_a, current_base_sha=base_a),
         ):
             self.assertFalse(delta_audit.is_incremental_delta_usable(fallback_ctx))
             rendered = delta_audit.render_delta_audit_section(fallback_ctx)

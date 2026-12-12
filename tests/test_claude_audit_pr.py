@@ -933,11 +933,15 @@ class ClaudeAuditPrTests(unittest.TestCase):
                 self.assertEqual(env["PATH"].split(os.pathsep)[0], str((cfg_venv / "bin").resolve()))
                 self.assertEqual(env["VIRTUAL_ENV"], str(cfg_venv.resolve()))
                 self.assertNotIn("PYTHONHOME", env)
-            # Checkout-local .venv inside untrusted repo is rejected even if configured.
-            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(repo_dir / ".venv")}, clear=True):
-                blocked = cap._claude_env(include_active_venv=True, untrusted_roots=(repo_dir,))
-                self.assertEqual(blocked["PATH"], "/usr/bin:/bin")
-                self.assertNotIn("VIRTUAL_ENV", blocked)
+            # Checkout-local .venv and host venv with bin/ symlinked into untrusted repo are rejected.
+            symlink_venv = root / "symlink-bin-venv"
+            symlink_venv.mkdir()
+            (symlink_venv / "bin").symlink_to(repo_dir / ".venv" / "bin")
+            for bad_venv in (repo_dir / ".venv", symlink_venv):
+                with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(bad_venv)}, clear=True):
+                    blocked = cap._claude_env(include_active_venv=True, untrusted_roots=(repo_dir,))
+                    self.assertEqual(blocked["PATH"], "/usr/bin:/bin")
+                    self.assertNotIn("VIRTUAL_ENV", blocked)
             with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CLAUDE_AUDIT_VENV_PATH": "", "CODEX_AUDIT_VENV_PATH": str(cfg_venv)}, clear=True):
                 self.assertEqual(cap._claude_env(include_active_venv=True)["PATH"], "/usr/bin:/bin")
             with (

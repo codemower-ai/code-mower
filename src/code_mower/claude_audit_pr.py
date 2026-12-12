@@ -1248,12 +1248,15 @@ def _decision_registry_context(
 
 
 def _delta_audit_payload(
-    repo: str, pr_number: int, *, local_repo: Path, head_sha: str, token: str, trusted_authors: Tuple[str, ...] = ()
+    repo: str, pr_number: int, *, local_repo: Path, head_sha: str, token: str,
+    trusted_authors: Tuple[str, ...] = (), base_sha: str | None = None,
 ) -> Tuple[str, bool]:
     try:
         comments = fetch_issue_comments(repo, pr_number, token=token, page_cap=code_mower_decisions.DEFAULT_DECISION_COMMENT_PAGE_CAP)
+        valid_base = base_sha if isinstance(base_sha, str) and code_mower_delta_audit.SHA_RE.fullmatch(base_sha) else None
         ctx = code_mower_delta_audit.build_delta_audit_context(
-            comments, repo_path=local_repo, lane="claude", current_head_sha=head_sha, trusted_authors=trusted_authors
+            comments, repo_path=local_repo, lane="claude", current_head_sha=head_sha,
+            current_base_sha=valid_base, trusted_authors=trusted_authors,
         )
         return (
             code_mower_delta_audit.render_delta_audit_section(ctx, include_guidance=False),
@@ -1821,7 +1824,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         delta_context, delta_usable = (
             _delta_audit_payload(
                 repo, pr_number, local_repo=local_repo, head_sha=head_sha_start,
-                token=config.github_token, trusted_authors=reviewer_accounts,
+                token=config.github_token, trusted_authors=reviewer_accounts, base_sha=config.base_ref,
             )
             if config.include_delta_context else ("", False)
         )

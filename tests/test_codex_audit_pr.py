@@ -1528,11 +1528,15 @@ class CodexAuditPrTests(unittest.TestCase):
                 self.assertNotIn("PYTHONHOME", env)
                 disabled = cap._build_subprocess_env(None, disable_venv=True, include_active_venv=True)
                 self.assertEqual(disabled["PATH"], "/usr/bin:/bin")
-            # Checkout-local .venv inside untrusted repo is never discovered or injected onto PATH.
-            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(repo_dir / ".venv")}, clear=True):
-                blocked = cap._build_subprocess_env(None, untrusted_roots=(repo_dir,))
-                self.assertEqual(blocked["PATH"], "/usr/bin:/bin")
-                self.assertIsNone(cap._discover_venv(repo_dir))
+            # Checkout-local .venv and host venv with bin/ symlinked into untrusted repo are rejected.
+            symlink_venv = root / "symlink-bin-venv"
+            symlink_venv.mkdir()
+            (symlink_venv / "bin").symlink_to(repo_dir / ".venv" / "bin")
+            for bad_venv in (repo_dir / ".venv", symlink_venv):
+                with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(bad_venv)}, clear=True):
+                    blocked = cap._build_subprocess_env(None, untrusted_roots=(repo_dir,))
+                    self.assertEqual(blocked["PATH"], "/usr/bin:/bin")
+                    self.assertIsNone(cap._discover_venv(repo_dir))
             with (
                 mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True),
                 mock.patch.object(sys, "executable", str(active_venv / "bin" / "python3")),

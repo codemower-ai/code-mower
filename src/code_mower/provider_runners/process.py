@@ -44,6 +44,11 @@ def _path_within_any(candidate: Path, untrusted_roots: Iterable[Path]) -> bool:
     return False
 
 
+def _venv_within_untrusted(candidate: Path, untrusted_roots: Iterable[Path]) -> bool:
+    """Return True if ``candidate`` or its ``bin`` directory (lexical or resolved) lies inside ``untrusted_roots``."""
+    return _path_within_any(candidate, untrusted_roots) or _path_within_any(candidate / "bin", untrusted_roots)
+
+
 def _host_audit_runner_venv_path(env: Mapping[str, str] | None) -> Path | None:
     home_dir = (env.get("HOME", "") if env is not None else "").strip()
     if not home_dir:
@@ -67,7 +72,7 @@ def resolve_reviewer_venv_path(
     """Resolve a trusted host-side Python venv outside ``untrusted_roots``."""
     roots = tuple(untrusted_roots)
     if explicit_venv is not None:
-        return None if _path_within_any(explicit_venv, roots) else explicit_venv
+        return None if _venv_within_untrusted(explicit_venv, roots) else explicit_venv
     if disable_venv:
         return None
     if env is not None:
@@ -78,10 +83,10 @@ def resolve_reviewer_venv_path(
             if not raw_value:
                 return None
             candidate = Path(raw_value).expanduser()
-            return None if _path_within_any(candidate, roots) else candidate
+            return None if _venv_within_untrusted(candidate, roots) else candidate
     if include_active_venv:
         for candidate in (active_python_venv_path(), _host_audit_runner_venv_path(env)):
-            if candidate is not None and not _path_within_any(candidate, roots):
+            if candidate is not None and not _venv_within_untrusted(candidate, roots):
                 return candidate
     return None
 
@@ -94,9 +99,12 @@ def prepend_venv_to_env(
     warn_missing: bool = False,
 ) -> dict[str, str]:
     """Prepend ``<venv>/bin`` to ``env['PATH']`` and export ``VIRTUAL_ENV`` when valid."""
-    if venv_path is None or str(venv_path) in ("", ".") or _path_within_any(venv_path, untrusted_roots):
+    if venv_path is None or str(venv_path) in ("", ".") or _venv_within_untrusted(venv_path, untrusted_roots):
         return env
     abs_venv = venv_path.resolve()
+    bin_dir = abs_venv / "bin"
+    if _path_within_any(bin_dir, untrusted_roots):
+        return env
     if not venv_has_python(abs_venv):
         if warn_missing:
             warnings.warn(
@@ -105,7 +113,7 @@ def prepend_venv_to_env(
                 stacklevel=2,
             )
         return env
-    venv_bin = str(abs_venv / "bin")
+    venv_bin = str(bin_dir)
     env["VIRTUAL_ENV"] = str(abs_venv)
     existing_path = env.get("PATH", "")
     if not existing_path:
