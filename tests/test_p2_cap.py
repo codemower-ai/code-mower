@@ -19,9 +19,10 @@ def _fid(lane: str, n: int) -> str:
 def _rec(
     sha: str, lane: str, p0: int, p1: int, p2: int, ci: bool, fids: tuple[str, ...], ts: str,
     *, files: tuple[tuple[str, str], ...] | None = None, changed: tuple[str, ...] = ("src/app.py",),
+    renamed: tuple[tuple[str, str], ...] = (),
 ) -> p2_cap.AuditRoundRecord:
     ff = tuple((f, "src/app.py") for f in fids) if files is None else files
-    return p2_cap.AuditRoundRecord(sha, lane, p0, p1, p2, ci, fids, ts, ff, changed)
+    return p2_cap.AuditRoundRecord(sha, lane, p0, p1, p2, ci, fids, ts, ff, changed, renamed)
 
 
 def _progress_rounds(count: int, *, lane: str = "codex", start_hour: int = 10) -> list[p2_cap.AuditRoundRecord]:
@@ -108,15 +109,16 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ev = p2_cap.evaluate_p2_cap(list(reversed(recs)), current_head_sha=last, p2_round_limit=6)
         self.assertEqual((ev.eligible, ev.counted_rounds, ev.resolved_progress_count, ev.remaining_finding_ids), (False, 2, 1, (c2,)))
 
-        # Rewording finding on touched OR untouched file (1 -> 1) earns 0 credit; missing file attribution fails closed.
-        reword = [
-            _rec("1111111" + "1" * 33, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)),
-            _rec("2222222" + "1" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z", files=((c2, "src/a.py"),), changed=("src/a.py",)),
-            _rec("3333333" + "1" * 33, "codex", 0, 0, 1, True, (_fid("codex", 3),), "2026-04-01T10:03:00Z", files=((_fid("codex", 3), "src/b.py"),), changed=("README.md",)),
-        ]
-        inc = _rec("4444444" + "1" * 33, "codex", 0, 0, 1, True, (c1,), "2026-04-01T17:00:00Z", files=())
+        # Rewording (1->1), renaming a.py->b.py (1->1), mismatched tallies, and positional IDs earn 0 credit.
+        reword = [_rec("1111111" + "1" * 33, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)), _rec("2222222" + "1" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z", files=((c2, "src/a.py"),), changed=("src/a.py",)), _rec("3333333" + "1" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:03:00Z", files=((c2, "src/b.py"),), changed=("src/a.py", "src/b.py"), renamed=(("src/a.py", "src/b.py"),))]
+        # Fixing a.py (1->0) still earns credit even if unrelated untouched c.py gets a new P2.
+        with_unrelated = [_rec("1111111" + "2" * 33, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)), _rec("2222222" + "2" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z", files=((c2, "src/c.py"),), changed=("src/a.py",))]
+        extra_id = _rec("4444444" + "1" * 33, "codex", 0, 0, 1, True, (c1, c2), "2026-04-01T17:00:00Z")
         pos = _rec("1111111" + "c" * 33, "codex", 0, 0, 1, True, ("F1",), "2026-04-01T17:01:00Z")
-        self.assertEqual((p2_cap.evaluate_p2_cap(reword, current_head_sha=reword[-1].head_sha, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap([*_progress_rounds(6), inc], current_head_sha=inc.head_sha, p2_round_limit=6).reason, p2_cap.evaluate_p2_cap([pos], current_head_sha=pos.head_sha, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap([*_progress_rounds(6), pos], current_head_sha=pos.head_sha, p2_round_limit=6).reason), (1, "incomplete_finding_ids", 0, "incomplete_finding_ids"))
+        self.assertEqual((p2_cap.evaluate_p2_cap(reword, current_head_sha=reword[-1].head_sha, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(with_unrelated, current_head_sha=with_unrelated[-1].head_sha, p2_round_limit=2).eligible, p2_cap.evaluate_p2_cap([*_progress_rounds(6), extra_id], current_head_sha=extra_id.head_sha, p2_round_limit=6).reason, p2_cap.evaluate_p2_cap([*_progress_rounds(6), pos], current_head_sha=pos.head_sha, p2_round_limit=6).reason), (1, True, "incomplete_finding_ids", "incomplete_finding_ids"))
+        # Case-sensitive lanes: Review and review stay distinct (no P1 collision).
+        cs_sha = "5555555" + "e" * 33
+        self.assertEqual(p2_cap.evaluate_p2_cap([_rec(cs_sha, "Review", 0, 1, 1, True, (c1,), "2026-04-01T10:01:00Z"), _rec(cs_sha, "review", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z")], current_head_sha=cs_sha, p2_round_limit=1, required_lanes=("Review", "review")).reason, "p0_or_p1_present")
         # Oscillation 1->0->1->0 on src/a.py earns credit ONCE (min_counts stays 0).
         osc = [_rec(f"{i:07x}" + "d" * 33, "codex", 0, 0, 2 if i % 2 else 1, True, (c1, c2) if i % 2 else (c2,), f"2026-04-01T10:{i:02d}:00Z", files=((c1, "src/a.py"), (c2, "src/b.py")) if i % 2 else ((c2, "src/b.py"),), changed=("src/a.py",)) for i in range(1, 7)]
         self.assertEqual((p2_cap.evaluate_p2_cap(osc, current_head_sha=osc[-1].head_sha, p2_round_limit=6).counted_rounds, p2_cap.evaluate_p2_cap(osc, current_head_sha=osc[-1].head_sha, p2_round_limit=6).resolved_progress_count), (2, 1))
@@ -137,6 +139,8 @@ class P2CapEvaluatorTests(unittest.TestCase):
     def test_record_marker_and_markdown_validation_and_escaping(self) -> None:
         with self.assertRaises(ValueError):
             p2_cap.AuditRoundRecord("a" * 40, "codex", -1, 0, 0, True)
+        with self.assertRaises(ValueError):
+            p2_cap.AuditRoundRecord("abcdef1", "codex", 0, 0, 0, True)
         with self.assertRaises(ValueError) as bad_lane_ctx:
             p2_cap.AuditRoundRecord("a" * 40, "BAD|SECRET_LANE", 0, 0, 0, True)
         self.assertNotIn("SECRET_LANE", str(bad_lane_ctx.exception))

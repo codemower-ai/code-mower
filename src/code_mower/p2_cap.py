@@ -14,8 +14,7 @@ from .config import DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_ROUND_LIMIT
 P2_CAP_GRADUATION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_GRADUATED:"
 P2_FOLLOWUP_LABEL = "code-mower:p2-followup"
 _FULL_SHA_RE = re.compile(r"^[A-Fa-f0-9]{40}$")
-_SAFE_SHA_RE = re.compile(r"^[A-Fa-f0-9]{7,64}$")
-_SAFE_LANE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SAFE_LANE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _STABLE_FINDING_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,19}:[0-9a-f]{6,24}$")
 _SAFE_ISSUE_REF_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*$")
 _SAFE_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -28,23 +27,22 @@ def _check_int(value: object, name: str, *, min_value: int) -> int:
     return value
 
 
-def _check_sha(head_sha: object, *, full: bool = False, name: str = "head_sha") -> str:
+def _check_sha(head_sha: object, *, name: str = "head_sha") -> str:
     sha = head_sha.strip().lower() if isinstance(head_sha, str) else ""
-    if not (_FULL_SHA_RE if full else _SAFE_SHA_RE).fullmatch(sha):
-        raise ValueError(f"{name} must be a {'40-character' if full else '7-64 character'} hexadecimal SHA")
+    if not _FULL_SHA_RE.fullmatch(sha):
+        raise ValueError(f"{name} must be a 40-character hexadecimal SHA")
     return sha
 
 
 def _check_lane(lane: object, name: str = "lane") -> str:
-    text = lane.strip().lower() if isinstance(lane, str) else ""
+    text = lane.strip() if isinstance(lane, str) else ""
     if not _SAFE_LANE_RE.fullmatch(text):
-        raise ValueError(f"{name} must match [a-z0-9][a-z0-9_-]{{0,63}}")
+        raise ValueError(f"{name} must match [A-Za-z0-9][A-Za-z0-9_-]{{0,63}}")
     return text
 
 
 def _parse_timestamp(value: str) -> tuple[int, float]:
-    text = value.strip()
-    if not text:
+    if not (text := value.strip()):
         return (0, 0.0)
     try:
         parsed = datetime.fromisoformat(text)
@@ -53,12 +51,8 @@ def _parse_timestamp(value: str) -> tuple[int, float]:
     return (1, (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp())
 
 
-def _sanitize_single_line(value: str) -> str:
-    return " ".join(_CONTROL_CHARS_RE.sub(" ", str(value)).split())
-
-
 def _escape_md_cell(value: str) -> str:
-    return _sanitize_single_line(value).replace("|", r"\|").replace("`", "'")
+    return " ".join(_CONTROL_CHARS_RE.sub(" ", str(value)).split()).replace("|", r"\|").replace("`", "'")
 
 
 def _valid_finding_id(value: object, *, stable_only: bool = False) -> str | None:
@@ -86,10 +80,10 @@ class AuditRoundRecord:
     timestamp: str = ""
     finding_files: tuple[tuple[str, str], ...] = ()
     changed_files: tuple[str, ...] = ()
+    renamed_files: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.head_sha, str) or not self.head_sha.strip():
-            raise ValueError("head_sha must be a non-empty string")
+        _check_sha(self.head_sha)
         _check_lane(self.lane)
         for name, val in (("p0", self.p0), ("p1", self.p1), ("p2", self.p2)):
             _check_int(val, name, min_value=0)
@@ -100,8 +94,9 @@ class AuditRoundRecord:
         for field, seq in (("finding_ids", self.finding_ids), ("changed_files", self.changed_files)):
             if not isinstance(seq, tuple) or any(not isinstance(item, str) for item in seq):
                 raise ValueError(f"{field} must be a tuple of strings")
-        if not isinstance(self.finding_files, tuple) or any(not isinstance(p, tuple) or len(p) != 2 or not isinstance(p[0], str) or not isinstance(p[1], str) for p in self.finding_files):
-            raise ValueError("finding_files must be a tuple of (finding_id, file) string pairs")
+        for field, pairs in (("finding_files", self.finding_files), ("renamed_files", self.renamed_files)):
+            if not isinstance(pairs, tuple) or any(not isinstance(p, tuple) or len(p) != 2 or not isinstance(p[0], str) or not isinstance(p[1], str) for p in pairs):
+                raise ValueError(f"{field} must be a tuple of string pairs")
 
 
 @dataclass(frozen=True)
@@ -141,6 +136,7 @@ class _HeadSummary:
     finding_ids: tuple[str, ...]
     lane_file_counts: tuple[tuple[str, tuple[tuple[str, int], ...]], ...]
     changed_files: frozenset[str]
+    renamed_files: tuple[tuple[str, str], ...]
     has_complete_finding_ids: bool
     has_valid_timestamp: bool
     has_ambiguous_lane_order: bool
@@ -148,8 +144,7 @@ class _HeadSummary:
 
 
 def _lane_file_map(record: AuditRoundRecord) -> dict[str, str]:
-    files: dict[str, str] = {}
-    conflicting: set[str] = set()
+    files, conflicting = {}, set()
     for raw_fid, raw_path in record.finding_files:
         fid = _valid_finding_id(raw_fid, stable_only=True)
         path = sanitize_finding_file(raw_path) if raw_path.strip() else REDACTED_PATH
@@ -159,9 +154,7 @@ def _lane_file_map(record: AuditRoundRecord) -> dict[str, str]:
             conflicting.add(fid)
         else:
             files[fid] = path
-    for fid in conflicting:
-        files.pop(fid, None)
-    return files
+    return {fid: path for fid, path in files.items() if fid not in conflicting}
 
 
 def _file_counts(stable_ids: frozenset[str], file_map: dict[str, str]) -> tuple[tuple[str, int], ...]:
@@ -177,7 +170,7 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
     head_first_seen: dict[str, tuple[tuple[int, float], int]] = {}
     lane_stats: dict[tuple[str, str], list[int]] = {}
     for index, record in enumerate(records):
-        sha, lane = record.head_sha.strip().lower(), record.lane.strip().lower()
+        sha, lane = record.head_sha.strip().lower(), record.lane.strip()
         if required_lanes_norm is not None and lane not in required_lanes_norm:
             continue
         order_key = (_parse_timestamp(record.timestamp), index)
@@ -188,25 +181,17 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
         if prev is None or (order_key[0][0] == prev[0][0] and order_key < prev) or order_key[0][0] > prev[0][0]:
             head_first_seen[sha] = order_key
         lane_map = per_head_lane.setdefault(sha, {})
-        existing = lane_map.get(lane)
-        if existing is None or order_key >= (existing[0], existing[1]):
+        if (existing := lane_map.get(lane)) is None or order_key >= (existing[0], existing[1]):
             lane_map[lane] = (order_key[0], index, record)
     summaries: list[_HeadSummary] = []
     for sha, lm in per_head_lane.items():
         lane_stable = {lane: frozenset(_normalize_finding_ids(e[2].finding_ids, stable_only=True)) for lane, e in lm.items()}
         lane_files = {lane: _lane_file_map(e[2]) for lane, e in lm.items()}
-        changed = frozenset(p for e in lm.values() for raw in e[2].changed_files if raw.strip() and (p := sanitize_finding_file(raw)) != REDACTED_PATH)
-        complete = all(len(lane_stable[lane]) >= e[2].p2 and lane_stable[lane].issubset(lane_files[lane]) for lane, e in lm.items())
+        renames = tuple(sorted({(op, np) for e in lm.values() for ro, rn in e[2].renamed_files if ro.strip() and rn.strip() and (op := sanitize_finding_file(ro)) != REDACTED_PATH and (np := sanitize_finding_file(rn)) != REDACTED_PATH}))
+        changed = frozenset(p for e in lm.values() for raw in e[2].changed_files if raw.strip() and (p := sanitize_finding_file(raw)) != REDACTED_PATH) | {p for pair in renames for p in pair}
+        complete = all(len(e[2].finding_ids) == e[2].p2 == len(e[2].finding_files) == len(lane_stable[lane]) == len(lane_files[lane]) and set(lane_files[lane]) == lane_stable[lane] for lane, e in lm.items())
         ambiguous = any(lane_stats[(sha, lane)][0] > 1 and lane_stats[(sha, lane)][1] > 0 for lane in lm)
-        summaries.append(
-            _HeadSummary(
-                sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()),
-                sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()),
-                _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids),
-                tuple((lane, _file_counts(lane_stable[lane], lane_files[lane])) for lane in sorted(lane_stable)),
-                changed, complete, all(e[0][0] == 1 for e in lm.values()), ambiguous, head_first_seen[sha],
-            )
-        )
+        summaries.append(_HeadSummary(sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()), sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()), _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids), tuple((lane, _file_counts(lane_stable[lane], lane_files[lane])) for lane in sorted(lane_stable)), changed, renames, complete, all(e[0][0] == 1 for e in lm.values()), ambiguous, head_first_seen[sha]))
     summaries.sort(key=lambda item: item.sort_key)
     return summaries
 
@@ -218,7 +203,7 @@ def evaluate_p2_cap(
     required_lanes: Iterable[str] | None = None, current_ci_passed: bool | None = None,
 ) -> P2CapEvaluation:
     """Count anti-gaming P2-only rounds and evaluate graduation eligibility."""
-    target_sha = _check_sha(current_head_sha, full=True, name="current_head_sha")
+    target_sha = _check_sha(current_head_sha, name="current_head_sha")
     if p2_round_limit is not None:
         _check_int(p2_round_limit, "p2_round_limit", min_value=1)
     if not isinstance(require_owner, bool):
@@ -257,12 +242,22 @@ def evaluate_p2_cap(
             min_counts.update({(lane, path): cnt for lane, fc in curr_by_lane.items() for path, cnt in fc.items()})
             continue
         round_reduction = 0
+        touched = summary.changed_files
         for lane, curr_fc in curr_by_lane.items():
-            for path, prev_cnt in prev_counts.get(lane, {}).items():
-                curr_cnt = curr_fc.get(path, 0)
-                if path in summary.changed_files and curr_cnt < prev_cnt and curr_cnt < (best := min_counts.get((lane, path), prev_cnt)):
-                    round_reduction += best - curr_cnt
-                    min_counts[(lane, path)] = curr_cnt
+            for old_p, new_p in summary.renamed_files:
+                if (lane, old_p) in min_counts:
+                    old_min = min_counts[(lane, old_p)]
+                    min_counts[(lane, new_p)] = min(min_counts.get((lane, new_p), old_min), old_min)
+            if lane in prev_counts and touched:
+                prev_fc = prev_counts[lane]
+                prev_sum = sum(prev_fc.get(p, 0) for p in touched)
+                curr_sum = sum(curr_fc.get(p, 0) for p in touched)
+                best_sum = sum(min_counts.get((lane, p), prev_fc.get(p, 0)) for p in touched)
+                if curr_sum < prev_sum and curr_sum < best_sum:
+                    round_reduction += min(prev_sum, best_sum) - curr_sum
+                for p in touched:
+                    if (lane, p) in min_counts or p in prev_fc or p in curr_fc:
+                        min_counts[(lane, p)] = min(min_counts.get((lane, p), curr_fc.get(p, 0)), curr_fc.get(p, 0))
             for path, cnt in curr_fc.items():
                 min_counts.setdefault((lane, path), cnt)
             prev_counts[lane] = dict(curr_fc)
@@ -338,16 +333,13 @@ def format_p2_followup_markdown(
     if findings:
         lines.extend(["| Finding ID | Lane | Location | Summary |", "| --- | --- | --- | --- |"])
         for item in findings:
-            fid = _valid_finding_id(item.finding_id) or REDACTED_VALUE
-            lane = _check_lane(item.lane, "finding.lane") if item.lane else "-"
+            fid, lane = _valid_finding_id(item.finding_id) or REDACTED_VALUE, _check_lane(item.lane, "finding.lane") if item.lane else "-"
             loc = sanitize_finding_file(item.file) if item.file.strip() else "-"
             if loc not in {"-", REDACTED_PATH} and isinstance(item.line, int) and not isinstance(item.line, bool) and item.line > 0:
                 loc = f"{loc}:{item.line}"
-            summary = sanitize_finding_title(item.summary) if item.summary.strip() else "-"
-            lines.append(f"| `{fid}` | {lane} | `{_escape_md_cell(loc)}` | {_escape_md_cell(summary)} |")
+            lines.append(f"| `{fid}` | {lane} | `{_escape_md_cell(loc)}` | {_escape_md_cell(sanitize_finding_title(item.summary) if item.summary.strip() else '-')} |")
     elif safe_ids := _normalize_finding_ids(evaluation.remaining_finding_ids):
-        lines.append("**Remaining P2 finding IDs:**")
-        lines.extend(f"- `{fid}`" for fid in safe_ids)
+        lines.extend(["**Remaining P2 finding IDs:**", *(f"- `{fid}`" for fid in safe_ids)])
     else:
         lines.append("_No remaining P2 finding IDs recorded._")
     return "\n".join(lines) + "\n"
