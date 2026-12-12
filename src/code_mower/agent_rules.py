@@ -93,7 +93,7 @@ _ALLOWED_THIN_WITH_KEYS = frozenset(
 )
 _ALLOWED_STANDALONE_TOP_KEYS = frozenset({"name", "on", True, "permissions", "env", "jobs"})
 _ALLOWED_THIN_TOP_KEYS = frozenset({"name", "on", True, "permissions", "jobs"})
-_STD_THIN_CONCURRENCY_GROUP = "code-mower-thin-gate-${{ needs.resolve.outputs.pr_number && format('pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live') || format('run-{0}', github.run_id) }}"
+_STD_THIN_CONCURRENCY_GROUP = "code-mower-thin-gate-${{ (github.event_name == 'pull_request_target' && github.event.action == 'synchronize' && needs.resolve.outputs.pr_number && format('sync-pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live')) || (needs.resolve.outputs.pr_number && format('pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live')) || format('run-{0}', github.run_id) }}"
 _ALLOWED_STANDALONE_JOB_KEYS = frozenset(
     {"name", "if", "runs-on", "timeout-minutes", "permissions", "concurrency", "env", "steps"}
 )
