@@ -4187,17 +4187,24 @@ def _validate_standalone_pin_shell_lines(norm_pin: str, rel_path: str) -> None:
         if not parsed_key or not PIN_ENV_KEY_RE.fullmatch(parsed_key):
             raise UpgradeError(err)
         code_part = _split_yaml_comment(raw_val)[0].strip()
-        if not code_part:
-            continue
-        if code_part.endswith("\\") or (not (code_part.startswith("'") and code_part.endswith("'")) and ("$(" in code_part or "`" in code_part)):
-            raise UpgradeError(err)
-        try:
-            lx = shlex.shlex(code_part, posix=True, punctuation_chars=";|&<>()")
-            lx.whitespace_split, lx.commenters = True, ""
-            toks = list(lx)
-        except ValueError as exc:
-            raise UpgradeError(err) from exc
-        if len(toks) > 1 or (toks and toks[0] in {";", "|", "&", "<", ">", "<<", ">>", "&&", "||", "(", ")"}):
+        in_s = in_d = esc = False
+        for ch in code_part:
+            if in_s:
+                in_s = ch != "'"
+            elif esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif in_d:
+                if ch == '"':
+                    in_d = False
+                elif ch in "`$":
+                    raise UpgradeError(err)
+            elif ch in ("'", '"'):
+                in_s, in_d = (ch == "'"), (ch == '"')
+            elif ch in ";|&<>()`$" or ch.isspace():
+                raise UpgradeError(err)
+        if in_s or in_d or esc:
             raise UpgradeError(err)
 
 
@@ -4207,24 +4214,24 @@ def _update_standalone_pin_ref_in_place(pin_text: str, pin_ref: str) -> str:
     parts = norm.split("\n")
     lines = [] if not norm else ([f"{p}\n" for p in parts[:-1]] + ([] if norm.endswith("\n") else [parts[-1]]))
     out = []
-    ref_keys = [c.partition("=")[0] for ln in lines if (c := _split_yaml_comment(ln[:-1] if ln.endswith("\n") else ln)[0].strip()) and "=" in c and _parse_pin_assignment_key(c.partition("=")[0]) == STANDALONE_REF_KEY]
-    has_export_assign = any(EXPORT_KEY_PREFIX_RE.fullmatch(k.strip()) for k in ref_keys)
+    ref_indices = [idx for idx, ln in enumerate(lines) if (c := _split_yaml_comment(ln[:-1] if ln.endswith("\n") else ln)[0].strip()) and "=" in c and _parse_pin_assignment_key(c.partition("=")[0]) == STANDALONE_REF_KEY]
+    last_ref_idx = ref_indices[-1] if ref_indices else -1
+    has_export_assign = any(EXPORT_KEY_PREFIX_RE.fullmatch(lines[idx].partition("=")[0].strip()) for idx in ref_indices)
     has_standalone_export = any((s := _split_yaml_comment(ln[:-1] if ln.endswith("\n") else ln)[0].strip()).startswith(("export ", "export\t")) and "=" not in s and STANDALONE_REF_KEY in s.split()[1:] for ln in lines)
-    need_export_line, emitted_ref = has_export_assign and not has_standalone_export, False
-    for ln in lines:
+    need_export_line = has_export_assign and not has_standalone_export
+    for idx, ln in enumerate(lines):
         eol = "\n" if ln.endswith("\n") else ""
         line_body = ln[:-1] if eol else ln
         code_ln = _split_yaml_comment(line_body)[0].strip()
         key, sep, raw_val = line_body.partition("=")
         if not code_ln or "=" not in code_ln or not sep or _parse_pin_assignment_key(key) != STANDALONE_REF_KEY:
             out.append(ln)
-        elif not emitted_ref:
-            emitted_ref = True
+        elif idx == last_ref_idx:
             _, comment = _split_yaml_comment(raw_val)
             out.append(f'{STANDALONE_REF_KEY}="{pin_ref}"{f" {comment.lstrip()}" if comment else ""}{eol or ("\n" if need_export_line else "")}')
             if need_export_line:
                 out.append(f"export {STANDALONE_REF_KEY}\n")
-    if not emitted_ref:
+    if not ref_indices:
         out.append(f'{"\n" if out and not out[-1].endswith("\n") else ""}{STANDALONE_REF_KEY}="{pin_ref}"\n')
     return "".join(out)
 
@@ -4262,18 +4269,11 @@ def _matches_known_agent_rules_baseline(
     norm = existing_rules.replace("\r\n", "\n")
     if norm == cm_agent_rules.render_agent_rules_markdown(max_pr_lines=max_pr_lines, builders=builders, policy_profile=policy_profile):
         return True
-    tokens = cm_agent_rules._validate_builders(builders)
-    blocking = "/".join(cm_agent_rules.POLICY_PROFILES[policy_profile].blocking_severities)
-    builders_line = (
-        f"- **Configured builders:** {', '.join(f'`{b}`' for b in tokens)} (each agent must substitute `<vendor>` with its own active vendor identity)."
-        if tokens
-        else "- **Builder vendor:** always substitute `<vendor>` with your own active agent vendor (e.g. `claude`, `codex`, `cursor`, `devin`)."
-    )
+    tokens, blocking = cm_agent_rules._validate_builders(builders), "/".join(cm_agent_rules.POLICY_PROFILES[policy_profile].blocking_severities)
+    builders_line = f"- **Configured builders:** {', '.join(f'`{b}`' for b in tokens)} (each agent must substitute `<vendor>` with its own active vendor identity)." if tokens else "- **Builder vendor:** always substitute `<vendor>` with your own active agent vendor (e.g. `claude`, `codex`, `cursor`, `devin`)."
     fmt_ctx = {"pointer": cm_agent_rules.AGENT_RULES_POINTER, "profile_name": policy_profile, "blocking": blocking, "limit": max_pr_lines, "builders_line": builders_line}
-    norm_sha = hashlib.sha256(norm.encode("utf-8")).hexdigest()
-    extra = (baselines or {}).get("agent_rules")
-    candidates: list[Any] = [*AGENT_RULES_HISTORICAL_TEMPLATES, *(extra if isinstance(extra, Sequence) and not isinstance(extra, (str, bytes)) else ())]
-    for item in candidates:
+    norm_sha, extra = hashlib.sha256(norm.encode("utf-8")).hexdigest(), (baselines or {}).get("agent_rules")
+    for item in (*AGENT_RULES_HISTORICAL_TEMPLATES, *(extra if isinstance(extra, Sequence) and not isinstance(extra, (str, bytes)) else ())):
         if isinstance(item, str):
             if item == norm_sha:
                 return True
