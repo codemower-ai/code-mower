@@ -450,9 +450,16 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
         return None
     items = payload.get("workflows") if isinstance(payload, Mapping) else payload
     by_path = {_text(w.get("path")): str(w.get("state") or "active").lower() for w in items if isinstance(w, Mapping)} if isinstance(items, list) else {}
-    found_disabled = False
+    maybe_truncated, found_disabled = isinstance(items, list) and len(items) >= 50, False
     for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
-        if rel not in by_path:
+        state = by_path.get(rel)
+        if state is None and maybe_truncated:
+            try:
+                meta = gh_json_runner(["api", f"repos/{repo}/actions/workflows/{Path(rel).name}"])
+                state = str(meta.get("state") or "active").lower() if isinstance(meta, Mapping) and _text(meta.get("path")) == rel else None
+            except LaneStatusUnavailable:
+                state = None
+        if state is None:
             continue
         try:
             blob = gh_json_runner(["api", f"repos/{repo}/contents/{rel}"])
@@ -461,7 +468,7 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
         except (LaneStatusUnavailable, ValueError, UnicodeDecodeError):
             continue
         if text and is_dispatchable_gate_workflow(text, allow_standard=allow_std):
-            if by_path[rel] == "active":
+            if state == "active":
                 return Path(rel).name
             found_disabled = True
     return "" if found_disabled else None

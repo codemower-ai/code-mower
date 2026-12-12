@@ -935,11 +935,9 @@ def is_dispatchable_gate_workflow(workflow_text: str, *, allow_standard: bool = 
     inputs = wd.get("inputs") if isinstance(wd, Mapping) else None
     if not isinstance(inputs, Mapping) or "pr_number" not in inputs or "head_sha" not in inputs:
         return False
-    try:
-        if detect_thin_gate_caller(workflow_text) is not None:
-            return True
-    except ValueError:
-        return False
+    jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
+    if isinstance(jobs, Mapping) and any(isinstance(j, Mapping) and isinstance(j.get("uses"), str) and j["uses"].strip().startswith(f"{REUSABLE_GATE_WORKFLOW}@") for j in jobs.values()):
+        return True
     return allow_standard and ("code-mower/gate" in workflow_text or "CODE_MOWER_GATE_LANES_JSON" in workflow_text)
 
 
