@@ -4,8 +4,7 @@ Copy this playbook into Devin for any repository governed by Code Mower.
 
 ## 1. Repository Rules First
 
-- Read `.code-mower/AGENT_RULES.md` (and `AGENTS.md` / `CONTRIBUTING.md` if present)
-  before editing files.
+- Read `.code-mower/AGENT_RULES.md` (and `AGENTS.md` / `CONTRIBUTING.md` if present) before editing files.
 - Configure Devin's builder identity independently (do not chain with `&&` after `self-update`, which editable installs reject):
   ```bash
   code-mower agent setup --builder devin
@@ -15,9 +14,7 @@ Copy this playbook into Devin for any repository governed by Code Mower.
 ## 2. Commit Provenance & PR Labeling
 
 - Stamp `CODE_MOWER_BUILDER:devin` in every commit's **final trailer paragraph**.
-- If Devin adds `Co-Authored-By:`, place `CODE_MOWER_BUILDER:devin` **directly
-  above** `Co-Authored-By:` with **no blank line** between them (and one blank
-  line separating the commit body from the trailer block):
+- If Devin adds `Co-Authored-By:`, place `CODE_MOWER_BUILDER:devin` **directly above** `Co-Authored-By:` with **no blank line** between them (and one blank line separating the commit body from the trailer block):
   ```text
   feat(scope): concise summary of change
 
@@ -32,11 +29,12 @@ Copy this playbook into Devin for any repository governed by Code Mower.
 - Keep every PR at `<= 600` changed lines (`<= 15` files); split larger work into sequential stacked PRs.
 - Run focused local tests and linters, commit your changes, then fetch target-branch/merge-base history (unshallowing if shallow) and run advisory preflight after committing and before every push (for manual local preflight against a non-default target branch, pass `--base origin/<target-ref>`; set `PREFLIGHT_LANE=claude` or `codex` in single-reviewer workspaces):
   ```bash
-  if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then git fetch --no-tags --unshallow origin; fi
+  set -e
+  is_shallow="$(git rev-parse --is-shallow-repository)" && ([ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin)
   git fetch --no-tags origin "+refs/heads/<target-ref>:refs/remotes/origin/<target-ref>"
   code-mower preflight --builder devin --base origin/<target-ref> --lane "${PREFLIGHT_LANE:-auto}"
   ```
-- Fix every blocking finding (exit `1`), recommit (preserving `CODE_MOWER_BUILDER:devin`), and rerun preflight until it exits `0`; on exit `2` or any non-zero CLI/auth/execution error, **stop without pushing** and report the blocker to the maintainer.
+- Run those steps fail-fast (`set -e`): if unshallow or `git fetch` exits non-zero, **stop immediately without running preflight or pushing** and report the blocker to the maintainer. Fix every blocking finding (exit `1`), recommit (preserving `CODE_MOWER_BUILDER:devin`), and rerun preflight until it exits `0`; on exit `2` or any non-zero CLI/auth/execution error, **stop without pushing** and report the blocker to the maintainer.
 - Preflight is **advisory only**: it never replaces external Claude/Codex audits and never satisfies `code-mower/gate`.
 
 ## 4. Auto-Fix Loop on Blocked Audits
@@ -54,13 +52,14 @@ When `codex-audit-blocked` or `claude-audit-blocked` is applied to a `builder:de
    Do not trust `github-actions[bot]` login + timestamp or any manual substitute check: flatten every page's `jobs` array from `/actions/runs/<RUN_ID>/jobs` into `run["publication_jobs"]` (mirroring `audit_publication.load_run()`), then verify the **latest comment** for the triggering lane exclusively by calling `code_mower.audit_publication.attested()` directly from a **trusted, isolated host installation outside the PR checkout** (e.g., `python -I` from the host's pinned PyPI install, outside the PR repo dir — never import from an editable checkout inside the PR workspace, and pass GitHub API responses strictly as data). `attested()` verifies repository, default branch, `repository_dispatch` event, `run_attempt == 1`, completed `.github/workflows/local-audit-publication.yml` run, receipt job `receipt_name(metadata, comment_id)` binding `comment_id` to canonical `CODE_MOWER_AUDIT_PUBLICATION` metadata SHA-256 for exact `<PR_HEAD_SHA>`, and canonical rendered body matching `CODE_MOWER_AUDIT_RUN` `run_id`/`comment_id`/`body_sha256`. Confirm no newer trusted direct-comment verdict (`BLOCKED` or `PASS`) for the triggering lane on `<PR_HEAD_SHA>` supersedes the selected `attested()` publication (if a newer direct-comment verdict supersedes it, **stop and escalate to the maintainer** and never act on older findings). Verify its verdict is `"BLOCKED"`: if the latest attested verdict for `<PR_HEAD_SHA>` is already `"PASS"`, **skip editing** as superseded; if `"UNKNOWN"`, missing, or `attested()` fails, **stop and escalate to the maintainer**. After `attested()` succeeds, extract metadata with `code_mower.audit_publication.metadata(body)` from the `CODE_MOWER_AUDIT_PUBLICATION` payload and act **only** on complete, non-truncated findings (`findings` non-empty, `findings_truncated is False`, and if `findings_total` is present `findings_total == len(findings)`). If findings are omitted/metadata-only or truncated, **stop immediately and escalate to the maintainer** (no fallback to older or unattested comments). (`code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json` is an optional human-readable convenience CLI only, not an unattested source of truth for automated edits.)
 3. **Fix findings and verify locally:** Published structured findings carry only `(severity, file, line, finding_id, minimized title)` while full review prose stays on the audit runner host. Address every blocking `P0`, `P1`, and `P2` finding cleanly with targeted tests and linters; if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**.
 4. **Commit first:** Commit your fix with `CODE_MOWER_BUILDER:devin` directly above `Co-Authored-By:` (no blank line).
-5. **Fetch target branch/merge history and run preflight after committing and before pushing:**
+5. **Fetch target branch/merge history and run preflight after committing and before pushing (fail-fast):**
    ```bash
-   if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then git fetch --no-tags --unshallow origin; fi
+   set -e
+   is_shallow="$(git rev-parse --is-shallow-repository)" && ([ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin)
    git fetch --no-tags origin "+refs/heads/<default-branch>:refs/remotes/origin/<default-branch>"
    code-mower preflight --builder devin --base origin/<default-branch> --lane "${PREFLIGHT_LANE:-auto}"
    ```
-   Require `preflight` to exit `0` before pushing: on exit `1` (blocking findings), fix, recommit, and rerun; on exit `2` or any other non-zero CLI/auth/execution error, **stop without pushing** and report the blocker to the maintainer.
+   Execute fail-fast (`set -e`): if unshallow or `git fetch` exits non-zero, **stop immediately without running preflight or pushing** and escalate to the maintainer (never run preflight against a stale `origin/<default-branch>`). Require `preflight` to exit `0` before pushing: on exit `1` (blocking findings), fix, recommit, and rerun; on exit `2` or any other non-zero CLI/auth/execution error, **stop without pushing** and report the blocker to the maintainer.
 6. **Push:** Immediately before `git push`, re-confirm the **remote** PR state and **local** fix commit separately: (a) the PR is still open (`state == open`), still targets the default branch (`base.ref == default_branch`, catching retargeted PRs), is not a fork (`head.repo.full_name == base.repo.full_name`), the push remote matches the PR's `head.repo` + `head.ref`, the **remote** PR head still equals `<PR_HEAD_SHA>`, `builder:devin` and `<lane>-audit-blocked` are still present (removing `builder:devin` aborts any delayed or running fix round), `<lane>-audit-done` and `needs-<lane>-audit` are absent, `code-mower/gate` is not `SUCCESS` for `<PR_HEAD_SHA>`, the same verified `BLOCKED` verdict is still current, the lane is not `UNKNOWN`, and no newer trusted context/requeue comment supersedes the attested publication; and (b) **local** `HEAD` is the preflighted fix commit and a fast-forward descendant of `<PR_HEAD_SHA>` (if any check fails, **stop without pushing** and escalate if superseded). Otherwise push using compare-and-swap lease binding: `git push --force-with-lease=refs/heads/<PR_BRANCH>:<PR_HEAD_SHA> origin HEAD:refs/heads/<PR_BRANCH>` so Git atomically rejects the push if the remote branch moved or was reset. Fresh audits for the new head SHA require the repo's trusted rearm path (trusted dispatcher, maintainer request, or configured auto-rearm workflow — never self-applied by Devin) to clear stale `<lane>-audit-blocked` labels before re-applying `needs-claude-audit` and `needs-codex-audit` (so a subsequent block emits a fresh `pull_request.labeled` event).
 
 ## 5. Strict Authority Guardrails (Never Violate)

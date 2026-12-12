@@ -83,8 +83,8 @@ class CompanionBotsContractTests(unittest.TestCase):
             mock_fetch.assert_called_once()
             self.assertEqual((mock_fetch.call_args.kwargs["repo"], mock_fetch.call_args.kwargs["pr"], mock_fetch.call_args.kwargs["sha"]), ("owner/repo", "42", sample_sha))
 
-            self.assertEqual(fix_t["post_commit_env"], {"PREFLIGHT_LANE": "auto"})
-            unshallow_cmd = 'if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then git fetch --no-tags --unshallow origin; fi'
+            self.assertEqual((fix_t["post_commit_env"], fix_t["post_commit_execution"]), ({"PREFLIGHT_LANE": "auto"}, {"fail_fast": True, "on_fetch_or_unshallow_error": "stop_without_pushing_and_escalate"}))
+            unshallow_cmd = 'is_shallow="$(git rev-parse --is-shallow-repository)" && ([ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin)'
             fetch_base_cmd = 'git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"'
             preflight_cmd = f"code-mower preflight --builder {vendor} --base origin/${{DEFAULT_BRANCH}} --lane ${{PREFLIGHT_LANE}}"
             self.assertEqual(fix_t["post_commit_commands"], [unshallow_cmd, fetch_base_cmd, preflight_cmd])
@@ -133,7 +133,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "coordinated default-branch upgrade", "driver: local_cli", "docs/upgrade-existing-repo.md", "actionlint",
                 "code-mower-audit", "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED=true",
                 "CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN", "quiet-write token boundaries",
-                "*_LABEL_TOKEN", "effective credential for `<lane>-audit-blocked` additions is event-generating", "keeping label removals and `<lane>-audit-done` writes quiet",
+                "*_LABEL_TOKEN", "injects only the single secret selected in the workflow", "no runtime fallback from `*_LABEL_TOKEN` to `DISPATCH_TOKEN`", "populate the exact secret referenced in the generated labeler workflow", "keeping label removals and `<lane>-audit-done` writes quiet",
                 audit_publication.WORKFLOW, "publication.include_structured_findings: true",
                 "Actions: read", "direct-comment repos without verified publication", "context-bound Claude or Codex audits", "require manual handling", "docs/local-audit-runner.md",
             ):
@@ -142,7 +142,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
                 f'code-mower preflight --builder {vendor} --base origin/<target-ref> --lane "${{PREFLIGHT_LANE:-auto}}"',
                 f'code-mower preflight --builder {vendor} --base origin/<default-branch> --lane "${{PREFLIGHT_LANE:-auto}}"',
-                'if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then git fetch --no-tags --unshallow origin; fi',
+                'set -e', 'is_shallow="$(git rev-parse --is-shallow-repository)" && ([ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin)',
                 'git fetch --no-tags origin "+refs/heads/<target-ref>:refs/remotes/origin/<target-ref>"',
                 'git fetch --no-tags origin "+refs/heads/<default-branch>:refs/remotes/origin/<default-branch>"',
                 "gh api repos/owner/repo", "gh api --paginate repos/owner/repo/issues/<N>/comments",
@@ -178,6 +178,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "after `attested()` succeeds, extract metadata with `code_mower.audit_publication.metadata(body)` from the `code_mower_audit_publication` payload", "no fallback to older or unattested comments",
                 "optional human-readable convenience cli only", "(severity, file, line, finding_id, minimized title)",
                 "if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**",
+                "execute fail-fast (`set -e`): if unshallow or `git fetch` exits non-zero, **stop immediately without running preflight or pushing**",
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
                 "immediately before `git push`, re-confirm the **remote** pr state and **local** fix commit separately",
