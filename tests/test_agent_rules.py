@@ -357,8 +357,9 @@ class AgentRulesTests(unittest.TestCase):
                 f"  Path({str(posted)!r}).write_text(json.dumps(args)); sys.exit(0)\n"
                 f"if args[:2] == ['api', 'graphql']:\n"
                 f"  gql = os.environ.get('MOCK_GQL_OVERRIDE', '')\n"
-                f"  if gql == 'owner': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'labeled':{{'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}}]}},'rewrites':{{'nodes':[]}},'commits':{{'nodes':[{{'__typename':'PullRequestCommit','commit':{{'oid':{sha!r},'committedDate':'2026-01-01T00:01:00Z','pushedDate':None}}}}]}}}}}}}}}})); sys.exit(0)\n"
-                f"  if gql == 'stale': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'labeled':{{'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:01:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}}]}},'rewrites':{{'nodes':[{{'__typename':'HeadRefForcePushedEvent','createdAt':'2026-01-01T00:02:00Z','afterCommit':{{'oid':{sha!r}}}}}]}},'commits':{{'nodes':[]}}}}}}}}}})); sys.exit(0)\n"
+                f"  if gql == 'owner': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'PullRequestCommit','commit':{{'oid':{sha!r}}}}},{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}}]}}}}}}}}}})); sys.exit(0)\n"
+                f"  if gql == 'stale_commit': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}},{{'__typename':'PullRequestCommit','commit':{{'oid':{sha!r}}}}}]}}}}}}}}}})); sys.exit(0)\n"
+                f"  if gql == 'stale_restored': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:01:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}},{{'__typename':'HeadRefRestoredEvent','createdAt':'2026-01-01T00:02:00Z'}}]}}}}}}}}}})); sys.exit(0)\n"
                 f"  if gql == 'errors': print(json.dumps({{'errors':[{{'message':'boom'}}]}})); sys.exit(0)\n"
                 f"  sys.exit(1)\n"
                 f"ep = next((a for a in args if a.startswith('repos/')), '')\n"
@@ -425,7 +426,7 @@ class AgentRulesTests(unittest.TestCase):
                 self.assertEqual(ov.returncode, 0, ov.stderr)
                 self.assertIn(expect, posted.read_text(encoding="utf-8"), msg=mode)
             # 5b) GraphQL timelineItems preferred over truncated REST timeline (and GraphQL errors fall back to REST)
-            for gql_mode, rest_mode, expect in (("owner", "", "state=success"), ("stale", "owner", "state=failure"), ("errors", "owner", "state=success")):
+            for gql_mode, rest_mode, expect in (("owner", "", "state=success"), ("stale_commit", "owner", "state=failure"), ("stale_restored", "owner", "state=failure"), ("errors", "owner", "state=success")):
                 ov = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "gate:override", "MOCK_GQL_OVERRIDE": gql_mode, "MOCK_OVERRIDE": rest_mode}, text=True, capture_output=True, check=False)
                 self.assertEqual(ov.returncode, 0, ov.stderr)
                 self.assertIn(expect, posted.read_text(encoding="utf-8"), msg=f"{gql_mode}/{rest_mode}")

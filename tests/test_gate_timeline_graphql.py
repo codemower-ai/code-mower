@@ -1,4 +1,4 @@
-"""Focused tests for GraphQL timelineItems gate fetch + REST fallback (#1247)."""
+"""Focused tests for unified reverse-paginated GraphQL timelineItems gate fetch (#1247)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _extract_timeline_fetch_snippet(workflow_path: Path) -> str:
     step = next(s for s in parsed["jobs"]["gate"]["steps"] if s.get("name") == "Publish Code Mower gate status")
     run_text = step["run"]
     start = run_text.index('if ! python3 - "${events_file}"')
-    end = run_text.index('gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"', start)
+    end = run_text.index('if python3 - "${workflow_runs_file}"', start)
     return run_text[start:end]
 
 
@@ -45,9 +45,13 @@ class GateTimelineGraphQLTests(unittest.TestCase):
                 f"  mode = os.environ['GQL_MODE']\n"
                 f"  if mode == 'fail': sys.exit(1)\n"
                 f"  if mode == 'errors': print(json.dumps({{'errors':[{{'message':'denied'}}]}})); sys.exit(0)\n"
-                f"  if mode == 'ok':\n"
-                f"    print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'labeled':{{'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-12-12T10:05:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}},{{'__typename':'LabeledEvent','createdAt':'2026-12-12T10:02:00Z','actor':{{'__typename':'Bot','login':'github-actions'}},'label':{{'name':'claude-audit-done'}}}}]}},'rewrites':{{'nodes':[{{'__typename':'HeadRefForcePushedEvent','createdAt':'2026-12-12T10:03:00Z','afterCommit':{{'oid':{HEAD_SHA!r}}}}},{{'__typename':'HeadRefRestoredEvent','createdAt':'2026-12-12T10:01:00Z'}}]}},'commits':{{'nodes':[{{'__typename':'PullRequestCommit','commit':{{'oid':{HEAD_SHA!r},'committedDate':'2026-12-12T10:00:00Z','pushedDate':None}}}}]}}}}}}}}}}))\n"
-                f"    sys.exit(0)\n"
+                f"  before = next((a.split('=', 1)[1] for a in args if a.startswith('before=')), '')\n"
+                f"  if mode == 'paged':\n"
+                f"    if not before:\n"
+                f"      ti = {{'pageInfo':{{'hasPreviousPage':True,'startCursor':'cur1'}},'nodes':[{{'__typename':'UnlabeledEvent','createdAt':'2026-12-12T10:04:00Z','actor':{{'__typename':'Bot','login':'github-actions'}},'label':{{'name':'needs-codex-audit'}}}},{{'__typename':'LabeledEvent','createdAt':'2026-12-12T10:05:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}}]}}\n"
+                f"    else:\n"
+                f"      ti = {{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'PullRequestCommit','commit':{{'oid':{HEAD_SHA!r}}}}},{{'__typename':'HeadRefRestoredEvent','createdAt':'2026-12-12T10:01:00Z'}},{{'__typename':'LabeledEvent','createdAt':'2026-12-12T10:02:00Z','actor':{{'__typename':'Bot','login':'github-actions'}},'label':{{'name':'claude-audit-done'}}}}]}}\n"
+                f"    print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':ti}}}}}}}})); sys.exit(0)\n"
                 f"print(os.environ['REST_JSON'])\n",
                 encoding="utf-8",
             )
@@ -57,6 +61,8 @@ class GateTimelineGraphQLTests(unittest.TestCase):
                 "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
                 "GITHUB_REPOSITORY": "owner/repo",
                 "PR_NUMBER": "1239",
+                "HEAD_SHA": HEAD_SHA,
+                "CODE_MOWER_GATE_OVERRIDE_LABEL": "gate:override",
                 "events_file": str(events_file),
                 "GQL_MODE": gql_mode,
                 "REST_JSON": rest_json,
@@ -69,19 +75,19 @@ class GateTimelineGraphQLTests(unittest.TestCase):
     def test_template_and_checked_in_timeline_fetch_are_identical(self) -> None:
         self.assertEqual(_extract_timeline_fetch_snippet(TEMPLATE), _extract_timeline_fetch_snippet(CHECKED_IN))
 
-    def test_graphql_timeline_preferred_sorted_and_normalizes_bot_login(self) -> None:
-        events = self._run_fetch(gql_mode="ok", rest_json="[[{\"event\":\"labeled\",\"actor\":{\"login\":\"stale\"}}]]")
-        self.assertEqual([e["event"] for e in events], ["committed", "head_ref_restored", "labeled", "head_ref_force_pushed", "labeled"])
+    def test_graphql_reverse_pagination_preserves_native_order_and_normalizes_bots(self) -> None:
+        events = self._run_fetch(gql_mode="paged", rest_json='[[{"event":"labeled","actor":{"login":"stale"}}]]')
+        self.assertEqual([e["event"] for e in events], ["committed", "head_ref_restored", "labeled", "unlabeled", "labeled"])
+        self.assertNotIn("created_at", events[0])
         self.assertEqual(events[2]["actor"]["login"], "github-actions[bot]")
-        self.assertEqual(events[3]["after_commit"]["sha"], HEAD_SHA)
+        self.assertEqual(events[3]["actor"]["login"], "github-actions[bot]")
         self.assertEqual((events[4]["label"]["name"], events[4]["actor"]["login"]), ("gate:override", "owner"))
 
     def test_graphql_failure_and_errors_fall_back_to_rest_timeline(self) -> None:
         rest_payload = json.dumps([[{"event": "labeled", "created_at": "2026-12-12T10:05:00Z", "label": {"name": "gate:override"}, "actor": {"login": "owner"}}]])
         for mode in ("fail", "errors"):
             events = self._run_fetch(gql_mode=mode, rest_json=rest_payload)
-            self.assertEqual(len(events), 1)
-            self.assertEqual(events[0]["actor"]["login"], "owner")
+            self.assertEqual((len(events), events[0]["actor"]["login"]), (1, "owner"))
 
 
 if __name__ == "__main__":

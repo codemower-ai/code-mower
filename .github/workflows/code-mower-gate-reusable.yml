@@ -293,47 +293,60 @@ jobs:
               if "/" not in repo: return None
               owner, name = repo.split("/", 1)
               q = (
-                  "query($owner: String!, $name: String!, $number: Int!) { "
+                  "query($owner: String!, $name: String!, $number: Int!, $before: String) { "
                   "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
-                  "labeled: timelineItems(last: 100, itemTypes: [LABELED_EVENT]) { "
-                  "nodes { __typename ... on LabeledEvent { createdAt actor { __typename login } label { name } } } } "
-                  "rewrites: timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]) { "
-                  "nodes { __typename ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } ... on HeadRefRestoredEvent { createdAt } } } "
-                  "commits: timelineItems(last: 100, itemTypes: [PULL_REQUEST_COMMIT]) { "
-                  "nodes { __typename ... on PullRequestCommit { commit { oid committedDate pushedDate } } } } } } }"
+                  "timelineItems(last: 100, before: $before, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]) { "
+                  "pageInfo { hasPreviousPage startCursor } nodes { __typename "
+                  "... on LabeledEvent { createdAt actor { __typename login } label { name } } "
+                  "... on UnlabeledEvent { createdAt actor { __typename login } label { name } } "
+                  "... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } "
+                  "... on HeadRefRestoredEvent { createdAt } "
+                  "... on PullRequestCommit { commit { oid } } } } } } }"
               )
-              res = subprocess.run(["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr_num}", "-f", f"query={q}"], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-              if res.returncode != 0: return None
-              try: pl = json.loads(res.stdout or "{}")
-              except json.JSONDecodeError: return None
-              if not isinstance(pl, dict) or pl.get("errors"): return None
-              pr_node = (((pl.get("data") or {}).get("repository") or {}).get("pullRequest"))
-              if not isinstance(pr_node, dict): return None
-              labeled, rewrites, commits = (pr_node.get("labeled") or {}).get("nodes"), (pr_node.get("rewrites") or {}).get("nodes"), (pr_node.get("commits") or {}).get("nodes")
-              if not (isinstance(labeled, list) and isinstance(rewrites, list) and isinstance(commits, list)): return None
-              evs = []
-              for n in labeled:
-                  if not isinstance(n, dict) or n.get("__typename") != "LabeledEvent": continue
-                  act = n.get("actor") if isinstance(n.get("actor"), dict) else {}
-                  login = str(act.get("login") or "")
-                  if login and act.get("__typename") == "Bot" and not login.endswith("[bot]"): login += "[bot]"
-                  lbl, cr = (n.get("label") if isinstance(n.get("label"), dict) else {}), str(n.get("createdAt") or "")
-                  evs.append((cr, 0, {"event": "labeled", "created_at": cr, "label": {"name": str(lbl.get("name") or "")}, "actor": {"login": login}}))
-              for n in rewrites:
-                  if not isinstance(n, dict): continue
-                  tn, cr = n.get("__typename"), str(n.get("createdAt") or "")
-                  if tn == "HeadRefForcePushedEvent":
-                      oid = str(((n.get("afterCommit") if isinstance(n.get("afterCommit"), dict) else {}).get("oid")) or "")
-                      evs.append((cr, 1, {"event": "head_ref_force_pushed", "created_at": cr, "after_commit": {"sha": oid}, "commit_id": oid}))
-                  elif tn == "HeadRefRestoredEvent":
-                      evs.append((cr, 1, {"event": "head_ref_restored", "created_at": cr, "commit_id": ""}))
-              for n in commits:
-                  if not isinstance(n, dict) or n.get("__typename") != "PullRequestCommit": continue
-                  cm = n.get("commit") if isinstance(n.get("commit"), dict) else {}
-                  cr = str(cm.get("pushedDate") or cm.get("committedDate") or "")
-                  evs.append((cr, 1, {"event": "committed", "sha": str(cm.get("oid") or ""), "created_at": cr}))
-              evs.sort(key=lambda item: (item[0], item[1]))
-              return [item[2] for item in evs]
+              pages, cursor = [], ""
+              found_override, found_head_move, found_rewrite = not gate_override_label, False, False
+              for _ in range(20):
+                  cmd = ["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr_num}", "-f", f"query={q}"]
+                  if cursor: cmd.extend(["-f", f"before={cursor}"])
+                  res = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                  if res.returncode != 0: return None
+                  try: pl = json.loads(res.stdout or "{}")
+                  except json.JSONDecodeError: return None
+                  if not isinstance(pl, dict) or pl.get("errors"): return None
+                  ti = ((((pl.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("timelineItems"))
+                  if not isinstance(ti, dict) or not isinstance(ti.get("nodes"), list) or not isinstance(ti.get("pageInfo"), dict): return None
+                  page_evs = []
+                  for n in ti["nodes"]:
+                      if not isinstance(n, dict): continue
+                      tn, cr = n.get("__typename"), str(n.get("createdAt") or "")
+                      if tn in ("LabeledEvent", "UnlabeledEvent"):
+                          act = n.get("actor") if isinstance(n.get("actor"), dict) else {}
+                          login = str(act.get("login") or "")
+                          if login and act.get("__typename") == "Bot" and not login.endswith("[bot]"): login += "[bot]"
+                          lbl = str(((n.get("label") if isinstance(n.get("label"), dict) else {}).get("name")) or "")
+                          ev_name = "labeled" if tn == "LabeledEvent" else "unlabeled"
+                          if ev_name == "labeled" and gate_override_label and lbl == gate_override_label: found_override = True
+                          page_evs.append({"event": ev_name, "created_at": cr, "label": {"name": lbl}, "actor": {"login": login}})
+                      elif tn == "HeadRefForcePushedEvent":
+                          oid = str(((n.get("afterCommit") if isinstance(n.get("afterCommit"), dict) else {}).get("oid")) or "")
+                          found_rewrite = True
+                          if head_sha and oid == head_sha: found_head_move = True
+                          page_evs.append({"event": "head_ref_force_pushed", "created_at": cr, "after_commit": {"sha": oid}, "commit_id": oid})
+                      elif tn == "HeadRefRestoredEvent":
+                          found_rewrite, found_head_move = True, True
+                          page_evs.append({"event": "head_ref_restored", "created_at": cr, "commit_id": ""})
+                      elif tn == "PullRequestCommit":
+                          oid = str(((n.get("commit") if isinstance(n.get("commit"), dict) else {}).get("oid")) or "")
+                          if head_sha and oid == head_sha: found_head_move = True
+                          page_evs.append({"event": "committed", "sha": oid})
+                  pages.append(page_evs)
+                  if not ti["pageInfo"].get("hasPreviousPage"): break
+                  cursor = str(ti["pageInfo"].get("startCursor") or "")
+                  if not cursor: return None
+                  if found_override and found_head_move and found_rewrite: break
+              else:
+                  if gate_override_label and not found_override: return None
+              return [ev for page in reversed(pages) for ev in page]
 
           try:
               events = _fetch_graphql_timeline_events()
@@ -363,10 +376,10 @@ jobs:
               override_actor, override_key, head_move_key = "", None, None
               for idx, ev in enumerate(events):
                   if not isinstance(ev, dict): continue
-                  ev_name, key = str(ev.get("event") or ""), (str(ev.get("created_at") or ""), idx)
+                  ev_name, key = str(ev.get("event") or ""), idx
                   after = ev.get("after_commit")
                   after_sha = str(after.get("sha") or after.get("id") or "") if isinstance(after, dict) else str(after or "")
-                  if (ev_name == "committed" and str(ev.get("sha") or "") == head_sha) or (ev_name == "head_ref_force_pushed" and (after_sha == head_sha or str(ev.get("commit_id") or "") == head_sha)) or (ev_name == "head_ref_restored" and str(ev.get("commit_id") or "") == head_sha):
+                  if (ev_name == "committed" and str(ev.get("sha") or "") == head_sha) or (ev_name == "head_ref_force_pushed" and (after_sha == head_sha or str(ev.get("commit_id") or "") == head_sha)) or ev_name == "head_ref_restored":
                       head_move_key = key
                   if ev_name == "labeled" and str(((ev.get("label") or {}).get("name")) or "") == gate_override_label:
                       override_actor, override_key = str(((ev.get("actor") or {}).get("login")) or "").lower(), key

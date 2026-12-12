@@ -15,12 +15,57 @@ from .common import (
 )
 
 
-def _competing_gate_workflows(repo_root: Path) -> list[str]:
+def _env_marks_gate_publisher(env_obj: Any) -> bool:
+    return isinstance(env_obj, Mapping) and (
+        "CODE_MOWER_GATE_LANES_JSON" in env_obj
+        or str(env_obj.get("CODE_MOWER_GATE_CONTEXT") or "").strip() == "code-mower/gate"
+    )
+
+
+def _is_parsed_gate_publisher(text: str) -> bool:
+    from .. import agent_rules as cm_agent_rules
+
+    try:
+        if cm_agent_rules.detect_thin_gate_caller(text) is not None:
+            return True
+    except ValueError:
+        return True
+    try:
+        import yaml
+
+        parsed = yaml.safe_load(text)
+    except Exception:
+        return False
+    if not isinstance(parsed, Mapping):
+        return False
+    if _env_marks_gate_publisher(parsed.get("env")):
+        return True
+    jobs = parsed.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return False
+    for job in jobs.values():
+        if not isinstance(job, Mapping):
+            continue
+        if _env_marks_gate_publisher(job.get("env")):
+            return True
+        for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
+            if not isinstance(step, Mapping):
+                continue
+            run_text = step.get("run")
+            if _env_marks_gate_publisher(step.get("env")) or (
+                isinstance(run_text, str)
+                and any(tok in run_text for tok in ("code-mower/gate", "CODE_MOWER_GATE_LANES_JSON", "CODE_MOWER_GATE_CONTEXT"))
+            ):
+                return True
+    return False
+
+
+def _inspect_gate_workflows(repo_root: Path) -> tuple[list[str], list[str]]:
     from .. import agent_rules as cm_agent_rules
 
     if (repo_root / ".github").is_symlink() or (repo_root / ".github" / "workflows").is_symlink():
-        return []
-    found: list[str] = []
+        return [], []
+    found, unreadable = [], []
     for rel in (*cm_agent_rules.GATE_WORKFLOW_RELPATHS, *cm_agent_rules.THIN_WORKFLOW_RELPATHS):
         path = repo_root / rel
         if path.is_symlink() or not path.is_file():
@@ -28,15 +73,11 @@ def _competing_gate_workflows(repo_root: Path) -> list[str]:
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
-            found.append(rel)
+            unreadable.append(rel)
             continue
-        try:
-            is_thin = cm_agent_rules.detect_thin_gate_caller(text) is not None
-        except ValueError:
-            is_thin = True
-        if is_thin or "code-mower/gate" in text or "CODE_MOWER_GATE_LANES_JSON" in text:
+        if _is_parsed_gate_publisher(text):
             found.append(rel)
-    return found if len(found) > 1 else []
+    return found, unreadable
 
 
 def check_review_hygiene(
@@ -61,24 +102,20 @@ def check_review_hygiene(
             message="lane is not merge authority; stale terminal-label guard is optional",
         )
     if repo_root is not None:
-        competing = _competing_gate_workflows(repo_root)
-        if competing:
+        gate_workflows, unreadable_workflows = _inspect_gate_workflows(repo_root)
+        if len(gate_workflows) > 1:
             return DoctorCheck(
-                name="provider.review_hygiene",
-                status=STATUS_FAIL,
-                lane=lane_id,
-                message=(
-                    "competing Code Mower gate workflows are co-installed: "
-                    + ", ".join(competing)
-                ),
-                detail={
-                    "merge_authority": True,
-                    "competing_gate_workflows": competing,
-                },
-                remediation=(
-                    "Remove duplicate gate workflows so only one workflow "
-                    "publishes code-mower/gate."
-                ),
+                name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id,
+                message="competing Code Mower gate workflows are co-installed: " + ", ".join(gate_workflows),
+                detail={"merge_authority": True, "competing_gate_workflows": gate_workflows},
+                remediation="Remove duplicate gate workflows so only one workflow publishes code-mower/gate.",
+            )
+        if unreadable_workflows:
+            return DoctorCheck(
+                name="provider.review_hygiene", status=STATUS_WARN, lane=lane_id,
+                message="unable to read candidate gate workflow file(s) to verify competing publishers: " + ", ".join(unreadable_workflows),
+                detail={"merge_authority": True, "unreadable_gate_workflows": unreadable_workflows},
+                remediation="Restore readable UTF-8 permissions/contents on the candidate gate workflow file(s), then rerun doctor.",
             )
     thin_prof = config.get("profiles").get("thin") if profile_id is None and isinstance(config, Mapping) and isinstance(config.get("profiles"), Mapping) else None
     if (profile_id == "thin" or (profile_id is None and isinstance(thin_prof, Mapping) and isinstance(thin_prof.get("lanes"), (list, tuple)) and lane_id in thin_prof["lanes"])) and repo_root is not None:

@@ -451,6 +451,19 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
         return None, set()
     by_path = {_text(w.get("path")): str(w.get("state") or "active").lower() for w in items if isinstance(w, Mapping)}
     maybe_truncated, lookup_failed, blocked = len(items) >= 50, False, set()
+    if maybe_truncated:
+        try:
+            paged = gh_json_runner(["api", "--paginate", "--slurp", f"repos/{repo}/actions/workflows?per_page=100"])
+            pages = paged if isinstance(paged, list) else [paged]
+            wf_pages = [p.get("workflows") for p in pages if isinstance(p, Mapping) and isinstance(p.get("workflows"), list)]
+            if wf_pages:
+                for page_items in wf_pages:
+                    for w in page_items:
+                        if isinstance(w, Mapping) and _text(w.get("path")):
+                            by_path[_text(w.get("path"))] = str(w.get("state") or "active").lower()
+                maybe_truncated = False
+        except LaneStatusUnavailable:
+            pass
     for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
         state = by_path.get(rel)
         if state is None and maybe_truncated:
