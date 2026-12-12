@@ -57,18 +57,13 @@ class CompanionBotsContractTests(unittest.TestCase):
             fix_t = triggers["fix-blocked-audit"]
             self.assertEqual(fix_t["event"], "pull_request.labeled")
             self.assertEqual(fix_t["match"]["pr_labels_all"], [builder_label])
-            self.assertEqual(
-                set(fix_t["match"]["added_label_in"]),
-                {"codex-audit-blocked", "claude-audit-blocked"},
-            )
+            self.assertEqual(set(fix_t["match"]["added_label_in"]), {"codex-audit-blocked", "claude-audit-blocked"})
             self.assertEqual(fix_t["stale_event_policy"], "skip_if_head_sha_mismatch")
             self.assertEqual(
                 fix_t["head_sha_binding"],
                 {
-                    "event_sha_expr": "${PR_HEAD_SHA}",
-                    "checkout_pr_branch_first": True,
-                    "require_remote_pr_head_match": True,
-                    "require_local_head_match": True,
+                    "event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True,
+                    "require_remote_pr_head_match": True, "require_local_head_match": True,
                 },
             )
             self.assertEqual(
@@ -76,11 +71,12 @@ class CompanionBotsContractTests(unittest.TestCase):
                 {
                     "authoritative_source": "latest_attested_publication_comment",
                     "require_workflow_attestation": {
+                        "verifier": "code_mower.audit_publication.attested",
                         "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION",
                         "publication_workflow": audit_publication.WORKFLOW,
+                        "receipt_job_binding": "comment_id_and_canonical_metadata_sha256",
                         "audit_run_marker": "CODE_MOWER_AUDIT_RUN",
-                        "verify_fields": ["run_id", "comment_id", "body_sha256"],
-                        "verify_receipt_job": True,
+                        "body_binding_fields": ["run_id", "comment_id", "body_sha256"],
                     },
                     "require_triggering_lane_verdict": "BLOCKED",
                     "on_superseding_pass_verdict": "skip_without_editing",
@@ -96,41 +92,23 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("commands", fix_t, "fix-blocked-audit must separate wakeup and post-commit commands")
             self.assertEqual(
                 fix_t["wakeup_commands"],
-                [
-                    "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments",
-                    "gh api repos/${REPO}/actions/runs/${RUN_ID}",
-                    "gh api --paginate repos/${REPO}/actions/runs/${RUN_ID}/jobs",
-                ],
+                ["gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments", "gh api repos/${REPO}/actions/runs/${RUN_ID}", "gh api --paginate repos/${REPO}/actions/runs/${RUN_ID}/jobs"],
             )
             findings_cmd = "code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"
             self.assertIn(findings_cmd, fix_t["optional_inspection_commands"])
             sample_sha = "a" * 40
-            findings_argv = [
-                tok.replace("${REPO}", "owner/repo")
-                .replace("${PR_NUMBER}", "42")
-                .replace("${PR_HEAD_SHA}", sample_sha)
-                for tok in shlex.split(findings_cmd)[2:]
-            ]
-            with (
-                mock.patch.object(
-                    audit_findings,
-                    "fetch_audit_findings",
-                    return_value={"schema": audit_findings.AUDIT_FINDINGS_SCHEMA, "ok": True},
-                ) as mock_fetch,
-                redirect_stdout(io.StringIO()),
-            ):
+            findings_argv = [tok.replace("${REPO}", "owner/repo").replace("${PR_NUMBER}", "42").replace("${PR_HEAD_SHA}", sample_sha) for tok in shlex.split(findings_cmd)[2:]]
+            with mock.patch.object(audit_findings, "fetch_audit_findings", return_value={"schema": audit_findings.AUDIT_FINDINGS_SCHEMA, "ok": True}) as mock_fetch, redirect_stdout(io.StringIO()):
                 self.assertEqual(audit_findings.main(findings_argv), 0)
             mock_fetch.assert_called_once()
-            self.assertEqual(
-                (mock_fetch.call_args.kwargs["repo"], mock_fetch.call_args.kwargs["pr"], mock_fetch.call_args.kwargs["sha"]),
-                ("owner/repo", "42", sample_sha),
-            )
+            self.assertEqual((mock_fetch.call_args.kwargs["repo"], mock_fetch.call_args.kwargs["pr"], mock_fetch.call_args.kwargs["sha"]), ("owner/repo", "42", sample_sha))
 
-            preflight_cmd = f"code-mower preflight --builder {vendor} --base origin/${{PR_BASE_REF}}"
+            self.assertEqual(fix_t["post_commit_env"], {"PREFLIGHT_LANE": "auto"})
+            preflight_cmd = f"code-mower preflight --builder {vendor} --base origin/${{PR_BASE_REF}} --lane ${{PREFLIGHT_LANE}}"
             self.assertIn(preflight_cmd, fix_t["post_commit_commands"])
-            pf_argv = [tok.replace("${PR_BASE_REF}", "release") for tok in shlex.split(preflight_cmd)[2:]]
+            pf_argv = [tok.replace("${PR_BASE_REF}", "release").replace("${PREFLIGHT_LANE}", "claude") for tok in shlex.split(preflight_cmd)[2:]]
             parsed_pf = preflight._build_parser().parse_args(pf_argv)
-            self.assertEqual((parsed_pf.builder, parsed_pf.base), (vendor, "origin/release"))
+            self.assertEqual((parsed_pf.builder, parsed_pf.base, parsed_pf.lane), (vendor, "origin/release", "claude"))
 
             upd_t = triggers["self-update-cli"]
             self.assertEqual(upd_t["event"], "schedule")
@@ -147,13 +125,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertIs(guardrails["require_preflight_exit_zero_before_push"], True)
             self.assertEqual(guardrails["on_preflight_nonzero_error"], "stop_without_pushing_and_escalate")
             self.assertEqual((preflight.EXIT_PASS, preflight.EXIT_BLOCKED, preflight.EXIT_ERROR), (0, 1, 2))
-            for flag in (
-                "allow_self_audit",
-                "allow_audit_label_mutations",
-                "allow_self_approve",
-                "allow_admin_merge_bypass",
-                "allow_repo_workflow_upgrade_prs",
-            ):
+            for flag in ("allow_self_audit", "allow_audit_label_mutations", "allow_self_approve", "allow_admin_merge_bypass", "allow_repo_workflow_upgrade_prs"):
                 self.assertIs(guardrails[flag], False, f"{vendor} guardrail {flag} must be false")
 
     def test_markdown_guides_cover_workflow_and_forbid_self_elevation(self) -> None:
@@ -166,6 +138,8 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("self-update &&", combined)
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
+                for dedup_tok in ("fix_round_mentions", "fix-round-dispatch.yml", "DISPATCH_TOKEN"):
+                    self.assertIn(dedup_tok, readme, f"grok README missing duplicate-dispatch note {dedup_tok!r}")
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
                 "local-audit-publication.yml", "publication.include_structured_findings: true",
@@ -178,6 +152,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "gh api --paginate repos/owner/repo/issues/<N>/comments",
                 "gh api repos/owner/repo/actions/runs/<RUN_ID>",
                 "gh api --paginate repos/owner/repo/actions/runs/<RUN_ID>/jobs",
+                "code_mower.audit_publication.attested()",
                 "code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json",
                 "git rev-parse HEAD", '"BLOCKED"', "findings_truncated: false", "complete: true",
                 "CODE_MOWER_AUDIT_PUBLICATION", "CODE_MOWER_AUDIT_FINDINGS", "CODE_MOWER_AUDIT_RUN",
@@ -189,7 +164,8 @@ class CompanionBotsContractTests(unittest.TestCase):
             fix_loop = guide.split("## 4. Auto-Fix Loop on Blocked Audits", maxsplit=1)[1]
             fix_loop_norm = " ".join(fix_loop.lower().split())
             for phrase in (
-                "skip the stale wakeup", "remote pr head", "latest verified comment", "successful receipt job",
+                "skip the stale wakeup", "remote pr head", "receipt_name(metadata, comment_id)",
+                "sha-256 of the canonical `code_mower_audit_publication` metadata json",
                 'verify its verdict is `"blocked"`', "**skip editing** as superseded",
                 'if `"unknown"`, missing, or receipt/attestation fails, **stop and escalate to the maintainer**',
                 "that exact verified comment", "no fallback to older or unattested comments",
@@ -206,14 +182,30 @@ class CompanionBotsContractTests(unittest.TestCase):
             push_idx = fix_loop.index("**Push:**")
             self.assertLess(commit_idx, preflight_idx, f"{vendor} fix-loop must commit before running preflight")
             self.assertLess(preflight_idx, push_idx, f"{vendor} fix-loop must run preflight before pushing")
-            for pattern in (
-                r"never\s+\*{0,2}self-audit",
-                r"never\s+\*{0,2}mutate\s+audit\s+labels",
-                r"never\s+\*{0,2}self-approve",
-                r"never\s+use\s+`?gh\s+pr\s+merge\s+--admin`?",
-            ):
+            for pattern in (r"never\s+\*{0,2}self-audit", r"never\s+\*{0,2}mutate\s+audit\s+labels", r"never\s+\*{0,2}self-approve", r"never\s+use\s+`?gh\s+pr\s+merge\s+--admin`?"):
                 self.assertRegex(guide.lower(), re.compile(pattern), f"{vendor} guide missing guardrail {pattern}")
             self.assertIn("no blank line", guide.lower())
+
+    def test_attested_publication_comment_and_receipt_roundtrip(self) -> None:
+        head_sha, repo_meta = "a" * 40, {"id": 101, "full_name": "owner/repo", "default_branch": "main"}
+        value = {
+            "schema": audit_publication.SCHEMA, "repository_id": 101, "pr_number": 42,
+            "head_sha_start": head_sha, "head_sha_end": head_sha, "lane": "codex", "verdict": "BLOCKED",
+            "created_at": 1_700_000_000, "source_run_id": 400, "source_run_attempt": 1, "source_job_id": 401,
+            "findings": [{"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 12, "title": "Fix nil check"}],
+            "findings_total": 1, "findings_truncated": False,
+        }
+        run = {
+            "id": 500, "path": audit_publication.WORKFLOW, "name": audit_publication.WORKFLOW_NAME,
+            "event": "repository_dispatch", "run_attempt": 1, "repository": repo_meta, "head_repository": repo_meta,
+            "head_branch": "main", "head_sha": "b" * 40, "status": "completed", "conclusion": "success",
+            "publication_jobs": [{"run_id": 500, "status": "completed", "conclusion": "success", "name": audit_publication.receipt_name(value, 777)}],
+        }
+        body = audit_publication.render(value, run, 777)
+        self.assertTrue(audit_publication.attested(body=body, comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=run, repository=repo_meta))
+        self.assertFalse(audit_publication.attested(body=body.replace("Fix nil check", "Tampered"), comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=run, repository=repo_meta))
+        bad_run = {**run, "publication_jobs": [{**run["publication_jobs"][0], "name": f"Local audit pr=42 comment=777 digest={'0' * 64}"}]}
+        self.assertFalse(audit_publication.attested(body=body, comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=bad_run, repository=repo_meta))
 
     def test_builder_vendors_preserve_external_claude_and_codex_auditors(self) -> None:
         identities = [
