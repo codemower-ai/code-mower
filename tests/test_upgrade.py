@@ -3773,8 +3773,12 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as conf_ctx:
                 upgrade.run_upgrade(repo=repo, config="custom-config.yml", builders="claude", pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
             self.assertIn("custom-config.yml", str(conf_ctx.exception))
-            disp_wf, mac_wf = repo / ".github" / "workflows" / "dispatch-lanes.yml", repo / ".github" / "workflows" / "lane-mac-runner.yml"
-            disp_wf.write_text('name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: \'[{"lane": "cursor"}]\'\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n', encoding="utf-8")
+            disp_wf, disp_yaml, mac_wf = repo / ".github" / "workflows" / "dispatch-lanes.yml", repo / ".github" / "workflows" / "dispatch-lanes.yaml", repo / ".github" / "workflows" / "lane-mac-runner.yml"
+            disp_wf.write_text("# comment mentioning CODE_MOWER_BUILDER_LANES_JSON\nname: Custom\non: workflow_dispatch\n", encoding="utf-8")
+            disp_yaml.write_text("name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: '[]'\n", encoding="utf-8")
+            self.assertEqual(upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[0]["builders"], [])
+            disp_yaml.unlink()
+            disp_wf.write_text('name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: \'[{"lane": "cursor"}]\'\n', encoding="utf-8")
             self.assertEqual(upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[0]["builders"], ["cursor"])
             rules_path.unlink(missing_ok=True)
             for p in (disp_wf, mac_wf):
