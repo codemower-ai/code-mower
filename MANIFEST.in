@@ -6,6 +6,8 @@ recursive-include src/code_mower/templates/product-support *
 include src/code_mower/*.json
 include release.yml
 recursive-include docs *.md
+include integrations/devin-bot/playbook.md
+include integrations/grok-bot/instructions.md
 include docker/gate.Dockerfile
 include docker/runtime.Dockerfile
 include docker/compose.yaml

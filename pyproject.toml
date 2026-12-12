@@ -84,6 +84,12 @@ where = ["src"]
     "docs/slack-setup.md",
     "docs/graphify-setup.md",
 ]
+"share/code-mower/integrations/devin-bot" = [
+    "integrations/devin-bot/playbook.md",
+]
+"share/code-mower/integrations/grok-bot" = [
+    "integrations/grok-bot/instructions.md",
+]
 
 [tool.setuptools.package-data]
 code_mower = [

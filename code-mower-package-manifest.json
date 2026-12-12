@@ -1059,6 +1059,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/companion.py",
+      "target": "src/code_mower/companion.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/config.py",
       "target": "src/code_mower/config.py"
     },

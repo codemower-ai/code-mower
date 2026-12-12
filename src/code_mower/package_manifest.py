@@ -170,6 +170,7 @@ PACKAGE_FILES = (
     ("src/code_mower/calibration/truth.py", "src/code_mower/calibration/truth.py", "core"),
     ("src/code_mower/calibration/value_report.py", "src/code_mower/calibration/value_report.py", "core"),
     ("src/code_mower/cloud.py", "src/code_mower/cloud.py", "core"),
+    ("src/code_mower/companion.py", "src/code_mower/companion.py", "core"),
     ("src/code_mower/cloud_client/__init__.py", "src/code_mower/cloud_client/__init__.py", "core"),
     ("src/code_mower/cloud_client/adoption_runs.py", "src/code_mower/cloud_client/adoption_runs.py", "core"),
     ("src/code_mower/cloud_client/bundle.py", "src/code_mower/cloud_client/bundle.py", "core"),
