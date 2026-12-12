@@ -345,8 +345,7 @@ jobs:
                   if not ti["pageInfo"].get("hasPreviousPage") or (found_override and found_head_move and found_rewrite): break
                   cursor = str(ti["pageInfo"].get("startCursor") or "")
                   if not cursor: return None
-              else:
-                  if need_override and not found_override: return None
+              if need_override and not (found_override and found_head_move): return None
               return [ev for page in reversed(pages) for ev in page]
 
           try:
@@ -384,7 +383,7 @@ jobs:
                       head_move_key = key
                   if ev_name == "labeled" and str(((ev.get("label") or {}).get("name")) or "") == gate_override_label:
                       override_actor, override_key = str(((ev.get("actor") or {}).get("login")) or "").lower(), key
-              override_current = override_key is not None and (head_move_key is None or override_key > head_move_key)
+              override_current = override_key is not None and head_move_key is not None and override_key > head_move_key
               if override_actor != override_owner: gate_state, gate_desc = "failure", f"{gate_override_label} was not owner-applied"
               elif override_clear_failed: gate_state, gate_desc = "failure", f"{gate_override_label} could not be cleared after head change"
               elif not override_current: gate_state, gate_desc = "failure", f"{gate_override_label} is stale for current head"

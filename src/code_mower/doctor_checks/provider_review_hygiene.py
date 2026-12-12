@@ -15,13 +15,6 @@ from .common import (
 )
 
 
-def _env_marks_gate_publisher(env_obj: Any) -> bool:
-    return isinstance(env_obj, Mapping) and (
-        "CODE_MOWER_GATE_LANES_JSON" in env_obj
-        or str(env_obj.get("CODE_MOWER_GATE_CONTEXT") or "").strip() == "code-mower/gate"
-    )
-
-
 def _is_parsed_gate_publisher(text: str) -> bool:
     from .. import agent_rules as cm_agent_rules
 
@@ -38,31 +31,22 @@ def _is_parsed_gate_publisher(text: str) -> bool:
         return False
     if not isinstance(parsed, Mapping):
         return False
-    if _env_marks_gate_publisher(parsed.get("env")):
-        return True
     jobs = parsed.get("jobs")
     if not isinstance(jobs, Mapping):
         return False
+    write_verbs = ("-X POST", "-XPOST", "--method POST", "--method=POST", "createCommitStatus", '"POST"', "'POST'")
     for job in jobs.values():
         if not isinstance(job, Mapping):
             continue
-        if _env_marks_gate_publisher(job.get("env")):
-            return True
         for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
             if not isinstance(step, Mapping):
                 continue
             run_text = step.get("run")
-            if _env_marks_gate_publisher(step.get("env")) or (
+            if (
                 isinstance(run_text, str)
-                and (
-                    "CODE_MOWER_GATE_LANES_JSON" in run_text
-                    or "CODE_MOWER_GATE_CONTEXT" in run_text
-                    or (
-                        "code-mower/gate" in run_text
-                        and "/statuses/" in run_text
-                        and any(tok in run_text for tok in ("-X POST", "-XPOST", "--method POST", "--method=POST", "createCommitStatus", '"POST"', "'POST'"))
-                    )
-                )
+                and "/statuses/" in run_text
+                and any(v in run_text for v in write_verbs)
+                and ("code-mower/gate" in run_text or "CODE_MOWER_GATE_CONTEXT" in run_text)
             ):
                 return True
     return False

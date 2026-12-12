@@ -313,8 +313,7 @@ jobs:
               if not ti["pageInfo"].get("hasPreviousPage") or (found_override and found_head_move and found_rewrite): break
               cursor = str(ti["pageInfo"].get("startCursor") or "")
               if not cursor: raise SystemExit(1)
-          else:
-              if need_override and not found_override: raise SystemExit(1)
+          if need_override and not (found_override and found_head_move): raise SystemExit(1)
           with open(sys.argv[1], "w", encoding="utf-8") as handle:
               json.dump([[ev for page in reversed(pages) for ev in page]], handle)
           PY
@@ -730,10 +729,8 @@ jobs:
                   override_event_key = event_key(index, event)
           override_current_head = (
               override_event_key is not None
-              and (
-                  head_move_event_key is None
-                  or override_event_key > head_move_event_key
-              )
+              and head_move_event_key is not None
+              and override_event_key > head_move_event_key
           )
           has_history_rewrite_event = any(
               str(event.get("event") or "") in {"head_ref_force_pushed", "head_ref_restored"}

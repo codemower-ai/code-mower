@@ -122,13 +122,13 @@ class ThinProfileTests(unittest.TestCase):
                 shutil.copy2(stage / rel, repo / rel)
             cfg = load_config(repo / "code-mower.yml")
             std_wf = repo / ".github/workflows/code-mower-gate.yml"
-            std_wf.write_text("# comment mentioning code-mower/gate\nname: Code Mower CI\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gh api repos/o/r/commits/abc/statuses/check --jq 'select(.context == \"code-mower/gate\")'\n", encoding="utf-8")
+            std_wf.write_text("# comment mentioning code-mower/gate\nname: Code Mower CI\non: push\nenv:\n  CODE_MOWER_GATE_CONTEXT: code-mower/gate\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gh api repos/o/r/commits/abc/statuses/check --jq 'select(.context == \"code-mower/gate\")'\n", encoding="utf-8")
             self.assertEqual(doctor_checks.check_review_hygiene("codex", {"merge_authority": True}, repo_root=repo, profile_id="thin").status, "pass")
             std_wf.write_bytes(b"\xff\xfe\x00invalid-utf8")
             self.assertEqual(doctor_checks.check_review_hygiene("codex", {"merge_authority": True}, repo_root=repo, profile_id="recommended").status, "fail")
             unreadable_chk = doctor_checks.check_review_hygiene("codex", {"merge_authority": True}, repo_root=repo, profile_id="thin")
             self.assertEqual((unreadable_chk.status, unreadable_chk.detail["unreadable_gate_workflows"]), ("warn", [".github/workflows/code-mower-gate.yml"]))
-            std_wf.write_text("name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: code-mower/gate\n", encoding="utf-8")
+            std_wf.write_text("name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_CONTEXT: code-mower/gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gh api -X POST repos/o/r/statuses/abc -f context=\"${CODE_MOWER_GATE_CONTEXT}\"\n", encoding="utf-8")
             for pid in ("thin", "recommended", None):
                 chk = doctor_checks.check_review_hygiene("codex", {"merge_authority": True, "review_hygiene": {"workflow": ".github/workflows/code-mower-gate.yml", "token_env": "GITHUB_TOKEN"}}, repo_root=repo, profile_id=pid, config=cfg)
                 self.assertEqual(chk.status, "fail")
