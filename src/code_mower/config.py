@@ -37,7 +37,9 @@ ALLOWED_LANE_TYPES = {"audit", "review"}
 ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"}
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
-ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "policy_profile", "blocker_severities"}
+ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "policy_profile", "blocker_severities", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue"}
+DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = 6, False, "auto"
+_POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
 ALL_SEVERITIES, VALID_BLOCKER_SEVERITIES, DEFAULT_BLOCKER_SEVERITIES = ("P0", "P1", "P2", "P3"), ("P0", "P1", "P2"), ("P0", "P1", "P2")
 MANDATORY_BLOCKER_SEVERITIES, MAX_TRUSTED_CONFIG_BYTES = frozenset({"P0", "P1"}), 128 * 1024
 ALLOWED_PUBLICATION_KEYS = {"include_structured_findings"}
@@ -156,6 +158,53 @@ def configured_blocker_severities(config: Mapping[str, Any]) -> frozenset[str] |
     if not isinstance(raw_audit, Mapping) or not isinstance(raw_audit.get("blocker_severities"), list):
         raise ValueError(f"audit.blocker_severities must be a list of severities from {', '.join(VALID_BLOCKER_SEVERITIES)}")
     return parse_blocker_severities(raw_audit["blocker_severities"], field_name="audit.blocker_severities")
+
+
+@dataclass(frozen=True)
+class P2CapConfig:
+    p2_round_limit: int | None = DEFAULT_P2_ROUND_LIMIT
+    p2_limit_require_owner: bool = DEFAULT_P2_LIMIT_REQUIRE_OWNER
+    p2_followup_issue: str | int = DEFAULT_P2_FOLLOWUP_ISSUE
+
+
+def _parse_strict_positive_int(raw: Any, *, field_name: str, expected: str) -> int:
+    if not isinstance(raw, bool) and isinstance(raw, int) and raw >= 1:
+        return raw
+    # _YamlSubsetParser returns unquoted YAML integers as canonical decimal strings.
+    if isinstance(raw, str) and _POSITIVE_INT_STR_RE.fullmatch(raw):
+        return int(raw, 10)
+    raise ValueError(f"{field_name} must be {expected}")
+
+
+def parse_p2_round_limit(raw: Any, *, field_name: str = "audit.p2_round_limit") -> int | None:
+    return None if raw is None else _parse_strict_positive_int(raw, field_name=field_name, expected="an integer >= 1 or null")
+
+
+def parse_p2_limit_require_owner(raw: Any, *, field_name: str = "audit.p2_limit_require_owner") -> bool:
+    if not isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be true or false")
+    return raw
+
+
+def parse_p2_followup_issue(raw: Any, *, field_name: str = "audit.p2_followup_issue") -> str | int:
+    if isinstance(raw, str) and raw == "auto":
+        return "auto"
+    return _parse_strict_positive_int(raw, field_name=field_name, expected="'auto' or a positive integer issue number")
+
+
+def p2_cap_config_from_config(config: Mapping[str, Any]) -> P2CapConfig:
+    if not isinstance(config, Mapping):
+        raise ValueError("config must be a mapping")
+    raw_audit = config.get("audit")
+    if raw_audit is None:
+        return P2CapConfig()
+    if not isinstance(raw_audit, Mapping):
+        raise ValueError("audit must be a mapping")
+    return P2CapConfig(
+        p2_round_limit=parse_p2_round_limit(raw_audit["p2_round_limit"]) if "p2_round_limit" in raw_audit else DEFAULT_P2_ROUND_LIMIT,
+        p2_limit_require_owner=parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"]) if "p2_limit_require_owner" in raw_audit else DEFAULT_P2_LIMIT_REQUIRE_OWNER,
+        p2_followup_issue=parse_p2_followup_issue(raw_audit["p2_followup_issue"]) if "p2_followup_issue" in raw_audit else DEFAULT_P2_FOLLOWUP_ISSUE,
+    )
 
 
 def resolve_effective_blocker_severities(blocker_severities: Iterable[str] | None, active_profile: Any = None) -> tuple[frozenset[str] | None, frozenset[str]]:
@@ -974,7 +1023,7 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 issues.append(
                     ConfigIssue(
                         f"audit.{key}",
-                        "must be budget_usd, max_diff_bytes, max_diff_hard_limit_bytes, policy_profile, or blocker_severities",
+                        "must be one of " + ", ".join(sorted(ALLOWED_AUDIT_KEYS)),
                     )
                 )
         if "blocker_severities" in audit_map:
@@ -982,6 +1031,16 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 configured_blocker_severities({"audit": audit_map})
             except ValueError as exc:
                 issues.append(ConfigIssue("audit.blocker_severities", str(exc)))
+        for key, parser in (
+            ("p2_round_limit", parse_p2_round_limit),
+            ("p2_limit_require_owner", parse_p2_limit_require_owner),
+            ("p2_followup_issue", parse_p2_followup_issue),
+        ):
+            if key in audit_map:
+                try:
+                    parser(audit_map.get(key))
+                except ValueError as exc:
+                    issues.append(ConfigIssue(f"audit.{key}", str(exc)))
         if "policy_profile" in audit_map:
             raw_profile = audit_map.get("policy_profile")
             if not isinstance(raw_profile, str):

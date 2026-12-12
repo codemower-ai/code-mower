@@ -86,6 +86,7 @@ PACKAGE_FILES = (
     ("src/code_mower/coworker_mcp.py", "src/code_mower/coworker_mcp.py", "core"),
     ("src/code_mower/mcp_server.py", "src/code_mower/mcp_server.py", "core"),
     ("src/code_mower/policy_profiles.py", "src/code_mower/policy_profiles.py", "core"),
+    ("src/code_mower/p2_cap.py", "src/code_mower/p2_cap.py", "core"),
     ("src/code_mower/pr_budget.py", "src/code_mower/pr_budget.py", "core"),
     ("src/code_mower/preflight.py", "src/code_mower/preflight.py", "core"),
     ("src/code_mower/replay.py", "src/code_mower/replay.py", "core"),
