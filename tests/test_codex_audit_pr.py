@@ -1499,8 +1499,22 @@ class CodexAuditPrTests(unittest.TestCase):
             {**p2_payload, "findings": [p2_payload["findings"][0]]}
         )
         self.assertEqual((default_p2.verdict, default_p2.blocker_count), ("BLOCKED", 1))
-        self.assertIn("Verdict policy: any P0/P1 -> BLOCKED", cap._structured_verdict_prompt("review", blocker_severities={"P0", "P1"}))
-        self.assertIn("P2/P3 findings are advisory/non-blocking", cap._structured_verdict_prompt("review", blocker_severities={"P0", "P1"}))
+        struct_prompt = cap._structured_verdict_prompt("review", blocker_severities={"P0", "P1"})
+        self.assertIn("Verdict policy: any P0/P1 -> BLOCKED", struct_prompt)
+        self.assertIn("P2/P3 findings are advisory/non-blocking", struct_prompt)
+        self.assertIn("Return an empty findings array only when the review contains no findings at all", struct_prompt)
+        self.assertIn("still include any advisory (P2/P3) findings", struct_prompt)
+        # Combined policy_profile + blocker_severities agree across prompt, parser, and comment header.
+        for blockers, prof, exp_verdict, exp_policy, exp_header in (
+            ({"P0", "P1"}, "solo", "PASS", "any P0/P1 -> BLOCKED", "(policy profile: solo \u2014 P0/P1 block; P2/P3 advisory)"),
+            ({"P0", "P1"}, "regulated", "BLOCKED", "any P0/P1/P2 -> BLOCKED", "(policy profile: regulated \u2014 P0/P1/P2 block; P3 advisory)"),
+            ({"P0", "P1", "P2"}, "solo", "BLOCKED", "any P0/P1/P2 -> BLOCKED", "(blocker policy: any P0/P1/P2 -> BLOCKED)"),
+        ):
+            _, eff = cap.code_mower_config.resolve_effective_blocker_severities(blockers, cap.code_mower_policy_profiles.resolve_policy_profile(prof))
+            self.assertIn(f"Verdict policy: {exp_policy}", cap._structured_verdict_prompt("review", blocker_severities=eff))
+            v = cap.parse_structured_codex_verdict({**p2_payload, "findings": [p2_payload["findings"][0]]}, policy_profile=prof, blocker_severities=blockers)
+            self.assertEqual(v.verdict, exp_verdict)
+            self.assertIn(exp_header, cap.format_comment(v, "a" * 40))
         self.assertEqual(cap._parse_args(["--repo", "o/r", "--pr", "1", "--blocker-severities", "P0,P1"]).blocker_severities, "P0,P1")
         with mock.patch.object(cap, "_run_git_text", return_value="audit:\n  blocker_severities:\n    - P0\n    - P1\n") as git_show:
             loaded = cap.code_mower_config.load_trusted_blocker_severities(Path("."), "deadbeef" * 5, cap._run_git_text)

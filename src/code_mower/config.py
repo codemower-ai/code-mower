@@ -38,7 +38,8 @@ ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_mo
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
 ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "policy_profile", "blocker_severities"}
-VALID_BLOCKER_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
+ALL_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
+VALID_BLOCKER_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2")
 MANDATORY_BLOCKER_SEVERITIES: frozenset[str] = frozenset({"P0", "P1"})
 DEFAULT_BLOCKER_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2")
 ALLOWED_PUBLICATION_KEYS = {"include_structured_findings"}
@@ -143,7 +144,7 @@ def parse_blocker_severities(raw: Any, *, allow_csv: bool = False, field_name: s
 def blocker_severity_terms(severities: Iterable[str] | None = None, *, arrow: str = "->") -> tuple[str, str, str]:
     parsed = parse_blocker_severities(severities)
     blocking = "/".join(s for s in VALID_BLOCKER_SEVERITIES if s in parsed)
-    advisory = "/".join(s for s in VALID_BLOCKER_SEVERITIES if s not in parsed)
+    advisory = "/".join(s for s in ALL_SEVERITIES if s not in parsed)
     return blocking, advisory, f"any {blocking} {arrow} BLOCKED"
 
 
@@ -209,10 +210,14 @@ def apply_blocker_severities_to_verdict(parsed: Any, blocker_severities: frozens
 
 
 def format_verdict_policy_note(parsed: Any, *, default_arrow: str = "->") -> str:
+    blockers = getattr(parsed, "blocker_severities", None)
     if parsed.policy_profile:
-        return policy_profiles.format_comment_policy_note(parsed.policy_profile, arrow=default_arrow)
-    if getattr(parsed, "blocker_severities", None) is not None:
-        return f"(blocker policy: {format_blocker_policy(parsed.blocker_severities)})"
+        profile = policy_profiles.resolve_policy_profile(parsed.policy_profile)
+        if blockers is None or frozenset(blockers) == frozenset(profile.blocking_severities):
+            return policy_profiles.format_comment_policy_note(parsed.policy_profile, arrow=default_arrow)
+        return f"(blocker policy: {format_blocker_policy(blockers)})"
+    if blockers is not None:
+        return f"(blocker policy: {format_blocker_policy(blockers)})"
     return policy_profiles.format_comment_policy_note(None, arrow=default_arrow)
 
 

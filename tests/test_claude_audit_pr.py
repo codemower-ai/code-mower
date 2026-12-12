@@ -948,6 +948,20 @@ class ClaudeAuditPrTests(unittest.TestCase):
         )
         self.assertIn("Verdict policy: any P0/P1 -> BLOCKED", prompt)
         self.assertIn("P2/P3 comments are allowed as advisory (non-blocking)", prompt)
+        for blockers, prof, exp_verdict, exp_policy, exp_header in (
+            ({"P0", "P1"}, "solo", "PASS", "any P0/P1 -> BLOCKED", "(policy profile: solo \u2014 P0/P1 block; P2/P3 advisory)"),
+            ({"P0", "P1"}, "team", "BLOCKED", "any P0/P1/P2 -> BLOCKED", "(policy profile: team \u2014 P0/P1/P2 block; P3 advisory)"),
+            ({"P0", "P1", "P2"}, "solo", "BLOCKED", "any P0/P1/P2 -> BLOCKED", "(blocker policy: any P0/P1/P2 -> BLOCKED)"),
+        ):
+            _, eff = cap.code_mower_config.resolve_effective_blocker_severities(blockers, cap.code_mower_policy_profiles.resolve_policy_profile(prof))
+            p_eff = cap._review_prompt(
+                repo="owner/repo", pr_number=1, head_sha="a" * 40, base_ref="origin/main", branch_name="feat/x",
+                title="T", diff_stat="1 file", diff_text="+x", was_truncated=False, blocker_severities=eff,
+            )
+            self.assertIn(f"Verdict policy: {exp_policy}", p_eff)
+            v = cap.parse_structured_claude_verdict(_payload(verdict="pass", findings=[p2_payload["findings"][0]]), policy_profile=prof, blocker_severities=blockers)
+            self.assertEqual(v.verdict, exp_verdict)
+            self.assertIn(exp_header, cap.format_comment(v, "a" * 40))
         self.assertEqual(cap._parse_args(["--repo", "o/r", "--pr", "1", "--blocker-severities", "P0,P1"]).blocker_severities, "P0,P1")
         with mock.patch.object(cap, "_run_git", return_value="audit:\n  blocker_severities: [P0, P1]\n") as git_show:
             loaded = cap.code_mower_config.load_trusted_blocker_severities(Path("."), "deadbeef" * 5, cap._run_git)

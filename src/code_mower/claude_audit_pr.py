@@ -1110,7 +1110,7 @@ def _review_prompt(
     blocker_severities: Optional[Iterable[str]] = None,
 ) -> str:
     blocking_slash, advisory_slash, policy_text = code_mower_config.blocker_severity_terms(blocker_severities)
-    advisory_note = f"{advisory_slash} comments are allowed as advisory (non-blocking) findings." if advisory_slash else "All P0/P1/P2/P3 severities are blocking."
+    advisory_note = f"{advisory_slash} comments are allowed as advisory (non-blocking) findings."
     safe_branch_name = _one_line(branch_name, 200)
     safe_title = _one_line(title, 500)
     nonce = secrets.token_hex(8)
@@ -1731,6 +1731,11 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
     if policy_res is not None:
         config = replace(config, policy_profile=policy_res.profile.name)
         print(f"  policy profile: {policy_res.profile.name} ({policy_res.reason})", file=sys.stderr, flush=True)
+    _, effective_blockers = code_mower_config.resolve_effective_blocker_severities(
+        config.blocker_severities, effective_policy_profile
+    )
+    if config.blocker_severities is not None:
+        config = replace(config, blocker_severities=effective_blockers)
 
     from code_mower.provider_runners.verdict_artifacts import collect_path_roots
     repo_roots = collect_path_roots(local_repo)
@@ -1827,7 +1832,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             decision_registry_text=decision_registry_context,
             delta_context_text=delta_context,
             private_evidence_text=private_context.text if private_context is not None else "",
-            blocker_severities=config.blocker_severities,
+            blocker_severities=effective_blockers,
         )
 
         attempt_prompt = prompt
