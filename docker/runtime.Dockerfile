@@ -36,6 +36,7 @@ WORKDIR /build
 COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY src ./src
 COPY docs ./docs
+COPY integrations ./integrations
 
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir \

@@ -79,7 +79,17 @@ def parse_git_remote_slug(remote_url: str) -> str | None:
     url = remote_url.strip()
     if not url or "\x00" in url:
         return None
-    raw_path = urlparse(url).path if "://" in url else (m.group("path") if (m := _SCP_REMOTE_RE.fullmatch(url)) else "")
+    if "://" in url:
+        try:
+            parsed = urlparse(url)
+            _ = parsed.port
+            if not parsed.hostname:
+                return None
+            raw_path = parsed.path
+        except ValueError:
+            return None
+    else:
+        raw_path = m.group("path") if (m := _SCP_REMOTE_RE.fullmatch(url)) else ""
     cleaned = raw_path.strip("/")
     return _normalize_repo_slug(cleaned[:-4] if cleaned.endswith(".git") else cleaned)
 
@@ -149,8 +159,11 @@ def resolve_template_path(vendor: str, *, template_root: Path | None = None) -> 
                 candidates.append(Path(base) / "share" / "code-mower" / spec.source_relpath)
         candidates.append(module_path.parent / "templates" / spec.source_relpath)
     for candidate in candidates:
-        if candidate.is_file():
-            return candidate
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
     raise CompanionError("TEMPLATE_NOT_FOUND", f"canonical companion template not found for {vendor!r} ({spec.source_relpath})")
 
 
@@ -221,10 +234,10 @@ def _read_existing_file(path: Path) -> str | None:
 
 
 def _atomic_write_text(target: Path, content: str, *, repo_root: Path, spec: CompanionVendorSpec, out_path: Path | str | None) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    resolve_output_path(repo_root, spec, out_path=out_path)
     tmp_path: Path | None = None
     try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        resolve_output_path(repo_root, spec, out_path=out_path)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False) as fh:
             tmp_path = Path(fh.name)
             fh.write(content)

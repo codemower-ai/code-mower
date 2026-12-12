@@ -107,6 +107,8 @@ class CompanionInitTests(unittest.TestCase):
             ("ssh://git@github.com:22/octo-org/demo-repo.git", "octo-org/demo-repo"),
             ("https://gitlab.example/a/b/c.git", None),
             ("/local/bare.git", None),
+            ("https://[bad/owner/repo.git", None),
+            ("https://github.com:notaport/owner/repo.git", None),
         ):
             self.assertEqual(companion.parse_git_remote_slug(url), expected, url)
         with tempfile.TemporaryDirectory() as tmp:
@@ -148,6 +150,18 @@ class CompanionInitTests(unittest.TestCase):
                 self.assertEqual(companion.resolve_template_path("devin-bot"), packaged)
             code, out, _ = _run_cli(["companion", "init", "--vendor", "devin-bot", "--repo-root", tmp, "--check", "--force", "--json"])
             self.assertEqual((code, json.loads(out)["error_code"]), (2, "INVALID_ARGS"))
+
+    def test_mkdir_oserror_returns_structured_error_and_packaging_ships_templates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(Path, "mkdir", side_effect=PermissionError("read-only")):
+                code, out, err = _run_cli(["companion", "init", "--vendor", "devin-bot", "--repo-root", tmp, "--json"])
+            self.assertEqual((code, err), (2, ""))
+            self.assertEqual((json.loads(out)["ok"], json.loads(out)["error_code"]), (False, "FS_ERROR"))
+        for dockerfile in ("docker/gate.Dockerfile", "docker/runtime.Dockerfile"):
+            self.assertIn("COPY integrations ./integrations", (REPO_ROOT / dockerfile).read_text(encoding="utf-8"))
+        manifest = json.loads((REPO_ROOT / "code-mower-package-manifest.json").read_text(encoding="utf-8"))
+        targets = {entry["target"] for entry in manifest["files_written"]}
+        self.assertTrue({"integrations/devin-bot/playbook.md", "integrations/grok-bot/instructions.md"} <= targets)
 
 
 if __name__ == "__main__":

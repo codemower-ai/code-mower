@@ -54,6 +54,10 @@ def _pyproject_text(package_name: str, *, version: str) -> str:
             "[tool.setuptools.package-data]",
             'code_mower = ["*.json", "templates/**/*.json", "templates/**/*.md", "templates/**/*.yml", "templates/**/*.yaml", "templates/**/*.j2", "templates/lanes/*", "templates/product-support/*"]',
             "",
+            "[tool.setuptools.data-files]",
+            '"share/code-mower/integrations/devin-bot" = ["integrations/devin-bot/playbook.md"]',
+            '"share/code-mower/integrations/grok-bot" = ["integrations/grok-bot/instructions.md"]',
+            "",
         ]
     )
 
