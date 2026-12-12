@@ -65,7 +65,8 @@ class CompanionBotsContractTests(unittest.TestCase):
                         "receipt_job_binding": "comment_id_and_canonical_metadata_sha256",
                         "audit_run_marker": "CODE_MOWER_AUDIT_RUN", "body_binding_fields": ["run_id", "comment_id", "body_sha256"],
                     },
-                    "require_triggering_lane_verdict": "BLOCKED", "on_superseding_pass_verdict": "skip_without_editing",
+                    "require_triggering_lane_verdict": "BLOCKED", "require_no_active_requeue_or_context_change": True,
+                    "on_superseding_pass_verdict": "skip_without_editing",
                     "on_unknown_missing_unattested_or_superseded_by_direct_verdict": "stop_and_escalate_to_maintainer",
                     "require_complete_non_empty_findings": True, "require_findings_truncated_false": True,
                     "allow_comment_fallback": False, "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer",
@@ -106,12 +107,13 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual(guardrails["max_pr_lines"], agent_rules.DEFAULT_MAX_PR_LINES)
             self.assertEqual(guardrails["required_merge_check"], "code-mower/gate")
             self.assertEqual(guardrails["external_auditors"], ["claude", "codex"])
+            self.assertIs(guardrails["require_push_remote_matches_pr_head_repo"], True)
             self.assertIs(guardrails["require_preflight_exit_zero_before_push"], True)
             self.assertIs(guardrails["recheck_head_and_blocked_verdict_before_push"], True)
             self.assertEqual(guardrails["push_lease_binding"], "exact_audited_head_sha")
             self.assertEqual(guardrails["on_preflight_nonzero_error"], "stop_without_pushing_and_escalate")
             self.assertEqual((preflight.EXIT_PASS, preflight.EXIT_BLOCKED, preflight.EXIT_ERROR), (0, 1, 2))
-            for flag in ("allow_self_audit", "allow_audit_label_mutations", "allow_self_approve", "allow_admin_merge_bypass", "allow_repo_workflow_upgrade_prs"):
+            for flag in ("allow_fork_prs", "allow_self_audit", "allow_audit_label_mutations", "allow_self_approve", "allow_admin_merge_bypass", "allow_repo_workflow_upgrade_prs"):
                 self.assertIs(guardrails[flag], False, f"{vendor} guardrail {flag} must be false")
 
     def test_markdown_guides_cover_workflow_and_forbid_self_elevation(self) -> None:
@@ -153,7 +155,9 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("or its exact two-part check", fix_loop_norm)
             for phrase in (
                 "skip the stale wakeup", "remote pr head", "manual substitute",
-                "`<lane>-audit-blocked` without `<lane>-audit-done`", "retry the live label check with a bounded timeout up to 30s", "`code-mower/gate` is not `success`",
+                "reject fork prs (`head.repo.full_name != base.repo.full_name`)", "matches the pr's `head.repo` and `head.ref`",
+                "`<lane>-audit-blocked` without `<lane>-audit-done` or `needs-<lane>-audit`", "retry the live label check with a bounded timeout up to 30s", "`code-mower/gate` is not `success`",
+                "no newer trusted context/requeue comment supersedes the attested publication",
                 'flatten every page\'s `jobs` array from `/actions/runs/<run_id>/jobs` into `run["publication_jobs"]`',
                 "trusted, isolated host installation outside the pr checkout",
                 "never import from an editable checkout inside the pr workspace",
@@ -167,7 +171,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**",
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
-                "immediately before `git push`, re-confirm the remote pr head is still `<pr_head_sha>` and the same verified `blocked` verdict is still current",
+                "immediately before `git push`, re-confirm the pr is not a fork (`head.repo.full_name == base.repo.full_name`), the push remote matches the pr's `head.repo` + `head.ref`, the remote pr head is still `<pr_head_sha>`, the same verified `blocked` verdict is still current, `needs-<lane>-audit` is absent, the lane is not `unknown`, and no newer trusted context/requeue comment supersedes the attested publication",
                 "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin head:refs/heads/<pr_branch>",
                 "needs-claude-audit` and `needs-codex-audit` to be re-applied",
             ):

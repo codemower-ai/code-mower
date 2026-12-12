@@ -9,19 +9,9 @@
     {
       "id": "fix-blocked-audit",
       "event": "pull_request.labeled",
-      "match": {
-        "pr_labels_all": ["builder:grok-bot"],
-        "added_label_in": ["codex-audit-blocked", "claude-audit-blocked"]
-      },
+      "match": {"pr_labels_all": ["builder:grok-bot"], "added_label_in": ["codex-audit-blocked", "claude-audit-blocked"]},
       "stale_event_policy": "skip_if_head_sha_mismatch",
-      "head_sha_binding": {
-        "event_sha_expr": "${PR_HEAD_SHA}",
-        "checkout_pr_branch_first": true,
-        "require_remote_pr_head_match": true,
-        "require_local_head_match": true,
-        "require_live_lane_still_blocked": true,
-        "label_settle_retry_seconds": 30
-      },
+      "head_sha_binding": {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": true, "require_remote_pr_head_match": true, "require_local_head_match": true, "require_live_lane_still_blocked": true, "label_settle_retry_seconds": 30},
       "findings_source_guard": {
         "authoritative_source": "latest_attested_publication_comment",
         "require_workflow_attestation": {
@@ -36,6 +26,7 @@
           "body_binding_fields": ["run_id", "comment_id", "body_sha256"]
         },
         "require_triggering_lane_verdict": "BLOCKED",
+        "require_no_active_requeue_or_context_change": true,
         "on_superseding_pass_verdict": "skip_without_editing",
         "on_unknown_missing_unattested_or_superseded_by_direct_verdict": "stop_and_escalate_to_maintainer",
         "require_complete_non_empty_findings": true,
@@ -47,7 +38,7 @@
       "optional_inspection_commands": ["code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"],
       "post_commit_env": {"PREFLIGHT_LANE": "auto"},
       "post_commit_commands": ["code-mower preflight --builder grok --base origin/${PR_BASE_REF} --lane ${PREFLIGHT_LANE}"],
-      "goal": "Check out the PR branch, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD and live lane is still blocked (retrying up to 30s if blocked+done labels are settling), verify the latest publication comment via isolated audit_publication.attested() with no superseding direct-comment verdict, require verdict BLOCKED with complete non-empty findings, fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:grok, require post-commit preflight (--lane ${PREFLIGHT_LANE}) exit 0, recheck remote head and verified BLOCKED verdict immediately before push (stop without pushing if superseded), and push."
+      "goal": "Reject fork PRs and verify push remote matches PR head.repo + head.ref, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD and live lane is still blocked (no needs-<lane>-audit requeue, not UNKNOWN, no superseding context/requeue comment; retrying up to 30s if blocked+done labels are settling), verify the latest publication comment via isolated audit_publication.attested(), require verdict BLOCKED with complete non-empty findings, fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:grok, require post-commit preflight (--lane ${PREFLIGHT_LANE}) exit 0, recheck same-repo head/remote, verified BLOCKED verdict, and no active requeue/context change immediately before compare-and-swap push, and push."
     },
     {
       "id": "self-update-cli",
@@ -60,6 +51,8 @@
   ],
   "guardrails": {
     "max_pr_lines": 600,
+    "allow_fork_prs": false,
+    "require_push_remote_matches_pr_head_repo": true,
     "allow_self_audit": false,
     "allow_audit_label_mutations": false,
     "allow_self_approve": false,
