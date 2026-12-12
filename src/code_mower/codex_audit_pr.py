@@ -1178,7 +1178,7 @@ def _build_review_context_diagnostics(
     diff_range = f"{base_ref}...{head_sha}"
     raw_names = _run_git_bytes(
         local_repo,
-        ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", diff_range],
+        ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", diff_range],
     )
     diff_bytes = _count_git_stdout_bytes(
         local_repo,

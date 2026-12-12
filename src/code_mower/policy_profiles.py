@@ -17,7 +17,7 @@ POLICY_PROFILE_NAMES: tuple[str, ...] = ("solo", "team", "regulated")
 POLICY_PROFILE_STRICTNESS: Mapping[str, int] = MappingProxyType({"solo": 0, "team": 1, "regulated": 2})
 DEFAULT_CRITICAL_REGULATED_PREFIXES: tuple[str, ...] = (
     ".github/workflows/", "src/code_mower/builder_lineage", "src/code_mower/operator_store",
-    "src/code_mower/policy_profiles", "migrations/", "auth/", "security/",
+    "src/code_mower/policy_profiles", "src/code_mower/config.py", "migrations/", "auth/", "security/",
 )
 DEFAULT_CRITICAL_REGULATED_PATH_PROFILES: Mapping[str, str] = MappingProxyType(
     {prefix: "regulated" for prefix in DEFAULT_CRITICAL_REGULATED_PREFIXES}

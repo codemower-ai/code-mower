@@ -1060,7 +1060,7 @@ def _build_diff_context(
     stat = _run_git(local_repo, ["diff", "--stat", "--find-renames", diff_range])
     changed_files_raw = _run_git_bytes(
         local_repo,
-        ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", diff_range],
+        ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", diff_range],
     )
     changed_files, changed_files_decodable = code_mower_policy_profiles.decode_nul_git_paths(changed_files_raw)
     included_diff, full_diff_bytes, was_truncated = _run_git_limited(
