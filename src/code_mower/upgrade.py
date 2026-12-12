@@ -122,23 +122,33 @@ CODE_MOWER_WORKFLOW_MARKERS = (
 )
 
 
-_NO_DATE_YAML_LOADERS: dict[int, type[Any]] = {}
+_NO_DATE_YAML_LOADERS: dict[type[Any], type[Any]] = {}
+_UNSET = object()
 
 
-def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
-    key = id(yaml_mod)
-    loader_cls = _NO_DATE_YAML_LOADERS.get(key)
+def _no_date_loader_cls(base_loader: type[Any]) -> type[Any]:
+    loader_cls = _NO_DATE_YAML_LOADERS.get(base_loader)
     if loader_cls is None:
-        class _NoDateSafeLoader(yaml_mod.SafeLoader):
+        class _NoDateSafeLoader(base_loader):
             pass
 
         _NoDateSafeLoader.yaml_implicit_resolvers = {
             ch: [(tag, rx) for tag, rx in entries if tag != "tag:yaml.org,2002:timestamp"]
-            for ch, entries in yaml_mod.SafeLoader.yaml_implicit_resolvers.items()
+            for ch, entries in base_loader.yaml_implicit_resolvers.items()
         }
-        _NO_DATE_YAML_LOADERS[key] = _NoDateSafeLoader
+        _NO_DATE_YAML_LOADERS[base_loader] = _NoDateSafeLoader
         loader_cls = _NoDateSafeLoader
-    return yaml_mod.load(text, Loader=loader_cls)
+    return loader_cls
+
+
+def _safe_load_yaml(yaml_mod: Any, text: str) -> Any:
+    fast_base = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
+    try:
+        return yaml_mod.load(text, Loader=_no_date_loader_cls(fast_base))
+    except yaml_mod.YAMLError:
+        if fast_base is yaml_mod.SafeLoader:
+            raise
+        return yaml_mod.load(text, Loader=_no_date_loader_cls(yaml_mod.SafeLoader))
 
 
 def _load_yaml_module() -> Any | None:
@@ -1638,14 +1648,38 @@ def _sanitize_lint_error_message(msg: str, workflows: Sequence[tuple[str, str]])
     return KNOWN_TOKEN_PREFIX_RE.sub("[REDACTED_LITERAL]", out)
 
 
-def _extract_workflow_env_scalars(text: str, env_key: str, *, include_expressions: bool = False) -> list[str]:
-    yaml_mod = _load_yaml_module()
+def _base_load_yaml(yaml_mod: Any, text: str) -> Any:
+    fast_loader = getattr(yaml_mod, "CBaseLoader", yaml_mod.BaseLoader)
+    try:
+        return yaml_mod.load(text, Loader=fast_loader)
+    except yaml_mod.YAMLError:
+        if fast_loader is yaml_mod.BaseLoader:
+            raise
+        return yaml_mod.load(text, Loader=yaml_mod.BaseLoader)
+
+
+def _extract_workflow_env_scalars(
+    text: str,
+    env_key: str,
+    *,
+    include_expressions: bool = False,
+    parsed_wf: Any = _UNSET,
+) -> list[str]:
     found: list[str] = []
-    if yaml_mod is not None:
-        try:
-            wf = yaml_mod.load(text, Loader=yaml_mod.BaseLoader)
-        except yaml_mod.YAMLError:
+    if parsed_wf is not _UNSET:
+        wf = parsed_wf
+        use_yaml = True
+    else:
+        yaml_mod = _load_yaml_module()
+        use_yaml = yaml_mod is not None
+        if yaml_mod is not None:
+            try:
+                wf = _base_load_yaml(yaml_mod, text)
+            except yaml_mod.YAMLError:
+                wf = None
+        else:
             wf = None
+    if use_yaml:
         if isinstance(wf, Mapping):
             env_maps: list[Mapping[str, Any]] = []
             if isinstance(wf.get("env"), Mapping):
@@ -2111,12 +2145,19 @@ def _detect_standalone_pin(
     src_wfs: set[str] = set()
     wf_dir = repo_root / ".github" / "workflows"
     if not (repo_root / ".github").is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
+        yaml_mod = _load_yaml_module()
         for wf in sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"}):
             if wf.is_symlink() or not wf.is_file():
                 continue
             wf_text = _read_utf8(wf, wf.name)
+            parsed_wf: Any = _UNSET
+            if yaml_mod is not None:
+                try:
+                    parsed_wf = _base_load_yaml(yaml_mod, wf_text)
+                except yaml_mod.YAMLError:
+                    parsed_wf = None
             is_managed = wf.name in managed_wf_set
-            for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY, include_expressions=True):
+            for cand_url in _extract_workflow_env_scalars(wf_text, STANDALONE_REPO_URL_KEY, include_expressions=True, parsed_wf=parsed_wf):
                 if "${{" in cand_url:
                     if is_managed:
                         raise UpgradeError(
@@ -2137,7 +2178,7 @@ def _detect_standalone_pin(
                             config_valid=True,
                         )
                     recovered_url = validated_url
-            for src_dir in _extract_workflow_env_scalars(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR", include_expressions=True):
+            for src_dir in _extract_workflow_env_scalars(wf_text, "CODE_MOWER_STANDALONE_SOURCE_DIR", include_expressions=True, parsed_wf=parsed_wf):
                 if "${{" in src_dir:
                     if is_managed:
                         raise UpgradeError(
@@ -2161,7 +2202,7 @@ def _detect_standalone_pin(
                         )
                     recovered_src = src_dir
             cand_refs = [
-                *_extract_workflow_env_scalars(wf_text, STANDALONE_REF_KEY, include_expressions=True),
+                *_extract_workflow_env_scalars(wf_text, STANDALONE_REF_KEY, include_expressions=True, parsed_wf=parsed_wf),
                 *_extract_workflow_shell_refs(wf_text, include_expressions=True),
             ]
             for cand_ref in cand_refs:
@@ -3779,6 +3820,8 @@ def _validate_existing_workflow_against_target(
     pin: str | None,
     template_raw_text: str | None = None,
 ) -> None:
+    if existing == target_rendered:
+        return
     ex_jobs = _extract_workflow_jobs_and_uses(existing)
     gen_jobs = _extract_workflow_jobs_and_uses(target_rendered)
     if extra_jobs := sorted(jid for jid in ex_jobs if jid not in gen_jobs):
@@ -4169,7 +4212,7 @@ def run_upgrade(
                 if rendered and not rendered.endswith("\n"):
                     rendered += "\n"
                 rendered += f"export {exp_k}\n"
-        if existing is not None and _is_github_workflow_path(rel_path):
+        if existing is not None and existing != rendered and _is_github_workflow_path(rel_path):
             raw_rendered = rendered
             base_secrets = set(GHA_SECRET_REF_RE.findall(raw_rendered))
             base_vars = set(GHA_VAR_REF_RE.findall(raw_rendered))

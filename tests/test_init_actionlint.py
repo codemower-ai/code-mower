@@ -129,6 +129,21 @@ class InitActionlintTests(unittest.TestCase):
         self.assertEqual(workflow.path, ".github/workflows/generated.yml")
         self.assertTrue(legacy_actionlint.is_github_workflow_path(workflow.path))
 
+    def test_self_hosted_runs_on_labels_fallback_on_empty_flow_map_values(self) -> None:
+        from code_mower import workflow_actionlint
+
+        wf_text = (
+            "name: flow-compat\n"
+            "on: {push:, pull_request:}\n"
+            "jobs:\n"
+            "  audit:\n"
+            "    runs-on: {labels: [self-hosted, custom-linux]}\n"
+        )
+        self.assertEqual(
+            workflow_actionlint.self_hosted_runs_on_labels(wf_text),
+            (("self-hosted", "custom-linux"),),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3641,6 +3641,23 @@ class UpgradeTests(unittest.TestCase):
                 (0, "ok", []),
             )
 
+    def test_yaml_loaders_fallback_from_libyaml_on_empty_flow_map_values(self) -> None:
+        yaml_mod = upgrade._load_yaml_module()
+        self.assertIsNotNone(yaml_mod)
+        text = (
+            "name: flow-compat\n"
+            "on: {push:, pull_request:}\n"
+            "jobs:\n"
+            "  audit:\n"
+            "    runs-on: {labels: [self-hosted, custom-linux]}\n"
+            "    env:\n"
+            "      MODE: fast\n"
+        )
+        safe_parsed = upgrade._safe_load_yaml(yaml_mod, text)
+        base_parsed = upgrade._base_load_yaml(yaml_mod, text)
+        self.assertEqual(safe_parsed["jobs"]["audit"]["runs-on"]["labels"], ["self-hosted", "custom-linux"])
+        self.assertEqual(base_parsed["jobs"]["audit"]["env"]["MODE"], "fast")
+
 
 if __name__ == "__main__":
     unittest.main()
