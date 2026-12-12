@@ -24,6 +24,7 @@
         "authoritative_source": "latest_attested_publication_comment",
         "require_workflow_attestation": {
           "verifier": "code_mower.audit_publication.attested",
+          "allow_manual_substitute": false,
           "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION",
           "publication_workflow": ".github/workflows/local-audit-publication.yml",
           "receipt_job_binding": "comment_id_and_canonical_metadata_sha256",
@@ -39,6 +40,7 @@
         "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer"
       },
       "wakeup_commands": [
+        "gh api repos/${REPO}",
         "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments",
         "gh api repos/${REPO}/actions/runs/${RUN_ID}",
         "gh api --paginate repos/${REPO}/actions/runs/${RUN_ID}/jobs"

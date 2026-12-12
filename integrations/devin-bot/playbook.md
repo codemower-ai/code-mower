@@ -33,9 +33,10 @@ Copy this playbook into Devin for any repository governed by Code Mower.
   into sequential stacked PRs.
 - Run focused local tests and linters, commit your changes, then run advisory
   preflight after committing and before every push (always pass
-  `--base origin/<base-branch>` when targeting a branch other than `main`):
+  `--base origin/<base-branch>` when targeting a branch other than `main`; set
+  `PREFLIGHT_LANE=claude` or `codex` in single-reviewer workspaces):
   ```bash
-  code-mower preflight --builder devin --base origin/<base-branch>
+  code-mower preflight --builder devin --base origin/<base-branch> --lane "${PREFLIGHT_LANE:-auto}"
   ```
 - Fix every blocking finding (exit `1`), recommit (preserving `CODE_MOWER_BUILDER:devin`), and rerun preflight until it exits `0`; on exit `2` or any non-zero CLI/auth/execution error, **stop without pushing** and report the blocker to the maintainer.
 - Preflight is **advisory only**: it never replaces external Claude/Codex audits and never satisfies `code-mower/gate`.
@@ -47,16 +48,17 @@ When `codex-audit-blocked` or `claude-audit-blocked` is applied to a `builder:de
 1. **Check out and verify head SHA freshness:** Check out the PR branch/SHA first and verify `<PR_HEAD_SHA>` matches **both** the current remote PR head and local `git rev-parse HEAD`. If the PR has already moved past `<PR_HEAD_SHA>`, **skip the stale wakeup** and exit without pushing.
 2. **Fetch, attest, and extract findings directly from the verified publication comment for `<PR_HEAD_SHA>`:**
    ```bash
+   gh api repos/owner/repo
    gh api --paginate repos/owner/repo/issues/<N>/comments
    gh api repos/owner/repo/actions/runs/<RUN_ID>
    gh api --paginate repos/owner/repo/actions/runs/<RUN_ID>/jobs
    ```
-   Do not trust `github-actions[bot]` login + timestamp alone: verify the **latest comment** for the triggering lane using `code_mower.audit_publication.attested()` (or its exact two-part check): (a) `/actions/runs/<RUN_ID>` and `/actions/runs/<RUN_ID>/jobs` confirm a completed `.github/workflows/local-audit-publication.yml` run with a single successful receipt job (`receipt_name(metadata, comment_id)`) binding `comment_id` to the SHA-256 of the canonical `CODE_MOWER_AUDIT_PUBLICATION` metadata JSON for exact `<PR_HEAD_SHA>`, and (b) the rendered comment body matches `CODE_MOWER_AUDIT_RUN` (`run_id`, `comment_id`, and `body_sha256` against the comment body). Verify its verdict is `"BLOCKED"`: if the latest attested verdict for `<PR_HEAD_SHA>` is already `"PASS"`, **skip editing** as superseded; if `"UNKNOWN"`, missing, or receipt/attestation fails, **stop and escalate to the maintainer**. Act **only** on complete, non-truncated findings (`findings` non-empty, `findings_truncated: false` / `complete: true`, extracted from `CODE_MOWER_AUDIT_PUBLICATION` / `CODE_MOWER_AUDIT_FINDINGS` in **that exact verified comment**). If findings are omitted/metadata-only or truncated, **stop immediately and escalate to the maintainer** (no fallback to older or unattested comments). (`code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json` is an optional human-readable convenience CLI only, not an unattested source of truth for automated edits.)
+   Do not trust `github-actions[bot]` login + timestamp or any manual substitute check: verify the **latest comment** for the triggering lane exclusively by calling `code_mower.audit_publication.attested()` directly (which verifies repository, default branch, `repository_dispatch` event, `run_attempt == 1`, completed `.github/workflows/local-audit-publication.yml` run, receipt job `receipt_name(metadata, comment_id)` binding `comment_id` to canonical `CODE_MOWER_AUDIT_PUBLICATION` metadata SHA-256 for exact `<PR_HEAD_SHA>`, and canonical rendered body matching `CODE_MOWER_AUDIT_RUN` `run_id`/`comment_id`/`body_sha256`). Verify its verdict is `"BLOCKED"`: if the latest attested verdict for `<PR_HEAD_SHA>` is already `"PASS"`, **skip editing** as superseded; if `"UNKNOWN"`, missing, or `attested()` fails, **stop and escalate to the maintainer**. Act **only** on complete, non-truncated findings (`findings` non-empty, `findings_truncated: false` / `complete: true`) extracted from the `CODE_MOWER_AUDIT_PUBLICATION` / `CODE_MOWER_AUDIT_FINDINGS` metadata verified by `attested()`. If findings are omitted/metadata-only or truncated, **stop immediately and escalate to the maintainer** (no fallback to older or unattested comments). (`code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json` is an optional human-readable convenience CLI only, not an unattested source of truth for automated edits.)
 3. **Fix findings and verify locally:** Published structured findings carry only `(severity, file, line, finding_id, minimized title)` while full review prose stays on the audit runner host. Address every blocking `P0`, `P1`, and `P2` finding cleanly with targeted tests and linters; if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**.
 4. **Commit first:** Commit your fix with `CODE_MOWER_BUILDER:devin` directly above `Co-Authored-By:` (no blank line).
 5. **Run preflight after committing and before pushing:**
    ```bash
-   code-mower preflight --builder devin --base origin/<base-branch>
+   code-mower preflight --builder devin --base origin/<base-branch> --lane "${PREFLIGHT_LANE:-auto}"
    ```
    (Use `--base origin/main` or omit `--base` for `main`; always pass `--base origin/<base-branch>` for non-default target branches.) Require `preflight` to exit `0` before pushing: on exit `1` (blocking findings), fix, recommit, and rerun; on exit `2` or any other non-zero CLI/auth/execution error, **stop without pushing** and report the blocker to the maintainer.
 6. **Push:** Push the verified commit to the same PR branch. Fresh audits for the new head SHA require `needs-claude-audit` and `needs-codex-audit` to be re-applied by the repo's trusted dispatcher, maintainer request, or configured auto-rearm workflow (never self-applied by Devin).

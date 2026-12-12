@@ -71,18 +71,16 @@ class CompanionBotsContractTests(unittest.TestCase):
                 {
                     "authoritative_source": "latest_attested_publication_comment",
                     "require_workflow_attestation": {
-                        "verifier": "code_mower.audit_publication.attested",
+                        "verifier": "code_mower.audit_publication.attested", "allow_manual_substitute": False,
                         "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION",
                         "publication_workflow": audit_publication.WORKFLOW,
                         "receipt_job_binding": "comment_id_and_canonical_metadata_sha256",
                         "audit_run_marker": "CODE_MOWER_AUDIT_RUN",
                         "body_binding_fields": ["run_id", "comment_id", "body_sha256"],
                     },
-                    "require_triggering_lane_verdict": "BLOCKED",
-                    "on_superseding_pass_verdict": "skip_without_editing",
+                    "require_triggering_lane_verdict": "BLOCKED", "on_superseding_pass_verdict": "skip_without_editing",
                     "on_unknown_missing_or_unattested": "stop_and_escalate_to_maintainer",
-                    "require_complete_non_empty_findings": True,
-                    "require_findings_truncated_false": True,
+                    "require_complete_non_empty_findings": True, "require_findings_truncated_false": True,
                     "allow_comment_fallback": False,
                     "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer",
                 },
@@ -92,7 +90,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("commands", fix_t, "fix-blocked-audit must separate wakeup and post-commit commands")
             self.assertEqual(
                 fix_t["wakeup_commands"],
-                ["gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments", "gh api repos/${REPO}/actions/runs/${RUN_ID}", "gh api --paginate repos/${REPO}/actions/runs/${RUN_ID}/jobs"],
+                ["gh api repos/${REPO}", "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments", "gh api repos/${REPO}/actions/runs/${RUN_ID}", "gh api --paginate repos/${REPO}/actions/runs/${RUN_ID}/jobs"],
             )
             findings_cmd = "code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"
             self.assertIn(findings_cmd, fix_t["optional_inspection_commands"])
@@ -138,7 +136,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("self-update &&", combined)
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
-                for dedup_tok in ("fix_round_mentions", "fix-round-dispatch.yml", "DISPATCH_TOKEN"):
+                for dedup_tok in ("fix_round_mentions", "fix-round-dispatch.yml", "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor"):
                     self.assertIn(dedup_tok, readme, f"grok README missing duplicate-dispatch note {dedup_tok!r}")
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
@@ -148,10 +146,9 @@ class CompanionBotsContractTests(unittest.TestCase):
                 self.assertIn(token, readme, f"{vendor} README missing {token!r}")
             for required in (
                 f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
-                f"code-mower preflight --builder {vendor} --base origin/<base-branch>",
-                "gh api --paginate repos/owner/repo/issues/<N>/comments",
-                "gh api repos/owner/repo/actions/runs/<RUN_ID>",
-                "gh api --paginate repos/owner/repo/actions/runs/<RUN_ID>/jobs",
+                f'code-mower preflight --builder {vendor} --base origin/<base-branch> --lane "${{PREFLIGHT_LANE:-auto}}"',
+                "gh api repos/owner/repo", "gh api --paginate repos/owner/repo/issues/<N>/comments",
+                "gh api repos/owner/repo/actions/runs/<RUN_ID>", "gh api --paginate repos/owner/repo/actions/runs/<RUN_ID>/jobs",
                 "code_mower.audit_publication.attested()",
                 "code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json",
                 "git rev-parse HEAD", '"BLOCKED"', "findings_truncated: false", "complete: true",
@@ -163,14 +160,15 @@ class CompanionBotsContractTests(unittest.TestCase):
                 self.assertIn(required, combined, f"{vendor} docs missing {required!r}")
             fix_loop = guide.split("## 4. Auto-Fix Loop on Blocked Audits", maxsplit=1)[1]
             fix_loop_norm = " ".join(fix_loop.lower().split())
+            self.assertNotIn("or its exact two-part check", fix_loop_norm)
             for phrase in (
-                "skip the stale wakeup", "remote pr head", "receipt_name(metadata, comment_id)",
-                "sha-256 of the canonical `code_mower_audit_publication` metadata json",
+                "skip the stale wakeup", "remote pr head", "manual substitute",
+                "exclusively by calling `code_mower.audit_publication.attested()` directly",
+                "receipt_name(metadata, comment_id)", "canonical `code_mower_audit_publication` metadata sha-256",
                 'verify its verdict is `"blocked"`', "**skip editing** as superseded",
-                'if `"unknown"`, missing, or receipt/attestation fails, **stop and escalate to the maintainer**',
-                "that exact verified comment", "no fallback to older or unattested comments",
-                "optional human-readable convenience cli only",
-                "(severity, file, line, finding_id, minimized title)",
+                'if `"unknown"`, missing, or `attested()` fails, **stop and escalate to the maintainer**',
+                "verified by `attested()`", "no fallback to older or unattested comments",
+                "optional human-readable convenience cli only", "(severity, file, line, finding_id, minimized title)",
                 "if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**",
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
@@ -178,7 +176,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             ):
                 self.assertIn(phrase, fix_loop_norm, f"{vendor} fix-loop missing {phrase!r}")
             commit_idx = fix_loop.index("Commit first:")
-            preflight_idx = fix_loop.index(f"code-mower preflight --builder {vendor} --base origin/<base-branch>")
+            preflight_idx = fix_loop.index(f'code-mower preflight --builder {vendor} --base origin/<base-branch> --lane "${{PREFLIGHT_LANE:-auto}}"')
             push_idx = fix_loop.index("**Push:**")
             self.assertLess(commit_idx, preflight_idx, f"{vendor} fix-loop must commit before running preflight")
             self.assertLess(preflight_idx, push_idx, f"{vendor} fix-loop must run preflight before pushing")
