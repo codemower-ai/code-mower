@@ -34,11 +34,7 @@ AGENT_RULES_MAX_LINES_RE = re.compile(r"(?m)^-\s+\*\*PR size target:\*\*\s+`<=\s
 AGENT_RULES_BUILDERS_RE = re.compile(r"(?m)^-\s+\*\*Configured builders:\*\*\s+([^\r\n(]+)")
 AGENT_RULES_HISTORICAL_TEMPLATES: tuple[str, ...] = (
     # v1.8.0 canonical template
-    "# Code Mower Agent Rules\n\nSingle canonical ruleset managed by Code Mower. Point `AGENTS.md` / `CLAUDE.md` here: `{pointer}`\n\n- **Policy profile:** `{profile_name}` (blocking severities: `{blocking}`)\n- **PR size target:** `<= {limit}` changed lines per PR\n{builders_line}\n\n"
-    "## Provenance and Cross-Vendor Review\n- End every agent-authored commit with a blank line and trailer `CODE_MOWER_BUILDER:<vendor>`, substituting your own active vendor identity (works on any branch name; enforced by PR-side author-exclusion).\n- Preserve builder trailers when amending, rebasing, or squashing commits.\n- Never self-audit your own PR, and never strip or mislabel builder provenance to bypass independent cross-vendor review.\n- Local preflight is advisory only; it does not replace revision-bound peer audits or `code-mower/gate`.\n\n"
-    "## Pre-Push Preflight and Focused Checks\n- Commit changes, then run `code-mower preflight --builder <vendor>` (using your own active vendor) before every push (including fix rounds; pass `--base <target-ref>` for non-default targets).\n- Fix blocking findings and rerun preflight on the updated commit; if preflight cannot run, report the blocker instead of self-auditing.\n- Run focused local tests and linters for the changed files before pushing.\n\n"
-    "## PR Size and Implementation Discipline\n- Keep each PR at `<= {limit}` changed lines whenever practical; split larger work into sequential stacked PRs.\n- Do not hand-roll complex parsers; prefer standard library modules or existing repository helpers.\n\n"
-    "## Repository-Level Workflow Upgrades\n- Follow `docs/upgrade-existing-repo.md` (and inspect drift with `code-mower migration setup-drift`) in a single repository-level upgrade PR; never open duplicate per-agent PRs for workflow or rules upgrades.\n- Review staged workflow diffs and validate regenerated workflows with `actionlint` before merging.\n",
+    "# Code Mower Agent Rules\n\nSingle canonical ruleset managed by Code Mower. Point `AGENTS.md` / `CLAUDE.md` here: `{pointer}`\n\n- **Policy profile:** `{profile_name}` (blocking severities: `{blocking}`)\n- **PR size target:** `<= {limit}` changed lines per PR\n{builders_line}\n\n## Provenance and Cross-Vendor Review\n- End every agent-authored commit with a blank line and trailer `CODE_MOWER_BUILDER:<vendor>`, substituting your own active vendor identity (works on any branch name; enforced by PR-side author-exclusion).\n- Preserve builder trailers when amending, rebasing, or squashing commits.\n- Never self-audit your own PR, and never strip or mislabel builder provenance to bypass independent cross-vendor review.\n- Local preflight is advisory only; it does not replace revision-bound peer audits or `code-mower/gate`.\n\n## Pre-Push Preflight and Focused Checks\n- Commit changes, then run `code-mower preflight --builder <vendor>` (using your own active vendor) before every push (including fix rounds; pass `--base <target-ref>` for non-default targets).\n- Fix blocking findings and rerun preflight on the updated commit; if preflight cannot run, report the blocker instead of self-auditing.\n- Run focused local tests and linters for the changed files before pushing.\n\n## PR Size and Implementation Discipline\n- Keep each PR at `<= {limit}` changed lines whenever practical; split larger work into sequential stacked PRs.\n- Do not hand-roll complex parsers; prefer standard library modules or existing repository helpers.\n\n## Repository-Level Workflow Upgrades\n- Follow `docs/upgrade-existing-repo.md` (and inspect drift with `code-mower migration setup-drift`) in a single repository-level upgrade PR; never open duplicate per-agent PRs for workflow or rules upgrades.\n- Review staged workflow diffs and validate regenerated workflows with `actionlint` before merging.\n",
 )
 HTTPS_REPO_URL_RE = re.compile(
     r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*"
@@ -1796,9 +1792,9 @@ def _resolve_config_path(repo_root: Path, config_arg: str | None, *, allow_custo
     cand = Path(config_arg).expanduser()
     if not cand.is_absolute() and ".." not in cand.parts and ((repo_root / cand).exists() or (repo_root / cand).is_symlink()):
         resolved_path = _validate_managed_path(repo_root, cand.as_posix())
+    elif (allow_custom and not cand.is_absolute()) or cand.is_symlink() or not cand.is_file():
+        raise UpgradeError(f"invalid or missing config path: {config_arg}")
     else:
-        if cand.is_symlink() or not cand.is_file():
-            raise UpgradeError(f"invalid or missing config path: {config_arg}")
         resolved_path = cand.resolve()
     if allow_custom:
         if not resolved_path.is_file():
@@ -1874,7 +1870,7 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
     raise UpgradeError(f"cannot infer active profile ({', '.join(sorted(map(str, profiles)))}); pass --profile <name>", config_valid=True)
 
 
-def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str | None, init_mod: Any, *, config_label: str = "code-mower.yml", skip_symlink_workflows: bool = False) -> tuple[str, ...]:
+def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str | None, init_mod: Any, *, config_label: str = "code-mower.yml", pin_only: bool = False) -> tuple[str, ...]:
     owner = cfg.get("owner_surface")
     configured_builders: tuple[str, ...] | None = None
     if isinstance(owner, Mapping) and "lane_runner_builders" in owner:
@@ -1928,7 +1924,7 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         try:
             cand = _validate_managed_path(repo_root, rel)
         except UpgradeError:
-            if skip_symlink_workflows and _is_github_workflow_path(rel):
+            if pin_only and _is_github_workflow_path(rel):
                 return None
             raise
         return cand if cand.is_file() else None
@@ -1938,6 +1934,13 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         for rel in (".github/workflows/dispatch-lanes.yml", ".github/workflows/dispatch-lanes.yaml")
         if _existing_file(rel) is not None
     ]
+    def _has_cm_dispatch_meta(rel: str) -> bool:
+        try:
+            return "CODE_MOWER_BUILDER_LANES_JSON" in _read_utf8(_validate_managed_path(repo_root, rel), rel)
+        except UpgradeError:
+            return False
+    unrelated_dispatch = {rel for rel in dispatch_candidates if pin_only and not _has_cm_dispatch_meta(rel)}
+    dispatch_candidates = [rel for rel in dispatch_candidates if rel not in unrelated_dispatch]
     if len(dispatch_candidates) > 1:
         raise UpgradeError(
             "conflicting .github/workflows/dispatch-lanes.yml and .github/workflows/dispatch-lanes.yaml; reconcile manually",
@@ -1964,6 +1967,8 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
                         config_valid=True,
                     ) from exc
             return tuple(dict.fromkeys(detected))
+        if pin_only:
+            unrelated_dispatch.add(dispatch_rel)
 
     known_lanes = set(getattr(init_mod, "BUILDER_DEFAULT_DOC_SLUGS", ("claude", "codex", "cursor", "devin"))) | set(
         getattr(init_mod, "BUILDER_ALIAS_TO_LANE", ())
@@ -2004,7 +2009,7 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
             if _is_github_workflow_path(p) and p.endswith(".yml")
         ),
     })
-    repo_only = [{"path": p, "classification": "repo-only"} for p in builder_infra_paths if _existing_file(p) is not None]
+    repo_only = [{"path": p, "classification": "repo-only"} for p in builder_infra_paths if p not in unrelated_dispatch and _existing_file(p) is not None]
     hint = cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False)
     for x in hint.get("suggested_builders") or ():
         _add_lane(str(x))
@@ -4241,8 +4246,7 @@ def _update_standalone_pin_ref_in_place(pin_text: str, pin_ref: str) -> str:
     has_standalone_export = any((s := _split_pin_comment(ln[:-1] if ln.endswith("\n") else ln)[0].strip()).startswith(("export ", "export\t")) and "=" not in s and STANDALONE_REF_KEY in s.split()[1:] for ln in lines)
     need_export_line = has_export_assign and not has_standalone_export
     for idx, ln in enumerate(lines):
-        eol = "\n" if ln.endswith("\n") else ""
-        line_body = ln[:-1] if eol else ln
+        eol, line_body = ("\n", ln[:-1]) if ln.endswith("\n") else ("", ln)
         code_ln = _split_pin_comment(line_body)[0].strip()
         key, sep, raw_val = line_body.partition("=")
         if not code_ln or "=" not in code_ln or not sep or _parse_pin_assignment_key(key) != STANDALONE_REF_KEY:
@@ -4395,29 +4399,28 @@ def _run_pin_only_upgrade(
         raise UpgradeError(f"invalid config: audit.policy_profile must be one of {', '.join(POLICY_PROFILE_NAMES)}") from exc
     policy_profile, max_pr_lines, existing_builders = cfg_policy, cm_agent_rules.DEFAULT_MAX_PR_LINES, ()
     existing_policy, invalid_rules_meta = cm_agent_rules.DEFAULT_POLICY_PROFILE, False
+    def _try_meta(fn: Any, default: Any) -> Any:
+        nonlocal invalid_rules_meta
+        try:
+            return fn()
+        except ValueError:
+            invalid_rules_meta = True
+            return default
     if existing_rules is not None:
         if m := AGENT_RULES_POLICY_RE.search(existing_rules):
-            try:
-                existing_policy = cm_agent_rules._validate_policy_profile(m.group(1).strip())
-                if not has_cfg_policy:
-                    policy_profile = existing_policy
-            except ValueError:
-                invalid_rules_meta = True
+            existing_policy = _try_meta(lambda: cm_agent_rules._validate_policy_profile(m.group(1).strip()), existing_policy)
+            if not has_cfg_policy and not invalid_rules_meta:
+                policy_profile = existing_policy
         if m := AGENT_RULES_MAX_LINES_RE.search(existing_rules):
-            try:
-                max_pr_lines = cm_agent_rules._validate_max_pr_lines(int(m.group(1)))
-            except ValueError:
-                invalid_rules_meta = True
+            max_pr_lines = _try_meta(lambda: cm_agent_rules._validate_max_pr_lines(int(m.group(1))), max_pr_lines)
         if m := AGENT_RULES_BUILDERS_RE.search(existing_rules):
-            try:
-                if not (tokens := re.findall(r"`([^`\r\n]+)`", m.group(1))):
-                    raise ValueError("configured builders line contains no valid builder tokens")
-                existing_builders = cm_agent_rules._validate_builders(tokens)
-            except ValueError:
+            if tokens := re.findall(r"`([^`\r\n]+)`", m.group(1)):
+                existing_builders = _try_meta(lambda: cm_agent_rules._validate_builders(tokens), existing_builders)
+            else:
                 invalid_rules_meta = True
     init_mod = cm_migration._load_init_module()
     has_cfg_builders = isinstance(loaded_cfg.get("owner_surface"), Mapping) and "lane_runner_builders" in loaded_cfg["owner_surface"]
-    builder_lanes = existing_builders if (builders is None and not has_cfg_builders and existing_builders) else _detect_builders(repo_root, loaded_cfg, builders, init_mod, config_label=cfg_rel or "code-mower.yml", skip_symlink_workflows=True)
+    builder_lanes = existing_builders if (builders is None and not has_cfg_builders and existing_builders) else _detect_builders(repo_root, loaded_cfg, builders, init_mod, config_label=cfg_rel or "code-mower.yml", pin_only=True)
     rendered_rules = cm_agent_rules.render_agent_rules_markdown(max_pr_lines=max_pr_lines, builders=builder_lanes, policy_profile=policy_profile)
     is_canonical = not invalid_rules_meta and (
         existing_rules is None or force or _matches_known_agent_rules_baseline(existing_rules, max_pr_lines=max_pr_lines, builders=existing_builders, policy_profile=existing_policy, cm_agent_rules=cm_agent_rules, baselines=_load_workflow_baselines(_resolve_template_source_root(init_mod, repo_root), Path(init_mod.__file__).resolve().parent))
@@ -4490,11 +4493,7 @@ def run_upgrade(
         raise UpgradeError(f"invalid or symlinked repo root: {raw_repo}")
     repo_root = raw_repo.resolve()
     if pin_only:
-        return _run_pin_only_upgrade(
-            repo_root=repo_root, mode=mode, pin=pin, builders=builders, config=config, profile=profile,
-            no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs,
-            replace_workflows=replace_workflows, force=force,
-        )
+        return _run_pin_only_upgrade(repo_root=repo_root, mode=mode, pin=pin, builders=builders, config=config, profile=profile, no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs, replace_workflows=replace_workflows, force=force)
     if force:
         raise UpgradeError("--force is only supported with --pin-only")
     config_path, config_rel = _resolve_config_path(repo_root, config)

@@ -3659,18 +3659,20 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(base_parsed["jobs"]["audit"]["env"]["MODE"], "fast")
 
 
+    def _run_upgrade_cli(self, *args: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            return upgrade.main(list(args)), out.getvalue()
+
     def test_missing_config_error_hints_pin_only_and_init(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "no_cfg"
             repo.mkdir(parents=True)
             with self.assertRaises(upgrade.UpgradeError) as ctx:
                 upgrade.run_upgrade(repo=repo, no_actionlint=True)
-            self.assertTrue("--pin-only" in str(ctx.exception) and "code-mower init" in str(ctx.exception))
-            out = io.StringIO()
-            with redirect_stdout(out):
-                rc = upgrade.main(["--repo", str(repo), "--json"])
-            payload = json.loads(out.getvalue())
-            self.assertTrue((rc, payload["status"]) == (upgrade.EXIT_ERROR, "error") and "--pin-only" in payload["error"])
+            rc, raw = self._run_upgrade_cli("--repo", str(repo), "--json")
+            payload = json.loads(raw)
+            self.assertTrue("--pin-only" in str(ctx.exception) and "code-mower init" in str(ctx.exception) and (rc, payload["status"]) == (upgrade.EXIT_ERROR, "error") and "--pin-only" in payload["error"])
 
     def test_pin_only_managed_files_and_readonly_workflow_advisories(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3680,12 +3682,7 @@ class UpgradeTests(unittest.TestCase):
             (repo / ".gitignore").write_text(".code-mower/\n", encoding="utf-8")
             pin_file, wf = repo / "tools" / "code_mower_standalone_pin.env", repo / ".github" / "workflows" / "custom.yml"
             orig_pin = '# Header\nCODE_MOWER_STANDALONE_REPO_URL="https://github.com/example/code-mower.git"\nCODE_MOWER_STANDALONE_REF="v1.7.0" # keep\nCODE_MOWER_STANDALONE_EXTRA="keep"\n'
-            orig_wf = (
-                "name: Custom\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n"
-                "          # pip install code-mower==1.7.0\n          pip install code-mower==1.7.0\n          pip install code-mower==1.8\n"
-                "          pip install code-mower==v1.8.0\n          pip install code-mower==1.8.0 # old code-mower==1.7.0\n          pip install 'code-mower==1.7.0+secret'\n"
-                "          pip install my-code-mower==1.7.0\n          pip install 'code-mower==1.7.0,<1.8.0' code-mower==1.7.${{ inputs.patch }} code-mower==1.7.$PATCH\n          curl -fsSL https://example.com/code-mower==1.7.0.whl\n"
-            )
+            orig_wf = "name: Custom\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # pip install code-mower==1.7.0\n          pip install code-mower==1.7.0\n          pip install code-mower==1.8\n          pip install code-mower==v1.8.0\n          pip install code-mower==1.8.0 # old code-mower==1.7.0\n          pip install 'code-mower==1.7.0+secret'\n          pip install my-code-mower==1.7.0\n          pip install 'code-mower==1.7.0,<1.8.0' code-mower==1.7.${{ inputs.patch }} code-mower==1.7.$PATCH\n          curl -fsSL https://example.com/code-mower==1.7.0.whl\n"
             pin_file.write_text(orig_pin, encoding="utf-8")
             wf.write_text(orig_wf, encoding="utf-8")
             for kwargs in ({"pin_only": True}, {"pin": "../bad", "pin_only": True}, {"pin": "v1.8.0", "pin_only": True, "profile": "recommended"}, {"pin": "v1.8.0", "pin_only": True, "replace_workflows": True}):
@@ -3693,10 +3690,8 @@ class UpgradeTests(unittest.TestCase):
                     upgrade.run_upgrade(repo=repo, no_actionlint=True, **kwargs)
             chk_r, chk_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
             self.assertEqual((chk_c, chk_r["status"], chk_r["pin_only"], chk_r["package_version"], chk_r["summary"]["created"], chk_r["summary"]["updated"]), (upgrade.EXIT_DRIFT, "drift", True, "1.8.0", 1, 1))
-            self.assertEqual(chk_r["manual_review"], [
-                {"path": ".github/workflows/custom.yml", "line": 9, "found_version": "1.7.0", "target_version": "1.8.0", "advisory": True, "reason": "advisory: literal code-mower pin in custom workflow (not auto-edited by --pin-only)"},
-                {"path": ".github/workflows/custom.yml", "line": 13, "found_version": "<redacted>", "target_version": "1.8.0", "advisory": True, "reason": "advisory: literal code-mower pin in custom workflow (not auto-edited by --pin-only)"},
-            ])
+            adv_reason = "advisory: literal code-mower pin in custom workflow (not auto-edited by --pin-only)"
+            self.assertEqual(chk_r["manual_review"], [{"path": ".github/workflows/custom.yml", "line": 9, "found_version": "1.7.0", "target_version": "1.8.0", "advisory": True, "reason": adv_reason}, {"path": ".github/workflows/custom.yml", "line": 13, "found_version": "<redacted>", "target_version": "1.8.0", "advisory": True, "reason": adv_reason}])
             self.assertTrue("secret" not in json.dumps(chk_r) and "Custom workflows are never modified" in chk_r["scope_note"] and chk_r["validation"]["agent_rules_ignored_by_gitignore"])
             dry_r, dry_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", pin_only=True, dry_run=True, no_actionlint=True)
             self.assertTrue((dry_c, pin_file.read_text(encoding="utf-8"), wf.read_text(encoding="utf-8")) == (upgrade.EXIT_OK, orig_pin, orig_wf) and not (repo / ".code-mower" / "AGENT_RULES.md").exists() and "Advisory manual review hints (2):" in upgrade.render_upgrade_text(dry_r))
@@ -3704,12 +3699,9 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((app_c, app_r["status"], wf.read_text(encoding="utf-8")), (upgrade.EXIT_OK, "ok", orig_wf))
             pin_txt = pin_file.read_text(encoding="utf-8")
             self.assertTrue('CODE_MOWER_STANDALONE_REF="v1.8.0" # keep' in pin_txt and 'CODE_MOWER_STANDALONE_EXTRA="keep"' in pin_txt and (repo / ".code-mower" / "AGENT_RULES.md").is_file())
-            out = io.StringIO()
-            with redirect_stdout(out):
-                rc = upgrade.main(["--repo", str(repo), "--pin", "v1.8.0", "--pin-only", "--check", "--json", "--no-actionlint"])
-            payload = json.loads(out.getvalue())
-            self.assertEqual((rc, payload["status"], len(payload["manual_review"]), payload["summary"]["preserved"]), (upgrade.EXIT_OK, "ok", 2, 1))
-            self.assertTrue(any(f["path"] == ".github/workflows/custom.yml" and f["status"] == "preserved" for f in payload["files"]) and all(item["advisory"] is True for item in payload["manual_review"]))
+            rc, raw = self._run_upgrade_cli("--repo", str(repo), "--pin", "v1.8.0", "--pin-only", "--check", "--json", "--no-actionlint")
+            payload = json.loads(raw)
+            self.assertTrue((rc, payload["status"], len(payload["manual_review"]), payload["summary"]["preserved"]) == (upgrade.EXIT_OK, "ok", 2, 1) and any(f["path"] == ".github/workflows/custom.yml" and f["status"] == "preserved" for f in payload["files"]) and all(item["advisory"] is True for item in payload["manual_review"]))
             txt = upgrade.render_upgrade_text(payload)
             self.assertTrue("Note: `--pin-only` updates only" in txt and "managed pin-only files are up to date" in txt)
             rules_file = repo / ".code-mower" / "AGENT_RULES.md"
@@ -3719,7 +3711,6 @@ class UpgradeTests(unittest.TestCase):
             self.assertTrue(pres_c == upgrade.EXIT_OK and rules_file.read_text(encoding="utf-8") == custom_rules and any(f["path"] == ".code-mower/AGENT_RULES.md" and f["status"] == "preserved" for f in pres_r["files"]) and any("--force" in w for w in pres_r["warnings"]))
             frc_r, frc_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="claude", pin_only=True, force=True, no_actionlint=True)
             self.assertTrue((frc_c, frc_r["summary"]["updated"]) == (upgrade.EXIT_OK, 1) and "## Repo-Specific Customizations" not in rules_file.read_text(encoding="utf-8"))
-            from unittest.mock import patch
             from code_mower import agent_rules as cm_agent_rules
             orig_render = cm_agent_rules.render_agent_rules_markdown
             with patch.object(cm_agent_rules, "render_agent_rules_markdown", side_effect=lambda **kw: orig_render(**kw) + "\n## New Canonical v1.9 Section\n"):
@@ -3732,19 +3723,16 @@ class UpgradeTests(unittest.TestCase):
             rep_r, rep_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, force=True, no_actionlint=True)
             rep_txt = rules_file.read_text(encoding="utf-8")
             self.assertTrue((rep_c, rep_r["builders"]) == (upgrade.EXIT_OK, ["codex"]) and "- **Policy profile:** `regulated`" in rep_txt and "- **PR size target:** `<= 400`" in rep_txt and "- **Configured builders:** `codex`" in rep_txt)
-            pin_file.write_bytes(b'CODE_MOWER_STANDALONE_REF="v1.8.0"\r\n')
-            self.assertEqual(upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, check=True, no_actionlint=True)[1], upgrade.EXIT_DRIFT)
-            crlf_fix_r, crlf_fix_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
-            self.assertEqual((crlf_fix_c, crlf_fix_r["summary"]["updated"], pin_file.read_bytes()), (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_REF="v1.8.0"\n'))
-            pin_file.write_bytes(b'CODE_MOWER_STANDALONE_EXTRA="keep"\r\n')
-            crlf_r, crlf_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
-            self.assertEqual((crlf_c, crlf_r["summary"]["updated"], pin_file.read_bytes()), (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_EXTRA="keep"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n'))
-            pin_file.write_bytes(b'CODE_MOWER_STANDALONE_REF="v1.7.0" # old rationale\nOTHER=";"\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nTRAIL=foo\\ \nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\n  CODE_MOWER_STANDALONE_REF=#placeholder\n')
-            canon_r, canon_c = upgrade.run_upgrade(repo=repo, pin="v1.9.0", builders="codex", pin_only=True, no_actionlint=True)
-            self.assertTrue((canon_c, canon_r["summary"]["updated"], pin_file.read_bytes()) == (upgrade.EXIT_OK, 1, b'# old rationale\nOTHER=";"\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nTRAIL=foo\\ \nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\nCODE_MOWER_STANDALONE_REF="v1.9.0"\n') and "standalone_pin" in canon_r["preserved_customizations"])
-            pin_file.write_bytes(b"CODE_MOWER_STANDALONE_REF='v1.7.0'\nexport CODE_MOWER_STANDALONE_REF=\"v1.7.0\"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n")
-            dup_r, dup_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
-            self.assertEqual((dup_c, dup_r["summary"]["updated"], pin_file.read_bytes()), (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_REF="v1.8.0"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n'))
+            for raw_in, target_pin, expected_out, check_pres in (
+                (b'CODE_MOWER_STANDALONE_REF="v1.8.0"\r\n', "v1.8.0", b'CODE_MOWER_STANDALONE_REF="v1.8.0"\n', False),
+                (b'CODE_MOWER_STANDALONE_EXTRA="keep"\r\n', "v1.8.0", b'CODE_MOWER_STANDALONE_EXTRA="keep"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n', False),
+                (b'CODE_MOWER_STANDALONE_REF="v1.7.0" # old rationale\nOTHER=";"\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nTRAIL=foo\\ \nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\n  CODE_MOWER_STANDALONE_REF=#placeholder\n', "v1.9.0", b'# old rationale\nOTHER=";"\nESC="dir\\\\" # keep\nHASH=foo\\ #bar\nTRAIL=foo\\ \nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\nCODE_MOWER_STANDALONE_REF="v1.9.0"\n', True),
+                (b"CODE_MOWER_STANDALONE_REF='v1.7.0'\nexport CODE_MOWER_STANDALONE_REF=\"v1.7.0\"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n", "v1.8.0", b'CODE_MOWER_STANDALONE_REF="v1.8.0"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n', False),
+            ):
+                pin_file.write_bytes(raw_in)
+                self.assertEqual(upgrade.run_upgrade(repo=repo, pin=target_pin, builders="codex", pin_only=True, check=True, no_actionlint=True)[1], upgrade.EXIT_DRIFT)
+                up_r, up_c = upgrade.run_upgrade(repo=repo, pin=target_pin, builders="codex", pin_only=True, no_actionlint=True)
+                self.assertTrue((up_c, up_r["summary"]["updated"], pin_file.read_bytes()) == (upgrade.EXIT_OK, 1, expected_out) and (not check_pres or "standalone_pin" in up_r["preserved_customizations"]))
             self.assertEqual(upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, check=True, no_actionlint=True)[1], upgrade.EXIT_OK)
             with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
                 unr_r, unr_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, check=True, no_actionlint=True)
@@ -3767,7 +3755,17 @@ class UpgradeTests(unittest.TestCase):
                 sha_r, sha_c = upgrade.run_upgrade(repo=repo, pin=non_rel, pin_only=True, check=True, no_actionlint=True)
                 self.assertTrue((sha_c, sha_r["package_version"], sha_r["manual_review"]) == (upgrade.EXIT_OK, None, []) and any("not mapped to PyPI versions" in w for w in sha_r["warnings"]) and any(f["path"] == ".github/workflows/ci.yml" and f["status"] == "preserved" for f in sha_r["files"]))
             (repo / "code-mower.yml").mkdir()
-            custom_cfg = repo / "custom-config.yml"
+            custom_cfg, cwd_dir = repo / "custom-config.yml", Path(tmp) / "other_cwd"
+            cwd_dir.mkdir()
+            (cwd_dir / "cwd-only.yml").write_text("audit:\n  policy_profile: solo\n", encoding="utf-8")
+            orig_cwd = Path.cwd()
+            try:
+                os.chdir(cwd_dir)
+                with self.assertRaises(upgrade.UpgradeError):
+                    upgrade.run_upgrade(repo=repo, config="cwd-only.yml", pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
+                self.assertEqual(upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[1], upgrade.EXIT_DRIFT)
+            finally:
+                os.chdir(orig_cwd)
             custom_cfg.write_text("audit:\n  policy_profile: regulated\nowner_surface:\n  lane_runner_builders:\n    - claude\n    - codex\n", encoding="utf-8")
             cfg_r, cfg_c = upgrade.run_upgrade(repo=repo, config="custom-config.yml", pin="v1.8.0", pin_only=True, no_actionlint=True)
             rules_path = repo / ".code-mower" / "AGENT_RULES.md"
@@ -3775,34 +3773,36 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as conf_ctx:
                 upgrade.run_upgrade(repo=repo, config="custom-config.yml", builders="claude", pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
             self.assertIn("custom-config.yml", str(conf_ctx.exception))
+            disp_wf = repo / ".github" / "workflows" / "dispatch-lanes.yml"
+            rules_path.unlink(missing_ok=True)
+            disp_wf.write_text("name: Custom Dispatch\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo custom\n", encoding="utf-8")
+            unrel_r, unrel_c = upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
+            self.assertEqual((unrel_c, unrel_r["builders"]), (upgrade.EXIT_DRIFT, []))
             for setup_fn, extra_args, exp_token, secret in (
                 (lambda: custom_cfg.write_text("audit:\n  policy_profile: secret-invalid-profile\n", encoding="utf-8"), ["--config", "custom-config.yml"], "audit.policy_profile", "secret-invalid-profile"),
                 (lambda: custom_cfg.write_text('owner_surface:\n  lane_runner_builders:\n    - "secret-BAD-lane!"\n', encoding="utf-8"), ["--config", "custom-config.yml"], "owner_surface.lane_runner_builders", "secret-BAD-lane!"),
                 (lambda: custom_cfg.write_text("owner_surface:\n  lane_runner_builders:\n    - true\n", encoding="utf-8"), ["--config", "custom-config.yml"], "owner_surface.lane_runner_builders", "True"),
                 (lambda: custom_cfg.write_text("owner_surface: {}\n", encoding="utf-8"), ["--config", "custom-config.yml", "--builders", "secret-BAD-cli!"], "--builders", "secret-BAD-cli!"),
-                (lambda: (rules_path.unlink(missing_ok=True), (repo / ".github" / "workflows" / "dispatch-lanes.yml").write_text('name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: \'[{"lane": "secret-BAD-disp!"}]\'\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n', encoding="utf-8")), ["--config", "custom-config.yml"], "CODE_MOWER_BUILDER_LANES_JSON", "secret-BAD-disp!"),
-                (lambda: (rules_path.unlink(missing_ok=True), (repo / ".github" / "workflows" / "dispatch-lanes.yml").write_text(f"name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: '[{ '9' * 5000 }]'\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")), ["--config", "custom-config.yml"], "dispatch-lanes.yml", "9" * 100),
-                (lambda: (rules_path.unlink(missing_ok=True), (repo / ".github" / "workflows" / "dispatch-lanes.yml").write_text("[" * 2000 + "]" * 2000 + "\n", encoding="utf-8")), ["--config", "custom-config.yml"], "dispatch-lanes.yml", "RecursionError"),
-                (lambda: ((repo / ".github" / "workflows" / "dispatch-lanes.yml").unlink(missing_ok=True), rules_path.unlink(missing_ok=True), (repo / "tools").mkdir(exist_ok=True), (repo / "tools" / "code_mower_standalone_pin.env").write_text('CODE_MOWER_STANDALONE_REF="secret;bad-pin!"\n', encoding="utf-8")), ["--config", "custom-config.yml"], "CODE_MOWER_STANDALONE_REF", "secret;bad-pin!"),
+                (lambda: (rules_path.unlink(missing_ok=True), disp_wf.write_text('name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: \'[{"lane": "secret-BAD-disp!"}]\'\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n', encoding="utf-8")), ["--config", "custom-config.yml"], "CODE_MOWER_BUILDER_LANES_JSON", "secret-BAD-disp!"),
+                (lambda: (rules_path.unlink(missing_ok=True), disp_wf.write_text(f"name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: '[{ '9' * 5000 }]'\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")), ["--config", "custom-config.yml"], "dispatch-lanes.yml", "9" * 100),
+                (lambda: (rules_path.unlink(missing_ok=True), disp_wf.write_text("env:\n  CODE_MOWER_BUILDER_LANES_JSON: '" + "[" * 2000 + "]" * 2000 + "'\n", encoding="utf-8")), ["--config", "custom-config.yml"], "dispatch-lanes.yml", "RecursionError"),
+                (lambda: (disp_wf.unlink(missing_ok=True), rules_path.unlink(missing_ok=True), (repo / "tools").mkdir(exist_ok=True), (repo / "tools" / "code_mower_standalone_pin.env").write_text('CODE_MOWER_STANDALONE_REF="secret;bad-pin!"\n', encoding="utf-8")), ["--config", "custom-config.yml"], "CODE_MOWER_STANDALONE_REF", "secret;bad-pin!"),
             ):
                 setup_fn()
-                out = io.StringIO()
-                with redirect_stdout(out):
-                    erc = upgrade.main(["--repo", str(repo), "--pin", "v1.8.0", "--pin-only", "--check", "--json", "--no-actionlint", *extra_args])
-                val = out.getvalue()
+                erc, val = self._run_upgrade_cli("--repo", str(repo), "--pin", "v1.8.0", "--pin-only", "--check", "--json", "--no-actionlint", *extra_args)
                 self.assertTrue(erc == upgrade.EXIT_ERROR and exp_token in val and secret not in val and (exp_token != "dispatch-lanes.yml" or "--builders" in val), msg=exp_token)
             with self.assertRaises(upgrade.UpgradeError) as int_ctx:
                 upgrade._detect_builders(repo, {"owner_surface": {"lane_runner_builders": [123]}}, None, init, config_label="custom-config.yml")
             self.assertTrue("owner_surface.lane_runner_builders" in str(int_ctx.exception) and "123" not in str(int_ctx.exception))
             sym_repo, ext_wf, ext_dir = Path(tmp) / "pin_only_symlink_wf", Path(tmp) / "external.yml", Path(tmp) / "ext_wfs"
-            (sym_repo / ".github" / "workflows").mkdir(parents=True)
+            sym_wfs = sym_repo / ".github" / "workflows"
+            sym_wfs.mkdir(parents=True)
             ext_wf.write_text("name: Ext\non: push\n", encoding="utf-8")
-            (sym_repo / ".github" / "workflows" / "fix-round-dispatch.yml").symlink_to(ext_wf)
+            (sym_wfs / "fix-round-dispatch.yml").symlink_to(ext_wf)
             self.assertEqual(upgrade.run_upgrade(repo=sym_repo, pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[1], upgrade.EXIT_DRIFT)
-            (sym_repo / ".github" / "workflows" / "fix-round-dispatch.yml").unlink()
-            (sym_repo / ".github" / "workflows").rmdir()
+            shutil.rmtree(sym_wfs)
             ext_dir.mkdir()
-            (sym_repo / ".github" / "workflows").symlink_to(ext_dir)
+            sym_wfs.symlink_to(ext_dir)
             self.assertEqual(upgrade.run_upgrade(repo=sym_repo, pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)[1], upgrade.EXIT_DRIFT)
             (repo / "tools" / "code_mower_standalone_pin.env").unlink(missing_ok=True)
             huge_wf = f"name: HugeVer\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pip install code-mower=={'9' * 5000}\n      - run: pip install code-mower==1{'.1' * 5000}x\n      - run: echo {'code-mower[' * 8000}\n"
@@ -3810,11 +3810,8 @@ class UpgradeTests(unittest.TestCase):
             import time
             t0 = time.monotonic()
             adv = upgrade._scan_workflow_pin_advisories(huge_wf, "1.8.0", rel_path=".github/workflows/ci.yml")
-            self.assertTrue((time.monotonic() - t0) < 2.0 and [m["found_version"] for m in adv] == ["<redacted>", "<redacted>"])
-            hout = io.StringIO()
-            with redirect_stdout(hout):
-                hrc = upgrade.main(["--repo", str(repo), "--config", "custom-config.yml", "--pin", "v1.8.0", "--pin-only", "--check", "--json", "--no-actionlint", "--builders", "claude"])
-            self.assertTrue(hrc == upgrade.EXIT_DRIFT and [m["found_version"] for m in json.loads(hout.getvalue())["manual_review"]] == ["<redacted>", "<redacted>"])
+            hrc, hval = self._run_upgrade_cli("--repo", str(repo), "--config", "custom-config.yml", "--pin", "v1.8.0", "--pin-only", "--check", "--json", "--no-actionlint", "--builders", "claude")
+            self.assertTrue((time.monotonic() - t0) < 2.0 and [m["found_version"] for m in adv] == ["<redacted>", "<redacted>"] and hrc == upgrade.EXIT_DRIFT and [m["found_version"] for m in json.loads(hval)["manual_review"]] == ["<redacted>", "<redacted>"])
 
 if __name__ == "__main__":
     unittest.main()
