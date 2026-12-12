@@ -63,6 +63,7 @@ audit:
   # Optional blocking severity floor (default: ["P0", "P1", "P2"]).
   # P0 and P1 are mandatory and cannot be omitted; set ["P0", "P1"] to make
   # P2 findings advisory (non-blocking) while keeping them in comments/artifacts.
+  # Precedence (union floor): team/regulated profiles and critical-path escalation still keep P2 blocking.
   # blocker_severities: ["P0", "P1", "P2"]
 
 # Optional publication policy. Default is metadata-only (off).
