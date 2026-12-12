@@ -803,7 +803,10 @@ def _guardrail_retry_prompt(
     prompt: str,
     reason: str,
     changed_files: Tuple[str, ...],
+    *,
+    blocker_severities: Optional[Iterable[str]] = None,
 ) -> str:
+    blocking_slash, advisory_slash, _ = code_mower_config.blocker_severity_terms(blocker_severities)
     files = "\n".join(f"- {path}" for path in changed_files[:50])
     if len(changed_files) > 50:
         files += f"\n- ... {len(changed_files) - 50} additional file(s) omitted"
@@ -812,9 +815,10 @@ def _guardrail_retry_prompt(
         "Trusted wrapper retry instruction:\n"
         f"The previous structured verdict was rejected: {reason}. "
         "Return a fresh JSON verdict only. Do not use placeholder values such "
-        "as 'test', 'example', or 'placeholder'. P0/P1/P2 findings must cite a "
-        "file from the PR diff, using the repository-relative path or a unique "
-        "suffix. PR diff files:\n"
+        f"as 'test', 'example', or 'placeholder'. Blocking ({blocking_slash}) "
+        "findings must cite a file from the PR diff, using the repository-relative "
+        f"path or a unique suffix ({advisory_slash} findings are non-blocking advisory "
+        "findings and do not require a PR diff file citation). PR diff files:\n"
         f"{files}\n"
     )
 
@@ -1133,6 +1137,10 @@ def _review_prompt(
             "----- BEGIN TRUSTED REVIEW DOCTRINE -----\n"
             f"{review_doctrine.rstrip()}\n"
             "----- END TRUSTED REVIEW DOCTRINE -----\n"
+            f"Effective blocker-policy precedence: Verdict policy ({policy_text}) takes "
+            f"precedence over any default severity-blocking rules in the review doctrine above; "
+            f"report {advisory_slash} issues as non-blocking advisory findings and return "
+            f"verdict \"pass\" when no {blocking_slash} findings are present.\n"
         )
     plan_context_block = ""
     if plan_context_text.strip():
@@ -1681,11 +1689,14 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
     config = replace(
         config, base_ref=diff_context.fetched_base_ref or config.base_ref
     )
-    if config.blocker_severities is None:
-        trusted_blockers = code_mower_config.load_trusted_blocker_severities(local_repo, config.base_ref, _run_git)
-        if trusted_blockers is not None:
-            config = replace(config, blocker_severities=trusted_blockers)
-            print(f"  blocker policy: {code_mower_config.format_blocker_policy(trusted_blockers)}", file=sys.stderr, flush=True)
+    trusted_blockers, trusted_profile = code_mower_config.load_trusted_audit_policy(local_repo, config.base_ref, _run_git)
+    merged_blockers, merged_profile = code_mower_config.merge_trusted_audit_policy(
+        config.blocker_severities, config.policy_profile, trusted_blockers, trusted_profile
+    )
+    if merged_blockers != config.blocker_severities or merged_profile != config.policy_profile:
+        config = replace(config, blocker_severities=merged_blockers, policy_profile=merged_profile)
+        if merged_blockers is not None:
+            print(f"  blocker policy: {code_mower_config.format_blocker_policy(merged_blockers)}", file=sys.stderr, flush=True)
     config = _resolve_fetched_authority(config, local_repo, config.base_ref)
     print(
         f"  diff budget: {diff_context.diagnostics()}",
@@ -1892,6 +1903,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                     prompt,
                     guardrail_reason,
                     diff_context.changed_files,
+                    blocker_severities=effective_blockers,
                 )
                 continue
             break

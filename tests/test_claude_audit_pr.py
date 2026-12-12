@@ -944,10 +944,15 @@ class ClaudeAuditPrTests(unittest.TestCase):
         self.assertEqual((default_p2.verdict, default_p2.blocker_count), ("BLOCKED", 1))
         prompt = cap._review_prompt(
             repo="owner/repo", pr_number=1, head_sha="a" * 40, base_ref="origin/main", branch_name="feat/x",
-            title="T", diff_stat="1 file", diff_text="+x", was_truncated=False, blocker_severities={"P0", "P1"},
+            title="T", diff_stat="1 file", diff_text="+x", was_truncated=False,
+            review_doctrine="P2 prevents merge by default.", blocker_severities={"P0", "P1"},
         )
         self.assertIn("Verdict policy: any P0/P1 -> BLOCKED", prompt)
         self.assertIn("P2/P3 comments are allowed as advisory (non-blocking)", prompt)
+        self.assertIn("Verdict policy (any P0/P1 -> BLOCKED) takes precedence over any default severity-blocking rules in the review doctrine", prompt)
+        retry = cap._guardrail_retry_prompt(prompt, "missing diff file", ("src/a.py",), blocker_severities={"P0", "P1"})
+        self.assertIn("Blocking (P0/P1) findings must cite a file from the PR diff", retry)
+        self.assertIn("P2/P3 findings are non-blocking advisory findings and do not require a PR diff file citation", retry)
         for blockers, prof, exp_verdict, exp_policy, exp_header in (
             ({"P0", "P1"}, "solo", "PASS", "any P0/P1 -> BLOCKED", "(policy profile: solo \u2014 P0/P1 block; P2/P3 advisory)"),
             ({"P0", "P1"}, "team", "BLOCKED", "any P0/P1/P2 -> BLOCKED", "(policy profile: team \u2014 P0/P1/P2 block; P3 advisory)"),

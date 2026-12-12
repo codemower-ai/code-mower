@@ -50,11 +50,21 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else (_ for _ in ()).throw(RuntimeError("show failed")),
             lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else ": bad\n",
             lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else "audit:\n  blocker_severities: [P0]\n",
+            lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, P1]\n",
         ):
             loaded = code_mower_config.load_trusted_blocker_severities(Path("."), sha, bad_git)
             self.assertEqual(loaded, frozenset({"P0", "P1", "P2"}))
             _, eff = code_mower_config.resolve_effective_blocker_severities(loaded, code_mower_config.policy_profiles.resolve_policy_profile("solo"))
             self.assertEqual(eff, frozenset({"P0", "P1", "P2"}))
+
+        # Trusted code-mower.yml with policy_profile: regulated + blocker_severities: [P0, P1] keeps P2 blocking even with no CLI profile.
+        reg_cfg = "audit:\n  policy_profile: regulated\n  blocker_severities: [P0, P1]\n"
+        t_blockers, t_profile = code_mower_config.load_trusted_audit_policy(Path("."), sha, lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else reg_cfg)
+        self.assertEqual((t_blockers, t_profile), (frozenset({"P0", "P1"}), "regulated"))
+        m_blockers, m_profile = code_mower_config.merge_trusted_audit_policy(None, None, t_blockers, t_profile)
+        self.assertEqual((m_blockers, m_profile), (frozenset({"P0", "P1"}), "regulated"))
+        _, eff_reg = code_mower_config.resolve_effective_blocker_severities(m_blockers, code_mower_config.policy_profiles.resolve_policy_profile(m_profile))
+        self.assertEqual(eff_reg, frozenset({"P0", "P1", "P2"}))
 
         @dataclass(frozen=True)
         class _Verdict:

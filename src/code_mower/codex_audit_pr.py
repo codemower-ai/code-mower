@@ -2276,11 +2276,14 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         else _pinned_base_revision(local_repo, config.base_ref)
     )
     config = replace(config, base_ref=pinned_base)
-    if config.blocker_severities is None:
-        trusted_blockers = code_mower_config.load_trusted_blocker_severities(local_repo, config.base_ref, _run_git_text)
-        if trusted_blockers is not None:
-            config = replace(config, blocker_severities=trusted_blockers)
-            print(f"  blocker policy: {code_mower_config.format_blocker_policy(trusted_blockers)}", file=sys.stderr, flush=True)
+    trusted_blockers, trusted_profile = code_mower_config.load_trusted_audit_policy(local_repo, config.base_ref, _run_git_text)
+    merged_blockers, merged_profile = code_mower_config.merge_trusted_audit_policy(
+        config.blocker_severities, config.policy_profile, trusted_blockers, trusted_profile
+    )
+    if merged_blockers != config.blocker_severities or merged_profile != config.policy_profile:
+        config = replace(config, blocker_severities=merged_blockers, policy_profile=merged_profile)
+        if merged_blockers is not None:
+            print(f"  blocker policy: {code_mower_config.format_blocker_policy(merged_blockers)}", file=sys.stderr, flush=True)
     # The base is now the revision this review compares against, so the posture
     # the comment renders is resolved here rather than before the fetch.
     config = _resolve_fetched_authority(config, local_repo, config.base_ref)
