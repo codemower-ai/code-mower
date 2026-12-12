@@ -52,7 +52,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual(set(triggers), {"fix-blocked-audit", "self-update-cli"})
             fix_t = triggers["fix-blocked-audit"]
             self.assertEqual((fix_t["event"], fix_t["execution_trust_boundary"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["match"]["require_default_base_branch"], fix_t["match"]["require_pr_state"], fix_t["stale_event_policy"]), ("pull_request.labeled", {"trusted_runtime": "external_webhook_or_default_branch_pull_request_target", "allow_pr_head_workflow_with_secrets": False, "isolate_verifier_and_push_credentials_from_pr_code": True}, [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, True, "open", "skip_if_head_sha_mismatch"))
-            self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_builder_label_present": True, "require_live_lane_still_blocked": True, "label_settle_retry_seconds": 30})
+            self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "isolate_checkout_per_wakeup": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_builder_label_present": True, "require_live_lane_still_blocked": True, "label_settle_retry_seconds": 30})
             self.assertEqual(fix_t["findings_source_guard"], {
                 "authoritative_source": "latest_attested_publication_comment",
                 "require_workflow_attestation": {
@@ -162,7 +162,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             for banned in ("or its exact two-part check", "code_mower_audit_findings", "complete: true", "origin head:refs/heads/", 'is_shallow="$(git rev-parse --is-shallow-repository)" &&'):
                 self.assertNotIn(banned, combined.lower())
             for phrase in (
-                "skip the stale wakeup", "remote pr head", "manual substitute", "confirm the pr is still open (`state == open`)",
+                "skip the stale wakeup", "remote pr head", "manual substitute", "own isolated clone or `git worktree` (separate working tree and git index — never share a mutable checkout across concurrent claude/codex wakeups", "confirm the pr is still open (`state == open`)",
                 "limit automated fix rounds strictly to prs targeting the repository's default branch (`base.ref == default_branch`",
                 "reject fork prs (`head.repo.full_name != base.repo.full_name`)", "matches the pr's `head.repo` and `head.ref`",
                 f"the live pr still carries `{builder_label}` and `<lane>-audit-blocked` without `<lane>-audit-done` or `needs-<lane>-audit`", "coexists with either `<lane>-audit-done` or `needs-<lane>-audit`", "retry the live label check with a bounded timeout up to 30s", "`code-mower/gate` is not `success`",
