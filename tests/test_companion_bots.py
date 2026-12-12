@@ -53,25 +53,20 @@ class CompanionBotsContractTests(unittest.TestCase):
             fix_t = triggers["fix-blocked-audit"]
             self.assertEqual((fix_t["event"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["match"]["require_default_base_branch"], fix_t["match"]["require_pr_state"], fix_t["stale_event_policy"]), ("pull_request.labeled", [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, True, "open", "skip_if_head_sha_mismatch"))
             self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_lane_still_blocked": True, "label_settle_retry_seconds": 30})
-            self.assertEqual(
-                fix_t["findings_source_guard"],
-                {
-                    "authoritative_source": "latest_attested_publication_comment",
-                    "require_workflow_attestation": {
-                        "verifier": "code_mower.audit_publication.attested",
-                        "verifier_isolation": "trusted_host_install_outside_pr_checkout_python_I",
-                        "allow_manual_substitute": False, "flatten_paginated_jobs_into": "run.publication_jobs",
-                        "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION", "publication_workflow": audit_publication.WORKFLOW,
-                        "receipt_job_binding": "comment_id_and_canonical_metadata_sha256",
-                        "audit_run_marker": "CODE_MOWER_AUDIT_RUN", "body_binding_fields": ["run_id", "comment_id", "body_sha256"],
-                    },
-                    "require_triggering_lane_verdict": "BLOCKED", "require_no_active_requeue_or_context_change": True,
-                    "on_superseding_pass_verdict": "skip_without_editing",
-                    "on_unknown_missing_unattested_or_superseded_by_direct_verdict": "stop_and_escalate_to_maintainer",
-                    "require_complete_non_empty_findings": True, "require_findings_truncated_false": True,
-                    "allow_comment_fallback": False, "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer",
+            self.assertEqual(fix_t["findings_source_guard"], {
+                "authoritative_source": "latest_attested_publication_comment",
+                "require_workflow_attestation": {
+                    "verifier": "code_mower.audit_publication.attested", "verifier_isolation": "trusted_host_install_outside_pr_checkout_python_I",
+                    "allow_manual_substitute": False, "flatten_paginated_jobs_into": "run.publication_jobs",
+                    "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION", "publication_workflow": audit_publication.WORKFLOW,
+                    "receipt_job_binding": "comment_id_and_canonical_metadata_sha256",
+                    "audit_run_marker": "CODE_MOWER_AUDIT_RUN", "body_binding_fields": ["run_id", "comment_id", "body_sha256"],
                 },
-            )
+                "require_triggering_lane_verdict": "BLOCKED", "require_no_active_requeue_or_context_change": True,
+                "on_superseding_pass_verdict": "skip_without_editing", "on_unknown_missing_unattested_or_superseded_by_direct_verdict": "stop_and_escalate_to_maintainer",
+                "require_complete_non_empty_findings": True, "require_findings_truncated_false": True,
+                "allow_comment_fallback": False, "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer",
+            })
             self.assertNotIn("fallback_source", fix_t["findings_source_guard"])
             self.assertIn("CODE_MOWER_AUDIT_PUBLICATION", audit_publication.MARKER)
             self.assertNotIn("commands", fix_t, "fix-blocked-audit must separate wakeup and post-commit commands")
@@ -127,7 +122,8 @@ class CompanionBotsContractTests(unittest.TestCase):
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
                 self.assertNotIn("separate builder identity", readme.lower())
-                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases", "skip/exclude prs carrying `builder:grok-bot` in the cursor rule even when `builder:cursor`", "code-mower upgrade --replace-workflows", "docs/upgrade-existing-repo.md", "actionlint"):
+                self.assertNotIn("code-mower upgrade --replace-workflows", readme.lower())
+                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases", "skip/exclude prs carrying `builder:grok-bot` in the cursor rule even when `builder:cursor`", "restore **only** `.github/workflows/code-mower-fix-round-dispatch.yml` to its managed baseline", "do not run `--replace-workflows`", "run plain `code-mower upgrade`", "docs/upgrade-existing-repo.md", "actionlint"):
                     self.assertIn(dedup_tok.lower(), readme.lower(), f"grok README missing duplicate-dispatch note {dedup_tok!r}")
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
@@ -147,8 +143,8 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "gh api repos/owner/repo/actions/runs/<RUN_ID>", "gh api --paginate --slurp repos/owner/repo/actions/runs/<RUN_ID>/jobs",
                 "code_mower.audit_publication.attested()", 'run["publication_jobs"]', "python -I",
                 "code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json",
-                "git rev-parse HEAD", '"BLOCKED"', "findings_truncated: false", "complete: true",
-                "CODE_MOWER_AUDIT_PUBLICATION", "CODE_MOWER_AUDIT_FINDINGS", "CODE_MOWER_AUDIT_RUN",
+                "git rev-parse HEAD", '"BLOCKED"', "code_mower.audit_publication.metadata(body)", "findings_truncated is False", "findings_total",
+                "CODE_MOWER_AUDIT_PUBLICATION", "CODE_MOWER_AUDIT_RUN",
                 "run_id", "comment_id", "body_sha256", "code-mower self-update",
                 f"code-mower agent setup --builder {vendor}", "codex-audit-blocked", "claude-audit-blocked",
                 "code-mower/gate", "Co-Authored-By:",
@@ -157,6 +153,8 @@ class CompanionBotsContractTests(unittest.TestCase):
             fix_loop = guide.split("## 4. Auto-Fix Loop on Blocked Audits", maxsplit=1)[1]
             fix_loop_norm = " ".join(fix_loop.lower().split())
             self.assertNotIn("or its exact two-part check", fix_loop_norm)
+            self.assertNotIn("code_mower_audit_findings", combined.lower())
+            self.assertNotIn("complete: true", combined.lower())
             for phrase in (
                 "skip the stale wakeup", "remote pr head", "manual substitute", "confirm the pr is still open (`state == open`)",
                 "limit automated fix rounds strictly to prs targeting the repository's default branch (`base.ref == default_branch`",
@@ -171,7 +169,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "no newer trusted direct-comment verdict (`blocked` or `pass`)",
                 'verify its verdict is `"blocked"`', "**skip editing** as superseded",
                 'if `"unknown"`, missing, or `attested()` fails, **stop and escalate to the maintainer**',
-                "verified by `attested()`", "no fallback to older or unattested comments",
+                "after `attested()` succeeds, extract metadata with `code_mower.audit_publication.metadata(body)` from the `code_mower_audit_publication` payload", "no fallback to older or unattested comments",
                 "optional human-readable convenience cli only", "(severity, file, line, finding_id, minimized title)",
                 "if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**",
                 "require `preflight` to exit `0` before pushing",
@@ -215,6 +213,8 @@ class CompanionBotsContractTests(unittest.TestCase):
         self.assertFalse(audit_publication.attested(body=body, comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=raw_run, repository=repo_meta))
         run = {**raw_run, "publication_jobs": [job for page in job_pages for job in page["jobs"]]}
         self.assertTrue(audit_publication.attested(body=body, comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=run, repository=repo_meta))
+        parsed = audit_publication.metadata(body)
+        self.assertEqual((len(parsed["findings"]), parsed["findings_total"], parsed["findings_truncated"], "CODE_MOWER_AUDIT_FINDINGS" in body), (1, 1, False, False))
         self.assertFalse(audit_publication.attested(body=body.replace("Fix nil check", "Tampered"), comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=run, repository=repo_meta))
         bad_run = {**raw_run, "publication_jobs": [{**job_pages[1]["jobs"][0], "name": f"Local audit pr=42 comment=777 digest={'0' * 64}"}]}
         self.assertFalse(audit_publication.attested(body=body, comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=bad_run, repository=repo_meta))
