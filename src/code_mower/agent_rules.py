@@ -93,7 +93,7 @@ _ALLOWED_THIN_WITH_KEYS = frozenset(
 )
 _ALLOWED_STANDALONE_TOP_KEYS = frozenset({"name", "on", True, "permissions", "env", "jobs"})
 _ALLOWED_THIN_TOP_KEYS = frozenset({"name", "on", True, "permissions", "jobs"})
-_STD_THIN_CONCURRENCY_GROUP = "code-mower-gate-${{ needs.resolve.outputs.pr_number && format('pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live') || format('run-{0}', github.run_id) }}"
+_STD_THIN_CONCURRENCY_GROUP = "code-mower-thin-gate-${{ needs.resolve.outputs.pr_number && format('pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live') || format('run-{0}', github.run_id) }}"
 _ALLOWED_STANDALONE_JOB_KEYS = frozenset(
     {"name", "if", "runs-on", "timeout-minutes", "permissions", "concurrency", "env", "steps"}
 )
@@ -758,7 +758,8 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
                 )
             continue
         extra_jobs = set(jobs) - {job_id}
-        has_resolve = extra_jobs == {"resolve"} and isinstance(rj := jobs.get("resolve"), Mapping) and rj.get("runs-on") == "ubuntu-latest" and isinstance(rj.get("outputs"), Mapping) and set(rj["outputs"]) == {"run", "pr_number", "head_sha"} and isinstance(rj.get("steps"), list) and len(rj["steps"]) == 1 and isinstance(rj["steps"][0], Mapping) and rj["steps"][0].get("id") == "resolve" and job.get("needs") == "resolve" and job.get("if") == "needs.resolve.outputs.run == 'true'" and isinstance(c := job.get("concurrency"), Mapping) and set(c) == {"group", "cancel-in-progress"} and c.get("cancel-in-progress") is False and " ".join(str(c.get("group") or "").split()) == _STD_THIN_CONCURRENCY_GROUP
+        managed_resolve = (lambda t: {k: v for k, v in (yaml.safe_load(t).get("jobs") or {}).get("resolve", {}).items() if k != "if"})((Path(__file__).resolve().parent / "templates/workflows/code-mower-thin.yml.j2").read_text(encoding="utf-8")) if extra_jobs == {"resolve"} else None
+        has_resolve = extra_jobs == {"resolve"} and isinstance(rj := jobs.get("resolve"), Mapping) and {k: v for k, v in rj.items() if k != "if"} == managed_resolve and job.get("needs") == "resolve" and job.get("if") == "needs.resolve.outputs.run == 'true'" and isinstance(c := job.get("concurrency"), Mapping) and set(c) == {"group", "cancel-in-progress"} and c.get("cancel-in-progress") is False and " ".join(str(c.get("group") or "").split()) == _STD_THIN_CONCURRENCY_GROUP
         if extra_jobs and not has_resolve:
             raise ValueError(
                 f"existing thin gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"

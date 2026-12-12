@@ -35,7 +35,7 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.run == 'true'
     concurrency:
-      group: code-mower-gate-${{ needs.resolve.outputs.pr_number && format('pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live') || format('run-{0}', github.run_id) }}
+      group: code-mower-thin-gate-${{ needs.resolve.outputs.pr_number && format('pr-{0}-{1}', needs.resolve.outputs.pr_number, needs.resolve.outputs.head_sha || 'live') || format('run-{0}', github.run_id) }}
       cancel-in-progress: false
     uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@__REUSABLE_REF__
     with:
