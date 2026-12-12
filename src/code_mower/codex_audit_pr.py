@@ -318,6 +318,7 @@ class AuditConfig:
     context_state_dir: Optional[Path] = None
     private_evidence: str = field(default="", repr=False)
     worktree_roots: Tuple[str, ...] = ()
+    merge_base_sha: Optional[str] = None
 
 
 @dataclass
@@ -1958,6 +1959,7 @@ def run_codex_verdict_structuring(
     trusted_context: str = "",
     *,
     worktree_roots: Tuple[str, ...] = (),
+    base_sha: Optional[str] = None,
 ) -> Tuple[CodexVerdict, str, str]:
     """Convert review prose to a schema-validated verdict JSON artifact."""
     config.codex_cli_path = _resolve_executable_path(
@@ -2006,7 +2008,8 @@ def run_codex_verdict_structuring(
                 result.stdout,
                 result.stderr,
             )
-        valid_base_sha = config.base_ref if code_mower_delta_audit.SHA_RE.fullmatch(config.base_ref) else None
+        effective_base = base_sha or config.merge_base_sha
+        valid_base_sha = effective_base if isinstance(effective_base, str) and code_mower_delta_audit.SHA_RE.fullmatch(effective_base) else None
         return (
             load_structured_codex_verdict(
                 verdict_path,
@@ -2454,6 +2457,10 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             rendered_plan_context,
             decision_registry_context,
         )
+        merge_base_sha = code_mower_delta_audit.compute_merge_base_sha(
+            local_repo, base_ref=config.base_ref, head_sha=head_sha_start
+        )
+        config = replace(config, merge_base_sha=merge_base_sha)
         delta_context, delta_usable = (
             _delta_audit_payload(
                 repo,
@@ -2462,7 +2469,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                 head_sha=head_sha_start,
                 token=config.github_token,
                 trusted_authors=reviewer_accounts,
-                base_sha=config.base_ref,
+                base_sha=merge_base_sha,
             )
             if config.include_delta_context
             else ("", False)
@@ -2692,7 +2699,6 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                 or None
             )
         )
-        valid_base_sha = config.base_ref if code_mower_delta_audit.SHA_RE.fullmatch(config.base_ref) else None
         artifact_path = write_audit_verdict_artifact(
             lane_id="codex-audit",
             repo=repo,
@@ -2705,7 +2711,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             quarantine_reason=quarantine_reason,
             duration_seconds=time.monotonic() - audit_started,
             findings=structured_findings,
-            **({"base_sha": valid_base_sha} if valid_base_sha else {}),
+            **({"base_sha": merge_base_sha} if merge_base_sha else {}),
         )
         result.verdict_artifact_path = artifact_path
         if artifact_path is not None:

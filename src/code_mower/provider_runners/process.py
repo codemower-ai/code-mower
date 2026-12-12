@@ -34,11 +34,17 @@ def active_python_venv_path(
 
 
 def _path_within_any(candidate: Path, untrusted_roots: Iterable[Path]) -> bool:
-    cand_forms = (Path(os.path.abspath(str(candidate))), candidate.resolve())
+    try:
+        cand_forms = (Path(os.path.abspath(str(candidate))), candidate.resolve())
+    except (OSError, RuntimeError):
+        return True
     for root in untrusted_roots:
         if not str(root) or str(root) == ".":
             continue
-        root_forms = (Path(os.path.abspath(str(root))), root.resolve())
+        try:
+            root_forms = (Path(os.path.abspath(str(root))), root.resolve())
+        except (OSError, RuntimeError):
+            return True
         if any(c == r or c.is_relative_to(r) for c in cand_forms for r in root_forms):
             return True
     return False
@@ -51,7 +57,10 @@ def _venv_within_untrusted(candidate: Path, untrusted_roots: Iterable[Path]) -> 
         return False
     if _path_within_any(candidate, roots) or _path_within_any(candidate / "bin", roots):
         return True
-    bin_dir = candidate.resolve() / "bin"
+    try:
+        bin_dir = candidate.resolve() / "bin"
+    except (OSError, RuntimeError):
+        return True
     if _path_within_any(bin_dir, roots):
         return True
     if bin_dir.is_dir():
@@ -60,7 +69,7 @@ def _venv_within_untrusted(candidate: Path, untrusted_roots: Iterable[Path]) -> 
                 for entry in entries:
                     if _path_within_any(Path(entry.path), roots):
                         return True
-        except OSError:
+        except (OSError, RuntimeError):
             return True
     return False
 
@@ -117,7 +126,10 @@ def prepend_venv_to_env(
     """Prepend ``<venv>/bin`` to ``env['PATH']`` and export ``VIRTUAL_ENV`` when valid."""
     if venv_path is None or str(venv_path) in ("", ".") or _venv_within_untrusted(venv_path, untrusted_roots):
         return env
-    abs_venv = venv_path.resolve()
+    try:
+        abs_venv = venv_path.resolve()
+    except (OSError, RuntimeError):
+        return env
     bin_dir = abs_venv / "bin"
     if _path_within_any(bin_dir, untrusted_roots):
         return env

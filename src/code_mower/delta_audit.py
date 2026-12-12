@@ -187,7 +187,7 @@ def _sanitize_findings_list(raw_items: Sequence[Any], *, max_findings: int, upst
     return tuple(parsed[:max_findings]), upstream_truncated or len(parsed) > max_findings
 
 
-def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_head_sha: str, max_findings: int) -> PriorFindingsResult | None:
+def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_head_sha: str, max_findings: int) -> tuple[PriorFindingsResult, str | None] | None:
     markers = list(ANY_FINDINGS_MARKER_RE.finditer(body))
     strict = STRICT_FINDINGS_MARKER_RE.fullmatch(markers[0].group(0)) if len(markers) == 1 else None
     if strict is None or not (1 <= len(strict.group(1)) <= MAX_MARKER_TOKEN_BYTES):
@@ -241,14 +241,15 @@ def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_he
         verdict = "PASS"
     else:
         verdict = None
-    return PriorFindingsResult(comment_sha, sanitized[0], sanitized[1], True, verdict)
+    raw_base = payload.get("base_sha")
+    prior_base = raw_base if isinstance(raw_base, str) and SHA_RE.fullmatch(raw_base) else None
+    return PriorFindingsResult(comment_sha, sanitized[0], sanitized[1], True, verdict), prior_base
 
 
-def extract_prior_findings_from_comments(
+def _extract_prior_findings_with_base(
     comments: Iterable[Mapping[str, Any]], *, lane: str, current_head_sha: str,
     max_findings: int = DEFAULT_MAX_FINDINGS, trusted_authors: Collection[str] | None = None,
-) -> PriorFindingsResult:
-    """Find the most recent prior-head structured audit comment for `lane`."""
+) -> tuple[PriorFindingsResult, str | None]:
     expected_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
     if type(max_findings) is not int or not (1 <= max_findings <= MAX_ALLOWED_FINDINGS):
         raise ValueError(f"max_findings must be an int in 1..{MAX_ALLOWED_FINDINGS}")
@@ -276,14 +277,16 @@ def extract_prior_findings_from_comments(
             if meta.get("lane") != expected_lane or meta["head_sha_start"] == current_sha:
                 continue
             verdict = meta["verdict"]
+            raw_base = meta.get("base_sha")
+            prior_base = raw_base if isinstance(raw_base, str) and SHA_RE.fullmatch(raw_base) else None
             raw_pub = meta.get("findings")
             if not isinstance(raw_pub, list):
-                return PriorFindingsResult(meta["head_sha_start"], (), False, verdict != "BLOCKED", verdict)
+                return PriorFindingsResult(meta["head_sha_start"], (), False, verdict != "BLOCKED", verdict), prior_base
             total = meta.get("findings_total")
             sanitized = _sanitize_findings_list(raw_pub, max_findings=max_findings, upstream_truncated=bool(meta.get("findings_truncated")) or (type(total) is int and total > len(raw_pub)))
             if sanitized is not None:
-                return PriorFindingsResult(meta["head_sha_start"], sanitized[0], sanitized[1], True, verdict)
-            return PriorFindingsResult(meta["head_sha_start"], (), False, False, verdict)
+                return PriorFindingsResult(meta["head_sha_start"], sanitized[0], sanitized[1], True, verdict), prior_base
+            return PriorFindingsResult(meta["head_sha_start"], (), False, False, verdict), prior_base
         has_findings_marker = (
             ANY_FINDINGS_MARKER_RE.search(body) is not None or "CODE_MOWER_AUDIT_FINDINGS" in body
         )
@@ -293,12 +296,23 @@ def extract_prior_findings_from_comments(
         if body.count(pass_tr) == 1 and block_tr not in body and requeue_tr not in body:
             header_shas = HEAD_SHA_LINE_RE.findall(body)
             if len(header_shas) == 1 and header_shas[0] != current_sha:
-                return PriorFindingsResult(header_shas[0], (), False, not has_findings_marker, "PASS")
+                return PriorFindingsResult(header_shas[0], (), False, not has_findings_marker, "PASS"), None
         if body.count(block_tr) == 1 and pass_tr not in body and requeue_tr not in body:
             header_shas = HEAD_SHA_LINE_RE.findall(body)
             if len(header_shas) == 1 and header_shas[0] != current_sha:
-                return PriorFindingsResult(header_shas[0], (), False, False, "BLOCKED")
-    return PriorFindingsResult(None, (), False, True, None)
+                return PriorFindingsResult(header_shas[0], (), False, False, "BLOCKED"), None
+    return PriorFindingsResult(None, (), False, True, None), None
+
+
+def extract_prior_findings_from_comments(
+    comments: Iterable[Mapping[str, Any]], *, lane: str, current_head_sha: str,
+    max_findings: int = DEFAULT_MAX_FINDINGS, trusted_authors: Collection[str] | None = None,
+) -> PriorFindingsResult:
+    """Find the most recent prior-head structured audit comment for `lane`."""
+    return _extract_prior_findings_with_base(
+        comments, lane=lane, current_head_sha=current_head_sha,
+        max_findings=max_findings, trusted_authors=trusted_authors,
+    )[0]
 
 
 def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
@@ -415,47 +429,24 @@ def compute_incremental_delta(
     )
 
 
-def _extract_prior_base_sha(
-    comments: Sequence[Mapping[str, Any]], *, lane: str, prev_head_sha: str, trusted_authors: Collection[str] | None,
+def compute_merge_base_sha(
+    repo_path: Path, *, base_ref: str, head_sha: str, timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
 ) -> str | None:
-    trusted_set = None if trusted_authors is None else frozenset(a.strip().casefold() for a in trusted_authors if isinstance(a, str) and a.strip())
-    up = lane.upper()
-    state_trs = (f"<!-- {up}_AUDIT_STATE: {lane}-audit-done -->", f"<!-- {up}_AUDIT_STATE: {lane}-audit-blocked -->")
-    for comment in reversed(comments):
-        if not isinstance(comment, Mapping):
-            continue
-        if trusted_set is not None:
-            login = comment.get("user", {}).get("login") if isinstance(comment.get("user"), Mapping) else None
-            if not isinstance(login, str) or login.strip().casefold() not in trusted_set:
-                continue
-        body = comment.get("body")
-        if not isinstance(body, str) or not body:
-            continue
-        if audit_publication.MARKER in body:
-            try:
-                meta = audit_publication.metadata(body)
-            except audit_publication.Refused:
-                continue
-            if meta.get("lane") == lane and meta.get("head_sha_start") == prev_head_sha:
-                raw_base = meta.get("base_sha")
-                return raw_base if isinstance(raw_base, str) and SHA_RE.fullmatch(raw_base) else None
-        markers = list(ANY_FINDINGS_MARKER_RE.finditer(body))
-        strict = STRICT_FINDINGS_MARKER_RE.fullmatch(markers[0].group(0)) if len(markers) == 1 else None
-        if strict is not None and 1 <= len(strict.group(1)) <= MAX_MARKER_TOKEN_BYTES:
-            try:
-                raw = base64.urlsafe_b64decode((strict.group(1) + "=" * (-len(strict.group(1)) % 4)).encode("ascii"))
-                payload = audit_publication.decode(raw.decode("utf-8"), MAX_DECODED_PAYLOAD_BYTES) if len(raw) <= MAX_DECODED_PAYLOAD_BYTES else None
-            except (binascii.Error, ValueError, UnicodeDecodeError, audit_publication.Refused):
-                payload = None
-            if isinstance(payload, dict) and str(payload.get("lane") or "").strip().lower() == lane:
-                header_shas = HEAD_SHA_LINE_RE.findall(body)
-                c_sha = payload.get("head_sha") or (header_shas[0] if len(header_shas) == 1 else None)
-                if c_sha == prev_head_sha:
-                    raw_base = payload.get("base_sha")
-                    return raw_base if isinstance(raw_base, str) and SHA_RE.fullmatch(raw_base) else None
-        if any(tr in body for tr in state_trs) and HEAD_SHA_LINE_RE.findall(body) == [prev_head_sha]:
-            return None
-    return None
+    """Return the 40-char ``git merge-base <base_ref> <head_sha>`` SHA, or None on error."""
+    ref = str(base_ref or "").strip()
+    if not ref or ref.startswith("-") or SHA_RE.fullmatch(str(head_sha or "")) is None:
+        return None
+    repo = Path(repo_path)
+    if not repo.is_dir():
+        return None
+    try:
+        rc, raw, trunc, timed_out = _run_git_bounded(repo, ("merge-base", ref, head_sha), max_bytes=64, timeout_seconds=timeout_seconds)
+    except OSError:
+        return None
+    if rc != 0 or trunc or timed_out:
+        return None
+    candidate = raw.decode("ascii", errors="ignore").strip().lower()
+    return candidate if SHA_RE.fullmatch(candidate) else None
 
 
 def build_delta_audit_context(
@@ -467,11 +458,12 @@ def build_delta_audit_context(
     """Build complete delta re-audit context from PR comments and local git repo."""
     normalized_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
     validated_base = _validate_sha(current_base_sha, "current_base_sha") if current_base_sha is not None else None
-    comment_list = list(comments)
-    extracted = extract_prior_findings_from_comments(comment_list, lane=normalized_lane, current_head_sha=current_sha, max_findings=max_findings, trusted_authors=trusted_authors)
+    extracted, prior_base = _extract_prior_findings_with_base(
+        comments, lane=normalized_lane, current_head_sha=current_sha,
+        max_findings=max_findings, trusted_authors=trusted_authors,
+    )
     if extracted.prev_head_sha is None:
         return DeltaAuditContext(lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=None, current_base_sha=validated_base)
-    prior_base = _extract_prior_base_sha(comment_list, lane=normalized_lane, prev_head_sha=extracted.prev_head_sha, trusted_authors=trusted_authors)
     delta = compute_incremental_delta(repo_path, prev_sha=extracted.prev_head_sha, head_sha=current_sha, max_diff_bytes=max_diff_bytes, timeout_seconds=timeout_seconds)
     return DeltaAuditContext(
         lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=extracted.prev_head_sha,

@@ -1535,14 +1535,19 @@ class CodexAuditPrTests(unittest.TestCase):
                 self.assertNotIn("PYTHONHOME", env)
                 disabled = cap._build_subprocess_env(None, disable_venv=True, include_active_venv=True)
                 self.assertEqual(disabled["PATH"], "/usr/bin:/bin")
-            # Checkout-local .venv, symlinked bin/, and bin/ executable symlinks targeting untrusted repo are rejected.
+            # Checkout-local .venv, symlinked bin/, bin/ executable symlinks into repo, and symlink loops are rejected cleanly.
             symlink_venv = root / "symlink-bin-venv"
             symlink_venv.mkdir()
             (symlink_venv / "bin").symlink_to(repo_dir / ".venv" / "bin")
             exec_symlink_venv = root / "exec-symlink-venv"
             (exec_symlink_venv / "bin").mkdir(parents=True)
             (exec_symlink_venv / "bin" / "python").symlink_to(repo_dir / ".venv" / "bin" / "python3")
-            for bad_venv in (repo_dir / ".venv", symlink_venv, exec_symlink_venv):
+            loop_venv = root / "loop-venv"
+            (loop_venv / "bin").mkdir(parents=True)
+            (loop_venv / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+            (loop_venv / "bin" / "loop_a").symlink_to(loop_venv / "bin" / "loop_b")
+            (loop_venv / "bin" / "loop_b").symlink_to(loop_venv / "bin" / "loop_a")
+            for bad_venv in (repo_dir / ".venv", symlink_venv, exec_symlink_venv, loop_venv):
                 with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": str(bad_venv)}, clear=True):
                     blocked = cap._build_subprocess_env(None, untrusted_roots=(repo_dir,))
                     self.assertEqual(blocked["PATH"], "/usr/bin:/bin")

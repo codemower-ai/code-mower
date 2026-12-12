@@ -344,6 +344,26 @@ class DeltaAuditTests(unittest.TestCase):
             self.assertTrue(delta_audit.is_incremental_delta_usable(pub_match))
             self.assertFalse(delta_audit.is_incremental_delta_usable(pub_mismatch))
 
+            # Merge-base advance (merging main into PR while main tip stays unchanged) forces full-diff fallback;
+            # and a newer rejected marker cannot attach its base_sha to older validated findings.
+            _git(repo, "checkout", "-q", "-b", "feat", sha1)
+            (repo / "feat.py").write_text("f = 1\n", encoding="utf-8")
+            _git(repo, "add", "feat.py")
+            _git(repo, "commit", "-q", "-m", "feat1")
+            feat1 = _git(repo, "rev-parse", "HEAD")
+            mb1 = delta_audit.compute_merge_base_sha(repo, base_ref="main", head_sha=feat1)
+            self.assertEqual(mb1, sha1)
+            _git(repo, "merge", "-q", "--no-edit", "main")
+            feat2 = _git(repo, "rev-parse", "HEAD")
+            mb2 = delta_audit.compute_merge_base_sha(repo, base_ref="main", head_sha=feat2)
+            self.assertEqual(mb2, sha2)
+            self.assertNotEqual(mb1, mb2)
+            older_comment = _comment(f"Head SHA: `{feat1}`\n" + _marker({"schema": "codeMower.auditFindings.v1", "lane": "claude", "complete": True, "base_sha": mb1, "findings": [{"finding_id": "F1", "severity": "P1", "file": "feat.py", "line": 1, "title": "Bug"}]}))
+            rejected_newer = _comment(f"Head SHA: `{feat1}`\n" + _marker({"schema": "codeMower.auditFindings.v1", "lane": "claude", "complete": True, "base_sha": mb2, "findings": [{"severity": "BAD", "file": "feat.py", "line": 1, "title": "Invalid"}]}))
+            mb_ctx = delta_audit.build_delta_audit_context([older_comment, rejected_newer], repo_path=repo, lane="claude", current_head_sha=feat2, current_base_sha=mb2)
+            self.assertEqual(mb_ctx.prior_base_sha, mb1)
+            self.assertFalse(delta_audit.is_incremental_delta_usable(mb_ctx))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -284,6 +284,7 @@ class ClaudeAuditConfig:
     venv_path: Optional[Path] = None
     disable_venv: bool = False
     worktree_roots: Tuple[str, ...] = ()
+    merge_base_sha: Optional[str] = None
 
 
 @dataclass
@@ -1382,6 +1383,7 @@ def run_claude_audit(
     prompt: str,
     *,
     worktree_roots: Tuple[str, ...] = (),
+    base_sha: Optional[str] = None,
 ) -> Tuple[ClaudeVerdict, str, str]:
     max_budget_usd = str(config.max_budget_usd or DEFAULT_MAX_BUDGET_USD)
     resolved_cli = shutil.which(config.claude_cli_path)
@@ -1453,7 +1455,8 @@ def run_claude_audit(
             result.stdout,
             result.stderr,
         )
-    valid_base_sha = config.base_ref if code_mower_delta_audit.SHA_RE.fullmatch(config.base_ref) else None
+    effective_base = base_sha or config.merge_base_sha
+    valid_base_sha = effective_base if isinstance(effective_base, str) and code_mower_delta_audit.SHA_RE.fullmatch(effective_base) else None
     return (
         _extract_structured_output(
             result.stdout,
@@ -1778,6 +1781,10 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
     final_fixture_reason: Optional[str] = None
     unknown_reason = ""
 
+    merge_base_sha = code_mower_delta_audit.compute_merge_base_sha(
+        local_repo, base_ref=config.base_ref, head_sha=head_sha_start
+    )
+    config = replace(config, merge_base_sha=merge_base_sha)
     private_context = context_audit.prepare(
         repository=repo, pr=pr_number, head=head_sha_start, host="claude",
         authorities=decision_authorities, revision=config.context_revision,
@@ -1831,7 +1838,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         delta_context, delta_usable = (
             _delta_audit_payload(
                 repo, pr_number, local_repo=local_repo, head_sha=head_sha_start,
-                token=config.github_token, trusted_authors=reviewer_accounts, base_sha=config.base_ref,
+                token=config.github_token, trusted_authors=reviewer_accounts, base_sha=merge_base_sha,
             )
             if config.include_delta_context else ("", False)
         )
@@ -2038,7 +2045,6 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 or None
             )
         )
-        valid_base_sha = config.base_ref if code_mower_delta_audit.SHA_RE.fullmatch(config.base_ref) else None
         artifact_path = write_audit_verdict_artifact(
             lane_id="claude-audit",
             repo=repo,
@@ -2051,7 +2057,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             quarantine_reason=quarantine_reason,
             duration_seconds=time.monotonic() - audit_started,
             findings=structured_findings,
-            **({"base_sha": valid_base_sha} if valid_base_sha else {}),
+            **({"base_sha": merge_base_sha} if merge_base_sha else {}),
         )
         result.verdict_artifact_path = artifact_path
         if artifact_path is not None:
