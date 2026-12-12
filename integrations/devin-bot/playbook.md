@@ -30,30 +30,44 @@ Copy this playbook into Devin for any repository governed by Code Mower.
 
 - Keep every PR at `<= 600` changed lines (`<= 15` files); split larger work
   into sequential stacked PRs.
-- Commit your changes, run focused local tests and linters, then run advisory
-  preflight before every push (including fix rounds; add `--base <ref>` for
-  non-default target branches):
+- Run focused local tests and linters, commit your changes, then run advisory
+  preflight after committing and before every push (always pass
+  `--base origin/<base-branch>` when targeting a branch other than `main`):
   ```bash
-  code-mower preflight --builder devin
+  code-mower preflight --builder devin --base origin/<base-branch>
   ```
-- Fix every blocking finding and rerun preflight on the updated commit.
+- Fix every blocking finding, recommit (preserving `CODE_MOWER_BUILDER:devin`),
+  and rerun preflight on the updated commit before pushing.
 - Preflight is **advisory only**: it never replaces external Claude/Codex
   audits and never satisfies `code-mower/gate`.
 
 ## 4. Auto-Fix Loop on Blocked Audits
 
 When `codex-audit-blocked` or `claude-audit-blocked` is applied to a
-`builder:devin` PR:
+`builder:devin` PR for an audited head SHA (`<PR_HEAD_SHA>`):
 
-1. Fetch exact sanitized findings for the current head SHA:
+1. **Check out and verify head SHA freshness:** Check out the PR branch/SHA
+   first and verify `<PR_HEAD_SHA>` matches **both** the current remote PR head
+   and local `git rev-parse HEAD`. If the PR has already moved past
+   `<PR_HEAD_SHA>`, **skip the stale wakeup** and exit without pushing.
+2. **Fetch sanitized findings bound to `<PR_HEAD_SHA>`:**
    ```bash
-   code-mower audit-findings --repo owner/repo --pr <N> --json
+   code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json
    ```
-   If the CLI command is unavailable, read the sanitized audit PR comments.
-2. Fix every blocking `P0`, `P1`, and `P2` finding cleanly with targeted tests.
-3. Rerun focused checks and `code-mower preflight --builder devin`.
-4. Commit with `CODE_MOWER_BUILDER:devin` directly above `Co-Authored-By:` and
-   push to the same PR branch.
+   If the CLI command is unavailable, read sanitized audit PR comments matching
+   `<PR_HEAD_SHA>`.
+3. **Fix findings and verify locally:** Address every blocking `P0`, `P1`, and
+   `P2` finding cleanly with targeted tests and linters.
+4. **Commit first:** Commit your fix with `CODE_MOWER_BUILDER:devin` directly
+   above `Co-Authored-By:` (no blank line).
+5. **Run preflight after committing and before pushing:**
+   ```bash
+   code-mower preflight --builder devin --base origin/<base-branch>
+   ```
+   (Use `--base origin/main` or omit `--base` for `main`; always pass
+   `--base origin/<base-branch>` for non-default target branches.) If preflight
+   reports blockers, fix, recommit, and rerun preflight.
+6. **Push:** Push the verified commit to the same PR branch.
 
 ## 5. Strict Authority Guardrails (Never Violate)
 

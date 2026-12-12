@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import shlex
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
-from code_mower import agent_rules, agent_setup, builder_lineage, preflight
+from code_mower import agent_rules, agent_setup, audit_findings, builder_lineage, preflight
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "scripts") not in sys.path:
@@ -56,11 +59,50 @@ class CompanionBotsContractTests(unittest.TestCase):
                 set(fix_t["match"]["added_label_in"]),
                 {"codex-audit-blocked", "claude-audit-blocked"},
             )
-            self.assertIn("code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --json", fix_t["commands"])
-            preflight_cmd = f"code-mower preflight --builder {vendor}"
-            self.assertIn(preflight_cmd, fix_t["commands"])
-            parsed_pf = preflight._build_parser().parse_args(shlex.split(preflight_cmd)[2:])
-            self.assertEqual(parsed_pf.builder, vendor)
+            self.assertEqual(fix_t["stale_event_policy"], "skip_if_head_sha_mismatch")
+            self.assertEqual(
+                fix_t["head_sha_binding"],
+                {
+                    "event_sha_expr": "${PR_HEAD_SHA}",
+                    "checkout_pr_branch_first": True,
+                    "require_remote_pr_head_match": True,
+                    "require_local_head_match": True,
+                },
+            )
+            self.assertNotIn("commands", fix_t, "fix-blocked-audit must separate wakeup and post-commit commands")
+            findings_cmd = "code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"
+            self.assertIn(findings_cmd, fix_t["wakeup_commands"])
+            self.assertTrue(
+                all("preflight" not in cmd for cmd in fix_t["wakeup_commands"]),
+                f"{vendor} wakeup_commands must not run preflight before edits/commit",
+            )
+            sample_sha = "a" * 40
+            findings_argv = [
+                tok.replace("${REPO}", "owner/repo")
+                .replace("${PR_NUMBER}", "42")
+                .replace("${PR_HEAD_SHA}", sample_sha)
+                for tok in shlex.split(findings_cmd)[2:]
+            ]
+            with (
+                mock.patch.object(
+                    audit_findings,
+                    "fetch_audit_findings",
+                    return_value={"schema": audit_findings.AUDIT_FINDINGS_SCHEMA, "ok": True},
+                ) as mock_fetch,
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(audit_findings.main(findings_argv), 0)
+            mock_fetch.assert_called_once()
+            self.assertEqual(
+                (mock_fetch.call_args.kwargs["repo"], mock_fetch.call_args.kwargs["pr"], mock_fetch.call_args.kwargs["sha"]),
+                ("owner/repo", "42", sample_sha),
+            )
+
+            preflight_cmd = f"code-mower preflight --builder {vendor} --base origin/${{PR_BASE_REF}}"
+            self.assertIn(preflight_cmd, fix_t["post_commit_commands"])
+            pf_argv = [tok.replace("${PR_BASE_REF}", "release") for tok in shlex.split(preflight_cmd)[2:]]
+            parsed_pf = preflight._build_parser().parse_args(pf_argv)
+            self.assertEqual((parsed_pf.builder, parsed_pf.base), (vendor, "origin/release"))
 
             upd_t = triggers["self-update-cli"]
             self.assertEqual(upd_t["event"], "schedule")
@@ -93,9 +135,9 @@ class CompanionBotsContractTests(unittest.TestCase):
                 f"builder:{vendor}",
                 agent_rules.AGENT_RULES_PATH,
                 "600",
-                f"code-mower preflight --builder {vendor}",
-                "code-mower audit-findings",
-                "--json",
+                f"code-mower preflight --builder {vendor} --base origin/<base-branch>",
+                "code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json",
+                "git rev-parse HEAD",
                 "code-mower self-update",
                 f"code-mower agent setup --builder {vendor}",
                 "codex-audit-blocked",
@@ -104,6 +146,14 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "Co-Authored-By:",
             ):
                 self.assertIn(required, combined, f"{vendor} docs missing {required!r}")
+            fix_loop = guide.split("## 4. Auto-Fix Loop on Blocked Audits", maxsplit=1)[1]
+            self.assertIn("skip the stale wakeup", fix_loop.lower())
+            self.assertIn("remote pr head", fix_loop.lower())
+            commit_idx = fix_loop.index("Commit first:")
+            preflight_idx = fix_loop.index(f"code-mower preflight --builder {vendor} --base origin/<base-branch>")
+            push_idx = fix_loop.index("**Push:**")
+            self.assertLess(commit_idx, preflight_idx, f"{vendor} fix-loop must commit before running preflight")
+            self.assertLess(preflight_idx, push_idx, f"{vendor} fix-loop must run preflight before pushing")
             for pattern in (
                 r"never\s+\*{0,2}self-audit",
                 r"never\s+\*{0,2}mutate\s+audit\s+labels",
