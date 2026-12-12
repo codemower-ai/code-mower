@@ -132,7 +132,7 @@ def parse_blocker_severities(raw: Any, *, allow_csv: bool = False, field_name: s
     parsed: set[str] = set()
     for item in items:
         if not isinstance(item, str) or item.strip().upper() not in VALID_BLOCKER_SEVERITIES:
-            raise ValueError(f"{field_name} has invalid severity {item!r}; valid values: {valid}")
+            raise ValueError(f"{field_name} contains an invalid severity; valid values: {valid}")
         parsed.add(item.strip().upper())
     missing = sorted(MANDATORY_BLOCKER_SEVERITIES - parsed)
     if missing:
@@ -194,7 +194,7 @@ def resolve_live_blocker_policy(policy_profile: str | None, path_profile_rules: 
     if policy_res is None and blocker_severities is not None and "P2" not in blocker_severities:
         crit = policy_profiles.resolve_live_audit_profile("solo", None, changed_paths)
         if crit is not None and crit.profile.name == "regulated":
-            effective = effective | frozenset(crit.profile.blocking_severities)
+            policy_res, effective = crit, effective | frozenset(crit.profile.blocking_severities)
     return policy_res, effective, (effective if blocker_severities is not None else None)
 
 

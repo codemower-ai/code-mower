@@ -28,15 +28,18 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
         for raw, exp in ((["P0", "P1"], {"P0", "P1"}), (["p1", "p0"], {"P0", "P1"}), (["P0", "P1", "P2"], {"P0", "P1", "P2"})):
             cfg = {**base, "audit": {**base.get("audit", {}), "blocker_severities": raw}}
             self.assertEqual((cfg_mod.validate_config(cfg), cfg_mod.configured_blocker_severities(cfg)), ([], frozenset(exp)))
-        for bad in ([], ["P0"], ["P1"], ["P0", "P2"], ["P1", "P2"], ["P0", "P1", "P3"], ["P0", "P1", "P2", "P3"], ["P0", "P1", "P4"], ["P0", 1], "P0,P1", None, 123, True, {}):
+        for bad in ([], ["P0"], ["P1"], ["P0", "P2"], ["P1", "P2"], ["P0", "P1", "P3"], ["P0", "P1", "P2", "P3"], ["P0", "P1", "SECRET_BAD_TOKEN"], ["P0", 1], "P0,P1", None, 123, True, {}):
             cfg = {**base, "audit": {**base.get("audit", {}), "blocker_severities": bad}}
-            self.assertEqual(len([i for i in cfg_mod.validate_config(cfg) if i.path == "audit.blocker_severities"]), 1, msg=repr(bad))
-            with self.assertRaises(ValueError, msg=repr(bad)):
+            issues = [i for i in cfg_mod.validate_config(cfg) if i.path == "audit.blocker_severities"]
+            self.assertTrue(len(issues) == 1 and "SECRET_BAD_TOKEN" not in issues[0].message, msg=repr(bad))
+            with self.assertRaises(ValueError, msg=repr(bad)) as val_ctx:
                 cfg_mod.configured_blocker_severities(cfg)
+            self.assertNotIn("SECRET_BAD_TOKEN", str(val_ctx.exception))
         self.assertEqual(cfg_mod.parse_blocker_severities("P0,P1", allow_csv=True), frozenset({"P0", "P1"}))
-        for bad_csv in ("", "P0", "P0,P1,P3", "P0,P4", "P0,,P1"):
-            with self.assertRaises(ValueError, msg=repr(bad_csv)):
+        for bad_csv in ("", "P0", "P0,P1,P3", "P0,SECRET_BAD_TOKEN", "P0,,P1"):
+            with self.assertRaises(ValueError, msg=repr(bad_csv)) as exc_ctx:
                 cfg_mod.parse_blocker_severities(bad_csv, allow_csv=True)
+            self.assertNotIn("SECRET_BAD_TOKEN", str(exc_ctx.exception))
 
     def test_trusted_loader_fail_closed_critical_paths_and_combined_apply(self) -> None:
         sha = "deadbeef" * 5
@@ -52,8 +55,7 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
                 loaded = cfg_mod.load_trusted_blocker_severities(Path("."), sha, bad_git)
-            self.assertNotIn("SECRET_BAD_TOKEN", err_buf.getvalue())
-            self.assertIn("failing closed to P0/P1/P2", err_buf.getvalue())
+            self.assertTrue("SECRET_BAD_TOKEN" not in err_buf.getvalue() and "failing closed to P0/P1/P2" in err_buf.getvalue())
             self.assertEqual((loaded, cfg_mod.resolve_effective_blocker_severities(loaded, cfg_mod.policy_profiles.resolve_policy_profile("solo"))[1]), (frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1", "P2"})))
         for cfg_text in ("audit:\n  policy_profile: regulated\n  blocker_severities: [P0, P1]\n", "audit:\n  policy_profile: regulated\n"):
             t_b, t_p = cfg_mod.load_trusted_audit_policy(Path("."), sha, lambda _r, a, c=cfg_text: "code-mower.yml\n" if a[0] == "ls-tree" else c)
@@ -63,7 +65,8 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
         self.assertEqual((t_team_b, t_team_p, cfg_mod.resolve_live_blocker_policy(t_team_p, {"docs/": "solo"}, t_team_b, ("docs/readme.md",))[1]), (None, "team", frozenset({"P0", "P1"})))
         self.assertEqual(cfg_mod.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), ("src/app.py",))[1], frozenset({"P0", "P1"}))
         for crit in ((".github/workflows/ci.yml",), ("auth/jwt.py",), None, ()):
-            self.assertEqual(cfg_mod.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), crit)[1], frozenset({"P0", "P1", "P2"}))
+            res, eff, _ = cfg_mod.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), crit)
+            self.assertEqual((res.profile.name if res else None, eff), ("regulated", frozenset({"P0", "P1", "P2"})))
         blocked_v = cfg_mod.apply_blocker_severities_to_verdict(_Verdict("BLOCKED"), frozenset({"P0", "P1", "P2"}), policy_profile="solo")
         pass_v = cfg_mod.apply_blocker_severities_to_verdict(_Verdict("PASS"), frozenset({"P0", "P1", "P2"}), policy_profile="solo")
         self.assertEqual((blocked_v.verdict, blocked_v.mismatch_note, cfg_mod.format_verdict_policy_note(blocked_v)), ("BLOCKED", "", "(blocker policy: any P0/P1/P2 -> BLOCKED)"))
