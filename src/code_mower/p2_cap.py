@@ -8,7 +8,14 @@ import json
 import re
 from typing import Iterable, Sequence
 
-from .audit_publication import REDACTED_PATH, sanitize_finding_file, sanitize_finding_title
+from .audit_publication import (
+    FINDING_ID_RE,
+    REDACTED_PATH,
+    REDACTED_VALUE,
+    contains_unsafe_finding_text,
+    sanitize_finding_file,
+    sanitize_finding_title,
+)
 from .config import DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_ROUND_LIMIT
 
 P2_CAP_GRADUATION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_GRADUATED:"
@@ -45,14 +52,17 @@ def _sanitize_single_line(value: str) -> str:
     return " ".join(_CONTROL_CHARS_RE.sub(" ", str(value)).split())
 
 
+def _valid_finding_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        raise ValueError("finding_ids entries must be strings")
+    text = value.strip()
+    if not text or FINDING_ID_RE.fullmatch(text) is None or contains_unsafe_finding_text(text, check_high_entropy=False):
+        return None
+    return text
+
+
 def _normalize_finding_ids(finding_ids: Iterable[str]) -> tuple[str, ...]:
-    cleaned: set[str] = set()
-    for item in finding_ids:
-        if not isinstance(item, str):
-            raise ValueError("finding_ids entries must be strings")
-        if text := _sanitize_single_line(item):
-            cleaned.add(text)
-    return tuple(sorted(cleaned))
+    return tuple(sorted({fid for item in finding_ids if (fid := _valid_finding_id(item)) is not None}))
 
 
 def _escape_md_cell(value: str) -> str:
@@ -124,6 +134,7 @@ class _HeadSummary:
     p2: int
     ci_passed: bool
     finding_ids: tuple[str, ...]
+    lane_finding_keys: frozenset[tuple[str, str]]
     has_complete_finding_ids: bool
     sort_key: tuple[tuple[int, float], int]
 
@@ -143,16 +154,19 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
         existing = lane_map.get(lane)
         if existing is None or order_key >= (existing[0], existing[1]):
             lane_map[lane] = (order_key[0], index, record)
-    summaries = [
-        _HeadSummary(
-            sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()),
-            sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()),
-            _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids),
-            all(len(_normalize_finding_ids(e[2].finding_ids)) >= e[2].p2 for e in lm.values()),
-            head_first_seen[sha],
+    summaries: list[_HeadSummary] = []
+    for sha, lm in per_head_lane.items():
+        lane_ids = {lane: _normalize_finding_ids(e[2].finding_ids) for lane, e in lm.items()}
+        summaries.append(
+            _HeadSummary(
+                sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()),
+                sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()),
+                tuple(sorted({fid for fids in lane_ids.values() for fid in fids})),
+                frozenset((lane, fid) for lane, fids in lane_ids.items() for fid in fids),
+                all(len(lane_ids[lane]) >= e[2].p2 for lane, e in lm.items()),
+                head_first_seen[sha],
+            )
         )
-        for sha, lm in per_head_lane.items()
-    ]
     summaries.sort(key=lambda item: item.sort_key)
     return summaries
 
@@ -180,8 +194,13 @@ def evaluate_p2_cap(
             raise ValueError("required_lanes must not be empty when specified")
         required_lanes_norm = frozenset(cleaned)
 
+    if current_head_sha is not None and (not isinstance(current_head_sha, str) or not current_head_sha.strip()):
+        raise ValueError("current_head_sha must be a non-empty string")
     summaries = _aggregate_heads(records, required_lanes_norm)
-    target_sha = current_head_sha.strip().lower() if current_head_sha is not None else (summaries[-1].head_sha if summaries else "")
+    incomplete_head_timestamps = current_head_sha is None and any(s.sort_key[0][0] == 0 for s in summaries)
+    target_sha = "" if incomplete_head_timestamps else (
+        current_head_sha.strip().lower() if current_head_sha is not None else (summaries[-1].head_sha if summaries else "")
+    )
     current_summary: _HeadSummary | None = None
     considered: list[_HeadSummary] = []
     for summary in summaries:
@@ -191,23 +210,23 @@ def evaluate_p2_cap(
             break
 
     counted_rounds, resolved_progress_count = 0, 0
-    prior_ids: frozenset[str] | None = None
-    credited_resolved: set[str] = set()
+    prior_keys: frozenset[tuple[str, str]] | None = None
+    credited_resolved: set[tuple[str, str]] = set()
     for summary in considered:
         if required_lanes_norm is not None and not required_lanes_norm.issubset(summary.lanes):
             continue
         effective_ci = summary.ci_passed and current_ci_passed if summary.head_sha == target_sha and current_ci_passed is not None else summary.ci_passed
         if not effective_ci or summary.p0 > 0 or summary.p1 > 0 or summary.p2 <= 0 or not summary.has_complete_finding_ids:
             continue
-        current_ids = frozenset(summary.finding_ids)
-        if prior_ids is None:
-            counted_rounds, prior_ids = 1, current_ids
+        current_keys = summary.lane_finding_keys
+        if prior_keys is None:
+            counted_rounds, prior_keys = 1, current_keys
         else:
-            if resolved := (prior_ids - current_ids) - credited_resolved:
+            if resolved := (prior_keys - current_keys) - credited_resolved:
                 counted_rounds += 1
                 resolved_progress_count += len(resolved)
                 credited_resolved.update(resolved)
-            prior_ids = current_ids
+            prior_keys = current_keys
 
     remaining_ids = current_summary.finding_ids if current_summary is not None else ()
 
@@ -216,6 +235,8 @@ def evaluate_p2_cap(
 
     if p2_round_limit is None:
         return _result(False, "p2_round_limit_disabled")
+    if incomplete_head_timestamps:
+        return _result(False, "current_head_sha_required")
     if current_summary is None:
         return _result(False, "current_head_not_audited")
     if required_lanes_norm is not None and not required_lanes_norm.issubset(current_summary.lanes):
@@ -279,14 +300,15 @@ def format_p2_followup_markdown(
     if findings:
         lines.extend(["| Finding ID | Lane | Location | Summary |", "| --- | --- | --- | --- |"])
         for item in findings:
+            fid = _valid_finding_id(item.finding_id) or REDACTED_VALUE
             loc = sanitize_finding_file(item.file) if item.file.strip() else "-"
             if loc not in {"-", REDACTED_PATH} and isinstance(item.line, int) and not isinstance(item.line, bool) and item.line > 0:
                 loc = f"{loc}:{item.line}"
             summary = sanitize_finding_title(item.summary) if item.summary.strip() else "-"
-            lines.append(f"| `{_escape_md_cell(item.finding_id)}` | {_escape_md_cell(item.lane) or '-'} | `{_escape_md_cell(loc)}` | {_escape_md_cell(summary)} |")
-    elif evaluation.remaining_finding_ids:
+            lines.append(f"| `{fid}` | {_escape_md_cell(item.lane) or '-'} | `{_escape_md_cell(loc)}` | {_escape_md_cell(summary)} |")
+    elif safe_ids := _normalize_finding_ids(evaluation.remaining_finding_ids):
         lines.append("**Remaining P2 finding IDs:**")
-        lines.extend(f"- `{_escape_md_cell(fid)}`" for fid in evaluation.remaining_finding_ids)
+        lines.extend(f"- `{fid}`" for fid in safe_ids)
     else:
         lines.append("_No remaining P2 finding IDs recorded._")
     return "\n".join(lines) + "\n"
