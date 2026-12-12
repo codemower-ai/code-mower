@@ -52,7 +52,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual(set(triggers), {"fix-blocked-audit", "self-update-cli"})
             fix_t = triggers["fix-blocked-audit"]
             self.assertEqual((fix_t["event"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["stale_event_policy"]), ("pull_request.labeled", [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, "skip_if_head_sha_mismatch"))
-            self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True})
+            self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_lane_still_blocked": True})
             self.assertEqual(
                 fix_t["findings_source_guard"],
                 {
@@ -123,8 +123,8 @@ class CompanionBotsContractTests(unittest.TestCase):
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
                 self.assertNotIn("separate builder identity", readme.lower())
-                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor"):
-                    self.assertIn(dedup_tok, readme, f"grok README missing duplicate-dispatch note {dedup_tok!r}")
+                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases"):
+                    self.assertIn(dedup_tok.lower(), readme.lower(), f"grok README missing duplicate-dispatch note {dedup_tok!r}")
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
                 audit_publication.WORKFLOW, "publication.include_structured_findings: true",
@@ -150,6 +150,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("or its exact two-part check", fix_loop_norm)
             for phrase in (
                 "skip the stale wakeup", "remote pr head", "manual substitute",
+                "`<lane>-audit-blocked` without `<lane>-audit-done`", "`code-mower/gate` is not `success`",
                 'flatten every page\'s `jobs` array from `/actions/runs/<run_id>/jobs` into `run["publication_jobs"]`',
                 "trusted, isolated host installation outside the pr checkout",
                 "never import from an editable checkout inside the pr workspace",

@@ -47,7 +47,7 @@ repository governed by Code Mower.
 
 When `codex-audit-blocked` or `claude-audit-blocked` is applied to a `builder:grok-bot` PR for an audited head SHA (`<PR_HEAD_SHA>`):
 
-1. **Check out and verify head SHA freshness:** Check out the PR branch/SHA first and verify `<PR_HEAD_SHA>` matches **both** the current remote PR head and local `git rev-parse HEAD`. If the PR has already moved past `<PR_HEAD_SHA>`, **skip the stale wakeup** and exit without pushing.
+1. **Check out and verify head SHA freshness & live lane state:** Check out the PR branch/SHA first and verify `<PR_HEAD_SHA>` matches **both** the current remote PR head and local `git rev-parse HEAD`, that the live PR still carries `<lane>-audit-blocked` without `<lane>-audit-done`, and that `code-mower/gate` is not `SUCCESS` for `<PR_HEAD_SHA>`. If the PR has moved past `<PR_HEAD_SHA>` or the block was already cleared (e.g., newer direct-comment PASS or maintainer decision override), **skip the stale wakeup** and exit without pushing. Use the latest `attested()` publication comment below strictly as the verified source of findings.
 2. **Fetch, attest, and extract findings directly from the verified publication comment for `<PR_HEAD_SHA>`:**
    ```bash
    gh api repos/owner/repo

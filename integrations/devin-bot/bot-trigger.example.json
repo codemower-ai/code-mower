@@ -18,7 +18,8 @@
         "event_sha_expr": "${PR_HEAD_SHA}",
         "checkout_pr_branch_first": true,
         "require_remote_pr_head_match": true,
-        "require_local_head_match": true
+        "require_local_head_match": true,
+        "require_live_lane_still_blocked": true
       },
       "findings_source_guard": {
         "authoritative_source": "latest_attested_publication_comment",
