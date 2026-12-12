@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import subprocess
-from typing import Callable, Protocol, Sequence
+from typing import Callable, Collection, Iterable, Protocol, Sequence
 
 from .config import parse_p2_followup_issue
+from .file_locks import exclusive_file_lock
 from .p2_cap import (
     P2_FOLLOWUP_LABEL, P2CapEvaluation, P2FollowupFinding, _SAFE_REPO_SLUG_RE,
     _check_int, _check_sha, _normalize_finding_ids,
@@ -26,11 +31,18 @@ _MAX_GATE_DESCRIPTION_CHARS = 140
 CommandRunner = Callable[[Sequence[str], str | None, float], subprocess.CompletedProcess[str]]
 
 
+@dataclass(frozen=True)
+class FollowupIssueComment:
+    """Issue comment body with optional author login for trusted-author deduplication."""
+    body: str
+    author: str = ""
+
+
 class P2GraduationIO(Protocol):
     """Injectable GitHub I/O interface for deterministic P2 graduation execution."""
     def find_open_followup_issue(self, repo: str, *, label: str) -> int | None: ...
     def create_followup_issue(self, repo: str, *, title: str, body: str, label: str) -> int: ...
-    def list_issue_comments(self, repo: str, issue_number: int) -> Sequence[str]: ...
+    def list_issue_comments(self, repo: str, issue_number: int) -> Sequence[str | FollowupIssueComment]: ...
     def post_issue_comment(self, repo: str, issue_number: int, body: str) -> None: ...
 
 
@@ -68,10 +80,60 @@ def _safe_reason(reason: object) -> str:
     return reason if isinstance(reason, str) and _SAFE_REASON_RE.fullmatch(reason) else "ineligible"
 
 
-def format_p2_followup_entry_marker(*, pr_number: int, head_sha: str) -> str:
+def _normalize_trusted_authors(trusted_authors: Collection[str] | None) -> frozenset[str] | None:
+    if trusted_authors is None:
+        return None
+    if isinstance(trusted_authors, (str, bytes)):
+        raise ValueError("trusted_authors must be a collection of login strings")
+    cleaned: set[str] = set()
+    for item in trusted_authors:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("trusted_authors entries must be non-empty strings")
+        cleaned.add(item.strip().lower())
+    if not cleaned:
+        raise ValueError("trusted_authors must not be empty when specified")
+    return frozenset(cleaned)
+
+
+def _default_lock_path(repo_slug: str, followup_target: str | int) -> Path:
+    digest = hashlib.sha256(f"{repo_slug.lower()}:{followup_target}".encode("utf-8")).hexdigest()[:16]
+    base = Path(runtime) if (runtime := os.environ.get("XDG_RUNTIME_DIR")) else (Path.home() / ".cache" / "code-mower")
+    lock_dir = base / "p2-graduation-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(lock_dir, 0o700)
+    except OSError:
+        pass
+    return lock_dir / f"p2-grad-{digest}.lock"
+
+
+def format_p2_followup_entry_marker(*, pr_number: int, head_sha: str, remaining_finding_ids: Iterable[str] = ()) -> str:
     """Format an HTML-comment-safe deduplication marker for follow-up issue comments."""
-    payload = json.dumps({"head_sha": _check_sha(head_sha), "pr_number": _check_int(pr_number, "pr_number", min_value=1)}, sort_keys=True, separators=(",", ":"))
-    return f"{P2_FOLLOWUP_ENTRY_MARKER_PREFIX} {payload} -->"
+    payload: dict[str, object] = {
+        "head_sha": _check_sha(head_sha),
+        "pr_number": _check_int(pr_number, "pr_number", min_value=1),
+        "remaining_finding_ids": list(_normalize_finding_ids(remaining_finding_ids)),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e")
+    return f"{P2_FOLLOWUP_ENTRY_MARKER_PREFIX} {encoded} -->"
+
+
+def _matches_followup_comment(
+    comment: str | FollowupIssueComment, *, entry_marker: str,
+    safe_ids: Sequence[str], trusted_set: frozenset[str] | None,
+) -> bool:
+    if isinstance(comment, FollowupIssueComment):
+        body, author = comment.body, comment.author
+    elif isinstance(comment, str):
+        body, author = comment, ""
+    else:
+        return False
+    if not isinstance(body, str) or entry_marker not in body:
+        return False
+    if trusted_set is not None and (not isinstance(author, str) or author.strip().lower() not in trusted_set):
+        return False
+    visible = body.split(P2_FOLLOWUP_ENTRY_MARKER_PREFIX, 1)[0]
+    return all(f"`{fid}`" in visible for fid in safe_ids)
 
 
 def _format_graduation_comment(*, pr_number: int, head_sha: str, evaluation: P2CapEvaluation, followup_issue_ref: str) -> str:
@@ -107,15 +169,21 @@ def _format_owner_decision_comment(*, head_sha: str, evaluation: P2CapEvaluation
 def execute_p2_graduation(
     evaluation: P2CapEvaluation, *, repo: str, pr_number: int, head_sha: str,
     followup_issue_config: str | int, io: P2GraduationIO, dry_run: bool = False,
-    findings: Sequence[P2FollowupFinding] = (),
+    findings: Sequence[P2FollowupFinding] = (), trusted_authors: Collection[str] | None = None,
+    lock_path: str | Path | None = None,
 ) -> P2GraduationResult:
     """Execute fail-closed P2-cap graduation and idempotent follow-up issue logging."""
     if not isinstance(evaluation, P2CapEvaluation):
         raise ValueError("evaluation must be a P2CapEvaluation")
     repo_slug, pr_num, sha = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), _check_sha(head_sha)
     followup_target = parse_p2_followup_issue(followup_issue_config)
+    trusted_set = _normalize_trusted_authors(trusted_authors)
     if not isinstance(dry_run, bool):
         raise ValueError("dry_run must be a bool")
+
+    eval_sha = evaluation.head_sha.strip().lower() if isinstance(evaluation.head_sha, str) else ""
+    if eval_sha != sha:
+        return P2GraduationResult("ineligible", "unchanged", "P2 cap graduation ineligible (head_sha_mismatch)", None, "")
 
     limit_reached = evaluation.limit is not None and not isinstance(evaluation.limit, bool) and evaluation.limit >= 1 and evaluation.counted_rounds >= evaluation.limit
     if evaluation.require_owner and limit_reached and (evaluation.owner_decision_required or evaluation.eligible):
@@ -127,34 +195,43 @@ def execute_p2_graduation(
     if not (evaluation.eligible is True and evaluation.require_owner is False and evaluation.reason == "p2_round_limit_reached" and limit_reached):
         return P2GraduationResult("ineligible", "unchanged", _truncate_desc(f"P2 cap graduation ineligible ({_safe_reason(evaluation.reason)})"), None, "")
 
-    entry_marker = format_p2_followup_entry_marker(pr_number=pr_num, head_sha=sha)
+    safe_ids = _normalize_finding_ids(evaluation.remaining_finding_ids)
+    entry_marker = format_p2_followup_entry_marker(pr_number=pr_num, head_sha=sha, remaining_finding_ids=safe_ids)
     followup_md = format_p2_followup_markdown(repo_slug=repo_slug, pr_number=pr_num, head_sha=sha, evaluation=evaluation, findings=findings)
+    if missing_ids := [fid for fid in safe_ids if f"`{fid}`" not in followup_md]:
+        followup_md = f"{followup_md.rstrip()}\n\n**Additional remaining P2 finding IDs:**\n" + "\n".join(f"- `{fid}`" for fid in missing_ids) + "\n"
     followup_comment_body = f"{followup_md.rstrip()}\n\n{entry_marker}\n"
 
-    created_issue = False
-    if followup_target == "auto":
-        found = io.find_open_followup_issue(repo_slug, label=P2_FOLLOWUP_LABEL)
-        if found is not None:
-            issue_number = _check_int(found, "followup_issue", min_value=1)
-        elif dry_run:
-            return P2GraduationResult(
-                "dry_run", "unchanged",
-                _truncate_desc(f"Dry run: would create {P2_FOLLOWUP_LABEL} issue and graduate ({evaluation.counted_rounds}/{evaluation.limit})"),
-                None, "", False, False, None, followup_comment_body,
-            )
+    lock_cm = nullcontext() if dry_run else exclusive_file_lock(lock_path if lock_path is not None else _default_lock_path(repo_slug, followup_target))
+    with lock_cm:
+        created_issue = False
+        if followup_target == "auto":
+            found = io.find_open_followup_issue(repo_slug, label=P2_FOLLOWUP_LABEL)
+            if found is not None:
+                issue_number = _check_int(found, "followup_issue", min_value=1)
+            elif dry_run:
+                return P2GraduationResult(
+                    "dry_run", "unchanged",
+                    _truncate_desc(f"Dry run: would create {P2_FOLLOWUP_LABEL} issue and graduate ({evaluation.counted_rounds}/{evaluation.limit})"),
+                    None, "", False, False, None, followup_comment_body,
+                )
+            else:
+                issue_number = _check_int(io.create_followup_issue(repo_slug, title=P2_FOLLOWUP_ISSUE_TITLE, body=_FOLLOWUP_ISSUE_BODY, label=P2_FOLLOWUP_LABEL), "followup_issue", min_value=1)
+                created_issue = True
+                canonical = io.find_open_followup_issue(repo_slug, label=P2_FOLLOWUP_LABEL)
+                if canonical is not None and _check_int(canonical, "followup_issue", min_value=1) < issue_number:
+                    issue_number, created_issue = canonical, False
         else:
-            issue_number = _check_int(io.create_followup_issue(repo_slug, title=P2_FOLLOWUP_ISSUE_TITLE, body=_FOLLOWUP_ISSUE_BODY, label=P2_FOLLOWUP_LABEL), "followup_issue", min_value=1)
-            created_issue = True
-    else:
-        issue_number = followup_target
+            issue_number = followup_target
 
-    if created_issue:
-        reused_comment = False
-        io.post_issue_comment(repo_slug, issue_number, followup_comment_body)
-    else:
-        reused_comment = any(isinstance(body, str) and entry_marker in body for body in io.list_issue_comments(repo_slug, issue_number))
-        if not dry_run and not reused_comment:
+        if created_issue:
+            reused_comment = False
             io.post_issue_comment(repo_slug, issue_number, followup_comment_body)
+        else:
+            comments = io.list_issue_comments(repo_slug, issue_number)
+            reused_comment = any(_matches_followup_comment(c, entry_marker=entry_marker, safe_ids=safe_ids, trusted_set=trusted_set) for c in comments)
+            if not dry_run and not reused_comment:
+                io.post_issue_comment(repo_slug, issue_number, followup_comment_body)
 
     issue_ref = f"{repo_slug}#{issue_number}"
     grad_comment = _format_graduation_comment(pr_number=pr_num, head_sha=sha, evaluation=evaluation, followup_issue_ref=issue_ref)
@@ -208,7 +285,7 @@ class GhP2GraduationIO:
             raise RuntimeError("gh issue create did not return a valid repository issue URL")
         return int(match.group(2))
 
-    def list_issue_comments(self, repo: str, issue_number: int) -> Sequence[str]:
+    def list_issue_comments(self, repo: str, issue_number: int) -> Sequence[FollowupIssueComment]:
         slug, num = _check_repo(repo), _check_int(issue_number, "issue_number", min_value=1)
         proc = self._run(["api", "--paginate", "--slurp", f"repos/{slug}/issues/{num}/comments?per_page=100"], action="api issue comments")
         try:
@@ -218,7 +295,13 @@ class GhP2GraduationIO:
         if not isinstance(raw, list):
             raise RuntimeError("gh api issue comments returned non-list JSON")
         items = [entry for page in raw for entry in (page if isinstance(page, list) else [page])]
-        return tuple(item["body"] for item in items if isinstance(item, dict) and isinstance(item.get("body"), str))
+        out: list[FollowupIssueComment] = []
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("body"), str):
+                user = item.get("user")
+                login = user.get("login", "") if isinstance(user, dict) and isinstance(user.get("login"), str) else ""
+                out.append(FollowupIssueComment(body=item["body"], author=login))
+        return tuple(out)
 
     def post_issue_comment(self, repo: str, issue_number: int, body: str) -> None:
         slug, num = _check_repo(repo), _check_int(issue_number, "issue_number", min_value=1)

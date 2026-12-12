@@ -107,6 +107,7 @@ class P2CapEvaluation:
     require_owner: bool
     remaining_finding_ids: tuple[str, ...]
     resolved_progress_count: int
+    head_sha: str = ""
 
     @property
     def owner_decision_required(self) -> bool:
@@ -276,15 +277,12 @@ def evaluate_p2_cap(
                 if curr_sum < prev_sum and curr_sum < best_sum:
                     lane_reduction = min(prev_sum, best_sum) - curr_sum
                     round_reduction += lane_reduction
-            if prev_fc is None:
-                for path, cnt in curr_fc.items():
-                    min_counts.setdefault((lane, path), cnt)
-            elif lane_reduction > 0:
+            if prev_fc is not None and lane_reduction > 0:
                 for p in touched:
                     if p not in dead_renamed and ((lane, p) in min_counts or p in prev_fc or p in curr_fc):
                         min_counts[(lane, p)] = min(min_counts.get((lane, p), curr_fc.get(p, 0)), curr_fc.get(p, 0))
-                for path, cnt in curr_fc.items():
-                    min_counts.setdefault((lane, path), cnt)
+            for path, cnt in curr_fc.items():
+                min_counts.setdefault((lane, path), cnt)
             prev_counts[lane] = dict(curr_fc)
         if round_reduction > 0:
             counted_rounds += 1
@@ -293,7 +291,7 @@ def evaluate_p2_cap(
     remaining_ids = current_summary.finding_ids if current_summary is not None else ()
 
     def _result(eligible: bool, reason: str) -> P2CapEvaluation:
-        return P2CapEvaluation(eligible, reason, counted_rounds, p2_round_limit, require_owner, remaining_ids, resolved_progress_count)
+        return P2CapEvaluation(eligible, reason, counted_rounds, p2_round_limit, require_owner, remaining_ids, resolved_progress_count, target_sha)
 
     if p2_round_limit is None:
         return _result(False, "p2_round_limit_disabled")
