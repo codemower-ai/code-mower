@@ -18,10 +18,7 @@ Adopt Code Mower's merge gate with **1 thin workflow** (`.github/workflows/code-
 ```sh
 code-mower init --profile thin --dry-run
 code-mower init --profile thin --repo owner/repo --apply --output-dir .code-mower.generated
-mkdir -p .github/workflows .code-mower
-cp .code-mower.generated/code-mower.yml code-mower.yml
-cp .code-mower.generated/.github/workflows/code-mower.yml .github/workflows/code-mower.yml
-cp .code-mower.generated/.code-mower/AGENT_RULES.md .code-mower/AGENT_RULES.md
+mkdir -p .github/workflows .code-mower && cp .code-mower.generated/code-mower.yml code-mower.yml && cp .code-mower.generated/.github/workflows/code-mower.yml .github/workflows/code-mower.yml && cp .code-mower.generated/.code-mower/AGENT_RULES.md .code-mower/AGENT_RULES.md
 code-mower config validate code-mower.yml
 ```
 1. `--repo owner/repo --apply` provisions required audit/gate labels via `gh`. Set `repositories[0].slug` and `owner_surface.owner_login` in `code-mower.yml`, link `.code-mower/AGENT_RULES.md` from `AGENTS.md` / `CLAUDE.md`, and commit those 3 files.

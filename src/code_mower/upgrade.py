@@ -4157,11 +4157,8 @@ def run_upgrade(
     workflow_baselines = _load_workflow_baselines(source_root, pkg_root)
     entries = {str(e["path"]): e for e in plan.data["generated_files"]}
     managed_workflow_names = {Path(p).name for p in entries if _is_github_workflow_path(p)}
-    pin_ref, existing_url, extra_pin_settings, pin_preserved = _detect_standalone_pin(
-        repo_root,
-        pin,
-        managed_workflows=managed_workflow_names,
-    )
+    is_thin_profile = profile_id == getattr(init_mod, "THIN_PROFILE_ID", "thin")
+    pin_ref, existing_url, extra_pin_settings, pin_preserved = (None, None, (), False) if is_thin_profile else _detect_standalone_pin(repo_root, pin, managed_workflows=managed_workflow_names)
     migrated_pin_vals: dict[str, str] = {}
     if pin_ref is not None:
         migrated_pin_vals[STANDALONE_REF_KEY] = pin_ref

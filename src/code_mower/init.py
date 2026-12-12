@@ -3089,10 +3089,7 @@ def render_init_plan(
             raise ConfigError("--builders is not supported with --profile thin; use --profile recommended for builder-loop workflows")
         for lane_id, lane in selected_lanes.items():
             labels.extend(str(_labels_for(lane)[k]) for k in ("needs", "done", "blocked"))
-            if lane.get("merge_authority"):
-                merge_authority_lanes.append(lane_id)
-            if lane.get("informational"):
-                informational_lanes.append(lane_id)
+            (merge_authority_lanes if lane.get("merge_authority") else informational_lanes if lane.get("informational") else []).append(lane_id)
         if not merge_authority_lanes:
             raise ConfigError(f"profile {profile.profile_id!r} requires at least one merge-authority lane")
         labels.extend(lbl for lbl in (owner_surface["needs_owner_label"], owner_surface["owner_decision_label"], owner_surface["owner_sitting_label"], owner_surface["gate_override_label"], owner_surface["auto_merge_label"], *_builder_labels_by_lane(author_exclusion).values()) if lbl)
@@ -3137,11 +3134,12 @@ def render_init_plan(
         am_yaml = ("true" if v_am else "false") if type(v_am) is bool else v_am
         narrow_if = ("    if: >-\n      " + detected_gate["job_if"].replace(" && (github.event_name != ", " &&\n      (github.event_name != ", 1) + "\n") if detected_gate and detected_gate.get("job_if") and detected_gate["job_if"] != code_mower_agent_rules._STD_GATE_JOB_IF_SIMPLE else None
         author_lines, sep, sec_tail = ref_caller.split(f"      enable_auto_merge: {am_yaml}\n", 1)[1].partition("    secrets:\n")
-        optional_secrets = sorted({*(code_mower_agent_rules.app_secret_names_from_mappings(preserved_secrets, fill_defaults=fill_default_app) if v_app is not False else ()), *(("CODE_MOWER_GATE_AUTOMERGE_TOKEN", "DISPATCH_TOKEN") if v_am is not False else ())})
+        secrets_block = f"{sep}{sec_tail}" if sep else ""
+        optional_secrets = sorted(set(re.findall(r"\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}", secrets_block)))
         workflow_targets.add(THIN_WORKFLOW_PATH)
-        workflows.append({"lane": "code-mower-gate", "driver": "gate", "target": THIN_WORKFLOW_PATH})
         generated_paths.add(THIN_WORKFLOW_PATH)
-        generated_files.append({"path": THIN_WORKFLOW_PATH, "source": "thin-workflow-template", "copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_first": True, "reusable_ref": pinned_ref, "lane_profile": profile.profile_id, "policy_profile": policy_profile_name, "use_github_app_token": v_app, "use_github_app_token_yaml": ("true" if v_app else "false") if type(v_app) is bool else v_app, "enable_auto_merge": v_am, "enable_auto_merge_yaml": am_yaml, "rendered_job_if": narrow_if, "rendered_author_lines": author_lines, "rendered_secrets_block": f"{sep}{sec_tail}" if sep else "", "decision_authorities": v_auths, "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs)})
+        workflows.append({"lane": "code-mower-gate", "driver": "gate", "target": THIN_WORKFLOW_PATH})
+        generated_files.append({"path": THIN_WORKFLOW_PATH, "source": "thin-workflow-template", "copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_first": True, "reusable_ref": pinned_ref, "lane_profile": profile.profile_id, "policy_profile": policy_profile_name, "use_github_app_token": v_app, "use_github_app_token_yaml": ("true" if v_app else "false") if type(v_app) is bool else v_app, "enable_auto_merge": v_am, "enable_auto_merge_yaml": am_yaml, "rendered_job_if": narrow_if, "rendered_author_lines": author_lines, "rendered_secrets_block": secrets_block, "decision_authorities": v_auths, "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs)})
         if include_agent_rules and AGENT_RULES_PATH not in generated_paths:
             generated_paths.add(AGENT_RULES_PATH)
             generated_files.append({"path": AGENT_RULES_PATH, "source": "agent-rules-canonical", "pointer_snippet": code_mower_agent_rules.render_agent_pointer_snippet(), "rendered_text": rules_text})

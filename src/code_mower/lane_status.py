@@ -428,10 +428,8 @@ def _next_action(
 
 
 def _matching_checkout(checkout: str | Path | None, repo: str) -> Path | None:
-    if checkout is None or not repo:
-        return None
     from .init import _detect_github_repo_slug
-    slug = _detect_github_repo_slug(Path(checkout))
+    slug = _detect_github_repo_slug(Path(checkout)) if checkout is not None and repo else ""
     if not slug or slug.lower() != repo.strip().lower():
         return None
     try:
