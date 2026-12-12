@@ -83,14 +83,14 @@ class CompanionBotsContractTests(unittest.TestCase):
             mock_fetch.assert_called_once()
             self.assertEqual((mock_fetch.call_args.kwargs["repo"], mock_fetch.call_args.kwargs["pr"], mock_fetch.call_args.kwargs["sha"]), ("owner/repo", "42", sample_sha))
 
-            self.assertEqual((fix_t["post_commit_env"], fix_t["post_commit_execution"]), ({"PREFLIGHT_LANE": "auto"}, {"fail_fast": True, "on_fetch_or_unshallow_error": "stop_without_pushing_and_escalate"}))
+            self.assertEqual((fix_t["post_commit_env"], fix_t["post_commit_execution"]), ({"PREFLIGHT_LANE": "auto"}, {"fail_fast": True, "on_fetch_or_unshallow_error": "stop_without_pushing_and_escalate", "require_preflight_json_head_sha_match": True, "on_preflight_head_sha_mismatch": "stop_without_pushing_and_escalate"}))
             unshallow_cmd = 'set -e; is_shallow="$(git rev-parse --is-shallow-repository)"; [ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin'
             fetch_base_cmd = 'git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"'
-            preflight_cmd = f"code-mower preflight --builder {vendor} --base origin/${{DEFAULT_BRANCH}} --lane ${{PREFLIGHT_LANE}}"
+            preflight_cmd = f"code-mower preflight --builder {vendor} --base origin/${{DEFAULT_BRANCH}} --lane ${{PREFLIGHT_LANE}} --json"
             self.assertEqual(fix_t["post_commit_commands"], [unshallow_cmd, fetch_base_cmd, preflight_cmd])
             pf_argv = [tok.replace("${DEFAULT_BRANCH}", "main").replace("${PREFLIGHT_LANE}", "claude") for tok in shlex.split(preflight_cmd)[2:]]
             parsed_pf = preflight._build_parser().parse_args(pf_argv)
-            self.assertEqual((parsed_pf.builder, parsed_pf.base, parsed_pf.lane), (vendor, "origin/main", "claude"))
+            self.assertEqual((parsed_pf.builder, parsed_pf.base, parsed_pf.lane, parsed_pf.json), (vendor, "origin/main", "claude", True))
 
             upd_t = triggers["self-update-cli"]
             self.assertEqual(upd_t["event"], "schedule")
@@ -142,7 +142,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             for required in (
                 f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
                 f'code-mower preflight --builder {vendor} --base origin/<target-ref> --lane "${{PREFLIGHT_LANE:-auto}}"',
-                f'code-mower preflight --builder {vendor} --base origin/<default-branch> --lane "${{PREFLIGHT_LANE:-auto}}"',
+                f'code-mower preflight --builder {vendor} --base origin/<default-branch> --lane "${{PREFLIGHT_LANE:-auto}}" --json',
                 'set -e', 'is_shallow="$(git rev-parse --is-shallow-repository)"', '[ "$is_shallow" != "true" ] || git fetch --no-tags --unshallow origin',
                 'git fetch --no-tags origin "+refs/heads/<target-ref>:refs/remotes/origin/<target-ref>"',
                 'git fetch --no-tags origin "+refs/heads/<default-branch>:refs/remotes/origin/<default-branch>"',
@@ -179,13 +179,13 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "optional human-readable convenience cli only", "(severity, file, line, finding_id, minimized title)",
                 "if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**",
                 "execute fail-fast (`set -e`): if unshallow or `git fetch` exits non-zero, **stop immediately without running preflight or pushing**",
-                "require `preflight` to exit `0` before pushing",
+                "require `preflight` to exit `0` before pushing, extract `head_sha` from the `preflight --json` report, and verify `head_sha == preflighted_sha`",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
                 "immediately before `git push`, re-confirm the **remote** pr state and **local** fix commit separately",
                 "the pr is still open (`state == open`), still targets the default branch (`base.ref == default_branch`, catching retargeted prs)",
                 f"the **remote** pr head still equals `<pr_head_sha>`, `{builder_label}` and `<lane>-audit-blocked` are still present",
-                "**local** `<preflighted_sha>` is the exact commit verified by `preflight` and a fast-forward descendant of `<pr_head_sha>`",
-                "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin <preflighted_sha>:refs/heads/<pr_branch>",
+                "**local** `preflighted_sha` matches the `head_sha` reported by `preflight --json` and is a fast-forward descendant of `<pr_head_sha>`",
+                'git push --force-with-lease="refs/heads/${pr_branch}:${pr_head_sha}" origin "${preflighted_sha}:refs/heads/${pr_branch}"',
                 "clear stale `<lane>-audit-blocked` labels before re-applying `needs-claude-audit` and `needs-codex-audit`",
                 "automatic rearm via `pull_request.synchronize` requires pushing with an event-generating github app token or pat (actions' default `github_token` suppresses downstream workflow events)",
             ):
@@ -193,7 +193,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             commit_idx = fix_loop.index("Commit first:")
             unshallow_idx = fix_loop.index('git fetch --no-tags --unshallow origin')
             fetch_idx = fix_loop.index('git fetch --no-tags origin "+refs/heads/<default-branch>:refs/remotes/origin/<default-branch>"')
-            preflight_idx = fix_loop.index(f'code-mower preflight --builder {vendor} --base origin/<default-branch> --lane "${{PREFLIGHT_LANE:-auto}}"')
+            preflight_idx = fix_loop.index(f'code-mower preflight --builder {vendor} --base origin/<default-branch> --lane "${{PREFLIGHT_LANE:-auto}}" --json')
             push_idx = fix_loop.index("**Push:**")
             self.assertTrue(commit_idx < unshallow_idx < fetch_idx < preflight_idx < push_idx, f"{vendor} fix-loop must commit -> unshallow -> fetch base -> preflight -> push")
             for pattern in (r"never\s+\*{0,2}self-audit", r"never\s+\*{0,2}mutate\s+audit\s+labels", r"never\s+\*{0,2}self-approve", r"never\s+use\s+`?gh\s+pr\s+merge\s+--admin`?"):
