@@ -228,11 +228,15 @@ production publication of the same candidate:
 PY312="$(command -v python3.12)"
 VERIFY_RUN_ID=REPLACE_WITH_NO_PUBLISH_VERIFY_RUN_ID
 gh run watch "$VERIFY_RUN_ID" --repo "$REPO" --exit-status
-gh run view "$VERIFY_RUN_ID" --repo "$REPO" \
-  --json headSha,headBranch,event,status,conclusion,jobs \
+gh api "repos/$REPO/actions/runs/$VERIFY_RUN_ID" \
   | env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
-    'import json, sys; run = json.load(sys.stdin); jobs = {j["name"]: j["conclusion"] for j in run["jobs"]}; assert run["headSha"] == sys.argv[1] and run["headBranch"] == "v1.9.0" and run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success" and jobs.get("release-identity") == "success" and jobs.get("build-distributions") == "success" and jobs.get("verify-distributions") == "success" and jobs.get("publish-testpypi") == "skipped" and jobs.get("publish-pypi") == "skipped", (run, jobs)' \
-    "$RELEASE_SHA"
+    'import json, sys; run = json.load(sys.stdin); assert str(run["id"]) == sys.argv[1] and run["path"] == ".github/workflows/release.yml" and run["head_sha"] == sys.argv[2] and run["head_branch"] == "v1.9.0" and run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success", run' \
+    "$VERIFY_RUN_ID" "$RELEASE_SHA"
+gh run view "$VERIFY_RUN_ID" --repo "$REPO" \
+  --json databaseId,workflowName,headSha,headBranch,event,status,conclusion,jobs \
+  | env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
+    'import json, sys; run = json.load(sys.stdin); jobs = {j["name"]: j["conclusion"] for j in run["jobs"]}; assert str(run["databaseId"]) == sys.argv[1] and run["workflowName"] == "Code Mower Release" and run["headSha"] == sys.argv[2] and run["headBranch"] == "v1.9.0" and run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success" and jobs.get("release-identity") == "success" and jobs.get("build-distributions") == "success" and jobs.get("verify-distributions") == "success" and jobs.get("publish-testpypi") == "skipped" and jobs.get("publish-pypi") == "skipped", (run, jobs)' \
+    "$VERIFY_RUN_ID" "$RELEASE_SHA"
 CANDIDATE_RUNS_JSON="$(gh api --paginate --slurp \
   "repos/$REPO/actions/workflows/release-candidate.yml/runs?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main&status=success&per_page=100")"
 test "$(printf '%s\n' "$CANDIDATE_RUNS_JSON" \
@@ -259,11 +263,15 @@ creating the GitHub Release:
 ```bash
 PUBLISH_RUN_ID=REPLACE_WITH_PYPI_PUBLISH_RUN_ID
 gh run watch "$PUBLISH_RUN_ID" --repo "$REPO" --exit-status
-gh run view "$PUBLISH_RUN_ID" --repo "$REPO" \
-  --json headSha,headBranch,event,status,conclusion,jobs \
+gh api "repos/$REPO/actions/runs/$PUBLISH_RUN_ID" \
   | env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
-    'import json, sys; run = json.load(sys.stdin); jobs = {j["name"]: j["conclusion"] for j in run["jobs"]}; assert run["headSha"] == sys.argv[1] and run["headBranch"] == "v1.9.0" and run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success" and jobs.get("release-identity") == "success" and jobs.get("build-distributions") == "success" and jobs.get("verify-distributions") == "success" and jobs.get("publish-pypi") == "success" and jobs.get("publish-testpypi") == "skipped", (run, jobs)' \
-    "$RELEASE_SHA"
+    'import json, sys; run = json.load(sys.stdin); assert str(run["id"]) == sys.argv[1] and run["path"] == ".github/workflows/release.yml" and run["head_sha"] == sys.argv[2] and run["head_branch"] == "v1.9.0" and run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success", run' \
+    "$PUBLISH_RUN_ID" "$RELEASE_SHA"
+gh run view "$PUBLISH_RUN_ID" --repo "$REPO" \
+  --json databaseId,workflowName,headSha,headBranch,event,status,conclusion,jobs \
+  | env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
+    'import json, sys; run = json.load(sys.stdin); jobs = {j["name"]: j["conclusion"] for j in run["jobs"]}; assert str(run["databaseId"]) == sys.argv[1] and run["workflowName"] == "Code Mower Release" and run["headSha"] == sys.argv[2] and run["headBranch"] == "v1.9.0" and run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success" and jobs.get("release-identity") == "success" and jobs.get("build-distributions") == "success" and jobs.get("verify-distributions") == "success" and jobs.get("publish-pypi") == "success" and jobs.get("publish-testpypi") == "skipped", (run, jobs)' \
+    "$PUBLISH_RUN_ID" "$RELEASE_SHA"
 env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
   'import json, pathlib, sys, urllib.request; manifest = json.loads((pathlib.Path(sys.argv[1]) / "candidate.json").read_text(encoding="utf-8")); pypi = json.loads(urllib.request.urlopen("https://pypi.org/pypi/code-mower/1.9.0/json", timeout=30).read()); by_name = {u["filename"]: u["digests"]["sha256"] for u in pypi["urls"] if not u.get("yanked")}; assert by_name == manifest["artifacts"], (by_name, manifest["artifacts"])' \
   "$CANDIDATE_DIR"
@@ -292,11 +300,15 @@ jobs:
 ```bash
 RELEASE_EVENT_RUN_ID=REPLACE_WITH_RELEASE_EVENT_RUN_ID
 gh run watch "$RELEASE_EVENT_RUN_ID" --repo "$REPO" --exit-status
-gh run view "$RELEASE_EVENT_RUN_ID" --repo "$REPO" \
-  --json headSha,headBranch,event,status,conclusion,jobs \
+gh api "repos/$REPO/actions/runs/$RELEASE_EVENT_RUN_ID" \
   | env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
-    'import json, sys; run = json.load(sys.stdin); jobs = {j["name"]: j["conclusion"] for j in run["jobs"]}; assert run["headSha"] == sys.argv[1] and run["headBranch"] == "v1.9.0" and run["event"] == "release" and run["status"] == "completed" and run["conclusion"] == "success" and jobs.get("release-identity") == "success" and jobs.get("build-distributions") == "success" and jobs.get("verify-distributions") == "success" and jobs.get("publish-testpypi") == "skipped" and jobs.get("publish-pypi") == "skipped", (run, jobs)' \
-    "$RELEASE_SHA"
+    'import json, sys; run = json.load(sys.stdin); assert str(run["id"]) == sys.argv[1] and run["path"] == ".github/workflows/release.yml" and run["head_sha"] == sys.argv[2] and run["head_branch"] == "v1.9.0" and run["event"] == "release" and run["status"] == "completed" and run["conclusion"] == "success", run' \
+    "$RELEASE_EVENT_RUN_ID" "$RELEASE_SHA"
+gh run view "$RELEASE_EVENT_RUN_ID" --repo "$REPO" \
+  --json databaseId,workflowName,headSha,headBranch,event,status,conclusion,jobs \
+  | env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
+    'import json, sys; run = json.load(sys.stdin); jobs = {j["name"]: j["conclusion"] for j in run["jobs"]}; assert str(run["databaseId"]) == sys.argv[1] and run["workflowName"] == "Code Mower Release" and run["headSha"] == sys.argv[2] and run["headBranch"] == "v1.9.0" and run["event"] == "release" and run["status"] == "completed" and run["conclusion"] == "success" and jobs.get("release-identity") == "success" and jobs.get("build-distributions") == "success" and jobs.get("verify-distributions") == "success" and jobs.get("publish-testpypi") == "skipped" and jobs.get("publish-pypi") == "skipped", (run, jobs)' \
+    "$RELEASE_EVENT_RUN_ID" "$RELEASE_SHA"
 ```
 
 Compare downloaded GitHub and canonical PyPI assets byte-for-byte.
