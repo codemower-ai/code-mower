@@ -874,6 +874,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "invalid_author_inputs": invalid_author_inputs,
             "workflow_run_workflows": detected_wf_runs,
             "invalid_workflow_run_workflows": invalid_wf_runs,
+            "has_required_triggers": not invalid_wf_runs and all(_gate_workflow_info(workflow_text, allow_standard=False)),
             "invalid_job_if": invalid_job_if,
             "job_if": (lambda s: s[3:-2].strip() if s.startswith("${{") and s.endswith("}}") else s)(" ".join(job["if"].split())) if isinstance(job.get("if"), str) else None,
             "invalid_permissions": invalid_permissions,
@@ -925,21 +926,17 @@ def agent_rules_ignored_by_gitignore(repo_root: str | Path | None) -> bool:
     return dir_ignored or file_ignored
 
 
-def is_dispatchable_gate_workflow(workflow_text: str, *, allow_standard: bool = True) -> bool:
-    """Return True if `workflow_text` is a recognized Code Mower gate with `pr_number` and `head_sha` dispatch inputs."""
+def _gate_workflow_info(workflow_text: str, *, allow_standard: bool = True) -> tuple[bool, bool]:
     try:
         import yaml
         parsed = yaml.safe_load(workflow_text)
     except Exception:
-        return False
+        return False, False
+    jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
+    recognized = (isinstance(jobs, Mapping) and any(isinstance(j, Mapping) and isinstance(j.get("uses"), str) and j["uses"].strip().startswith(f"{REUSABLE_GATE_WORKFLOW}@") for j in jobs.values())) or (allow_standard and ("code-mower/gate" in workflow_text or "CODE_MOWER_GATE_LANES_JSON" in workflow_text))
     on_block = (parsed.get("on") if "on" in parsed else parsed.get(True)) if isinstance(parsed, Mapping) else None
     inputs = (on_block.get("workflow_dispatch") or {}).get("inputs") if isinstance(on_block, Mapping) and isinstance(on_block.get("workflow_dispatch"), Mapping) else None
-    if not isinstance(inputs, Mapping) or "pr_number" not in inputs or "head_sha" not in inputs:
-        return False
-    jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
-    if isinstance(jobs, Mapping) and any(isinstance(j, Mapping) and isinstance(j.get("uses"), str) and j["uses"].strip().startswith(f"{REUSABLE_GATE_WORKFLOW}@") for j in jobs.values()):
-        return True
-    return allow_standard and ("code-mower/gate" in workflow_text or "CODE_MOWER_GATE_LANES_JSON" in workflow_text)
+    return recognized, isinstance(inputs, Mapping) and "pr_number" in inputs and "head_sha" in inputs
 def installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str:
     """Return the verified dispatchable gate workflow filename in `repo_root`, else `code-mower-gate.yml`."""
     if repo_root is not None:
@@ -947,7 +944,7 @@ def installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str
         for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
             p = root / rel
             try:
-                if not p.is_symlink() and p.is_file() and is_dispatchable_gate_workflow(p.read_text(encoding="utf-8"), allow_standard=allow_std):
+                if not p.is_symlink() and p.is_file() and all(_gate_workflow_info(p.read_text(encoding="utf-8"), allow_standard=allow_std)):
                     return p.name
             except (OSError, UnicodeDecodeError):
                 continue

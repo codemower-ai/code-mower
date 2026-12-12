@@ -43,7 +43,7 @@ def check_review_hygiene(
             det = cm_agent_rules.detect_thin_gate_caller_in_repo(repo_root)
         except ValueError:
             det = None
-        if det and det.get("lane_profile") == "thin" and bool(det.get("runtime_ref")) and not any(det.get(k) for k in ("invalid_secrets", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows", "invalid_lane_profile", "invalid_policy_profile")):
+        if det and det.get("lane_profile") == "thin" and bool(det.get("runtime_ref")) and bool(det.get("has_required_triggers")) and not any(det.get(k) for k in ("invalid_secrets", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows", "invalid_lane_profile", "invalid_policy_profile")):
             return DoctorCheck(name="provider.review_hygiene", status=STATUS_PASS, lane=lane_id, message="thin profile uses reusable gate revision-bound verdict verification", detail={"merge_authority": True, "thin_gate_caller": True})
 
     review_hygiene = lane.get("review_hygiene")

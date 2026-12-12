@@ -441,14 +441,14 @@ def _matching_checkout(checkout: str | Path | None, repo: str) -> Path | None:
 
 def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) -> str | None:
     import base64
-    from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS, is_dispatchable_gate_workflow
+    from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS, _gate_workflow_info
     try:
         payload = gh_json_runner(["workflow", "list", "--repo", repo, "--all", "--json", "path,name,state"])
     except LaneStatusUnavailable:
         return None
     items = payload.get("workflows") if isinstance(payload, Mapping) else payload
     by_path = {_text(w.get("path")): str(w.get("state") or "active").lower() for w in items if isinstance(w, Mapping)} if isinstance(items, list) else {}
-    maybe_truncated, found_disabled = isinstance(items, list) and len(items) >= 50, False
+    maybe_truncated, found_unusable = isinstance(items, list) and len(items) >= 50, False
     for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
         state = by_path.get(rel)
         if state is None and maybe_truncated:
@@ -465,11 +465,11 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
             text = (base64.b64decode(raw).decode("utf-8") if blob.get("encoding") == "base64" else raw) if isinstance(raw, str) else ""
         except (LaneStatusUnavailable, ValueError, UnicodeDecodeError):
             continue
-        if text and is_dispatchable_gate_workflow(text, allow_standard=allow_std):
-            if state == "active":
-                return Path(rel).name
-            found_disabled = True
-    return "" if found_disabled else None
+        recognized, dispatchable = _gate_workflow_info(text, allow_standard=allow_std) if text else (False, False)
+        if recognized and dispatchable and state == "active":
+            return Path(rel).name
+        found_unusable = found_unusable or recognized
+    return "" if found_unusable else None
 
 
 def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None, workflow_name: str | None = None) -> str:
