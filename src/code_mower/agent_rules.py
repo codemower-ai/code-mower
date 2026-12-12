@@ -873,7 +873,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "workflow_run_workflows": detected_wf_runs,
             "invalid_workflow_run_workflows": invalid_wf_runs,
             "invalid_job_if": invalid_job_if,
-            "job_if": " ".join(job["if"].split()) if isinstance(job.get("if"), str) else None,
+            "job_if": (lambda s: s[3:-2].strip() if s.startswith("${{") and s.endswith("}}") else s)(" ".join(job["if"].split())) if isinstance(job.get("if"), str) else None,
             "invalid_permissions": invalid_permissions,
         }
     return None
@@ -924,7 +924,7 @@ def agent_rules_ignored_by_gitignore(repo_root: str | Path | None) -> bool:
 
 
 def is_dispatchable_gate_workflow(workflow_text: str, *, allow_standard: bool = True) -> bool:
-    """Return True if `workflow_text` is a recognized Code Mower gate with `workflow_dispatch.inputs.pr_number`."""
+    """Return True if `workflow_text` is a recognized Code Mower gate with `pr_number` and `head_sha` dispatch inputs."""
     try:
         import yaml
         parsed = yaml.safe_load(workflow_text)
@@ -933,7 +933,7 @@ def is_dispatchable_gate_workflow(workflow_text: str, *, allow_standard: bool = 
     on_block = (parsed.get("on") if "on" in parsed else parsed.get(True)) if isinstance(parsed, Mapping) else None
     wd = on_block.get("workflow_dispatch") if isinstance(on_block, Mapping) else None
     inputs = wd.get("inputs") if isinstance(wd, Mapping) else None
-    if not isinstance(inputs, Mapping) or "pr_number" not in inputs:
+    if not isinstance(inputs, Mapping) or "pr_number" not in inputs or "head_sha" not in inputs:
         return False
     try:
         if detect_thin_gate_caller(workflow_text) is not None:

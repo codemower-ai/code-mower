@@ -26,4 +26,4 @@ cp .code-mower.generated/.code-mower/AGENT_RULES.md .code-mower/AGENT_RULES.md
 code-mower config validate code-mower.yml
 ```
 1. `--repo owner/repo --apply` provisions required audit/gate labels via `gh`. Set `repositories[0].slug` and `owner_surface.owner_login` in `code-mower.yml`, link `.code-mower/AGENT_RULES.md` from `AGENTS.md` / `CLAUDE.md`, and commit those 3 files.
-2. Require `code-mower/gate` on the default branch in GitHub **Settings -> Branches** from **Any source** (`app_id: null`), then verify with `code-mower doctor --adoption --repo owner/repo`. Upgrade the pinned ref via `code-mower upgrade --pin <vX.Y.Z> --dry-run` ([upgrade-existing-repo.md](upgrade-existing-repo.md)).
+2. Require `code-mower/gate` on the default branch in GitHub **Settings -> Branches** from **Any source** (`app_id: null`), then verify with `code-mower doctor --adoption --profile thin --repo owner/repo`. Upgrade the pinned ref via `code-mower upgrade --pin <vX.Y.Z> --dry-run` ([upgrade-existing-repo.md](upgrade-existing-repo.md)).
