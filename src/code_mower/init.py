@@ -2332,8 +2332,6 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
     for placeholder, value in replacements.items():
         rendered = rendered.replace(placeholder, value)
     if entry.get("source") == "thin-workflow-template":
-        if isinstance(entry.get("rendered_job_if"), str):
-            rendered = rendered.replace("    if: >-\n      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) &&\n      (github.event_name != 'issue_comment' || github.event.issue.pull_request)\n", entry["rendered_job_if"])
         if isinstance(entry.get("rendered_author_lines"), str):
             rendered = rendered.replace(f"      audit_bot_authors_json: {replacements['__AUDIT_BOT_AUTHORS_JSON__']}\n", entry["rendered_author_lines"])
         if isinstance(entry.get("rendered_secrets_block"), str):
@@ -3114,6 +3112,8 @@ def render_init_plan(
                     raise ConfigError(f"existing thin gate workflow has unsupported {label}; reconcile manually")
             if isinstance(det_pol := detected_gate.get("policy_profile"), str) and det_pol != policy_profile_name:
                 raise ConfigError(f"existing thin gate workflow specifies policy_profile {det_pol!r}, differing from code-mower.yml ({policy_profile_name!r}); update audit.policy_profile or reconcile manually")
+            if detected_gate.get("job_if") and detected_gate["job_if"] != code_mower_agent_rules._STD_GATE_JOB_IF_SIMPLE:
+                raise ConfigError("existing thin gate workflow uses a narrow issue_comment guard that filters out audit verdict edits/deletions; update it to the broad PR issue_comment guard or regenerate with --profile thin")
         eff_ref = reusable_gate_ref or (str(detected_gate["reusable_gate_ref"]) if detected_gate else _default_thin_reusable_ref())
         eff_app, eff_am = (use_github_app_token if use_github_app_token is not None else (detected_gate["use_github_app_token"] if detected_gate else True)), (detected_gate["enable_auto_merge"] if detected_gate else True)
         gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
@@ -3128,14 +3128,13 @@ def render_init_plan(
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
         am_yaml = ("true" if v_am else "false") if type(v_am) is bool else v_am
-        narrow_if = ("    if: >-\n      " + detected_gate["job_if"].replace(" && (github.event_name != ", " &&\n      (github.event_name != ", 1) + "\n") if detected_gate and detected_gate.get("job_if") and detected_gate["job_if"] != code_mower_agent_rules._STD_GATE_JOB_IF_SIMPLE else None
         author_lines, sep, sec_tail = ref_caller.split(f"      enable_auto_merge: {am_yaml}\n", 1)[1].partition("    secrets:\n")
         secrets_block = f"{sep}{sec_tail}" if sep else ""
         optional_secrets = sorted(set(re.findall(r"\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}", secrets_block)))
         workflow_targets.add(THIN_WORKFLOW_PATH)
         generated_paths.add(THIN_WORKFLOW_PATH)
         workflows.append({"lane": "code-mower-gate", "driver": "gate", "target": THIN_WORKFLOW_PATH})
-        generated_files.append({"path": THIN_WORKFLOW_PATH, "source": "thin-workflow-template", "copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_first": True, "reusable_ref": pinned_ref, "lane_profile": profile.profile_id, "policy_profile": policy_profile_name, "use_github_app_token": v_app, "use_github_app_token_yaml": ("true" if v_app else "false") if type(v_app) is bool else v_app, "enable_auto_merge": v_am, "enable_auto_merge_yaml": am_yaml, "rendered_job_if": narrow_if, "rendered_author_lines": author_lines, "rendered_secrets_block": secrets_block, "decision_authorities": v_auths, "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs)})
+        generated_files.append({"path": THIN_WORKFLOW_PATH, "source": "thin-workflow-template", "copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_first": True, "reusable_ref": pinned_ref, "lane_profile": profile.profile_id, "policy_profile": policy_profile_name, "use_github_app_token": v_app, "use_github_app_token_yaml": ("true" if v_app else "false") if type(v_app) is bool else v_app, "enable_auto_merge": v_am, "enable_auto_merge_yaml": am_yaml, "rendered_author_lines": author_lines, "rendered_secrets_block": secrets_block, "decision_authorities": v_auths, "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs)})
         if include_agent_rules and AGENT_RULES_PATH not in generated_paths:
             generated_paths.add(AGENT_RULES_PATH)
             generated_files.append({"path": AGENT_RULES_PATH, "source": "agent-rules-canonical", "pointer_snippet": code_mower_agent_rules.render_agent_pointer_snippet(), "rendered_text": rules_text})
@@ -3394,13 +3393,8 @@ def render_init_plan(
             if _is_code_mower_gate_file(Path(repo_root) / ".github/workflows/code-mower-gate.yaml"):
                 raise ConfigError(f"existing .github/workflows/code-mower-gate.yaml conflicts with {GATE_WORKFLOW_PATH}; remove or rename it so only one workflow publishes code-mower/gate")
             for thin_rel in code_mower_agent_rules.THIN_WORKFLOW_RELPATHS:
-                thin_wf = Path(repo_root) / thin_rel
-                try:
-                    has_thin_gate = not thin_wf.is_symlink() and thin_wf.is_file() and code_mower_agent_rules.detect_thin_gate_caller(thin_wf.read_text(encoding="utf-8")) is not None
-                except (OSError, UnicodeDecodeError, ValueError):
-                    has_thin_gate = False
-                if has_thin_gate:
-                    raise ConfigError(f"existing thin {thin_rel} conflicts with {GATE_WORKFLOW_PATH}; remove {thin_rel} first so only one workflow publishes code-mower/gate")
+                if _is_code_mower_gate_file(Path(repo_root) / thin_rel):
+                    raise ConfigError(f"existing {thin_rel} conflicts with {GATE_WORKFLOW_PATH}; remove {thin_rel} first so only one workflow publishes code-mower/gate")
         workflow_targets.add(GATE_WORKFLOW_PATH)
         workflows.append(
             {
