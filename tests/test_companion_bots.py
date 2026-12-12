@@ -127,7 +127,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
                 self.assertNotIn("separate builder identity", readme.lower())
-                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases", "skip/exclude prs carrying `builder:grok-bot` in the cursor rule even when `builder:cursor`", "docs/upgrade-existing-repo.md", "actionlint"):
+                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases", "skip/exclude prs carrying `builder:grok-bot` in the cursor rule even when `builder:cursor`", "code-mower upgrade --replace-workflows", "docs/upgrade-existing-repo.md", "actionlint"):
                     self.assertIn(dedup_tok.lower(), readme.lower(), f"grok README missing duplicate-dispatch note {dedup_tok!r}")
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
