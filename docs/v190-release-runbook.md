@@ -100,13 +100,20 @@ git fetch origin "$RELEASE_SHA"
 WHEEL="$CANDIDATE_DIR/code_mower-1.9.0-py3-none-any.whl"
 shasum -a 256 "$WHEEL"
 REHEARSAL_TMP="$(mktemp -d)"
-mkdir -p "$REHEARSAL_TMP/home" "$REHEARSAL_TMP/src_tests"
+mkdir -p "$REHEARSAL_TMP/home" "$REHEARSAL_TMP/src_tests" "$REHEARSAL_TMP/wheelhouse"
 git archive "$RELEASE_SHA" tests/test_self_update.py tests/test_runners.py \
   | tar -x -C "$REHEARSAL_TMP/src_tests"
 python3.12 -m venv "$REHEARSAL_TMP/venv"
 env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
   PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
-  "$REHEARSAL_TMP/venv/bin/python" -P -m pip install "$WHEEL" pytest
+  PIP_INDEX_URL=https://pypi.org/simple/ \
+  "$REHEARSAL_TMP/venv/bin/python" -P -m pip download --only-binary :all: \
+  --dest "$REHEARSAL_TMP/wheelhouse" "$WHEEL" pytest
+rm -f "$REHEARSAL_TMP/wheelhouse"/code_mower-*.whl
+env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
+  PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 PIP_NO_INDEX=1 \
+  "$REHEARSAL_TMP/venv/bin/python" -P -m pip install --no-index \
+  --find-links "$REHEARSAL_TMP/wheelhouse" "$WHEEL" pytest
 (
   cd "$REHEARSAL_TMP"
   test "$(env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/code-mower" --version)" = "code-mower 1.9.0"
@@ -217,7 +224,10 @@ env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
   "$REINSTALL_BIN" runners upgrade --venv-path "$TMP_RUNNER_VENV" --target 1.9.0 --json
 env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
   PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
-  "$TMP_RUNNER_VENV/bin/code-mower" runners status --venv-path "$TMP_RUNNER_VENV" --json
+  "$TMP_RUNNER_VENV/bin/code-mower" runners status --venv-path "$TMP_RUNNER_VENV" --json \
+  | "$TMP_RUNNER_VENV/bin/python" -P -c \
+    'import json, os, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["healthy"] is True and data["venv_exists"] is True and data["venv_version"] == "1.9.0" and data["version_drift"] is False and data["issues"] == [] and os.path.realpath(data["venv_path"]) == os.path.realpath(sys.argv[1]), data' \
+    "$TMP_RUNNER_VENV"
 env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
   PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
   "$TMP_RUNNER_VENV/bin/code-mower" self-update --version 1.9.0 --check --skip-runner-venv --json \
