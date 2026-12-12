@@ -828,17 +828,26 @@ class PreflightTests(unittest.TestCase):
         p2_runner = lambda _req: {"verdict": "blocked", "findings": [{"severity": "P2", "title": "Advisory P2", "file": "app.py", "line": 2, "detail": "x"}]}  # noqa: E731
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_repo(Path(tmp))
-            def _commit(rel: str, text: str, msg: str) -> None:
+            def _commit(rel: str, text: str, msg: str, *, branch: str | None = None) -> None:
+                cur = _git(repo, "rev-parse", "--abbrev-ref", "HEAD") if branch else None
+                if branch:
+                    _git(repo, "checkout", branch)
                 p = repo / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text, encoding="utf-8")  # noqa: E702
                 _git(repo, "add", rel); _git(repo, "commit", "-m", msg)  # noqa: E702
+                if cur:
+                    _git(repo, "checkout", cur)
             run = lambda **kw: preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={}, **kw)  # noqa: E731
+            # Untracked or PR-only code-mower.yml cannot relax base-revision policy (explicit overrides still preview).
             (repo / "code-mower.yml").write_text("audit:\n  policy_profile: solo\n  blocker_severities: [P0, P1]\n", encoding="utf-8")
             self.assertEqual((run()["policy_profile"], run()["fail_on"], run()["verdict"]), ("team", "P2", "blocked"))
+            _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "pr-only relax")
+            self.assertEqual((run()["fail_on"], run()["verdict"], run(fail_on="p1")["verdict"], run(policy_profile="solo")["verdict"]), ("P2", "blocked", "pass", "pass"))
             with mock.patch.object(preflight, "_run_git", return_value=subprocess.CompletedProcess(["git"], 1, "", "err")):
                 with self.assertRaises(preflight.PreflightError) as ls_err:
-                    preflight._load_repo_audit_policy(repo, head_sha="a" * 40)
+                    preflight._load_repo_audit_policy(repo, trusted_ref="a" * 40)
             self.assertEqual(ls_err.exception.code, "INVALID_CONFIG")
-            _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "commit p0/p1")
+            # Base-revision [P0, P1] governs preflight defaults, fails closed on bad paths, and escalates critical paths to regulated.
+            _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "base p0/p1", branch="main")
             self.assertEqual((run()["fail_on"], run()["verdict"], run(fail_on="p2")["verdict"]), ("P1", "pass", "blocked"))
             with mock.patch.object(preflight, "_run_bounded_subprocess", return_value=preflight._BoundedSubprocessResult(0, b"docs/\xff.md\x00", b"", False, False, False)):
                 self.assertIsNone(preflight._collect_changed_paths_for_policy(repo, "a" * 40, "b" * 40))
@@ -849,16 +858,18 @@ class PreflightTests(unittest.TestCase):
                 rep = run(policy_profile=prof_arg)
                 self.assertEqual((rep["fail_on"], rep["verdict"], rep["policy_profile"], rep["policy_compliance"]["profile"]), ("P2", "blocked", "regulated", "regulated"))
             for cfg_txt in ("audit:\n  policy_profile: team\n", "audit:\n  blocker_severities: [P0, P1, P2]\n"):
-                _commit("code-mower.yml", cfg_txt, "repo cfg"); self.assertEqual(run()["policy_compliance"]["profile"], "regulated")  # noqa: E702
-            _git(repo, "checkout", "main"); _git(repo, "checkout", "-b", "feat/override-invalid-prof")  # noqa: E702
-            _commit("code-mower.yml", "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, P1]\n", "invalid repo profile")
+                _commit("code-mower.yml", cfg_txt, "base cfg", branch="main"); self.assertEqual(run()["policy_compliance"]["profile"], "regulated")  # noqa: E702
+            # Explicit --policy-profile bypasses invalid base policy_profile while still validating blocker_severities; base P2 floor holds against PR relax.
+            _git(repo, "checkout", "main"); _git(repo, "checkout", "-b", "feat/clean-base")  # noqa: E702
+            _commit("app.py", "def greet():\n    return 'v2'\n", "feat edit")
+            _commit("code-mower.yml", "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, P1]\n", "invalid base profile", branch="main")
             rep_ov = run(policy_profile="solo"); self.assertEqual((rep_ov["policy_profile"], rep_ov["fail_on"], rep_ov["verdict"]), ("solo", "P1", "pass"))  # noqa: E702
-            _commit("code-mower.yml", "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, SECRET_VAL]\n", "invalid blockers")
+            _commit("code-mower.yml", "audit:\n  policy_profile: bogus\n  blocker_severities: [P0, SECRET_VAL]\n", "invalid base blockers", branch="main")
             with self.assertRaises(preflight.PreflightError) as err_ctx:
                 run(policy_profile="solo")
             self.assertTrue(err_ctx.exception.code == "INVALID_CONFIG" and "SECRET_VAL" not in err_ctx.exception.message)
-            _git(repo, "checkout", "main"); _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1, P2]\n", "base blocks p2")  # noqa: E702
-            _git(repo, "checkout", "-b", "feat/relax-from-base"); _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "try relax p2")  # noqa: E702
+            _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1, P2]\n", "base blocks p2", branch="main")
+            _commit("code-mower.yml", "audit:\n  blocker_severities: [P0, P1]\n", "try relax p2")
             rep_base, rep_fail_on = run(), run(fail_on="p1")
             self.assertEqual((rep_base["fail_on"], rep_base["verdict"], rep_fail_on["fail_on"], rep_fail_on["verdict"]), ("P2", "blocked", "P1", "pass"))
 

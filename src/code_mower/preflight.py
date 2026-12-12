@@ -773,25 +773,18 @@ def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: 
     return paths if ok else None
 
 
-def _preflight_git_show(repo_root: Path, args: Sequence[str]) -> str:
-    proc = _run_git(repo_root, args, max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES)
-    if proc.returncode != 0:
-        raise RuntimeError("git failed")
-    return proc.stdout
-
-
-def _load_repo_audit_policy(repo_root: Path, *, head_sha: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
-    ls_proc = _run_git(repo_root, ("ls-tree", "-l", head_sha, "--", "code-mower.yml"))
+def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
+    ls_proc = _run_git(repo_root, ("ls-tree", "-l", trusted_ref, "--", "code-mower.yml"))
     if ls_proc.returncode != 0:
-        raise PreflightError("INVALID_CONFIG", "unable to inspect committed code-mower.yml")
+        raise PreflightError("INVALID_CONFIG", "unable to inspect base code-mower.yml")
     try:
         if code_mower_config.parse_trusted_config_blob_size(ls_proc.stdout, max_bytes=audit_publication.MAX_CONFIG_BYTES) is None:
             return None, None
     except ValueError as exc:
         raise PreflightError("INVALID_CONFIG", str(exc)) from exc
-    show_proc = _run_git(repo_root, ("show", f"{head_sha}:code-mower.yml"), max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES)
+    show_proc = _run_git(repo_root, ("show", f"{trusted_ref}:code-mower.yml"), max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES)
     if show_proc.returncode != 0:
-        raise PreflightError("INVALID_CONFIG", "unable to read committed code-mower.yml")
+        raise PreflightError("INVALID_CONFIG", "unable to read base code-mower.yml")
     try:
         cfg = code_mower_config.load_config_text(show_proc.stdout)
     except code_mower_config.ConfigError as exc:
@@ -858,14 +851,12 @@ def run_preflight(
 
     root = _resolve_git_toplevel(Path(repo_root).expanduser().resolve())
     diff = collect_local_diff(root, base_ref)
-    repo_profile, repo_blockers = _load_repo_audit_policy(root, head_sha=diff.head_sha, load_profile=explicit_profile is None)
-    base_blockers, base_profile = code_mower_config.load_trusted_audit_policy(root, diff.base_sha, _preflight_git_show)
-    eff_repo_blockers, merged_prof = code_mower_config.merge_trusted_audit_policy(repo_blockers, repo_profile.name if repo_profile is not None else None, base_blockers, base_profile if explicit_profile is None else None)
-    resolved_profile = explicit_profile if explicit_profile is not None else policy_profiles.resolve_policy_profile(merged_prof)
-    active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or merged_prof is not None) else None), resolved_profile.default_fail_on
-    if eff_repo_blockers is not None or active_prof is not None:
+    repo_profile, repo_blockers = _load_repo_audit_policy(root, trusted_ref=diff.base_sha, load_profile=explicit_profile is None)
+    resolved_profile = explicit_profile if explicit_profile is not None else (repo_profile or policy_profiles.resolve_policy_profile(None))
+    active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None), resolved_profile.default_fail_on
+    if repo_blockers is not None or active_prof is not None:
         changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
-        policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, eff_repo_blockers, changed)
+        policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, repo_blockers, changed)
         if policy_res is not None:
             resolved_profile = policy_res.profile
         default_fail_on = "P2" if "P2" in eff_blockers else "P1"
