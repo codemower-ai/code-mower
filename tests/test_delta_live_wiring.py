@@ -69,6 +69,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
         base_sha: str | None = None, publication: str = "direct", policy_profile: str | None = None,
         comments_exc: Exception | None = None, stale_end_sha: str | None = None, dry_run: bool = False,
         env_extra: dict[str, str] | None = None, diff_truncated: bool = False, review_stderr: str = "",
+        changed_files: tuple[str, ...] = ("src/app.py", "src/untouched.py"),
     ) -> tuple[object, list[str]]:
         b_sha, branch = base_sha or self.base_sha, ("codex/fix" if lane == "claude" else "claude/fix")
         pr_s, pr_e = complete_pr({"head": {"sha": head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha), complete_pr({"head": {"sha": stale_end_sha or head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha)
@@ -78,12 +79,12 @@ class DeltaLiveWiringTests(unittest.TestCase):
                 raise comments_exc
             return comments
         if lane == "claude":
-            diff_ctx = claude_audit_pr.DiffContext("2 files", "+VAL = 'ROUND1_FULL_ONLY_SENTINEL'\n+return x + 1\n", ("src/app.py", "src/untouched.py"), diff_truncated, 60_000, 120_000, 200_000 if diff_truncated else 64, 64, fetched_base_ref=b_sha)
+            diff_ctx = claude_audit_pr.DiffContext("2 files", "+VAL = 'ROUND1_FULL_ONLY_SENTINEL'\n+return x + 1\n", changed_files, diff_truncated, 60_000, 120_000, 200_000 if diff_truncated else 64, 64, fetched_base_ref=b_sha)
             parsed = claude_audit_pr.parse_structured_claude_verdict(verdict_payload, policy_profile=policy_profile)
             cfg = claude_audit_pr.ClaudeAuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, publication=publication, include_plan_context=False, include_decision_context=False, policy_profile=policy_profile)
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(claude_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(claude_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda _c, p: (seen.append(p) or parsed, "{}", "")):
                 return claude_audit_pr.audit_pr(cfg, REPO, 42), seen
-        diag, parsed_cx = codex_audit_pr.ReviewContextDiagnostics(b_sha, head_sha, 2, 200_000 if diff_truncated else 128, hard_limit_bytes=120_000, changed_files=("src/app.py", "src/untouched.py")), codex_audit_pr.parse_structured_codex_verdict(verdict_payload, policy_profile=policy_profile)
+        diag, parsed_cx = codex_audit_pr.ReviewContextDiagnostics(b_sha, head_sha, 2, 200_000 if diff_truncated else 128, hard_limit_bytes=120_000, changed_files=changed_files), codex_audit_pr.parse_structured_codex_verdict(verdict_payload, policy_profile=policy_profile)
         cfg_cx = codex_audit_pr.AuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, disable_venv=True, publication=publication, include_plan_context=False, include_decision_context=False, policy_profile=policy_profile)
         with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(codex_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(codex_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="codex-test"), mock.patch.object(codex_audit_pr, "_fetch_pr_head"), mock.patch.object(codex_audit_pr, "_fetch_base_ref", return_value=b_sha), mock.patch.object(codex_audit_pr, "_build_review_context_diagnostics", return_value=diag), mock.patch.object(codex_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(codex_audit_pr, "_remove_worktree"), mock.patch.object(codex_audit_pr, "run_codex_review", side_effect=lambda _c, _w, _t="", delta_context_text="", delta_prompt_section="": (seen.append(delta_prompt_section) or "Review prose", review_stderr)), mock.patch.object(codex_audit_pr, "run_codex_verdict_structuring", return_value=(parsed_cx, "{}", "")):
             return codex_audit_pr.audit_pr(cfg_cx, REPO, 42), seen
@@ -217,6 +218,35 @@ class DeltaLiveWiringTests(unittest.TestCase):
         for bad_marker_obj in ({"schema": {"bad": 1}, "lane": "claude", "complete": True, "findings": []}, {"schema": "codeMower.auditFindings.v1", "lane": ["claude"], "complete": True, "findings": []}):
             tok = base64.urlsafe_b64encode(json.dumps(bad_marker_obj).encode("utf-8")).decode("ascii")
             self.assertIsNone(dp._decode_direct_findings_marker(f"<!-- CODE_MOWER_AUDIT_FINDINGS: {tok} -->", expected_lane="claude"))
+
+    def test_round3_unsupported_lang_caller_fallback_claude_guardrail_and_prompt_id_contract(self) -> None:
+        digest = de.compute_policy_digest(blocker_severities=("P0", "P1", "P2"), policy_version="v1")
+        # 1. Unsupported language (.java) and symbol-less module-level Python change fail closed when caller coverage is required; docs/tests stay eligible.
+        _git(self.repo, "checkout", "-b", "lang-check", self.base_sha)
+        h1 = _commit(self.repo, {"src/Service.java": "class S { int f() { return 1; } }\n", "src/state.py": "flag = 1\n", "docs/note.md": "v1\n"}, "lang r1")
+        h_java = _commit(self.repo, {"src/Service.java": "class S { int f() { return 2; } }\n"}, "java change")
+        env_j = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+        p_java = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/Service.java", "line": 1, "title": "Fix f"}], current_base_sha=self.base_sha, current_head_sha=h_java, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
+        self.assertEqual((p_java.mode, p_java.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
+        _git(self.repo, "checkout", h1)
+        h_mod = _commit(self.repo, {"src/state.py": "flag = 2\n"}, "symbol-less py change")
+        p_mod = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/state.py", "line": 1, "title": "Fix flag"}], current_base_sha=self.base_sha, current_head_sha=h_mod, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
+        self.assertEqual((p_mod.mode, p_mod.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
+        _git(self.repo, "checkout", h1)
+        h_doc = _commit(self.repo, {"docs/note.md": "v2\n"}, "doc-only fix")
+        p_doc = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "docs/note.md", "line": 1, "title": "Fix doc"}], current_base_sha=self.base_sha, current_head_sha=h_doc, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
+        self.assertTrue(p_doc.is_delta and "do not add a `finding_id` key" in p_doc.prompt_section)
+
+        # 2. Claude live guardrail accepts a P1 blocker citing an unchanged external caller supplied via delta caller excerpts.
+        _git(self.repo, "checkout", "-b", "caller-guardrail", self.base_sha)
+        hc1 = _commit(self.repo, {"src/svc.py": "def compute_fee(x):\n    return x\n", "src/ext_caller.py": "from src.svc import compute_fee\nOUT = compute_fee(5)\n"}, "svc r1")
+        hc2 = _commit(self.repo, {"src/svc.py": "def compute_fee(x, y):\n    return x + y\n"}, "svc r2 breaking caller")
+        r1_svc, _ = self._run("claude", hc1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{"severity": "P1", "title": "Fix fee", "file": "src/svc.py", "line": 2, "detail": "Needs second parameter validation."}]), dry_run=True, changed_files=("src/svc.py",))
+        caller_finding = {"severity": "P1", "title": "Caller broken by new required parameter", "file": "src/ext_caller.py", "line": 2, "detail": "compute_fee now requires 2 args but src/ext_caller.py passes 1."}
+        # Note diff_context.changed_files only contains src/svc.py (NOT src/ext_caller.py).
+        r2_svc, _ = self._run("claude", hc2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_svc.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [caller_finding]), dry_run=True, changed_files=("src/svc.py",))  # type: ignore[attr-defined]
+        self.assertEqual((r2_svc.audit_mode, r2_svc.verdict), ("delta", "BLOCKED"))  # type: ignore[attr-defined]
+        _git(self.repo, "checkout", self.head2)
 
     def test_spoofed_author_cross_lane_and_all_fail_closed_fallbacks(self) -> None:
         r1_cl, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)

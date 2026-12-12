@@ -1872,6 +1872,11 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 blocker_severities=effective_blockers,
             )
 
+            allowed_finding_files = (
+                tuple(dict.fromkeys((*diff_context.changed_files, *delta_plan.supplied_context_paths)))
+                if delta_plan.is_delta and delta_plan.supplied_context_paths
+                else diff_context.changed_files
+            )
             attempt_prompt = prompt
             t0 = time.time()
             for attempt in range(1, MAX_CLAUDE_AUDIT_ATTEMPTS + 1):
@@ -1886,7 +1891,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 )
                 parsed, guardrail_reason = _apply_claude_verdict_guardrails(
                     parsed_candidate,
-                    diff_context.changed_files,
+                    allowed_finding_files,
                 )
                 final_fixture_reason = _fixture_structured_quarantine_reason(parsed_candidate)
                 raw_output_attempts.append(
@@ -1928,7 +1933,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                     attempt_prompt = _guardrail_retry_prompt(
                         prompt,
                         guardrail_reason,
-                        diff_context.changed_files,
+                        allowed_finding_files,
                         blocker_severities=effective_blockers,
                     )
                     continue
