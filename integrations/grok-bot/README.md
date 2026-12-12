@@ -24,7 +24,7 @@ Grok Bot builds (CODE_MOWER_BUILDER:grok + builder:grok-bot)
    Optional (PyPI-managed installs only; run separately since editable installs reject `self-update`): `code-mower self-update`.
    Because post-commit `code-mower preflight --lane auto` invokes independent local reviewer CLIs (`claude` and/or `codex`), provision and authenticate those reviewer CLIs in Grok Bot's workspace (or pass `--lane claude` / `--lane codex` if only one is installed locally).
 2. **Attach Instructions:** Load [instructions.md](instructions.md) as your Grok Bot prompt/skill; it pairs with each repo's `.code-mower/AGENT_RULES.md`.
-3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:grok-bot` PRs and run scheduled CLI updates.
+3. **Configure Bot Triggers:** Adapt [bot-trigger.example.json](bot-trigger.example.json) to wake on `codex-audit-blocked` / `claude-audit-blocked` for `builder:grok-bot` PRs and run scheduled CLI updates. Note: `local-audit-publication.yml` publishes metadata-only verdicts by default, so remote bots need the trusted default-branch opt-in `publication.include_structured_findings: true` in `code-mower.yml` (see [docs/local-audit-runner.md](../../docs/local-audit-runner.md)); if disabled or truncated, Grok Bot stops and escalates to the maintainer.
 
 ## Files & Upgrade Boundary
 

@@ -69,7 +69,7 @@ When `codex-audit-blocked` or `claude-audit-blocked` is applied to a
    (Use `--base origin/main` or omit `--base` for `main`; always pass
    `--base origin/<base-branch>` for non-default target branches.) If preflight
    reports blockers, fix, recommit, and rerun preflight.
-6. **Push:** Push the verified commit to the same PR branch.
+6. **Push:** Push the verified commit to the same PR branch. Fresh audits for the new head SHA require `needs-claude-audit` and `needs-codex-audit` to be re-applied by the repo's trusted dispatcher, maintainer request, or configured auto-rearm workflow (never self-applied by Grok Bot).
 
 ## 5. Strict Authority Guardrails (Never Violate)
 

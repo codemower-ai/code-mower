@@ -154,7 +154,10 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("self-update &&", combined)
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
-            for token in ("needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex"):
+            for token in (
+                "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
+                "local-audit-publication.yml", "publication.include_structured_findings: true", "docs/local-audit-runner.md",
+            ):
                 self.assertIn(token, readme, f"{vendor} README missing {token!r}")
             for required in (
                 f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
@@ -178,6 +181,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "trusted publisher",
                 "blocked` verdict for exact `<pr_head_sha>`",
                 "stop and escalate to the maintainer",
+                "needs-claude-audit` and `needs-codex-audit` to be re-applied",
             ):
                 self.assertIn(phrase, fix_loop_norm, f"{vendor} fix-loop missing {phrase!r}")
             commit_idx = fix_loop.index("Commit first:")
