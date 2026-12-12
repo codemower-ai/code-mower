@@ -831,6 +831,12 @@ class PreflightTests(unittest.TestCase):
             (repo / "code-mower.yml").write_text("audit:\n  blocker_severities: [P0, P1]\n", encoding="utf-8")
             rep_pass = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})
             self.assertEqual((rep_pass["fail_on"], rep_pass["verdict"]), ("P1", "pass"))
+            raw_non_utf8 = preflight._BoundedSubprocessResult(0, b"docs/\xff.md\x00", b"", False, False, False)
+            with mock.patch.object(preflight, "_run_bounded_subprocess", return_value=raw_non_utf8):
+                self.assertIsNone(preflight._collect_changed_paths_for_policy(repo, "a" * 40, "b" * 40))
+            with mock.patch.object(preflight, "_collect_changed_paths_for_policy", return_value=None):
+                rep_bad = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})
+            self.assertEqual((rep_bad["fail_on"], rep_bad["verdict"]), ("P2", "blocked"))
             rep_override = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", fail_on="p2", runner=p2_runner, env={})
             self.assertEqual((rep_override["fail_on"], rep_override["verdict"]), ("P2", "blocked"))
             (repo / "auth").mkdir()

@@ -62,6 +62,9 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             self.assertEqual((t_b, t_p), (frozenset({"P0", "P1", "P2"}), "regulated"))
             m_b, m_p = cfg_mod.merge_trusted_audit_policy(None, None, t_b, t_p)
             self.assertEqual(cfg_mod.resolve_live_blocker_policy(m_p, {"docs/": "solo"}, m_b, ("docs/readme.md",))[1:], (frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1", "P2"})))
+        t_team_b, t_team_p = cfg_mod.load_trusted_audit_policy(Path("."), sha, lambda _r, a: "code-mower.yml\n" if a[0] == "ls-tree" else "audit:\n  policy_profile: team\n")
+        self.assertEqual((t_team_b, t_team_p), (None, "team"))
+        self.assertEqual(cfg_mod.resolve_live_blocker_policy(t_team_p, {"docs/": "solo"}, t_team_b, ("docs/readme.md",))[1], frozenset({"P0", "P1"}))
         self.assertEqual(cfg_mod.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), ("src/app.py",))[1], frozenset({"P0", "P1"}))
         for crit in ((".github/workflows/ci.yml",), ("auth/jwt.py",), None, ()):
             self.assertEqual(cfg_mod.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), crit)[1], frozenset({"P0", "P1", "P2"}))

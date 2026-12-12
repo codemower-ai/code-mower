@@ -762,6 +762,20 @@ def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: 
     }, prepared
 
 
+def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: str) -> tuple[str, ...] | None:
+    try:
+        res = _run_bounded_subprocess(
+            ["git", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", f"{base_sha}...{head_sha}"],
+            cwd=repo_root, timeout=30, max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES, max_stderr_bytes=64 * 1024,
+        )
+    except OSError:
+        return None
+    if res.timed_out or res.stdout_exceeded or res.stderr_exceeded or res.returncode != 0:
+        return None
+    paths, all_valid = policy_profiles.decode_nul_git_paths(res.stdout)
+    return paths if all_valid else None
+
+
 def _load_repo_audit_policy(repo_root: Path) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
     """Load optional `audit.policy_profile` and `audit.blocker_severities` from `<repo_root>/code-mower.yml`."""
     config_path = repo_root / "code-mower.yml"
@@ -850,8 +864,7 @@ def run_preflight(
     if fail_on_explicit is not None:
         fail_on_upper = fail_on_explicit
     elif repo_blockers is not None or resolved_profile.default_fail_on == "P1":
-        names_proc = _run_git(root, ("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", f"{diff.base_sha}...{diff.head_sha}"), max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES)
-        changed = tuple(p for p in names_proc.stdout.split("\x00") if p) if names_proc.returncode == 0 else None
+        changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
         active_prof = resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None
         _, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, repo_blockers, changed)
         fail_on_upper = "P2" if "P2" in eff_blockers else "P1"

@@ -180,7 +180,7 @@ def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) 
         cfg = load_config_text(run_git(local_repo, ["show", f"{trusted_ref}:code-mower.yml"]))
         blockers, raw_audit = configured_blocker_severities(cfg), cfg.get("audit")
         profile_obj = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
-        if profile_obj is not None:
+        if profile_obj is not None and profile_obj.name == "regulated":
             prof_b = frozenset(profile_obj.blocking_severities)
             blockers = (blockers | prof_b) if blockers is not None else prof_b
         return blockers, (profile_obj.name if profile_obj is not None else None)
