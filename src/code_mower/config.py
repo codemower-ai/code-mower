@@ -12,7 +12,7 @@ import argparse
 import json
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -37,7 +37,9 @@ ALLOWED_LANE_TYPES = {"audit", "review"}
 ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"}
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
-ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "policy_profile"}
+ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "policy_profile", "blocker_severities"}
+ALL_SEVERITIES, VALID_BLOCKER_SEVERITIES, DEFAULT_BLOCKER_SEVERITIES = ("P0", "P1", "P2", "P3"), ("P0", "P1", "P2"), ("P0", "P1", "P2")
+MANDATORY_BLOCKER_SEVERITIES, MAX_TRUSTED_CONFIG_BYTES = frozenset({"P0", "P1"}), 128 * 1024
 ALLOWED_PUBLICATION_KEYS = {"include_structured_findings"}
 BUILDER_IDENTITY_SECTIONS = {
     "labels",
@@ -96,15 +98,148 @@ class RenderedPlan:
     data: Mapping[str, Any]
 
 
+def load_config_text(text: str) -> Mapping[str, Any]:
+    parsed = _YamlSubsetParser(text).parse()
+    if not isinstance(parsed, Mapping):
+        raise ConfigError("top-level config must be a mapping")
+    return parsed
+
+
 def load_config(path: Path) -> Mapping[str, Any]:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise ConfigError(f"unable to read {path}: {exc}") from exc
-    parsed = _YamlSubsetParser(text).parse()
-    if not isinstance(parsed, Mapping):
-        raise ConfigError("top-level config must be a mapping")
-    return parsed
+    return load_config_text(text)
+
+
+def parse_blocker_severities(raw: Any, *, allow_csv: bool = False, field_name: str = "audit.blocker_severities") -> frozenset[str]:
+    valid = ", ".join(VALID_BLOCKER_SEVERITIES)
+    if raw is None:
+        return frozenset(DEFAULT_BLOCKER_SEVERITIES)
+    if isinstance(raw, str) and allow_csv:
+        items: list[Any] = [p.strip() for p in raw.strip().split(",")] if raw.strip() else []
+        if any(not item for item in items):
+            raise ValueError(f"{field_name} contains an empty severity; expected {valid}")
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = list(raw)
+    else:
+        raise ValueError(f"{field_name} must be a list of severities from {valid}")
+    if not items:
+        raise ValueError(f"{field_name} must not be empty; P0 and P1 are mandatory")
+    parsed: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or item.strip().upper() not in VALID_BLOCKER_SEVERITIES:
+            raise ValueError(f"{field_name} contains an invalid severity; valid values: {valid}")
+        parsed.add(item.strip().upper())
+    if missing := sorted(MANDATORY_BLOCKER_SEVERITIES - parsed):
+        raise ValueError(f"{field_name} must always include P0 and P1 (missing: {', '.join(missing)})")
+    return frozenset(parsed)
+
+
+def blocker_severity_terms(severities: Iterable[str] | None = None, *, arrow: str = "->") -> tuple[str, str, str]:
+    parsed = parse_blocker_severities(severities)
+    blocking, advisory = "/".join(s for s in VALID_BLOCKER_SEVERITIES if s in parsed), "/".join(s for s in ALL_SEVERITIES if s not in parsed)
+    return blocking, advisory, f"any {blocking} {arrow} BLOCKED"
+
+
+def format_blocker_policy(severities: Iterable[str] | None = None, *, arrow: str = "->") -> str:
+    return blocker_severity_terms(severities, arrow=arrow)[2]
+
+
+def configured_blocker_severities(config: Mapping[str, Any]) -> frozenset[str] | None:
+    if not isinstance(config, Mapping):
+        raise ValueError("config must be a mapping")
+    raw_audit = config.get("audit")
+    if raw_audit is None or (isinstance(raw_audit, Mapping) and "blocker_severities" not in raw_audit):
+        return None
+    if not isinstance(raw_audit, Mapping) or not isinstance(raw_audit.get("blocker_severities"), list):
+        raise ValueError(f"audit.blocker_severities must be a list of severities from {', '.join(VALID_BLOCKER_SEVERITIES)}")
+    return parse_blocker_severities(raw_audit["blocker_severities"], field_name="audit.blocker_severities")
+
+
+def resolve_effective_blocker_severities(blocker_severities: Iterable[str] | None, active_profile: Any = None) -> tuple[frozenset[str] | None, frozenset[str]]:
+    parsed, prof = (parse_blocker_severities(blocker_severities) if blocker_severities is not None else None), (frozenset(active_profile.blocking_severities) if active_profile is not None else None)
+    return (parsed, parsed | prof if prof is not None else parsed) if parsed is not None else (None, prof or frozenset(DEFAULT_BLOCKER_SEVERITIES))
+
+
+def parse_trusted_config_blob_size(listing: str, *, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> int | None:
+    text = str(listing or "").strip()
+    if not text:
+        return None
+    parts = text.split(None, 4)
+    if len(text.splitlines()) != 1 or len(parts) != 5 or not parts[0].startswith("100") or parts[1] != "blob" or parts[4] != "code-mower.yml":
+        raise ValueError("repository code-mower.yml must be a regular file")
+    if not (0 <= (size := int(parts[3])) <= max_bytes):
+        raise ValueError("repository code-mower.yml exceeds maximum config size")
+    return size
+
+
+def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) -> tuple[frozenset[str] | None, str | None]:
+    try:
+        if parse_trusted_config_blob_size(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", "code-mower.yml"])) is None:
+            return None, None
+        raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:code-mower.yml"]) or "")
+        if len(raw_text.encode("utf-8")) > MAX_TRUSTED_CONFIG_BYTES:
+            raise ValueError("base config exceeds max size")
+        cfg = load_config_text(raw_text)
+        blockers, raw_audit = configured_blocker_severities(cfg), cfg.get("audit")
+        profile_obj = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
+        if profile_obj is not None:
+            blockers = (blockers or frozenset()) | frozenset(profile_obj.blocking_severities)
+        return blockers, (profile_obj.name if profile_obj is not None else None)
+    except Exception:
+        print("  blocker policy: invalid audit policy config in base code-mower.yml; failing closed to P0/P1/P2", file=sys.stderr, flush=True)
+        return frozenset(DEFAULT_BLOCKER_SEVERITIES), None
+
+
+def load_trusted_blocker_severities(local_repo: Path, trusted_ref: str, run_git: Any) -> frozenset[str] | None:
+    return load_trusted_audit_policy(local_repo, trusted_ref, run_git)[0]
+
+
+def resolve_live_blocker_policy(policy_profile: str | None, path_profile_rules: Mapping[str, str] | None, blocker_severities: frozenset[str] | None, changed_paths: Any) -> tuple[Any, frozenset[str], frozenset[str] | None]:
+    policy_res = policy_profiles.resolve_live_audit_profile(policy_profile, path_profile_rules, changed_paths)
+    if policy_res is None and blocker_severities is not None and (crit := policy_profiles.resolve_live_audit_profile("solo", None, changed_paths)) is not None and crit.profile.name == "regulated":
+        policy_res = crit
+    floor = (blocker_severities | frozenset(policy_profiles.resolve_policy_profile(policy_profile).blocking_severities)) if (blocker_severities is not None and policy_profile is not None) else blocker_severities
+    _, effective = resolve_effective_blocker_severities(floor, policy_res.profile if policy_res is not None else None)
+    return policy_res, effective, (effective if blocker_severities is not None else None)
+
+
+def merge_trusted_audit_policy(current_blockers: frozenset[str] | None, current_profile: str | None, trusted_blockers: frozenset[str] | None, trusted_profile: str | None) -> tuple[frozenset[str] | None, str | None]:
+    merged_profile = max((current_profile, trusted_profile), key=lambda n: policy_profiles.POLICY_PROFILE_STRICTNESS[n]) if (current_profile and trusted_profile) else (current_profile or trusted_profile)
+    merged_blockers = (current_blockers | trusted_blockers) if (current_blockers is not None and trusted_blockers is not None) else (current_blockers if current_blockers is not None else trusted_blockers)
+    return merged_blockers, merged_profile
+
+
+def evaluate_blocker_verdict(p0: int, p1: int, p2: int, p3: int, *, declared_verdict: str, blocker_severities: Iterable[str] | None = None, active_profile: Any = None) -> tuple[str | None, str, str | None]:
+    parsed, effective = resolve_effective_blocker_severities(blocker_severities, active_profile)
+    if parsed is None:
+        return policy_profiles.evaluate_verdict_counts(p0, p1, p2, p3, declared_verdict=declared_verdict, policy_profile=active_profile)
+    counts, profile_name = {"P0": p0, "P1": p1, "P2": p2, "P3": p3}, (active_profile.name if active_profile is not None else None)
+    if sum(counts[s] for s in effective) > 0:
+        return "BLOCKED", ("structured verdict declared pass but blocker findings are present" if declared_verdict == "pass" else ""), profile_name
+    if declared_verdict == "pass" or any(counts[s] > 0 for s in (frozenset(DEFAULT_BLOCKER_SEVERITIES) - effective)):
+        return "PASS", "", profile_name
+    return None, "", profile_name
+
+
+def apply_blocker_severities_to_verdict(parsed: Any, blocker_severities: frozenset[str] | None, *, policy_profile: Any = None) -> Any:
+    active_profile = policy_profiles.coerce_optional_policy_profile(policy_profile if policy_profile is not None else parsed.policy_profile)
+    if parsed.verdict == "UNKNOWN" or (blocker_severities is None and active_profile is None):
+        return parsed
+    if blocker_severities is None:
+        return policy_profiles.apply_policy_profile_to_verdict(parsed, active_profile)
+    _, effective = resolve_effective_blocker_severities(blocker_severities, active_profile)
+    verdict, note, profile_name = evaluate_blocker_verdict(parsed.p0_count, parsed.p1_count, parsed.p2_count, parsed.p3_count, declared_verdict="pass" if parsed.verdict == "PASS" else "blocked", blocker_severities=effective, active_profile=active_profile)
+    return replace(parsed, verdict=verdict or parsed.verdict, mismatch_note=parsed.mismatch_note or note, policy_profile=profile_name, blocker_severities=effective)
+
+
+def format_verdict_policy_note(parsed: Any, *, default_arrow: str = "->") -> str:
+    blockers = getattr(parsed, "blocker_severities", None)
+    if parsed.policy_profile and (blockers is None or frozenset(blockers) == frozenset(policy_profiles.resolve_policy_profile(parsed.policy_profile).blocking_severities)):
+        return policy_profiles.format_comment_policy_note(parsed.policy_profile, arrow=default_arrow)
+    return f"(blocker policy: {format_blocker_policy(blockers)})" if blockers is not None else policy_profiles.format_comment_policy_note(None, arrow=default_arrow)
 
 
 def _as_mapping(value: Any, path: str, issues: list[ConfigIssue]) -> Mapping[str, Any]:
@@ -839,9 +974,14 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 issues.append(
                     ConfigIssue(
                         f"audit.{key}",
-                        "must be budget_usd, max_diff_bytes, max_diff_hard_limit_bytes, or policy_profile",
+                        "must be budget_usd, max_diff_bytes, max_diff_hard_limit_bytes, policy_profile, or blocker_severities",
                     )
                 )
+        if "blocker_severities" in audit_map:
+            try:
+                configured_blocker_severities({"audit": audit_map})
+            except ValueError as exc:
+                issues.append(ConfigIssue("audit.blocker_severities", str(exc)))
         if "policy_profile" in audit_map:
             raw_profile = audit_map.get("policy_profile")
             if not isinstance(raw_profile, str):

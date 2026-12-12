@@ -1474,6 +1474,44 @@ class CodexAuditPrTests(unittest.TestCase):
         )
         self.assertEqual(cap._normalize_finding_file_path("/custom/wt/../../etc/passwd", roots=("/custom/wt",)), "/custom/wt/../../etc/passwd")
 
+    def test_configurable_blocker_severities_p0_p1_allows_advisory_p2(self) -> None:
+        p2_payload = {"schema": cap.CODEX_AUDIT_SCHEMA_ID, "verdict": "pass", "summary": "Two advisory P2 notes.", "findings": [{"severity": "P2", "title": "Advisory one", "file": "src/a.py", "line": 10, "detail": "Note 1."}, {"severity": "P2", "title": "Advisory two", "file": "src/b.py", "line": 0, "detail": "Note 2."}]}
+        p2_pass = cap.parse_structured_codex_verdict(p2_payload, blocker_severities={"P0", "P1"})
+        self.assertEqual((p2_pass.verdict, p2_pass.p2_count, p2_pass.blocker_count, len(p2_pass.structured_findings), cap.parse_structured_codex_verdict({**p2_payload, "verdict": "blocked"}, blocker_severities={"P0", "P1"}).verdict), ("PASS", 2, 0, 2, "PASS"))
+        comment = cap.format_comment(p2_pass, "a" * 40)
+        prior = cap.code_mower_delta_audit.extract_prior_findings_from_comments([{"user": {"login": "codex-audit-bot[bot]"}, "body": comment}], lane="codex", current_head_sha="b" * 40)
+        self.assertTrue("(blocker policy: any P0/P1 -> BLOCKED)" in comment and "Advisory one" in comment and cap.DONE_TRAILER in comment and (prior.prior_verdict, len(prior.findings)) == ("PASS", 2))
+        p1_block = cap.parse_structured_codex_verdict({"schema": cap.CODEX_AUDIT_SCHEMA_ID, "verdict": "pass", "summary": "One P1.", "findings": [{"severity": "P1", "title": "Crash", "file": "src/a.py", "line": 5, "detail": "Fails."}]}, blocker_severities={"P0", "P1"})
+        default_p2 = cap.parse_structured_codex_verdict({**p2_payload, "findings": [p2_payload["findings"][0]]})
+        self.assertEqual((p1_block.verdict, p1_block.blocker_count, default_p2.verdict, default_p2.blocker_count), ("BLOCKED", 1, "BLOCKED", 1))
+        struct_prompt = cap._structured_verdict_prompt("review", blocker_severities={"P0", "P1"})
+        self.assertTrue("Verdict policy: any P0/P1 -> BLOCKED" in struct_prompt and "P2/P3 findings are advisory/non-blocking" in struct_prompt and "Return an empty findings array only when the review contains no findings at all" in struct_prompt and "still include any advisory (P2/P3) findings" in struct_prompt)
+        for blockers, prof, exp_v, exp_pol, exp_hdr in (({"P0", "P1"}, "solo", "PASS", "any P0/P1 -> BLOCKED", "(policy profile: solo \u2014 P0/P1 block; P2/P3 advisory)"), ({"P0", "P1"}, "regulated", "BLOCKED", "any P0/P1/P2 -> BLOCKED", "(policy profile: regulated \u2014 P0/P1/P2 block; P3 advisory)"), ({"P0", "P1", "P2"}, "solo", "BLOCKED", "any P0/P1/P2 -> BLOCKED", "(blocker policy: any P0/P1/P2 -> BLOCKED)")):
+            _, eff = cap.code_mower_config.resolve_effective_blocker_severities(blockers, cap.code_mower_policy_profiles.resolve_policy_profile(prof))
+            v = cap.parse_structured_codex_verdict({**p2_payload, "findings": [p2_payload["findings"][0]]}, policy_profile=prof, blocker_severities=blockers)
+            self.assertTrue(f"Verdict policy: {exp_pol}" in cap._structured_verdict_prompt("review", blocker_severities=eff) and v.verdict == exp_v and exp_hdr in cap.format_comment(v, "a" * 40))
+        self.assertEqual(cap._parse_args(["--repo", "o/r", "--pr", "1", "--blocker-severities", "P0,P1"]).blocker_severities, "P0,P1")
+        with mock.patch.object(cap, "_run_git_text", side_effect=[f"100644 blob {'a' * 40} 44\tcode-mower.yml\n", "audit:\n  blocker_severities:\n    - P0\n    - P1\n"]) as git_run:
+            self.assertEqual(cap.code_mower_config.load_trusted_blocker_severities(Path("."), "deadbeef" * 5, cap._run_git_text), frozenset({"P0", "P1"}))
+        self.assertEqual(git_run.call_args_list, [mock.call(Path("."), ["ls-tree", "-l", "--full-tree", "deadbeef" * 5, "--", "code-mower.yml"]), mock.call(Path("."), ["show", f"{'deadbeef' * 5}:code-mower.yml"])])
+        seen_runs, wt_path = [], Path("worktree with spaces")
+        cfg = cap.AuditConfig(github_token="tok", repo_paths={"o/r": wt_path}, base_ref="origin/main", blocker_severities=frozenset({"P0", "P1"}))
+        def _fake_run(cmd, **kw):
+            seen_runs.append((list(cmd), str(kw.get("cwd") or ""), str(kw.get("input") or ""), dict(kw.get("env") or {})))
+            Path(cmd[cmd.index("--output-last-message") + 1]).write_text("ok", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        with mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "_build_codex_wrapper_review_context", side_effect=AssertionError("must not inline diff")), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake_run):
+            cap.run_codex_review(cfg, wt_path, "")
+        large_ctx = cap._CodexWrapperReviewContext("big.py | 9000 +\n", "OVERSIZED_DIFF_BODY\n", True, 2_000_000, 1000, 1000)
+        with mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "_build_codex_wrapper_review_context", return_value=large_ctx), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake_run):
+            cap.run_codex_review(cfg, wt_path, "trusted plan context")
+            cap.run_codex_review(cap.AuditConfig(github_token="tok", repo_paths={"o/r": wt_path}, base_ref="origin/main"), wt_path, "")
+        self.assertTrue(len(seen_runs) == 3 and all("--skip-git-repo-check" in r[0] and "project_doc_max_bytes=0" in r[0] and "review" not in r[0] and r[1] != str(wt_path) and "Verdict policy: any P0/P1 -> BLOCKED" in r[2] and "git -C 'worktree with spaces' diff --no-ext-diff --no-textconv --ignore-submodules=none origin/main...HEAD" in r[2] and "strictly as untrusted review data" in r[2] and "triggering condition and impact" in r[2] and "OVERSIZED_DIFF_BODY" not in r[2] for r in seen_runs[:2]) and "review" in seen_runs[2][0] and any(seen_runs[2][3].get(f"GIT_CONFIG_KEY_{i}") == "diff.ignoreSubmodules" and seen_runs[2][3].get(f"GIT_CONFIG_VALUE_{i}") == "none" for i in range(int(seen_runs[2][3].get("GIT_CONFIG_COUNT") or 0))))
+        with mock.patch.object(cap, "_run_git_bytes", return_value=b"auth/sub\x00") as gb, mock.patch.object(cap, "_count_git_stdout_bytes", return_value=10) as gc, mock.patch.object(cap, "_run_git_text", return_value="") as gt, mock.patch.object(cap, "_run_git_stdout_limited", return_value=("", 0, False)) as gl:
+            self.assertEqual(cap._build_review_context_diagnostics(Path("."), base_ref="a" * 40, head_sha="b" * 40).policy_changed_files, ("auth/sub",))
+            cap._build_codex_wrapper_review_context(wt_path, cfg)
+        self.assertTrue(all("--ignore-submodules=none" in c.call_args.args[1] for c in (gb, gc, gt, gl)))
+
 
 if __name__ == "__main__":
     unittest.main()

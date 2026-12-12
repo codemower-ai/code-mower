@@ -506,7 +506,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     )
 
 
-def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path) -> str:
+def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_on: str = "P2") -> str:
     """Build a read-only local preflight adversarial audit prompt using trusted base doctrine."""
     if diff.diff_bytes > MAX_PROMPT_DIFF_BYTES:
         raise PreflightError(
@@ -519,6 +519,8 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path) -> st
         ).strip()
     except (OSError, ValueError):
         doctrine = ""
+    cutoff = fail_on.strip().upper()
+    policy_line = f"Verdict policy: any {'/'.join(s for s in ('P0', 'P1', 'P2') if FAIL_ON_RANKS[s] <= FAIL_ON_RANKS[cutoff])} -> blocked (overrides any default severity-blocking rules in the review doctrine); still retain advisory findings below {cutoff} ({'/'.join(s for s in ('P0', 'P1', 'P2', 'P3') if FAIL_ON_RANKS.get(s, 3) > FAIL_ON_RANKS[cutoff])}) in findings[].\n" if cutoff in FAIL_ON_RANKS else ""
     header = (
         f"You are running a local {lane} pre-flight adversarial audit ({PREFLIGHT_BANNER}).\n"
         f"Review git diff {diff.base_ref} ({diff.base_sha[:12]}...{diff.head_sha[:12]}). "
@@ -526,6 +528,7 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path) -> st
         "Inspect the entire diff thoroughly and report ALL distinct blocking and actionable findings in a single pass "
         f"(ranked by severity P0 -> P1 -> P2 -> P3, up to {audit_publication.MAX_FINDINGS} findings) — "
         "do not stop after reporting the first issue or omit additional concrete bugs across other files or hunks.\n"
+        f"{policy_line}"
         "Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', "
         "concise summary, and findings[] (severity P0|P1|P2|P3, concise plain-English title, repo-relative file, integer line, detail).\n"
     )
@@ -762,30 +765,47 @@ def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: 
     }, prepared
 
 
-def _load_repo_policy_profile(repo_root: Path) -> policy_profiles.PolicyProfile | None:
-    """Load `audit.policy_profile` from `<repo_root>/code-mower.yml` when present."""
-    config_path = repo_root / "code-mower.yml"
-    if config_path.is_symlink():
-        raise PreflightError("INVALID_CONFIG", "repository code-mower.yml must be a regular file")
-    if not config_path.exists():
+def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: str) -> tuple[str, ...] | None:
+    try:
+        res = _run_bounded_subprocess(["git", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", f"{base_sha}...{head_sha}"], cwd=repo_root, timeout=30, max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES, max_stderr_bytes=64 * 1024)
+    except OSError:
         return None
-    if not config_path.is_file():
-        raise PreflightError("INVALID_CONFIG", "repository code-mower.yml must be a regular file")
+    if res.timed_out or res.stdout_exceeded or res.stderr_exceeded or res.returncode != 0:
+        return None
+    paths, ok = policy_profiles.decode_nul_git_paths(res.stdout)
+    return paths if ok else None
+
+
+def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
+    ls_proc = _run_git(repo_root, ("ls-tree", "-l", "--full-tree", trusted_ref, "--", "code-mower.yml"))
+    if ls_proc.returncode != 0:
+        raise PreflightError("INVALID_CONFIG", "unable to inspect base code-mower.yml")
     try:
-        if config_path.stat().st_size > audit_publication.MAX_CONFIG_BYTES:
-            raise PreflightError("INVALID_CONFIG", "repository code-mower.yml exceeds maximum config size")
-        cfg = code_mower_config.load_config(config_path)
-    except PreflightError:
-        raise
-    except (code_mower_config.ConfigError, OSError) as exc:
-        raise PreflightError("INVALID_CONFIG", "unable to parse repository code-mower.yml") from exc
-    try:
-        return policy_profiles.policy_profile_from_config(cfg)
+        if code_mower_config.parse_trusted_config_blob_size(ls_proc.stdout, max_bytes=audit_publication.MAX_CONFIG_BYTES) is None:
+            return None, None
     except ValueError as exc:
-        raise PreflightError(
-            "INVALID_POLICY_PROFILE",
-            f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}",
-        ) from exc
+        raise PreflightError("INVALID_CONFIG", str(exc)) from exc
+    show_proc = _run_git(repo_root, ("show", f"{trusted_ref}:code-mower.yml"), max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES)
+    if show_proc.returncode != 0:
+        raise PreflightError("INVALID_CONFIG", "unable to read base code-mower.yml")
+    try:
+        cfg = code_mower_config.load_config_text(show_proc.stdout)
+    except code_mower_config.ConfigError as exc:
+        raise PreflightError("INVALID_CONFIG", "unable to parse repository code-mower.yml") from exc
+    raw_audit, repo_profile = cfg.get("audit"), None
+    if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit:
+        try:
+            repo_profile = policy_profiles.policy_profile_from_config(cfg)
+        except ValueError as exc:
+            if load_profile:
+                raise PreflightError("INVALID_POLICY_PROFILE", f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}") from exc
+    try:
+        blockers = code_mower_config.configured_blocker_severities(cfg)
+    except ValueError as exc:
+        raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in code-mower.yml; expected a list including P0 and P1 from {', '.join(code_mower_config.VALID_BLOCKER_SEVERITIES)}") from exc
+    if repo_profile is not None:
+        blockers = (blockers or frozenset()) | frozenset(repo_profile.blocking_severities)
+    return repo_profile, blockers
 
 
 def _build_policy_compliance(
@@ -837,13 +857,17 @@ def run_preflight(
         raise PreflightError("INVALID_BUDGET", "budget thresholds must be a PrBudgetThresholds instance")
 
     root = _resolve_git_toplevel(Path(repo_root).expanduser().resolve())
-    resolved_profile = (
-        explicit_profile
-        if explicit_profile is not None
-        else (_load_repo_policy_profile(root) or policy_profiles.resolve_policy_profile(None))
-    )
-    fail_on_upper = fail_on_explicit if fail_on_explicit is not None else resolved_profile.default_fail_on
     diff = collect_local_diff(root, base_ref)
+    repo_profile, repo_blockers = _load_repo_audit_policy(root, trusted_ref=diff.base_sha, load_profile=explicit_profile is None)
+    resolved_profile = (max((explicit_profile, repo_profile), key=lambda p: policy_profiles.POLICY_PROFILE_STRICTNESS[p.name]) if (explicit_profile is not None and repo_profile is not None) else (explicit_profile or repo_profile or policy_profiles.resolve_policy_profile(None)))
+    active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None), resolved_profile.default_fail_on
+    if repo_blockers is not None or active_prof is not None:
+        changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
+        policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, repo_blockers, changed)
+        if policy_res is not None:
+            resolved_profile = policy_res.profile
+        default_fail_on = "P2" if "P2" in eff_blockers else "P1"
+    fail_on_upper = fail_on_explicit if fail_on_explicit is not None else default_fail_on
     builder_providers, builder_families, builder_source = resolve_builder_identities(
         repo_root=root, builder=builder, env=env, head_sha=diff.head_sha
     )
@@ -863,7 +887,7 @@ def run_preflight(
         request = PreflightLaneRequest(
             lane=selected_lane, base_ref=diff.base_ref, base_sha=diff.base_sha, head_sha=diff.head_sha,
             diff_text=diff.diff_text, diff_summary=diff.summary_dict(),
-            prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root),
+            prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root, fail_on=fail_on_upper),
             repo_root=root, timeout_seconds=timeout_seconds,
         )
         try:
