@@ -254,87 +254,66 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
             echo "::notice::No PR head SHA available for Code Mower gate."
             exit 0
           fi
-          if ! python3 - "${events_file}" <<'PY'
+          if ! python3 - "${events_file}" "${labels_file}" <<'PY'
           import json, os, subprocess, sys
 
-          repo, pr_raw = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("PR_NUMBER", "")
-          head_sha = os.environ.get("HEAD_SHA", "")
+          repo, pr_raw, head_sha = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("PR_NUMBER", ""), os.environ.get("HEAD_SHA", "")
           override_label = os.environ.get("CODE_MOWER_GATE_OVERRIDE_LABEL", "gate:override")
-          if "/" not in repo or not pr_raw.isdigit():
-              raise SystemExit(1)
+          if "/" not in repo or not pr_raw.isdigit(): raise SystemExit(1)
+          try:
+              raw_labels = json.load(open(sys.argv[2], encoding="utf-8"))
+              live_labels = {str(it["name"]) for pg in (raw_labels if isinstance(raw_labels, list) else []) for it in (pg if isinstance(pg, list) else [pg]) if isinstance(it, dict) and it.get("name")}
+          except Exception: raise SystemExit(1)
+          need_override = bool(override_label and override_label in live_labels)
           owner, name = repo.split("/", 1)
+          item_types = "[LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]" if need_override else "[HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]"
           query = (
-              "query($owner: String!, $name: String!, $number: Int!, $before: String) { "
-              "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
-              "timelineItems(last: 100, before: $before, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]) { "
-              "pageInfo { hasPreviousPage startCursor } "
-              "nodes { __typename "
-              "... on LabeledEvent { createdAt actor { __typename login } label { name } } "
-              "... on UnlabeledEvent { createdAt actor { __typename login } label { name } } "
-              "... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } "
-              "... on HeadRefRestoredEvent { createdAt } "
-              "... on PullRequestCommit { commit { oid } } "
-              "} } } } }"
+              "query($owner: String!, $name: String!, $number: Int!, $before: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
+              "timelineItems(last: 100, before: $before, itemTypes: " + item_types + ") { pageInfo { hasPreviousPage startCursor } nodes { __typename "
+              "... on LabeledEvent { createdAt actor { __typename login } label { name } } ... on UnlabeledEvent { createdAt actor { __typename login } label { name } } "
+              "... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } ... on HeadRefRestoredEvent { createdAt } ... on PullRequestCommit { commit { oid } } } } } } }"
           )
           pages, cursor = [], ""
-          found_override, found_head_move, found_rewrite = not override_label, False, False
+          found_override, found_head_move, found_rewrite = not need_override, not need_override, False
           for _ in range(20):
-              cmd = ["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={int(pr_raw)}", "-f", f"query={query}"]
-              if cursor:
-                  cmd.extend(["-f", f"before={cursor}"])
+              cmd = ["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={int(pr_raw)}", "-f", f"query={query}"] + (["-f", f"before={cursor}"] if cursor else [])
               completed = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-              if completed.returncode != 0:
-                  raise SystemExit(1)
-              try:
-                  payload = json.loads(completed.stdout or "{}")
-              except json.JSONDecodeError:
-                  raise SystemExit(1)
-              if not isinstance(payload, dict) or payload.get("errors"):
-                  raise SystemExit(1)
+              if completed.returncode != 0: raise SystemExit(1)
+              try: payload = json.loads(completed.stdout or "{}")
+              except json.JSONDecodeError: raise SystemExit(1)
+              if not isinstance(payload, dict) or payload.get("errors"): raise SystemExit(1)
               ti = ((((payload.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("timelineItems"))
-              if not isinstance(ti, dict) or not isinstance(ti.get("nodes"), list) or not isinstance(ti.get("pageInfo"), dict):
-                  raise SystemExit(1)
+              if not isinstance(ti, dict) or not isinstance(ti.get("nodes"), list) or not isinstance(ti.get("pageInfo"), dict): raise SystemExit(1)
               page_events = []
               for node in ti["nodes"]:
-                  if not isinstance(node, dict):
-                      continue
+                  if not isinstance(node, dict): continue
                   tname, created = node.get("__typename"), str(node.get("createdAt") or "")
                   if tname in ("LabeledEvent", "UnlabeledEvent"):
                       actor = node.get("actor") if isinstance(node.get("actor"), dict) else {}
                       login = str(actor.get("login") or "")
-                      if login and actor.get("__typename") == "Bot" and not login.endswith("[bot]"):
-                          login += "[bot]"
+                      if login and actor.get("__typename") == "Bot" and not login.endswith("[bot]"): login += "[bot]"
                       lbl = str(((node.get("label") if isinstance(node.get("label"), dict) else {}).get("name")) or "")
                       ev_name = "labeled" if tname == "LabeledEvent" else "unlabeled"
-                      if ev_name == "labeled" and override_label and lbl == override_label:
-                          found_override = True
+                      if ev_name == "labeled" and need_override and lbl == override_label: found_override = True
                       page_events.append({"event": ev_name, "created_at": created, "label": {"name": lbl}, "actor": {"login": login}})
                   elif tname == "HeadRefForcePushedEvent":
                       oid = str(((node.get("afterCommit") if isinstance(node.get("afterCommit"), dict) else {}).get("oid")) or "")
                       found_rewrite = True
-                      if head_sha and oid == head_sha:
-                          found_head_move = True
+                      if head_sha and oid == head_sha: found_head_move = True
                       page_events.append({"event": "head_ref_force_pushed", "created_at": created, "after_commit": {"sha": oid}, "commit_id": oid})
                   elif tname == "HeadRefRestoredEvent":
-                      found_rewrite = True
-                      found_head_move = True
+                      found_rewrite, found_head_move = True, True
                       page_events.append({"event": "head_ref_restored", "created_at": created, "commit_id": ""})
                   elif tname == "PullRequestCommit":
                       oid = str(((node.get("commit") if isinstance(node.get("commit"), dict) else {}).get("oid")) or "")
-                      if head_sha and oid == head_sha:
-                          found_head_move = True
+                      if head_sha and oid == head_sha: found_head_move = True
                       page_events.append({"event": "committed", "sha": oid})
               pages.append(page_events)
-              if not ti["pageInfo"].get("hasPreviousPage"):
-                  break
+              if not ti["pageInfo"].get("hasPreviousPage") or (found_override and found_head_move and found_rewrite): break
               cursor = str(ti["pageInfo"].get("startCursor") or "")
-              if not cursor:
-                  raise SystemExit(1)
-              if found_override and found_head_move and found_rewrite:
-                  break
+              if not cursor: raise SystemExit(1)
           else:
-              if override_label and not found_override:
-                  raise SystemExit(1)
+              if need_override and not found_override: raise SystemExit(1)
           with open(sys.argv[1], "w", encoding="utf-8") as handle:
               json.dump([[ev for page in reversed(pages) for ev in page]], handle)
           PY

@@ -54,7 +54,11 @@ def _is_parsed_gate_publisher(text: str) -> bool:
             run_text = step.get("run")
             if _env_marks_gate_publisher(step.get("env")) or (
                 isinstance(run_text, str)
-                and any(tok in run_text for tok in ("code-mower/gate", "CODE_MOWER_GATE_LANES_JSON", "CODE_MOWER_GATE_CONTEXT"))
+                and (
+                    "CODE_MOWER_GATE_LANES_JSON" in run_text
+                    or "CODE_MOWER_GATE_CONTEXT" in run_text
+                    or ("code-mower/gate" in run_text and "/statuses/" in run_text)
+                )
             ):
                 return True
     return False
@@ -101,6 +105,7 @@ def check_review_hygiene(
             lane=lane_id,
             message="lane is not merge authority; stale terminal-label guard is optional",
         )
+    unreadable_workflows: list[str] = []
     if repo_root is not None:
         gate_workflows, unreadable_workflows = _inspect_gate_workflows(repo_root)
         if len(gate_workflows) > 1:
@@ -110,13 +115,17 @@ def check_review_hygiene(
                 detail={"merge_authority": True, "competing_gate_workflows": gate_workflows},
                 remediation="Remove duplicate gate workflows so only one workflow publishes code-mower/gate.",
             )
-        if unreadable_workflows:
-            return DoctorCheck(
-                name="provider.review_hygiene", status=STATUS_WARN, lane=lane_id,
-                message="unable to read candidate gate workflow file(s) to verify competing publishers: " + ", ".join(unreadable_workflows),
-                detail={"merge_authority": True, "unreadable_gate_workflows": unreadable_workflows},
-                remediation="Restore readable UTF-8 permissions/contents on the candidate gate workflow file(s), then rerun doctor.",
-            )
+
+    def _with_unreadable_warning(check: DoctorCheck) -> DoctorCheck:
+        if check.status != STATUS_PASS or not unreadable_workflows:
+            return check
+        return DoctorCheck(
+            name="provider.review_hygiene", status=STATUS_WARN, lane=lane_id,
+            message="unable to read candidate gate workflow file(s) to verify competing publishers: " + ", ".join(unreadable_workflows),
+            detail={**(check.detail or {}), "merge_authority": True, "unreadable_gate_workflows": unreadable_workflows},
+            remediation="Restore readable UTF-8 permissions/contents on the candidate gate workflow file(s), then rerun doctor.",
+        )
+
     thin_prof = config.get("profiles").get("thin") if profile_id is None and isinstance(config, Mapping) and isinstance(config.get("profiles"), Mapping) else None
     if (profile_id == "thin" or (profile_id is None and isinstance(thin_prof, Mapping) and isinstance(thin_prof.get("lanes"), (list, tuple)) and lane_id in thin_prof["lanes"])) and repo_root is not None:
         from .. import agent_rules as cm_agent_rules
@@ -125,7 +134,7 @@ def check_review_hygiene(
         except ValueError:
             det = None
         if det and det.get("lane_profile") == "thin" and bool(det.get("runtime_ref")) and bool(det.get("has_required_triggers")) and det.get("job_if") == cm_agent_rules._STD_GATE_JOB_IF_SIMPLE and not any(det.get(k) for k in ("invalid_secrets", "invalid_author_inputs", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows", "invalid_lane_profile", "invalid_policy_profile")):
-            return DoctorCheck(name="provider.review_hygiene", status=STATUS_PASS, lane=lane_id, message="thin profile uses reusable gate revision-bound verdict verification", detail={"merge_authority": True, "thin_gate_caller": True})
+            return _with_unreadable_warning(DoctorCheck(name="provider.review_hygiene", status=STATUS_PASS, lane=lane_id, message="thin profile uses reusable gate revision-bound verdict verification", detail={"merge_authority": True, "thin_gate_caller": True}))
 
     review_hygiene = lane.get("review_hygiene")
     if not isinstance(review_hygiene, Mapping):
@@ -241,10 +250,12 @@ def check_review_hygiene(
     if not shareable:
         detail["workflow_path"] = str(workflow_path)
 
-    return DoctorCheck(
-        name="provider.review_hygiene",
-        status=STATUS_PASS,
-        lane=lane_id,
-        message=f"stale terminal-label guard configured via {workflow}",
-        detail=detail,
+    return _with_unreadable_warning(
+        DoctorCheck(
+            name="provider.review_hygiene",
+            status=STATUS_PASS,
+            lane=lane_id,
+            message=f"stale terminal-label guard configured via {workflow}",
+            detail=detail,
+        )
     )

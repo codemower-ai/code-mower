@@ -292,10 +292,12 @@ jobs:
           def _fetch_graphql_timeline_events():
               if "/" not in repo: return None
               owner, name = repo.split("/", 1)
+              need_override = bool(gate_override_label and gate_override_label in labels)
+              item_types = "[LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]" if need_override else "[HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]"
               q = (
                   "query($owner: String!, $name: String!, $number: Int!, $before: String) { "
                   "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
-                  "timelineItems(last: 100, before: $before, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]) { "
+                  "timelineItems(last: 100, before: $before, itemTypes: " + item_types + ") { "
                   "pageInfo { hasPreviousPage startCursor } nodes { __typename "
                   "... on LabeledEvent { createdAt actor { __typename login } label { name } } "
                   "... on UnlabeledEvent { createdAt actor { __typename login } label { name } } "
@@ -304,7 +306,7 @@ jobs:
                   "... on PullRequestCommit { commit { oid } } } } } } }"
               )
               pages, cursor = [], ""
-              found_override, found_head_move, found_rewrite = not gate_override_label, False, False
+              found_override, found_head_move, found_rewrite = not need_override, not need_override, False
               for _ in range(20):
                   cmd = ["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr_num}", "-f", f"query={q}"]
                   if cursor: cmd.extend(["-f", f"before={cursor}"])
@@ -325,7 +327,7 @@ jobs:
                           if login and act.get("__typename") == "Bot" and not login.endswith("[bot]"): login += "[bot]"
                           lbl = str(((n.get("label") if isinstance(n.get("label"), dict) else {}).get("name")) or "")
                           ev_name = "labeled" if tn == "LabeledEvent" else "unlabeled"
-                          if ev_name == "labeled" and gate_override_label and lbl == gate_override_label: found_override = True
+                          if ev_name == "labeled" and need_override and lbl == gate_override_label: found_override = True
                           page_evs.append({"event": ev_name, "created_at": cr, "label": {"name": lbl}, "actor": {"login": login}})
                       elif tn == "HeadRefForcePushedEvent":
                           oid = str(((n.get("afterCommit") if isinstance(n.get("afterCommit"), dict) else {}).get("oid")) or "")
@@ -340,12 +342,11 @@ jobs:
                           if head_sha and oid == head_sha: found_head_move = True
                           page_evs.append({"event": "committed", "sha": oid})
                   pages.append(page_evs)
-                  if not ti["pageInfo"].get("hasPreviousPage"): break
+                  if not ti["pageInfo"].get("hasPreviousPage") or (found_override and found_head_move and found_rewrite): break
                   cursor = str(ti["pageInfo"].get("startCursor") or "")
                   if not cursor: return None
-                  if found_override and found_head_move and found_rewrite: break
               else:
-                  if gate_override_label and not found_override: return None
+                  if need_override and not found_override: return None
               return [ev for page in reversed(pages) for ev in page]
 
           try:
