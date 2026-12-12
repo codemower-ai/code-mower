@@ -21,6 +21,9 @@ from .config import DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_ROUND_LIMIT
 P2_CAP_GRADUATION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_GRADUATED:"
 P2_FOLLOWUP_LABEL = "code-mower:p2-followup"
 _SAFE_SHA_RE = re.compile(r"^[A-Fa-f0-9]{7,64}$")
+_STABLE_FINDING_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,19}:[0-9a-f]{6,24}$")
+_SAFE_ISSUE_REF_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*$")
+_SAFE_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
@@ -52,17 +55,18 @@ def _sanitize_single_line(value: str) -> str:
     return " ".join(_CONTROL_CHARS_RE.sub(" ", str(value)).split())
 
 
-def _valid_finding_id(value: object) -> str | None:
+def _valid_finding_id(value: object, *, stable_only: bool = False) -> str | None:
     if not isinstance(value, str):
         raise ValueError("finding_ids entries must be strings")
     text = value.strip()
-    if not text or FINDING_ID_RE.fullmatch(text) is None or contains_unsafe_finding_text(text, check_high_entropy=False):
+    pattern = _STABLE_FINDING_ID_RE if stable_only else FINDING_ID_RE
+    if not text or pattern.fullmatch(text) is None or contains_unsafe_finding_text(text, check_high_entropy=False):
         return None
     return text
 
 
-def _normalize_finding_ids(finding_ids: Iterable[str]) -> tuple[str, ...]:
-    return tuple(sorted({fid for item in finding_ids if (fid := _valid_finding_id(item)) is not None}))
+def _normalize_finding_ids(finding_ids: Iterable[str], *, stable_only: bool = False) -> tuple[str, ...]:
+    return tuple(sorted({fid for item in finding_ids if (fid := _valid_finding_id(item, stable_only=stable_only)) is not None}))
 
 
 def _escape_md_cell(value: str) -> str:
@@ -134,8 +138,9 @@ class _HeadSummary:
     p2: int
     ci_passed: bool
     finding_ids: tuple[str, ...]
-    lane_finding_keys: frozenset[tuple[str, str]]
+    lane_stable_ids: tuple[tuple[str, frozenset[str]], ...]
     has_complete_finding_ids: bool
+    has_valid_timestamp: bool
     sort_key: tuple[tuple[int, float], int]
 
 
@@ -156,14 +161,15 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
             lane_map[lane] = (order_key[0], index, record)
     summaries: list[_HeadSummary] = []
     for sha, lm in per_head_lane.items():
-        lane_ids = {lane: _normalize_finding_ids(e[2].finding_ids) for lane, e in lm.items()}
+        lane_stable = {lane: frozenset(_normalize_finding_ids(e[2].finding_ids, stable_only=True)) for lane, e in lm.items()}
         summaries.append(
             _HeadSummary(
                 sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()),
                 sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()),
-                tuple(sorted({fid for fids in lane_ids.values() for fid in fids})),
-                frozenset((lane, fid) for lane, fids in lane_ids.items() for fid in fids),
-                all(len(lane_ids[lane]) >= e[2].p2 for lane, e in lm.items()),
+                _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids),
+                tuple((lane, lane_stable[lane]) for lane in sorted(lane_stable)),
+                all(len(lane_stable[lane]) >= e[2].p2 for lane, e in lm.items()),
+                all(e[0][0] == 1 for e in lm.values()),
                 head_first_seen[sha],
             )
         )
@@ -197,7 +203,7 @@ def evaluate_p2_cap(
     if current_head_sha is not None and (not isinstance(current_head_sha, str) or not current_head_sha.strip()):
         raise ValueError("current_head_sha must be a non-empty string")
     summaries = _aggregate_heads(records, required_lanes_norm)
-    incomplete_head_timestamps = current_head_sha is None and any(s.sort_key[0][0] == 0 for s in summaries)
+    incomplete_head_timestamps = current_head_sha is None and any(not s.has_valid_timestamp for s in summaries)
     target_sha = "" if incomplete_head_timestamps else (
         current_head_sha.strip().lower() if current_head_sha is not None else (summaries[-1].head_sha if summaries else "")
     )
@@ -210,23 +216,32 @@ def evaluate_p2_cap(
             break
 
     counted_rounds, resolved_progress_count = 0, 0
-    prior_keys: frozenset[tuple[str, str]] | None = None
+    prior_by_lane: dict[str, frozenset[str]] | None = None
     credited_resolved: set[tuple[str, str]] = set()
     for summary in considered:
+        if not summary.has_valid_timestamp:
+            continue
         if required_lanes_norm is not None and not required_lanes_norm.issubset(summary.lanes):
             continue
         effective_ci = summary.ci_passed and current_ci_passed if summary.head_sha == target_sha and current_ci_passed is not None else summary.ci_passed
         if not effective_ci or summary.p0 > 0 or summary.p1 > 0 or summary.p2 <= 0 or not summary.has_complete_finding_ids:
             continue
-        current_keys = summary.lane_finding_keys
-        if prior_keys is None:
-            counted_rounds, prior_keys = 1, current_keys
+        current_by_lane = dict(summary.lane_stable_ids)
+        if prior_by_lane is None:
+            counted_rounds, prior_by_lane = 1, current_by_lane
         else:
-            if resolved := (prior_keys - current_keys) - credited_resolved:
+            resolved = {
+                (lane, fid)
+                for lane, curr_ids in current_by_lane.items()
+                if lane in prior_by_lane
+                for fid in prior_by_lane[lane] - curr_ids
+                if (lane, fid) not in credited_resolved
+            }
+            if resolved:
                 counted_rounds += 1
                 resolved_progress_count += len(resolved)
                 credited_resolved.update(resolved)
-            prior_keys = current_keys
+            prior_by_lane.update(current_by_lane)
 
     remaining_ids = current_summary.finding_ids if current_summary is not None else ()
 
@@ -265,10 +280,10 @@ def format_p2_cap_graduation_marker(
     _check_int(limit, "limit", min_value=1)
     if isinstance(followup_issue, int) and not isinstance(followup_issue, bool):
         issue_ref: int | str = _check_int(followup_issue, "followup_issue", min_value=1)
-    elif isinstance(followup_issue, str) and followup_issue.strip():
-        issue_ref = _sanitize_single_line(followup_issue)
+    elif isinstance(followup_issue, str) and _SAFE_ISSUE_REF_RE.fullmatch(followup_issue.strip()):
+        issue_ref = followup_issue.strip()
     else:
-        raise ValueError("followup_issue must be a positive integer or non-empty reference")
+        raise ValueError("followup_issue must be a positive integer or '#N' / 'owner/repo#N' reference")
     payload: dict[str, object] = {
         "counted_rounds": counted_rounds, "followup_issue": issue_ref, "head_sha": sha,
         "limit": limit, "remaining_finding_ids": list(_normalize_finding_ids(remaining_finding_ids)),
@@ -284,8 +299,8 @@ def format_p2_followup_markdown(
     findings: Sequence[P2FollowupFinding] = (),
 ) -> str:
     """Render a sanitized Markdown audit-trail section for the P2 follow-up issue."""
-    if not isinstance(repo_slug, str) or not repo_slug.strip():
-        raise ValueError("repo_slug must be a non-empty string")
+    if not isinstance(repo_slug, str) or not _SAFE_REPO_SLUG_RE.fullmatch(repo_slug.strip()):
+        raise ValueError("repo_slug must be a valid 'owner/repo' slug")
     _check_int(pr_number, "pr_number", min_value=1)
     sha = _check_sha(head_sha)
     limit_text = str(evaluation.limit) if evaluation.limit is not None else "disabled"
