@@ -60,8 +60,11 @@ hosted-service boundaries.
 
 ## Upgrade
 
-After publication, upgrade one stable tool environment (either with
-`code-mower self-update` or your installer command) and refresh existing
+Because `v1.8.0` does not yet include the `self-update` subcommand, upgrade one
+stable tool environment to `v1.9.0` after publication using your existing
+installer (`uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==1.9.0`
+or `uv tool upgrade code-mower`, `pipx upgrade code-mower`, or
+`python -m pip install --upgrade code-mower==1.9.0`), then refresh existing
 repositories with `code-mower upgrade`:
 
 ```bash
@@ -75,13 +78,15 @@ code-mower doctor --adoption --repo OWNER/REPO --concise
 Review `code-mower upgrade --pin v1.9.0 --dry-run` and retain `--pin v1.9.0`
 when applying (`code-mower upgrade --pin v1.9.0`) so repositories pinned to an
 earlier release advance to `v1.9.0` while repository-specific permissions,
-App-token bindings, wrappers, and docs remain intact. Once `v1.9.0` is installed
-locally, future releases can also be applied with `code-mower self-update`
-(which updates a detected local `audit-runner-venv` alongside the CLI unless
-`--skip-runner-venv` is passed) and multi-repo runner fleets can be inspected or
-upgraded with `code-mower runners status` and `code-mower runners upgrade`.
-Auto-merge remains off until the repository owner adds the configured label to
-a PR. Optional extras (`[acp]`, `[github-app]`, `[coworker]`) remain opt-in and
+App-token bindings, wrappers, and docs remain intact.
+
+Once `v1.9.0` is installed locally, future releases from `v1.9.0` onward can be
+applied with `code-mower self-update` (which also updates a detected local
+`audit-runner-venv` alongside the CLI unless `--skip-runner-venv` is passed),
+and multi-repo runner fleets can be inspected or upgraded with
+`code-mower runners status` and `code-mower runners upgrade`. Auto-merge
+remains off until the repository owner adds the configured label to a PR.
+Optional extras (`[acp]`, `[github-app]`, `[coworker]`) remain opt-in and
 outside the base dependency set.
 
 ## Qualification boundary

@@ -66,14 +66,17 @@ Use disposable environments and the retained wheel for:
 - a fresh install without uv or pipx using Python 3.12;
 - an upgrade from v1.8.0 with state preservation and disposable rollback;
 - the checkout-free remote observer and safe init paths;
-- `code-mower self-update` (`self_update.py`, #1221, #1240) including
-  automatic local `audit-runner-venv` upgrade, `--skip-runner-venv` opt-out,
-  and fail-closed handling of unmanaged or non-PyPI tool environments;
+- offline verification of `code-mower self-update` (`self_update.py`, #1221,
+  #1240) and `code-mower runners status / upgrade / add` (`runners.py`, #1240)
+  via `pytest tests/test_self_update.py tests/test_runners.py` (with stubbed
+  PyPI/installer responses) plus installed-wheel rehearsal covering automatic
+  local `audit-runner-venv` upgrade, `--skip-runner-venv` opt-out, fail-closed
+  handling of unmanaged or non-PyPI tool environments, `CODE_MOWER_PYTHON` venv
+  containment, and secret-free token handling (do not run live PyPI
+  `code-mower self-update` or `code-mower runners upgrade` before publication,
+  while canonical PyPI still serves `1.8.0` and reports `version_mismatch`);
 - `code-mower agent setup` / `agent status` (`agent_setup.py`, #1222) and
   `preflight` builder auto-detect plus single-pass exhaustive findings (#1233);
-- `code-mower runners status / upgrade / add` (`runners.py`, #1240) covering
-  local and SSH fleet inspection, `CODE_MOWER_PYTHON` venv containment, and
-  secret-free token handling;
 - opted-in sanitized private-repo findings with temp-worktree path
   normalization (#1226) and `code-mower audit-findings` (`audit_findings.py`,
   #1227);
@@ -161,8 +164,10 @@ byte-for-byte.
 
 Download `code-mower==1.9.0` from canonical PyPI without cache or extra
 indexes. Verify artifact digests, `code-mower --version`, installed metadata,
-safe init, runner doctor, Board status, Graphify, and basic Slack. Record the
-release SHA, candidate, soak decision, adoption passes, publication and
-release-event run IDs, artifact digests, and reinstall evidence on #1241 and
-the GitHub Release. Close #1241 only after the public package and release
-evidence agree.
+safe init, runner doctor, Board status, Graphify, basic Slack, and live
+post-publication `code-mower self-update --check` / `code-mower runners status`
+(and `code-mower runners upgrade` on any self-hosted runner venv) against
+canonical PyPI. Record the release SHA, candidate, soak decision, adoption
+passes, publication and release-event run IDs, artifact digests, and reinstall
+evidence on #1241 and the GitHub Release. Close #1241 only after the public
+package and release evidence agree.
