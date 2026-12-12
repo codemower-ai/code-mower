@@ -40,9 +40,10 @@ class FollowupIssueInfo:
 
 @dataclass(frozen=True)
 class FollowupIssueComment:
-    """Issue comment body with author login for trusted-author deduplication."""
+    """Issue comment body with author login and optional ID for trusted deduplication."""
     body: str
     author: str = ""
+    comment_id: int | None = None
 
 
 class P2GraduationIO(Protocol):
@@ -51,7 +52,7 @@ class P2GraduationIO(Protocol):
     def get_issue(self, repo: str, issue_number: int) -> FollowupIssueInfo | None: ...
     def create_followup_issue(self, repo: str, *, title: str, body: str, label: str) -> int: ...
     def list_issue_comments(self, repo: str, issue_number: int) -> Sequence[str | FollowupIssueComment]: ...
-    def post_issue_comment(self, repo: str, issue_number: int, body: str) -> None: ...
+    def post_issue_comment(self, repo: str, issue_number: int, body: str) -> int | None: ...
 
 
 @dataclass(frozen=True)
@@ -87,14 +88,9 @@ def _truncate_desc(text: str) -> str:
 def _normalize_trusted_authors(trusted_authors: Collection[str] | None) -> frozenset[str]:
     if trusted_authors is None:
         return frozenset()
-    if isinstance(trusted_authors, (str, bytes)):
-        raise ValueError("trusted_authors must be a collection of login strings")
-    cleaned: set[str] = set()
-    for item in trusted_authors:
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError("trusted_authors entries must be non-empty strings")
-        cleaned.add(item.strip().lower())
-    return frozenset(cleaned)
+    if isinstance(trusted_authors, (str, bytes)) or any(not isinstance(i, str) or not i.strip() for i in trusted_authors):
+        raise ValueError("trusted_authors must be a collection of non-empty login strings")
+    return frozenset(i.strip().lower() for i in trusted_authors)
 
 
 def _default_lock_path(repo_slug: str, followup_target: str | int) -> Path:
@@ -193,13 +189,16 @@ def execute_p2_graduation(
             if not isinstance(info, FollowupIssueInfo) or info.number != issue_number or info.is_pull_request or info.state.strip().lower() != "open":
                 return P2GraduationResult("ineligible", "unchanged", "P2 cap graduation ineligible (invalid_followup_issue)", None, "")
 
-        if created_issue:
-            reused_comment = False
-            io.post_issue_comment(repo_slug, issue_number, followup_comment_body)
-        else:
-            reused_comment = bool(trusted_set) and any(_matches_followup_comment(c, entry_marker=entry_marker, safe_ids=safe_ids, trusted_set=trusted_set) for c in io.list_issue_comments(repo_slug, issue_number))
-            if not dry_run and not reused_comment:
-                io.post_issue_comment(repo_slug, issue_number, followup_comment_body)
+        reused_comment = (not created_issue) and bool(trusted_set) and any(_matches_followup_comment(c, entry_marker=entry_marker, safe_ids=safe_ids, trusted_set=trusted_set) for c in io.list_issue_comments(repo_slug, issue_number))
+        if not dry_run and not reused_comment:
+            posted_id = io.post_issue_comment(repo_slug, issue_number, followup_comment_body)
+            if posted_id is not None and bool(trusted_set):
+                cid = _check_int(posted_id, "comment_id", min_value=1)
+                winner_ids = [c.comment_id for c in io.list_issue_comments(repo_slug, issue_number) if isinstance(c, FollowupIssueComment) and isinstance(c.comment_id, int) and not isinstance(c.comment_id, bool) and c.comment_id >= 1 and _matches_followup_comment(c, entry_marker=entry_marker, safe_ids=safe_ids, trusted_set=trusted_set)]
+                if winner_ids and min(winner_ids) < cid:
+                    if callable(del_fn := getattr(io, "delete_issue_comment", None)):
+                        del_fn(repo_slug, cid)
+                    reused_comment = True
 
     issue_ref = f"{repo_slug}#{issue_number}"
     grad_comment = _format_graduation_comment(pr_number=pr_num, head_sha=sha, evaluation=evaluation, followup_issue_ref=issue_ref)
@@ -281,9 +280,15 @@ class GhP2GraduationIO:
         raw = self._json(self._run(["api", "--paginate", "--slurp", f"repos/{slug}/issues/{num}/comments?per_page=100"], action="api issue comments").stdout or "[]", action="api issue comments")
         if not isinstance(raw, list):
             raise RuntimeError("gh api issue comments returned non-list JSON")
-        items = [entry for page in raw for entry in (page if isinstance(page, list) else [page])]
-        return tuple(FollowupIssueComment(body=item["body"], author=u["login"] if isinstance(u := item.get("user"), dict) and isinstance(u.get("login"), str) else "") for item in items if isinstance(item, dict) and isinstance(item.get("body"), str))
+        items = [e for page in raw for e in (page if isinstance(page, list) else [page])]
+        return tuple(FollowupIssueComment(item["body"], u["login"] if isinstance(u := item.get("user"), dict) and isinstance(u.get("login"), str) else "", cid if isinstance(cid := item.get("id"), int) and not isinstance(cid, bool) and cid >= 1 else None) for item in items if isinstance(item, dict) and isinstance(item.get("body"), str))
 
-    def post_issue_comment(self, repo: str, issue_number: int, body: str) -> None:
+    def post_issue_comment(self, repo: str, issue_number: int, body: str) -> int | None:
         slug, num = _check_repo(repo), _check_int(issue_number, "issue_number", min_value=1)
-        self._run(["issue", "comment", str(num), "--repo", slug, "--body-file", "-"], action="issue comment", stdin_text=body)
+        proc = self._run(["api", "-X", "POST", f"repos/{slug}/issues/{num}/comments", "--input", "-"], action="api issue comment", stdin_text=json.dumps({"body": body}))
+        data = self._json(proc.stdout or "{}", action="api issue comment")
+        return cid if isinstance(data, dict) and isinstance(cid := data.get("id"), int) and not isinstance(cid, bool) and cid >= 1 else None
+
+    def delete_issue_comment(self, repo: str, comment_id: int) -> None:
+        slug, cid = _check_repo(repo), _check_int(comment_id, "comment_id", min_value=1)
+        self._run(["api", "-X", "DELETE", f"repos/{slug}/issues/comments/{cid}"], action="api delete issue comment")

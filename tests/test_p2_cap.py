@@ -190,12 +190,12 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ]
         ev_shift = p2_cap.evaluate_p2_cap(shift_then_fix, current_head_sha=h3, p2_round_limit=2)
         self.assertEqual((ev_shift.counted_rounds, ev_shift.resolved_progress_count, ev_shift.eligible, ev_shift.head_sha), (2, 1, True, h3))
-        # Revisiting seen state (a=0, b=2) after regressing (a=2, b=2) earns 0 credit; unseen file 1->2->1 earns 0 credit.
+        # Revisiting a=0 after (a=1,b=1)->(a=0,b=2) earns 0 credit even with unrelated c=1 churn; unseen file 1->2->1 earns 0 credit.
         h4 = "4444444" + "f" * 33
         revisit = [
             shift_then_fix[0], shift_then_fix[1],
-            _rec(h3, "codex", 0, 0, 4, True, (c1, c2, c3, _fid("codex", 4)), "2026-04-01T10:03:00Z", files=((c1, "src/a.py"), (_fid("codex", 4), "src/a.py"), (c2, "src/b.py"), (c3, "src/b.py")), changed=("src/a.py",)),
-            _rec(h4, "codex", 0, 0, 2, True, (c2, c3), "2026-04-01T10:04:00Z", files=((c2, "src/b.py"), (c3, "src/b.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 5, True, (c1, c2, c3, _fid("codex", 4), _fid("codex", 5)), "2026-04-01T10:03:00Z", files=((c1, "src/a.py"), (_fid("codex", 4), "src/a.py"), (c2, "src/b.py"), (c3, "src/b.py"), (_fid("codex", 5), "src/c.py")), changed=("src/a.py",)),
+            _rec(h4, "codex", 0, 0, 3, True, (c2, c3, _fid("codex", 5)), "2026-04-01T10:04:00Z", files=((c2, "src/b.py"), (c3, "src/b.py"), (_fid("codex", 5), "src/c.py")), changed=("src/a.py",)),
         ]
         seed_new = [
             _rec(h1, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)),

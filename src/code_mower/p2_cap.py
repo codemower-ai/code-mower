@@ -195,28 +195,23 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
     return summaries
 
 
-def _remap_state(state: tuple[tuple[str, int], ...], renames: Sequence[tuple[str, str]]) -> tuple[tuple[str, int], ...]:
-    counts = dict(state)
-    for old_p, new_p in renames:
-        if old_p in counts:
-            counts[new_p] = counts.get(new_p, 0) + counts.pop(old_p)
-    return tuple(sorted((p, c) for p, c in counts.items() if c > 0))
-
-
 def _apply_renames(
-    prev_fc: dict[str, int] | None, min_counts: dict[tuple[str, str], int],
-    seen_states: dict[str, set[tuple[tuple[str, int], ...]]],
+    prev_fc: dict[str, int] | None, history_states: dict[str, list[dict[str, int]]],
     lane: str, renames: Sequence[tuple[str, str]],
 ) -> None:
     if not renames:
         return
-    for old_p, new_p in renames:
-        if prev_fc is not None and old_p in prev_fc:
-            prev_fc[new_p] = prev_fc.get(new_p, 0) + prev_fc.pop(old_p)
-        if (old_min := min_counts.pop((lane, old_p), None)) is not None:
-            min_counts[(lane, new_p)] = min(min_counts.get((lane, new_p), old_min), old_min)
-    if lane in seen_states:
-        seen_states[lane] = {_remap_state(st, renames) for st in seen_states[lane]}
+    targets = [prev_fc] if prev_fc is not None else []
+    targets.extend(history_states.get(lane, ()))
+    for counts in targets:
+        for old_p, new_p in renames:
+            if old_p in counts:
+                counts[new_p] = counts.get(new_p, 0) + counts.pop(old_p)
+
+
+def _min_hist_sum(hist: Sequence[dict[str, int]], touched: frozenset[str]) -> int:
+    first = {p: (i, hist[i][p]) for p in touched if (i := next((j for j, st in enumerate(hist) if st.get(p, 0) > 0), None)) is not None}
+    return min(sum(st.get(p, 0) if idx >= fi else fv for p, (fi, fv) in first.items()) for idx, st in enumerate(hist))
 
 
 def evaluate_p2_cap(
@@ -250,8 +245,7 @@ def evaluate_p2_cap(
 
     counted_rounds, resolved_progress_count = 0, 0
     prev_counts: dict[str, dict[str, int]] | None = None
-    min_counts: dict[tuple[str, str], int] = {}
-    seen_states: dict[str, set[tuple[tuple[str, int], ...]]] = {}
+    history_states: dict[str, list[dict[str, int]]] = {}
     pending_renames: list[tuple[str, str]] = []
     for summary in considered:
         if not summary.has_valid_timestamp or summary.has_ambiguous_lane_order:
@@ -268,40 +262,25 @@ def evaluate_p2_cap(
         if prev_counts is None:
             pending_renames.clear()
             counted_rounds, prev_counts = 1, {lane: dict(fc) for lane, fc in curr_by_lane.items()}
-            min_counts.update({(lane, path): cnt for lane, fc in curr_by_lane.items() for path, cnt in fc.items()})
-            for lane, fc in curr_by_lane.items():
-                seen_states[lane] = {tuple(sorted((p, c) for p, c in fc.items() if c > 0))}
+            history_states = {lane: [dict(fc)] for lane, fc in curr_by_lane.items()}
             continue
         effective_renames = (*pending_renames, *summary.renamed_files)
         pending_renames.clear()
-        dead_renamed: set[str] = set()
-        for old_p, new_p in effective_renames:
-            dead_renamed.add(old_p)
-            dead_renamed.discard(new_p)
         touched = summary.changed_files | {p for pair in effective_renames for p in pair}
         for lane in set(prev_counts) - set(curr_by_lane):
-            _apply_renames(prev_counts[lane], min_counts, seen_states, lane, effective_renames)
+            _apply_renames(prev_counts[lane], history_states, lane, effective_renames)
         round_reduction = 0
         for lane, curr_fc in curr_by_lane.items():
             prev_fc = dict(prev_counts[lane]) if lane in prev_counts else None
-            _apply_renames(prev_fc, min_counts, seen_states, lane, effective_renames)
-            curr_state = tuple(sorted((p, c) for p, c in curr_fc.items() if c > 0))
-            lane_seen = seen_states.setdefault(lane, set())
-            lane_reduction = 0
-            if prev_fc is not None and touched and curr_state not in lane_seen:
+            _apply_renames(prev_fc, history_states, lane, effective_renames)
+            hist = history_states.setdefault(lane, [])
+            if prev_fc is not None and touched and hist:
                 prev_sum = sum(prev_fc.get(p, 0) for p in touched)
                 curr_sum = sum(curr_fc.get(p, 0) for p in touched)
-                best_sum = sum(min_counts.get((lane, p), prev_fc.get(p, 0)) for p in touched)
-                if curr_sum < prev_sum and curr_sum < best_sum:
-                    lane_reduction = min(prev_sum, best_sum) - curr_sum
-                    round_reduction += lane_reduction
-            lane_seen.add(curr_state)
-            if prev_fc is not None and lane_reduction > 0:
-                for p in touched:
-                    if p not in dead_renamed and ((lane, p) in min_counts or p in prev_fc or p in curr_fc):
-                        min_counts[(lane, p)] = min(min_counts.get((lane, p), curr_fc.get(p, 0)), curr_fc.get(p, 0))
-            for path, cnt in curr_fc.items():
-                min_counts.setdefault((lane, path), cnt)
+                min_hist = _min_hist_sum(hist, touched)
+                if curr_sum < prev_sum and curr_sum < min_hist:
+                    round_reduction += min(prev_sum, min_hist) - curr_sum
+            hist.append(dict(curr_fc))
             prev_counts[lane] = dict(curr_fc)
         if round_reduction > 0:
             counted_rounds += 1
