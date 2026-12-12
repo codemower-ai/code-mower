@@ -3773,11 +3773,13 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeError) as conf_ctx:
                 upgrade.run_upgrade(repo=repo, config="custom-config.yml", builders="claude", pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
             self.assertIn("custom-config.yml", str(conf_ctx.exception))
-            disp_wf = repo / ".github" / "workflows" / "dispatch-lanes.yml"
+            disp_wf, mac_wf = repo / ".github" / "workflows" / "dispatch-lanes.yml", repo / ".github" / "workflows" / "lane-mac-runner.yml"
             rules_path.unlink(missing_ok=True)
-            disp_wf.write_text("name: Custom Dispatch\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo custom\n", encoding="utf-8")
+            for p in (disp_wf, mac_wf):
+                p.write_text("name: Custom\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo custom\n", encoding="utf-8")
             unrel_r, unrel_c = upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
             self.assertEqual((unrel_c, unrel_r["builders"]), (upgrade.EXIT_DRIFT, []))
+            mac_wf.unlink()
             for setup_fn, extra_args, exp_token, secret in (
                 (lambda: custom_cfg.write_text("audit:\n  policy_profile: secret-invalid-profile\n", encoding="utf-8"), ["--config", "custom-config.yml"], "audit.policy_profile", "secret-invalid-profile"),
                 (lambda: custom_cfg.write_text('owner_surface:\n  lane_runner_builders:\n    - "secret-BAD-lane!"\n', encoding="utf-8"), ["--config", "custom-config.yml"], "owner_surface.lane_runner_builders", "secret-BAD-lane!"),

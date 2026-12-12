@@ -1934,12 +1934,12 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         for rel in (".github/workflows/dispatch-lanes.yml", ".github/workflows/dispatch-lanes.yaml")
         if _existing_file(rel) is not None
     ]
-    def _has_cm_dispatch_meta(rel: str) -> bool:
+    def _has_cm_wf_markers(rel: str, markers: tuple[str, ...] = CODE_MOWER_WORKFLOW_MARKERS) -> bool:
         try:
-            return "CODE_MOWER_BUILDER_LANES_JSON" in _read_utf8(_validate_managed_path(repo_root, rel), rel)
+            return any(m in _read_utf8(_validate_managed_path(repo_root, rel), rel) for m in markers)
         except UpgradeError:
             return False
-    unrelated_dispatch = {rel for rel in dispatch_candidates if pin_only and not _has_cm_dispatch_meta(rel)}
+    unrelated_dispatch = {rel for rel in dispatch_candidates if pin_only and not _has_cm_wf_markers(rel, ("CODE_MOWER_BUILDER_LANES_JSON",))}
     dispatch_candidates = [rel for rel in dispatch_candidates if rel not in unrelated_dispatch]
     if len(dispatch_candidates) > 1:
         raise UpgradeError(
@@ -2009,7 +2009,7 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
             if _is_github_workflow_path(p) and p.endswith(".yml")
         ),
     })
-    repo_only = [{"path": p, "classification": "repo-only"} for p in builder_infra_paths if p not in unrelated_dispatch and _existing_file(p) is not None]
+    repo_only = [{"path": p, "classification": "repo-only"} for p in builder_infra_paths if p not in unrelated_dispatch and _existing_file(p) is not None and not (pin_only and _is_github_workflow_path(p) and not _has_cm_wf_markers(p))]
     hint = cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False)
     for x in hint.get("suggested_builders") or ():
         _add_lane(str(x))
