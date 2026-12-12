@@ -3739,9 +3739,9 @@ class UpgradeTests(unittest.TestCase):
             pin_file.write_bytes(b'CODE_MOWER_STANDALONE_EXTRA="keep"\r\n')
             crlf_r, crlf_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
             self.assertEqual((crlf_c, crlf_r["summary"]["updated"], pin_file.read_bytes()), (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_EXTRA="keep"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n'))
-            pin_file.write_bytes(b'CODE_MOWER_STANDALONE_REF=""\nOTHER=";"\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\n  CODE_MOWER_STANDALONE_REF=\'v1.8.0\'\n')
-            canon_r, canon_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
-            self.assertTrue((canon_c, canon_r["summary"]["updated"], pin_file.read_bytes()) == (upgrade.EXIT_OK, 1, b'OTHER=";"\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n') and "standalone_pin" in canon_r["preserved_customizations"])
+            pin_file.write_bytes(b'CODE_MOWER_STANDALONE_REF="v1.7.0"\nOTHER=";"\nESC="dir\\\\" # keep\nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\n  CODE_MOWER_STANDALONE_REF=\'v1.8.0\'\n')
+            canon_r, canon_c = upgrade.run_upgrade(repo=repo, pin="v1.9.0", builders="codex", pin_only=True, no_actionlint=True)
+            self.assertTrue((canon_c, canon_r["summary"]["updated"], pin_file.read_bytes()) == (upgrade.EXIT_OK, 1, b'OTHER=";"\nESC="dir\\\\" # keep\nEMPTY= # ok\nCODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\nCODE_MOWER_STANDALONE_REF="v1.9.0"\n') and "standalone_pin" in canon_r["preserved_customizations"])
             pin_file.write_bytes(b"CODE_MOWER_STANDALONE_REF='v1.7.0'\nexport CODE_MOWER_STANDALONE_REF=\"v1.7.0\"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n")
             dup_r, dup_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
             self.assertEqual((dup_c, dup_r["summary"]["updated"], pin_file.read_bytes()), (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_REF="v1.8.0"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n'))
@@ -3749,7 +3749,7 @@ class UpgradeTests(unittest.TestCase):
             with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
                 unr_r, unr_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, check=True, no_actionlint=True)
             self.assertTrue(unr_c == upgrade.EXIT_OK and any("unreadable directory" in w for w in unr_r["warnings"]))
-            for bad_pin in (b'# comment\rCODE_MOWER_STANDALONE_REPO=other/repo\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', b'CODE_MOWER_STANDALONE_REF="v1.7.0" # inline\rOTHER=1\n', b'CODE_MOWER_STANDALONE_REF="v1.7.0"\rCODE_MOWER_STANDALONE_EXTRA="keep"', 'CODE_MOWER_STANDALONE_REF="v1.7.0"\u2028CODE_MOWER_STANDALONE_EXTRA="x"\n'.encode(), b'echo foo=bar\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', b'ARR=(\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n)\n', b"cat <<'EOF'\nCODE_MOWER_STANDALONE_REF=\"v1.7.0\"\nEOF\n", b'MSG="hello\nCODE_MOWER_STANDALONE_REF="v1.7.0"\nworld"\n', b'FOO=bar \\\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n'):
+            for bad_pin in (b'# comment\rCODE_MOWER_STANDALONE_REPO=other/repo\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', b'CODE_MOWER_STANDALONE_REF="v1.7.0" # inline\rOTHER=1\n', b'CODE_MOWER_STANDALONE_REF="v1.7.0"\rCODE_MOWER_STANDALONE_EXTRA="keep"', 'CODE_MOWER_STANDALONE_REF="v1.7.0"\u2028CODE_MOWER_STANDALONE_EXTRA="x"\n'.encode(), b'echo foo=bar\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', b'KEY =val\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', b'OTHER= false\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', b'ARR=(\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n)\n', b"cat <<'EOF'\nCODE_MOWER_STANDALONE_REF=\"v1.7.0\"\nEOF\n", b'MSG="hello\nCODE_MOWER_STANDALONE_REF="v1.7.0"\nworld"\n', b'FOO=bar \\\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n'):
                 pin_file.write_bytes(bad_pin)
                 with self.assertRaises(upgrade.UpgradeError):
                     upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, check=True, no_actionlint=True)

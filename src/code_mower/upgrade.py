@@ -26,14 +26,8 @@ UPGRADE_REPORT_SCHEMA = "code_mower.upgradeReport.v1"
 WORKFLOW_BASELINES_REL_PATH = Path("templates") / "upgrade_workflow_baselines.json"
 EXIT_OK, EXIT_DRIFT, EXIT_ERROR = 0, 1, 2
 PIN_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,127}")
-PIN_ONLY_SCOPE_NOTE = (
-    "`--pin-only` updates only `tools/code_mower_standalone_pin.env` (when present) and "
-    "`.code-mower/AGENT_RULES.md`. Custom workflows are never modified; any `manual_review` "
-    "entries are advisory best-effort hints for manual update and do not affect `--check` exit status."
-)
-WORKFLOW_LITERAL_PIN_RE = re.compile(
-    r"(?<![A-Za-z0-9._/:@=-])(?i:code[-_.]+mower)(?:[ \t]*\[[A-Za-z0-9._, \t-]*\])?[ \t]*(?<!=)==(?!=)[ \t]*(?P<raw>[A-Za-z0-9._+*!-]+)"
-)
+PIN_ONLY_SCOPE_NOTE = "`--pin-only` updates only `tools/code_mower_standalone_pin.env` (when present) and `.code-mower/AGENT_RULES.md`. Custom workflows are never modified; any `manual_review` entries are advisory best-effort hints for manual update and do not affect `--check` exit status."
+WORKFLOW_LITERAL_PIN_RE = re.compile(r"(?<![A-Za-z0-9._/:@=-])(?i:code[-_.]+mower)(?:[ \t]*\[[A-Za-z0-9._, \t-]*\])?[ \t]*(?<!=)==(?!=)[ \t]*(?P<raw>[A-Za-z0-9._+*!-]+)")
 COMPOUND_SPEC_TAIL_RE = re.compile(r"[ \t]*,[ \t]*(?:===|==|!=|<=|>=|~=|<>|<|>)")
 AGENT_RULES_POLICY_RE = re.compile(r"(?m)^-\s+\*\*Policy profile:\*\*\s+`([^`\r\n]+)`")
 AGENT_RULES_MAX_LINES_RE = re.compile(r"(?m)^-\s+\*\*PR size target:\*\*\s+`<=\s*([0-9]+)`")
@@ -185,13 +179,19 @@ def _is_github_workflow_path(path: str) -> bool:
 
 
 def _split_yaml_comment(raw: str) -> tuple[str, str]:
-    in_single, in_double = False, False
+    in_single = in_double = escaped = False
     for idx, ch in enumerate(raw):
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single and (idx == 0 or raw[idx - 1] != "\\"):
+        if in_single:
+            in_single = ch != "'"
+        elif escaped:
+            escaped = False
+        elif ch == "\\" and in_double:
+            escaped = True
+        elif ch == "'" and not in_double:
+            in_single = True
+        elif ch == '"':
             in_double = not in_double
-        elif ch == "#" and not in_single and not in_double and (idx == 0 or raw[idx - 1].isspace()):
+        elif ch == "#" and not in_double and (idx == 0 or raw[idx - 1].isspace()):
             return raw[:idx], raw[idx:]
     return raw, ""
 
@@ -4184,9 +4184,12 @@ def _validate_standalone_pin_shell_lines(norm_pin: str, rel_path: str) -> None:
             raise UpgradeError(err)
         key, _, raw_val = ln.partition("=")
         parsed_key = _parse_pin_assignment_key(key)
-        if not parsed_key or not PIN_ENV_KEY_RE.fullmatch(parsed_key):
+        if key != key.rstrip() or not parsed_key or not PIN_ENV_KEY_RE.fullmatch(parsed_key):
             raise UpgradeError(err)
-        code_part = _split_yaml_comment(raw_val)[0].strip()
+        code_raw = _split_yaml_comment(raw_val)[0]
+        if code_raw[:1].isspace() and code_raw.strip():
+            raise UpgradeError(err)
+        code_part = code_raw.strip()
         in_s = in_d = esc = False
         for ch in code_part:
             if in_s:
@@ -4351,7 +4354,10 @@ def _run_pin_only_upgrade(
         norm_pin = existing_pin.replace("\r\n", "\n")
         _validate_standalone_pin_shell_lines(norm_pin, pin_rel)
         try:
-            _parse_standalone_pin_ref_strict(norm_pin)
+            for ln in norm_pin.split("\n"):
+                if (c := _split_yaml_comment(ln)[0].strip()) and "=" in c and _parse_pin_assignment_key(c.partition("=")[0]) == STANDALONE_REF_KEY:
+                    if (val := _parse_env_value(ln.partition("=")[2], STANDALONE_REF_KEY)) and not cm_migration._is_standalone_pin_placeholder(val):
+                        _validate_pin_ref(val)
         except (UpgradeError, ValueError) as exc:
             raise UpgradeError(f"invalid {STANDALONE_REF_KEY} value in {pin_rel}") from exc
         if any((c := _split_yaml_comment(ln)[0].strip()) and ("=" not in c or _parse_pin_assignment_key(c.partition("=")[0]) != STANDALONE_REF_KEY) for ln in norm_pin.split("\n")):
@@ -4960,19 +4966,7 @@ def render_upgrade_text(report: Mapping[str, Any]) -> str:
         *(f"  SKIPPED {f['path']} ({f.get('reason', 'skipped')})" for f in skipped_files),
         *(f"  PRESERVED_CUSTOM {f['path']} (local edits kept; pass {'--replace-docs' if _is_lane_doc_path(f['path']) else '--replace-wrappers'} to overwrite)" for f in custom_wrappers),
         *([f"Warnings ({len(warnings)}):", *(f"  WARNING {w}" for w in warnings)] if warnings else []),
-        *(
-            [
-                f"Advisory manual review hints ({len(manual_review)}):",
-                *(
-                    f"  ADVISORY {m['path']}:{m['line']}: found {m['found_version']}"
-                    + (f" (target {m['target_version']})" if m.get("target_version") else "")
-                    + f"; {m['reason']}"
-                    for m in manual_review
-                ),
-            ]
-            if manual_review
-            else []
-        ),
+        *([f"Advisory manual review hints ({len(manual_review)}):", *(f"  ADVISORY {m['path']}:{m['line']}: found {m['found_version']}" + (f" (target {m['target_version']})" if m.get("target_version") else "") + f"; {m['reason']}" for m in manual_review)] if manual_review else []),
         *(
             [
                 f"Preserved overrides ({len(overrides)}):",
@@ -5003,16 +4997,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     mg = p.add_mutually_exclusive_group()
     mg.add_argument("--dry-run", action="store_true", help="Preview changes without modifying disk")
     mg.add_argument("--check", action="store_true", help="Exit 1 on drift without modifying disk")
-    p.add_argument(
-        "--pin-only",
-        action="store_true",
-        help=(
-            "Update only tools/code_mower_standalone_pin.env (when present) and "
-            ".code-mower/AGENT_RULES.md without requiring code-mower.yml. Custom "
-            "workflows are never modified; any manual_review entries are advisory "
-            "best-effort hints and do not affect --check exit status."
-        ),
-    )
+    p.add_argument("--pin-only", action="store_true", help="Update only tools/code_mower_standalone_pin.env (when present) and .code-mower/AGENT_RULES.md without requiring code-mower.yml. Custom workflows are never modified; any manual_review entries are advisory best-effort hints and do not affect --check exit status.")
     p.add_argument("--force", action="store_true", help="Overwrite locally customized .code-mower/AGENT_RULES.md during --pin-only upgrades")
     p.add_argument("--json", action="store_true", help="Emit JSON report")
     p.add_argument("--no-actionlint", action="store_true", help="Skip actionlint validation")
