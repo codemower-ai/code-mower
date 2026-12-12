@@ -79,7 +79,7 @@
     "code-mower-gate.yml.j2": [
       {
         "version": "v1.10.0",
-        "base_sha256": "447474660b606f1792f2ef1cc42db41b5884736f41aae6ef9a7f47c0b72ee147",
+        "base_sha256": "45be313e1248c5cc2108cd72561a8158123c23a779a775d3d1e3c67e705a1e0d",
         "target_sha256": "bda909033e7d46f5f973395586f887a5c0eaa9e60d30d9b659bf9fcd38e769c9",
         "hunks": [
           [

@@ -300,7 +300,7 @@ jobs:
               cursor = str(ti["pageInfo"].get("startCursor") or "")
               if not cursor: raise SystemExit(1)
           gql_events = [ev for page in reversed(pages) for ev in page]
-          if need_override and not found_override: raise SystemExit(1)
+          if need_override and not found_override and not (found_head_move or found_rewrite): raise SystemExit(1)
           if need_override and not found_head_move:
               def _ts(s):
                   try: dt = datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None; return dt if dt is not None and dt.tzinfo is not None else None

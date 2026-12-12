@@ -32,16 +32,19 @@ def _is_parsed_gate_publisher(text: str) -> bool:
     if not isinstance(jobs, Mapping):
         return False
     write_verbs = ("-X POST", "-XPOST", "--method POST", "--method=POST", "createCommitStatus", '"POST"', "'POST'")
+    gate_ctx_re = re.compile(r"(?:^|[^A-Za-z0-9_./-])(?:code-mower/gate|CODE_MOWER_GATE_CONTEXT)(?:$|[^A-Za-z0-9_./-])")
     for job in jobs.values():
-        if not isinstance(job, Mapping):
+        if not isinstance(job, Mapping) or cm_agent_rules._is_disabled_gha_if(job.get("if")):
             continue
         for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
-            run_text = step.get("run") if isinstance(step, Mapping) else None
+            if not isinstance(step, Mapping) or cm_agent_rules._is_disabled_gha_if(step.get("if")):
+                continue
+            run_text = step.get("run")
             if not isinstance(run_text, str):
                 continue
             active_lines = "\n".join(ln for ln in run_text.splitlines() if not ln.lstrip().startswith("#"))
             for cmd in re.split(r"(?:\r?\n|&&|\|\||;)", re.sub(r"\\\r?\n", " ", active_lines)):
-                if "/statuses/" in cmd and ("code-mower/gate" in cmd or "CODE_MOWER_GATE_CONTEXT" in cmd):
+                if "/statuses/" in cmd and gate_ctx_re.search(cmd):
                     explicit_post = any(v in cmd for v in write_verbs)
                     gh_post = "gh api" in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--method GET", "--method=GET")) and any(f in cmd for f in (" -f ", " -f\"", " -f'", " -F ", " -F\"", " -F'", "--field", "--raw-field", "--input"))
                     curl_post = "curl " in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--request GET", " -G ")) and any(f in cmd for f in (" -d ", " -d'", " -d\"", "--data", "--json"))
