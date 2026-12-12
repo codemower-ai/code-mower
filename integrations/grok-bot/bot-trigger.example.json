@@ -9,7 +9,7 @@
     {
       "id": "fix-blocked-audit",
       "event": "pull_request.labeled",
-      "match": {"pr_labels_all": ["builder:grok-bot"], "added_label_in": ["codex-audit-blocked", "claude-audit-blocked"]},
+      "match": {"pr_labels_all": ["builder:grok-bot"], "added_label_in": ["codex-audit-blocked", "claude-audit-blocked"], "require_default_base_branch": true},
       "stale_event_policy": "skip_if_head_sha_mismatch",
       "head_sha_binding": {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": true, "require_remote_pr_head_match": true, "require_local_head_match": true, "require_live_lane_still_blocked": true, "label_settle_retry_seconds": 30},
       "findings_source_guard": {
@@ -37,8 +37,8 @@
       "wakeup_commands": ["gh api repos/${REPO}", "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments", "gh api repos/${REPO}/actions/runs/${RUN_ID}", "gh api --paginate --slurp repos/${REPO}/actions/runs/${RUN_ID}/jobs"],
       "optional_inspection_commands": ["code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"],
       "post_commit_env": {"PREFLIGHT_LANE": "auto"},
-      "post_commit_commands": ["code-mower preflight --builder grok --base origin/${PR_BASE_REF} --lane ${PREFLIGHT_LANE}"],
-      "goal": "Reject fork PRs and verify push remote matches PR head.repo + head.ref, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD and live lane is still blocked (no done/needs-<lane>-audit, not UNKNOWN, no superseding context/requeue comment; retrying up to 30s if blocked coexists with done or needs-<lane>-audit while settling), verify the latest publication comment via isolated audit_publication.attested(), require verdict BLOCKED with complete non-empty findings, fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:grok, require post-commit preflight (--lane ${PREFLIGHT_LANE}) exit 0, immediately before push re-confirm remote PR head still equals ${PR_HEAD_SHA} with live blocked/gate/context checks intact AND local HEAD is the preflighted fast-forward descendant of ${PR_HEAD_SHA}, and push with compare-and-swap lease."
+      "post_commit_commands": ["code-mower preflight --builder grok --base origin/${DEFAULT_BRANCH} --lane ${PREFLIGHT_LANE}"],
+      "goal": "Limit automated fix rounds to default-branch same-repo PRs (base.ref == default_branch; reject forks), verify push remote matches PR head.repo + head.ref, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD and live lane is still blocked (no done/needs-<lane>-audit, not UNKNOWN, no superseding context/requeue comment; retrying up to 30s if blocked coexists with done or needs-<lane>-audit while settling), verify the latest publication comment via isolated audit_publication.attested(), require verdict BLOCKED with complete non-empty findings, fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:grok, require post-commit preflight (--base origin/${DEFAULT_BRANCH} --lane ${PREFLIGHT_LANE}) exit 0, immediately before push re-confirm base.ref == default_branch and remote PR head still equals ${PR_HEAD_SHA} with live blocked/gate/context checks intact AND local HEAD is the preflighted fast-forward descendant of ${PR_HEAD_SHA}, and push with compare-and-swap lease."
     },
     {
       "id": "self-update-cli",

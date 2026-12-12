@@ -51,7 +51,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             triggers = {t["id"]: t for t in cfg["triggers"]}
             self.assertEqual(set(triggers), {"fix-blocked-audit", "self-update-cli"})
             fix_t = triggers["fix-blocked-audit"]
-            self.assertEqual((fix_t["event"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["stale_event_policy"]), ("pull_request.labeled", [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, "skip_if_head_sha_mismatch"))
+            self.assertEqual((fix_t["event"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["match"]["require_default_base_branch"], fix_t["stale_event_policy"]), ("pull_request.labeled", [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, True, "skip_if_head_sha_mismatch"))
             self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_lane_still_blocked": True, "label_settle_retry_seconds": 30})
             self.assertEqual(
                 fix_t["findings_source_guard"],
@@ -89,11 +89,11 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual((mock_fetch.call_args.kwargs["repo"], mock_fetch.call_args.kwargs["pr"], mock_fetch.call_args.kwargs["sha"]), ("owner/repo", "42", sample_sha))
 
             self.assertEqual(fix_t["post_commit_env"], {"PREFLIGHT_LANE": "auto"})
-            preflight_cmd = f"code-mower preflight --builder {vendor} --base origin/${{PR_BASE_REF}} --lane ${{PREFLIGHT_LANE}}"
+            preflight_cmd = f"code-mower preflight --builder {vendor} --base origin/${{DEFAULT_BRANCH}} --lane ${{PREFLIGHT_LANE}}"
             self.assertIn(preflight_cmd, fix_t["post_commit_commands"])
-            pf_argv = [tok.replace("${PR_BASE_REF}", "release").replace("${PREFLIGHT_LANE}", "claude") for tok in shlex.split(preflight_cmd)[2:]]
+            pf_argv = [tok.replace("${DEFAULT_BRANCH}", "main").replace("${PREFLIGHT_LANE}", "claude") for tok in shlex.split(preflight_cmd)[2:]]
             parsed_pf = preflight._build_parser().parse_args(pf_argv)
-            self.assertEqual((parsed_pf.builder, parsed_pf.base, parsed_pf.lane), (vendor, "origin/release", "claude"))
+            self.assertEqual((parsed_pf.builder, parsed_pf.base, parsed_pf.lane), (vendor, "origin/main", "claude"))
 
             upd_t = triggers["self-update-cli"]
             self.assertEqual(upd_t["event"], "schedule")
@@ -133,6 +133,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
                 "PREFLIGHT_LANE=auto", "post_commit_env.PREFLIGHT_LANE",
                 "coordinated default-branch upgrade", "docs/upgrade-existing-repo.md", "actionlint",
+                "code-mower-audit", "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED=true",
                 "CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN", "quiet-write token boundaries",
                 audit_publication.WORKFLOW, "publication.include_structured_findings: true",
                 "Actions: read", "direct-comment repos without verified publication", "docs/local-audit-runner.md",
@@ -140,7 +141,8 @@ class CompanionBotsContractTests(unittest.TestCase):
                 self.assertIn(token, readme, f"{vendor} README missing {token!r}")
             for required in (
                 f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
-                f'code-mower preflight --builder {vendor} --base origin/<base-branch> --lane "${{PREFLIGHT_LANE:-auto}}"',
+                f'code-mower preflight --builder {vendor} --base origin/<target-ref> --lane "${{PREFLIGHT_LANE:-auto}}"',
+                f'code-mower preflight --builder {vendor} --base origin/<default-branch> --lane "${{PREFLIGHT_LANE:-auto}}"',
                 "gh api repos/owner/repo", "gh api --paginate repos/owner/repo/issues/<N>/comments",
                 "gh api repos/owner/repo/actions/runs/<RUN_ID>", "gh api --paginate --slurp repos/owner/repo/actions/runs/<RUN_ID>/jobs",
                 "code_mower.audit_publication.attested()", 'run["publication_jobs"]', "python -I",
@@ -157,6 +159,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("or its exact two-part check", fix_loop_norm)
             for phrase in (
                 "skip the stale wakeup", "remote pr head", "manual substitute",
+                "limit automated fix rounds strictly to prs targeting the repository's default branch (`base.ref == default_branch`",
                 "reject fork prs (`head.repo.full_name != base.repo.full_name`)", "matches the pr's `head.repo` and `head.ref`",
                 "`<lane>-audit-blocked` without `<lane>-audit-done` or `needs-<lane>-audit`", "coexists with either `<lane>-audit-done` or `needs-<lane>-audit`", "retry the live label check with a bounded timeout up to 30s", "`code-mower/gate` is not `success`",
                 "no newer trusted context/requeue comment supersedes the attested publication",
@@ -174,6 +177,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
                 "immediately before `git push`, re-confirm the **remote** pr state and **local** fix commit separately",
+                "the pr still targets the default branch (`base.ref == default_branch`, catching retargeted prs)",
                 "the **remote** pr head still equals `<pr_head_sha>`",
                 "**local** `head` is the preflighted fix commit and a fast-forward descendant of `<pr_head_sha>`",
                 "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin head:refs/heads/<pr_branch>",
@@ -181,7 +185,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             ):
                 self.assertIn(phrase, fix_loop_norm, f"{vendor} fix-loop missing {phrase!r}")
             commit_idx = fix_loop.index("Commit first:")
-            preflight_idx = fix_loop.index(f'code-mower preflight --builder {vendor} --base origin/<base-branch> --lane "${{PREFLIGHT_LANE:-auto}}"')
+            preflight_idx = fix_loop.index(f'code-mower preflight --builder {vendor} --base origin/<default-branch> --lane "${{PREFLIGHT_LANE:-auto}}"')
             push_idx = fix_loop.index("**Push:**")
             self.assertLess(commit_idx, preflight_idx, f"{vendor} fix-loop must commit before running preflight")
             self.assertLess(preflight_idx, push_idx, f"{vendor} fix-loop must run preflight before pushing")
