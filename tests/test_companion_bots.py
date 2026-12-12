@@ -43,46 +43,32 @@ class CompanionBotsContractTests(unittest.TestCase):
     def test_trigger_configs_match_schema_guardrails_and_cli_parsers(self) -> None:
         for vendor, builder_label, rel_dir, guide_name, guide_key in BOTS:
             cfg = json.loads((REPO_ROOT / rel_dir / "bot-trigger.example.json").read_text(encoding="utf-8"))
-            self.assertEqual(cfg["schema"], "code_mower.companionBotTrigger.v1")
-            self.assertEqual(cfg["vendor"], vendor)
-            self.assertEqual(cfg["builder_label"], builder_label)
-            self.assertEqual(cfg["commit_trailer"], f"CODE_MOWER_BUILDER:{vendor}")
-            self.assertEqual(cfg[guide_key], f"{rel_dir}/{guide_name}")
+            self.assertEqual(
+                (cfg["schema"], cfg["vendor"], cfg["builder_label"], cfg["commit_trailer"], cfg[guide_key], cfg["agent_rules"]),
+                ("code_mower.companionBotTrigger.v1", vendor, builder_label, f"CODE_MOWER_BUILDER:{vendor}", f"{rel_dir}/{guide_name}", agent_rules.AGENT_RULES_PATH),
+            )
             self.assertTrue((REPO_ROOT / cfg[guide_key]).is_file())
-            self.assertEqual(cfg["agent_rules"], agent_rules.AGENT_RULES_PATH)
-
             triggers = {t["id"]: t for t in cfg["triggers"]}
             self.assertEqual(set(triggers), {"fix-blocked-audit", "self-update-cli"})
-
             fix_t = triggers["fix-blocked-audit"]
-            self.assertEqual(fix_t["event"], "pull_request.labeled")
-            self.assertEqual(fix_t["match"]["pr_labels_all"], [builder_label])
-            self.assertEqual(set(fix_t["match"]["added_label_in"]), {"codex-audit-blocked", "claude-audit-blocked"})
-            self.assertEqual(fix_t["stale_event_policy"], "skip_if_head_sha_mismatch")
-            self.assertEqual(
-                fix_t["head_sha_binding"],
-                {
-                    "event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True,
-                    "require_remote_pr_head_match": True, "require_local_head_match": True,
-                },
-            )
+            self.assertEqual((fix_t["event"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["stale_event_policy"]), ("pull_request.labeled", [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, "skip_if_head_sha_mismatch"))
+            self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True})
             self.assertEqual(
                 fix_t["findings_source_guard"],
                 {
                     "authoritative_source": "latest_attested_publication_comment",
                     "require_workflow_attestation": {
-                        "verifier": "code_mower.audit_publication.attested", "allow_manual_substitute": False,
-                        "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION",
-                        "publication_workflow": audit_publication.WORKFLOW,
+                        "verifier": "code_mower.audit_publication.attested",
+                        "verifier_isolation": "trusted_host_install_outside_pr_checkout_python_I",
+                        "allow_manual_substitute": False, "flatten_paginated_jobs_into": "run.publication_jobs",
+                        "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION", "publication_workflow": audit_publication.WORKFLOW,
                         "receipt_job_binding": "comment_id_and_canonical_metadata_sha256",
-                        "audit_run_marker": "CODE_MOWER_AUDIT_RUN",
-                        "body_binding_fields": ["run_id", "comment_id", "body_sha256"],
+                        "audit_run_marker": "CODE_MOWER_AUDIT_RUN", "body_binding_fields": ["run_id", "comment_id", "body_sha256"],
                     },
                     "require_triggering_lane_verdict": "BLOCKED", "on_superseding_pass_verdict": "skip_without_editing",
                     "on_unknown_missing_or_unattested": "stop_and_escalate_to_maintainer",
                     "require_complete_non_empty_findings": True, "require_findings_truncated_false": True,
-                    "allow_comment_fallback": False,
-                    "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer",
+                    "allow_comment_fallback": False, "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer",
                 },
             )
             self.assertNotIn("fallback_source", fix_t["findings_source_guard"])
@@ -90,7 +76,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("commands", fix_t, "fix-blocked-audit must separate wakeup and post-commit commands")
             self.assertEqual(
                 fix_t["wakeup_commands"],
-                ["gh api repos/${REPO}", "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments", "gh api repos/${REPO}/actions/runs/${RUN_ID}", "gh api --paginate repos/${REPO}/actions/runs/${RUN_ID}/jobs"],
+                ["gh api repos/${REPO}", "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments", "gh api repos/${REPO}/actions/runs/${RUN_ID}", "gh api --paginate --slurp repos/${REPO}/actions/runs/${RUN_ID}/jobs"],
             )
             findings_cmd = "code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"
             self.assertIn(findings_cmd, fix_t["optional_inspection_commands"])
@@ -148,8 +134,8 @@ class CompanionBotsContractTests(unittest.TestCase):
                 f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
                 f'code-mower preflight --builder {vendor} --base origin/<base-branch> --lane "${{PREFLIGHT_LANE:-auto}}"',
                 "gh api repos/owner/repo", "gh api --paginate repos/owner/repo/issues/<N>/comments",
-                "gh api repos/owner/repo/actions/runs/<RUN_ID>", "gh api --paginate repos/owner/repo/actions/runs/<RUN_ID>/jobs",
-                "code_mower.audit_publication.attested()",
+                "gh api repos/owner/repo/actions/runs/<RUN_ID>", "gh api --paginate --slurp repos/owner/repo/actions/runs/<RUN_ID>/jobs",
+                "code_mower.audit_publication.attested()", 'run["publication_jobs"]', "python -I",
                 "code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json",
                 "git rev-parse HEAD", '"BLOCKED"', "findings_truncated: false", "complete: true",
                 "CODE_MOWER_AUDIT_PUBLICATION", "CODE_MOWER_AUDIT_FINDINGS", "CODE_MOWER_AUDIT_RUN",
@@ -163,6 +149,9 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("or its exact two-part check", fix_loop_norm)
             for phrase in (
                 "skip the stale wakeup", "remote pr head", "manual substitute",
+                'flatten every page\'s `jobs` array from `/actions/runs/<run_id>/jobs` into `run["publication_jobs"]`',
+                "trusted, isolated host installation outside the pr checkout",
+                "never import from an editable checkout inside the pr workspace",
                 "exclusively by calling `code_mower.audit_publication.attested()` directly",
                 "receipt_name(metadata, comment_id)", "canonical `code_mower_audit_publication` metadata sha-256",
                 'verify its verdict is `"blocked"`', "**skip editing** as superseded",
@@ -193,16 +182,21 @@ class CompanionBotsContractTests(unittest.TestCase):
             "findings": [{"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 12, "title": "Fix nil check"}],
             "findings_total": 1, "findings_truncated": False,
         }
-        run = {
+        raw_run = {
             "id": 500, "path": audit_publication.WORKFLOW, "name": audit_publication.WORKFLOW_NAME,
             "event": "repository_dispatch", "run_attempt": 1, "repository": repo_meta, "head_repository": repo_meta,
             "head_branch": "main", "head_sha": "b" * 40, "status": "completed", "conclusion": "success",
-            "publication_jobs": [{"run_id": 500, "status": "completed", "conclusion": "success", "name": audit_publication.receipt_name(value, 777)}],
         }
-        body = audit_publication.render(value, run, 777)
+        job_pages = [
+            {"jobs": [{"run_id": 500, "status": "completed", "conclusion": "success", "name": "publish"}]},
+            {"jobs": [{"run_id": 500, "status": "completed", "conclusion": "success", "name": audit_publication.receipt_name(value, 777)}]},
+        ]
+        body = audit_publication.render(value, raw_run, 777)
+        self.assertFalse(audit_publication.attested(body=body, comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=raw_run, repository=repo_meta))
+        run = {**raw_run, "publication_jobs": [job for page in job_pages for job in page["jobs"]]}
         self.assertTrue(audit_publication.attested(body=body, comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=run, repository=repo_meta))
         self.assertFalse(audit_publication.attested(body=body.replace("Fix nil check", "Tampered"), comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=run, repository=repo_meta))
-        bad_run = {**run, "publication_jobs": [{**run["publication_jobs"][0], "name": f"Local audit pr=42 comment=777 digest={'0' * 64}"}]}
+        bad_run = {**raw_run, "publication_jobs": [{**job_pages[1]["jobs"][0], "name": f"Local audit pr=42 comment=777 digest={'0' * 64}"}]}
         self.assertFalse(audit_publication.attested(body=body, comment_id=777, repo="owner/repo", issue_number=42, head_sha=head_sha, run=bad_run, repository=repo_meta))
 
     def test_builder_vendors_preserve_external_claude_and_codex_auditors(self) -> None:
