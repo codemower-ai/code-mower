@@ -94,6 +94,15 @@ def _host_audit_runner_venv_path(env: Mapping[str, str] | None) -> Path | None:
         return None
 
 
+def _warn_rejected_venv(source: str, raw_path: object, reason: str) -> None:
+    print(
+        f"warning: ignoring {source} ({raw_path}): {reason}. "
+        "Choose a trusted host-side venv outside the audited checkout.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def resolve_reviewer_venv_path(
     explicit_venv: Path | None = None,
     *,
@@ -106,7 +115,15 @@ def resolve_reviewer_venv_path(
     """Resolve a trusted host-side Python venv outside ``untrusted_roots``."""
     roots = tuple(untrusted_roots)
     if explicit_venv is not None:
-        return None if _venv_within_untrusted(explicit_venv, roots) else explicit_venv
+        try:
+            candidate = explicit_venv.expanduser()
+        except (OSError, RuntimeError) as exc:
+            _warn_rejected_venv("explicit --venv-path", explicit_venv, f"could not expand path ({exc})")
+            return None
+        if _venv_within_untrusted(candidate, roots):
+            _warn_rejected_venv("explicit --venv-path", explicit_venv, "path is inside an untrusted audited checkout")
+            return None
+        return candidate
     if disable_venv:
         return None
     if env is not None:
@@ -116,8 +133,15 @@ def resolve_reviewer_venv_path(
             raw_value = env.get(var_name, "").strip()
             if not raw_value:
                 return None
-            candidate = Path(raw_value).expanduser()
-            return None if _venv_within_untrusted(candidate, roots) else candidate
+            try:
+                candidate = Path(raw_value).expanduser()
+            except (OSError, RuntimeError) as exc:
+                _warn_rejected_venv(var_name, raw_value, f"could not expand path ({exc})")
+                return None
+            if _venv_within_untrusted(candidate, roots):
+                _warn_rejected_venv(var_name, raw_value, "path is inside an untrusted audited checkout")
+                return None
+            return candidate
     if include_active_venv:
         for resolver in (active_python_venv_path, lambda: _host_audit_runner_venv_path(env)):
             try:
@@ -137,10 +161,20 @@ def prepend_venv_to_env(
     warn_missing: bool = False,
 ) -> dict[str, str]:
     """Prepend ``<venv>/bin`` to ``env['PATH']`` and export ``VIRTUAL_ENV`` when valid."""
-    if venv_path is None or str(venv_path) in ("", ".") or _venv_within_untrusted(venv_path, untrusted_roots):
+    if venv_path is None or str(venv_path) in ("", "."):
         return env
     try:
-        abs_venv = venv_path.resolve()
+        expanded = venv_path.expanduser()
+    except (OSError, RuntimeError) as exc:
+        if warn_missing:
+            _warn_rejected_venv("reviewer venv", venv_path, f"could not expand path ({exc})")
+        return env
+    if _venv_within_untrusted(expanded, untrusted_roots):
+        if warn_missing:
+            _warn_rejected_venv("reviewer venv", venv_path, "path is inside an untrusted audited checkout")
+        return env
+    try:
+        abs_venv = expanded.resolve()
     except (OSError, RuntimeError):
         return env
     bin_dir = abs_venv / "bin"

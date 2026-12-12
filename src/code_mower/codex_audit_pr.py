@@ -1464,14 +1464,14 @@ def _codex_review_developer_instructions(config: AuditConfig) -> str:
     if config.ignore_user_config:
         return guidance
     codex_home = os.environ.get("CODEX_HOME", "").strip()
-    cfg_path = (Path(codex_home).expanduser() if codex_home else Path.home() / ".codex") / "config.toml"
     try:
+        cfg_path = (Path(codex_home).expanduser() if codex_home else Path.home() / ".codex") / "config.toml"
         if cfg_path.is_file():
             import tomllib
             existing = tomllib.loads(cfg_path.read_text(encoding="utf-8")).get("developer_instructions")
             if isinstance(existing, str) and existing.strip():
                 return f"{existing.rstrip()}\n\n{guidance}"
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         pass
     return guidance
 
@@ -2847,13 +2847,12 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--venv-path",
         default=os.environ.get("CODEX_AUDIT_VENV_PATH"),
         help=(
-            "Python venv whose bin/ is prepended to PATH (and exported "
-            "as VIRTUAL_ENV) when running `codex review`. Default: "
-            "auto-discover `<local_repo>/.venv/`. Pass empty string to "
-            "disable. Without this, audits inherit the system PATH "
-            "which typically resolves to a stale system Python instead "
-            "of the canonical .venv (see corpus_manifest.json for the "
-            "pinned environment)."
+            "Trusted host-side Python venv outside the audited checkout whose "
+            "bin/ is prepended to PATH (and exported as VIRTUAL_ENV) when "
+            "running `codex review`. Default: auto-discover the active host "
+            "Python venv or ~/.local/share/code-mower/audit-runner-venv "
+            "(checkout-local .venv paths are rejected). Pass empty string to "
+            "disable."
         ),
     )
     ap.add_argument(
@@ -3134,8 +3133,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     # --venv-path semantics:
-    #   not set         (None)         -> auto-discover <local_repo>/.venv/
-    #   non-empty str                  -> use that path (resolved to absolute)
+    #   not set         (None)         -> auto-discover trusted host Python venv
+    #   non-empty str                  -> use that host path outside audited checkout
     #   empty str       ("")           -> explicit disable (disable_venv=True)
     #
     # Round-4 P2 on PR #264:
@@ -3143,8 +3142,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     #   not a `Path("")` sentinel. `str(Path(""))` returns `"."` and
     #   could accidentally inject `./bin` if cwd had one.
     # - Non-empty paths are resolved to absolute BEFORE storing on the
-    #   config, so a relative `--venv-path .venv` still finds its
-    #   bin/python when the subprocess runs with `cwd=worktree_path`.
+    #   config, so a relative host path still resolves when the subprocess
+    #   runs with `cwd=worktree_path`.
     explicit_venv: Optional[Path]
     disable_venv = False
     if args.venv_path is None:
@@ -3153,7 +3152,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         explicit_venv = None
         disable_venv = True
     else:
-        explicit_venv = Path(args.venv_path).resolve()
+        try:
+            explicit_venv = Path(args.venv_path).expanduser().resolve()
+        except (OSError, RuntimeError) as exc:
+            print(
+                f"warning: ignoring explicit --venv-path ({args.venv_path}): "
+                f"could not expand/resolve path ({exc}). "
+                "Choose a trusted host-side venv outside the audited checkout.",
+                file=sys.stderr,
+                flush=True,
+            )
+            explicit_venv = None
+            disable_venv = True
     config = AuditConfig(
         github_token=token,
         repo_paths=repo_paths,

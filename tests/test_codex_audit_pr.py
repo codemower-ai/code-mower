@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -1589,6 +1589,29 @@ class CodexAuditPrTests(unittest.TestCase):
                 mock.patch.object(pr_process, "_host_audit_runner_venv_path", side_effect=PermissionError("denied")),
             ):
                 self.assertIsNone(cap._discover_venv(repo_dir))
+            # Explicit checkout .venv is rejected with a clear stderr warning, and ~nonexistent_user never raises.
+            stderr_buf = StringIO()
+            with redirect_stderr(stderr_buf):
+                rejected_explicit = pr_process.resolve_reviewer_venv_path(repo_dir / ".venv", untrusted_roots=(repo_dir,))
+            self.assertIsNone(rejected_explicit)
+            self.assertIn("outside the audited checkout", stderr_buf.getvalue())
+            stderr_tilde = StringIO()
+            with (
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "CODEX_AUDIT_VENV_PATH": "~nonexistent_user/venv"}, clear=True),
+                redirect_stderr(stderr_tilde),
+            ):
+                self.assertIsNone(pr_process.resolve_reviewer_venv_path(None, untrusted_roots=(repo_dir,), env=os.environ))
+                self.assertIsNone(pr_process.resolve_reviewer_venv_path(Path("~nonexistent_user/venv"), untrusted_roots=(repo_dir,)))
+                unchanged = pr_process.prepend_venv_to_env({"PATH": "/usr/bin:/bin"}, Path("~nonexistent_user/venv"), warn_missing=True)
+                self.assertEqual(unchanged["PATH"], "/usr/bin:/bin")
+            self.assertIn("could not expand path", stderr_tilde.getvalue())
+            help_buf = StringIO()
+            with redirect_stdout(help_buf):
+                with self.assertRaises(SystemExit):
+                    cap._parse_args(["--help"])
+            help_text = " ".join(help_buf.getvalue().split())
+            self.assertNotIn("<local_repo>/.venv/", help_text)
+            self.assertIn("outside the audited checkout", help_text)
 
 
 if __name__ == "__main__":
