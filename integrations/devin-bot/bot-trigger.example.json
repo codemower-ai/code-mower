@@ -36,7 +36,7 @@
         },
         "require_triggering_lane_verdict": "BLOCKED",
         "on_superseding_pass_verdict": "skip_without_editing",
-        "on_unknown_missing_or_unattested": "stop_and_escalate_to_maintainer",
+        "on_unknown_missing_unattested_or_superseded_by_direct_verdict": "stop_and_escalate_to_maintainer",
         "require_complete_non_empty_findings": true,
         "require_findings_truncated_false": true,
         "allow_comment_fallback": false,

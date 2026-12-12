@@ -66,7 +66,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                         "audit_run_marker": "CODE_MOWER_AUDIT_RUN", "body_binding_fields": ["run_id", "comment_id", "body_sha256"],
                     },
                     "require_triggering_lane_verdict": "BLOCKED", "on_superseding_pass_verdict": "skip_without_editing",
-                    "on_unknown_missing_or_unattested": "stop_and_escalate_to_maintainer",
+                    "on_unknown_missing_unattested_or_superseded_by_direct_verdict": "stop_and_escalate_to_maintainer",
                     "require_complete_non_empty_findings": True, "require_findings_truncated_false": True,
                     "allow_comment_fallback": False, "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer",
                 },
@@ -123,7 +123,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             if vendor == "grok":
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
                 self.assertNotIn("separate builder identity", readme.lower())
-                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases"):
+                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases", "docs/upgrade-existing-repo.md", "actionlint"):
                     self.assertIn(dedup_tok.lower(), readme.lower(), f"grok README missing duplicate-dispatch note {dedup_tok!r}")
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
@@ -156,6 +156,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "never import from an editable checkout inside the pr workspace",
                 "exclusively by calling `code_mower.audit_publication.attested()` directly",
                 "receipt_name(metadata, comment_id)", "canonical `code_mower_audit_publication` metadata sha-256",
+                "no newer trusted direct-comment verdict (`blocked` or `pass`)",
                 'verify its verdict is `"blocked"`', "**skip editing** as superseded",
                 'if `"unknown"`, missing, or `attested()` fails, **stop and escalate to the maintainer**',
                 "verified by `attested()`", "no fallback to older or unattested comments",
