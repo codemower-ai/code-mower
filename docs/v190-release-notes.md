@@ -25,38 +25,50 @@ hosted-service boundaries.
   `--check` / `--json` support).
 - **Multi-agent onboarding (`code-mower agent setup` / `agent status`) and `preflight` builder auto-detect (#1220, #1222).**
   Adds `code-mower agent setup` and `code-mower agent status`
-  (`agent_setup.py`) to inspect and wire local AI coding agents (Codex, Claude
-  Code, Antigravity, Cursor, and custom hosts) against repository rules and
-  provenance conventions, and enables `code-mower preflight` to auto-detect the
-  active builder identity when `--builder` is omitted.
+  (`agent_setup.py`) to save a canonical default AI builder vendor in user
+  config (`agent.json`) and report the detected builder, detection source
+  (explicit config or environment heuristics for Claude Code, Codex, Cursor,
+  Devin, and Antigravity), `.code-mower/AGENT_RULES.md` presence, and
+  `CODE_MOWER_BUILDER:<vendor>` commit trailer, and enables `code-mower
+  preflight` to auto-detect the active builder identity when `--builder` is
+  omitted.
 - **Self-hosted runner fleet management (`code-mower runners`) (#1223, #1240).**
   Adds `code-mower runners status`, `code-mower runners upgrade`, and
   `code-mower runners add` (`runners.py`) supporting local and validated SSH
-  `--host` fleets: discovers macOS LaunchAgents, Linux systemd units, and
-  `--runners-dir` configurations, probes per-runner `CODE_MOWER_PYTHON` virtual
-  environments, flags missing required service environment variables and macOS
-  `SessionCreate=true`, mints short-lived registration tokens strictly via
-  `ACTIONS_RUNNER_INPUT_TOKEN` without printing or logging secrets, and
-  verifies online status and labels via the GitHub API.
+  `--host` fleets: `status` discovers macOS LaunchAgents, Linux systemd units,
+  and `--runners-dir` configurations, probes per-runner `CODE_MOWER_PYTHON`
+  virtual environments, and flags missing required service environment
+  variables and macOS `SessionCreate=true`; `upgrade` updates a shared runner
+  venv with `--target` and `--dry-run`; and `add` registers an unpacked runner
+  via `./config.sh --unattended` with a short-lived registration token minted
+  via `gh api` and passed strictly via `ACTIONS_RUNNER_INPUT_TOKEN` (never argv
+  or logs), writes mode-`0600` `.env` settings, strips `SessionCreate=true`
+  from matching existing macOS LaunchAgent plists, and returns ordered
+  `manual_follow_up` commands to install/start the runner service and verify
+  health, online status, and expected labels via the GitHub API before enabling
+  workflow dispatch.
 - **Opted-in sanitized findings on private repos, temp-worktree path normalization, and `code-mower audit-findings` (#1225, #1226, #1227).**
   Allows private repositories to opt in to sanitized PR-level finding summaries
   without leaking raw source snippets or local checkout paths, normalizes
   temporary worktree paths in published audit findings, and adds
-  `code-mower audit-findings` (`audit_findings.py`) to inspect exact blocking
-  findings for a pull request directly from the CLI.
+  `code-mower audit-findings` (`audit_findings.py`) to inspect exact sanitized
+  verdicts and blocking findings for a PR head SHA directly from the CLI.
 - **`clear_stale` author exclusion, blank-line trailer resilience, and single-pass exhaustive `preflight` (#1228, #1229, #1231, #1233).**
-  Enforces author exclusion in `clear_stale` so builder-authored commits cannot
-  bypass stale-review cleanup, preserves `CODE_MOWER_BUILDER:<vendor>`
-  detection when agents such as Devin insert a blank line before
-  `Co-Authored-By:` trailers, and upgrades `code-mower preflight` to surface
-  all blocking findings in a single exhaustive pass.
+  Evaluates builder lineage and author exclusion in `clear_stale` (failing
+  closed on policy or commit-inspection errors so excluded lanes do not retain
+  terminal labels or dispatch), extends `extract_commit_builder_trailers()` in
+  `builder_lineage.py` to walk backward across immediately preceding standard
+  git trailer paragraphs separated by blank lines (such as trailing
+  `Co-Authored-By:` blocks), and updates `code-mower preflight` prompts to
+  report all distinct blocking and actionable findings in a single pass ranked
+  `P0`–`P3`.
 - **GitHub-App-aware `doctor --adoption`, `--fix-branch-protection`, and bot-author guardrails (#1224, #1230, #1234).**
   Hard-fails when branch protection locks required Commit statuses to
   `app_id=15368` (GitHub Actions) instead of allowing the GitHub App check
-  source, adds `doctor --adoption --fix-branch-protection` to remediate the
-  deadlock safely, flags human owner logins mistakenly added to
-  `*_BOT_AUTHORS`, and suppresses unrequired `DISPATCH_TOKEN` nags when the
-  GitHub App handles dispatch.
+  source, adds `doctor --adoption --fix-branch-protection` (with `--dry-run`
+  preview) to remediate the deadlock safely, flags human owner logins
+  mistakenly added to `*_BOT_AUTHORS`, and suppresses unrequired
+  `DISPATCH_TOKEN` nags when the GitHub App handles dispatch.
 
 ## Upgrade
 

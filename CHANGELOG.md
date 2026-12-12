@@ -20,13 +20,15 @@ the [release notes](docs/v190-release-notes.md) and the
   upgrade with no-downgrade defaults, and automatically upgrade a detected
   local `audit-runner-venv` unless `--skip-runner-venv` is passed (#1220,
   #1221, #1223, #1240).
-- Add `code-mower agent setup` / `agent status` (`agent_setup.py`) and
+- Add `code-mower agent setup` / `agent status` (`agent_setup.py`) to save and
+  report default AI builder identity and commit-trailer provenance, plus
   auto-detected builder identity in `code-mower preflight` (#1220, #1222).
 - Add `code-mower runners status / upgrade / add` (`runners.py`) for local and
   validated SSH multi-repo self-hosted audit runner management with
   `CODE_MOWER_PYTHON` venv containment, LaunchAgent/systemd health checks,
-  secret-free `ACTIONS_RUNNER_INPUT_TOKEN` registration, and GitHub API online
-  label verification (#1223, #1240).
+  secret-free `ACTIONS_RUNNER_INPUT_TOKEN` registration, and ordered
+  `manual_follow_up` commands for service startup and GitHub API online/label
+  verification (#1223, #1240).
 - Allow opted-in sanitized PR-level findings on private repositories with
   temp-worktree path normalization and add `code-mower audit-findings`
   (`audit_findings.py`) to inspect exact blocking PR findings (#1225, #1226,

@@ -241,15 +241,29 @@ units, `runners status` still scans `/etc/systemd/system` even under a fresh
   trap 'rm -rf "$TMP_RUNNER_DIR"' EXIT
   TMP_RUNNER_HOME="$TMP_RUNNER_DIR/home"
   TMP_RUNNER_VENV="$TMP_RUNNER_DIR/audit-runner-venv"
-  mkdir -p "$TMP_RUNNER_HOME"
+  mkdir -p "$TMP_RUNNER_HOME" "$TMP_RUNNER_DIR/v180"
   python3.12 -m venv "$TMP_RUNNER_VENV"
+  env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" \
+    PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=https://pypi.org/simple/ \
+    "$TMP_RUNNER_VENV/bin/python" -P -m pip download --only-binary :all: --no-deps \
+    --dest "$TMP_RUNNER_DIR/v180" code-mower==1.8.0
+  V180_WHEEL="$TMP_RUNNER_DIR/v180/code_mower-1.8.0-py3-none-any.whl"
+  python3.12 -c \
+    'import hashlib, pathlib, sys; expected = "c9d5bd40f844d1dd38bac93da3ce5b8712b645c000d6cee781377f62f5609ddf"; actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); assert actual == expected, (actual, expected)' \
+    "$V180_WHEEL"
+  env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" PATH="/usr/bin:/bin" \
+    PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=https://pypi.org/simple/ \
+    "$TMP_RUNNER_VENV/bin/python" -P -m pip install "$V180_WHEEL"
+  test "$("$TMP_RUNNER_VENV/bin/python" -P -m code_mower.cli --version)" = "code-mower 1.8.0"
   env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
     PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
     PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
     PIP_INDEX_URL=https://pypi.org/simple/ \
     "$REINSTALL_BIN" runners upgrade --venv-path "$TMP_RUNNER_VENV" --target 1.9.0 --json \
     | "$TMP_RUNNER_VENV/bin/python" -P -c \
-      'import json, os, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["status"] == "updated" and data["after_version"] == "1.9.0" and os.path.realpath(data["venv_path"]) == os.path.realpath(sys.argv[1]), data' \
+      'import json, os, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["status"] == "updated" and data["before_version"] == "1.8.0" and data["after_version"] == "1.9.0" and os.path.realpath(data["venv_path"]) == os.path.realpath(sys.argv[1]), data' \
       "$TMP_RUNNER_VENV"
   env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
     PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
