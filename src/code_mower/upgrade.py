@@ -1935,7 +1935,6 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         if _existing_file(rel) is not None
     ]
     def _has_cm_wf_markers(rel: str) -> bool:
-        markers = ("CODE_MOWER_BUILDER_LANES_JSON", "tools/lanes/run_mac_lane.sh", "owner_surface.lane_runner", "lane_configs/", "code_mower.lane_runner", "dispatch_lanes")
         try:
             txt = _read_utf8(_validate_managed_path(repo_root, rel), rel)
         except UpgradeError:
@@ -1944,12 +1943,11 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         if (yaml_mod := _load_yaml_module()) is not None:
             try:
                 wf = _safe_load_yaml(yaml_mod, txt)
-            except (yaml_mod.YAMLError, RecursionError):
+            except (yaml_mod.YAMLError, ValueError, RecursionError):
                 wf = None
-        if isinstance(wf, Mapping):
-            parts = [*(map(str, wf["env"]) if isinstance(wf.get("env"), Mapping) else ()), *(p for j in (wf["jobs"].values() if isinstance(wf.get("jobs"), Mapping) else ()) if isinstance(j, Mapping) for p in (str(j.get("uses") or ""), *(map(str, j["env"]) if isinstance(j.get("env"), Mapping) else ()), *(q for st in (j["steps"] if isinstance(j.get("steps"), list) else ()) if isinstance(st, Mapping) for q in (str(st.get("uses") or ""), *(map(str, st["env"]) if isinstance(st.get("env"), Mapping) else ()), *(_split_pin_comment(ln)[0] for ln in (st["run"].splitlines() if isinstance(st.get("run"), str) else ()))))))]
-            return any(m in p for p in parts for m in markers)
-        return any(m in _split_yaml_comment(ln)[0] for ln in txt.splitlines() for m in markers)
+        chunks = [*(map(str, wf["env"]) if isinstance(wf.get("env"), Mapping) else ()), *(p for j in (wf["jobs"].values() if isinstance(wf.get("jobs"), Mapping) else ()) if isinstance(j, Mapping) for p in (str(j.get("uses") or ""), *(map(str, j["env"]) if isinstance(j.get("env"), Mapping) else ()), *(q for st in (j["steps"] if isinstance(j.get("steps"), list) else ()) if isinstance(st, Mapping) for q in (str(st.get("uses") or ""), *(map(str, st["env"]) if isinstance(st.get("env"), Mapping) else ()), *(_split_pin_comment(ln)[0] for ln in (st["run"].splitlines() if isinstance(st.get("run"), str) else ()))))))] if isinstance(wf, Mapping) else [_split_yaml_comment(ln)[0] for ln in txt.splitlines()]
+        joined = "\n".join(chunks)
+        return any(m in joined for m in ("CODE_MOWER_BUILDER_LANES_JSON", "tools/lanes/run_mac_lane.sh", "owner_surface.lane_runner", "code_mower.lane_runner")) or ("lane_configs/" in joined and any(cm in joined for cm in ("code_mower", "code-mower", "CODE_MOWER_")))
     def _read_dispatch_lanes(rel: str) -> tuple[bool, Any]:
         try:
             return _extract_workflow_env_json(_read_utf8(_validate_managed_path(repo_root, rel), rel), "CODE_MOWER_BUILDER_LANES_JSON")

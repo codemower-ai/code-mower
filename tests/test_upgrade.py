@@ -3779,7 +3779,8 @@ class UpgradeTests(unittest.TestCase):
                 (lambda: mac_sh.write_text("#!/bin/sh\necho ok\n", encoding="utf-8"), ["claude", "codex"]),
                 (lambda: (mac_sh.unlink(), disp_wf.write_text("# comment CODE_MOWER_BUILDER_LANES_JSON\nname: C\non: workflow_dispatch\n", encoding="utf-8"), disp_yaml.write_text("name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: '[]'\n", encoding="utf-8")), []),
                 (lambda: (disp_yaml.unlink(), disp_wf.write_text('name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: \'[{"lane": "cursor"}]\'\n', encoding="utf-8")), ["cursor"]),
-                (lambda: (rules_path.unlink(missing_ok=True), [p.write_text("# tools/lanes/run_mac_lane.sh lane_configs/ dispatch_lanes\nname: C\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # tools/lanes/run_mac_lane.sh\n          pip install code-mower==1.7.0\n", encoding="utf-8") for p in (disp_wf, mac_wf)]), []),
+                (lambda: (rules_path.unlink(missing_ok=True), disp_wf.write_text("# tools/lanes/run_mac_lane.sh lane_configs/\nname: C\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pip install code-mower==1.7.0\n", encoding="utf-8"), mac_wf.write_text("# tools/lanes/run_mac_lane.sh\nname: C\non: workflow_dispatch\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # tools/lanes/run_mac_lane.sh\n          cat lane_configs/prod.yml\n", encoding="utf-8")), []),
+                (lambda: mac_wf.write_text("name: BadScalar\non: workflow_dispatch\nenv:\n  BAD: 0x_\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cat lane_configs/prod.yml\n", encoding="utf-8"), []),
             ):
                 prep()
                 r_b, c_b = upgrade.run_upgrade(repo=repo, config=str(cwd_dir / "cwd-only.yml"), pin="v1.8.0", pin_only=True, check=True, no_actionlint=True)
