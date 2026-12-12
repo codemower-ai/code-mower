@@ -445,13 +445,14 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
     import base64
     from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS, is_dispatchable_gate_workflow
     try:
-        payload = gh_json_runner(["workflow", "list", "--repo", repo, "--json", "path,name,state"])
+        payload = gh_json_runner(["workflow", "list", "--repo", repo, "--all", "--json", "path,name,state"])
     except LaneStatusUnavailable:
         return None
     items = payload.get("workflows") if isinstance(payload, Mapping) else payload
-    active = {_text(w.get("path")) for w in items if isinstance(w, Mapping) and str(w.get("state") or "active").lower() == "active"} if isinstance(items, list) else set()
+    by_path = {_text(w.get("path")): str(w.get("state") or "active").lower() for w in items if isinstance(w, Mapping)} if isinstance(items, list) else {}
+    found_disabled = False
     for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
-        if rel not in active:
+        if rel not in by_path:
             continue
         try:
             blob = gh_json_runner(["api", f"repos/{repo}/contents/{rel}"])
@@ -460,14 +461,16 @@ def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) 
         except (LaneStatusUnavailable, ValueError, UnicodeDecodeError):
             continue
         if text and is_dispatchable_gate_workflow(text, allow_standard=allow_std):
-            return Path(rel).name
-    return None
+            if by_path[rel] == "active":
+                return Path(rel).name
+            found_disabled = True
+    return "" if found_disabled else None
 
 
 def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str | Path | None = None, workflow_name: str | None = None) -> str:
-    if not repo or not number or not head_sha:
+    if not repo or not number or not head_sha or workflow_name == "":
         return ""
-    if not workflow_name:
+    if workflow_name is None:
         from .agent_rules import installed_gate_workflow_filename
         workflow_name = installed_gate_workflow_filename(_matching_checkout(repo_root, repo))
     return f"gh workflow run {workflow_name} --repo {repo} -f pr_number={number} -f head_sha={head_sha}"
@@ -676,7 +679,8 @@ def _remote(
     gate_wf: str | None = None
     if raw_prs:
         from .agent_rules import installed_gate_workflow_filename
-        gate_wf = _remote_gate_workflow_filename(repo, gh_json_runner) or installed_gate_workflow_filename(_matching_checkout(checkout, repo))
+        remote_wf = _remote_gate_workflow_filename(repo, gh_json_runner)
+        gate_wf = remote_wf if remote_wf is not None else installed_gate_workflow_filename(_matching_checkout(checkout, repo))
     prs = [
         _summarize_pr(repo, pr, now, stale_minutes, repo_root=checkout, gate_workflow=gate_wf)
         for pr in raw_prs
