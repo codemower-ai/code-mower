@@ -518,6 +518,16 @@
       "target": "docs/v2-strategy-synthesis.md"
     },
     {
+      "kind": "template",
+      "source": "integrations/devin-bot/playbook.md",
+      "target": "integrations/devin-bot/playbook.md"
+    },
+    {
+      "kind": "template",
+      "source": "integrations/grok-bot/instructions.md",
+      "target": "integrations/grok-bot/instructions.md"
+    },
+    {
       "kind": "package",
       "source": "generated",
       "target": "pyproject.toml"
@@ -1056,6 +1066,11 @@
       "kind": "reviewer",
       "source": "src/code_mower/codex_audit_verdict.schema.json",
       "target": "src/code_mower/codex_audit_verdict.schema.json"
+    },
+    {
+      "kind": "core",
+      "source": "src/code_mower/companion.py",
+      "target": "src/code_mower/companion.py"
     },
     {
       "kind": "core",

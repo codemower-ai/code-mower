@@ -50,6 +50,7 @@ from . import claude_audit_pr
 from . import claude_cli_bounce
 from . import clear_stale
 from . import cloud as code_mower_cloud
+from . import companion as code_mower_companion
 from . import coderabbit_cli_audit_pr
 from . import devin_cli_audit_pr
 from . import codex_audit_env_preflight
@@ -466,6 +467,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "clear-stale": "Clear stale terminal audit labels after a PR head changes.",
     "checks": "Detect and run a repository's native lint/test/build surface.",
     "cloud": "Export or upload sanitized benchmark metadata.",
+    "companion": "Scaffold or drift-check companion bot instructions (Devin Bot, Grok Bot).",
     "config": "Validate or inspect a Code Mower config.",
     "context": "Record local external planning context manifests.",
     "context-graph": "Build, refresh, inspect, or remove a local repository graph.",
@@ -643,6 +645,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "clear-stale": clear_stale.main,
     "checks": code_mower_checks.main,
     "cloud": code_mower_cloud.main,
+    "companion": code_mower_companion.main,
     "config": _config_main,
     "context": code_mower_work_orders.context_main,
     "context-graph": context_graph_command.main,

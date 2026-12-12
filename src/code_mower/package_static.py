@@ -58,6 +58,8 @@ STATIC_PACKAGE_FILES = (
                 "include src/code_mower/*.json",
                 "recursive-include templates *.j2 *.json *.md *.yml *.yaml",
                 "recursive-include docs *.md",
+                "include integrations/devin-bot/playbook.md",
+                "include integrations/grok-bot/instructions.md",
                 "include docker/gate.Dockerfile",
                 "include docker/runtime.Dockerfile",
                 "include docker/compose.yaml",

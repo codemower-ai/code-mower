@@ -525,6 +525,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "clear-stale",
                 "checks",
                 "cloud",
+                "companion",
                 "config",
                 "context",
                 "context-graph",
