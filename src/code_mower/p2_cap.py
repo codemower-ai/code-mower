@@ -9,12 +9,11 @@ import re
 from typing import Iterable, Sequence
 
 from .audit_publication import FINDING_ID_RE, REDACTED_PATH, REDACTED_VALUE, contains_unsafe_finding_text, sanitize_finding_file, sanitize_finding_title
-from .config import DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_ROUND_LIMIT
+from .config import DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_ROUND_LIMIT, SAFE_IDENTIFIER_RE
 
 P2_CAP_GRADUATION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_GRADUATED:"
 P2_FOLLOWUP_LABEL = "code-mower:p2-followup"
 _FULL_SHA_RE = re.compile(r"^[A-Fa-f0-9]{40}$")
-_SAFE_LANE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _STABLE_FINDING_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,19}:[0-9a-f]{6,24}$")
 _SAFE_ISSUE_REF_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*$")
 _SAFE_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -35,10 +34,9 @@ def _check_sha(head_sha: object, *, name: str = "head_sha") -> str:
 
 
 def _check_lane(lane: object, name: str = "lane") -> str:
-    text = lane.strip() if isinstance(lane, str) else ""
-    if not _SAFE_LANE_RE.fullmatch(text):
-        raise ValueError(f"{name} must match [A-Za-z0-9][A-Za-z0-9_-]{{0,63}}")
-    return text
+    if not isinstance(lane, str) or not SAFE_IDENTIFIER_RE.fullmatch(lane):
+        raise ValueError(f"{name} must match [A-Za-z0-9][A-Za-z0-9_-]*")
+    return lane
 
 
 def _parse_timestamp(value: str) -> tuple[int, float]:
@@ -109,6 +107,7 @@ class P2CapEvaluation:
     require_owner: bool
     remaining_finding_ids: tuple[str, ...]
     resolved_progress_count: int
+    head_sha: str = ""
 
     @property
     def owner_decision_required(self) -> bool:
@@ -170,7 +169,7 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
     head_first_seen: dict[str, tuple[tuple[int, float], int]] = {}
     lane_stats: dict[tuple[str, str], list[int]] = {}
     for index, record in enumerate(records):
-        sha, lane = record.head_sha.strip().lower(), record.lane.strip()
+        sha, lane = record.head_sha.strip().lower(), record.lane
         if required_lanes_norm is not None and lane not in required_lanes_norm:
             continue
         order_key = (_parse_timestamp(record.timestamp), index)
@@ -194,6 +193,25 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
         summaries.append(_HeadSummary(sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()), sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()), _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids), tuple((lane, _file_counts(lane_stable[lane], lane_files[lane])) for lane in sorted(lane_stable)), changed, renames, complete, all(e[0][0] == 1 for e in lm.values()), ambiguous, head_first_seen[sha]))
     summaries.sort(key=lambda item: item.sort_key)
     return summaries
+
+
+def _apply_renames(
+    prev_fc: dict[str, int] | None, history_states: dict[str, list[dict[str, int]]],
+    lane: str, renames: Sequence[tuple[str, str]],
+) -> None:
+    if not renames:
+        return
+    targets = [prev_fc] if prev_fc is not None else []
+    targets.extend(history_states.get(lane, ()))
+    for counts in targets:
+        for old_p, new_p in renames:
+            if old_p in counts:
+                counts[new_p] = counts.get(new_p, 0) + counts.pop(old_p)
+
+
+def _min_hist_sum(hist: Sequence[dict[str, int]], touched: frozenset[str]) -> int:
+    first = {p: (i, hist[i][p]) for p in touched if (i := next((j for j, st in enumerate(hist) if st.get(p, 0) > 0), None)) is not None}
+    return min(sum(st.get(p, 0) if idx >= fi else fv for p, (fi, fv) in first.items()) for idx, st in enumerate(hist))
 
 
 def evaluate_p2_cap(
@@ -227,41 +245,42 @@ def evaluate_p2_cap(
 
     counted_rounds, resolved_progress_count = 0, 0
     prev_counts: dict[str, dict[str, int]] | None = None
-    min_counts: dict[tuple[str, str], int] = {}
+    history_states: dict[str, list[dict[str, int]]] = {}
+    pending_renames: list[tuple[str, str]] = []
     for summary in considered:
         if not summary.has_valid_timestamp or summary.has_ambiguous_lane_order:
             continue
-        if required_lanes_norm is not None and not required_lanes_norm.issubset(summary.lanes):
-            continue
         effective_ci = summary.ci_passed and current_ci_passed if summary.head_sha == target_sha and current_ci_passed is not None else summary.ci_passed
-        if not effective_ci or summary.p0 > 0 or summary.p1 > 0 or summary.p2 <= 0 or not summary.has_complete_finding_ids:
+        if (
+            (required_lanes_norm is not None and not required_lanes_norm.issubset(summary.lanes))
+            or not effective_ci or summary.p0 > 0 or summary.p1 > 0 or summary.p2 <= 0 or not summary.has_complete_finding_ids
+        ):
+            if prev_counts is not None and summary.renamed_files:
+                pending_renames.extend(summary.renamed_files)
             continue
         curr_by_lane = {lane: dict(pairs) for lane, pairs in summary.lane_file_counts}
         if prev_counts is None:
+            pending_renames.clear()
             counted_rounds, prev_counts = 1, {lane: dict(fc) for lane, fc in curr_by_lane.items()}
-            min_counts.update({(lane, path): cnt for lane, fc in curr_by_lane.items() for path, cnt in fc.items()})
+            history_states = {lane: [dict(fc)] for lane, fc in curr_by_lane.items()}
             continue
+        effective_renames = (*pending_renames, *summary.renamed_files)
+        pending_renames.clear()
+        touched = summary.changed_files | {p for pair in effective_renames for p in pair}
+        for lane in set(prev_counts) - set(curr_by_lane):
+            _apply_renames(prev_counts[lane], history_states, lane, effective_renames)
         round_reduction = 0
-        touched = summary.changed_files
-        renamed_olds = {op for op, _ in summary.renamed_files}
         for lane, curr_fc in curr_by_lane.items():
             prev_fc = dict(prev_counts[lane]) if lane in prev_counts else None
-            for old_p, new_p in summary.renamed_files:
-                if prev_fc is not None and old_p in prev_fc:
-                    prev_fc[new_p] = prev_fc.get(new_p, 0) + prev_fc.pop(old_p)
-                if (old_min := min_counts.pop((lane, old_p), None)) is not None:
-                    min_counts[(lane, new_p)] = min(min_counts.get((lane, new_p), old_min), old_min)
-            if prev_fc is not None and touched:
+            _apply_renames(prev_fc, history_states, lane, effective_renames)
+            hist = history_states.setdefault(lane, [])
+            if prev_fc is not None and touched and hist:
                 prev_sum = sum(prev_fc.get(p, 0) for p in touched)
                 curr_sum = sum(curr_fc.get(p, 0) for p in touched)
-                best_sum = sum(min_counts.get((lane, p), prev_fc.get(p, 0)) for p in touched)
-                if curr_sum < prev_sum and curr_sum < best_sum:
-                    round_reduction += min(prev_sum, best_sum) - curr_sum
-                for p in touched:
-                    if p not in renamed_olds and ((lane, p) in min_counts or p in prev_fc or p in curr_fc):
-                        min_counts[(lane, p)] = min(min_counts.get((lane, p), curr_fc.get(p, 0)), curr_fc.get(p, 0))
-            for path, cnt in curr_fc.items():
-                min_counts.setdefault((lane, path), cnt)
+                min_hist = _min_hist_sum(hist, touched)
+                if curr_sum < prev_sum and curr_sum < min_hist:
+                    round_reduction += min(prev_sum, min_hist) - curr_sum
+            hist.append(dict(curr_fc))
             prev_counts[lane] = dict(curr_fc)
         if round_reduction > 0:
             counted_rounds += 1
@@ -270,7 +289,7 @@ def evaluate_p2_cap(
     remaining_ids = current_summary.finding_ids if current_summary is not None else ()
 
     def _result(eligible: bool, reason: str) -> P2CapEvaluation:
-        return P2CapEvaluation(eligible, reason, counted_rounds, p2_round_limit, require_owner, remaining_ids, resolved_progress_count)
+        return P2CapEvaluation(eligible, reason, counted_rounds, p2_round_limit, require_owner, remaining_ids, resolved_progress_count, target_sha)
 
     if p2_round_limit is None:
         return _result(False, "p2_round_limit_disabled")

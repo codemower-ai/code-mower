@@ -163,6 +163,56 @@ class P2CapEvaluatorTests(unittest.TestCase):
         self.assertTrue(all(x not in md for x in ("SECRET_BAD_ID", "/opt/private", fake_tok, "\x1b")))
         self.assertIn(f"- `{_fid('codex', 6)}`", p2_cap.format_p2_followup_markdown(repo_slug="owner/repo", pr_number=1252, head_sha=sha, evaluation=ev))
 
+    def test_round6_rename_across_ci_fail_zero_credit_min_and_lane_regex(self) -> None:
+        c1, c2, c3 = _fid("codex", 1), _fid("codex", 2), _fid("codex", 3)
+        # 1. Rename across a skipped CI-failing head: no credit on CI-fail or no-op after rename; genuine fix earns 1.
+        h1, h2, h3 = "1111111" + "f" * 33, "2222222" + "f" * 33, "3333333" + "f" * 33
+        rename_noop = [
+            _rec(h1, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 1, False, (c2,), "2026-04-01T10:02:00Z", files=((c2, "src/b.py"),), changed=("src/a.py", "src/b.py"), renamed=(("src/a.py", "src/b.py"),)),
+            _rec(h3, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:03:00Z", files=((c2, "src/b.py"),), changed=("tests/t.py",)),
+        ]
+        ev_noop = p2_cap.evaluate_p2_cap(rename_noop, current_head_sha=h3, p2_round_limit=2)
+        self.assertEqual((ev_noop.counted_rounds, ev_noop.resolved_progress_count, ev_noop.eligible), (1, 0, False))
+        rename_fixed = [
+            _rec(h1, "codex", 0, 0, 2, True, (c1, c2), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c2, "src/a.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 1, False, (c2,), "2026-04-01T10:02:00Z", files=((c2, "src/b.py"),), changed=("src/a.py", "src/b.py"), renamed=(("src/a.py", "src/b.py"),)),
+            _rec(h3, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:03:00Z", files=((c2, "src/b.py"),), changed=("tests/t.py",)),
+        ]
+        ev_fixed = p2_cap.evaluate_p2_cap(rename_fixed, current_head_sha=h3, p2_round_limit=2)
+        self.assertEqual((ev_fixed.counted_rounds, ev_fixed.resolved_progress_count, ev_fixed.eligible), (2, 1, True))
+
+        # 2. Zero-credit (a=1, b=1) -> (a=0, b=2) must NOT lower min_counts to unreachable (a=0, b=1).
+        shift_then_fix = [
+            _rec(h1, "codex", 0, 0, 2, True, (c1, c2), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c2, "src/b.py")), changed=("src/a.py", "src/b.py")),
+            _rec(h2, "codex", 0, 0, 2, True, (c2, c3), "2026-04-01T10:02:00Z", files=((c2, "src/b.py"), (c3, "src/b.py")), changed=("src/a.py", "src/b.py")),
+            _rec(h3, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:03:00Z", files=((c1, "src/a.py"),), changed=("src/a.py", "src/b.py")),
+        ]
+        ev_shift = p2_cap.evaluate_p2_cap(shift_then_fix, current_head_sha=h3, p2_round_limit=2)
+        self.assertEqual((ev_shift.counted_rounds, ev_shift.resolved_progress_count, ev_shift.eligible, ev_shift.head_sha), (2, 1, True, h3))
+        # Revisiting a=0 after (a=1,b=1)->(a=0,b=2) earns 0 credit even with unrelated c=1 churn; unseen file 1->2->1 earns 0 credit.
+        h4 = "4444444" + "f" * 33
+        revisit = [
+            shift_then_fix[0], shift_then_fix[1],
+            _rec(h3, "codex", 0, 0, 5, True, (c1, c2, c3, _fid("codex", 4), _fid("codex", 5)), "2026-04-01T10:03:00Z", files=((c1, "src/a.py"), (_fid("codex", 4), "src/a.py"), (c2, "src/b.py"), (c3, "src/b.py"), (_fid("codex", 5), "src/c.py")), changed=("src/a.py",)),
+            _rec(h4, "codex", 0, 0, 3, True, (c2, c3, _fid("codex", 5)), "2026-04-01T10:04:00Z", files=((c2, "src/b.py"), (c3, "src/b.py"), (_fid("codex", 5), "src/c.py")), changed=("src/a.py",)),
+        ]
+        seed_new = [
+            _rec(h1, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 2, True, (c1, c2), "2026-04-01T10:02:00Z", files=((c1, "src/a.py"), (c2, "src/new.py")), changed=("src/new.py",)),
+            _rec(h3, "codex", 0, 0, 3, True, (c1, c2, c3), "2026-04-01T10:03:00Z", files=((c1, "src/a.py"), (c2, "src/new.py"), (c3, "src/new.py")), changed=("src/new.py",)),
+            _rec(h4, "codex", 0, 0, 2, True, (c1, c2), "2026-04-01T10:04:00Z", files=((c1, "src/a.py"), (c2, "src/new.py")), changed=("src/new.py",)),
+        ]
+        self.assertEqual((p2_cap.evaluate_p2_cap(revisit, current_head_sha=h4, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(seed_new, current_head_sha=h4, p2_round_limit=2).counted_rounds), (1, 1))
+
+        # 3. Lane ID regex aligned with config.SAFE_IDENTIFIER_RE: accepts >64-char IDs, rejects whitespace/control/markdown chars without echoing.
+        long_lane = "lane_" + "a" * 70
+        self.assertEqual(p2_cap.AuditRoundRecord(h1, long_lane, 0, 0, 0, True).lane, long_lane)
+        for bad_lane in (" codex", "codex ", "codex\nSECRET", "codex|SECRET", "codex`SECRET", ""):
+            with self.assertRaises(ValueError) as ctx:
+                p2_cap.AuditRoundRecord(h1, bad_lane, 0, 0, 0, True)
+            self.assertNotIn("SECRET", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
