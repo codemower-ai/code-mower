@@ -243,14 +243,37 @@ gh workflow run release.yml --repo "$REPO" --ref v1.9.0 \
   -f publish_testpypi=false -f publish_pypi=true
 ```
 
-Keep release-event publish variables (`CODE_MOWER_TESTPYPI_PUBLISH` and
-`CODE_MOWER_PYPI_PUBLISH`) explicitly `false`. Before creating the GitHub
-Release, confirm the remote `refs/tags/v1.9.0` commit matches `$RELEASE_SHA`
-and verify via paginated `gh api` plus
-`scripts/release_candidate.py resolve-run` that a unique attempt-1 candidate
-run exists for `$RELEASE_SHA` and matches `$CANDIDATE_RUN_ID`:
+Wait for the production publication run (`PUBLISH_RUN_ID`) to complete with
+`conclusion == "success"` (confirming `release-identity`, `build-distributions`,
+`verify-distributions`, and `publish-pypi` succeeded while `publish-testpypi`
+was skipped), verify that canonical PyPI JSON lists both retained artifacts
+with exact SHA-256 digests matching `$CANDIDATE_DIR/candidate.json`, confirm
+release-event publish variables (`CODE_MOWER_TESTPYPI_PUBLISH` and
+`CODE_MOWER_PYPI_PUBLISH`) are explicitly `false`, confirm the remote
+`refs/tags/v1.9.0` commit matches `$RELEASE_SHA`, re-verify `$CANDIDATE_DIR`
+(`candidate.json` + `rehearsal.json`), and re-verify via paginated `gh api`
+plus `scripts/release_candidate.py resolve-run` that a unique attempt-1
+candidate run exists for `$RELEASE_SHA` and matches `$CANDIDATE_RUN_ID` before
+creating the GitHub Release:
 
 ```bash
+PUBLISH_RUN_ID=REPLACE_WITH_PYPI_PUBLISH_RUN_ID
+gh run watch "$PUBLISH_RUN_ID" --repo "$REPO" --exit-status
+gh run view "$PUBLISH_RUN_ID" --repo "$REPO" \
+  --json headSha,headBranch,event,status,conclusion,jobs \
+  | env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
+    'import json, sys; run = json.load(sys.stdin); jobs = {j["name"]: j["conclusion"] for j in run["jobs"]}; assert run["headSha"] == sys.argv[1] and run["headBranch"] == "v1.9.0" and run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success" and jobs.get("release-identity") == "success" and jobs.get("build-distributions") == "success" and jobs.get("verify-distributions") == "success" and jobs.get("publish-pypi") == "success" and jobs.get("publish-testpypi") == "skipped", (run, jobs)' \
+    "$RELEASE_SHA"
+env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
+  'import json, pathlib, sys, urllib.request; manifest = json.loads((pathlib.Path(sys.argv[1]) / "candidate.json").read_text(encoding="utf-8")); pypi = json.loads(urllib.request.urlopen("https://pypi.org/pypi/code-mower/1.9.0/json", timeout=30).read()); by_name = {u["filename"]: u["digests"]["sha256"] for u in pypi["urls"] if not u.get("yanked")}; assert by_name == manifest["artifacts"], (by_name, manifest["artifacts"])' \
+  "$CANDIDATE_DIR"
+test "$(gh variable get CODE_MOWER_TESTPYPI_PUBLISH --repo "$REPO")" = "false"
+test "$(gh variable get CODE_MOWER_PYPI_PUBLISH --repo "$REPO")" = "false"
+python scripts/release_candidate.py verify --dist "$CANDIDATE_DIR" \
+  --source-sha "$RELEASE_SHA" --require-candidate
+python -c \
+  'import json, pathlib, sys; from scripts.release_candidate import verify_rehearsal; dist = pathlib.Path(sys.argv[1]); verify_rehearsal(dist, json.loads((dist / "candidate.json").read_text(encoding="utf-8")))' \
+  "$CANDIDATE_DIR"
 TAG_COMMIT_SHA="$(gh api "repos/$REPO/commits/refs/tags/v1.9.0" --jq .sha)"
 test "$TAG_COMMIT_SHA" = "$RELEASE_SHA"
 CANDIDATE_RUNS_JSON="$(gh api --paginate --slurp \
@@ -260,11 +283,23 @@ test "$(printf '%s\n' "$CANDIDATE_RUNS_JSON" \
     --source-sha "$RELEASE_SHA" --repo "$REPO" --id-only)" = "$CANDIDATE_RUN_ID"
 ```
 
-Create the GitHub Release with the retained wheel and sdist plus immutable
-release notes. Require the release-event run to derive and verify the same
-candidate via `scripts/release_candidate.py resolve-run` and skip both
-publication jobs. Compare downloaded GitHub and canonical PyPI assets
-byte-for-byte.
+Create the GitHub Release with the verified retained wheel and sdist plus
+immutable release notes, then wait for the triggered `event == "release"` run
+(`RELEASE_EVENT_RUN_ID`) and confirm it derives and verifies the same candidate
+via `scripts/release_candidate.py resolve-run` while skipping both publication
+jobs:
+
+```bash
+RELEASE_EVENT_RUN_ID=REPLACE_WITH_RELEASE_EVENT_RUN_ID
+gh run watch "$RELEASE_EVENT_RUN_ID" --repo "$REPO" --exit-status
+gh run view "$RELEASE_EVENT_RUN_ID" --repo "$REPO" \
+  --json headSha,headBranch,event,status,conclusion,jobs \
+  | env -i PATH="/usr/bin:/bin" "$PY312" -I -c \
+    'import json, sys; run = json.load(sys.stdin); jobs = {j["name"]: j["conclusion"] for j in run["jobs"]}; assert run["headSha"] == sys.argv[1] and run["headBranch"] == "v1.9.0" and run["event"] == "release" and run["status"] == "completed" and run["conclusion"] == "success" and jobs.get("release-identity") == "success" and jobs.get("build-distributions") == "success" and jobs.get("verify-distributions") == "success" and jobs.get("publish-testpypi") == "skipped" and jobs.get("publish-pypi") == "skipped", (run, jobs)' \
+    "$RELEASE_SHA"
+```
+
+Compare downloaded GitHub and canonical PyPI assets byte-for-byte.
 
 ## 7. Independent canonical reinstall and closeout
 
