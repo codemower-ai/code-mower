@@ -762,13 +762,13 @@ def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: 
     }, prepared
 
 
-def _load_repo_policy_profile(repo_root: Path) -> policy_profiles.PolicyProfile | None:
-    """Load `audit.policy_profile` from `<repo_root>/code-mower.yml` when present."""
+def _load_repo_audit_policy(repo_root: Path) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
+    """Load optional `audit.policy_profile` and `audit.blocker_severities` from `<repo_root>/code-mower.yml`."""
     config_path = repo_root / "code-mower.yml"
     if config_path.is_symlink():
         raise PreflightError("INVALID_CONFIG", "repository code-mower.yml must be a regular file")
     if not config_path.exists():
-        return None
+        return None, None
     if not config_path.is_file():
         raise PreflightError("INVALID_CONFIG", "repository code-mower.yml must be a regular file")
     try:
@@ -779,13 +779,16 @@ def _load_repo_policy_profile(repo_root: Path) -> policy_profiles.PolicyProfile 
         raise
     except (code_mower_config.ConfigError, OSError) as exc:
         raise PreflightError("INVALID_CONFIG", "unable to parse repository code-mower.yml") from exc
+    raw_audit = cfg.get("audit")
     try:
-        return policy_profiles.policy_profile_from_config(cfg)
+        repo_profile = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
     except ValueError as exc:
-        raise PreflightError(
-            "INVALID_POLICY_PROFILE",
-            f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}",
-        ) from exc
+        raise PreflightError("INVALID_POLICY_PROFILE", f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}") from exc
+    try:
+        repo_blockers = code_mower_config.configured_blocker_severities(cfg)
+    except ValueError as exc:
+        raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in code-mower.yml: {exc}") from exc
+    return repo_profile, repo_blockers
 
 
 def _build_policy_compliance(
@@ -837,13 +840,25 @@ def run_preflight(
         raise PreflightError("INVALID_BUDGET", "budget thresholds must be a PrBudgetThresholds instance")
 
     root = _resolve_git_toplevel(Path(repo_root).expanduser().resolve())
+    repo_profile, repo_blockers = _load_repo_audit_policy(root)
     resolved_profile = (
         explicit_profile
         if explicit_profile is not None
-        else (_load_repo_policy_profile(root) or policy_profiles.resolve_policy_profile(None))
+        else (repo_profile or policy_profiles.resolve_policy_profile(None))
     )
-    fail_on_upper = fail_on_explicit if fail_on_explicit is not None else resolved_profile.default_fail_on
     diff = collect_local_diff(root, base_ref)
+    if fail_on_explicit is not None:
+        fail_on_upper = fail_on_explicit
+    elif repo_blockers is not None:
+        if explicit_profile is None and repo_profile is None:
+            names_proc = _run_git(root, ("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", f"{diff.base_sha}...{diff.head_sha}"), max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES)
+            changed = tuple(p for p in names_proc.stdout.split("\x00") if p) if names_proc.returncode == 0 else None
+            _, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(None, None, repo_blockers, changed)
+        else:
+            _, eff_blockers = code_mower_config.resolve_effective_blocker_severities(repo_blockers, resolved_profile)
+        fail_on_upper = "P2" if "P2" in eff_blockers else "P1"
+    else:
+        fail_on_upper = resolved_profile.default_fail_on
     builder_providers, builder_families, builder_source = resolve_builder_identities(
         repo_root=root, builder=builder, env=env, head_sha=diff.head_sha
     )

@@ -175,19 +175,14 @@ def resolve_effective_blocker_severities(blocker_severities: Iterable[str] | Non
 def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) -> tuple[frozenset[str] | None, str | None]:
     try:
         listing = run_git(local_repo, ["ls-tree", "--name-only", trusted_ref, "--", "code-mower.yml"])
-    except Exception as exc:
-        print(f"  blocker policy: failed to inspect {trusted_ref}:code-mower.yml (failing closed to P0/P1/P2): {exc}", file=sys.stderr, flush=True)
-        return frozenset(DEFAULT_BLOCKER_SEVERITIES), None
-    if not str(listing or "").strip():
-        return None, None
-    try:
+        if not str(listing or "").strip():
+            return None, None
         cfg = load_config_text(run_git(local_repo, ["show", f"{trusted_ref}:code-mower.yml"]))
-        blockers = configured_blocker_severities(cfg)
-        raw_audit = cfg.get("audit")
+        blockers, raw_audit = configured_blocker_severities(cfg), cfg.get("audit")
         profile_obj = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
         if profile_obj is not None:
-            prof_blockers = frozenset(profile_obj.blocking_severities)
-            blockers = (blockers | prof_blockers) if blockers is not None else prof_blockers
+            prof_b = frozenset(profile_obj.blocking_severities)
+            blockers = (blockers | prof_b) if blockers is not None else prof_b
         return blockers, (profile_obj.name if profile_obj is not None else None)
     except Exception as exc:
         print(f"  blocker policy: failed to read {trusted_ref}:code-mower.yml (failing closed to P0/P1/P2): {exc}", file=sys.stderr, flush=True)
@@ -198,31 +193,19 @@ def load_trusted_blocker_severities(local_repo: Path, trusted_ref: str, run_git:
     return load_trusted_audit_policy(local_repo, trusted_ref, run_git)[0]
 
 
-def resolve_live_blocker_policy(
-    policy_profile: str | None, path_profile_rules: Mapping[str, str] | None,
-    blocker_severities: frozenset[str] | None, changed_paths: Any,
-) -> tuple[Any, frozenset[str], frozenset[str] | None]:
+def resolve_live_blocker_policy(policy_profile: str | None, path_profile_rules: Mapping[str, str] | None, blocker_severities: frozenset[str] | None, changed_paths: Any) -> tuple[Any, frozenset[str], frozenset[str] | None]:
     policy_res = policy_profiles.resolve_live_audit_profile(policy_profile, path_profile_rules, changed_paths)
     _, effective = resolve_effective_blocker_severities(blocker_severities, policy_res.profile if policy_res is not None else None)
     if policy_res is None and blocker_severities is not None and "P2" not in blocker_severities:
-        crit_res = policy_profiles.resolve_live_audit_profile("solo", None, changed_paths)
-        if crit_res is not None and crit_res.profile.name == "regulated":
-            effective = effective | frozenset(crit_res.profile.blocking_severities)
+        crit = policy_profiles.resolve_live_audit_profile("solo", None, changed_paths)
+        if crit is not None and crit.profile.name == "regulated":
+            effective = effective | frozenset(crit.profile.blocking_severities)
     return policy_res, effective, (effective if blocker_severities is not None else None)
 
 
-def merge_trusted_audit_policy(
-    current_blockers: frozenset[str] | None, current_profile: str | None,
-    trusted_blockers: frozenset[str] | None, trusted_profile: str | None,
-) -> tuple[frozenset[str] | None, str | None]:
-    if current_profile is not None and trusted_profile is not None:
-        merged_profile: str | None = max((current_profile, trusted_profile), key=lambda n: policy_profiles.POLICY_PROFILE_STRICTNESS[n])
-    else:
-        merged_profile = current_profile or trusted_profile
-    if current_blockers is not None and trusted_blockers is not None:
-        merged_blockers: frozenset[str] | None = current_blockers | trusted_blockers
-    else:
-        merged_blockers = current_blockers if current_blockers is not None else trusted_blockers
+def merge_trusted_audit_policy(current_blockers: frozenset[str] | None, current_profile: str | None, trusted_blockers: frozenset[str] | None, trusted_profile: str | None) -> tuple[frozenset[str] | None, str | None]:
+    merged_profile = max((current_profile, trusted_profile), key=lambda n: policy_profiles.POLICY_PROFILE_STRICTNESS[n]) if (current_profile and trusted_profile) else (current_profile or trusted_profile)
+    merged_blockers = (current_blockers | trusted_blockers) if (current_blockers is not None and trusted_blockers is not None) else (current_blockers if current_blockers is not None else trusted_blockers)
     return merged_blockers, merged_profile
 
 

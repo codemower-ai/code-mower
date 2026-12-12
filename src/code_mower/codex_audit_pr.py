@@ -1551,7 +1551,11 @@ def run_codex_review(
         review_path = tmp_dir / "review.txt"
         prompt = ""
         context_omission_notice = ""
-        if trusted_context.strip() or config.private_evidence or delta_context_text.strip():
+        _, effective_blockers = code_mower_config.resolve_effective_blocker_severities(
+            config.blocker_severities,
+            code_mower_policy_profiles.coerce_optional_policy_profile(config.policy_profile),
+        )
+        if trusted_context.strip() or config.private_evidence or delta_context_text.strip() or "P2" not in effective_blockers:
             wrapper_context = _build_codex_wrapper_review_context(
                 worktree_path,
                 config,
@@ -1574,10 +1578,6 @@ def run_codex_review(
                     skip_git_repo_check=True,
                 )
                 cwd = tmp_dir
-                _, effective_blockers = code_mower_config.resolve_effective_blocker_severities(
-                    config.blocker_severities,
-                    code_mower_policy_profiles.coerce_optional_policy_profile(config.policy_profile),
-                )
                 prompt = _codex_wrapper_review_prompt(
                     base_ref=config.base_ref,
                     trusted_context=trusted_context,

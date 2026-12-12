@@ -824,6 +824,22 @@ class PreflightTests(unittest.TestCase):
             providers, _, source = preflight.resolve_builder_identities(repo_root=devin_repo, env={})
             self.assertEqual((providers, source), (("devin",), "trailer"))
 
+    def test_preflight_honors_audit_blocker_severities_critical_paths_and_fail_on_override(self) -> None:
+        p2_runner = lambda _req: {"verdict": "blocked", "findings": [{"severity": "P2", "title": "Advisory P2", "file": "app.py", "line": 2, "detail": "x"}]}  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "code-mower.yml").write_text("audit:\n  blocker_severities: [P0, P1]\n", encoding="utf-8")
+            rep_pass = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})
+            self.assertEqual((rep_pass["fail_on"], rep_pass["verdict"]), ("P1", "pass"))
+            rep_override = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", fail_on="p2", runner=p2_runner, env={})
+            self.assertEqual((rep_override["fail_on"], rep_override["verdict"]), ("P2", "blocked"))
+            (repo / "auth").mkdir()
+            (repo / "auth" / "jwt.py").write_text("TTL = 60\n", encoding="utf-8")
+            _git(repo, "add", "auth/jwt.py")
+            _git(repo, "commit", "-m", "touch auth")
+            rep_crit = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", runner=p2_runner, env={})
+            self.assertEqual((rep_crit["fail_on"], rep_crit["verdict"]), ("P2", "blocked"))
+
 
 if __name__ == "__main__":
     unittest.main()
