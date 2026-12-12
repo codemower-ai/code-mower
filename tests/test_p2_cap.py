@@ -190,15 +190,20 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ]
         ev_shift = p2_cap.evaluate_p2_cap(shift_then_fix, current_head_sha=h3, p2_round_limit=2)
         self.assertEqual((ev_shift.counted_rounds, ev_shift.resolved_progress_count, ev_shift.eligible, ev_shift.head_sha), (2, 1, True, h3))
-        # Unseen file first appearing at 1 on a zero-credit round cannot farm 1 -> 2 -> 1 credit.
+        # Revisiting seen state (a=0, b=2) after regressing (a=2, b=2) earns 0 credit; unseen file 1->2->1 earns 0 credit.
         h4 = "4444444" + "f" * 33
+        revisit = [
+            shift_then_fix[0], shift_then_fix[1],
+            _rec(h3, "codex", 0, 0, 4, True, (c1, c2, c3, _fid("codex", 4)), "2026-04-01T10:03:00Z", files=((c1, "src/a.py"), (_fid("codex", 4), "src/a.py"), (c2, "src/b.py"), (c3, "src/b.py")), changed=("src/a.py",)),
+            _rec(h4, "codex", 0, 0, 2, True, (c2, c3), "2026-04-01T10:04:00Z", files=((c2, "src/b.py"), (c3, "src/b.py")), changed=("src/a.py",)),
+        ]
         seed_new = [
             _rec(h1, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)),
             _rec(h2, "codex", 0, 0, 2, True, (c1, c2), "2026-04-01T10:02:00Z", files=((c1, "src/a.py"), (c2, "src/new.py")), changed=("src/new.py",)),
             _rec(h3, "codex", 0, 0, 3, True, (c1, c2, c3), "2026-04-01T10:03:00Z", files=((c1, "src/a.py"), (c2, "src/new.py"), (c3, "src/new.py")), changed=("src/new.py",)),
             _rec(h4, "codex", 0, 0, 2, True, (c1, c2), "2026-04-01T10:04:00Z", files=((c1, "src/a.py"), (c2, "src/new.py")), changed=("src/new.py",)),
         ]
-        self.assertEqual(p2_cap.evaluate_p2_cap(seed_new, current_head_sha=h4, p2_round_limit=2).counted_rounds, 1)
+        self.assertEqual((p2_cap.evaluate_p2_cap(revisit, current_head_sha=h4, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(seed_new, current_head_sha=h4, p2_round_limit=2).counted_rounds), (1, 1))
 
         # 3. Lane ID regex aligned with config.SAFE_IDENTIFIER_RE: accepts >64-char IDs, rejects whitespace/control/markdown chars without echoing.
         long_lane = "lane_" + "a" * 70
