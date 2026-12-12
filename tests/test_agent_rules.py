@@ -378,6 +378,7 @@ class AgentRulesTests(unittest.TestCase):
                 f"  elif mode == 'owner': print(json.dumps([[{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:00:00Z'}},{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}}]]))\n"
                 f"  elif mode == 'stale': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:00:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}},{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:01:00Z'}}]]))\n"
                 f"  elif mode == 'nonowner': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'rando'}},'label':{{'name':'gate:override'}}}}]]))\n"
+                f"  elif mode == 'commit_no_ts': print(json.dumps([[{{'event':'committed','sha':{sha!r},'committer':{{'date':'2026-01-01T00:00:00Z'}}}}]]))\n"
                 f"  else: print('[]')\n"
                 f"elif '/comments' in ep:\n"
                 f"  if os.environ.get('MOCK_COMMENTS_FAIL') == '1': sys.exit(1)\n"
@@ -428,7 +429,7 @@ class AgentRulesTests(unittest.TestCase):
                 self.assertEqual(ov.returncode, 0, ov.stderr)
                 self.assertIn(expect, posted.read_text(encoding="utf-8"), msg=mode)
             # 5b) GraphQL timelineItems preferred over truncated REST timeline (and GraphQL errors fall back to REST)
-            for gql_mode, rest_mode, expect in (("owner", "", "state=success"), ("stale_commit", "owner", "state=failure"), ("stale_restored", "owner", "state=failure"), ("no_head", "owner", "state=success"), ("no_head_rando", "owner", "state=failure"), ("no_head", "", "state=failure"), ("errors", "owner", "state=success")):
+            for gql_mode, rest_mode, expect in (("owner", "", "state=success"), ("stale_commit", "owner", "state=failure"), ("stale_restored", "owner", "state=failure"), ("no_head", "owner", "state=success"), ("no_head", "commit_no_ts", "state=failure"), ("no_head_rando", "owner", "state=failure"), ("no_head", "", "state=failure"), ("errors", "owner", "state=success")):
                 ov = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "gate:override", "MOCK_GQL_OVERRIDE": gql_mode, "MOCK_OVERRIDE": rest_mode}, text=True, capture_output=True, check=False)
                 self.assertEqual(ov.returncode, 0, ov.stderr)
                 self.assertIn(expect, posted.read_text(encoding="utf-8"), msg=f"{gql_mode}/{rest_mode}")

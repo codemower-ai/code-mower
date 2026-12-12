@@ -39,7 +39,8 @@ def _is_parsed_gate_publisher(text: str) -> bool:
             run_text = step.get("run") if isinstance(step, Mapping) else None
             if not isinstance(run_text, str):
                 continue
-            for cmd in re.split(r"(?:\r?\n|&&|\|\||;)", re.sub(r"\\\r?\n", " ", run_text)):
+            active_lines = "\n".join(ln for ln in run_text.splitlines() if not ln.lstrip().startswith("#"))
+            for cmd in re.split(r"(?:\r?\n|&&|\|\||;)", re.sub(r"\\\r?\n", " ", active_lines)):
                 if "/statuses/" in cmd and ("code-mower/gate" in cmd or "CODE_MOWER_GATE_CONTEXT" in cmd):
                     explicit_post = any(v in cmd for v in write_verbs)
                     gh_post = "gh api" in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--method GET", "--method=GET")) and any(f in cmd for f in (" -f ", " -f\"", " -f'", " -F ", " -F\"", " -F'", "--field", "--raw-field", "--input"))

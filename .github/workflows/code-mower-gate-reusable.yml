@@ -342,7 +342,7 @@ jobs:
                           rp, rest_sha, later_mv = gh_json(f"repos/{repo}/issues/{pr_num}/timeline?per_page=100", paginate=True), [], False
                           for e in (lib.flatten_paginated_items(rp) if isinstance(rp, list) else []):
                               if not isinstance(e, dict): continue
-                              en, dt, af = str(e.get("event") or ""), _ts(str(e.get("created_at") or ((e.get("committer") or {}).get("date")) or "")), e.get("after_commit")
+                              en, dt, af = str(e.get("event") or ""), _ts(str(e.get("created_at") or "")), e.get("after_commit")
                               af_sha = str(af.get("sha") or af.get("id") or "") if isinstance(af, dict) else str(af or "")
                               is_sha = (en == "committed" and str(e.get("sha") or "") == head_sha) or (en == "head_ref_force_pushed" and (af_sha == head_sha or str(e.get("commit_id") or "") == head_sha)) or (en == "head_ref_restored" and str(e.get("commit_id") or "") == head_sha)
                               if is_sha or en == "head_ref_restored":
