@@ -291,31 +291,18 @@ jobs:
 
           def _fetch_graphql_timeline_events():
               if "/" not in repo: return None
+              from datetime import datetime
               owner, name = repo.split("/", 1)
               need_override = bool(gate_override_label and gate_override_label in labels)
               item_types = "[LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]" if need_override else "[HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]"
-              q = (
-                  "query($owner: String!, $name: String!, $number: Int!, $before: String) { "
-                  "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
-                  "timelineItems(last: 100, before: $before, itemTypes: " + item_types + ") { "
-                  "pageInfo { hasPreviousPage startCursor } nodes { __typename "
-                  "... on LabeledEvent { createdAt actor { __typename login } label { name } } "
-                  "... on UnlabeledEvent { createdAt actor { __typename login } label { name } } "
-                  "... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } "
-                  "... on HeadRefRestoredEvent { createdAt } "
-                  "... on PullRequestCommit { commit { oid } } } } } } }"
-              )
-              pages, cursor = [], ""
-              found_override, found_head_move, found_rewrite = not need_override, not need_override, False
+              q = "query($owner: String!, $name: String!, $number: Int!, $before: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { timelineItems(last: 100, before: $before, itemTypes: " + item_types + ") { pageInfo { hasPreviousPage startCursor } nodes { __typename ... on LabeledEvent { createdAt actor { __typename login } label { name } } ... on UnlabeledEvent { createdAt actor { __typename login } label { name } } ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } ... on HeadRefRestoredEvent { createdAt } ... on PullRequestCommit { commit { oid } } } } } } }"
+              pages, cursor, found_override, found_head_move, found_rewrite = [], "", not need_override, not need_override, False
               for _ in range(20):
-                  cmd = ["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr_num}", "-f", f"query={q}"]
-                  if cursor: cmd.extend(["-f", f"before={cursor}"])
-                  res = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                  res = subprocess.run(["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr_num}", "-f", f"query={q}"] + (["-f", f"before={cursor}"] if cursor else []), check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
                   if res.returncode != 0: return None
                   try: pl = json.loads(res.stdout or "{}")
                   except json.JSONDecodeError: return None
-                  if not isinstance(pl, dict) or pl.get("errors"): return None
-                  ti = ((((pl.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("timelineItems"))
+                  ti = ((((pl.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("timelineItems")) if isinstance(pl, dict) and not pl.get("errors") else None
                   if not isinstance(ti, dict) or not isinstance(ti.get("nodes"), list) or not isinstance(ti.get("pageInfo"), dict): return None
                   page_evs = []
                   for n in ti["nodes"]:
@@ -323,33 +310,46 @@ jobs:
                       tn, cr = n.get("__typename"), str(n.get("createdAt") or "")
                       if tn in ("LabeledEvent", "UnlabeledEvent"):
                           act = n.get("actor") if isinstance(n.get("actor"), dict) else {}
-                          login = str(act.get("login") or "")
-                          if login and act.get("__typename") == "Bot" and not login.endswith("[bot]"): login += "[bot]"
-                          lbl = str(((n.get("label") if isinstance(n.get("label"), dict) else {}).get("name")) or "")
-                          ev_name = "labeled" if tn == "LabeledEvent" else "unlabeled"
-                          if ev_name == "labeled" and need_override and lbl == gate_override_label: found_override = True
+                          login = str(act.get("login") or "") + ("[bot]" if act.get("__typename") == "Bot" and str(act.get("login") or "") and not str(act.get("login") or "").endswith("[bot]") else "")
+                          lbl, ev_name = str(((n.get("label") if isinstance(n.get("label"), dict) else {}).get("name")) or ""), ("labeled" if tn == "LabeledEvent" else "unlabeled")
+                          found_override = found_override or (ev_name == "labeled" and need_override and lbl == gate_override_label)
                           page_evs.append({"event": ev_name, "created_at": cr, "label": {"name": lbl}, "actor": {"login": login}})
                       elif tn == "HeadRefForcePushedEvent":
                           oid = str(((n.get("afterCommit") if isinstance(n.get("afterCommit"), dict) else {}).get("oid")) or "")
-                          found_rewrite = True
-                          if head_sha and oid == head_sha: found_head_move = True
+                          found_rewrite, found_head_move = True, found_head_move or bool(head_sha and oid == head_sha)
                           page_evs.append({"event": "head_ref_force_pushed", "created_at": cr, "after_commit": {"sha": oid}, "commit_id": oid})
                       elif tn == "HeadRefRestoredEvent":
-                          found_rewrite = True
-                          page_evs.append({"event": "head_ref_restored", "created_at": cr, "commit_id": ""})
+                          found_rewrite = True; page_evs.append({"event": "head_ref_restored", "created_at": cr, "commit_id": ""})
                       elif tn == "PullRequestCommit":
                           oid = str(((n.get("commit") if isinstance(n.get("commit"), dict) else {}).get("oid")) or "")
-                          if head_sha and oid == head_sha: found_head_move = True
+                          found_head_move = found_head_move or bool(head_sha and oid == head_sha)
                           page_evs.append({"event": "committed", "sha": oid})
                   pages.append(page_evs)
                   if not ti["pageInfo"].get("hasPreviousPage") or (found_override and found_head_move and found_rewrite): break
                   cursor = str(ti["pageInfo"].get("startCursor") or "")
                   if not cursor: return None
               gql_events = [ev for page in reversed(pages) for ev in page]
-              if need_override and not (found_override and found_head_move):
+              if need_override and not found_override: return None
+              if need_override and not found_head_move:
+                  def _ts(s):
+                      try: dt = datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None; return dt if dt is not None and dt.tzinfo is not None else None
+                      except ValueError: return None
                   last_ov = max((i for i, e in enumerate(gql_events) if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == gate_override_label), default=-1)
                   last_mv = max((i for i, e in enumerate(gql_events) if e.get("event") == "head_ref_restored" or (e.get("event") == "committed" and e.get("sha") == head_sha) or (e.get("event") == "head_ref_force_pushed" and e.get("commit_id") == head_sha)), default=-1)
-                  if not (last_ov >= 0 and last_mv > last_ov): return None
+                  ov_dt = _ts(str(gql_events[last_ov].get("created_at") or "")) if last_ov >= 0 else None
+                  if last_ov >= 0 and last_mv < last_ov and ov_dt is not None:
+                      try:
+                          rp, rest_sha, later_mv = gh_json(f"repos/{repo}/issues/{pr_num}/timeline?per_page=100", paginate=True), [], False
+                          for e in (lib.flatten_paginated_items(rp) if isinstance(rp, list) else []):
+                              if not isinstance(e, dict): continue
+                              en, dt, af = str(e.get("event") or ""), _ts(str(e.get("created_at") or ((e.get("committer") or {}).get("date")) or "")), e.get("after_commit")
+                              af_sha = str(af.get("sha") or af.get("id") or "") if isinstance(af, dict) else str(af or "")
+                              is_sha = (en == "committed" and str(e.get("sha") or "") == head_sha) or (en == "head_ref_force_pushed" and (af_sha == head_sha or str(e.get("commit_id") or "") == head_sha)) or (en == "head_ref_restored" and str(e.get("commit_id") or "") == head_sha)
+                              if is_sha or en == "head_ref_restored":
+                                  if dt is None or dt >= ov_dt: later_mv = True
+                                  elif is_sha: rest_sha.append(e)
+                          if rest_sha and not later_mv: gql_events = [rest_sha[-1]] + gql_events
+                      except Exception: pass
               return gql_events
 
           try:

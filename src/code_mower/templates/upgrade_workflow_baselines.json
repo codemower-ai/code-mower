@@ -79,7 +79,7 @@
     "code-mower-gate.yml.j2": [
       {
         "version": "v1.10.0",
-        "base_sha256": "b0c593e2e2aa55743e3ca5be4ecbd75392da45e44a3eee35f51e3801b423c91a",
+        "base_sha256": "ebd271f8972554c08261e59adccd50e3882bc1df64ad04b758c73f92ce49d4b8",
         "target_sha256": "bda909033e7d46f5f973395586f887a5c0eaa9e60d30d9b659bf9fcd38e769c9",
         "hunks": [
           [
@@ -91,17 +91,17 @@
           ],
           [
             255,
-            324,
+            327,
             []
           ],
           [
-            701,
-            702,
+            704,
+            705,
             []
           ],
           [
-            707,
-            709,
+            710,
+            712,
             [
               "          def event_key(index, event):\n",
               "              created = str(event.get(\"created_at\") or \"\")\n",
@@ -109,22 +109,22 @@
             ]
           ],
           [
-            710,
-            711,
+            713,
+            714,
             [
               "          def is_current_head_move(event):\n"
             ]
           ],
           [
-            725,
-            729,
+            728,
+            732,
             [
               "                  if is_current_head_move(event):\n"
             ]
           ],
           [
-            738,
             741,
+            744,
             [
               "              and (\n",
               "                  head_move_event_key is None\n",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -36,18 +37,20 @@ def _is_parsed_gate_publisher(text: str) -> bool:
             continue
         for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
             run_text = step.get("run") if isinstance(step, Mapping) else None
-            if isinstance(run_text, str) and "/statuses/" in run_text and ("code-mower/gate" in run_text or "CODE_MOWER_GATE_CONTEXT" in run_text):
-                explicit_post = any(v in run_text for v in write_verbs)
-                gh_post = "gh api" in run_text and not any(g in run_text for g in ("-X GET", "-XGET", "--method GET", "--method=GET")) and any(f in run_text for f in (" -f ", " -f\"", " -f'", " -F ", " -F\"", " -F'", "--field", "--raw-field", "--input"))
-                curl_post = "curl " in run_text and not any(g in run_text for g in ("-X GET", "-XGET", "--request GET", " -G ")) and any(f in run_text for f in (" -d ", " -d'", " -d\"", "--data", "--json"))
-                if explicit_post or gh_post or curl_post:
-                    return True
+            if not isinstance(run_text, str):
+                continue
+            for cmd in re.split(r"(?:\r?\n|&&|\|\||;)", re.sub(r"\\\r?\n", " ", run_text)):
+                if "/statuses/" in cmd and ("code-mower/gate" in cmd or "CODE_MOWER_GATE_CONTEXT" in cmd):
+                    explicit_post = any(v in cmd for v in write_verbs)
+                    gh_post = "gh api" in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--method GET", "--method=GET")) and any(f in cmd for f in (" -f ", " -f\"", " -f'", " -F ", " -F\"", " -F'", "--field", "--raw-field", "--input"))
+                    curl_post = "curl " in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--request GET", " -G ")) and any(f in cmd for f in (" -d ", " -d'", " -d\"", "--data", "--json"))
+                    if explicit_post or gh_post or curl_post:
+                        return True
     return False
 
 
 def _inspect_gate_workflows(repo_root: Path) -> tuple[list[str], list[str]]:
     from .. import agent_rules as cm_agent_rules
-
     if (repo_root / ".github").is_symlink() or (repo_root / ".github" / "workflows").is_symlink():
         return [], []
     found, unreadable = [], []
@@ -90,22 +93,12 @@ def check_review_hygiene(
     if repo_root is not None:
         gate_workflows, unreadable_workflows = _inspect_gate_workflows(repo_root)
         if len(gate_workflows) > 1:
-            return DoctorCheck(
-                name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id,
-                message="competing Code Mower gate workflows are co-installed: " + ", ".join(gate_workflows),
-                detail={"merge_authority": True, "competing_gate_workflows": gate_workflows},
-                remediation="Remove duplicate gate workflows so only one workflow publishes code-mower/gate.",
-            )
+            return DoctorCheck(name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id, message="competing Code Mower gate workflows are co-installed: " + ", ".join(gate_workflows), detail={"merge_authority": True, "competing_gate_workflows": gate_workflows}, remediation="Remove duplicate gate workflows so only one workflow publishes code-mower/gate.")
 
     def _with_unreadable_warning(check: DoctorCheck) -> DoctorCheck:
         if check.status != STATUS_PASS or not unreadable_workflows:
             return check
-        return DoctorCheck(
-            name="provider.review_hygiene", status=STATUS_WARN, lane=lane_id,
-            message="unable to read candidate gate workflow file(s) to verify competing publishers: " + ", ".join(unreadable_workflows),
-            detail={**(check.detail or {}), "merge_authority": True, "unreadable_gate_workflows": unreadable_workflows},
-            remediation="Restore readable UTF-8 permissions/contents on the candidate gate workflow file(s), then rerun doctor.",
-        )
+        return DoctorCheck(name="provider.review_hygiene", status=STATUS_WARN, lane=lane_id, message="unable to read candidate gate workflow file(s) to verify competing publishers: " + ", ".join(unreadable_workflows), detail={**(check.detail or {}), "merge_authority": True, "unreadable_gate_workflows": unreadable_workflows}, remediation="Restore readable UTF-8 permissions/contents on the candidate gate workflow file(s), then rerun doctor.")
 
     thin_prof = config.get("profiles").get("thin") if profile_id is None and isinstance(config, Mapping) and isinstance(config.get("profiles"), Mapping) else None
     if (profile_id == "thin" or (profile_id is None and isinstance(thin_prof, Mapping) and isinstance(thin_prof.get("lanes"), (list, tuple)) and lane_id in thin_prof["lanes"])) and repo_root is not None:
