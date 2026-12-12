@@ -689,7 +689,7 @@ def render_thin_gate_caller_workflow(
         "  issue_comment:\n    types: [created, edited, deleted]\n"
         f"  workflow_run:\n    workflows: [{wf_runs_yaml}]\n    types: [completed]\n"
         "  workflow_dispatch:\n    inputs:\n      pr_number:\n        description: \"Pull request number\"\n        required: true\n        type: string\n      head_sha:\n        description: \"Pull request head SHA\"\n        required: false\n        type: string\n"
-        "permissions:\n  actions: read\n  checks: read\n  contents: read\n  issues: write\n  pull-requests: write\n  statuses: write\n"
+        "permissions:\n  actions: read\n  contents: read\n  issues: write\n  pull-requests: write\n  statuses: write\n"
         "jobs:\n  gate:\n"
         "    if: >-\n"
         "      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) &&\n"

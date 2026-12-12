@@ -3154,7 +3154,9 @@ def render_init_plan(
         eff_ref = reusable_gate_ref or (str(detected_gate["reusable_gate_ref"]) if detected_gate else _default_thin_reusable_ref())
         eff_app, eff_am = (use_github_app_token if use_github_app_token is not None else (detected_gate["use_github_app_token"] if detected_gate else True)), (detected_gate["enable_auto_merge"] if detected_gate else True)
         gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
-        wf_runs = (detected_gate.get("workflow_run_workflows") if detected_gate else None) or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS
+        from .config import p2_cap_config_from_config as _thin_p2_cfg
+        thin_ci_wfs = _discover_pr_ci_workflows(repo_root) if _thin_p2_cfg(config).p2_round_limit is not None else ()
+        wf_runs = tuple(dict.fromkeys((*((detected_gate.get("workflow_run_workflows") if detected_gate else None) or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS), *thin_ci_wfs)))
         preserved_secrets, preserved_authors = (detected_gate.get("secrets"), detected_gate.get("author_inputs")) if detected_gate is not None else (None, None)
         fill_default_app = use_github_app_token not in (None, False) or detected_gate is None
         try:
@@ -3532,6 +3534,9 @@ def render_init_plan(
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
             explicit_enable_app = use_github_app_token not in (None, False)
+            from .config import p2_cap_config_from_config as _reusable_p2_cfg
+            reusable_ci_wfs = _discover_pr_ci_workflows(repo_root) if _reusable_p2_cfg(config).p2_round_limit is not None else ()
+            merged_wf_runs = tuple(dict.fromkeys((*(preserved_wf_runs or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS), *reusable_ci_wfs)))
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
                     reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
@@ -3540,7 +3545,7 @@ def render_init_plan(
                     author_env_vars=gate_author_vars, decision_authorities=decision_authority_list,
                     secrets_map=preserved_secrets, fill_default_app_secrets=explicit_enable_app,
                     author_inputs=preserved_authors,
-                    workflow_run_workflows=preserved_wf_runs or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS,
+                    workflow_run_workflows=merged_wf_runs,
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None

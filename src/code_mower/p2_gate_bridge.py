@@ -12,7 +12,7 @@ from typing import Any, Callable, Collection, Mapping, Sequence
 
 from . import audit_labeler_lib, audit_publication, decisions as cm_decisions
 from .p2_cap import AuditRoundRecord, P2_CAP_GRADUATION_MARKER_PREFIX, P2FollowupFinding, _FULL_SHA_RE, _parse_timestamp, evaluate_p2_cap
-from .p2_graduation import CommandRunner, GhP2GraduationIO, P2GraduationIO, _check_int, _check_label, _check_repo, _check_sha, _default_runner, _normalize_trusted_authors, _truncate_desc, execute_p2_graduation
+from .p2_graduation import CommandRunner, GhP2GraduationIO, P2GraduationIO, _check_int, _check_repo, _check_sha, _default_runner, _normalize_trusted_authors, _truncate_desc, execute_p2_graduation
 
 try:
     from .config import DEFAULT_P2_FOLLOWUP_ISSUE, DEFAULT_P2_LIMIT_REQUIRE_OWNER, P2CapConfig, p2_cap_config_from_config, parse_p2_followup_issue, parse_p2_limit_require_owner, parse_p2_round_limit
@@ -55,6 +55,13 @@ _GATE_WORKFLOW_BASENAMES = frozenset({"code-mower-gate.yml", "code-mower-gate.ya
 _GATE_CHECK_NAMES = frozenset({"publish code mower gate status", "code-mower/gate"})
 _CI_OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _FAIL_CLOSED_FINDINGS = (1, 0, 0, (), (), ())
+_UNSAFE_OWNER_LABEL_CHARS = frozenset({"'", '"', "$", "`"})
+
+
+def _check_owner_label(label: object) -> str:
+    if not isinstance(label, str) or not label or label != label.strip() or len(label) > 100 or any(ord(c) < 32 or ord(c) == 127 or c in _UNSAFE_OWNER_LABEL_CHARS for c in label):
+        raise ValueError("owner_decision_label must be a valid non-empty label without control or shell-quote characters")
+    return label
 
 
 @dataclass(frozen=True)
@@ -71,7 +78,7 @@ class P2GateDecision:
 def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "") -> str:
     """Serialize validated P2-cap gate configuration for workflow env injection."""
     cfg = p2_cap_config_from_config(config)
-    lbl = _check_label(owner_decision_label.strip()) if owner_decision_label and owner_decision_label.strip() else ""
+    lbl = _check_owner_label(owner_decision_label.strip()) if owner_decision_label and owner_decision_label.strip() else ""
     return json.dumps({"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": cfg.p2_round_limit}, separators=(",", ":"), sort_keys=True)
 
 
@@ -86,7 +93,7 @@ def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig,
         limit = parse_p2_round_limit(data["p2_round_limit"])
         req_owner = parse_p2_limit_require_owner(data["p2_limit_require_owner"]) if "p2_limit_require_owner" in data else DEFAULT_P2_LIMIT_REQUIRE_OWNER
         followup = parse_p2_followup_issue(data["p2_followup_issue"]) if "p2_followup_issue" in data else DEFAULT_P2_FOLLOWUP_ISSUE
-        return P2CapConfig(limit, req_owner, followup), (_check_label(raw_lbl.strip()) if raw_lbl.strip() else "")
+        return P2CapConfig(limit, req_owner, followup), (_check_owner_label(raw_lbl) if raw_lbl else "")
     except (ValueError, TypeError, json.JSONDecodeError):
         return None
 
@@ -188,10 +195,6 @@ def _latest_by_key(items: Sequence[Mapping[str, Any]], key_fn: Callable[[Mapping
     return {k: v[1] for k, v in latest.items()}
 
 
-def _all_completed_ok(items: Sequence[Mapping[str, Any]], key_fn: Callable[[Mapping[str, Any]], str]) -> bool:
-    return all(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() in _CI_OK_CONCLUSIONS for r in _latest_by_key(items, key_fn).values())
-
-
 def _check_run_app_identity(chk: Mapping[str, Any]) -> tuple[str, str]:
     app = chk.get("app") if isinstance(chk.get("app"), Mapping) else {}
     app_id, app_slug = _non_bool_int(app.get("id")), str(app.get("slug") or "").strip().lower()
@@ -199,30 +202,64 @@ def _check_run_app_identity(chk: Mapping[str, Any]) -> tuple[str, str]:
     return app_key, app_slug
 
 
+def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, run_cmd: CommandRunner, timeout: float) -> list[Mapping[str, Any]] | None:
+    all_statuses: list[Mapping[str, Any]] = []
+    expected_total: int | None = None
+    for page in range(1, 11):
+        proc = run_cmd([gh_bin, "api", f"repos/{slug}/commits/{target_sha}/status?per_page=100&page={page}"], None, timeout)
+        if proc.returncode != 0:
+            return None
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, Mapping) or not isinstance(raw_list := data.get("statuses"), list):
+            return None
+        if (tc := _non_bool_int(data.get("total_count"))) is not None:
+            expected_total = tc
+        all_statuses.extend(st for st in raw_list if isinstance(st, Mapping))
+        if len(raw_list) < 100 or (expected_total is not None and len(all_statuses) >= expected_total):
+            break
+        if page == 10:
+            return None
+    if expected_total is not None and len(all_statuses) < expected_total:
+        return None
+    return all_statuses
+
+
 def _gh_check_ci_passed(repo: str, sha: str, *, gate_context: str = "code-mower/gate", gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
     run_cmd = runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None)
     runs_p = run_cmd([gh_bin, "api", f"repos/{slug}/actions/runs?head_sha={target_sha}&per_page=100"], None, timeout)
-    status_p = run_cmd([gh_bin, "api", f"repos/{slug}/commits/{target_sha}/status"], None, timeout)
     checks_p = run_cmd([gh_bin, "api", f"repos/{slug}/commits/{target_sha}/check-runs?per_page=100"], None, timeout)
-    if runs_p.returncode != 0 or status_p.returncode != 0 or checks_p.returncode != 0:
+    statuses = _gh_fetch_all_commit_statuses(slug, target_sha, gh_bin=gh_bin, run_cmd=run_cmd, timeout=timeout)
+    if runs_p.returncode != 0 or checks_p.returncode != 0 or statuses is None:
         return False
     try:
-        runs_d, status_d, checks_d = json.loads(runs_p.stdout or "{}"), json.loads(status_p.stdout or "{}"), json.loads(checks_p.stdout or "{}")
+        runs_d, checks_d = json.loads(runs_p.stdout or "{}"), json.loads(checks_p.stdout or "{}")
     except json.JSONDecodeError:
         return False
-    if not isinstance(runs_d, Mapping) or not isinstance(runs_d.get("workflow_runs"), list) or not isinstance(status_d, Mapping) or not isinstance(status_d.get("statuses"), list) or not isinstance(checks_d, Mapping) or not isinstance(checks_d.get("check_runs"), list):
+    if not isinstance(runs_d, Mapping) or not isinstance(runs_d.get("workflow_runs"), list) or not isinstance(checks_d, Mapping) or not isinstance(checks_d.get("check_runs"), list):
         return False
     if ((rc := _non_bool_int(runs_d.get("total_count"))) is not None and rc > len(runs_d["workflow_runs"])) or ((cc := _non_bool_int(checks_d.get("total_count"))) is not None and cc > len(checks_d["check_runs"])):
         return False
     non_gate_runs = [r for r in runs_d["workflow_runs"] if isinstance(r, Mapping) and Path(str(r.get("path") or "")).name.lower() not in _GATE_WORKFLOW_BASENAMES]
-    if not _all_completed_ok(non_gate_runs, lambda r: str(r.get("workflow_id") or r.get("path") or r.get("name") or "")):
+    latest_runs = _latest_by_key(non_gate_runs, lambda r: str(r.get("workflow_id") or r.get("path") or r.get("name") or ""))
+    if any(str(r.get("status") or "").lower() != "completed" or str(r.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for r in latest_runs.values()):
         return False
-    if any(isinstance(st, Mapping) and str(st.get("context") or "") != gate_context and str(st.get("state") or "").lower() != "success" for st in status_d["statuses"]):
+    non_gate_statuses = [st for st in statuses if str(st.get("context") or "") != gate_context]
+    if any(str(st.get("state") or "").lower() != "success" for st in non_gate_statuses):
         return False
     ignored = _GATE_CHECK_NAMES | {gate_context.strip().lower()}
     non_gate_chks = [c for c in checks_d["check_runs"] if isinstance(c, Mapping) and not (str(c.get("name") or "").strip().lower() in ignored and _check_run_app_identity(c)[1] == "github-actions")]
-    return _all_completed_ok(non_gate_chks, lambda c: f"{_check_run_app_identity(c)[0]}\0{str(c.get('name') or '').strip().lower()}")
+    latest_chks = _latest_by_key(non_gate_chks, lambda c: f"{_check_run_app_identity(c)[0]}\0{str(c.get('name') or '').strip().lower()}")
+    if any(str(c.get("status") or "").lower() != "completed" or str(c.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for c in latest_chks.values()):
+        return False
+    return (
+        any(str(r.get("conclusion") or "").lower() == "success" for r in latest_runs.values())
+        or bool(non_gate_statuses)
+        or any(str(c.get("conclusion") or "").lower() == "success" for c in latest_chks.values())
+    )
 
 
 def _resolve_posting_actor_login(*, app_token_active: bool = False, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> str | None:
@@ -249,7 +286,7 @@ def _gh_post_pr_comment(repo: str, pr_number: int, body: str, *, gh_bin: str = "
 
 
 def _gh_add_pr_label(repo: str, pr_number: int, label: str, *, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> None:
-    slug, num, lbl = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), _check_label(label)
+    slug, num, lbl = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), _check_owner_label(label)
     if (p := runner([gh_bin, "api", "-X", "POST", f"repos/{slug}/issues/{num}/labels", "--input", "-"], json.dumps({"labels": [lbl]}), timeout)).returncode != 0:
         raise RuntimeError(f"gh api pr label failed (exit {p.returncode})")
 

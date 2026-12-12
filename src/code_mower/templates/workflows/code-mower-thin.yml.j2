@@ -8,7 +8,7 @@ on:
     inputs:
       pr_number: {description: "Pull request number", required: true, type: string}
       head_sha: {description: "Pull request head SHA", required: false, type: string}
-permissions: {actions: read, checks: read, contents: read, issues: write, pull-requests: write, statuses: write}
+permissions: {actions: read, contents: read, issues: write, pull-requests: write, statuses: write}
 jobs:
   resolve:
     if: >-
