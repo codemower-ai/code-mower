@@ -5,8 +5,6 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
-import hashlib
-import json
 import math
 import os
 import re
@@ -22,7 +20,6 @@ from typing import Any, NamedTuple
 from . import audit_publication
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 LANE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MULTILINE)
 ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
@@ -42,86 +39,19 @@ MAX_MARKER_TOKEN_BYTES, MAX_DECODED_PAYLOAD_BYTES = 64 * 1024, 64 * 1024
 DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE = (
-    "Single-pass exhaustive review (Round 1): enumerate ALL distinct P0/P1/P2 findings "
-    "in this single pass (ranked by severity P0 -> P1 -> P2, with no artificial count cap) "
-    "rather than stopping after 1-2 issues and dribbling remaining defects across follow-up "
+    "Round-1 exhaustive review: enumerate ALL distinct P0/P1/P2 findings in this single pass "
+    "(ranked by severity P0 -> P1 -> P2, with no artificial count cap) rather than stopping after "
+    "the first 1-2 findings so the author can address every real blocker before follow-up review "
     "rounds. Keep every finding concrete and evidence-backed; do not pad with speculative nits."
 )
 DELTA_AUDIT_REVIEWER_GUIDANCE = (
     "1. Verify whether each prior blocking finding listed in the delta context data is resolved in the current PR.\n"
-    "2. Scope your audit to the incremental delta hunk (newly changed code since the prior audited SHA) "
-    "and any P0/P1/P2 regressions it introduces — including regressions caused by the delta whose best "
-    "reported line is an unchanged caller or consumer line in the PR diff.\n"
-    "3. Do not re-litigate unrelated pre-existing stylistic/speculative P2/P3 nits on unchanged code unaffected by the delta; "
-    "on unaffected unchanged lines, still report any unresolved prior blocking finding, any newly exposed P0/P1 defect, "
-    "or any finding made newly blocking by updated blocker policy or expired decision overrides."
-)
-DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE = (
-    "1. Verify whether each prior blocking finding listed in the delta context data is resolved in the current PR.\n"
-    "2. Because the incremental delta cannot be proven complete for the current comparison base "
-    "(unavailable, base changed or unrecorded, history rewritten, or truncated) or prior structured findings "
-    "are incomplete, audit the full PR diff rather than restricting scrutiny to a partial incremental hunk.\n"
-    "3. Enumerate ALL distinct remaining or newly introduced P0/P1/P2 findings in this single pass "
-    "(ranked by severity P0 -> P1 -> P2, with no artificial count cap) while keeping every finding concrete "
-    "and evidence-backed."
+    "2. Focus primary scrutiny on newly changed code since the prior round.\n"
+    "3. Still report any genuine P0/P1/P2 defect or regression anywhere in the PR diff, "
+    "without oscillating on already-settled unchanged code."
 )
 _SAFE_GIT_ARGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.pager=cat", "-c", "protocol.file.allow=never")
 _DIFF_FLAGS = ("diff", "--no-color", "--no-textconv", "--no-relative", "--no-ext-diff", "--ignore-submodules=none")
-
-
-def _validate_digest(value: object, label: str = "digest") -> str:
-    if not isinstance(value, str) or DIGEST_RE.fullmatch(value) is None:
-        raise ValueError(f"invalid {label}: expected 64-char lowercase hex SHA-256")
-    return value
-
-
-def compute_policy_digest(
-    *,
-    policy_profile: Any = None,
-    path_profile_rules: Mapping[str, str] | None = None,
-    decision_context: str = "",
-) -> str:
-    """Return a deterministic SHA-256 digest of resolved blocker policy, path rules, and active decisions."""
-    from . import policy_profiles
-
-    resolved = (
-        policy_profile
-        if isinstance(policy_profile, policy_profiles.PolicyProfile)
-        else policy_profiles.coerce_optional_policy_profile(policy_profile)
-    )
-    if resolved is not None:
-        profile_payload: dict[str, Any] = {
-            "name": resolved.name,
-            "blocking_severities": sorted(resolved.blocking_severities),
-            "advisory_severities": sorted(resolved.advisory_severities),
-            "default_fail_on": resolved.default_fail_on,
-            "require_independent_peers": resolved.require_independent_peers,
-            "require_audit_evidence": resolved.require_audit_evidence,
-        }
-    else:
-        profile_payload = {
-            "name": "",
-            "blocking_severities": sorted(BLOCKER_SEVERITIES),
-            "advisory_severities": ["P3"],
-            "default_fail_on": "P2",
-            "require_independent_peers": 1,
-            "require_audit_evidence": False,
-        }
-    normalized_rules = sorted(
-        (str(k).strip(), str(v).strip().lower())
-        for k, v in (path_profile_rules or {}).items()
-    )
-    canonical = json.dumps(
-        {
-            "policy": profile_payload,
-            "path_profile_rules": normalized_rules,
-            "decision_context": str(decision_context or "").strip(),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    )
-    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
 def _validate_sha(value: object, label: str = "sha") -> str:
@@ -204,25 +134,12 @@ class DeltaAuditContext:
     findings_available: bool = True
     prior_verdict: str | None = None
     delta: IncrementalDelta | None = None
-    prior_base_sha: str | None = None
-    current_base_sha: str | None = None
-    prior_policy_digest: str | None = None
-    current_policy_digest: str | None = None
-    same_head_retry: bool = False
 
     def __post_init__(self) -> None:
         _validate_lane(self.lane)
         _validate_sha(self.current_head_sha, "current_head_sha")
         if self.prev_head_sha is not None:
             _validate_sha(self.prev_head_sha, "prev_head_sha")
-        if self.prior_base_sha is not None:
-            _validate_sha(self.prior_base_sha, "prior_base_sha")
-        if self.current_base_sha is not None:
-            _validate_sha(self.current_base_sha, "current_base_sha")
-        if self.prior_policy_digest is not None:
-            _validate_digest(self.prior_policy_digest, "prior_policy_digest")
-        if self.current_policy_digest is not None:
-            _validate_digest(self.current_policy_digest, "current_policy_digest")
         if self.prior_verdict is not None and self.prior_verdict not in {"PASS", "BLOCKED"}:
             raise ValueError(f"invalid prior_verdict: {self.prior_verdict!r}")
         if self.delta is not None and (self.prev_head_sha is None or self.delta.prev_sha != self.prev_head_sha or self.delta.head_sha != self.current_head_sha):
@@ -253,7 +170,7 @@ def _sanitize_findings_list(raw_items: Sequence[Any], *, max_findings: int, upst
     return tuple(parsed[:max_findings]), upstream_truncated or len(parsed) > max_findings
 
 
-def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_head_sha: str, max_findings: int) -> tuple[PriorFindingsResult, str | None] | None:
+def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_head_sha: str, max_findings: int) -> PriorFindingsResult | None:
     markers = list(ANY_FINDINGS_MARKER_RE.finditer(body))
     strict = STRICT_FINDINGS_MARKER_RE.fullmatch(markers[0].group(0)) if len(markers) == 1 else None
     if strict is None or not (1 <= len(strict.group(1)) <= MAX_MARKER_TOKEN_BYTES):
@@ -307,38 +224,14 @@ def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_he
         verdict = "PASS"
     else:
         verdict = None
-    raw_base = payload.get("base_sha")
-    prior_base = raw_base if isinstance(raw_base, str) and SHA_RE.fullmatch(raw_base) else None
-    raw_policy = payload.get("policy_digest")
-    prior_policy = raw_policy if isinstance(raw_policy, str) and DIGEST_RE.fullmatch(raw_policy) else None
-    return PriorFindingsResult(comment_sha, sanitized[0], sanitized[1], True, verdict), prior_base, prior_policy
+    return PriorFindingsResult(comment_sha, sanitized[0], sanitized[1], True, verdict)
 
 
-def _is_same_head_findings_marker(body: str, *, expected_lane: str, current_head_sha: str) -> bool:
-    markers = [STRICT_FINDINGS_MARKER_RE.match(line.strip()) for line in body.splitlines()]
-    matched = [m for m in markers if m is not None]
-    if len(matched) != 1:
-        return False
-    shas = HEAD_SHA_LINE_RE.findall(body)
-    if len(shas) != 1 or shas[0] != current_head_sha:
-        return False
-    try:
-        raw = base64.urlsafe_b64decode(matched[0].group(1).encode("ascii"))
-        payload = json.loads(raw.decode("utf-8"))
-    except (binascii.Error, UnicodeDecodeError, ValueError):
-        return False
-    return (
-        isinstance(payload, dict)
-        and payload.get("schema") in VALID_FINDINGS_SCHEMAS
-        and isinstance(payload.get("lane"), str)
-        and payload["lane"].strip().lower() == expected_lane
-    )
-
-
-def _extract_prior_findings_with_base(
+def extract_prior_findings_from_comments(
     comments: Iterable[Mapping[str, Any]], *, lane: str, current_head_sha: str,
     max_findings: int = DEFAULT_MAX_FINDINGS, trusted_authors: Collection[str] | None = None,
-) -> tuple[PriorFindingsResult, str | None, str | None, bool]:
+) -> PriorFindingsResult:
+    """Find the most recent prior-head structured audit comment for `lane`."""
     expected_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
     if type(max_findings) is not int or not (1 <= max_findings <= MAX_ALLOWED_FINDINGS):
         raise ValueError(f"max_findings must be an int in 1..{MAX_ALLOWED_FINDINGS}")
@@ -347,7 +240,6 @@ def _extract_prior_findings_with_base(
     pass_tr = f"<!-- {up}_AUDIT_STATE: {expected_lane}-audit-done -->"
     block_tr = f"<!-- {up}_AUDIT_STATE: {expected_lane}-audit-blocked -->"
     requeue_tr = f"<!-- {up}_AUDIT_STATE: needs-{expected_lane}-audit -->"
-    same_head_seen = False
 
     for comment in reversed(list(comments)):
         if not isinstance(comment, Mapping):
@@ -364,59 +256,32 @@ def _extract_prior_findings_with_base(
                 meta = audit_publication.metadata(body)
             except audit_publication.Refused:
                 continue
-            if meta.get("lane") != expected_lane:
-                continue
-            if meta["head_sha_start"] == current_sha:
-                same_head_seen = True
+            if meta.get("lane") != expected_lane or meta["head_sha_start"] == current_sha:
                 continue
             verdict = meta["verdict"]
-            raw_base = meta.get("base_sha")
-            prior_base = raw_base if isinstance(raw_base, str) and SHA_RE.fullmatch(raw_base) else None
-            raw_policy = meta.get("policy_digest")
-            prior_policy = raw_policy if isinstance(raw_policy, str) and DIGEST_RE.fullmatch(raw_policy) else None
             raw_pub = meta.get("findings")
             if not isinstance(raw_pub, list):
-                return PriorFindingsResult(meta["head_sha_start"], (), False, verdict != "BLOCKED", verdict), prior_base, prior_policy, same_head_seen
+                return PriorFindingsResult(meta["head_sha_start"], (), False, verdict != "BLOCKED", verdict)
             total = meta.get("findings_total")
             sanitized = _sanitize_findings_list(raw_pub, max_findings=max_findings, upstream_truncated=bool(meta.get("findings_truncated")) or (type(total) is int and total > len(raw_pub)))
             if sanitized is not None:
-                return PriorFindingsResult(meta["head_sha_start"], sanitized[0], sanitized[1], True, verdict), prior_base, prior_policy, same_head_seen
-            return PriorFindingsResult(meta["head_sha_start"], (), False, False, verdict), prior_base, prior_policy, same_head_seen
+                return PriorFindingsResult(meta["head_sha_start"], sanitized[0], sanitized[1], True, verdict)
+            return PriorFindingsResult(meta["head_sha_start"], (), False, False, verdict)
         has_findings_marker = (
             ANY_FINDINGS_MARKER_RE.search(body) is not None or "CODE_MOWER_AUDIT_FINDINGS" in body
         )
         if has_findings_marker:
-            if _is_same_head_findings_marker(body, expected_lane=expected_lane, current_head_sha=current_sha):
-                same_head_seen = True
-                continue
             if (extracted := _decode_findings_marker_comment(body, expected_lane=expected_lane, current_head_sha=current_sha, max_findings=max_findings)) is not None:
-                return extracted[0], extracted[1], extracted[2], same_head_seen
+                return extracted
         if body.count(pass_tr) == 1 and block_tr not in body and requeue_tr not in body:
             header_shas = HEAD_SHA_LINE_RE.findall(body)
-            if len(header_shas) == 1:
-                if header_shas[0] == current_sha:
-                    same_head_seen = True
-                    continue
-                return PriorFindingsResult(header_shas[0], (), False, not has_findings_marker, "PASS"), None, None, same_head_seen
+            if len(header_shas) == 1 and header_shas[0] != current_sha:
+                return PriorFindingsResult(header_shas[0], (), False, not has_findings_marker, "PASS")
         if body.count(block_tr) == 1 and pass_tr not in body and requeue_tr not in body:
             header_shas = HEAD_SHA_LINE_RE.findall(body)
-            if len(header_shas) == 1:
-                if header_shas[0] == current_sha:
-                    same_head_seen = True
-                    continue
-                return PriorFindingsResult(header_shas[0], (), False, False, "BLOCKED"), None, None, same_head_seen
-    return PriorFindingsResult(None, (), False, True, None), None, None, same_head_seen
-
-
-def extract_prior_findings_from_comments(
-    comments: Iterable[Mapping[str, Any]], *, lane: str, current_head_sha: str,
-    max_findings: int = DEFAULT_MAX_FINDINGS, trusted_authors: Collection[str] | None = None,
-) -> PriorFindingsResult:
-    """Find the most recent prior-head structured audit comment for `lane`."""
-    return _extract_prior_findings_with_base(
-        comments, lane=lane, current_head_sha=current_head_sha,
-        max_findings=max_findings, trusted_authors=trusted_authors,
-    )[0]
+            if len(header_shas) == 1 and header_shas[0] != current_sha:
+                return PriorFindingsResult(header_shas[0], (), False, False, "BLOCKED")
+    return PriorFindingsResult(None, (), False, True, None)
 
 
 def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
@@ -533,84 +398,22 @@ def compute_incremental_delta(
     )
 
 
-def compute_merge_base_sha(
-    repo_path: Path, *, base_ref: str, head_sha: str, timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
-) -> str | None:
-    """Return the 40-char ``git merge-base <base_ref> <head_sha>`` SHA, or None on error."""
-    ref = str(base_ref or "").strip()
-    if not ref or ref.startswith("-") or SHA_RE.fullmatch(str(head_sha or "")) is None:
-        return None
-    repo = Path(repo_path)
-    if not repo.is_dir():
-        return None
-    try:
-        rc, raw, trunc, timed_out = _run_git_bounded(repo, ("merge-base", ref, head_sha), max_bytes=64, timeout_seconds=timeout_seconds)
-    except OSError:
-        return None
-    if rc != 0 or trunc or timed_out:
-        return None
-    candidate = raw.decode("ascii", errors="ignore").strip().lower()
-    return candidate if SHA_RE.fullmatch(candidate) else None
-
-
 def build_delta_audit_context(
     comments: Iterable[Mapping[str, Any]], *, repo_path: Path, lane: str, current_head_sha: str,
-    current_base_sha: str | None = None, current_policy_digest: str | None = None,
     max_findings: int = DEFAULT_MAX_FINDINGS, max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES,
     timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, trusted_authors: Collection[str] | None = None,
 ) -> DeltaAuditContext:
     """Build complete delta re-audit context from PR comments and local git repo."""
     normalized_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
-    validated_base = _validate_sha(current_base_sha, "current_base_sha") if current_base_sha is not None else None
-    validated_policy = _validate_digest(current_policy_digest, "current_policy_digest") if current_policy_digest is not None else None
-    extracted, prior_base, prior_policy, same_head_retry = _extract_prior_findings_with_base(
-        comments, lane=normalized_lane, current_head_sha=current_sha,
-        max_findings=max_findings, trusted_authors=trusted_authors,
-    )
+    extracted = extract_prior_findings_from_comments(comments, lane=normalized_lane, current_head_sha=current_sha, max_findings=max_findings, trusted_authors=trusted_authors)
     if extracted.prev_head_sha is None:
-        return DeltaAuditContext(
-            lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=None,
-            current_base_sha=validated_base, current_policy_digest=validated_policy,
-            same_head_retry=same_head_retry,
-        )
+        return DeltaAuditContext(lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=None)
     delta = compute_incremental_delta(repo_path, prev_sha=extracted.prev_head_sha, head_sha=current_sha, max_diff_bytes=max_diff_bytes, timeout_seconds=timeout_seconds)
     return DeltaAuditContext(
         lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=extracted.prev_head_sha,
         prior_findings=extracted.findings, findings_truncated=extracted.truncated,
         findings_available=extracted.findings_available, prior_verdict=extracted.prior_verdict, delta=delta,
-        prior_base_sha=prior_base, current_base_sha=validated_base,
-        prior_policy_digest=prior_policy, current_policy_digest=validated_policy,
-        same_head_retry=same_head_retry,
     )
-
-
-def is_incremental_delta_usable(
-    context: DeltaAuditContext,
-    *,
-    policy_context_unchanged: bool = True,
-) -> bool:
-    """Return True only after a prior BLOCKED round with complete findings, matching base & policy, and intact delta."""
-    if not policy_context_unchanged or context.same_head_retry:
-        return False
-    if context.prev_head_sha is None:
-        return False
-    if context.prior_verdict != "BLOCKED":
-        return False
-    if not context.findings_available or context.findings_truncated or not context.prior_findings:
-        return False
-    if not context.prior_base_sha or not context.current_base_sha or context.prior_base_sha != context.current_base_sha:
-        return False
-    if not context.prior_policy_digest or not context.current_policy_digest or context.prior_policy_digest != context.current_policy_digest:
-        return False
-    delta = context.delta
-    if delta is None or delta.history_rewritten or delta.truncated or delta.changed_files_truncated:
-        return False
-    return True
-
-
-def reviewer_guidance_for_delta_context(context: DeltaAuditContext) -> str:
-    """Select delta-scoped vs full-diff fallback reviewer guidance for a prior-round context."""
-    return DELTA_AUDIT_REVIEWER_GUIDANCE if is_incremental_delta_usable(context) else DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE
 
 
 def render_delta_audit_section(context: DeltaAuditContext, *, include_guidance: bool = True) -> str:
@@ -632,7 +435,7 @@ def render_delta_audit_section(context: DeltaAuditContext, *, include_guidance: 
     if context.prior_verdict:
         lines.insert(4, f"- Prior verdict: `{context.prior_verdict}`")
     if include_guidance:
-        lines.extend(["", "### Reviewer Guidance", *reviewer_guidance_for_delta_context(context).splitlines()])
+        lines.extend(["", "### Reviewer Guidance", *DELTA_AUDIT_REVIEWER_GUIDANCE.splitlines()])
     lines.extend(["", "### Prior Findings"])
     sorted_findings = sorted(context.prior_findings, key=lambda f: (SEVERITY_RANK[f.severity], f.finding_id))
     if not context.findings_available:

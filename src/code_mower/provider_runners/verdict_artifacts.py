@@ -341,8 +341,6 @@ def write_audit_verdict_artifact(
     quarantine_reason: str | None = None,
     duration_seconds: float | None = None,
     findings: Sequence[Mapping[str, Any]] | None = None,
-    base_sha: str | None = None,
-    policy_digest: str | None = None,
 ) -> Path | None:
     """Persist the rendered audit comment before posting to GitHub."""
 
@@ -367,10 +365,6 @@ def write_audit_verdict_artifact(
         "created_at": now.isoformat().replace("+00:00", "Z"),
         "posted_comment_url": None,
     }
-    if isinstance(base_sha, str) and re.fullmatch(r"[0-9a-f]{40}", base_sha):
-        payload["base_sha"] = base_sha
-    if isinstance(policy_digest, str) and re.fullmatch(r"[0-9a-f]{64}", policy_digest):
-        payload["policy_digest"] = policy_digest
     if duration_seconds is not None:
         duration_value = float(duration_seconds)
         if math.isfinite(duration_value) and duration_value >= 0:

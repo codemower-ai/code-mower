@@ -1489,17 +1489,10 @@ class CodexAuditPrTests(unittest.TestCase):
 
         delta_prompt = cap._codex_wrapper_review_prompt(
             base_ref="origin/main", trusted_context="Plan text", review_context=review_ctx,
-            delta_context_text="## Prior Round Context\n- [P1] F1", delta_usable=True,
+            delta_context_text="## Prior Round Context\n- [P1] F1",
         )
         self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, delta_prompt)
         self.assertNotIn(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE, delta_prompt)
-
-        fb_prompt = cap._codex_wrapper_review_prompt(
-            base_ref="origin/main", trusted_context="Plan text", review_context=review_ctx,
-            delta_context_text="## Prior Round Context\n- [P1] F1", delta_usable=False,
-        )
-        self.assertIn(delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE, fb_prompt)
-        self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, fb_prompt)
 
         # Context-free built-in `codex exec review --base` route receives ONLY static Round-1 guidance in argv;
         # when user config.toml has private developer_instructions (ignore_user_config=False), keep native
@@ -1675,7 +1668,8 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertEqual(env_sym["PATH"], "/usr/bin:/bin")
             self.assertNotIn("VIRTUAL_ENV", env_sym)
             self.assertIn("outside the audited checkout", sym_err.getvalue())
-            # Activated checkout-local .venv and relative/empty PATH entries are scrubbed even with no replacement venv.
+            # Activated checkout-local .venv and relative/empty PATH entries are scrubbed even with no replacement venv;
+            # if filtering removes every PATH entry (or PATH was empty), fall back to safe os.defpath (never "").
             inherited = {
                 "PATH": os.pathsep.join(["", ".", ".venv/bin", str(repo_dir / ".venv" / "bin"), "/usr/bin", "/bin"]),
                 "VIRTUAL_ENV": ".venv",
@@ -1683,6 +1677,15 @@ class CodexAuditPrTests(unittest.TestCase):
             scrubbed = pr_process.prepend_venv_to_env(dict(inherited), None, untrusted_roots=(repo_dir,))
             self.assertEqual(scrubbed["PATH"], "/usr/bin:/bin")
             self.assertNotIn("VIRTUAL_ENV", scrubbed)
+            only_untrusted = pr_process.prepend_venv_to_env(
+                {"PATH": os.pathsep.join(["", ".", str(repo_dir / ".venv" / "bin")])},
+                None,
+                untrusted_roots=(repo_dir,),
+            )
+            expected_defpath = os.pathsep.join(e for e in os.defpath.split(os.pathsep) if e and os.path.isabs(e)) or "/usr/bin:/bin"
+            self.assertEqual(only_untrusted["PATH"], expected_defpath)
+            empty_path = pr_process.prepend_venv_to_env({"PATH": ""}, None, untrusted_roots=(repo_dir,))
+            self.assertEqual(empty_path["PATH"], expected_defpath)
 
 
 if __name__ == "__main__":

@@ -242,10 +242,8 @@ def decision_authorities_from_env(raw: str | None = None) -> tuple[str, ...]:
     text = (
         raw
         if raw is not None
-        else (
-            os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()
-            or os.environ.get("CODE_MOWER_DECISION_AUTHORITIES", "")
-        )
+        else (os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()
+              or os.environ.get("CODE_MOWER_DECISION_AUTHORITIES", ""))
     )
     return tuple(item.strip() for item in text.split(",") if item.strip())
 
@@ -395,8 +393,6 @@ def render_audit_findings_marker(
     lane: str,
     findings: Sequence[Mapping[str, Any]],
     complete: bool,
-    base_sha: str | None = None,
-    policy_digest: str | None = None,
 ) -> str:
     lane_text = _normalized_lane(lane)
     entries: list[dict[str, Any]] = []
@@ -420,16 +416,12 @@ def render_audit_findings_marker(
             entry["line"] = line
         entries.append(entry)
 
-    payload: dict[str, Any] = {
+    payload = {
         "schema": AUDIT_FINDINGS_SCHEMA,
         "lane": lane_text,
         "complete": bool(complete),
         "findings": entries,
     }
-    if isinstance(base_sha, str) and re.fullmatch(r"[0-9a-f]{40}", base_sha):
-        payload["base_sha"] = base_sha
-    if isinstance(policy_digest, str) and re.fullmatch(r"[0-9a-f]{64}", policy_digest):
-        payload["policy_digest"] = policy_digest
     encoded = base64.urlsafe_b64encode(
         json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ).decode("ascii")

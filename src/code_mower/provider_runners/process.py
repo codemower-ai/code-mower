@@ -176,13 +176,19 @@ def prepend_venv_to_env(
     """Prepend ``<venv>/bin`` to ``env['PATH']`` and export ``VIRTUAL_ENV`` when valid."""
     roots = tuple(untrusted_roots)
     if roots:
-        existing_path = env.get("PATH")
-        if existing_path:
-            safe_entries = [
-                entry for entry in existing_path.split(os.pathsep)
+        existing_path = env.get("PATH") or ""
+        safe_entries = [
+            entry for entry in existing_path.split(os.pathsep)
+            if entry and os.path.isabs(entry) and not _path_within_any(Path(entry), roots)
+        ]
+        if safe_entries:
+            env["PATH"] = os.pathsep.join(safe_entries)
+        else:
+            default_entries = [
+                entry for entry in os.defpath.split(os.pathsep)
                 if entry and os.path.isabs(entry) and not _path_within_any(Path(entry), roots)
             ]
-            env["PATH"] = os.pathsep.join(safe_entries)
+            env["PATH"] = os.pathsep.join(default_entries) if default_entries else "/usr/bin:/bin"
         inherited_venv = env.get("VIRTUAL_ENV")
         if inherited_venv and (not os.path.isabs(inherited_venv) or _venv_within_untrusted(Path(inherited_venv), roots)):
             env.pop("VIRTUAL_ENV", None)
