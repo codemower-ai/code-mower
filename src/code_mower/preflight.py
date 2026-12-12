@@ -520,7 +520,7 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
     except (OSError, ValueError):
         doctrine = ""
     cutoff = fail_on.strip().upper()
-    policy_line = f"Verdict policy: any {'/'.join(s for s in ('P0', 'P1', 'P2') if FAIL_ON_RANKS[s] <= FAIL_ON_RANKS[cutoff])} -> blocked (overrides any default severity-blocking rules in the review doctrine); still retain advisory findings below {cutoff} ({'/'.join(s for s in ('P0', 'P1', 'P2', 'P3') if FAIL_ON_RANKS.get(s, 3) > FAIL_ON_RANKS[cutoff])}) in findings[].\n" if cutoff in FAIL_ON_RANKS and cutoff != "P2" else ""
+    policy_line = f"Verdict policy: any {'/'.join(s for s in ('P0', 'P1', 'P2') if FAIL_ON_RANKS[s] <= FAIL_ON_RANKS[cutoff])} -> blocked (overrides any default severity-blocking rules in the review doctrine); still retain advisory findings below {cutoff} ({'/'.join(s for s in ('P0', 'P1', 'P2', 'P3') if FAIL_ON_RANKS.get(s, 3) > FAIL_ON_RANKS[cutoff])}) in findings[].\n" if cutoff in FAIL_ON_RANKS else ""
     header = (
         f"You are running a local {lane} pre-flight adversarial audit ({PREFLIGHT_BANNER}).\n"
         f"Review git diff {diff.base_ref} ({diff.base_sha[:12]}...{diff.head_sha[:12]}). "
@@ -803,7 +803,7 @@ def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: 
         blockers = code_mower_config.configured_blocker_severities(cfg)
     except ValueError as exc:
         raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in code-mower.yml; expected a list including P0 and P1 from {', '.join(code_mower_config.VALID_BLOCKER_SEVERITIES)}") from exc
-    if repo_profile is not None and repo_profile.name == "regulated":
+    if repo_profile is not None:
         blockers = (blockers or frozenset()) | frozenset(repo_profile.blocking_severities)
     return (repo_profile if load_profile else None), blockers
 
