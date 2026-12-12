@@ -132,7 +132,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
                 "PREFLIGHT_LANE=auto", "post_commit_env.PREFLIGHT_LANE",
-                "coordinated default-branch upgrade", "docs/upgrade-existing-repo.md", "actionlint",
+                "coordinated default-branch upgrade", "driver: local_cli", "docs/upgrade-existing-repo.md", "actionlint",
                 "code-mower-audit", "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED=true",
                 "CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN", "quiet-write token boundaries",
                 audit_publication.WORKFLOW, "publication.include_structured_findings: true",
