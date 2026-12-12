@@ -435,6 +435,6 @@ documents:
   sha256: d54a998f46713c27a74d54da5fd34a0004f01678d15844323c407f307ab8837d
 - path: docs/v190-release-runbook.md
   status: frozen
-  sha256: e5838054ebf5c2137a7057b20adbd6f10abcd1a544add756a08a77217f88ebff
+  sha256: 851b9c983dd146cf45c03967efc76eebe9e0ebe4e6725f169aebc1cc97854bbc
 - path: docs/v2-strategy-synthesis.md
   status: supporting

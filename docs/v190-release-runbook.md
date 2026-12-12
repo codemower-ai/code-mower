@@ -44,10 +44,17 @@ gh workflow run release-candidate.yml --repo "$REPO" --ref main \
   -f expected_sha="$RELEASE_SHA" -f release_pr="$RELEASE_PR"
 ```
 
-Bind the first successful attempt, download it, and verify it:
+Resolve the unique attempt-1 candidate run via paginated `gh api` plus
+`scripts/release_candidate.py resolve-run`, then download and verify it before
+qualification begins:
 
 ```bash
-CANDIDATE_RUN_ID=REPLACE_WITH_VERIFIED_RUN_ID
+CANDIDATE_RUNS_JSON="$(gh api --paginate --slurp \
+  "repos/$REPO/actions/workflows/release-candidate.yml/runs?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main&status=success&per_page=100")"
+CANDIDATE_RUN_ID="$(printf '%s\n' "$CANDIDATE_RUNS_JSON" \
+  | python scripts/release_candidate.py resolve-run --runs - \
+    --source-sha "$RELEASE_SHA" --repo "$REPO" --id-only)"
+[[ "$CANDIDATE_RUN_ID" =~ ^[0-9]+$ ]]
 CANDIDATE_DIR="$PWD/v190-candidate-$CANDIDATE_RUN_ID"
 gh run download "$CANDIDATE_RUN_ID" --repo "$REPO" \
   --name code-mower-candidate --dir "$CANDIDATE_DIR"
@@ -188,6 +195,11 @@ release merge SHA and run no-publish verification first:
 git fetch origin "$RELEASE_SHA"
 test "$(gh pr view "$RELEASE_PR" --repo "$REPO" --json mergeCommit --jq '.mergeCommit.oid')" = "$RELEASE_SHA"
 test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+CANDIDATE_RUNS_JSON="$(gh api --paginate --slurp \
+  "repos/$REPO/actions/workflows/release-candidate.yml/runs?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main&status=success&per_page=100")"
+test "$(printf '%s\n' "$CANDIDATE_RUNS_JSON" \
+  | python scripts/release_candidate.py resolve-run --runs - \
+    --source-sha "$RELEASE_SHA" --repo "$REPO" --id-only)" = "$CANDIDATE_RUN_ID"
 python scripts/release_candidate.py verify --dist "$CANDIDATE_DIR" \
   --source-sha "$RELEASE_SHA" --require-candidate
 python -c \
@@ -203,9 +215,14 @@ gh workflow run release.yml --repo "$REPO" --ref v1.9.0 \
 ```
 
 Verify the tag, SHA, candidate identity, digests, inventories, and rehearsal.
-Then publish the same candidate:
+Re-verify candidate uniqueness immediately before publishing the same candidate:
 
 ```bash
+CANDIDATE_RUNS_JSON="$(gh api --paginate --slurp \
+  "repos/$REPO/actions/workflows/release-candidate.yml/runs?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main&status=success&per_page=100")"
+test "$(printf '%s\n' "$CANDIDATE_RUNS_JSON" \
+  | python scripts/release_candidate.py resolve-run --runs - \
+    --source-sha "$RELEASE_SHA" --repo "$REPO" --id-only)" = "$CANDIDATE_RUN_ID"
 gh workflow run release.yml --repo "$REPO" --ref v1.9.0 \
   -f expected_sha="$RELEASE_SHA" -f candidate_run_id="$CANDIDATE_RUN_ID" \
   -f publish_testpypi=false -f publish_pypi=true
