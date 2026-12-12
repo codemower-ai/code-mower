@@ -133,6 +133,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",
                 "PREFLIGHT_LANE=auto", "post_commit_env.PREFLIGHT_LANE",
                 "coordinated default-branch upgrade", "docs/upgrade-existing-repo.md", "actionlint",
+                "CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN", "quiet-write token boundaries",
                 audit_publication.WORKFLOW, "publication.include_structured_findings: true",
                 "Actions: read", "direct-comment repos without verified publication", "docs/local-audit-runner.md",
             ):
@@ -172,7 +173,9 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**",
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
-                "immediately before `git push`, repeat the full step-1 live-state check: re-confirm the pr is not a fork (`head.repo.full_name == base.repo.full_name`), the push remote matches the pr's `head.repo` + `head.ref`, the remote pr head is still `<pr_head_sha>`, `<lane>-audit-blocked` is still present, `<lane>-audit-done` and `needs-<lane>-audit` are absent, `code-mower/gate` is not `success` for `<pr_head_sha>`, the same verified `blocked` verdict is still current, the lane is not `unknown`, and no newer trusted context/requeue comment supersedes the attested publication",
+                "immediately before `git push`, re-confirm the **remote** pr state and **local** fix commit separately",
+                "the **remote** pr head still equals `<pr_head_sha>`",
+                "**local** `head` is the preflighted fix commit and a fast-forward descendant of `<pr_head_sha>`",
                 "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin head:refs/heads/<pr_branch>",
                 "needs-claude-audit` and `needs-codex-audit` to be re-applied",
             ):
