@@ -26,6 +26,26 @@ UPGRADE_REPORT_SCHEMA = "code_mower.upgradeReport.v1"
 WORKFLOW_BASELINES_REL_PATH = Path("templates") / "upgrade_workflow_baselines.json"
 EXIT_OK, EXIT_DRIFT, EXIT_ERROR = 0, 1, 2
 PIN_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,127}")
+PIN_ONLY_SCOPE_NOTE = (
+    "`--pin-only` updates only `tools/code_mower_standalone_pin.env` (when present) and "
+    "`.code-mower/AGENT_RULES.md`. Custom workflows are never modified; any `manual_review` "
+    "entries are advisory best-effort hints for manual update and do not affect `--check` exit status."
+)
+WORKFLOW_LITERAL_PIN_RE = re.compile(
+    r"(?<![A-Za-z0-9._/:@=-])(?i:code[-_.]+mower)(?:[ \t]*\[[A-Za-z0-9._, \t-]*\])?[ \t]*(?<!=)==(?!=)[ \t]*(?P<raw>[A-Za-z0-9._+*!-]+)"
+)
+COMPOUND_SPEC_TAIL_RE = re.compile(r"[ \t]*,[ \t]*(?:===|==|!=|<=|>=|~=|<>|<|>)")
+AGENT_RULES_POLICY_RE = re.compile(r"(?m)^-\s+\*\*Policy profile:\*\*\s+`([^`\r\n]+)`")
+AGENT_RULES_MAX_LINES_RE = re.compile(r"(?m)^-\s+\*\*PR size target:\*\*\s+`<=\s*([0-9]+)`")
+AGENT_RULES_BUILDERS_RE = re.compile(r"(?m)^-\s+\*\*Configured builders:\*\*\s+([^\r\n(]+)")
+AGENT_RULES_HISTORICAL_TEMPLATES: tuple[str, ...] = (
+    # v1.8.0 canonical template
+    "# Code Mower Agent Rules\n\nSingle canonical ruleset managed by Code Mower. Point `AGENTS.md` / `CLAUDE.md` here: `{pointer}`\n\n- **Policy profile:** `{profile_name}` (blocking severities: `{blocking}`)\n- **PR size target:** `<= {limit}` changed lines per PR\n{builders_line}\n\n"
+    "## Provenance and Cross-Vendor Review\n- End every agent-authored commit with a blank line and trailer `CODE_MOWER_BUILDER:<vendor>`, substituting your own active vendor identity (works on any branch name; enforced by PR-side author-exclusion).\n- Preserve builder trailers when amending, rebasing, or squashing commits.\n- Never self-audit your own PR, and never strip or mislabel builder provenance to bypass independent cross-vendor review.\n- Local preflight is advisory only; it does not replace revision-bound peer audits or `code-mower/gate`.\n\n"
+    "## Pre-Push Preflight and Focused Checks\n- Commit changes, then run `code-mower preflight --builder <vendor>` (using your own active vendor) before every push (including fix rounds; pass `--base <target-ref>` for non-default targets).\n- Fix blocking findings and rerun preflight on the updated commit; if preflight cannot run, report the blocker instead of self-auditing.\n- Run focused local tests and linters for the changed files before pushing.\n\n"
+    "## PR Size and Implementation Discipline\n- Keep each PR at `<= {limit}` changed lines whenever practical; split larger work into sequential stacked PRs.\n- Do not hand-roll complex parsers; prefer standard library modules or existing repository helpers.\n\n"
+    "## Repository-Level Workflow Upgrades\n- Follow `docs/upgrade-existing-repo.md` (and inspect drift with `code-mower migration setup-drift`) in a single repository-level upgrade PR; never open duplicate per-agent PRs for workflow or rules upgrades.\n- Review staged workflow diffs and validate regenerated workflows with `actionlint` before merging.\n",
+)
 HTTPS_REPO_URL_RE = re.compile(
     r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*"
 )
@@ -164,7 +184,7 @@ def _is_github_workflow_path(path: str) -> bool:
     return normalized.startswith(".github/workflows/") and normalized.endswith((".yml", ".yaml"))
 
 
-def _strip_yaml_comment(raw: str) -> str:
+def _split_yaml_comment(raw: str) -> tuple[str, str]:
     in_single, in_double = False, False
     for idx, ch in enumerate(raw):
         if ch == "'" and not in_double:
@@ -172,8 +192,13 @@ def _strip_yaml_comment(raw: str) -> str:
         elif ch == '"' and not in_single and (idx == 0 or raw[idx - 1] != "\\"):
             in_double = not in_double
         elif ch == "#" and not in_single and not in_double and (idx == 0 or raw[idx - 1].isspace()):
-            return raw[:idx].rstrip()
-    return raw.rstrip()
+            return raw[:idx], raw[idx:]
+    return raw, ""
+
+
+def _strip_yaml_comment(raw: str) -> str:
+    head, _ = _split_yaml_comment(raw)
+    return head.rstrip()
 
 
 def _unquote_yaml_value(raw: str) -> str:
@@ -211,7 +236,7 @@ def _extract_workflow_env_json(text: str, env_key: str) -> tuple[bool, Any]:
                 if isinstance(raw, str):
                     try:
                         return True, json.loads(raw)
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, ValueError, RecursionError):
                         return True, None
                 return True, raw
         return False, None
@@ -224,7 +249,7 @@ def _extract_workflow_env_json(text: str, env_key: str) -> tuple[bool, Any]:
             raw_val = _unquote_yaml_value(m.group(1))
             try:
                 return True, json.loads(raw_val)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 return True, None
     return False, None
 
@@ -1765,11 +1790,14 @@ def _read_utf8(path: Path, rel_path: str) -> str:
         raise UpgradeError(f"cannot read UTF-8 file {rel_path}: {exc}", config_valid=True) from exc
 
 
-def _resolve_config_path(repo_root: Path, config_arg: str | None) -> tuple[Path, str | None]:
-    root_cfg = _validate_managed_path(repo_root, "code-mower.yml")
+def _resolve_config_path(repo_root: Path, config_arg: str | None, *, allow_custom: bool = False) -> tuple[Path, str | None]:
     if config_arg is None:
+        root_cfg = _validate_managed_path(repo_root, "code-mower.yml")
         if not root_cfg.is_file():
-            raise UpgradeError("missing code-mower.yml; run `code-mower init` first")
+            raise UpgradeError(
+                "missing code-mower.yml; run `code-mower upgrade --pin <tag-or-sha> --pin-only` "
+                "for lightweight pin-only repos, or run `code-mower init` first to adopt canonical code-mower.yml workflows"
+            )
         return root_cfg, "code-mower.yml"
     cand = Path(config_arg).expanduser()
     if not cand.is_absolute() and ".." not in cand.parts and ((repo_root / cand).exists() or (repo_root / cand).is_symlink()):
@@ -1778,6 +1806,11 @@ def _resolve_config_path(repo_root: Path, config_arg: str | None) -> tuple[Path,
         if cand.is_symlink() or not cand.is_file():
             raise UpgradeError(f"invalid or missing config path: {config_arg}")
         resolved_path = cand.resolve()
+    if allow_custom:
+        if not resolved_path.is_file():
+            raise UpgradeError(f"invalid or missing config path: {config_arg}")
+        return resolved_path, (resolved_path.resolve().relative_to(repo_root.resolve()).as_posix() if resolved_path.resolve().is_relative_to(repo_root.resolve()) else resolved_path.name)
+    root_cfg = _validate_managed_path(repo_root, "code-mower.yml")
     if resolved_path.resolve() != root_cfg.resolve():
         raise UpgradeError("upgrade requires the repository root code-mower.yml so generated workflows stay consistent")
     if not root_cfg.is_file():
@@ -1847,7 +1880,7 @@ def _resolve_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str |
     raise UpgradeError(f"cannot infer active profile ({', '.join(sorted(map(str, profiles)))}); pass --profile <name>", config_valid=True)
 
 
-def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str | None, init_mod: Any) -> tuple[str, ...]:
+def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str | None, init_mod: Any, *, config_label: str = "code-mower.yml", skip_symlink_workflows: bool = False) -> tuple[str, ...]:
     owner = cfg.get("owner_surface")
     configured_builders: tuple[str, ...] | None = None
     if isinstance(owner, Mapping) and "lane_runner_builders" in owner:
@@ -1855,23 +1888,34 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
             raise UpgradeError("owner_surface.lane_runner_builders must be a list", config_valid=True)
         configured_lanes: list[str] = []
         for raw_item in owner["lane_runner_builders"]:
-            item_s = str(raw_item).strip()
+            if not isinstance(raw_item, str):
+                raise UpgradeError(
+                    f"invalid owner_surface.lane_runner_builders entry in {config_label}; builder names must be strings matching [a-z0-9][a-z0-9_-]*",
+                    config_valid=True,
+                )
+            item_s = raw_item.strip()
             if not item_s:
                 continue
             try:
                 configured_lanes.append(init_mod._canonical_builder_lane(item_s))
             except cm_config.ConfigError as exc:
-                raise UpgradeError(f"invalid owner_surface.lane_runner_builders entry: {exc}", config_valid=True) from exc
+                raise UpgradeError(
+                    f"invalid owner_surface.lane_runner_builders entry in {config_label}; builder names must match [a-z0-9][a-z0-9_-]*",
+                    config_valid=True,
+                ) from exc
         configured_builders = tuple(dict.fromkeys(configured_lanes))
     if builders_arg is not None:
         try:
             requested = tuple(init_mod._parse_builder_lanes(builders_arg))
         except cm_config.ConfigError as exc:
-            raise UpgradeError(str(exc), config_valid=True) from exc
+            raise UpgradeError(
+                "invalid --builders value; builder names must match [a-z0-9][a-z0-9_-]*",
+                config_valid=True,
+            ) from exc
         if configured_builders is not None and set(requested) != set(configured_builders):
             raise UpgradeError(
                 f"--builders ({', '.join(requested)}) conflicts with owner_surface.lane_runner_builders "
-                f"({', '.join(configured_builders) or 'none'}) in code-mower.yml; update code-mower.yml first",
+                f"({', '.join(configured_builders) or 'none'}) in {config_label}; update {config_label} first",
                 config_valid=True,
             )
         return configured_builders if configured_builders is not None else requested
@@ -1886,10 +1930,19 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
         except cm_config.ConfigError:
             return
 
+    def _existing_file(rel: str) -> Path | None:
+        try:
+            cand = _validate_managed_path(repo_root, rel)
+        except UpgradeError:
+            if skip_symlink_workflows and _is_github_workflow_path(rel):
+                return None
+            raise
+        return cand if cand.is_file() else None
+
     dispatch_candidates = [
         rel
         for rel in (".github/workflows/dispatch-lanes.yml", ".github/workflows/dispatch-lanes.yaml")
-        if _validate_managed_path(repo_root, rel).is_file()
+        if _existing_file(rel) is not None
     ]
     if len(dispatch_candidates) > 1:
         raise UpgradeError(
@@ -1899,7 +1952,10 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
     if dispatch_candidates:
         dispatch_rel = dispatch_candidates[0]
         dispatch_path = _validate_managed_path(repo_root, dispatch_rel)
-        found_lanes, parsed = _extract_workflow_env_json(_read_utf8(dispatch_path, dispatch_rel), "CODE_MOWER_BUILDER_LANES_JSON")
+        try:
+            found_lanes, parsed = _extract_workflow_env_json(_read_utf8(dispatch_path, dispatch_rel), "CODE_MOWER_BUILDER_LANES_JSON")
+        except (ValueError, RecursionError) as exc:
+            raise UpgradeError(f"invalid CODE_MOWER_BUILDER_LANES_JSON or YAML in {dispatch_rel}; pass --builders <lanes>", config_valid=True) from exc
         if found_lanes:
             if not isinstance(parsed, list):
                 raise UpgradeError(f"invalid CODE_MOWER_BUILDER_LANES_JSON in {dispatch_rel}; pass --builders <lanes>", config_valid=True)
@@ -1909,7 +1965,10 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
                 try:
                     detected.append(init_mod._canonical_builder_lane(item["lane"]))
                 except cm_config.ConfigError as exc:
-                    raise UpgradeError(f"invalid builder lane in {dispatch_rel}: {exc}; pass --builders <lanes>", config_valid=True) from exc
+                    raise UpgradeError(
+                        f"invalid builder lane in CODE_MOWER_BUILDER_LANES_JSON in {dispatch_rel}; builder names must match [a-z0-9][a-z0-9_-]*; pass --builders <lanes>",
+                        config_valid=True,
+                    ) from exc
             return tuple(dict.fromkeys(detected))
 
     known_lanes = set(getattr(init_mod, "BUILDER_DEFAULT_DOC_SLUGS", ("claude", "codex", "cursor", "devin"))) | set(
@@ -1951,7 +2010,7 @@ def _detect_builders(repo_root: Path, cfg: Mapping[str, Any], builders_arg: str 
             if _is_github_workflow_path(p) and p.endswith(".yml")
         ),
     })
-    repo_only = [{"path": p, "classification": "repo-only"} for p in builder_infra_paths if _validate_managed_path(repo_root, p).is_file()]
+    repo_only = [{"path": p, "classification": "repo-only"} for p in builder_infra_paths if _existing_file(p) is not None]
     hint = cm_migration._setup_drift_builder_hint(files=repo_only, builders_supplied=False)
     for x in hint.get("suggested_builders") or ():
         _add_lane(str(x))
@@ -4110,15 +4169,280 @@ def _match_prior_workflow_baseline(
     return None
 
 
+def _update_standalone_pin_ref_in_place(pin_text: str, pin_ref: str) -> str:
+    if "\r" in pin_text.replace("\r\n", "\n"):
+        raise UpgradeError(f"unsupported bare carriage return in {cm_migration.STANDALONE_PIN_RELATIVE_PATH}")
+    norm = pin_text.replace("\r\n", "\n")
+    out, lines = [], norm.splitlines(keepends=True)
+    ref_keys = [ln.partition("=")[0] for ln in lines if ln.strip() and not ln.lstrip().startswith("#") and "=" in ln and _parse_pin_assignment_key(ln.partition("=")[0]) == STANDALONE_REF_KEY]
+    has_export_assign = any(EXPORT_KEY_PREFIX_RE.fullmatch(k.strip()) for k in ref_keys)
+    has_standalone_export = any((s := re.sub(r"\s+#.*$", "", ln.strip()).strip()).startswith(("export ", "export\t")) and "=" not in s and STANDALONE_REF_KEY in s.split()[1:] for ln in lines)
+    need_export_line, emitted_ref = has_export_assign and not has_standalone_export, False
+    for ln in lines:
+        eol = "\n" if ln.endswith("\n") else ""
+        line_body = ln[:-1] if eol else ln
+        key, sep, raw_val = line_body.partition("=")
+        if not line_body.strip() or line_body.lstrip().startswith("#") or not sep or _parse_pin_assignment_key(key) != STANDALONE_REF_KEY:
+            out.append(ln)
+        elif not emitted_ref:
+            emitted_ref = True
+            _, comment = _split_yaml_comment(raw_val)
+            out.append(f'{STANDALONE_REF_KEY}="{pin_ref}"{f" {comment.lstrip()}" if comment else ""}{eol or ("\n" if need_export_line else "")}')
+            if need_export_line:
+                out.append(f"export {STANDALONE_REF_KEY}\n")
+    if not emitted_ref:
+        out.append(f'{"\n" if out and not out[-1].endswith("\n") else ""}{STANDALONE_REF_KEY}="{pin_ref}"\n')
+    return "".join(out)
+
+
+def _package_version_for_pin_ref(pin_ref: str) -> str | None:
+    from .release_identity import version_for_tag
+    try:
+        version, _ = version_for_tag(pin_ref if pin_ref.startswith("v") else f"v{pin_ref}")
+        return version
+    except ValueError:
+        return None
+
+
+def _safe_advisory_pin_version(ver: str) -> str:
+    try:
+        from packaging.version import InvalidVersion, Version
+        if Version(ver).local is None and not any(c.isspace() for c in ver):
+            return ver
+    except (ImportError, InvalidVersion, ValueError):
+        pass
+    return "<redacted>"
+
+
+def _literal_pin_matches_target(ver: str, target_version: str) -> bool:
+    try:
+        from packaging.version import InvalidVersion, Version
+        return Version(ver) == Version(target_version)
+    except (ImportError, InvalidVersion, ValueError):
+        return ver.lstrip("vV") == target_version
+
+
+def _matches_known_agent_rules_baseline(
+    existing_rules: str, *, max_pr_lines: int, builders: Sequence[str], policy_profile: str, cm_agent_rules: Any, baselines: Mapping[str, Any] | None = None,
+) -> bool:
+    norm = existing_rules.replace("\r\n", "\n")
+    if norm == cm_agent_rules.render_agent_rules_markdown(max_pr_lines=max_pr_lines, builders=builders, policy_profile=policy_profile):
+        return True
+    tokens = cm_agent_rules._validate_builders(builders)
+    blocking = "/".join(cm_agent_rules.POLICY_PROFILES[policy_profile].blocking_severities)
+    builders_line = (
+        f"- **Configured builders:** {', '.join(f'`{b}`' for b in tokens)} (each agent must substitute `<vendor>` with its own active vendor identity)."
+        if tokens
+        else "- **Builder vendor:** always substitute `<vendor>` with your own active agent vendor (e.g. `claude`, `codex`, `cursor`, `devin`)."
+    )
+    fmt_ctx = {"pointer": cm_agent_rules.AGENT_RULES_POINTER, "profile_name": policy_profile, "blocking": blocking, "limit": max_pr_lines, "builders_line": builders_line}
+    norm_sha = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+    extra = (baselines or {}).get("agent_rules")
+    candidates: list[Any] = [*AGENT_RULES_HISTORICAL_TEMPLATES, *(extra if isinstance(extra, Sequence) and not isinstance(extra, (str, bytes)) else ())]
+    for item in candidates:
+        if isinstance(item, str):
+            if item == norm_sha:
+                return True
+            try:
+                if item.format(**fmt_ctx) == norm:
+                    return True
+            except (KeyError, ValueError):
+                if item.replace("\r\n", "\n") == norm:
+                    return True
+    return False
+
+
+def _scan_workflow_pin_advisories(text: str, target_version: str, *, rel_path: str) -> list[dict[str, Any]]:
+    advisories: list[dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        if raw_line.lstrip().startswith("#"):
+            continue
+        code_part, _ = _split_yaml_comment(raw_line)
+        for m in WORKFLOW_LITERAL_PIN_RE.finditer(code_part):
+            found_raw, nxt = m.group("raw"), code_part[m.end() : m.end() + 1]
+            if "*" in found_raw or (nxt and nxt not in " \t'\",;)}]|&#") or not (found_raw[0].isdigit() or (found_raw[0] in ("v", "V") and len(found_raw) > 1 and found_raw[1].isdigit())) or COMPOUND_SPEC_TAIL_RE.match(code_part, m.end()):
+                continue
+            if _literal_pin_matches_target(found_raw, target_version):
+                continue
+            disp = _safe_advisory_pin_version(found_raw)
+            if (lineno, disp) not in seen:
+                seen.add((lineno, disp))
+                advisories.append({"path": rel_path, "line": lineno, "found_version": disp, "target_version": target_version, "advisory": True, "reason": "advisory: literal code-mower pin in custom workflow (not auto-edited by --pin-only)"})
+    return advisories
+
+
+def _run_pin_only_upgrade(
+    *, repo_root: Path, mode: str, pin: str | None, builders: str | None, config: str | None, profile: str | None,
+    no_actionlint: bool, replace_wrappers: bool, replace_docs: bool, replace_workflows: bool, force: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Update standalone pin file (when present) and AGENT_RULES.md; emit read-only workflow pin hints."""
+    if bad := [f for f, on in (("--profile", profile is not None), ("--replace-wrappers", replace_wrappers), ("--replace-docs", replace_docs), ("--replace-workflows", replace_workflows)) if on]:
+        raise UpgradeError(f"--pin-only cannot be combined with {', '.join(bad)}")
+    if pin is None:
+        raise UpgradeError("--pin-only requires --pin <tag-or-sha>")
+    pin_ref = _validate_pin_ref(pin)
+    target_version = _package_version_for_pin_ref(pin_ref)
+    from . import agent_rules as cm_agent_rules
+    from .policy_profiles import POLICY_PROFILE_NAMES, policy_profile_from_config
+
+    planned_files, writes, warnings, manual_review, preserved, loaded_cfg = [], [], [], [], set(), {}
+    cfg_target, cfg_rel = _resolve_config_path(repo_root, config, allow_custom=True) if config is not None else (_validate_managed_path(repo_root, "code-mower.yml"), "code-mower.yml")
+    if cfg_target.is_file():
+        try:
+            loaded_cfg = cm_config.load_config(cfg_target)
+        except cm_config.ConfigError as exc:
+            detail = _format_yaml_error_safe(exc.__cause__) if (exc.__cause__ is not None and getattr(exc.__cause__, "problem_mark", None) is not None) else _sanitize_lint_error_message(str(exc), ())
+            raise UpgradeError(f"invalid config: {detail}") from exc
+        except RecursionError as exc:
+            raise UpgradeError(f"config YAML exceeds maximum nesting depth: {cfg_rel or 'code-mower.yml'}") from exc
+        preserved.add(cfg_rel or "code-mower.yml")
+
+    counts = {"created": 0, "updated": 0, "unchanged": 0, "preserved": 0, "skipped": 0}
+    def _record(rel_path: str, existing: str | None, rendered: str, fmode: int, *, mode_drifted: bool = False, extra: Mapping[str, Any] | None = None) -> bool:
+        meta = dict(extra) if extra else {}
+        if existing is not None and existing == rendered and not mode_drifted:
+            counts["unchanged"] += 1
+            planned_files.append({"path": rel_path, "status": "unchanged", "added_lines": 0, "removed_lines": 0, **meta})
+            return False
+        added, removed = (len(rendered.splitlines()), 0) if existing is None else _count_diff_lines(existing, rendered)
+        counts["created" if existing is None else "updated"] += 1
+        writes.append((rel_path, rendered, fmode))
+        planned_files.append({"path": rel_path, "status": "create" if existing is None else "update", "added_lines": added, "removed_lines": removed, **meta})
+        return True
+
+    pin_rel, pin_path = cm_migration.STANDALONE_PIN_RELATIVE_PATH, _validate_managed_path(repo_root, cm_migration.STANDALONE_PIN_RELATIVE_PATH)
+    if pin_path.is_file():
+        existing_pin = _read_utf8(pin_path, pin_rel)
+        if "\r" in existing_pin.replace("\r\n", "\n"):
+            raise UpgradeError(f"unsupported bare carriage return in {pin_rel}")
+        norm_pin = existing_pin.replace("\r\n", "\n")
+        try:
+            _parse_standalone_pin_ref_strict(norm_pin)
+        except (UpgradeError, ValueError) as exc:
+            raise UpgradeError(f"invalid {STANDALONE_REF_KEY} value in {pin_rel}") from exc
+        if any(ln.strip() and not ln.lstrip().startswith("#") and ("=" not in ln or _parse_pin_assignment_key(ln.partition("=")[0]) != STANDALONE_REF_KEY) for ln in norm_pin.splitlines()):
+            preserved.add("standalone_pin")
+        _record(pin_rel, existing_pin, _update_standalone_pin_ref_in_place(norm_pin, pin_ref), stat.S_IMODE(pin_path.stat().st_mode))
+    else:
+        counts["skipped"] += 1
+        planned_files.append({"path": pin_rel, "status": "skipped", "added_lines": 0, "removed_lines": 0, "reason": "absent"})
+
+    rules_rel, rules_path = cm_agent_rules.AGENT_RULES_PATH, _validate_managed_path(repo_root, cm_agent_rules.AGENT_RULES_PATH)
+    agent_rules_ignored = cm_agent_rules.agent_rules_ignored_by_gitignore(repo_root)
+    if agent_rules_ignored:
+        warnings.append(f"{rules_rel}: currently ignored by .gitignore; replace '.code-mower/' with '**/.code-mower/', '!/.code-mower/', '/.code-mower/*', and '!/.code-mower/AGENT_RULES.md' so the canonical rules file can be tracked in git")
+    existing_rules = _read_utf8(rules_path, rules_rel) if rules_path.is_file() else None
+    has_cfg_policy = isinstance(loaded_cfg.get("audit"), Mapping) and "policy_profile" in loaded_cfg["audit"]
+    try:
+        cfg_policy = policy_profile_from_config(loaded_cfg).name if loaded_cfg else cm_agent_rules.DEFAULT_POLICY_PROFILE
+    except ValueError as exc:
+        raise UpgradeError(f"invalid config: audit.policy_profile must be one of {', '.join(POLICY_PROFILE_NAMES)}") from exc
+    policy_profile, max_pr_lines, existing_builders = cfg_policy, cm_agent_rules.DEFAULT_MAX_PR_LINES, ()
+    existing_policy = cm_agent_rules.DEFAULT_POLICY_PROFILE
+    if existing_rules is not None:
+        meta_err = f"invalid metadata in {rules_rel}: expected valid policy profile ({', '.join(POLICY_PROFILE_NAMES)}), PR size target, and builder identifiers ([a-z0-9][a-z0-9_-]*)"
+        if m := AGENT_RULES_POLICY_RE.search(existing_rules):
+            try:
+                existing_policy = cm_agent_rules._validate_policy_profile(m.group(1).strip())
+                if not has_cfg_policy:
+                    policy_profile = existing_policy
+            except ValueError as exc:
+                if not force:
+                    raise UpgradeError(meta_err) from exc
+        if m := AGENT_RULES_MAX_LINES_RE.search(existing_rules):
+            try:
+                max_pr_lines = cm_agent_rules._validate_max_pr_lines(int(m.group(1)))
+            except ValueError as exc:
+                if not force:
+                    raise UpgradeError(meta_err) from exc
+        if m := AGENT_RULES_BUILDERS_RE.search(existing_rules):
+            try:
+                if not (tokens := re.findall(r"`([^`\r\n]+)`", m.group(1))):
+                    raise ValueError("configured builders line contains no valid builder tokens")
+                existing_builders = cm_agent_rules._validate_builders(tokens)
+            except ValueError as exc:
+                if not force:
+                    raise UpgradeError(meta_err) from exc
+    init_mod = cm_migration._load_init_module()
+    has_cfg_builders = isinstance(loaded_cfg.get("owner_surface"), Mapping) and "lane_runner_builders" in loaded_cfg["owner_surface"]
+    builder_lanes = existing_builders if (builders is None and not has_cfg_builders and existing_builders) else _detect_builders(repo_root, loaded_cfg, builders, init_mod, config_label=cfg_rel or "code-mower.yml", skip_symlink_workflows=True)
+    rendered_rules = cm_agent_rules.render_agent_rules_markdown(max_pr_lines=max_pr_lines, builders=builder_lanes, policy_profile=policy_profile)
+    is_canonical = True
+    if existing_rules is not None and not force:
+        wf_baselines = _load_workflow_baselines(_resolve_template_source_root(init_mod, repo_root), Path(init_mod.__file__).resolve().parent)
+        is_canonical = _matches_known_agent_rules_baseline(existing_rules, max_pr_lines=max_pr_lines, builders=existing_builders, policy_profile=existing_policy, cm_agent_rules=cm_agent_rules, baselines=wf_baselines)
+    if existing_rules is not None and not force and not is_canonical:
+        counts["preserved"] += 1
+        preserved.add(rules_rel)
+        planned_files.append({"path": rules_rel, "status": "preserved", "added_lines": 0, "removed_lines": 0, "reason": "locally customized .code-mower/AGENT_RULES.md kept; rerun with --force to overwrite or merge manually"})
+        warnings.append(f"{rules_rel}: local customizations detected; preserved untouched (rerun with --force to overwrite or merge manually)")
+        manual_review.append({"path": rules_rel, "line": 1, "found_version": "customized", "target_version": target_version, "advisory": True, "reason": "locally customized .code-mower/AGENT_RULES.md preserved; rerun with --force to overwrite or merge manually"})
+    else:
+        cur_mode = stat.S_IMODE(rules_path.stat().st_mode) if existing_rules is not None else 0o644
+        eff_mode = _effective_update_mode(cur_mode, 0o644) if existing_rules is not None else 0o644
+        _record(rules_rel, existing_rules, rendered_rules, eff_mode, mode_drifted=(existing_rules is not None and (cur_mode & 0o777) != eff_mode), extra={"gitignore_ignored": True} if agent_rules_ignored else None)
+
+    github_dir, wf_dir = repo_root / ".github", repo_root / ".github" / "workflows"
+    if not github_dir.is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
+        custom_wfs = sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"} and not p.is_symlink() and p.is_file())
+        if custom_wfs:
+            preserved.add("custom_workflows")
+            wf_reason = "custom workflow not modified by --pin-only (SHA/non-release pin not mapped to PyPI version)" if target_version is None else "custom workflow not modified by --pin-only"
+            if target_version is None:
+                warnings.append(f"pin ref {pin_ref} is not a release tag; SHA/non-release pins are not mapped to PyPI versions, so custom workflow version hints were skipped")
+            for wf in custom_wfs:
+                rel_path = f".github/workflows/{wf.name}"
+                counts["preserved"] += 1
+                planned_files.append({"path": rel_path, "status": "preserved", "added_lines": 0, "removed_lines": 0, "reason": wf_reason})
+                if target_version is not None:
+                    try:
+                        wf_text = wf.read_text(encoding="utf-8")
+                    except (UnicodeDecodeError, OSError):
+                        warnings.append(f"{rel_path}: skipped advisory workflow scan (unreadable UTF-8)")
+                        continue
+                    manual_review.extend(_scan_workflow_pin_advisories(wf_text, target_version, rel_path=rel_path))
+
+    planned_files.sort(key=lambda item: item["path"])
+    lint_status = "skipped_by_flag" if no_actionlint else "skipped_no_changes"
+    if mode == "apply":
+        applied_paths: list[str] = []
+        try:
+            for rel_path, text, file_mode in writes:
+                _atomic_write(repo_root, rel_path, text, file_mode)
+                applied_paths.append(rel_path)
+        except (UpgradeError, OSError) as exc:
+            msg = f"{exc} (partial apply; already updated: {', '.join(applied_paths)})" if applied_paths else str(exc)
+            raise (UpgradeError(msg, config_valid=True, actionlint=lint_status) if (applied_paths or not isinstance(exc, UpgradeError)) else exc) from exc
+
+    has_changes = bool(counts["created"] or counts["updated"])
+    return {
+        "schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "pin_only": True, "scope_note": PIN_ONLY_SCOPE_NOTE,
+        "status": "drift" if (mode == "check" and has_changes) else "ok", "repo_root": str(repo_root),
+        "profile": None, "pin_ref": pin_ref, "package_version": target_version, "builders": list(builder_lanes),
+        "preserved_customizations": sorted(preserved), "preserved_overrides": [], "obsolete_managed_workflows": [],
+        "warnings": warnings, "manual_review": manual_review, "summary": counts, "files": planned_files,
+        "validation": {"config_valid": None, "actionlint": lint_status, "agent_rules_ignored_by_gitignore": agent_rules_ignored},
+    }, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
+
 def run_upgrade(
     *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
     builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
     replace_wrappers: bool = False, replace_docs: bool = False, replace_workflows: bool = False,
+    pin_only: bool = False, force: bool = False,
 ) -> tuple[dict[str, Any], int]:
     mode, raw_repo = ("check" if check else ("dry-run" if dry_run else "apply")), Path(repo).expanduser()
     if raw_repo.is_symlink() or not raw_repo.is_dir():
         raise UpgradeError(f"invalid or symlinked repo root: {raw_repo}")
     repo_root = raw_repo.resolve()
+    if pin_only:
+        return _run_pin_only_upgrade(
+            repo_root=repo_root, mode=mode, pin=pin, builders=builders, config=config, profile=profile,
+            no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs,
+            replace_workflows=replace_workflows, force=force,
+        )
+    if force:
+        raise UpgradeError("--force is only supported with --pin-only")
     config_path, config_rel = _resolve_config_path(repo_root, config)
     try:
         loaded_cfg = cm_config.load_config(config_path)
@@ -4563,8 +4887,13 @@ def run_upgrade(
 
 def render_upgrade_text(report: Mapping[str, Any]) -> str:
     s, v = report["summary"], report["validation"]
+    is_pin_only = bool(report.get("pin_only"))
     changed = [f for f in report["files"] if f["status"] in {"create", "update", "chmod"}]
+    preserved_files = [f for f in report["files"] if f["status"] == "preserved" and f.get("reason")]
     custom_wrappers = [f for f in report["files"] if f["status"] == "preserved_custom"]
+    skipped_files = [f for f in report["files"] if f["status"] == "skipped"]
+    warnings = report.get("warnings") or []
+    manual_review = report.get("manual_review") or []
     overrides = report.get("preserved_overrides") or []
     obsolete = report.get("obsolete_managed_workflows") or []
     next_map = {
@@ -4576,16 +4905,41 @@ def render_upgrade_text(report: Mapping[str, Any]) -> str:
         next_line = next_map[report["mode"]]
     elif obsolete:
         next_line = "review and remove obsolete managed workflow(s) manually, then rerun --check."
+    elif is_pin_only and manual_review:
+        next_line = "managed pin-only files are up to date; review advisory workflow hint(s) above manually if needed."
     else:
         next_line = "repository is already up to date; no changes needed."
+    repo_scope = "mode: pin-only" if is_pin_only else f"profile: {report['profile']}"
+    config_state = "not-required" if is_pin_only else ("valid" if v["config_valid"] else "invalid")
+    summary_line = f"Summary: {s['created']} created, {s['updated']} updated, {s['unchanged']} unchanged, {s['preserved']} preserved"
+    if "skipped" in s:
+        summary_line += f", {s['skipped']} skipped"
     return "\n".join([
-        f"Code Mower upgrade ({report['mode']})", f"Repo: {report['repo_root']} (profile: {report['profile']})",
+        f"Code Mower upgrade ({report['mode']}{', pin-only' if is_pin_only else ''})",
+        f"Repo: {report['repo_root']} ({repo_scope})",
         f"Builders: {', '.join(report['builders']) or 'none'}", f"Pin ref: {report['pin_ref'] or 'none'}",
         f"Preserved: {', '.join(report['preserved_customizations']) or 'none'}",
-        f"Validation: config={'valid' if v['config_valid'] else 'invalid'}, actionlint={v['actionlint']}",
-        f"Summary: {s['created']} created, {s['updated']} updated, {s['unchanged']} unchanged, {s['preserved']} preserved",
+        f"Validation: config={config_state}, actionlint={v['actionlint']}",
+        *([f"Note: {report['scope_note']}"] if report.get("scope_note") else []),
+        summary_line,
         *(f"  {f['status'].upper()} {f['path']} (+{f['added_lines']}/-{f['removed_lines']})" for f in changed),
+        *(f"  PRESERVED {f['path']} ({f['reason']})" for f in preserved_files),
+        *(f"  SKIPPED {f['path']} ({f.get('reason', 'skipped')})" for f in skipped_files),
         *(f"  PRESERVED_CUSTOM {f['path']} (local edits kept; pass {'--replace-docs' if _is_lane_doc_path(f['path']) else '--replace-wrappers'} to overwrite)" for f in custom_wrappers),
+        *([f"Warnings ({len(warnings)}):", *(f"  WARNING {w}" for w in warnings)] if warnings else []),
+        *(
+            [
+                f"Advisory manual review hints ({len(manual_review)}):",
+                *(
+                    f"  ADVISORY {m['path']}:{m['line']}: found {m['found_version']}"
+                    + (f" (target {m['target_version']})" if m.get("target_version") else "")
+                    + f"; {m['reason']}"
+                    for m in manual_review
+                ),
+            ]
+            if manual_review
+            else []
+        ),
         *(
             [
                 f"Preserved overrides ({len(overrides)}):",
@@ -4616,6 +4970,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     mg = p.add_mutually_exclusive_group()
     mg.add_argument("--dry-run", action="store_true", help="Preview changes without modifying disk")
     mg.add_argument("--check", action="store_true", help="Exit 1 on drift without modifying disk")
+    p.add_argument(
+        "--pin-only",
+        action="store_true",
+        help=(
+            "Update only tools/code_mower_standalone_pin.env (when present) and "
+            ".code-mower/AGENT_RULES.md without requiring code-mower.yml. Custom "
+            "workflows are never modified; any manual_review entries are advisory "
+            "best-effort hints and do not affect --check exit status."
+        ),
+    )
+    p.add_argument("--force", action="store_true", help="Overwrite locally customized .code-mower/AGENT_RULES.md during --pin-only upgrades")
     p.add_argument("--json", action="store_true", help="Emit JSON report")
     p.add_argument("--no-actionlint", action="store_true", help="Skip actionlint validation")
     p.add_argument("--replace-wrappers", action="store_true", help="Overwrite customized tools/ wrapper scripts")
@@ -4624,7 +4989,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(argv)
     mode = "check" if args.check else ("dry-run" if args.dry_run else "apply")
     try:
-        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers, replace_docs=args.replace_docs, replace_workflows=args.replace_workflows)
+        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers, replace_docs=args.replace_docs, replace_workflows=args.replace_workflows, pin_only=args.pin_only, force=args.force)
     except (UpgradeError, OSError) as exc:
         cfg_ok, lint_st = (exc.config_valid, exc.actionlint) if isinstance(exc, UpgradeError) else (False, "skipped")
         if args.json:
