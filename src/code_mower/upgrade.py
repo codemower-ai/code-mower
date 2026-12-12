@@ -4192,12 +4192,12 @@ def _validate_standalone_pin_shell_lines(norm_pin: str, rel_path: str) -> None:
         if code_part.endswith("\\") or (not (code_part.startswith("'") and code_part.endswith("'")) and ("$(" in code_part or "`" in code_part)):
             raise UpgradeError(err)
         try:
-            lx = shlex.shlex(code_part, posix=True, punctuation_chars=";|&<>")
+            lx = shlex.shlex(code_part, posix=True, punctuation_chars=";|&<>()")
             lx.whitespace_split, lx.commenters = True, ""
             toks = list(lx)
         except ValueError as exc:
             raise UpgradeError(err) from exc
-        if len(toks) > 1 or (toks and toks[0] in {";", "|", "&", "<", ">", "<<", ">>", "&&", "||"}):
+        if len(toks) > 1 or (toks and toks[0] in {";", "|", "&", "<", ">", "<<", ">>", "&&", "||", "(", ")"}):
             raise UpgradeError(err)
 
 
@@ -4372,37 +4372,33 @@ def _run_pin_only_upgrade(
     except ValueError as exc:
         raise UpgradeError(f"invalid config: audit.policy_profile must be one of {', '.join(POLICY_PROFILE_NAMES)}") from exc
     policy_profile, max_pr_lines, existing_builders = cfg_policy, cm_agent_rules.DEFAULT_MAX_PR_LINES, ()
-    existing_policy = cm_agent_rules.DEFAULT_POLICY_PROFILE
+    existing_policy, invalid_rules_meta = cm_agent_rules.DEFAULT_POLICY_PROFILE, False
     if existing_rules is not None:
-        meta_err = f"invalid metadata in {rules_rel}: expected valid policy profile ({', '.join(POLICY_PROFILE_NAMES)}), PR size target, and builder identifiers ([a-z0-9][a-z0-9_-]*)"
         if m := AGENT_RULES_POLICY_RE.search(existing_rules):
             try:
                 existing_policy = cm_agent_rules._validate_policy_profile(m.group(1).strip())
                 if not has_cfg_policy:
                     policy_profile = existing_policy
-            except ValueError as exc:
-                if not force:
-                    raise UpgradeError(meta_err) from exc
+            except ValueError:
+                invalid_rules_meta = True
         if m := AGENT_RULES_MAX_LINES_RE.search(existing_rules):
             try:
                 max_pr_lines = cm_agent_rules._validate_max_pr_lines(int(m.group(1)))
-            except ValueError as exc:
-                if not force:
-                    raise UpgradeError(meta_err) from exc
+            except ValueError:
+                invalid_rules_meta = True
         if m := AGENT_RULES_BUILDERS_RE.search(existing_rules):
             try:
                 if not (tokens := re.findall(r"`([^`\r\n]+)`", m.group(1))):
                     raise ValueError("configured builders line contains no valid builder tokens")
                 existing_builders = cm_agent_rules._validate_builders(tokens)
-            except ValueError as exc:
-                if not force:
-                    raise UpgradeError(meta_err) from exc
+            except ValueError:
+                invalid_rules_meta = True
     init_mod = cm_migration._load_init_module()
     has_cfg_builders = isinstance(loaded_cfg.get("owner_surface"), Mapping) and "lane_runner_builders" in loaded_cfg["owner_surface"]
     builder_lanes = existing_builders if (builders is None and not has_cfg_builders and existing_builders) else _detect_builders(repo_root, loaded_cfg, builders, init_mod, config_label=cfg_rel or "code-mower.yml", skip_symlink_workflows=True)
     rendered_rules = cm_agent_rules.render_agent_rules_markdown(max_pr_lines=max_pr_lines, builders=builder_lanes, policy_profile=policy_profile)
-    is_canonical = True
-    if existing_rules is not None and not force:
+    is_canonical = not invalid_rules_meta
+    if existing_rules is not None and not force and is_canonical:
         wf_baselines = _load_workflow_baselines(_resolve_template_source_root(init_mod, repo_root), Path(init_mod.__file__).resolve().parent)
         is_canonical = _matches_known_agent_rules_baseline(existing_rules, max_pr_lines=max_pr_lines, builders=existing_builders, policy_profile=existing_policy, cm_agent_rules=cm_agent_rules, baselines=wf_baselines)
     if existing_rules is not None and not force and not is_canonical:

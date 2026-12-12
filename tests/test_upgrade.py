@@ -3725,7 +3725,10 @@ class UpgradeTests(unittest.TestCase):
             with patch.object(cm_agent_rules, "render_agent_rules_markdown", side_effect=lambda **kw: orig_render(**kw) + "\n## New Canonical v1.9 Section\n"):
                 hist_r, hist_c = upgrade.run_upgrade(repo=repo, pin="v1.9.0", builders="claude", pin_only=True, no_actionlint=True)
             self.assertTrue((hist_c, hist_r["summary"]["updated"]) == (upgrade.EXIT_OK, 2) and "## New Canonical v1.9 Section" in rules_file.read_text(encoding="utf-8"))
-            rules_file.write_text("- **Policy profile:** `regulated`\n- **PR size target:** `<= 400` changed lines per PR\n- **Configured builders:** `secret-BAD!`\n", encoding="utf-8")
+            rules_file.write_text("- **Policy profile:** `regulated`\n- **PR size target:** `<= 400` changed lines per PR\n- **Configured builders:** claude and codex (secret-BAD-meta)\n", encoding="utf-8")
+            pin_file.write_bytes(b'CODE_MOWER_STANDALONE_REF="v1.7.0"\n')
+            co_r, co_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
+            self.assertTrue((co_c, co_r["summary"]["updated"], pin_file.read_bytes()) == (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_REF="v1.8.0"\n') and "secret-BAD-meta" not in json.dumps(co_r) and any(f["path"] == ".code-mower/AGENT_RULES.md" and f["status"] == "preserved" for f in co_r["files"]))
             rep_r, rep_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, force=True, no_actionlint=True)
             rep_txt = rules_file.read_text(encoding="utf-8")
             self.assertTrue((rep_c, rep_r["builders"]) == (upgrade.EXIT_OK, ["codex"]) and "- **Policy profile:** `regulated`" in rep_txt and "- **PR size target:** `<= 400`" in rep_txt and "- **Configured builders:** `codex`" in rep_txt)
@@ -3736,9 +3739,9 @@ class UpgradeTests(unittest.TestCase):
             pin_file.write_bytes(b'CODE_MOWER_STANDALONE_EXTRA="keep"\r\n')
             crlf_r, crlf_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
             self.assertEqual((crlf_c, crlf_r["summary"]["updated"], pin_file.read_bytes()), (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_EXTRA="keep"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n'))
-            pin_file.write_bytes(b'CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower"\n  CODE_MOWER_STANDALONE_REF=\'v1.8.0\'\n')
+            pin_file.write_bytes(b'CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\n  CODE_MOWER_STANDALONE_REF=\'v1.8.0\'\n')
             canon_r, canon_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
-            self.assertTrue((canon_c, canon_r["summary"]["updated"], pin_file.read_bytes()) == (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n') and "standalone_pin" in canon_r["preserved_customizations"])
+            self.assertTrue((canon_c, canon_r["summary"]["updated"], pin_file.read_bytes()) == (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_SOURCE_DIR="/opt/cache;code-mower (v1)"\nCODE_MOWER_STANDALONE_REF="v1.8.0"\n') and "standalone_pin" in canon_r["preserved_customizations"])
             pin_file.write_bytes(b"CODE_MOWER_STANDALONE_REF='v1.7.0'\nexport CODE_MOWER_STANDALONE_REF=\"v1.7.0\"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n")
             dup_r, dup_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, no_actionlint=True)
             self.assertEqual((dup_c, dup_r["summary"]["updated"], pin_file.read_bytes()), (upgrade.EXIT_OK, 1, b'CODE_MOWER_STANDALONE_REF="v1.8.0"\nexport CODE_MOWER_STANDALONE_REF # scope=children\n'))
@@ -3746,7 +3749,7 @@ class UpgradeTests(unittest.TestCase):
             with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
                 unr_r, unr_c = upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, check=True, no_actionlint=True)
             self.assertTrue(unr_c == upgrade.EXIT_OK and any("unreadable directory" in w for w in unr_r["warnings"]))
-            for bad_pin in (b'# comment\rCODE_MOWER_STANDALONE_REPO=other/repo\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', b'CODE_MOWER_STANDALONE_REF="v1.7.0" # inline\rOTHER=1\n', b'CODE_MOWER_STANDALONE_REF="v1.7.0"\rCODE_MOWER_STANDALONE_EXTRA="keep"', 'CODE_MOWER_STANDALONE_REF="v1.7.0"\u2028CODE_MOWER_STANDALONE_EXTRA="x"\n'.encode(), b'echo foo=bar\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', b"cat <<'EOF'\nCODE_MOWER_STANDALONE_REF=\"v1.7.0\"\nEOF\n", b'MSG="hello\nCODE_MOWER_STANDALONE_REF="v1.7.0"\nworld"\n', b'FOO=bar \\\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n'):
+            for bad_pin in (b'# comment\rCODE_MOWER_STANDALONE_REPO=other/repo\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', b'CODE_MOWER_STANDALONE_REF="v1.7.0" # inline\rOTHER=1\n', b'CODE_MOWER_STANDALONE_REF="v1.7.0"\rCODE_MOWER_STANDALONE_EXTRA="keep"', 'CODE_MOWER_STANDALONE_REF="v1.7.0"\u2028CODE_MOWER_STANDALONE_EXTRA="x"\n'.encode(), b'echo foo=bar\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n', b'ARR=(\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n)\n', b"cat <<'EOF'\nCODE_MOWER_STANDALONE_REF=\"v1.7.0\"\nEOF\n", b'MSG="hello\nCODE_MOWER_STANDALONE_REF="v1.7.0"\nworld"\n', b'FOO=bar \\\nCODE_MOWER_STANDALONE_REF="v1.7.0"\n'):
                 pin_file.write_bytes(bad_pin)
                 with self.assertRaises(upgrade.UpgradeError):
                     upgrade.run_upgrade(repo=repo, pin="v1.8.0", builders="codex", pin_only=True, check=True, no_actionlint=True)
@@ -3779,8 +3782,7 @@ class UpgradeTests(unittest.TestCase):
                 (lambda: (rules_path.unlink(missing_ok=True), (repo / ".github" / "workflows" / "dispatch-lanes.yml").write_text('name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: \'[{"lane": "secret-BAD-disp!"}]\'\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n', encoding="utf-8")), ["--config", "custom-config.yml"], "CODE_MOWER_BUILDER_LANES_JSON", "secret-BAD-disp!"),
                 (lambda: (rules_path.unlink(missing_ok=True), (repo / ".github" / "workflows" / "dispatch-lanes.yml").write_text(f"name: D\non: workflow_dispatch\nenv:\n  CODE_MOWER_BUILDER_LANES_JSON: '[{ '9' * 5000 }]'\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")), ["--config", "custom-config.yml"], "dispatch-lanes.yml", "9" * 100),
                 (lambda: (rules_path.unlink(missing_ok=True), (repo / ".github" / "workflows" / "dispatch-lanes.yml").write_text("[" * 2000 + "]" * 2000 + "\n", encoding="utf-8")), ["--config", "custom-config.yml"], "dispatch-lanes.yml", "RecursionError"),
-                (lambda: ((repo / ".github" / "workflows" / "dispatch-lanes.yml").unlink(missing_ok=True), rules_path.write_text("- **Policy profile:** `secret-BAD-meta`\n", encoding="utf-8")), ["--config", "custom-config.yml"], "AGENT_RULES.md", "secret-BAD-meta"),
-                (lambda: (rules_path.unlink(missing_ok=True), (repo / "tools").mkdir(exist_ok=True), (repo / "tools" / "code_mower_standalone_pin.env").write_text('CODE_MOWER_STANDALONE_REF="secret;bad-pin!"\n', encoding="utf-8")), ["--config", "custom-config.yml"], "CODE_MOWER_STANDALONE_REF", "secret;bad-pin!"),
+                (lambda: ((repo / ".github" / "workflows" / "dispatch-lanes.yml").unlink(missing_ok=True), rules_path.unlink(missing_ok=True), (repo / "tools").mkdir(exist_ok=True), (repo / "tools" / "code_mower_standalone_pin.env").write_text('CODE_MOWER_STANDALONE_REF="secret;bad-pin!"\n', encoding="utf-8")), ["--config", "custom-config.yml"], "CODE_MOWER_STANDALONE_REF", "secret;bad-pin!"),
             ):
                 setup_fn()
                 out = io.StringIO()
