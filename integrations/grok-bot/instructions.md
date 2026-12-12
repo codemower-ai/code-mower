@@ -47,7 +47,7 @@ repository governed by Code Mower.
 
 When `codex-audit-blocked` or `claude-audit-blocked` is applied to a `builder:grok-bot` PR for an audited head SHA (`<PR_HEAD_SHA>`):
 
-1. **Check out and verify head SHA freshness & live lane state:** Check out the PR branch/SHA first and verify `<PR_HEAD_SHA>` matches **both** the current remote PR head and local `git rev-parse HEAD`, that the live PR still carries `<lane>-audit-blocked` without `<lane>-audit-done`, and that `code-mower/gate` is not `SUCCESS` for `<PR_HEAD_SHA>`. If the PR has moved past `<PR_HEAD_SHA>` or the block was already cleared (e.g., newer direct-comment PASS or maintainer decision override), **skip the stale wakeup** and exit without pushing. Use the latest `attested()` publication comment below strictly as the verified source of findings.
+1. **Check out and verify head SHA freshness & live lane state:** Check out the PR branch/SHA first and verify `<PR_HEAD_SHA>` matches **both** the current remote PR head and local `git rev-parse HEAD`, that the live PR still carries `<lane>-audit-blocked` without `<lane>-audit-done` (if both labels are briefly present while `apply_label_decision()` is settling, retry the live label check with a bounded timeout up to 30s before skipping), and that `code-mower/gate` is not `SUCCESS` for `<PR_HEAD_SHA>`. If the PR has moved past `<PR_HEAD_SHA>` or the block was already cleared (e.g., newer direct-comment PASS or maintainer decision override), **skip the stale wakeup** and exit without pushing. Use the latest `attested()` publication comment below strictly as the verified source of findings.
 2. **Fetch, attest, and extract findings directly from the verified publication comment for `<PR_HEAD_SHA>`:**
    ```bash
    gh api repos/owner/repo
@@ -63,7 +63,7 @@ When `codex-audit-blocked` or `claude-audit-blocked` is applied to a `builder:gr
    code-mower preflight --builder grok --base origin/<base-branch> --lane "${PREFLIGHT_LANE:-auto}"
    ```
    (Use `--base origin/main` or omit `--base` for `main`; always pass `--base origin/<base-branch>` for non-default target branches.) Require `preflight` to exit `0` before pushing: on exit `1` (blocking findings), fix, recommit, and rerun; on exit `2` or any other non-zero CLI/auth/execution error, **stop without pushing** and report the blocker to the maintainer.
-6. **Push:** Push the verified commit to the same PR branch. Fresh audits for the new head SHA require `needs-claude-audit` and `needs-codex-audit` to be re-applied by the repo's trusted dispatcher, maintainer request, or configured auto-rearm workflow (never self-applied by Grok Bot).
+6. **Push:** Immediately before `git push`, re-confirm the remote PR head is still `<PR_HEAD_SHA>` and the same verified `BLOCKED` verdict is still current (if the PR moved, a maintainer cleared the block, or a newer PASS arrived on `<PR_HEAD_SHA>`, **stop without pushing**). Otherwise push the verified commit to the same PR branch. Fresh audits for the new head SHA require `needs-claude-audit` and `needs-codex-audit` to be re-applied by the repo's trusted dispatcher, maintainer request, or configured auto-rearm workflow (never self-applied by Grok Bot).
 
 ## 5. Strict Authority Guardrails (Never Violate)
 

@@ -52,7 +52,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual(set(triggers), {"fix-blocked-audit", "self-update-cli"})
             fix_t = triggers["fix-blocked-audit"]
             self.assertEqual((fix_t["event"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["stale_event_policy"]), ("pull_request.labeled", [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, "skip_if_head_sha_mismatch"))
-            self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_lane_still_blocked": True})
+            self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_lane_still_blocked": True, "label_settle_retry_seconds": 30})
             self.assertEqual(
                 fix_t["findings_source_guard"],
                 {
@@ -107,6 +107,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertEqual(guardrails["required_merge_check"], "code-mower/gate")
             self.assertEqual(guardrails["external_auditors"], ["claude", "codex"])
             self.assertIs(guardrails["require_preflight_exit_zero_before_push"], True)
+            self.assertIs(guardrails["recheck_head_and_blocked_verdict_before_push"], True)
             self.assertEqual(guardrails["on_preflight_nonzero_error"], "stop_without_pushing_and_escalate")
             self.assertEqual((preflight.EXIT_PASS, preflight.EXIT_BLOCKED, preflight.EXIT_ERROR), (0, 1, 2))
             for flag in ("allow_self_audit", "allow_audit_label_mutations", "allow_self_approve", "allow_admin_merge_bypass", "allow_repo_workflow_upgrade_prs"):
@@ -150,7 +151,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             self.assertNotIn("or its exact two-part check", fix_loop_norm)
             for phrase in (
                 "skip the stale wakeup", "remote pr head", "manual substitute",
-                "`<lane>-audit-blocked` without `<lane>-audit-done`", "`code-mower/gate` is not `success`",
+                "`<lane>-audit-blocked` without `<lane>-audit-done`", "retry the live label check with a bounded timeout up to 30s", "`code-mower/gate` is not `success`",
                 'flatten every page\'s `jobs` array from `/actions/runs/<run_id>/jobs` into `run["publication_jobs"]`',
                 "trusted, isolated host installation outside the pr checkout",
                 "never import from an editable checkout inside the pr workspace",
@@ -164,6 +165,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "if a minimized title provides too little detail to verify the defect or write a sound fix without guessing, **stop and escalate to the maintainer**",
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
+                "immediately before `git push`, re-confirm the remote pr head is still `<pr_head_sha>` and the same verified `blocked` verdict is still current",
                 "needs-claude-audit` and `needs-codex-audit` to be re-applied",
             ):
                 self.assertIn(phrase, fix_loop_norm, f"{vendor} fix-loop missing {phrase!r}")

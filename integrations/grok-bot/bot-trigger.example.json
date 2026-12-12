@@ -19,7 +19,8 @@
         "checkout_pr_branch_first": true,
         "require_remote_pr_head_match": true,
         "require_local_head_match": true,
-        "require_live_lane_still_blocked": true
+        "require_live_lane_still_blocked": true,
+        "label_settle_retry_seconds": 30
       },
       "findings_source_guard": {
         "authoritative_source": "latest_attested_publication_comment",
@@ -42,16 +43,11 @@
         "allow_comment_fallback": false,
         "on_omitted_truncated_or_ambiguous_findings": "stop_and_escalate_to_maintainer"
       },
-      "wakeup_commands": [
-        "gh api repos/${REPO}",
-        "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments",
-        "gh api repos/${REPO}/actions/runs/${RUN_ID}",
-        "gh api --paginate --slurp repos/${REPO}/actions/runs/${RUN_ID}/jobs"
-      ],
+      "wakeup_commands": ["gh api repos/${REPO}", "gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments", "gh api repos/${REPO}/actions/runs/${RUN_ID}", "gh api --paginate --slurp repos/${REPO}/actions/runs/${RUN_ID}/jobs"],
       "optional_inspection_commands": ["code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"],
       "post_commit_env": {"PREFLIGHT_LANE": "auto"},
       "post_commit_commands": ["code-mower preflight --builder grok --base origin/${PR_BASE_REF} --lane ${PREFLIGHT_LANE}"],
-      "goal": "Check out the PR branch, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD (skip stale wakeups), verify the latest publication comment via audit_publication.attested() (completed local-audit-publication.yml run + receipt job binding comment_id to canonical metadata SHA-256 + rendered body matching CODE_MOWER_AUDIT_RUN body_sha256), require verdict BLOCKED (skip if PASS; stop and escalate if UNKNOWN/missing/unattested/omitted/truncated or if minimized titles lack detail), fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:grok, require post-commit preflight (--lane ${PREFLIGHT_LANE}, default auto or claude/codex) exit 0 (stop without pushing on error), and push."
+      "goal": "Check out the PR branch, verify ${PR_HEAD_SHA} matches remote PR head and local git rev-parse HEAD and live lane is still blocked (retrying up to 30s if blocked+done labels are settling), verify the latest publication comment via isolated audit_publication.attested() with no superseding direct-comment verdict, require verdict BLOCKED with complete non-empty findings, fix P0/P1/P2 findings with tests, commit with CODE_MOWER_BUILDER:grok, require post-commit preflight (--lane ${PREFLIGHT_LANE}) exit 0, recheck remote head and verified BLOCKED verdict immediately before push (stop without pushing if superseded), and push."
     },
     {
       "id": "self-update-cli",
@@ -71,6 +67,7 @@
     "allow_repo_workflow_upgrade_prs": false,
     "require_preflight_exit_zero_before_push": true,
     "on_preflight_nonzero_error": "stop_without_pushing_and_escalate",
+    "recheck_head_and_blocked_verdict_before_push": true,
     "required_merge_check": "code-mower/gate",
     "external_auditors": ["claude", "codex"]
   }
