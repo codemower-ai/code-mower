@@ -28,7 +28,7 @@ EXIT_OK, EXIT_DRIFT, EXIT_ERROR = 0, 1, 2
 MAX_READ_BYTES, GIT_TIMEOUT_SECONDS = 1024 * 1024, 5.0
 
 _REPO_SLUG_RE = re.compile(r"^(?P<owner>[A-Za-z0-9][A-Za-z0-9._-]{0,99})/(?P<name>[A-Za-z0-9][A-Za-z0-9._-]{0,99})$")
-_SCP_REMOTE_RE = re.compile(r"^(?:[^@\s/:]+@)?[^:\s/]+:(?P<path>[^\s]+)$")
+_SCP_REMOTE_RE = re.compile(r"^(?:[^@\s/:]+@)?(?P<host>[^:\s/]+):(?P<path>[^\s]+)$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 
 
@@ -75,7 +75,7 @@ def _normalize_branch(raw: object) -> str | None:
 
 
 def parse_git_remote_slug(remote_url: str) -> str | None:
-    """Extract a validated `owner/repo` slug from an HTTPS or SSH Git remote URL."""
+    """Extract a validated `owner/repo` slug from a GitHub HTTPS or SSH remote URL."""
     url = remote_url.strip()
     if not url or "\x00" in url:
         return None
@@ -83,13 +83,15 @@ def parse_git_remote_slug(remote_url: str) -> str | None:
         try:
             parsed = urlparse(url)
             _ = parsed.port
-            if not parsed.hostname:
-                return None
-            raw_path = parsed.path
+            host, raw_path = (parsed.hostname or "").lower(), parsed.path
         except ValueError:
             return None
+    elif (match := _SCP_REMOTE_RE.fullmatch(url)) is not None:
+        host, raw_path = match.group("host").lower(), match.group("path")
     else:
-        raw_path = m.group("path") if (m := _SCP_REMOTE_RE.fullmatch(url)) else ""
+        return None
+    if host != "github.com":
+        return None
     cleaned = raw_path.strip("/")
     return _normalize_repo_slug(cleaned[:-4] if cleaned.endswith(".git") else cleaned)
 
@@ -103,21 +105,25 @@ def _lstat_or_none(path: Path) -> os.stat_result | None:
         raise CompanionError("FS_ERROR", f"unable to inspect path: {path.name}") from exc
 
 
-def _read_config_repo_metadata(repo_root: Path) -> tuple[str | None, str | None]:
-    cfg_path = repo_root / "code-mower.yml"
+def _read_config_repo_entries(repo_root: Path) -> list[tuple[str | None, str | None]]:
+    try:
+        resolved_root = repo_root.resolve(strict=True)
+    except OSError:
+        return []
+    cfg_path = resolved_root / "code-mower.yml"
     st = _lstat_or_none(cfg_path)
     if st is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_READ_BYTES:
-        return None, None
+        return []
     try:
-        if not cfg_path.resolve(strict=True).is_relative_to(repo_root):
-            return None, None
+        if not cfg_path.resolve(strict=True).is_relative_to(resolved_root):
+            return []
         data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        return None, None
+        return []
     repos = data.get("repositories") if isinstance(data, Mapping) else None
-    if isinstance(repos, list) and repos and isinstance(repos[0], Mapping):
-        return _normalize_repo_slug(repos[0].get("slug")), _normalize_branch(repos[0].get("default_branch"))
-    return None, None
+    if not isinstance(repos, list):
+        return []
+    return [(_normalize_repo_slug(item.get("slug")), _normalize_branch(item.get("default_branch"))) for item in repos if isinstance(item, Mapping)]
 
 
 def _run_git(repo_root: Path, args: Sequence[str]) -> str | None:
@@ -130,13 +136,23 @@ def _run_git(repo_root: Path, args: Sequence[str]) -> str | None:
 
 def detect_repo_metadata(repo_root: Path) -> tuple[str, str, str | None]:
     """Detect `(repo_slug, repo_slug_source, default_branch)` from config or git."""
-    cfg_slug, default_branch = _read_config_repo_metadata(repo_root)
+    entries = _read_config_repo_entries(repo_root)
+    remote_url = _run_git(repo_root, ("remote", "get-url", "origin"))
+    remote_slug = parse_git_remote_slug(remote_url) if remote_url else None
+    cfg_slug: str | None = None
+    default_branch: str | None = None
+    if len(entries) == 1:
+        cfg_slug, default_branch = entries[0]
+    elif len(entries) > 1 and remote_slug:
+        matched = next(((s, b) for s, b in entries if s and s.casefold() == remote_slug.casefold()), None)
+        if matched is not None:
+            cfg_slug, default_branch = matched
     if cfg_slug and cfg_slug != DEFAULT_REPO_SLUG:
         slug, slug_source = cfg_slug, "code-mower.yml"
+    elif remote_slug:
+        slug, slug_source = remote_slug, "git-remote"
     else:
-        remote_url = _run_git(repo_root, ("remote", "get-url", "origin"))
-        remote_slug = parse_git_remote_slug(remote_url) if remote_url else None
-        slug, slug_source = (remote_slug, "git-remote") if remote_slug else ((cfg_slug or DEFAULT_REPO_SLUG), ("code-mower.yml" if cfg_slug else "default"))
+        slug, slug_source = (cfg_slug or DEFAULT_REPO_SLUG), ("code-mower.yml" if cfg_slug else "default")
     if default_branch is None:
         origin_head = _run_git(repo_root, ("symbolic-ref", "--short", "refs/remotes/origin/HEAD"))
         if origin_head and origin_head.startswith("origin/"):
@@ -187,7 +203,13 @@ def resolve_output_path(repo_root: Path | str, spec: CompanionVendorSpec, *, out
     if not raw_text or "\x00" in raw_text:
         raise CompanionError("INVALID_OUTPUT_PATH", "output path must be non-empty and contain no NUL bytes")
     raw = Path(raw_text)
-    rel = next((raw.relative_to(b) for b in (resolved_root, Path(str(repo_root)).absolute()) if raw.is_relative_to(b)), None) if raw.is_absolute() else raw
+    if raw.is_absolute():
+        rel = next((raw.relative_to(b) for b in (resolved_root, Path(str(repo_root)).absolute()) if raw.is_relative_to(b)), None)
+        if rel is None:
+            matched_parent = next((p for p in reversed(raw.parents) if p.resolve(strict=False) == resolved_root), None)
+            rel = raw.relative_to(matched_parent) if matched_parent is not None else None
+    else:
+        rel = raw
     if rel is None:
         raise CompanionError("PATH_OUTSIDE_REPO", "output path must be contained inside --repo-root")
     parts = [part for part in rel.parts if part not in {"", "."}]
@@ -233,11 +255,11 @@ def _read_existing_file(path: Path) -> str | None:
         raise CompanionError("FS_ERROR", "unable to read existing companion file") from exc
 
 
-def _atomic_write_text(target: Path, content: str, *, repo_root: Path, spec: CompanionVendorSpec, out_path: Path | str | None) -> None:
+def _atomic_write_text(target: Path, content: str, *, repo_root: Path, spec: CompanionVendorSpec, rel_output: str) -> None:
     tmp_path: Path | None = None
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        resolve_output_path(repo_root, spec, out_path=out_path)
+        resolve_output_path(repo_root, spec, out_path=rel_output)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False) as fh:
             tmp_path = Path(fh.name)
             fh.write(content)
@@ -284,7 +306,7 @@ def run_companion_init(*, vendor: str, repo_root: Path | str = ".", out_path: Pa
         return payload, EXIT_OK
     managed_prefix = f"{GENERATED_MARKER_PREFIX}(vendor={spec.vendor},"
     if existing is None or existing.startswith(managed_prefix) or force:
-        _atomic_write_text(target_path, rendered, repo_root=resolved_root, spec=spec, out_path=out_path)
+        _atomic_write_text(target_path, rendered, repo_root=resolved_root, spec=spec, rel_output=rel_output)
         payload.update({"status": "created" if existing is None else "updated", "changed": True, "ok": True})
         return payload, EXIT_OK
     payload.update({"status": "conflict", "changed": False, "ok": False, "error": f"{rel_output} exists and is not managed for {spec.vendor}; re-run with --force to overwrite"})

@@ -106,6 +106,8 @@ class CompanionInitTests(unittest.TestCase):
             ("git@github.com:octo-org/demo-repo.git", "octo-org/demo-repo"),
             ("ssh://git@github.com:22/octo-org/demo-repo.git", "octo-org/demo-repo"),
             ("https://gitlab.example/a/b/c.git", None),
+            ("https://gitlab.example/octo-org/demo-repo.git", None),
+            ("git@gitlab.example:octo-org/demo-repo.git", None),
             ("/local/bare.git", None),
             ("https://[bad/owner/repo.git", None),
             ("https://github.com:notaport/owner/repo.git", None),
@@ -116,8 +118,14 @@ class CompanionInitTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
             subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:demo-org/service.git"], check=True)
             self.assertEqual(companion.detect_repo_metadata(repo)[:2], ("demo-org/service", "git-remote"))
+            # Multi-repo config selects the entry matching origin instead of entry 0.
+            (repo / "code-mower.yml").write_text("version: 1\nrepositories:\n  - slug: other/first\n    default_branch: main\n  - slug: demo-org/service\n    default_branch: release\n", encoding="utf-8")
+            self.assertEqual(companion.detect_repo_metadata(repo), ("demo-org/service", "code-mower.yml", "release"))
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(companion.detect_repo_metadata(Path(tmp)), ("owner/repo", "default", None))
+            # Multi-repo config with no matching remote falls back safely instead of picking entry 0.
+            repo = Path(tmp)
+            (repo / "code-mower.yml").write_text("version: 1\nrepositories:\n  - slug: other/first\n    default_branch: main\n  - slug: other/second\n    default_branch: dev\n", encoding="utf-8")
+            self.assertEqual(companion.detect_repo_metadata(repo), ("owner/repo", "default", None))
 
     def test_path_traversal_and_symlink_escape_are_rejected_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
@@ -125,6 +133,10 @@ class CompanionInitTests(unittest.TestCase):
             for bad_out in ("../escape.md", "sub/../../escape.md", str(outside / "escape.md"), ".", ""):
                 code, out, _ = _run_cli(["companion", "init", "--vendor", "devin-bot", "--repo-root", str(repo), "--out", bad_out, "--json"])
                 self.assertEqual((code, json.loads(out)["ok"]), (2, False), f"expected failure for --out {bad_out!r}")
+
+            code, out, _ = _run_cli(["companion", "init", "--vendor", "devin-bot", "--repo-root", str(repo), "--out", str(repo / "custom/devin.md"), "--json"])
+            self.assertEqual((code, json.loads(out)["status"]), (0, "created"))
+            self.assertTrue((repo / "custom/devin.md").is_file())
 
             (repo / "linked").symlink_to(outside)
             code_l, out_l, _ = _run_cli(["companion", "init", "--vendor", "devin-bot", "--repo-root", str(repo), "--out", "linked/devin.md", "--json"])
