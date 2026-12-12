@@ -1505,7 +1505,7 @@ class CodexAuditPrTests(unittest.TestCase):
         large_ctx = cap._CodexWrapperReviewContext("big.py | 9000 +\n", "OVERSIZED_DIFF_BODY\n", True, 2_000_000, 1000, 1000)
         with mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "_build_codex_wrapper_review_context", return_value=large_ctx), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake_run):
             cap.run_codex_review(cfg, wt_path, "trusted plan context")
-        self.assertTrue(len(seen_runs) == 2 and all("--skip-git-repo-check" not in r[0] and "review" not in r[0] and r[1] == str(wt_path) and "Verdict policy: any P0/P1 -> BLOCKED" in r[2] and "git diff origin/main...HEAD" in r[2] and "OVERSIZED_DIFF_BODY" not in r[2] for r in seen_runs))
+        self.assertTrue(len(seen_runs) == 2 and all("--skip-git-repo-check" not in r[0] and "review" not in r[0] and r[1] == str(wt_path) and "Verdict policy: any P0/P1 -> BLOCKED" in r[2] and "git diff --no-ext-diff --no-textconv origin/main...HEAD" in r[2] and "OVERSIZED_DIFF_BODY" not in r[2] for r in seen_runs))
 
 
 if __name__ == "__main__":
