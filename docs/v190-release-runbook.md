@@ -90,27 +90,34 @@ Use disposable environments and the retained wheel for:
   privacy, and capability-gated lifecycle-summary regression checks; and
 - two independent installation or upgrade passes in clean environments.
 
-Run the installed-wheel offline rehearsal for `self-update` and `runners` from
-outside the repository checkout so `site-packages` from the retained wheel is
-tested rather than `src/`:
+Run the installed-wheel offline rehearsal for `self-update` and `runners` using
+tests extracted directly from `$RELEASE_SHA` into a temporary directory outside
+the repository checkout so `site-packages` from the retained wheel is tested
+rather than a working tree or `src/`:
 
 ```bash
-REPO_ROOT="$PWD"
+git fetch origin "$RELEASE_SHA"
 WHEEL="$CANDIDATE_DIR/code_mower-1.9.0-py3-none-any.whl"
 shasum -a 256 "$WHEEL"
 REHEARSAL_TMP="$(mktemp -d)"
+mkdir -p "$REHEARSAL_TMP/home" "$REHEARSAL_TMP/src_tests"
+git archive "$RELEASE_SHA" tests/test_self_update.py tests/test_runners.py \
+  | tar -x -C "$REHEARSAL_TMP/src_tests"
 python3.12 -m venv "$REHEARSAL_TMP/venv"
-"$REHEARSAL_TMP/venv/bin/python" -m pip install --no-cache-dir "$WHEEL" pytest
+env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="/usr/bin:/bin" \
+  PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
+  "$REHEARSAL_TMP/venv/bin/python" -P -m pip install "$WHEEL" pytest
 (
   cd "$REHEARSAL_TMP"
-  test "$(env -u PYTHONPATH "$REHEARSAL_TMP/venv/bin/code-mower" --version)" = "code-mower 1.9.0"
-  env -u PYTHONPATH "$REHEARSAL_TMP/venv/bin/code-mower" self-update --help >/dev/null
-  env -u PYTHONPATH "$REHEARSAL_TMP/venv/bin/code-mower" runners --help >/dev/null
-  env -u PYTHONPATH "$REHEARSAL_TMP/venv/bin/python" -P -c \
+  test "$(env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/code-mower" --version)" = "code-mower 1.9.0"
+  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/code-mower" self-update --help >/dev/null
+  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/code-mower" runners --help >/dev/null
+  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/python" -P -c \
     'import pathlib, sys, code_mower; p = pathlib.Path(code_mower.__file__).resolve(); assert p.is_relative_to(pathlib.Path(sys.argv[1]).resolve()), p' \
     "$REHEARSAL_TMP/venv"
-  env -u PYTHONPATH "$REHEARSAL_TMP/venv/bin/python" -P -m pytest -q \
-    "$REPO_ROOT/tests/test_self_update.py" "$REPO_ROOT/tests/test_runners.py"
+  env -i HOME="$REHEARSAL_TMP/home" TMPDIR="$REHEARSAL_TMP" PATH="$REHEARSAL_TMP/venv/bin:/usr/bin:/bin" "$REHEARSAL_TMP/venv/bin/python" -P -m pytest -q \
+    "$REHEARSAL_TMP/src_tests/tests/test_self_update.py" \
+    "$REHEARSAL_TMP/src_tests/tests/test_runners.py"
 )
 rm -rf "$REHEARSAL_TMP"
 ```
@@ -196,18 +203,26 @@ verification pinned strictly to `1.9.0` against canonical PyPI (without
 mutating any active production runner):
 
 ```bash
+REINSTALL_BIN="$(command -v code-mower)"
+test "$("$REINSTALL_BIN" --version)" = "code-mower 1.9.0"
 TMP_RUNNER_DIR="$(mktemp -d)"
+TMP_RUNNER_HOME="$TMP_RUNNER_DIR/home"
 TMP_RUNNER_VENV="$TMP_RUNNER_DIR/audit-runner-venv"
+mkdir -p "$TMP_RUNNER_HOME"
 python3.12 -m venv "$TMP_RUNNER_VENV"
-env -u PIP_NO_INDEX -u PIP_EXTRA_INDEX_URL -u PIP_FIND_LINKS \
+env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
+  PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
   PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
   PIP_INDEX_URL=https://pypi.org/simple/ \
-  code-mower self-update --check --skip-runner-venv --json
-env -u PIP_NO_INDEX -u PIP_EXTRA_INDEX_URL -u PIP_FIND_LINKS \
-  PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 \
-  PIP_INDEX_URL=https://pypi.org/simple/ \
-  code-mower runners upgrade --venv-path "$TMP_RUNNER_VENV" --target 1.9.0 --json
-code-mower runners status --venv-path "$TMP_RUNNER_VENV" --json
+  "$REINSTALL_BIN" runners upgrade --venv-path "$TMP_RUNNER_VENV" --target 1.9.0 --json
+env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
+  PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
+  "$TMP_RUNNER_VENV/bin/code-mower" runners status --venv-path "$TMP_RUNNER_VENV" --json
+env -i HOME="$TMP_RUNNER_HOME" TMPDIR="$TMP_RUNNER_DIR" \
+  PATH="$TMP_RUNNER_VENV/bin:/usr/bin:/bin" \
+  "$TMP_RUNNER_VENV/bin/code-mower" self-update --version 1.9.0 --check --skip-runner-venv --json \
+  | "$TMP_RUNNER_VENV/bin/python" -P -c \
+    'import json, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["current_version"] == "1.9.0" and data["target_version"] == "1.9.0" and data["status"] == "up_to_date", data'
 test "$("$TMP_RUNNER_VENV/bin/python" -P -m code_mower.cli --version)" = "code-mower 1.9.0"
 rm -rf "$TMP_RUNNER_DIR"
 ```
