@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import hashlib
+import json
 import math
 import os
 import re
@@ -20,6 +22,7 @@ from typing import Any, NamedTuple
 from . import audit_publication
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 LANE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MULTILINE)
 ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
@@ -64,6 +67,30 @@ DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE = (
 )
 _SAFE_GIT_ARGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.pager=cat", "-c", "protocol.file.allow=never")
 _DIFF_FLAGS = ("diff", "--no-color", "--no-textconv", "--no-relative", "--no-ext-diff", "--ignore-submodules=none")
+
+
+def _validate_digest(value: object, label: str = "digest") -> str:
+    if not isinstance(value, str) or DIGEST_RE.fullmatch(value) is None:
+        raise ValueError(f"invalid {label}: expected 64-char lowercase hex SHA-256")
+    return value
+
+
+def compute_policy_digest(
+    *,
+    policy_profile: str | None = None,
+    decision_context: str = "",
+) -> str:
+    """Return a deterministic SHA-256 digest of effective blocker policy and active decisions."""
+    canonical = json.dumps(
+        {
+            "policy_profile": (policy_profile or "").strip().lower(),
+            "decision_context": str(decision_context or "").strip(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
 def _validate_sha(value: object, label: str = "sha") -> str:
@@ -148,6 +175,8 @@ class DeltaAuditContext:
     delta: IncrementalDelta | None = None
     prior_base_sha: str | None = None
     current_base_sha: str | None = None
+    prior_policy_digest: str | None = None
+    current_policy_digest: str | None = None
 
     def __post_init__(self) -> None:
         _validate_lane(self.lane)
@@ -158,6 +187,10 @@ class DeltaAuditContext:
             _validate_sha(self.prior_base_sha, "prior_base_sha")
         if self.current_base_sha is not None:
             _validate_sha(self.current_base_sha, "current_base_sha")
+        if self.prior_policy_digest is not None:
+            _validate_digest(self.prior_policy_digest, "prior_policy_digest")
+        if self.current_policy_digest is not None:
+            _validate_digest(self.current_policy_digest, "current_policy_digest")
         if self.prior_verdict is not None and self.prior_verdict not in {"PASS", "BLOCKED"}:
             raise ValueError(f"invalid prior_verdict: {self.prior_verdict!r}")
         if self.delta is not None and (self.prev_head_sha is None or self.delta.prev_sha != self.prev_head_sha or self.delta.head_sha != self.current_head_sha):
@@ -244,13 +277,15 @@ def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_he
         verdict = None
     raw_base = payload.get("base_sha")
     prior_base = raw_base if isinstance(raw_base, str) and SHA_RE.fullmatch(raw_base) else None
-    return PriorFindingsResult(comment_sha, sanitized[0], sanitized[1], True, verdict), prior_base
+    raw_policy = payload.get("policy_digest")
+    prior_policy = raw_policy if isinstance(raw_policy, str) and DIGEST_RE.fullmatch(raw_policy) else None
+    return PriorFindingsResult(comment_sha, sanitized[0], sanitized[1], True, verdict), prior_base, prior_policy
 
 
 def _extract_prior_findings_with_base(
     comments: Iterable[Mapping[str, Any]], *, lane: str, current_head_sha: str,
     max_findings: int = DEFAULT_MAX_FINDINGS, trusted_authors: Collection[str] | None = None,
-) -> tuple[PriorFindingsResult, str | None]:
+) -> tuple[PriorFindingsResult, str | None, str | None]:
     expected_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
     if type(max_findings) is not int or not (1 <= max_findings <= MAX_ALLOWED_FINDINGS):
         raise ValueError(f"max_findings must be an int in 1..{MAX_ALLOWED_FINDINGS}")
@@ -280,14 +315,16 @@ def _extract_prior_findings_with_base(
             verdict = meta["verdict"]
             raw_base = meta.get("base_sha")
             prior_base = raw_base if isinstance(raw_base, str) and SHA_RE.fullmatch(raw_base) else None
+            raw_policy = meta.get("policy_digest")
+            prior_policy = raw_policy if isinstance(raw_policy, str) and DIGEST_RE.fullmatch(raw_policy) else None
             raw_pub = meta.get("findings")
             if not isinstance(raw_pub, list):
-                return PriorFindingsResult(meta["head_sha_start"], (), False, verdict != "BLOCKED", verdict), prior_base
+                return PriorFindingsResult(meta["head_sha_start"], (), False, verdict != "BLOCKED", verdict), prior_base, prior_policy
             total = meta.get("findings_total")
             sanitized = _sanitize_findings_list(raw_pub, max_findings=max_findings, upstream_truncated=bool(meta.get("findings_truncated")) or (type(total) is int and total > len(raw_pub)))
             if sanitized is not None:
-                return PriorFindingsResult(meta["head_sha_start"], sanitized[0], sanitized[1], True, verdict), prior_base
-            return PriorFindingsResult(meta["head_sha_start"], (), False, False, verdict), prior_base
+                return PriorFindingsResult(meta["head_sha_start"], sanitized[0], sanitized[1], True, verdict), prior_base, prior_policy
+            return PriorFindingsResult(meta["head_sha_start"], (), False, False, verdict), prior_base, prior_policy
         has_findings_marker = (
             ANY_FINDINGS_MARKER_RE.search(body) is not None or "CODE_MOWER_AUDIT_FINDINGS" in body
         )
@@ -297,12 +334,12 @@ def _extract_prior_findings_with_base(
         if body.count(pass_tr) == 1 and block_tr not in body and requeue_tr not in body:
             header_shas = HEAD_SHA_LINE_RE.findall(body)
             if len(header_shas) == 1 and header_shas[0] != current_sha:
-                return PriorFindingsResult(header_shas[0], (), False, not has_findings_marker, "PASS"), None
+                return PriorFindingsResult(header_shas[0], (), False, not has_findings_marker, "PASS"), None, None
         if body.count(block_tr) == 1 and pass_tr not in body and requeue_tr not in body:
             header_shas = HEAD_SHA_LINE_RE.findall(body)
             if len(header_shas) == 1 and header_shas[0] != current_sha:
-                return PriorFindingsResult(header_shas[0], (), False, False, "BLOCKED"), None
-    return PriorFindingsResult(None, (), False, True, None), None
+                return PriorFindingsResult(header_shas[0], (), False, False, "BLOCKED"), None, None
+    return PriorFindingsResult(None, (), False, True, None), None, None
 
 
 def extract_prior_findings_from_comments(
@@ -452,25 +489,30 @@ def compute_merge_base_sha(
 
 def build_delta_audit_context(
     comments: Iterable[Mapping[str, Any]], *, repo_path: Path, lane: str, current_head_sha: str,
-    current_base_sha: str | None = None,
+    current_base_sha: str | None = None, current_policy_digest: str | None = None,
     max_findings: int = DEFAULT_MAX_FINDINGS, max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES,
     timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, trusted_authors: Collection[str] | None = None,
 ) -> DeltaAuditContext:
     """Build complete delta re-audit context from PR comments and local git repo."""
     normalized_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
     validated_base = _validate_sha(current_base_sha, "current_base_sha") if current_base_sha is not None else None
-    extracted, prior_base = _extract_prior_findings_with_base(
+    validated_policy = _validate_digest(current_policy_digest, "current_policy_digest") if current_policy_digest is not None else None
+    extracted, prior_base, prior_policy = _extract_prior_findings_with_base(
         comments, lane=normalized_lane, current_head_sha=current_sha,
         max_findings=max_findings, trusted_authors=trusted_authors,
     )
     if extracted.prev_head_sha is None:
-        return DeltaAuditContext(lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=None, current_base_sha=validated_base)
+        return DeltaAuditContext(
+            lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=None,
+            current_base_sha=validated_base, current_policy_digest=validated_policy,
+        )
     delta = compute_incremental_delta(repo_path, prev_sha=extracted.prev_head_sha, head_sha=current_sha, max_diff_bytes=max_diff_bytes, timeout_seconds=timeout_seconds)
     return DeltaAuditContext(
         lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=extracted.prev_head_sha,
         prior_findings=extracted.findings, findings_truncated=extracted.truncated,
         findings_available=extracted.findings_available, prior_verdict=extracted.prior_verdict, delta=delta,
         prior_base_sha=prior_base, current_base_sha=validated_base,
+        prior_policy_digest=prior_policy, current_policy_digest=validated_policy,
     )
 
 
@@ -479,7 +521,7 @@ def is_incremental_delta_usable(
     *,
     policy_context_unchanged: bool = True,
 ) -> bool:
-    """Return True only after a prior BLOCKED round with complete findings, matching base, and intact delta."""
+    """Return True only after a prior BLOCKED round with complete findings, matching base & policy, and intact delta."""
     if not policy_context_unchanged:
         return False
     if context.prev_head_sha is None:
@@ -489,6 +531,8 @@ def is_incremental_delta_usable(
     if not context.findings_available or context.findings_truncated or not context.prior_findings:
         return False
     if not context.prior_base_sha or not context.current_base_sha or context.prior_base_sha != context.current_base_sha:
+        return False
+    if not context.prior_policy_digest or not context.current_policy_digest or context.prior_policy_digest != context.current_policy_digest:
         return False
     delta = context.delta
     if delta is None or delta.history_rewritten or delta.truncated or delta.changed_files_truncated:

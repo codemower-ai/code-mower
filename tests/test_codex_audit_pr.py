@@ -1501,12 +1501,13 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertIn(delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE, fb_prompt)
         self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, fb_prompt)
 
-        # Context-free built-in `codex exec review --base` route also receives Round-1 exhaustive guidance,
-        # preserves opted-in user developer_instructions when ignore_user_config=False, and encodes valid TOML.
+        # Context-free built-in `codex exec review --base` route receives ONLY static Round-1 guidance in argv;
+        # when user config.toml has private developer_instructions (ignore_user_config=False), NEVER put private
+        # text into argv — route Round-1 guidance via stdin prompt so user config.toml stays file-backed and untouched.
         import tomllib
         toml_sample = 'Policy 🚀: keep "quotes" \\ paths\nline2\x7f'
         self.assertEqual(tomllib.loads(f"developer_instructions = {cap._encode_toml_basic_string(toml_sample)}")["developer_instructions"], toml_sample)
-        seen_cmds: list[list[str]] = []
+        seen_calls: list[tuple[list[str], str]] = []
         with tempfile.TemporaryDirectory() as tmp:
             wt = Path(tmp) / "wt"
             wt.mkdir()
@@ -1514,15 +1515,32 @@ class CodexAuditPrTests(unittest.TestCase):
             codex_home.mkdir()
             (codex_home / "config.toml").write_text('developer_instructions = "Keep custom policy 🚀."\n', encoding="utf-8")
             def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-                seen_cmds.append(list(command))
+                seen_calls.append((list(command), str(kwargs.get("input") or "")))
                 return subprocess.CompletedProcess(command, 0, stdout="No blockers.", stderr="")
-            with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False), mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=fake_run):
+            with (
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False),
+                mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
+                mock.patch.object(cap, "_build_codex_wrapper_review_context", return_value=review_ctx),
+                mock.patch.object(cap, "run_subprocess_with_progress", side_effect=fake_run),
+            ):
                 cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True), wt)
                 cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True, ignore_user_config=False), wt)
-            # Private user developer_instructions must be redacted in progress logs and CalledProcessError/TimeoutExpired.
+            # Even when wrapper diff is truncated and falls back to `codex exec review --base`, private user text
+            # never enters argv and user config.toml is not overwritten by `-c developer_instructions=...`.
+            trunc_ctx = cap._CodexWrapperReviewContext(
+                stat="big", diff="", was_truncated=True, full_diff_bytes=2000, included_diff_bytes=0, hard_limit_bytes=1000,
+            )
+            with (
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False),
+                mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
+                mock.patch.object(cap, "_build_codex_wrapper_review_context", return_value=trunc_ctx),
+                mock.patch.object(cap, "run_subprocess_with_progress", side_effect=fake_run),
+            ):
+                cap.run_codex_review(cap.AuditConfig(github_token="", repo_paths={}, disable_venv=True, ignore_user_config=False), wt)
+            # Inline developer_instructions arg is also redacted in progress logs and CalledProcessError.
             progress_buf = StringIO()
             failing_cfg = cap.AuditConfig(
-                github_token="", repo_paths={}, disable_venv=True, ignore_user_config=False,
+                github_token="", repo_paths={}, disable_venv=True,
                 progress=cap.AuditProgress("codex-audit", stream=progress_buf, heartbeat_seconds=0),
             )
             with (
@@ -1536,13 +1554,16 @@ class CodexAuditPrTests(unittest.TestCase):
             logged_progress = urllib.parse.unquote(progress_buf.getvalue())
             self.assertNotIn("Keep custom policy", logged_progress)
             self.assertIn("developer_instructions=<redacted>", logged_progress)
-            self.assertNotIn("Keep custom policy", str(err_ctx.exception))
             self.assertIn("developer_instructions=<redacted>", err_ctx.exception.cmd)
-        self.assertIn("review", seen_cmds[0])
-        self.assertIn(f"developer_instructions={cap._encode_toml_basic_string(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}", seen_cmds[0])
-        expected_combined = f"Keep custom policy 🚀.\n\n{delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE}"
-        encoded_arg = next(a for a in seen_cmds[1] if a.startswith("developer_instructions="))
-        self.assertEqual(tomllib.loads(encoded_arg)["developer_instructions"], expected_combined)
+        # Call 0 (ignore_user_config=True): static Round-1 guidance via -c developer_instructions
+        self.assertIn("review", seen_calls[0][0])
+        self.assertIn(f"developer_instructions={cap._encode_toml_basic_string(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}", seen_calls[0][0])
+        # Call 1 (ignore_user_config=False with user config.toml): private text NEVER in argv; Round-1 guidance via stdin
+        self.assertFalse(any("Keep custom policy" in a or a.startswith("developer_instructions=") for a in seen_calls[1][0]))
+        self.assertIn(delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE, seen_calls[1][1])
+        # Call 2 (truncated fallback with user config.toml): private text NEVER in argv; no -c override
+        self.assertIn("review", seen_calls[2][0])
+        self.assertFalse(any("Keep custom policy" in a or a.startswith("developer_instructions=") for a in seen_calls[2][0]))
 
     def test_codex_subprocess_env_prepends_host_venv_and_blocks_checkout_venv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

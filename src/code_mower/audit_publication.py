@@ -67,7 +67,7 @@ FIELDS = frozenset(
         "source_job_id",
     }
 )
-OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "base_sha"})
+OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "base_sha", "policy_digest"})
 FINDING_FIELDS = frozenset({"finding_id", "severity", "file", "line", "title"})
 FINDING_SEVERITIES = ("P0", "P1", "P2", "P3")
 FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
@@ -821,7 +821,8 @@ def _publication_tool_supports_base_sha(tool_path):
         elif isinstance(val, (ast.Set, ast.List, ast.Tuple)):
             elts = val.elts
         if elts is not None:
-            return any(isinstance(elt, ast.Constant) and elt.value == "base_sha" for elt in elts)
+            names = {elt.value for elt in elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)}
+            return {"base_sha", "policy_digest"} <= names
     return False
 
 
@@ -889,6 +890,11 @@ def validate(text, expected_digest, *, now=None):
     if "base_sha" in value:
         require(
             isinstance(value["base_sha"], str) and SHA.fullmatch(value["base_sha"]),
+            "invalid publication schema",
+        )
+    if "policy_digest" in value:
+        require(
+            isinstance(value["policy_digest"], str) and DIGEST.fullmatch(value["policy_digest"]),
             "invalid publication schema",
         )
     if now is not None:
@@ -1467,6 +1473,9 @@ def project_local(
         raw_base_sha = artifact.get("base_sha")
         if isinstance(raw_base_sha, str) and SHA.fullmatch(raw_base_sha):
             value["base_sha"] = raw_base_sha
+        raw_policy_digest = artifact.get("policy_digest")
+        if isinstance(raw_policy_digest, str) and DIGEST.fullmatch(raw_policy_digest):
+            value["policy_digest"] = raw_policy_digest
     if include_structured_findings:
         sanitized, total_valid, truncated = extract_sanitized_findings_with_metadata(
             artifact, strip_worktree_prefix=strip_worktree_prefix

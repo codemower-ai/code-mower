@@ -281,23 +281,29 @@ class DeltaAuditTests(unittest.TestCase):
         self.assertNotIn(f"up to {audit_publication.MAX_FINDINGS}", delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE)
 
         base_a, base_b = "1" * 40, "2" * 40
+        pol_a = delta_audit.compute_policy_digest(policy_profile="team", decision_context="DEC-1 active")
+        pol_b = delta_audit.compute_policy_digest(policy_profile="regulated", decision_context="DEC-1 active")
+        self.assertNotEqual(pol_a, pol_b)
         intact = delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=False, changed_files=("a.py",), diff_text="+x\n", diff_bytes=3)
         blocker = (delta_audit.PriorFinding("F1", "P1", "a.py", 1, "Bug"),)
         usable_ctx = delta_audit.DeltaAuditContext(
             lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact,
             prior_verdict="BLOCKED", prior_findings=blocker,
             prior_base_sha=base_a, current_base_sha=base_a,
+            prior_policy_digest=pol_a, current_policy_digest=pol_a,
         )
         self.assertTrue(delta_audit.is_incremental_delta_usable(usable_ctx))
         self.assertIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, delta_audit.render_delta_audit_section(usable_ctx))
         for fallback_ctx in (
-            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_verdict="PASS", prior_findings=(), prior_base_sha=base_a, current_base_sha=base_a),
-            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_verdict="BLOCKED", prior_findings=(), prior_base_sha=base_a, current_base_sha=base_a),
-            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_verdict="BLOCKED", prior_findings=blocker),
-            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_verdict="BLOCKED", prior_findings=blocker, prior_base_sha=base_a, current_base_sha=base_b),
-            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=True), prior_verdict="BLOCKED", prior_findings=blocker, prior_base_sha=base_a, current_base_sha=base_a),
-            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=False, truncated=True), prior_verdict="BLOCKED", prior_findings=blocker, prior_base_sha=base_a, current_base_sha=base_a),
-            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, findings_available=False, prior_verdict="BLOCKED", prior_base_sha=base_a, current_base_sha=base_a),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_verdict="PASS", prior_findings=(), prior_base_sha=base_a, current_base_sha=base_a, prior_policy_digest=pol_a, current_policy_digest=pol_a),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_verdict="BLOCKED", prior_findings=(), prior_base_sha=base_a, current_base_sha=base_a, prior_policy_digest=pol_a, current_policy_digest=pol_a),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_verdict="BLOCKED", prior_findings=blocker, prior_policy_digest=pol_a, current_policy_digest=pol_a),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_verdict="BLOCKED", prior_findings=blocker, prior_base_sha=base_a, current_base_sha=base_b, prior_policy_digest=pol_a, current_policy_digest=pol_a),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_verdict="BLOCKED", prior_findings=blocker, prior_base_sha=base_a, current_base_sha=base_a),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=intact, prior_verdict="BLOCKED", prior_findings=blocker, prior_base_sha=base_a, current_base_sha=base_a, prior_policy_digest=pol_a, current_policy_digest=pol_b),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=True), prior_verdict="BLOCKED", prior_findings=blocker, prior_base_sha=base_a, current_base_sha=base_a, prior_policy_digest=pol_a, current_policy_digest=pol_a),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, delta=delta_audit.IncrementalDelta(prev_sha=SHA_A, head_sha=SHA_B, history_rewritten=False, truncated=True), prior_verdict="BLOCKED", prior_findings=blocker, prior_base_sha=base_a, current_base_sha=base_a, prior_policy_digest=pol_a, current_policy_digest=pol_a),
+            delta_audit.DeltaAuditContext(lane="claude", current_head_sha=SHA_B, prev_head_sha=SHA_A, findings_available=False, prior_verdict="BLOCKED", prior_base_sha=base_a, current_base_sha=base_a, prior_policy_digest=pol_a, current_policy_digest=pol_a),
         ):
             self.assertFalse(delta_audit.is_incremental_delta_usable(fallback_ctx))
             rendered = delta_audit.render_delta_audit_section(fallback_ctx)
@@ -317,8 +323,8 @@ class DeltaAuditTests(unittest.TestCase):
         self.assertIn(delta_audit.DELTA_AUDIT_FULL_DIFF_FALLBACK_GUIDANCE, fb_prompt)
         self.assertNotIn(delta_audit.DELTA_AUDIT_REVIEWER_GUIDANCE, fb_prompt)
 
-        # Round-trip: generated direct audit comment activates delta narrowing on matching base_sha,
-        # and remains 100% compatible with v1.9 audit_publication (sealed payload omits base_sha).
+        # Round-trip: generated direct audit comment activates delta narrowing on matching base_sha + policy_digest,
+        # and stage-to-publish preserves both on v1.10 SUPPORT_PATH while omitting both on v1.8/v1.9 SUPPORT_PATH.
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             sha1 = _init_repo(repo)
@@ -332,23 +338,27 @@ class DeltaAuditTests(unittest.TestCase):
                     "summary": "One real bug.", "findings": [{"severity": "P1", "title": "Fix bug", "file": "app.py", "line": 1, "detail": "Concrete defect."}],
                 },
                 base_sha=base_a,
+                policy_digest=pol_a,
             )
             direct_body = claude_audit_pr.format_comment(parsed, sha1)
             marker_items, marker_incomplete = audit_publication._extract_marker_findings(direct_body)
             self.assertEqual((len(marker_items), marker_incomplete), (1, False))
-            ctx_match = delta_audit.build_delta_audit_context([_comment(direct_body)], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a)
-            ctx_mismatch = delta_audit.build_delta_audit_context([_comment(direct_body)], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_b)
+            ctx_match = delta_audit.build_delta_audit_context([_comment(direct_body)], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, current_policy_digest=pol_a)
+            ctx_base_mismatch = delta_audit.build_delta_audit_context([_comment(direct_body)], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_b, current_policy_digest=pol_a)
+            ctx_policy_mismatch = delta_audit.build_delta_audit_context([_comment(direct_body)], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, current_policy_digest=pol_b)
             self.assertTrue(delta_audit.is_incremental_delta_usable(ctx_match))
-            self.assertFalse(delta_audit.is_incremental_delta_usable(ctx_mismatch))
-            # Stage-to-publish round-trip: v1.10 SUPPORT_PATH preserves base_sha and activates delta narrowing,
-            # while v1.8/v1.9 SUPPORT_PATH omits base_sha so older default-branch consumers never refuse the payload.
+            self.assertFalse(delta_audit.is_incremental_delta_usable(ctx_base_mismatch))
+            self.assertFalse(delta_audit.is_incremental_delta_usable(ctx_policy_mismatch))
+            # Stage-to-publish round-trip: v1.10 SUPPORT_PATH preserves base_sha + policy_digest,
+            # while v1.8/v1.9 SUPPORT_PATH omits both so older default-branch consumers never refuse the payload.
             import time as _time
             from datetime import datetime, timezone
             now_ts = int(_time.time())
             now_iso = datetime.fromtimestamp(now_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             local_art = {
                 "schema": "code_mower.auditVerdictArtifact.v1",
-                "repo": "owner/repo", "lane_id": "claude-audit", "pr_number": 7, "base_sha": base_a,
+                "repo": "owner/repo", "lane_id": "claude-audit", "pr_number": 7,
+                "base_sha": base_a, "policy_digest": pol_a,
                 "head_sha_start": sha1, "head_sha_end": sha1, "verdict": "BLOCKED",
                 "trailer": claude_audit_pr.BLOCKED_TRAILER, "comment_body": direct_body,
                 "created_at": now_iso, "source_run_id": 10, "source_run_attempt": 1, "source_job_id": 20,
@@ -390,19 +400,23 @@ class DeltaAuditTests(unittest.TestCase):
             staged_v110_text = stage_v110.read_text(encoding="ascii")
             validated_v110 = audit_publication.validate(staged_v110_text, audit_publication.digest(staged_v110_text), now=now_ts)
             self.assertEqual(validated_v110.get("base_sha"), base_a)
+            self.assertEqual(validated_v110.get("policy_digest"), pol_a)
             pub_v110_body = audit_publication.render(validated_v110, {"id": 99, "head_sha": SHA_C}, 123)
-            pub_v110_match = delta_audit.build_delta_audit_context([_comment(pub_v110_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, trusted_authors=("github-actions[bot]",))
-            pub_v110_mismatch = delta_audit.build_delta_audit_context([_comment(pub_v110_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_b, trusted_authors=("github-actions[bot]",))
+            pub_v110_match = delta_audit.build_delta_audit_context([_comment(pub_v110_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, current_policy_digest=pol_a, trusted_authors=("github-actions[bot]",))
+            pub_v110_base_mismatch = delta_audit.build_delta_audit_context([_comment(pub_v110_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_b, current_policy_digest=pol_a, trusted_authors=("github-actions[bot]",))
+            pub_v110_policy_mismatch = delta_audit.build_delta_audit_context([_comment(pub_v110_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, current_policy_digest=pol_b, trusted_authors=("github-actions[bot]",))
             self.assertTrue(delta_audit.is_incremental_delta_usable(pub_v110_match))
-            self.assertFalse(delta_audit.is_incremental_delta_usable(pub_v110_mismatch))
+            self.assertFalse(delta_audit.is_incremental_delta_usable(pub_v110_base_mismatch))
+            self.assertFalse(delta_audit.is_incremental_delta_usable(pub_v110_policy_mismatch))
 
             art_file.write_text(json.dumps(local_art), encoding="utf-8")
             audit_publication.stage(art_file, token="t", lane="claude", io=_StageIO(), env=base_stage_env | {"SUPPORT_PATH": str(support_v19), "CODE_MOWER_AUDIT_STAGE_PATH": str(stage_v19)})
             staged_v19_text = stage_v19.read_text(encoding="ascii")
             validated_v19 = audit_publication.validate(staged_v19_text, audit_publication.digest(staged_v19_text), now=now_ts)
             self.assertNotIn("base_sha", validated_v19)
+            self.assertNotIn("policy_digest", validated_v19)
             pub_v19_body = audit_publication.render(validated_v19, {"id": 99, "head_sha": SHA_C}, 123)
-            pub_v19_ctx = delta_audit.build_delta_audit_context([_comment(pub_v19_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, trusted_authors=("github-actions[bot]",))
+            pub_v19_ctx = delta_audit.build_delta_audit_context([_comment(pub_v19_body, author="github-actions[bot]")], repo_path=repo, lane="claude", current_head_sha=sha2, current_base_sha=base_a, current_policy_digest=pol_a, trusted_authors=("github-actions[bot]",))
             self.assertFalse(delta_audit.is_incremental_delta_usable(pub_v19_ctx))
 
             # Merge-base advance (merging main into PR while main tip stays unchanged) forces full-diff fallback;

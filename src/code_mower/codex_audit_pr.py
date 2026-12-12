@@ -319,6 +319,7 @@ class AuditConfig:
     private_evidence: str = field(default="", repr=False)
     worktree_roots: Tuple[str, ...] = ()
     merge_base_sha: Optional[str] = None
+    policy_digest: Optional[str] = None
 
 
 @dataclass
@@ -500,6 +501,7 @@ def _render_structured_prose(
     total_findings: int,
     *,
     base_sha: Optional[str] = None,
+    policy_digest: Optional[str] = None,
 ) -> str:
     lines = [
         "Summary:",
@@ -548,6 +550,7 @@ def _render_structured_prose(
                 findings=marker_findings,
                 complete=total_findings == len(findings),
                 base_sha=base_sha,
+                policy_digest=policy_digest,
             ),
         )
 
@@ -581,6 +584,7 @@ def parse_structured_codex_verdict(
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     worktree_roots: Tuple[str, ...] = (),
     base_sha: Optional[str] = None,
+    policy_digest: Optional[str] = None,
 ) -> CodexVerdict:
     """Validate and classify a structured Codex audit verdict.
 
@@ -703,7 +707,9 @@ def parse_structured_codex_verdict(
 
     return CodexVerdict(
         verdict=verdict,
-        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), base_sha=base_sha),
+        prose=_render_structured_prose(
+            summary, rendered_findings, len(raw_findings), base_sha=base_sha, policy_digest=policy_digest
+        ),
         p0_count=p_counts[0],
         p1_count=p_counts[1],
         p2_count=p_counts[2],
@@ -721,6 +727,7 @@ def parse_structured_codex_verdict_text(
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     worktree_roots: Tuple[str, ...] = (),
     base_sha: Optional[str] = None,
+    policy_digest: Optional[str] = None,
 ) -> CodexVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     try:
@@ -728,7 +735,7 @@ def parse_structured_codex_verdict_text(
     except json.JSONDecodeError as exc:
         return _unknown_structured_verdict(f"invalid JSON: {exc}")
     return parse_structured_codex_verdict(
-        data, policy_profile=active_profile, worktree_roots=worktree_roots, base_sha=base_sha
+        data, policy_profile=active_profile, worktree_roots=worktree_roots, base_sha=base_sha, policy_digest=policy_digest
     )
 
 
@@ -738,6 +745,7 @@ def load_structured_codex_verdict(
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     worktree_roots: Tuple[str, ...] = (),
     base_sha: Optional[str] = None,
+    policy_digest: Optional[str] = None,
 ) -> CodexVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     if not path.exists():
@@ -761,7 +769,7 @@ def load_structured_codex_verdict(
     except OSError as exc:
         return _unknown_structured_verdict(f"could not read verdict file: {exc}")
     return parse_structured_codex_verdict_text(
-        text, policy_profile=active_profile, worktree_roots=worktree_roots, base_sha=base_sha
+        text, policy_profile=active_profile, worktree_roots=worktree_roots, base_sha=base_sha, policy_digest=policy_digest
     )
 
 
@@ -1467,21 +1475,20 @@ def _redact_codex_command(command: List[str]) -> List[str]:
     ]
 
 
-def _codex_review_developer_instructions(config: AuditConfig) -> str:
-    guidance = code_mower_delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE
+def _user_config_has_developer_instructions(config: AuditConfig) -> bool:
+    """Return True when opted-in user config.toml defines developer_instructions (or is unreadable)."""
     if config.ignore_user_config:
-        return guidance
+        return False
     codex_home = os.environ.get("CODEX_HOME", "").strip()
     try:
         cfg_path = (Path(codex_home).expanduser() if codex_home else Path.home() / ".codex") / "config.toml"
-        if cfg_path.is_file():
-            import tomllib
-            existing = tomllib.loads(cfg_path.read_text(encoding="utf-8")).get("developer_instructions")
-            if isinstance(existing, str) and existing.strip():
-                return f"{existing.rstrip()}\n\n{guidance}"
+        if not cfg_path.is_file():
+            return False
+        import tomllib
+        existing = tomllib.loads(cfg_path.read_text(encoding="utf-8")).get("developer_instructions")
+        return isinstance(existing, str) and bool(existing.strip())
     except (OSError, RuntimeError, ValueError):
-        pass
-    return guidance
+        return True
 
 
 def run_codex_review(
@@ -1516,7 +1523,8 @@ def run_codex_review(
         prompt = ""
         context_omission_notice = ""
         untrusted_roots = (worktree_path, *(Path(r) for r in config.worktree_roots if r))
-        if trusted_context.strip() or config.private_evidence or delta_context_text.strip():
+        has_user_dev_instructions = _user_config_has_developer_instructions(config)
+        if trusted_context.strip() or config.private_evidence or delta_context_text.strip() or has_user_dev_instructions:
             wrapper_context = _build_codex_wrapper_review_context(
                 worktree_path,
                 config,
@@ -1524,10 +1532,11 @@ def run_codex_review(
             if wrapper_context.was_truncated:
                 if config.private_evidence:
                     raise ContextError("private evidence cannot be omitted from the review")
-                context_omission_notice = _codex_context_omission_notice(
-                    diff_bytes=wrapper_context.full_diff_bytes,
-                    hard_limit_bytes=wrapper_context.hard_limit_bytes,
-                )
+                if trusted_context.strip() or delta_context_text.strip():
+                    context_omission_notice = _codex_context_omission_notice(
+                        diff_bytes=wrapper_context.full_diff_bytes,
+                        hard_limit_bytes=wrapper_context.hard_limit_bytes,
+                    )
             else:
                 command = _codex_exec_command(
                     config,
@@ -1552,11 +1561,14 @@ def run_codex_review(
                     include_active_venv=not config.disable_venv, untrusted_roots=untrusted_roots,
                 )
         if not prompt:
-            command = _codex_exec_command(
-                config, "--sandbox", "read-only",
-                "-c", f"developer_instructions={_encode_toml_basic_string(_codex_review_developer_instructions(config))}",
-                "review", "--base", config.base_ref, "--output-last-message", str(review_path),
-            )
+            review_args = ["--sandbox", "read-only"]
+            if not has_user_dev_instructions:
+                review_args.extend([
+                    "-c",
+                    f"developer_instructions={_encode_toml_basic_string(code_mower_delta_audit.ROUND1_EXHAUSTIVE_REVIEW_GUIDANCE)}",
+                ])
+            review_args.extend(["review", "--base", config.base_ref, "--output-last-message", str(review_path)])
+            command = _codex_exec_command(config, *review_args)
             cwd = worktree_path
             env = _build_subprocess_env(
                 config.venv_path, temp_dir=scratch_tmp, disable_venv=config.disable_venv,
@@ -1902,14 +1914,15 @@ def _decision_registry_context(
 
 def _delta_audit_payload(
     repo: str, pr_number: int, *, local_repo: Path, head_sha: str, token: str,
-    trusted_authors: Tuple[str, ...] = (), base_sha: str | None = None,
+    trusted_authors: Tuple[str, ...] = (), base_sha: str | None = None, policy_digest: str | None = None,
 ) -> Tuple[str, bool]:
     try:
         comments = fetch_issue_comments(repo, pr_number, token=token, page_cap=code_mower_decisions.DEFAULT_DECISION_COMMENT_PAGE_CAP)
         valid_base = base_sha if isinstance(base_sha, str) and code_mower_delta_audit.SHA_RE.fullmatch(base_sha) else None
+        valid_policy = policy_digest if isinstance(policy_digest, str) and code_mower_delta_audit.DIGEST_RE.fullmatch(policy_digest) else None
         ctx = code_mower_delta_audit.build_delta_audit_context(
             comments, repo_path=local_repo, lane="codex", current_head_sha=head_sha,
-            current_base_sha=valid_base, trusted_authors=trusted_authors,
+            current_base_sha=valid_base, current_policy_digest=valid_policy, trusted_authors=trusted_authors,
         )
         return (
             code_mower_delta_audit.render_delta_audit_section(ctx, include_guidance=False),
@@ -1983,6 +1996,7 @@ def run_codex_verdict_structuring(
     *,
     worktree_roots: Tuple[str, ...] = (),
     base_sha: Optional[str] = None,
+    policy_digest: Optional[str] = None,
 ) -> Tuple[CodexVerdict, str, str]:
     """Convert review prose to a schema-validated verdict JSON artifact."""
     config.codex_cli_path = _resolve_executable_path(
@@ -2033,12 +2047,15 @@ def run_codex_verdict_structuring(
             )
         effective_base = base_sha or config.merge_base_sha
         valid_base_sha = effective_base if isinstance(effective_base, str) and code_mower_delta_audit.SHA_RE.fullmatch(effective_base) else None
+        effective_policy = policy_digest or config.policy_digest
+        valid_policy_digest = effective_policy if isinstance(effective_policy, str) and code_mower_delta_audit.DIGEST_RE.fullmatch(effective_policy) else None
         return (
             load_structured_codex_verdict(
                 verdict_path,
                 policy_profile=config.policy_profile,
                 worktree_roots=worktree_roots or config.worktree_roots,
                 base_sha=valid_base_sha,
+                policy_digest=valid_policy_digest,
             ),
             result.stdout,
             result.stderr,
@@ -2483,7 +2500,11 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         merge_base_sha = code_mower_delta_audit.compute_merge_base_sha(
             local_repo, base_ref=config.base_ref, head_sha=head_sha_start
         )
-        config = replace(config, merge_base_sha=merge_base_sha)
+        policy_digest = code_mower_delta_audit.compute_policy_digest(
+            policy_profile=config.policy_profile,
+            decision_context=decision_registry_context,
+        )
+        config = replace(config, merge_base_sha=merge_base_sha, policy_digest=policy_digest)
         delta_context, delta_usable = (
             _delta_audit_payload(
                 repo,
@@ -2493,6 +2514,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                 token=config.github_token,
                 trusted_authors=reviewer_accounts,
                 base_sha=merge_base_sha,
+                policy_digest=policy_digest,
             )
             if config.include_delta_context
             else ("", False)
@@ -2735,6 +2757,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             duration_seconds=time.monotonic() - audit_started,
             findings=structured_findings,
             **({"base_sha": merge_base_sha} if merge_base_sha else {}),
+            **({"policy_digest": policy_digest} if policy_digest else {}),
         )
         result.verdict_artifact_path = artifact_path
         if artifact_path is not None:
