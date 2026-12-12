@@ -72,37 +72,34 @@ class CompanionBotsContractTests(unittest.TestCase):
                 },
             )
             self.assertEqual(
-                fix_t["findings_completeness_guard"],
+                fix_t["findings_source_guard"],
                 {
-                    "require_triggering_lane_present": True,
-                    "require_triggering_lane_verdict": "BLOCKED",
-                    "on_superseding_pass_verdict": "skip_without_fallback",
-                    "on_unknown_or_missing_verdict": "stop_and_escalate_to_maintainer",
-                    "require_findings_available": True,
-                    "require_findings_truncated_false": True,
-                    "require_non_empty_findings": True,
-                    "fallback_source": "trusted_publisher_latest_blocked_run_comment",
-                    "require_fallback_trusted_publisher": True,
-                    "require_fallback_latest_audit_run": True,
-                    "require_fallback_blocked_verdict_for_head_sha": True,
+                    "authoritative_source": "latest_attested_publication_comment",
                     "require_workflow_attestation": {
                         "publication_marker": "CODE_MOWER_AUDIT_PUBLICATION",
                         "publication_workflow": audit_publication.WORKFLOW,
                         "audit_run_marker": "CODE_MOWER_AUDIT_RUN",
                         "verify_fields": ["run_id", "comment_id", "body_sha256"],
-                        "applies_to": ["audit_findings_comments", "fallback_pr_comments"],
                     },
-                    "on_unrecoverable_incomplete": "stop_and_escalate_to_maintainer",
+                    "require_triggering_lane_verdict": "BLOCKED",
+                    "on_superseding_pass_verdict": "skip_without_editing",
+                    "on_unknown_missing_or_unattested": "stop_and_escalate_to_maintainer",
+                    "require_complete_non_empty_findings": True,
+                    "require_findings_truncated_false": True,
+                    "allow_comment_fallback": False,
+                    "on_omitted_or_truncated_findings": "stop_and_escalate_to_maintainer",
                 },
             )
+            self.assertNotIn("fallback_source", fix_t["findings_source_guard"])
             self.assertIn("CODE_MOWER_AUDIT_PUBLICATION", audit_publication.MARKER)
             self.assertNotIn("commands", fix_t, "fix-blocked-audit must separate wakeup and post-commit commands")
-            findings_cmd = "code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"
-            self.assertIn(findings_cmd, fix_t["wakeup_commands"])
+            self.assertIn("gh api --paginate repos/${REPO}/issues/${PR_NUMBER}/comments", fix_t["wakeup_commands"])
             self.assertTrue(
-                all("preflight" not in cmd for cmd in fix_t["wakeup_commands"]),
-                f"{vendor} wakeup_commands must not run preflight before edits/commit",
+                all("preflight" not in cmd and "audit-findings" not in cmd for cmd in fix_t["wakeup_commands"]),
+                f"{vendor} wakeup_commands must fetch attested PR comments directly without preflight or unattested audit-findings",
             )
+            findings_cmd = "code-mower audit-findings --repo ${REPO} --pr ${PR_NUMBER} --sha ${PR_HEAD_SHA} --json"
+            self.assertIn(findings_cmd, fix_t["optional_inspection_commands"])
             sample_sha = "a" * 40
             findings_argv = [
                 tok.replace("${REPO}", "owner/repo")
@@ -173,9 +170,10 @@ class CompanionBotsContractTests(unittest.TestCase):
             for required in (
                 f"CODE_MOWER_BUILDER:{vendor}", builder_label, agent_rules.AGENT_RULES_PATH, "600",
                 f"code-mower preflight --builder {vendor} --base origin/<base-branch>",
+                "gh api --paginate repos/owner/repo/issues/<N>/comments",
                 "code-mower audit-findings --repo owner/repo --pr <N> --sha <PR_HEAD_SHA> --json",
-                "git rev-parse HEAD", 'verdict: "BLOCKED"', "findings_available: true", "findings_truncated: false",
-                "github-actions[bot]", "CODE_MOWER_AUDIT_PUBLICATION", "CODE_MOWER_AUDIT_RUN",
+                "git rev-parse HEAD", '"BLOCKED"', "findings_truncated: false", "complete: true",
+                "CODE_MOWER_AUDIT_PUBLICATION", "CODE_MOWER_AUDIT_FINDINGS", "CODE_MOWER_AUDIT_RUN",
                 "run_id", "comment_id", "body_sha256", "code-mower self-update",
                 f"code-mower agent setup --builder {vendor}", "codex-audit-blocked", "claude-audit-blocked",
                 "code-mower/gate", "Co-Authored-By:",
@@ -186,13 +184,13 @@ class CompanionBotsContractTests(unittest.TestCase):
             for phrase in (
                 "skip the stale wakeup",
                 "remote pr head",
-                'verdict: "blocked"',
-                "skip editing and do not fall back to older blocked comments",
-                'latest verdict is `"unknown"` or missing',
-                "exact latest audit run",
-                "trusted publisher",
-                "blocked` verdict for exact `<pr_head_sha>`",
-                "stop and escalate to the maintainer",
+                "latest verified comment",
+                "verify its verdict is `\"blocked\"`",
+                "**skip editing** as superseded",
+                'if `"unknown"`, missing, or unattested, **stop and escalate to the maintainer**',
+                "that exact verified comment",
+                "no fallback to older or unattested comments",
+                "optional human-readable convenience cli only",
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
                 "needs-claude-audit` and `needs-codex-audit` to be re-applied",
