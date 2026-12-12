@@ -67,7 +67,7 @@ reinstall command for the installer that owns `code-mower` (matching
 
 - **uv tool:** `uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==1.9.0`
 - **pipx:** `PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==1.9.0` (with `export CODE_MOWER_PYTHON="$(command -v python3.12)"`)
-- **pip (dedicated venv):** `python3.12 -m pip install --no-cache-dir --upgrade code-mower==1.9.0`
+- **pip (dedicated venv):** `"/path/to/code-mower-venv/bin/python" -m pip install --no-cache-dir --upgrade code-mower==1.9.0` (invoking the owning virtual environment's `bin/python` rather than ambient `python3.12`)
 
 Confirm `hash -r`, `command -v code-mower` still identifies that installer, and
 `code-mower --version` prints `code-mower 1.9.0` before refreshing repository

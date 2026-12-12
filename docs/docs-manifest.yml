@@ -432,7 +432,7 @@ documents:
   sha256: 241134718760ff778229d2143ab86ae60561864a4d9a62e2b8a8ded5f535f903
 - path: docs/v190-release-notes.md
   status: frozen
-  sha256: d914be71990198ba0d3fca04b3bbf3b5a5bf1c41dcb277e05245699ea43182d4
+  sha256: b7a2f09f774ac91d319fd3ea57108719874975b27b5e00a888450ed090a1aaa8
 - path: docs/v190-release-runbook.md
   status: frozen
   sha256: b8020a81cc0e4aa4fe6ce1bc7cc9acc45d78b4880e15edec787e82a78ea660b9
