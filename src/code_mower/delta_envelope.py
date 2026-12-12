@@ -8,7 +8,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
@@ -193,10 +193,13 @@ def _is_valid_envelope(envelope: object) -> bool:
     if not isinstance(envelope, AuditEnvelope):
         return False
     try:
-        AuditEnvelope.from_dict(envelope.to_dict())
+        return (
+            isinstance(envelope.blocker_severities, tuple)
+            and isinstance(envelope.finding_ids, tuple)
+            and AuditEnvelope.from_dict(envelope.to_dict()) == envelope
+        )
     except (ValueError, TypeError, AttributeError):
         return False
-    return True
 
 
 def format_envelope_marker(envelope: AuditEnvelope) -> str:
@@ -252,9 +255,9 @@ def _full(reason_code: str, reason: str) -> DeltaEligibility:
 
 def evaluate_delta_eligibility(
     *, prior_envelope: AuditEnvelope | None, current_base_sha: str, current_head_sha: str,
-    current_policy_digest: str, delta_bytes: int, delta_files: int, is_ancestor: bool,
+    current_policy_digest: str, current_blocker_severities: Sequence[str], expected_lane: str,
+    delta_bytes: int, delta_files: int, is_ancestor: bool,
     max_delta_bytes: int = DEFAULT_MAX_DELTA_BYTES, max_delta_files: int = DEFAULT_MAX_DELTA_FILES,
-    expected_lane: str | None = None,
 ) -> DeltaEligibility:
     """Evaluate whether a fix-round audit may soundly run in delta mode (fail-closed)."""
     if prior_envelope is None:
@@ -269,14 +272,22 @@ def evaluate_delta_eligibility(
         return _full("INVALID_CURRENT_INPUT", "current revision or policy digest is invalid; running full audit")
     if not (_is_non_negative_int(max_delta_bytes) and _is_non_negative_int(max_delta_files)):
         return _full("INVALID_THRESHOLDS", "delta thresholds must be non-negative integers; running full audit")
-    if expected_lane is not None and (type(expected_lane) is not str or LANE_RE.fullmatch(expected_lane) is None or prior_envelope.lane != expected_lane):
+    if type(expected_lane) is not str or LANE_RE.fullmatch(expected_lane) is None:
+        return _full("INVALID_LANE", "expected reviewer lane is missing or invalid; running full audit")
+    if prior_envelope.lane != expected_lane:
         return _full("LANE_MISMATCH", "prior audit envelope lane does not match current lane; running full audit")
+    try:
+        normalized_severities = _require_blocker_severities(current_blocker_severities, allow_list=True)
+    except ValueError:
+        return _full("INVALID_BLOCKER_SEVERITIES", "current blocker severities are missing or invalid; running full audit")
     if prior_envelope.verdict != "BLOCKED":
         return _full("PRIOR_VERDICT_NOT_BLOCKED", f"prior audit verdict is {prior_envelope.verdict}; only BLOCKED audits qualify for delta mode")
     if prior_envelope.base_sha != current_base_sha:
         return _full("BASE_SHA_CHANGED", "base_sha changed (rebase or base branch update); running full audit")
     if prior_envelope.policy_digest != current_policy_digest:
         return _full("POLICY_DIGEST_CHANGED", "policy_digest changed (policy or config update); running full audit")
+    if prior_envelope.blocker_severities != normalized_severities:
+        return _full("BLOCKER_SEVERITIES_CHANGED", "blocker_severities changed from prior audit; running full audit")
     if prior_envelope.head_sha == current_head_sha:
         return _full("SAME_HEAD_SHA", "head_sha is unchanged from prior audit; running full audit")
     if is_ancestor is not True:

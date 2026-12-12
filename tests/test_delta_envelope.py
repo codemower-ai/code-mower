@@ -128,18 +128,30 @@ class DeltaEligibilityTests(unittest.TestCase):
     def _eval(self, **overrides: object) -> de.DeltaEligibility:
         kw: dict[str, object] = dict(
             prior_envelope=_envelope(), current_base_sha=BASE_1, current_head_sha=HEAD_2,
-            current_policy_digest=_policy(), delta_bytes=4_096, delta_files=3, is_ancestor=True,
+            current_policy_digest=_policy(), current_blocker_severities=("P0", "P1", "P2"),
+            expected_lane="claude", delta_bytes=4_096, delta_files=3, is_ancestor=True,
         )
         kw.update(overrides)
         return de.evaluate_delta_eligibility(**kw)  # type: ignore[arg-type]
 
     def test_happy_path_and_exact_thresholds(self) -> None:
-        res = self._eval(expected_lane="claude")
+        res = self._eval(current_blocker_severities=["P2", "P0", "P1"])
         self.assertEqual((res.mode, res.is_delta, res.reason_code), ("delta", True, "ELIGIBLE_DELTA"))
         self.assertEqual((res.prior_head_sha, res.prior_finding_ids), (HEAD_1, ("F1", "claude:deadbeef")))
         self.assertIn(HEAD_1[:12], res.reason)
         self.assertEqual(self._eval(delta_bytes=de.DEFAULT_MAX_DELTA_BYTES, delta_files=de.DEFAULT_MAX_DELTA_FILES).mode, "delta")
         self.assertEqual(self._eval(delta_bytes=0, delta_files=0).mode, "delta")
+
+    def test_requires_lane_and_blocker_severities_arguments(self) -> None:
+        base_kw: dict[str, object] = dict(
+            prior_envelope=_envelope(), current_base_sha=BASE_1, current_head_sha=HEAD_2,
+            current_policy_digest=_policy(), current_blocker_severities=("P0", "P1", "P2"),
+            expected_lane="claude", delta_bytes=100, delta_files=1, is_ancestor=True,
+        )
+        for missing in ("expected_lane", "current_blocker_severities"):
+            kw = {k: v for k, v in base_kw.items() if k != missing}
+            with self.subTest(missing=missing), self.assertRaises(TypeError):
+                de.evaluate_delta_eligibility(**kw)  # type: ignore[arg-type]
 
     def test_every_fail_closed_fallback_condition(self) -> None:
         corrupt = object.__new__(de.AuditEnvelope)
@@ -153,10 +165,18 @@ class DeltaEligibilityTests(unittest.TestCase):
             ("INVALID_CURRENT_INPUT", {"current_policy_digest": "bad"}),
             ("INVALID_THRESHOLDS", {"max_delta_bytes": -1}),
             ("INVALID_THRESHOLDS", {"max_delta_files": True}),
+            ("INVALID_LANE", {"expected_lane": None}),
+            ("INVALID_LANE", {"expected_lane": "Claude!"}),
             ("LANE_MISMATCH", {"expected_lane": "codex"}),
+            ("INVALID_BLOCKER_SEVERITIES", {"current_blocker_severities": None}),
+            ("INVALID_BLOCKER_SEVERITIES", {"current_blocker_severities": ()}),
+            ("INVALID_BLOCKER_SEVERITIES", {"current_blocker_severities": "P0"}),
+            ("INVALID_BLOCKER_SEVERITIES", {"current_blocker_severities": ("P0", "P0")}),
+            ("INVALID_BLOCKER_SEVERITIES", {"current_blocker_severities": ("P9",)}),
             ("PRIOR_VERDICT_NOT_BLOCKED", {"prior_envelope": _envelope(verdict="PASS")}),
             ("BASE_SHA_CHANGED", {"current_base_sha": BASE_2}),
             ("POLICY_DIGEST_CHANGED", {"current_policy_digest": _policy(policy_version="v2")}),
+            ("BLOCKER_SEVERITIES_CHANGED", {"current_blocker_severities": ("P0", "P1")}),
             ("SAME_HEAD_SHA", {"current_head_sha": HEAD_1}),
             ("HISTORY_NOT_ANCESTOR", {"is_ancestor": False}),
             ("HISTORY_NOT_ANCESTOR", {"is_ancestor": 1}),
