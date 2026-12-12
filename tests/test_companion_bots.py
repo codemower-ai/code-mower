@@ -51,7 +51,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             triggers = {t["id"]: t for t in cfg["triggers"]}
             self.assertEqual(set(triggers), {"fix-blocked-audit", "self-update-cli"})
             fix_t = triggers["fix-blocked-audit"]
-            self.assertEqual((fix_t["event"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["match"]["require_default_base_branch"], fix_t["stale_event_policy"]), ("pull_request.labeled", [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, True, "skip_if_head_sha_mismatch"))
+            self.assertEqual((fix_t["event"], fix_t["match"]["pr_labels_all"], set(fix_t["match"]["added_label_in"]), fix_t["match"]["require_default_base_branch"], fix_t["match"]["require_pr_state"], fix_t["stale_event_policy"]), ("pull_request.labeled", [builder_label], {"codex-audit-blocked", "claude-audit-blocked"}, True, "open", "skip_if_head_sha_mismatch"))
             self.assertEqual(fix_t["head_sha_binding"], {"event_sha_expr": "${PR_HEAD_SHA}", "checkout_pr_branch_first": True, "require_remote_pr_head_match": True, "require_local_head_match": True, "require_live_lane_still_blocked": True, "label_settle_retry_seconds": 30})
             self.assertEqual(
                 fix_t["findings_source_guard"],
@@ -158,7 +158,7 @@ class CompanionBotsContractTests(unittest.TestCase):
             fix_loop_norm = " ".join(fix_loop.lower().split())
             self.assertNotIn("or its exact two-part check", fix_loop_norm)
             for phrase in (
-                "skip the stale wakeup", "remote pr head", "manual substitute",
+                "skip the stale wakeup", "remote pr head", "manual substitute", "confirm the pr is still open (`state == open`)",
                 "limit automated fix rounds strictly to prs targeting the repository's default branch (`base.ref == default_branch`",
                 "reject fork prs (`head.repo.full_name != base.repo.full_name`)", "matches the pr's `head.repo` and `head.ref`",
                 "`<lane>-audit-blocked` without `<lane>-audit-done` or `needs-<lane>-audit`", "coexists with either `<lane>-audit-done` or `needs-<lane>-audit`", "retry the live label check with a bounded timeout up to 30s", "`code-mower/gate` is not `success`",
@@ -177,7 +177,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 "require `preflight` to exit `0` before pushing",
                 "on exit `2` or any other non-zero cli/auth/execution error, **stop without pushing**",
                 "immediately before `git push`, re-confirm the **remote** pr state and **local** fix commit separately",
-                "the pr still targets the default branch (`base.ref == default_branch`, catching retargeted prs)",
+                "the pr is still open (`state == open`), still targets the default branch (`base.ref == default_branch`, catching retargeted prs)",
                 "the **remote** pr head still equals `<pr_head_sha>`",
                 "**local** `head` is the preflighted fix commit and a fast-forward descendant of `<pr_head_sha>`",
                 "git push --force-with-lease=refs/heads/<pr_branch>:<pr_head_sha> origin head:refs/heads/<pr_branch>",
