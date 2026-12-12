@@ -243,20 +243,22 @@ def evaluate_p2_cap(
             continue
         round_reduction = 0
         touched = summary.changed_files
+        renamed_olds = {op for op, _ in summary.renamed_files}
         for lane, curr_fc in curr_by_lane.items():
+            prev_fc = dict(prev_counts[lane]) if lane in prev_counts else None
             for old_p, new_p in summary.renamed_files:
-                if (lane, old_p) in min_counts:
-                    old_min = min_counts[(lane, old_p)]
+                if prev_fc is not None and old_p in prev_fc:
+                    prev_fc[new_p] = prev_fc.get(new_p, 0) + prev_fc.pop(old_p)
+                if (old_min := min_counts.pop((lane, old_p), None)) is not None:
                     min_counts[(lane, new_p)] = min(min_counts.get((lane, new_p), old_min), old_min)
-            if lane in prev_counts and touched:
-                prev_fc = prev_counts[lane]
+            if prev_fc is not None and touched:
                 prev_sum = sum(prev_fc.get(p, 0) for p in touched)
                 curr_sum = sum(curr_fc.get(p, 0) for p in touched)
                 best_sum = sum(min_counts.get((lane, p), prev_fc.get(p, 0)) for p in touched)
                 if curr_sum < prev_sum and curr_sum < best_sum:
                     round_reduction += min(prev_sum, best_sum) - curr_sum
                 for p in touched:
-                    if (lane, p) in min_counts or p in prev_fc or p in curr_fc:
+                    if p not in renamed_olds and ((lane, p) in min_counts or p in prev_fc or p in curr_fc):
                         min_counts[(lane, p)] = min(min_counts.get((lane, p), curr_fc.get(p, 0)), curr_fc.get(p, 0))
             for path, cnt in curr_fc.items():
                 min_counts.setdefault((lane, path), cnt)
@@ -277,6 +279,7 @@ def evaluate_p2_cap(
     head_ci = current_summary.ci_passed if current_ci_passed is None else (current_summary.ci_passed and current_ci_passed)
     for failed, reason in (
         (current_summary.has_ambiguous_lane_order, "ambiguous_current_head_order"),
+        (not current_summary.has_valid_timestamp, "missing_current_head_timestamp"),
         (required_lanes_norm is not None and not required_lanes_norm.issubset(current_summary.lanes), "missing_required_lanes"),
         (current_summary.p0 > 0 or current_summary.p1 > 0, "p0_or_p1_present"),
         (not head_ci, "ci_not_passed"),

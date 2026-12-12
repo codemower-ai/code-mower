@@ -109,13 +109,12 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ev = p2_cap.evaluate_p2_cap(list(reversed(recs)), current_head_sha=last, p2_round_limit=6)
         self.assertEqual((ev.eligible, ev.counted_rounds, ev.resolved_progress_count, ev.remaining_finding_ids), (False, 2, 1, (c2,)))
 
-        # Rewording (1->1), renaming a.py->b.py (1->1), mismatched tallies, and positional IDs earn 0 credit.
+        # Rewording (1->1), renaming a.py->b.py (2->1 counts 1 reduction, not double-counted; 1->1 counts 0), mismatched tallies, positional IDs.
         reword = [_rec("1111111" + "1" * 33, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)), _rec("2222222" + "1" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z", files=((c2, "src/a.py"),), changed=("src/a.py",)), _rec("3333333" + "1" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:03:00Z", files=((c2, "src/b.py"),), changed=("src/a.py", "src/b.py"), renamed=(("src/a.py", "src/b.py"),))]
-        # Fixing a.py (1->0) still earns credit even if unrelated untouched c.py gets a new P2.
+        rename_fix = [_rec("1111111" + "3" * 33, "codex", 0, 0, 2, True, (c1, c2), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c2, "src/a.py")), changed=("src/a.py",)), _rec("2222222" + "3" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z", files=((c2, "src/b.py"),), changed=("src/a.py", "src/b.py"), renamed=(("src/a.py", "src/b.py"),))]
         with_unrelated = [_rec("1111111" + "2" * 33, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)), _rec("2222222" + "2" * 33, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z", files=((c2, "src/c.py"),), changed=("src/a.py",))]
-        extra_id = _rec("4444444" + "1" * 33, "codex", 0, 0, 1, True, (c1, c2), "2026-04-01T17:00:00Z")
-        pos = _rec("1111111" + "c" * 33, "codex", 0, 0, 1, True, ("F1",), "2026-04-01T17:01:00Z")
-        self.assertEqual((p2_cap.evaluate_p2_cap(reword, current_head_sha=reword[-1].head_sha, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(with_unrelated, current_head_sha=with_unrelated[-1].head_sha, p2_round_limit=2).eligible, p2_cap.evaluate_p2_cap([*_progress_rounds(6), extra_id], current_head_sha=extra_id.head_sha, p2_round_limit=6).reason, p2_cap.evaluate_p2_cap([*_progress_rounds(6), pos], current_head_sha=pos.head_sha, p2_round_limit=6).reason), (1, True, "incomplete_finding_ids", "incomplete_finding_ids"))
+        extra_id, pos = _rec("4444444" + "1" * 33, "codex", 0, 0, 1, True, (c1, c2), "2026-04-01T17:00:00Z"), _rec("1111111" + "c" * 33, "codex", 0, 0, 1, True, ("F1",), "2026-04-01T17:01:00Z")
+        self.assertEqual((p2_cap.evaluate_p2_cap(reword, current_head_sha=reword[-1].head_sha, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(rename_fix, current_head_sha=rename_fix[-1].head_sha, p2_round_limit=2).resolved_progress_count, p2_cap.evaluate_p2_cap(with_unrelated, current_head_sha=with_unrelated[-1].head_sha, p2_round_limit=2).eligible, p2_cap.evaluate_p2_cap([*_progress_rounds(6), extra_id], current_head_sha=extra_id.head_sha, p2_round_limit=6).reason, p2_cap.evaluate_p2_cap([*_progress_rounds(6), pos], current_head_sha=pos.head_sha, p2_round_limit=6).reason), (1, 1, True, "incomplete_finding_ids", "incomplete_finding_ids"))
         # Case-sensitive lanes: Review and review stay distinct (no P1 collision).
         cs_sha = "5555555" + "e" * 33
         self.assertEqual(p2_cap.evaluate_p2_cap([_rec(cs_sha, "Review", 0, 1, 1, True, (c1,), "2026-04-01T10:01:00Z"), _rec(cs_sha, "review", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z")], current_head_sha=cs_sha, p2_round_limit=1, required_lanes=("Review", "review")).reason, "p0_or_p1_present")
@@ -128,10 +127,9 @@ class P2CapEvaluatorTests(unittest.TestCase):
         res_lane = [*miss, _rec(h3, "codex", 0, 0, 0, True, (), "2026-04-01T10:03:00Z"), _rec(h3, "claude_audit", 0, 0, 1, True, (l1,), "2026-04-01T10:03:00Z")]
         self.assertEqual((p2_cap.evaluate_p2_cap(miss, current_head_sha=h2, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(res_lane, current_head_sha=h3, p2_round_limit=2).eligible, p2_cap.evaluate_p2_cap(res_lane, current_head_sha=h3, p2_round_limit=2).counted_rounds), (1, True, 2))
 
-        # Undated historical excluded; ambiguous current-head ordering fails closed; Z vs +00:00 ties by index.
-        sha = "abcdef1" + "e" * 33
-        r5 = _progress_rounds(5)
-        self.assertEqual(p2_cap.evaluate_p2_cap([_rec("9999991" + "e" * 33, "codex", 0, 0, 1, True, (_fid("codex", 77),), ""), *r5], current_head_sha=r5[-1].head_sha, p2_round_limit=6).counted_rounds, 5)
+        # Undated historical excluded; undated/ambiguous current-head fails closed; Z vs +00:00 ties by index.
+        sha, r5 = "abcdef1" + "e" * 33, _progress_rounds(5)
+        self.assertEqual((p2_cap.evaluate_p2_cap([_rec("9999991" + "e" * 33, "codex", 0, 0, 1, True, (_fid("codex", 77),), ""), *r5], current_head_sha=r5[-1].head_sha, p2_round_limit=6).counted_rounds, p2_cap.evaluate_p2_cap([*_progress_rounds(6), _rec(sha, "codex", 0, 0, 1, True, (c1,), "")], current_head_sha=sha, p2_round_limit=1).reason), (5, "missing_current_head_timestamp"))
         for r1, r2 in ((_rec(sha, "codex", 0, 0, 1, True, (c1,), "2026-04-01T16:00:00Z"), _rec(sha, "codex", 0, 1, 1, True, (c1,), "")), (_rec(sha, "codex", 0, 1, 1, True, (c1,), "2026-04-01T16:00:00Z"), _rec(sha, "codex", 0, 0, 1, True, (c1,), ""))):
             self.assertEqual(p2_cap.evaluate_p2_cap([*r5, r1, r2], current_head_sha=sha, p2_round_limit=6).reason, "ambiguous_current_head_order")
         self.assertEqual(p2_cap.evaluate_p2_cap([*r5, _rec(sha, "codex", 0, 0, 1, True, (c1,), "2026-04-01T16:00:00Z"), _rec(sha, "codex", 0, 1, 1, True, (c1,), "2026-04-01T16:00:00+00:00")], current_head_sha=sha, p2_round_limit=6).reason, "p0_or_p1_present")
