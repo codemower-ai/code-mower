@@ -266,9 +266,6 @@ jobs:
             local -a edit_args=()
             while true; do
               if [ "${mode}" = "remove" ]; then
-                if [ "${attempt}" -gt 1 ]; then
-                  code_mower_pr_view_labels_retry "${current_labels_file}"
-                fi
                 if ! grep -Fixq -- "${target_label}" "${current_labels_file}"; then
                   echo "::notice::Label ${target_label} is already absent; nothing to remove."
                   return 0
@@ -306,7 +303,7 @@ jobs:
                 rm -f "${label_error}"
                 return 0
               fi
-              if [ "${attempt}" -lt "${max_attempts}" ] && code_mower_backoff_rate_limit "${label_error}"; then
+              if [ "${mode}" != "remove" ] && [ "${attempt}" -lt "${max_attempts}" ] && code_mower_backoff_rate_limit "${label_error}"; then
                 attempt=$((attempt + 1))
                 rm -f "${label_error}"
                 echo "::notice::Retrying ${description} after rate-limit backoff (attempt ${attempt}/${max_attempts})."

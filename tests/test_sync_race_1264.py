@@ -35,15 +35,12 @@ def _render_example_agent_labeler(
     *,
     excludes_author: bool = True,
     drop_codex_hygiene: bool = False,
-    custom_codex_done: str | None = None,
 ) -> str:
     starter = ROOT / "src/code_mower/templates/code-mower.example.yml"
     cfg = cm_config.load_config(starter)
     cfg["merge_authority_excludes_author"] = excludes_author
     if drop_codex_hygiene:
         cfg["lanes"]["codex"].pop("review_hygiene", None)
-    if custom_codex_done is not None:
-        cfg["lanes"]["codex"]["labels"]["done"] = custom_codex_done
     plan = cm_init.render_init_plan(
         cfg, profile_id="recommended", config_path=str(starter),
         package_command="code-mower", repo_root=ROOT,
@@ -202,17 +199,6 @@ class SyncRace1264Tests(unittest.TestCase):
                     )
                     self.assertEqual((outputs["matched"], outputs.get("builder_lane"), add_labels), (want_matched, want_lane, want_add))
 
-            # #1270 part 1: custom lane labels not managed by clear-stale stay excluded from both
-            # CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON and stock clear-stale workflow generation.
-            custom_out = root_tmp / "generated-custom-lbl"
-            wf_custom_lbl = _render_example_agent_labeler(custom_out, custom_codex_done="custom-codex-done")
-            self.assertEqual(
-                json.loads(yaml.safe_load(wf_custom_lbl)["env"]["CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON"]),
-                ["claude_audit"],
-            )
-            self.assertFalse((custom_out / ".github/workflows/codex-clear-stale.yml").exists())
-            self.assertTrue((custom_out / ".github/workflows/claude-clear-stale.yml").exists())
-
             # A lane WITHOUT review_hygiene (no clear-stale workflow) rearms on BOTH synchronize and
             # reopened, while a lane WITH review_hygiene delegates stale terminal removal to clear-stale.
             wf_no_hyg = _render_example_agent_labeler(root_tmp / "generated-no-hyg", drop_codex_hygiene=True)
@@ -360,6 +346,43 @@ class SyncRace1264Tests(unittest.TestCase):
                     self.assertEqual(res.returncode, expect_rc, res.stderr)
                     calls_r = [json.loads(ln) for ln in logp.read_text("utf-8").splitlines() if ln.strip()]
                     self.assertEqual([c for c in calls_r if c[:2] == ["pr", "edit"]], expect_edits)
+
+            # Terminal-label removal refuses blind retry after rate limit so a fresh verdict cannot be cleared.
+            rem_dir = root_tmp / "remove_rate_limit_no_blind_retry"
+            rem_dir.mkdir()
+            apply_script = yaml.safe_load(workflow_text)["jobs"]["label"]["steps"][1]["run"]
+            (rem_dir / ".code-mower-agent-add-labels.txt").write_text("needs-codex-audit\n", "utf-8")
+            (rem_dir / ".code-mower-agent-remove-labels.txt").write_text("codex-audit-done\n", "utf-8")
+            (rem_dir / ".code-mower-agent-lane-guards.tsv").write_text("", "utf-8")
+            rbdir, rlogp = rem_dir / "bin", rem_dir / "gh.jsonl"
+            rbdir.mkdir()
+            rgh = rbdir / "gh"
+            rgh.write_text(
+                f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+                'a = sys.argv[1:]\n'
+                'Path(os.environ["L"]).open("a").write(json.dumps(a) + "\\n")\n'
+                'if a[:2] == ["pr", "view"]: print("builder:antigravity\\ncodex-audit-done"); sys.exit(0)\n'
+                'if a[:2] == ["pr", "edit"]: print("HTTP 429 API rate limit exceeded", file=sys.stderr); sys.exit(1)\n',
+                encoding="utf-8",
+            )
+            rgh.chmod(0o755)
+            rem_res = subprocess.run(
+                ["bash", "-c", _BASH_MAPFILE_SHIM + apply_script],
+                cwd=rem_dir,
+                env={
+                    **os.environ, "PATH": f"{rbdir}:{os.environ.get('PATH', '')}",
+                    "GH_TOKEN": "tok", "PR_NUMBER": "117", "PR_ACTION": "synchronize",
+                    "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
+                    "L": str(rlogp),
+                },
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(rem_res.returncode, 1)
+            rem_calls = [json.loads(ln) for ln in rlogp.read_text("utf-8").splitlines() if ln.strip()]
+            self.assertEqual(
+                [c for c in rem_calls if c[:2] == ["pr", "edit"]],
+                [["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"]],
+            )
 
     def test_clear_stale_handles_reopened_sha_aware_and_single_dispatch_workflow(self) -> None:
         base_pr = {

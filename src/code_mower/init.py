@@ -1722,24 +1722,6 @@ def _agent_pr_authors_map(config: Mapping[str, Any]) -> dict[str, str]:
     return _identity_section(identity, "authors", canonicalize_lanes=True)
 
 
-def _lane_managed_by_clear_stale(lane_id: str, lane: Mapping[str, Any]) -> bool:
-    hygiene = lane.get("review_hygiene")
-    if not isinstance(hygiene, Mapping) or not bool(hygiene.get("workflow")):
-        return False
-    stale_lane = _trailer_lane_name(lane_id, lane)
-    try:
-        from .lane_configs import load_lane_config
-        std = load_lane_config(stale_lane)
-    except ValueError:
-        return True
-    labels = _labels_for(lane)
-    return (
-        str(labels["needs"]).strip() == std.needs_label
-        and str(labels["done"]).strip() == std.done_label
-        and str(labels["blocked"]).strip() == std.blocked_label
-    )
-
-
 def _reconcile_thin_workflow_run_workflows(
     preserved_wf_runs: Sequence[str] | None,
     *,
@@ -3843,7 +3825,8 @@ def render_init_plan(
             {
                 lane_id
                 for lane_id, lane in selected_lanes.items()
-                if _lane_managed_by_clear_stale(lane_id, lane)
+                if isinstance(lane.get("review_hygiene"), Mapping)
+                and bool(lane["review_hygiene"].get("workflow"))
             }
         )
         generated_files.append(
@@ -3893,9 +3876,9 @@ def render_init_plan(
             }
         )
     for lane_id, lane in selected_lanes.items():
-        if not _lane_managed_by_clear_stale(lane_id, lane):
+        hygiene = lane.get("review_hygiene")
+        if not isinstance(hygiene, Mapping) or not hygiene:
             continue
-        hygiene = lane["review_hygiene"]
         stale_path = str(hygiene["workflow"])
         stale_lane = _trailer_lane_name(lane_id, lane)
         if stale_path not in generated_paths:
