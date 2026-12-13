@@ -68,6 +68,7 @@ class ReplayReport:
     findings_total: int
     cross_vendor: dict[str, Any]
     commits: tuple[dict[str, Any], ...]
+    commits_incomplete: int = 0
     def to_dict(self) -> dict[str, Any]: return {**(d := asdict(self)), "lanes": list(d["lanes"]), "commits": list(d["commits"])}
     def to_json(self) -> str: return json.dumps(self.to_dict(), indent=2, sort_keys=True)
 
@@ -276,7 +277,7 @@ def run_replay(
     _check_int(timeout_seconds, "timeout", 1, preflight.MAX_TIMEOUT_SECONDS, "INVALID_TIMEOUT")
     top, safe_ref, commits = _collect_commits_with_root(repo_root, last=last, ref=ref, max_diff_bytes=max_diff_bytes)
     invoke, sev_counts = (default_replay_lane_runner if runner is None else runner), {s: 0 for s in audit_publication.FINDING_SEVERITIES}
-    ok_n = err_n = skip_n = both_n = claude_n = codex_n = comp_n = 0
+    ok_n = err_n = skip_n = inc_n = both_n = claude_n = codex_n = comp_n = 0
     include_pairwise = "antigravity" in selected
     ordered_selected = tuple(sorted(selected))
     pair_stats: dict[str, dict[str, int]] = {
@@ -323,7 +324,7 @@ def run_replay(
         if had_err:
             err_n, status = err_n + 1, "error"
         elif had_incomplete:
-            status = "incomplete"
+            inc_n, status = inc_n + 1, "incomplete"
         else:
             ok_n, status = ok_n + 1, "ok"
         if include_pairwise:
@@ -360,14 +361,14 @@ def run_replay(
         }
     else:
         cross_vendor = {"comparable_commits": comp_n, "both": both_n, "claude_only": claude_n, "codex_only": codex_n}
-    return ReplayReport(REPLAY_SCHEMA, safe_ref, selected, dry_run, True, "none" if dry_run else "selected_vendor_clis", last, len(commits), ok_n, err_n, skip_n, sev_counts, sum(sev_counts.values()), cross_vendor, tuple(rows))
+    return ReplayReport(REPLAY_SCHEMA, safe_ref, selected, dry_run, True, "none" if dry_run else "selected_vendor_clis", last, len(commits), ok_n, err_n, skip_n, sev_counts, sum(sev_counts.values()), cross_vendor, tuple(rows), commits_incomplete=inc_n)
 
 
 def render_replay_text(report: ReplayReport) -> str:
     """Render a concise human-readable local replay summary."""
     mode = "DRY-RUN PLAN" if report.dry_run else "LIVE REPLAY"
     egress = "offline, zero code egress" if report.dry_run else f"diffs sent to vendor CLIs: {', '.join(report.lanes)}"
-    lines = [f"Code Mower Local Replay [{mode}] (read-only; {egress})", f"Ref: {report.ref} | Lanes: {', '.join(report.lanes)} | Commits: {report.commits_total} (ok={report.commits_ok}, error={report.commits_errored}, skipped_oversized={report.commits_skipped_oversized})", ""]
+    lines = [f"Code Mower Local Replay [{mode}] (read-only; {egress})", f"Ref: {report.ref} | Lanes: {', '.join(report.lanes)} | Commits: {report.commits_total} (ok={report.commits_ok}, incomplete={report.commits_incomplete}, error={report.commits_errored}, skipped_oversized={report.commits_skipped_oversized})", ""]
     for c in report.commits:
         lines.append(f"- {c['sha'][:10]} [{c['status']}] {len(c['files'])} file(s), {c['diff_bytes']}B — {c['subject']}")
         if c["status"] == "error" and c.get("message"):

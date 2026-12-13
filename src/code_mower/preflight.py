@@ -514,9 +514,10 @@ ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION = (
     "Review the supplied git diff thoroughly in this isolated diff-only workspace "
     "(unchanged repo files are not mounted to prevent PR-controlled instruction/rule loading); "
     "do not edit files or run mutating commands. If unmounted surrounding code is required to "
-    "verify correctness or safety, return verdict='blocked' with findings=[] and prefix summary "
-    "with 'INSUFFICIENT_CONTEXT:' noting the missing context rather than inventing code-defect "
-    "findings or returning pass.\n"
+    "verify correctness or safety of any hunk, return verdict='blocked', prefix summary with "
+    "'INSUFFICIENT_CONTEXT:' noting the missing context, and still include any confirmed defects "
+    "from visible hunks in findings[] (or findings=[] if none were confirmed) rather than inventing "
+    "a defect for the missing context or returning pass.\n"
 )
 
 
@@ -1097,7 +1098,11 @@ def run_preflight(
     exit_code = EXIT_BLOCKED if overall_verdict == "blocked" else EXIT_PASS
     policy_compliance = _build_policy_compliance(
         resolved_profile,
-        peers_evaluated_locally=len({item["vendor_family"] for item in lane_results}),
+        peers_evaluated_locally=len({
+            item["vendor_family"]
+            for item in lane_results
+            if item.get("review_limitation") != "insufficient_context"
+        }),
     )
     report: dict[str, Any] = {
         "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
@@ -1157,10 +1162,15 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
     for lane_item in report["lanes"]:
         if lane_item.get("review_limitation") == "insufficient_context":
             detail = str(lane_item.get("review_limitation_detail") or "").strip()
+            findings_note = (
+                "confirmed findings still listed below"
+                if lane_item["findings_total"] > 0
+                else "no code defects reported"
+            )
             limitation_note = (
-                f" — insufficient diff-only context ({detail}; review incomplete; no code defects reported)"
+                f" — insufficient diff-only context ({detail}; review incomplete; {findings_note})"
                 if detail
-                else " — insufficient diff-only context (review incomplete; no code defects reported)"
+                else f" — insufficient diff-only context (review incomplete; {findings_note})"
             )
         else:
             limitation_note = ""

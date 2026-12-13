@@ -934,6 +934,8 @@ class PreflightTests(unittest.TestCase):
                 (rc_insuff, insuff_payload["verdict"], insuff_payload["status"], insuff_payload["review_limitation"], insuff_payload["findings_total"], insuff_payload["lanes"][0]["blocking_count"]),
                 (1, "blocked", "insufficient_context", "insufficient_context", 0, 0),
             )
+            self.assertEqual(insuff_payload["policy_compliance"]["peers_evaluated_locally"], 0)
+            self.assertIn("independent_peers", insuff_payload["policy_compliance"]["unevaluated_locally"])
             self.assertIn("unmounted helper definition", insuff_payload["lanes"][0]["review_limitation_detail"])
             rc_insuff_txt, insuff_txt, _ = _run_main(
                 ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--fail-on", "p0"],
@@ -942,6 +944,19 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(rc_insuff_txt, 1)
             self.assertIn("insufficient diff-only context", insuff_txt)
             self.assertIn("unmounted helper definition", insuff_txt)
+            # Confirmed defects on visible hunks are preserved alongside INSUFFICIENT_CONTEXT without claiming zero defects.
+            mixed_insuff = {
+                "verdict": "blocked",
+                "summary": "INSUFFICIENT_CONTEXT: unmounted caller needed for second hunk",
+                "findings": [{"severity": "P1", "title": "Null check missing", "file": "app.py", "line": 2}],
+            }
+            rc_mixed, mixed_txt, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity"],
+                runner=lambda _req: mixed_insuff,
+            )
+            self.assertEqual(rc_mixed, 1)
+            self.assertIn("confirmed findings still listed below", mixed_txt)
+            self.assertIn("Null check missing", mixed_txt)
             # Unsafe code excerpts in INSUFFICIENT_CONTEXT summary fail closed to a safe placeholder.
             unsafe_insuff = {"verdict": "blocked", "summary": "INSUFFICIENT_CONTEXT: ```def secret(): return 1```", "findings": []}
             _, out_unsafe_insuff, _ = _run_main(
