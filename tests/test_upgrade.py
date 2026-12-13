@@ -3943,9 +3943,11 @@ class UpgradeTests(unittest.TestCase):
                 org_warnings = upgrade._check_upgrade_bot_authors(repo, {})
                 self.assertEqual(len(org_warnings), 1)
                 self.assertIn('gh variable set CLAUDE_AUDIT_BOT_AUTHORS --repo ghe.example.com/acme/repo --body "claude-audit-bot[bot]"', org_warnings[0])
-                self.assertIn('update CODEX_BOT_AUTHORS in organization Actions variables for ghe.example.com/acme to "codex-audit-bot[bot]"', org_warnings[0])
-                self.assertIn("existing variable visibility is preserved", org_warnings[0])
-                self.assertNotIn("gh variable set CODEX_BOT_AUTHORS", org_warnings[0])
+                self.assertIn("check which repositories inherit organization Actions variable CODEX_BOT_AUTHORS in ghe.example.com/acme", org_warnings[0])
+                self.assertIn("verify each listed account's role across them before editing the shared value", org_warnings[0])
+                self.assertIn("preserving existing visibility", org_warnings[0])
+                self.assertIn('if only ghe.example.com/acme/repo needs a narrower list, set a repository-level override with `gh variable set CODEX_BOT_AUTHORS --repo ghe.example.com/acme/repo --body "codex-audit-bot[bot]"`', org_warnings[0])
+                self.assertNotIn("gh variable set CODEX_BOT_AUTHORS --org", org_warnings[0])
 
             # When variable scope cannot be verified (e.g. 403 or unconfirmed org lookup), emit manual guidance without --repo/--org write commands.
             with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \

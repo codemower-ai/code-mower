@@ -4723,8 +4723,9 @@ def _format_bot_authors_upgrade_warning(
             if scope not in {"repo", "org"}:
                 fix_parts.append(
                     f"inspect repository and organization Actions variables for {repo_target} to confirm where "
-                    f"{var_name} is defined, then remove the human owner login at that scope (preserving any "
-                    f'dedicated reviewer accounts, or set "github-actions[bot]" if none remain)'
+                    f"{var_name} is defined; if it is org-inherited, verify each listed account's role across "
+                    f"all inheriting repositories before changing the shared value, otherwise remove the human "
+                    f"owner login at repository scope (preserving any dedicated reviewer accounts)"
                 )
                 continue
             raw_val = values_map.get(var_name)
@@ -4736,17 +4737,17 @@ def _format_bot_authors_upgrade_warning(
                 if matched and all(_SAFE_BOT_AUTHOR_LOGIN_RE.fullmatch(entry) for entry in other_entries):
                     suggested_body = ",".join(other_entries) if other_entries else "github-actions[bot]"
             if scope == "org":
-                if suggested_body is not None:
-                    fix_parts.append(
-                        f'update {var_name} in organization Actions variables for {org_target} to "{suggested_body}" '
-                        f"(edit in GitHub organization settings so existing variable visibility is preserved)"
-                    )
-                else:
-                    fix_parts.append(
-                        f"update {var_name} in organization Actions variables for {org_target} "
-                        f"(edit in GitHub organization settings so existing variable visibility is preserved) "
-                        f"to remove the human owner login while keeping any dedicated reviewer accounts"
-                    )
+                override_hint = (
+                    f'; or if only {repo_target} needs a narrower list, set a repository-level override '
+                    f'with `gh variable set {var_name} --repo {repo_target} --body "{suggested_body}"`'
+                    if suggested_body is not None
+                    else f"; or set a repository-level override on {repo_target} if only this repository needs a narrower list"
+                )
+                fix_parts.append(
+                    f"check which repositories inherit organization Actions variable {var_name} in {org_target} "
+                    f"and verify each listed account's role across them before editing the shared value in "
+                    f"GitHub organization settings (preserving existing visibility){override_hint}"
+                )
                 continue
             if suggested_body is not None:
                 fix_parts.append(f'gh variable set {var_name} --repo {repo_target} --body "{suggested_body}"')
