@@ -3833,11 +3833,17 @@ class UpgradeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
-            # Offline / no-gh / no-git-remote all skip silently without failing upgrade.
+            # Offline / no-gh / no-git-remote / unreadable git config all skip silently without failing upgrade.
             with patch.object(upgrade.shutil, "which", return_value=None):
                 self.assertEqual(upgrade._check_upgrade_bot_authors(repo, {}), [])
             with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"):
                 self.assertEqual(upgrade._check_upgrade_bot_authors(repo, {}), [])
+            bad_git_repo = Path(tmp) / "bad_git_remote"
+            (bad_git_repo / ".git").mkdir(parents=True)
+            with patch.object(upgrade.subprocess, "run", return_value=upgrade.subprocess.CompletedProcess(["git"], 0, b"https://github.com/\xff/repo.git", b"")):
+                self.assertEqual(upgrade._resolve_github_remote(bad_git_repo), ("", ""))
+            with patch.object(upgrade.subprocess, "run", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")):
+                self.assertEqual(upgrade._resolve_github_remote(bad_git_repo), ("", ""))
             with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
                     patch.object(upgrade, "_resolve_github_remote", return_value=("github.com", "owner/repo")), \
                     patch.object(doctor_github_api, "_github_api_json", return_value=(None, {"error_type": "TimeoutExpired"})):

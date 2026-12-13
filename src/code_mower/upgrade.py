@@ -4571,11 +4571,15 @@ def _resolve_github_remote(repo_root: Path) -> tuple[str, str]:
     try:
         completed = subprocess.run(
             ["git", "-C", str(repo_root), "config", "--get", "remote.origin.url"],
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=5,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=5,
         )
-    except (OSError, subprocess.TimeoutExpired):
+        if completed.returncode != 0:
+            return "", ""
+        raw_out = completed.stdout
+        remote_text = raw_out.decode("utf-8") if isinstance(raw_out, (bytes, bytearray)) else str(raw_out)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError, ValueError):
         return "", ""
-    return _parse_github_remote(completed.stdout) if completed.returncode == 0 else ("", "")
+    return _parse_github_remote(remote_text)
 
 
 def _is_trusted_gh_probe_host(host: str) -> bool:

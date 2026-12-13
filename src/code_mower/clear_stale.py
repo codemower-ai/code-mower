@@ -82,8 +82,6 @@ _LANE_ALIASES: dict[str, str] = {
     "grok-bot": "cursor", "grok_build": "cursor", "claude_audit": "claude", "devin_cli": "devin",
     "antigravity_cli": "antigravity", "gemini_cli": "gemini", "hermes_cli": "hermes", "muse_cli": "muse",
 }
-_SAFE_LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[bot\])?$")
-_SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 def _escape_gha_annotation(text: str) -> str:
@@ -121,43 +119,20 @@ def _format_human_author_in_bot_authors_warning(
     *,
     config: Any,
     pr_author: str,
-    repo: str,
     lineage_reason: Optional[str] = None,
 ) -> str:
     clean_author = pr_author.strip()
-    pr_author_norm = clean_author.lower()
     env_var = getattr(config, "authors_env_var", None) or f"{config.name.replace('-', '_').upper()}_BOT_AUTHORS"
-    raw_entries = [
-        entry.strip()
-        for entry in (os.environ.get(env_var) or "").split(",")
-        if entry.strip()
-    ]
-    other_entries = [entry for entry in raw_entries if entry.lower() != pr_author_norm]
-    unsafe_other = [entry for entry in other_entries if not _SAFE_LOGIN_RE.fullmatch(entry)]
-    valid_repo = _SAFE_REPO_RE.fullmatch(repo) is not None
-    repo_flag = f" --repo {repo}" if valid_repo else ""
-    org_flag = f" --org {repo.split('/', 1)[0]}" if valid_repo else " --org <org>"
     reason_text = (lineage_reason or "author exclusion").strip()
-    if unsafe_other:
-        remediation = (
-            f"If '{clean_author}' is a human maintainer or unintended entry (not a dedicated reviewer account), "
-            f"update {env_var} at its source (repository or organization Actions variables — avoid shadowing an "
-            f"org variable with a repo override) to remove only '{clean_author}' while preserving the other "
-            f'trusted accounts (repo: gh variable set {env_var}{repo_flag} --body "<trusted-bot-authors>"; '
-            f'org: gh variable set {env_var}{org_flag} --body "<trusted-bot-authors>").'
-        )
-    else:
-        suggested_body = ",".join(other_entries) if other_entries else "github-actions[bot]"
-        remediation = (
-            f"If '{clean_author}' is a human maintainer or unintended entry (not a dedicated reviewer account), "
-            f"update {env_var} at its source (repository or organization Actions variables — avoid shadowing an "
-            f'org variable with a repo override): gh variable set {env_var}{repo_flag} --body "{suggested_body}" '
-            f'(or if org-inherited: gh variable set {env_var}{org_flag} --body "{suggested_body}")'
-        )
     message = (
         f"PR author '{clean_author}' is listed in {env_var}, triggering "
         f"{reason_text} and deletion of '{config.needs_label}' "
-        f"(strict reviewer-floor author exclusion). {remediation}"
+        f"(strict reviewer-floor author exclusion). Check where {env_var} is "
+        f"defined (repository or organization Actions variables): if "
+        f"'{clean_author}' is a human maintainer or unintended entry (not a "
+        f"dedicated reviewer account), remove '{clean_author}' at that scope "
+        f"while keeping other trusted reviewer accounts intact (or set it to "
+        f"'github-actions[bot]' if none remain)."
     )
     return f"::warning::{_escape_gha_annotation(message)}"
 
@@ -938,7 +913,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _format_human_author_in_bot_authors_warning(
                 config=config,
                 pr_author=pr_author,
-                repo=repo,
                 lineage_reason=result.author_exclusion_reason,
             ),
             file=sys.stderr,

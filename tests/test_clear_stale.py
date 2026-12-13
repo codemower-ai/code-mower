@@ -1156,7 +1156,7 @@ class ClearStaleTests(unittest.TestCase):
                 {"CLAUDE_AUDIT_BOT_AUTHORS": "human-owner"},
                 True,
                 "identity_branch_conflict",
-                'gh variable set CLAUDE_AUDIT_BOT_AUTHORS --repo owner/repo --body "github-actions[bot]"',
+                "CLAUDE_AUDIT_BOT_AUTHORS",
             ),
             (
                 "codex_human_preserves_remaining_bot",
@@ -1166,7 +1166,7 @@ class ClearStaleTests(unittest.TestCase):
                 {"CODEX_BOT_AUTHORS": "human-owner,custom-codex-bot"},
                 True,
                 "identity_branch_conflict",
-                'gh variable set CODEX_BOT_AUTHORS --repo owner/repo --body "custom-codex-bot"',
+                "CODEX_BOT_AUTHORS",
             ),
             (
                 "identity_matched_same_lane_also_warns",
@@ -1176,7 +1176,7 @@ class ClearStaleTests(unittest.TestCase):
                 {"CLAUDE_AUDIT_BOT_AUTHORS": "human-owner"},
                 True,
                 "identity_matched",
-                'gh variable set CLAUDE_AUDIT_BOT_AUTHORS --org owner --body "github-actions[bot]"',
+                "CLAUDE_AUDIT_BOT_AUTHORS",
             ),
             (
                 "genuine_bot_account_no_warning",
@@ -1199,7 +1199,7 @@ class ClearStaleTests(unittest.TestCase):
                 "",
             ),
         )
-        for name, lane, pr_author, labels, extra_env, expect_flag, expect_reason, expect_cmd in cases:
+        for name, lane, pr_author, labels, extra_env, expect_flag, expect_reason, expect_env_var in cases:
             with self.subTest(case=name):
                 pr = {
                     "state": "open",
@@ -1237,10 +1237,12 @@ class ClearStaleTests(unittest.TestCase):
                 if expect_flag:
                     self.assertIn("::warning::", stderr_text)
                     self.assertIn(expect_reason, stderr_text)
+                    self.assertIn(expect_env_var, stderr_text)
                     self.assertIn(f"needs-{lane}-audit", stderr_text)
                     self.assertIn("not a dedicated reviewer account", stderr_text)
                     self.assertIn("repository or organization Actions variables", stderr_text)
-                    self.assertIn(expect_cmd, stderr_text)
+                    self.assertIn("keeping other trusted reviewer accounts intact", stderr_text)
+                    self.assertNotIn("gh variable set", stderr_text)
                 else:
                     self.assertNotIn("::warning::", stderr_text)
 
