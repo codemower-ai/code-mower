@@ -1233,6 +1233,7 @@ class ClearStaleTests(unittest.TestCase):
                     self.assertIn("::warning::", stderr_text)
                     self.assertIn("identity_branch_conflict", stderr_text)
                     self.assertIn(f"needs-{lane}-audit", stderr_text)
+                    self.assertIn("not a dedicated reviewer account", stderr_text)
                     self.assertIn(expect_cmd, stderr_text)
                 else:
                     self.assertNotIn("::warning::", stderr_text)

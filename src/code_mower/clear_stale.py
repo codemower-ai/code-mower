@@ -134,19 +134,26 @@ def _format_human_author_in_bot_authors_warning(
         for entry in (os.environ.get(env_var) or "").split(",")
         if entry.strip()
     ]
-    remaining = [
-        entry
-        for entry in raw_entries
-        if entry.lower() != pr_author_norm and _SAFE_LOGIN_RE.fullmatch(entry)
-    ]
-    suggested_body = ",".join(remaining) if remaining else "github-actions[bot]"
+    other_entries = [entry for entry in raw_entries if entry.lower() != pr_author_norm]
+    unsafe_other = [entry for entry in other_entries if not _SAFE_LOGIN_RE.fullmatch(entry)]
     repo_flag = f" --repo {repo}" if _SAFE_REPO_RE.fullmatch(repo) else ""
+    if unsafe_other:
+        remediation = (
+            f"If '{clean_author}' is a human maintainer or unintended entry (not a dedicated reviewer account), "
+            f"remove only '{clean_author}' from {env_var} while preserving the other trusted accounts "
+            f'(e.g. gh variable set {env_var}{repo_flag} --body "<trusted-bot-authors>").'
+        )
+    else:
+        suggested_body = ",".join(other_entries) if other_entries else "github-actions[bot]"
+        remediation = (
+            f"If '{clean_author}' is a human maintainer or unintended entry (not a dedicated reviewer account), "
+            f"remove it from {env_var}: gh variable set {env_var}{repo_flag} "
+            f'--body "{suggested_body}"'
+        )
     message = (
         f"PR author '{clean_author}' is listed in {env_var}, causing "
         f"identity_branch_conflict and deletion of '{config.needs_label}' "
-        f"(strict reviewer-floor author exclusion). Remove '{clean_author}' "
-        f"from {env_var}: gh variable set {env_var}{repo_flag} "
-        f'--body "{suggested_body}"'
+        f"(strict reviewer-floor author exclusion). {remediation}"
     )
     return f"::warning::{_escape_gha_annotation(message)}"
 

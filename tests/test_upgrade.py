@@ -3818,6 +3818,17 @@ class UpgradeTests(unittest.TestCase):
         from code_mower.doctor_checks import github_api as doctor_github_api
         from code_mower.doctor_checks import github_trusted_authors as doctor_trusted_authors
 
+        # Remote parsing extracts (host, slug) for github.com + GHE and rejects non-host/multi-segment/custom-port URLs.
+        for remote_url, expected in (
+            ("https://github.com/owner/repo.git", ("github.com", "owner/repo")),
+            ("git@ghe.example.com:Org/Repo.git", ("ghe.example.com", "Org/Repo")),
+            ("ssh://git@ghe.example.com:22/owner/repo.git", ("ghe.example.com", "owner/repo")),
+            ("https://ghe.example.com:8443/owner/repo.git", ("", "")),
+            ("https://github.com/org/sub/repo.git", ("", "")),
+            ("/local/path/repo.git", ("", "")),
+        ):
+            self.assertEqual(upgrade._parse_github_remote(remote_url), expected, remote_url)
+
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
             # Offline / no-gh / no-git-remote all skip silently without failing upgrade.
@@ -3826,7 +3837,7 @@ class UpgradeTests(unittest.TestCase):
             with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"):
                 self.assertEqual(upgrade._check_upgrade_bot_authors(repo, {}), [])
             with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
-                    patch.object(upgrade, "_resolve_github_remote_slug", return_value="owner/repo"), \
+                    patch.object(upgrade, "_resolve_github_remote", return_value=("github.com", "owner/repo")), \
                     patch.object(doctor_github_api, "_github_api_json", return_value=(None, {"error_type": "TimeoutExpired"})):
                 self.assertEqual(upgrade._check_upgrade_bot_authors(repo, {}), [])
 
@@ -3851,29 +3862,53 @@ class UpgradeTests(unittest.TestCase):
                 detail={"repo": "owner/repo", "conflicting_variables": []},
             )
 
-            # Standard upgrade surfaces fail conflicts in report["warnings"] + CLI text with exact gh variable set fix.
-            with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
-                    patch.object(upgrade, "_resolve_github_remote_slug", return_value="owner/repo"), \
-                    patch.object(doctor_github_api, "_github_api_json", return_value=({"owner": {"type": "User", "login": "owner"}}, {})), \
+            # Standard + --pin-only upgrade pin GH_HOST to the remote host, preserve remaining trusted
+            # reviewer accounts, fall back to github-actions[bot] when only human owner was listed,
+            # and format host-qualified --repo <host>/<owner>/<repo> commands.
+            seen_hosts: list[str | None] = []
+            def _fake_gh_api(_gh_path: str, endpoint: str, *, http_timeout: int):
+                seen_hosts.append(os.environ.get("GH_HOST"))
+                if endpoint == "repos/owner/repo":
+                    return {"owner": {"type": "User", "login": "owner"}}, {}
+                if endpoint.endswith("/CLAUDE_AUDIT_BOT_AUTHORS"):
+                    return {"value": "owner"}, {}
+                if endpoint.endswith("/CODEX_BOT_AUTHORS"):
+                    return {"value": "owner,codex-audit-bot[bot]"}, {}
+                return None, {"http_status": 404}
+
+            with patch.dict(os.environ, {"GH_HOST": "other.ghe.internal"}, clear=False), \
+                    patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
+                    patch.object(upgrade, "_resolve_github_remote", return_value=("ghe.example.com", "owner/repo")), \
+                    patch.object(doctor_github_api, "_github_api_json", side_effect=_fake_gh_api), \
                     patch.object(doctor_trusted_authors, "check_trusted_bot_authors_human_owner", return_value=fail_check):
                 rep, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertEqual(os.environ.get("GH_HOST"), "other.ghe.internal")
+                self.assertTrue(seen_hosts and all(h == "ghe.example.com" for h in seen_hosts))
                 self.assertEqual(code, upgrade.EXIT_OK)
                 self.assertEqual(len(rep["warnings"]), 1)
                 warn_text = rep["warnings"][0]
-                self.assertIn('gh variable set CLAUDE_AUDIT_BOT_AUTHORS --repo owner/repo --body "github-actions[bot]"', warn_text)
-                self.assertIn('gh variable set CODEX_BOT_AUTHORS --repo owner/repo --body "github-actions[bot]"', warn_text)
+                self.assertIn('gh variable set CLAUDE_AUDIT_BOT_AUTHORS --repo ghe.example.com/owner/repo --body "github-actions[bot]"', warn_text)
+                self.assertIn('gh variable set CODEX_BOT_AUTHORS --repo ghe.example.com/owner/repo --body "codex-audit-bot[bot]"', warn_text)
                 rendered = upgrade.render_upgrade_text(rep)
                 self.assertIn("Warnings (1):", rendered)
-                self.assertIn('gh variable set CLAUDE_AUDIT_BOT_AUTHORS --repo owner/repo --body "github-actions[bot]"', rendered)
+                self.assertIn('gh variable set CODEX_BOT_AUTHORS --repo ghe.example.com/owner/repo --body "codex-audit-bot[bot]"', rendered)
 
-                # --pin-only upgrade also surfaces the same warning without failing.
                 pin_rep, pin_code = upgrade.run_upgrade(repo=repo, pin="v1.11.2", pin_only=True, check=True, no_actionlint=True)
                 self.assertIn(pin_code, (upgrade.EXIT_OK, upgrade.EXIT_DRIFT))
-                self.assertTrue(any("CLAUDE_AUDIT_BOT_AUTHORS" in w and "gh variable set" in w for w in pin_rep["warnings"]))
+                self.assertTrue(any("ghe.example.com/owner/repo" in w and "codex-audit-bot[bot]" in w for w in pin_rep["warnings"]))
+
+            # When current variable values are unavailable, emit safe manual guidance instead of clobbering.
+            with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
+                    patch.object(upgrade, "_resolve_github_remote", return_value=("github.com", "owner/repo")), \
+                    patch.object(doctor_github_api, "_github_api_json", side_effect=lambda _g, ep, **_k: ({"owner": {"type": "User", "login": "owner"}}, {}) if ep == "repos/owner/repo" else (None, {"http_status": 403})), \
+                    patch.object(doctor_trusted_authors, "check_trusted_bot_authors_human_owner", return_value=fail_check):
+                manual_rep, manual_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
+                self.assertEqual(manual_code, upgrade.EXIT_OK)
+                self.assertTrue(any("preserving any dedicated reviewer accounts" in w and "--repo github.com/owner/repo" in w for w in manual_rep["warnings"]))
 
             # Warn status is also surfaced cleanly; pass status produces no warning.
             with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
-                    patch.object(upgrade, "_resolve_github_remote_slug", return_value="owner/repo"), \
+                    patch.object(upgrade, "_resolve_github_remote", return_value=("github.com", "owner/repo")), \
                     patch.object(doctor_github_api, "_github_api_json", return_value=({"owner": {"type": "User", "login": "owner"}}, {})), \
                     patch.object(doctor_trusted_authors, "check_trusted_bot_authors_human_owner", return_value=warn_check):
                 w_rep, w_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
@@ -3881,7 +3916,7 @@ class UpgradeTests(unittest.TestCase):
                 self.assertTrue(any("could not inspect CLAUDE_AUDIT_BOT_AUTHORS" in w for w in w_rep["warnings"]))
 
             with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
-                    patch.object(upgrade, "_resolve_github_remote_slug", return_value="owner/repo"), \
+                    patch.object(upgrade, "_resolve_github_remote", return_value=("github.com", "owner/repo")), \
                     patch.object(doctor_github_api, "_github_api_json", return_value=({"owner": {"type": "User", "login": "owner"}}, {})), \
                     patch.object(doctor_trusted_authors, "check_trusted_bot_authors_human_owner", return_value=pass_check):
                 p_rep, p_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
