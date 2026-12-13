@@ -370,9 +370,10 @@ If the wrapper posts `UNKNOWN` because a provider could not produce structured
 output, treat it as audit infrastructure, not a code-review BLOCKED verdict.
 Retry once on the same head; if it repeats, keep the lane informational or
 record an owner decision before relying on it. For Antigravity CLI audits,
-headless runs require `--dangerously-skip-permissions` inside the temporary
-sandbox; verify `agy --help` exposes `--dangerously-skip-permissions` if audits
-fail with permission denials or UNKNOWN.
+headless runs use `--sandbox --new-project --settings <file> --output-format json --json-schema`
+with a pinned Google-family (`gemini-*`) model and require explicit
+`ANTIGRAVITY_CLI_USE_AMBIENT_HOME=1` opt-in for local OAuth; verify `agy --help`
+exposes those flags if audits fail with unsupported-CLI errors or UNKNOWN.
 
 ## Board URL Does Not Open From Another Machine
 

@@ -334,6 +334,7 @@ def build_prompt(
     historical_calibration: bool = False,
     display_name: str = DEFAULT_GEMINI_DISPLAY_NAME,
     context_pack_text: str = "",
+    schema_name: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     review_prompt = code_mower_prompts.load_review_prompt(
         prompt_lenses,
@@ -369,6 +370,7 @@ classify the limitation as audit_input_insufficient instead of guessing.
 {context_pack_text.strip()}
 
 """
+    schema_line = f'  "schema": "{schema_name}",\n' if schema_name else ""
     prompt = f"""You are the {display_name} informational reviewer inside Code Mower.
 
 This is calibration evidence only. Do not claim merge authority and do not ask
@@ -384,7 +386,7 @@ the operator to run tests. Review the PR for bugs CI is unlikely to catch.
 Return exactly one JSON object with this shape and no markdown:
 
 {{
-  "verdict": "pass" | "blocked",
+{schema_line}  "verdict": "pass" | "blocked",
   "summary": "short summary",
   "findings": [
     {{
@@ -495,6 +497,7 @@ def _validate_verdict(
     payload: Mapping[str, Any] | None,
     *,
     display_name: str = DEFAULT_GEMINI_DISPLAY_NAME,
+    preserve_file_whitespace: bool = False,
 ) -> dict[str, Any]:
     if not payload:
         return {
@@ -523,11 +526,12 @@ def _validate_verdict(
             line = int(finding.get("line") or 0)
         except (TypeError, ValueError):
             line = 0
+        raw_file = str(finding.get("file") or "")
         normalized_findings.append(
             {
                 "severity": severity,
                 "title": str(finding.get("title") or "").strip(),
-                "file": str(finding.get("file") or "").strip(),
+                "file": raw_file if preserve_file_whitespace else raw_file.strip(),
                 "line": line,
                 "detail": str(finding.get("detail") or "").strip(),
             }
@@ -586,6 +590,13 @@ def run_gemini_cli_audit(
     context_pack_text: str = "",
     extra_args: tuple[str, ...] = (),
     required_help_sentinels: tuple[str, ...] | None = None,
+    model: str | None = None,
+    verdict_validator: Any = None,
+    diff_citation_validator: Any = None,
+    schema_name: str | None = None,
+    require_json_envelope: bool = False,
+    envelope_parser: Any = None,
+    session_settings: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     pr_meta = fetch_pull_request(repo, pr_number, token=github_token)
     pr_head_sha = str(pr_meta.get("head", {}).get("sha") or "")
@@ -635,6 +646,7 @@ def run_gemini_cli_audit(
         historical_calibration=historical_calibration,
         display_name=display_name,
         context_pack_text=context_pack_text,
+        schema_name=schema_name,
     )
     diagnostics["diff_source"] = diff_source
     diagnostics["base_ref"] = base_ref if repo_path is not None else None
@@ -642,7 +654,9 @@ def run_gemini_cli_audit(
     diagnostics["preserve_ambient_home"] = preserve_ambient_home
 
     started = time.monotonic()
-    gemini_model = os.environ.get(model_env, "").strip()
+    gemini_model = (
+        model.strip() if model is not None else os.environ.get(model_env, "").strip()
+    )
     with tempfile.TemporaryDirectory(prefix="code-mower-gemini-") as temp_dir_name:
         temp_dir = Path(temp_dir_name)
         home_dir = temp_dir / "home"
@@ -696,13 +710,22 @@ def run_gemini_cli_audit(
                 "the complete Code Mower audit prompt. Return only the requested "
                 "JSON verdict."
             )
+            run_extra_args = list(extra_args)
+            if session_settings is not None:
+                settings_file = (temp_dir / f"{output_stem}.settings.json").resolve()
+                settings_file.write_text(
+                    json.dumps(session_settings, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                os.chmod(settings_file, 0o600)
+                run_extra_args.extend(["--settings", str(settings_file)])
             gemini_args = build_prompt_file_argv(
                 command,
                 workspace_dir=workspace_dir,
                 prompt_instruction=prompt_instruction,
                 timeout_seconds=timeout_seconds,
                 model=gemini_model,
-                extra_args=extra_args,
+                extra_args=tuple(run_extra_args),
             )
             verify_prompt_file_contract(
                 command,
@@ -729,7 +752,7 @@ def run_gemini_cli_audit(
     duration_seconds = time.monotonic() - started
 
     raw_payload: dict[str, Any] | None = None
-    if completed.stdout.strip():
+    if envelope_parser is None and completed.stdout.strip():
         try:
             loaded = json.loads(completed.stdout)
             if isinstance(loaded, Mapping):
@@ -738,7 +761,36 @@ def run_gemini_cli_audit(
             raw_payload = None
     response_text = completed.stdout
     parsed_response: Mapping[str, Any] | None = None
-    if raw_payload is not None:
+    envelope_failed = False
+    if envelope_parser is not None:
+        if completed.returncode != 0:
+            envelope_failed = True
+        else:
+            try:
+                raw_structured = envelope_parser(completed.stdout)
+                response_text = json.dumps(raw_structured, sort_keys=True, allow_nan=False)
+                parsed_response = raw_structured
+                loaded_validated = json.loads(completed.stdout)
+                if isinstance(loaded_validated, Mapping):
+                    raw_payload = dict(loaded_validated)
+            except (ValueError, RuntimeError):
+                envelope_failed = True
+                raw_payload = None
+    elif require_json_envelope:
+        if (
+            completed.returncode != 0
+            or raw_payload is None
+            or not isinstance(raw_payload.get("status"), str)
+            or raw_payload["status"].strip().upper() != "SUCCESS"
+            or bool(raw_payload.get("is_error"))
+            or not isinstance(raw_payload.get("structured_output"), Mapping)
+        ):
+            envelope_failed = True
+        else:
+            raw_structured = raw_payload["structured_output"]
+            response_text = json.dumps(raw_structured, sort_keys=True)
+            parsed_response = raw_structured
+    elif raw_payload is not None:
         raw_response = raw_payload.get("response")
         if isinstance(raw_response, str):
             response_text = raw_response
@@ -748,9 +800,27 @@ def run_gemini_cli_audit(
             parsed_response = raw_response
         elif "verdict" in raw_payload or "findings" in raw_payload:
             parsed_response = raw_payload
-    if parsed_response is None:
+    if parsed_response is None and not envelope_failed:
         parsed_response = parse_response_json(response_text)
-    verdict = _validate_verdict(parsed_response, display_name=display_name)
+    if verdict_validator is not None and isinstance(parsed_response, Mapping):
+        try:
+            verdict_validator(parsed_response)
+        except ValueError:
+            parsed_response = None
+    if diff_citation_validator is not None and isinstance(parsed_response, Mapping):
+        try:
+            diff_citation_validator(
+                parsed_response,
+                diff,
+                max_diff_bytes=max_diff_bytes,
+            )
+        except ValueError:
+            parsed_response = None
+    verdict = _validate_verdict(
+        parsed_response,
+        display_name=display_name,
+        preserve_file_whitespace=diff_citation_validator is not None,
+    )
     if repo_path is None:
         head_after_meta = fetch_pull_request(repo, pr_number, token=github_token)
         head_after = str(head_after_meta.get("head", {}).get("sha") or "")
@@ -790,6 +860,9 @@ def run_gemini_cli_audit(
         stats = raw_payload.get("stats")
         if isinstance(stats, Mapping):
             payload["stats"] = stats
+        usage = raw_payload.get("usage")
+        if isinstance(usage, Mapping):
+            payload["usage"] = dict(usage)
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
         paths = {

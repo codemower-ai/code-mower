@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import urllib.error
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from typing import Mapping
+from typing import Any, Mapping
 
 if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
@@ -33,17 +36,52 @@ DEFAULT_ANTIGRAVITY_COMMAND = "agy"
 DEFAULT_ANTIGRAVITY_MODE = "antigravity-cli-audit"
 DEFAULT_ANTIGRAVITY_OUTPUT_STEM = "antigravity-cli"
 DEFAULT_ANTIGRAVITY_DISPLAY_NAME = "Antigravity CLI"
+DEFAULT_ANTIGRAVITY_MODEL = "gemini-4-neon-high"
+ANTIGRAVITY_ALLOWED_MODEL_PREFIXES = ("gemini-",)
+ANTIGRAVITY_MODEL_ENV_VARS = ("CODE_MOWER_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL")
+ANTIGRAVITY_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+VERDICT_SCHEMA_PATH = Path(__file__).resolve().with_name(
+    "codex_audit_verdict.schema.json"
+)
 ANTIGRAVITY_SETTINGS_SUBDIRS = (".gemini", ".gemini/antigravity-cli")
 ANTIGRAVITY_ALTERNATE_COMMANDS = ("antigravity",)
 ANTIGRAVITY_AMBIENT_HOME_ENV = "ANTIGRAVITY_CLI_USE_AMBIENT_HOME"
-ANTIGRAVITY_REQUIRED_FLAGS = ("--dangerously-skip-permissions",)
+ANTIGRAVITY_SESSION_SETTINGS_OBJECT: dict[str, Any] = {
+    "agentMode": "",
+    "toolPermission": "request-review",
+    "enableTerminalSandbox": True,
+    "allowNonWorkspaceAccess": False,
+    "disableSlashCommands": True,
+    "permissions": {
+        "allow": [],
+        "ask": [],
+        "deny": [
+            "command(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "mcp(*)",
+            "unsandboxed(*)",
+        ],
+    },
+}
+ANTIGRAVITY_REQUIRED_FLAGS = ("--new-project", "--output-format", "json")
 ANTIGRAVITY_HELP_SENTINELS = (
     *gemini_cli_audit_pr.PROMPT_FILE_HELP_SENTINELS,
-    *ANTIGRAVITY_REQUIRED_FLAGS,
+    "--new-project",
+    "--model",
+    "--settings",
+    "--output-format",
+    "--json-schema",
 )
 
 AntigravityCliHeadChangedError = gemini_cli_audit_pr.GeminiCliHeadChangedError
 AntigravityCliUnsupportedError = gemini_cli_audit_pr.GeminiCliUnsupportedError
+
+
+class AntigravityCliEnvelopeError(RuntimeError):
+    """Raised when `agy --output-format json` returns a non-success envelope."""
 
 
 def resolve_antigravity_api_key() -> str:
@@ -68,23 +106,459 @@ def resolve_antigravity_command(command: str) -> str:
     return command
 
 
+def validate_antigravity_model(model: str) -> str:
+    """Validate that an Antigravity reviewer model is a pinned Google-family model."""
+
+    if not isinstance(model, str):
+        raise ValueError("Antigravity reviewer model must be a non-empty string")
+    cleaned = model.strip()
+    if not cleaned or ANTIGRAVITY_MODEL_RE.fullmatch(cleaned) is None:
+        raise ValueError(
+            "Antigravity reviewer model must be a valid model identifier "
+            f"(default: {DEFAULT_ANTIGRAVITY_MODEL})"
+        )
+    if not cleaned.lower().startswith(ANTIGRAVITY_ALLOWED_MODEL_PREFIXES):
+        raise ValueError(
+            f"Antigravity reviewer lane requires a Google-family model "
+            f"(prefix {', '.join(ANTIGRAVITY_ALLOWED_MODEL_PREFIXES)!r}) to "
+            f"preserve cross-vendor independence; got {cleaned!r}."
+        )
+    return cleaned
+
+
+def resolve_antigravity_model(
+    model: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve and validate the Google-family model for Antigravity audits."""
+
+    if model is not None and model.strip():
+        return validate_antigravity_model(model)
+    source_env = os.environ if env is None else env
+    for key in ANTIGRAVITY_MODEL_ENV_VARS:
+        candidate = source_env.get(key, "").strip()
+        if candidate:
+            return validate_antigravity_model(candidate)
+    return validate_antigravity_model(DEFAULT_ANTIGRAVITY_MODEL)
+
+
+def write_antigravity_session_settings(directory: Path) -> Path:
+    """Write read-only session settings JSON file for `agy --settings <path>`."""
+
+    directory.mkdir(parents=True, exist_ok=True)
+    settings_path = (directory / "agy-audit-settings.json").resolve()
+    settings_path.write_text(
+        json.dumps(ANTIGRAVITY_SESSION_SETTINGS_OBJECT, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(settings_path, 0o600)
+    return settings_path
+
+
 def build_antigravity_audit_argv(
     *,
     command: str = DEFAULT_ANTIGRAVITY_COMMAND,
     workspace_dir: Path,
     prompt_instruction: str,
     timeout_seconds: int = gemini_cli_audit_pr.DEFAULT_TIMEOUT_SECONDS,
-    model: str = "",
+    model: str = DEFAULT_ANTIGRAVITY_MODEL,
+    schema_path: Path | None = VERDICT_SCHEMA_PATH,
+    settings_path: Path | None = None,
 ) -> list[str]:
     """Build structured argv for headless Antigravity CLI audit inside sandbox."""
+    validated_model = validate_antigravity_model(model)
+    extra_args: list[str] = list(ANTIGRAVITY_REQUIRED_FLAGS)
+    if settings_path is not None:
+        extra_args.extend(["--settings", str(settings_path.expanduser().resolve())])
+    if schema_path is not None:
+        extra_args.extend(["--json-schema", str(schema_path.expanduser().resolve())])
     return gemini_cli_audit_pr.build_prompt_file_argv(
         resolve_antigravity_command(command),
         workspace_dir=workspace_dir,
         prompt_instruction=prompt_instruction,
         timeout_seconds=timeout_seconds,
-        model=model,
-        extra_args=ANTIGRAVITY_REQUIRED_FLAGS,
+        model=validated_model,
+        extra_args=tuple(extra_args),
     )
+
+
+_VERDICT_KEYS = frozenset({"schema", "verdict", "summary", "findings"})
+_FINDING_KEYS = frozenset({"severity", "title", "file", "line", "detail"})
+_FINDING_SEVERITIES = frozenset({"P0", "P1", "P2", "P3"})
+_BLOCKING_SEVERITIES = frozenset({"P0", "P1", "P2"})
+_UNIFIED_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
+    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
+)
+_GIT_C_PAIR_HEADER_RE = re.compile(
+    r'^diff --git (?:"a/((?:\\.|[^"\\])*)"|a/(\S+)) (?:"b/((?:\\.|[^"\\])*)"|b/(\S+))$'
+)
+_GIT_UNESC = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unescape_git_c_path(raw: str) -> str | None:
+    buf, i, n = bytearray(), 0, len(raw)
+    while i < n:
+        if raw[i] != "\\":
+            buf.extend(raw[i].encode("utf-8"))
+            i += 1
+        elif i + 1 < n and raw[i + 1] in _GIT_UNESC:
+            buf.append(_GIT_UNESC[raw[i + 1]])
+            i += 2
+        elif i + 3 < n and all("0" <= c <= "7" for c in raw[i + 1 : i + 4]):
+            val = int(raw[i + 1 : i + 4], 8)
+            if val > 255:
+                return None
+            buf.append(val)
+            i += 4
+        else:
+            return None
+    try:
+        return buf.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _parse_single_diff_path(raw: str, prefix: str, *, strip_tab: bool = False) -> str | None:
+    if strip_tab:
+        raw = raw.split("\t", 1)[0]
+    if raw == "/dev/null":
+        return None
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        unescaped = _unescape_git_c_path(raw[1:-1])
+        if unescaped is None:
+            return None
+        return unescaped[len(prefix) :] if unescaped.startswith(prefix) else unescaped
+    return raw[len(prefix) :] if raw.startswith(prefix) else raw
+
+
+def _parse_diff_git_target_path(line: str) -> str | None:
+    m = _GIT_C_PAIR_HEADER_RE.fullmatch(line)
+    if m is not None:
+        return _unescape_git_c_path(m.group(3)) if m.group(3) is not None else m.group(4)
+    rest = line[len("diff --git ") :]
+    if rest.startswith("a/"):
+        mid = (len(rest) - 1) // 2
+        if rest[mid : mid + 3] == " b/" and rest[2:mid] == rest[mid + 3 :]:
+            return rest[mid + 3 :]
+        if " b/" in rest:
+            return rest.split(" b/", 1)[1]
+    return None
+
+
+def _reviewed_diff_valid_lines(
+    diff_text: str,
+    *,
+    max_diff_bytes: int | None = None,
+) -> dict[str, set[int]]:
+    """Map each file in ``diff_text`` to valid 1-based new-file citation lines.
+
+    Uses the full ``diff_text`` to determine exact section boundaries and
+    whether a file has surviving textual hunk lines, while limiting citation
+    eligibility to lines completely contained within ``max_diff_bytes`` (the
+    exact UTF-8 byte slice reviewed by the model).
+    """
+
+    raw_bytes = diff_text.encode("utf-8", errors="replace")
+    limit_bytes = (
+        len(raw_bytes)
+        if max_diff_bytes is None
+        else max(0, min(max_diff_bytes, len(raw_bytes)))
+    )
+    file_visible_lines: dict[str, set[int]] = {}
+    file_full_has_surviving: set[str] = set()
+    file_line1_eligible: set[str] = set()
+    current_path: str | None = None
+    current_old_path: str | None = None
+    current_visible_lines: set[int] = set()
+    current_full_has_surviving = False
+    current_visible_unconditional_no_text = False
+    current_complete_only_no_text = False
+    current_similarity_100 = False
+    current_last_line_end = 0
+    seen_git_header = False
+    old_remaining = 0
+    new_remaining = 0
+    new_line = 0
+
+    def _flush() -> None:
+        if current_path is None:
+            return
+        if current_full_has_surviving:
+            file_full_has_surviving.add(current_path)
+            if current_visible_lines:
+                file_visible_lines.setdefault(current_path, set()).update(current_visible_lines)
+        elif current_visible_unconditional_no_text or (
+            current_complete_only_no_text and current_last_line_end <= limit_bytes
+        ):
+            file_line1_eligible.add(current_path)
+
+    def _reset_section(path: str | None = None, *, git_header: bool = False, line_end: int = 0) -> None:
+        nonlocal current_path, current_old_path, current_visible_lines
+        nonlocal current_full_has_surviving, current_visible_unconditional_no_text
+        nonlocal current_complete_only_no_text, current_similarity_100
+        nonlocal current_last_line_end, seen_git_header
+        current_path = path
+        current_old_path = None
+        current_visible_lines = set()
+        current_full_has_surviving = False
+        current_visible_unconditional_no_text = False
+        current_complete_only_no_text = False
+        current_similarity_100 = False
+        current_last_line_end = line_end
+        seen_git_header = git_header
+
+    chunks = raw_bytes.split(b"\n")
+    last_idx = len(chunks) - 1
+    pos = 0
+    for idx, raw_b in enumerate(chunks):
+        if idx == last_idx and raw_b == b"":
+            break
+        has_nl = idx < last_idx
+        line_end = pos + len(raw_b) + (1 if has_nl else 0)
+        line_visible = line_end <= limit_bytes
+        pos = line_end
+        raw = raw_b.decode("utf-8", errors="replace")
+
+        if old_remaining > 0 or new_remaining > 0:
+            if raw.startswith("+") and new_remaining > 0:
+                current_last_line_end = line_end
+                if current_path is not None and new_line >= 1:
+                    current_full_has_surviving = True
+                    if line_visible:
+                        current_visible_lines.add(new_line)
+                new_line += 1
+                new_remaining -= 1
+                continue
+            if (raw.startswith(" ") or raw in ("", "\r")) and old_remaining > 0 and new_remaining > 0:
+                current_last_line_end = line_end
+                if current_path is not None and new_line >= 1:
+                    current_full_has_surviving = True
+                    if line_visible:
+                        current_visible_lines.add(new_line)
+                old_remaining -= 1
+                new_line += 1
+                new_remaining -= 1
+                continue
+            if raw.startswith("-") and old_remaining > 0:
+                current_last_line_end = line_end
+                old_remaining -= 1
+                continue
+            if raw.startswith("\\"):
+                current_last_line_end = line_end
+                continue
+            old_remaining = 0
+            new_remaining = 0
+        if raw.startswith("diff --git "):
+            _flush()
+            _reset_section(_parse_diff_git_target_path(raw), git_header=True, line_end=line_end)
+            continue
+        if raw.startswith("--- "):
+            if not seen_git_header:
+                _flush()
+                _reset_section(line_end=line_end)
+            elif current_path is not None:
+                current_last_line_end = line_end
+            current_old_path = _parse_single_diff_path(raw[4:], "a/", strip_tab=True)
+            if current_path is None:
+                current_path = current_old_path
+            continue
+        if current_path is not None:
+            current_last_line_end = line_end
+        if raw == "similarity index 100%":
+            current_similarity_100 = True
+            continue
+        if raw.startswith("deleted file mode ") or raw.startswith("GIT binary patch") or (
+            raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ")
+        ):
+            if line_visible:
+                current_visible_unconditional_no_text = True
+            continue
+        if raw.startswith(("new file mode ", "old mode ", "new mode ")):
+            current_complete_only_no_text = True
+            continue
+        if raw.startswith(("rename to ", "copy to ")):
+            parsed = _parse_single_diff_path(raw.split(" to ", 1)[1], "")
+            if parsed is not None:
+                current_path = parsed
+            if current_similarity_100 and line_visible:
+                current_visible_unconditional_no_text = True
+            else:
+                current_complete_only_no_text = True
+            continue
+        if raw.startswith("+++ "):
+            seen_git_header = False
+            raw_new = raw[4:].split("\t", 1)[0]
+            if raw_new == "/dev/null":
+                if line_visible:
+                    current_visible_unconditional_no_text = True
+                if current_old_path is not None:
+                    current_path = current_old_path
+            else:
+                parsed_new = _parse_single_diff_path(raw_new, "b/")
+                if parsed_new is not None:
+                    current_path = parsed_new
+                elif current_old_path is not None:
+                    current_path = current_old_path
+            continue
+        match = _UNIFIED_HUNK_HEADER_RE.match(raw)
+        if match is not None:
+            seen_git_header = False
+            old_count_text = match.group("old_count")
+            new_count_text = match.group("new_count")
+            parsed_old = int(old_count_text) if old_count_text is not None else 1
+            parsed_new_line = int(match.group("new_start"))
+            parsed_new_rem = int(new_count_text) if new_count_text is not None else 1
+            if parsed_new_rem == 0 or parsed_new_line >= 1:
+                old_remaining = parsed_old
+                new_line = parsed_new_line
+                new_remaining = parsed_new_rem
+                if parsed_new_rem == 0:
+                    current_complete_only_no_text = True
+    _flush()
+    result: dict[str, set[int]] = {}
+    for path, lines in file_visible_lines.items():
+        if lines:
+            result[path] = lines
+    for path in file_line1_eligible:
+        if path not in file_full_has_surviving and path not in result:
+            result[path] = {1}
+    return result
+
+
+def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
+    """Strictly validate a verdict object against `codex_audit_verdict.schema.json`."""
+
+    if set(payload.keys()) != _VERDICT_KEYS:
+        raise ValueError("Antigravity CLI verdict keys do not match codeMower.codexAudit.v1 schema")
+    schema_val = payload.get("schema")
+    if not isinstance(schema_val, str) or schema_val != "codeMower.codexAudit.v1":
+        raise ValueError("Antigravity CLI verdict schema field must equal codeMower.codexAudit.v1")
+    verdict_val = payload.get("verdict")
+    if not isinstance(verdict_val, str) or verdict_val not in ("pass", "blocked"):
+        raise ValueError("Antigravity CLI verdict must be 'pass' or 'blocked'")
+    if not isinstance(payload.get("summary"), str):
+        raise ValueError("Antigravity CLI verdict summary must be a string")
+    findings = payload.get("findings")
+    if not isinstance(findings, list):
+        raise ValueError("Antigravity CLI verdict findings must be a list")
+    has_blocker = False
+    for item in findings:
+        if not isinstance(item, Mapping) or set(item.keys()) != _FINDING_KEYS:
+            raise ValueError("Antigravity CLI finding entry does not match codeMower.codexAudit.v1 schema")
+        sev = item.get("severity")
+        is_blocker = isinstance(sev, str) and sev in _BLOCKING_SEVERITIES
+        raw_line = item.get("line")
+        raw_file = item.get("file")
+        min_line = 1 if is_blocker else 0
+        if (
+            not isinstance(sev, str)
+            or sev not in _FINDING_SEVERITIES
+            or not isinstance(item.get("title"), str)
+            or not isinstance(raw_file, str)
+            or (is_blocker and not raw_file)
+            or type(raw_line) is not int
+            or raw_line < min_line
+            or not isinstance(item.get("detail"), str)
+        ):
+            raise ValueError("Antigravity CLI finding field types violate codeMower.codexAudit.v1 schema")
+        if is_blocker:
+            has_blocker = True
+    if verdict_val == "blocked" and not has_blocker:
+        raise ValueError("Antigravity CLI blocked verdict requires at least one P0-P2 finding")
+
+
+def validate_antigravity_diff_citations(
+    payload: Mapping[str, Any],
+    diff_text: str,
+    *,
+    max_diff_bytes: int | None = None,
+) -> None:
+    """Reject blocking findings whose file or line falls outside the reviewed diff."""
+
+    findings = payload.get("findings")
+    if not isinstance(findings, list):
+        raise ValueError("Antigravity CLI verdict findings must be a list")
+    blockers = [
+        item for item in findings
+        if isinstance(item, Mapping)
+        and isinstance(item.get("severity"), str)
+        and item.get("severity") in _BLOCKING_SEVERITIES
+    ]
+    if not blockers:
+        return
+    valid_lines = _reviewed_diff_valid_lines(diff_text, max_diff_bytes=max_diff_bytes)
+    for item in blockers:
+        file_path = item.get("file")
+        line_num = item.get("line")
+        if (
+            not isinstance(file_path, str)
+            or not file_path
+            or type(line_num) is not int
+            or file_path not in valid_lines
+            or line_num not in valid_lines[file_path]
+        ):
+            raise ValueError(
+                f"Antigravity CLI blocking finding citation {file_path!r}:{line_num!r} "
+                "is outside the reviewed diff"
+            )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Antigravity CLI JSON output contained duplicate key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_non_json_constant(token: str) -> Any:
+    raise ValueError(f"Antigravity CLI JSON output contained non-JSON constant: {token!r}")
+
+
+def _parse_finite_number(token: str) -> int | float:
+    try:
+        dec = Decimal(token)
+    except InvalidOperation as exc:
+        raise ValueError(f"Antigravity CLI JSON output contained invalid number: {token!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"Antigravity CLI JSON output contained non-finite number: {token!r}")
+    value = float(dec)
+    if not math.isfinite(value):
+        raise ValueError(f"Antigravity CLI JSON output contained non-finite number: {token!r}")
+    if dec == dec.to_integral_value():
+        return int(dec)
+    return value
+
+
+def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
+    """Parse `agy --output-format json` stdout and fail closed on error or schema mismatch."""
+
+    try:
+        envelope = json.loads(
+            raw_stdout,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_non_json_constant,
+            parse_float=_parse_finite_number,
+        )
+    except ValueError as exc:
+        raise ValueError("Antigravity CLI returned invalid JSON output") from exc
+    if not isinstance(envelope, dict):
+        raise ValueError("Antigravity CLI returned non-object JSON output")
+    raw_status = envelope.get("status")
+    if not isinstance(raw_status, str) or raw_status.strip().upper() != "SUCCESS":
+        raise AntigravityCliEnvelopeError(
+            f"Antigravity CLI reported missing or non-success envelope status: {raw_status!r}"
+        )
+    if bool(envelope.get("is_error")):
+        raise AntigravityCliEnvelopeError("Antigravity CLI reported an error envelope")
+    structured = envelope.get("structured_output")
+    if not isinstance(structured, dict):
+        raise ValueError("Antigravity CLI structured_output was missing or non-object")
+    validate_codex_audit_verdict_schema(structured)
+    return structured
 
 
 def verify_antigravity_cli_contract(
@@ -124,6 +598,8 @@ def run_antigravity_cli_audit(
     historical_calibration: bool = False,
     allow_ambient_home: bool = False,
     context_pack_text: str = "",
+    model: str | None = None,
+    schema_path: Path = VERDICT_SCHEMA_PATH,
 ) -> dict[str, object]:
     if antigravity_api_key:
         raise ValueError(
@@ -139,6 +615,15 @@ def run_antigravity_cli_audit(
             "local environment, or use a future Antigravity noninteractive auth "
             "mode when available."
         )
+    resolved_model = resolve_antigravity_model(model, env=os.environ)
+    if schema_path is None:
+        raise ValueError("Antigravity CLI audit requires a verdict schema path")
+    resolved_schema_path = schema_path.expanduser().resolve()
+    if not resolved_schema_path.is_file():
+        raise ValueError(
+            f"Antigravity CLI verdict schema file is unavailable: {resolved_schema_path}"
+        )
+    extra_args = (*ANTIGRAVITY_REQUIRED_FLAGS, "--json-schema", str(resolved_schema_path))
     return gemini_cli_audit_pr.run_gemini_cli_audit(
         repo=repo,
         pr_number=pr_number,
@@ -159,13 +644,20 @@ def run_antigravity_cli_audit(
         output_stem=DEFAULT_ANTIGRAVITY_OUTPUT_STEM,
         display_name=DEFAULT_ANTIGRAVITY_DISPLAY_NAME,
         settings_subdirs=() if use_ambient_home else ANTIGRAVITY_SETTINGS_SUBDIRS,
-        model_env="ANTIGRAVITY_MODEL",
+        model_env=ANTIGRAVITY_MODEL_ENV_VARS[0],
         child_env_exclude=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL"),
         cli_transport="prompt_file",
         preserve_ambient_home=use_ambient_home,
         context_pack_text=context_pack_text,
-        extra_args=ANTIGRAVITY_REQUIRED_FLAGS,
+        extra_args=extra_args,
         required_help_sentinels=ANTIGRAVITY_HELP_SENTINELS,
+        model=resolved_model,
+        verdict_validator=validate_codex_audit_verdict_schema,
+        diff_citation_validator=validate_antigravity_diff_citations,
+        schema_name="codeMower.codexAudit.v1",
+        require_json_envelope=True,
+        envelope_parser=parse_antigravity_json_envelope,
+        session_settings=ANTIGRAVITY_SESSION_SETTINGS_OBJECT,
     )
 
 
@@ -202,6 +694,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--command",
         default=os.environ.get("ANTIGRAVITY_CLI_COMMAND", DEFAULT_ANTIGRAVITY_COMMAND),
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=(
+            "Pinned Google-family model for Antigravity audit "
+            f"(default: CODE_MOWER_ANTIGRAVITY_MODEL, ANTIGRAVITY_MODEL, or {DEFAULT_ANTIGRAVITY_MODEL})."
+        ),
     )
     parser.add_argument(
         "--prompt-lenses",
@@ -259,6 +759,7 @@ def main(argv: list[str] | None = None) -> int:
             historical_calibration=args.historical_calibration,
             allow_ambient_home=_env_flag_enabled(ANTIGRAVITY_AMBIENT_HOME_ENV),
             context_pack_text=context_pack_text,
+            model=args.model,
         )
     except AntigravityCliHeadChangedError as exc:
         print(f"error: {exc}", file=sys.stderr)

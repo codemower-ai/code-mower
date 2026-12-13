@@ -244,6 +244,37 @@ def test_provider_model_env_report_counts_missing_cli_version_probe(monkeypatch)
 
 
 def test_providers_provenance_env_cli_shell_output(monkeypatch, capsys) -> None:
+    monkeypatch.delenv("CODE_MOWER_GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_MODEL", raising=False)
+
+    exit_code = code_mower_cli.main(
+        [
+            "providers",
+            "provenance-env",
+            "--provider",
+            "gemini_cli",
+            "--shell",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert "# gemini_cli (gemini)" in captured.out
+    assert 'export CODE_MOWER_GEMINI_MODEL="TODO_MODEL_NAME"' in captured.out
+    assert captured.err == ""
+
+
+def test_antigravity_provenance_uses_runner_precedence_and_pinned_default(
+    monkeypatch,
+    capsys,
+    tmp_path: Path,
+) -> None:
+    executable = _write_executable(
+        tmp_path / "agy",
+        "#!/bin/sh\nprintf '1.5.30\\n'\n",
+    )
+    monkeypatch.setenv("PATH", os.fspath(executable.parent))
     monkeypatch.delenv("CODE_MOWER_ANTIGRAVITY_MODEL", raising=False)
     monkeypatch.delenv("ANTIGRAVITY_MODEL", raising=False)
 
@@ -253,15 +284,28 @@ def test_providers_provenance_env_cli_shell_output(monkeypatch, capsys) -> None:
             "provenance-env",
             "--provider",
             "antigravity_cli",
-            "--shell",
+            "--json",
         ]
     )
-
     captured = capsys.readouterr()
     assert exit_code == 0
-    assert "# antigravity_cli (antigravity)" in captured.out
-    assert 'export CODE_MOWER_ANTIGRAVITY_MODEL="TODO_MODEL_NAME"' in captured.out
-    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["missing_model_env_count"] == 0
+    row = payload["providers"][0]
+    assert row["action"] == "none"
+    assert row["model_source"] == "default"
+    assert row["model_known"] is True
+    assert row["env_names"] == ["CODE_MOWER_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL"]
+
+    monkeypatch.setenv("CODE_MOWER_ANTIGRAVITY_MODEL", "gemini-4-neon-xhigh")
+    monkeypatch.setenv("ANTIGRAVITY_MODEL", "gemini-4-neon-low")
+    tool, _detail = build_provider_lane_tool_provenance(
+        "antigravity_cli",
+        REFERENCE_PROVIDERS["antigravity_cli"],
+        source="unit-test",
+    )
+    assert tool["model"] == "gemini-4-neon-xhigh"
+    assert tool["model_source"] == "env"
 
 
 def test_providers_provenance_env_cli_rejects_unknown(capsys) -> None:
@@ -332,9 +376,9 @@ def test_antigravity_does_not_inherit_gemini_model_env(
     )
 
     assert tool["provider"] == "antigravity"
-    assert tool["model"] == ""
-    assert tool["model_source"] == "missing"
-    assert detail["model_known"] is False
+    assert tool["model"] == "gemini-4-neon-high"
+    assert tool["model_source"] == "default"
+    assert detail["model_known"] is True
 
 
 def test_google_cli_parse_failure_uses_lane_display_name() -> None:

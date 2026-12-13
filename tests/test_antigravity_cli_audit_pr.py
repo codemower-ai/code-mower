@@ -26,7 +26,9 @@ class AntigravityCliAuditPrTests(unittest.TestCase):
         self.assertTrue(all(isinstance(item, str) for item in argv))
         self.assertEqual(argv[0], "agy")
         self.assertIn("--sandbox", argv)
-        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+        self.assertEqual(argv[argv.index("--json-schema") + 1], str(antigravity_cli_audit_pr.VERDICT_SCHEMA_PATH.resolve()))
         self.assertIn("--add-dir", argv)
         self.assertEqual(argv[argv.index("--add-dir") + 1], str(workspace))
         self.assertIn("--print-timeout", argv)
@@ -39,7 +41,7 @@ class AntigravityCliAuditPrTests(unittest.TestCase):
             "Read prompt.txt and return JSON.",
         )
         self.assertLess(
-            argv.index("--dangerously-skip-permissions"),
+            argv.index("--output-format"),
             argv.index("--add-dir"),
         )
 
@@ -51,15 +53,19 @@ class AntigravityCliAuditPrTests(unittest.TestCase):
             prompt_instruction="Review PR.",
             timeout_seconds=60,
         )
-        self.assertNotIn("--model", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], antigravity_cli_audit_pr.DEFAULT_ANTIGRAVITY_MODEL)
         self.assertIn("--sandbox", argv)
-        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertNotIn("--dangerously-skip-permissions", argv)
 
     def test_capability_probe_success(self) -> None:
         help_output = """
 Usage of agy:
   --add-dir                       Add a directory to the workspace
-  --dangerously-skip-permissions  Auto-approve all tool permission requests without prompting
+  --json-schema                   JSON schema path
+  --new-project                   Fresh project
+  --model                         Set model
+  --output-format                 Output format
+  --settings                      Session settings
   --print                         Run a single prompt non-interactively and print the response
   --print-timeout                 Timeout for print mode wait
   --sandbox                       Run in a sandbox with terminal restrictions enabled
@@ -105,7 +111,7 @@ Usage of agy:
                     env={},
                 )
             error_message = str(ctx.exception)
-            self.assertIn("--dangerously-skip-permissions", error_message)
+            self.assertIn("--json-schema", error_message)
             self.assertIn("Antigravity CLI must support", error_message)
 
     def test_capability_probe_failed_command_raises_unsupported_error(self) -> None:
@@ -135,13 +141,13 @@ Usage of agy:
                 return subprocess.CompletedProcess(
                     args,
                     0,
-                    stdout="--print --print-timeout --sandbox --add-dir --dangerously-skip-permissions",
+                    stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema",
                     stderr="",
                 )
             verdict_payload = {
-                "verdict": "pass",
-                "summary": "Clean code.",
-                "findings": [],
+                "status": "SUCCESS",
+                "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "Clean code.", "findings": []},
+                "usage": {"input_tokens": 120, "output_tokens": 45, "total_tokens": 165},
             }
             return subprocess.CompletedProcess(
                 args,
@@ -151,6 +157,11 @@ Usage of agy:
             )
 
         with (
+            mock.patch.dict(
+                "os.environ",
+                {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""},
+                clear=False,
+            ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request",
                 return_value={"head": {"sha": "abc123"}},
@@ -179,7 +190,11 @@ Usage of agy:
 
         self.assertEqual(audit_args[0], "agy")
         self.assertIn("--sandbox", audit_args)
-        self.assertIn("--dangerously-skip-permissions", audit_args)
+        self.assertNotIn("--dangerously-skip-permissions", audit_args)
+        self.assertIn("--settings", audit_args)
+        self.assertTrue(Path(audit_args[audit_args.index("--settings") + 1]).is_absolute())
+        self.assertIn("--json-schema", audit_args)
+        self.assertEqual(audit_args[audit_args.index("--model") + 1], antigravity_cli_audit_pr.DEFAULT_ANTIGRAVITY_MODEL)
         self.assertIn("--add-dir", audit_args)
         self.assertIn("--print-timeout", audit_args)
         self.assertIn("--print", audit_args)
@@ -201,6 +216,11 @@ Usage of agy:
             raise AssertionError("Audit subprocess should not be reached when capability probe fails")
 
         with (
+            mock.patch.dict(
+                "os.environ",
+                {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""},
+                clear=False,
+            ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request",
                 return_value={"head": {"sha": "abc123"}},
@@ -222,10 +242,11 @@ Usage of agy:
                     command="agy",
                     allow_ambient_home=True,
                 )
-            self.assertIn("--dangerously-skip-permissions", str(ctx.exception))
+            self.assertIn("--json-schema", str(ctx.exception))
 
     def test_successful_blocked_verdict_parsing(self) -> None:
         blocked_json = {
+            "schema": "codeMower.codexAudit.v1",
             "verdict": "blocked",
             "summary": "Security regression identified.",
             "findings": [
@@ -244,24 +265,37 @@ Usage of agy:
                 return subprocess.CompletedProcess(
                     args,
                     0,
-                    stdout="--print --print-timeout --sandbox --add-dir --dangerously-skip-permissions",
+                    stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema",
                     stderr="",
                 )
             return subprocess.CompletedProcess(
                 args,
                 0,
-                stdout=json.dumps(blocked_json),
+                stdout=json.dumps({"status": "SUCCESS", "structured_output": blocked_json}),
                 stderr="",
             )
 
         with (
+            mock.patch.dict(
+                "os.environ",
+                {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""},
+                clear=False,
+            ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request",
                 return_value={"head": {"sha": "abc123"}},
             ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request_diff",
-                return_value="diff --git a/audit.py b/audit.py\n",
+                return_value=(
+                    "diff --git a/audit.py b/audit.py\n"
+                    "--- a/audit.py\n"
+                    "+++ b/audit.py\n"
+                    "@@ -54,2 +54,3 @@ def run(cmd):\n"
+                    " args = cmd\n"
+                    "+subprocess.run(args, shell=True)\n"
+                    " return args\n"
+                ),
             ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.subprocess.run",
@@ -300,6 +334,11 @@ Usage of agy:
                 return_value="test-token",
             ),
             mock.patch.dict("os.environ", {"ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1"}),
+            mock.patch.dict(
+                "os.environ",
+                {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""},
+                clear=False,
+            ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request",
                 return_value={"head": {"sha": "abc123"}},
@@ -321,7 +360,7 @@ Usage of agy:
         self.assertEqual(exit_code, 1)
         err_output = stderr_buf.getvalue()
         self.assertIn("error:", err_output)
-        self.assertIn("--dangerously-skip-permissions", err_output)
+        self.assertIn("--json-schema", err_output)
 
     def test_main_success_verdict_returns_zero(self) -> None:
         def fake_run(args, **kwargs):
@@ -329,13 +368,13 @@ Usage of agy:
                 return subprocess.CompletedProcess(
                     args,
                     0,
-                    stdout="--print --print-timeout --sandbox --add-dir --dangerously-skip-permissions",
+                    stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema",
                     stderr="",
                 )
             return subprocess.CompletedProcess(
                 args,
                 0,
-                stdout=json.dumps({"verdict": "pass", "summary": "Looks good.", "findings": []}),
+                stdout=json.dumps({"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "Looks good.", "findings": []}}),
                 stderr="",
             )
 
@@ -346,6 +385,11 @@ Usage of agy:
                 return_value="test-token",
             ),
             mock.patch.dict("os.environ", {"ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1"}),
+            mock.patch.dict(
+                "os.environ",
+                {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""},
+                clear=False,
+            ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request",
                 return_value={"head": {"sha": "abc123"}},
@@ -389,6 +433,194 @@ Usage of agy:
                 allow_ambient_home=True,
             )
         self.assertIn("does not currently support Gemini API keys", str(ctx.exception))
+
+    def test_google_model_guard_schema_and_envelope_fail_closed(self) -> None:
+        self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_model(env={"CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-xhigh", "ANTIGRAVITY_MODEL": "gemini-4-neon-low"}), "gemini-4-neon-xhigh")
+        self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_model(env={"ANTIGRAVITY_MODEL": "gemini-4-neon-medium"}), "gemini-4-neon-medium")
+        deny_rules = antigravity_cli_audit_pr.ANTIGRAVITY_SESSION_SETTINGS_OBJECT["permissions"]["deny"]
+        self.assertTrue(all(r in deny_rules for r in ("command(*)", "write_file(*)", "read_url(*)", "mcp(*)", "unsandboxed(*)")))
+        rel_argv = antigravity_cli_audit_pr.build_antigravity_audit_argv(command="agy", workspace_dir=Path("/tmp/w"), prompt_instruction="p", schema_path=Path("s.json"), settings_path=Path("cfg.json"))
+        self.assertTrue(Path(rel_argv[rel_argv.index("--json-schema") + 1]).is_absolute() and Path(rel_argv[rel_argv.index("--settings") + 1]).is_absolute())
+        for bad_model in ("claude-opus-5-5-high", "gpt-5", "", "--evil", "gemini 4"):
+            with self.assertRaises(ValueError):
+                antigravity_cli_audit_pr.validate_antigravity_model(bad_model)
+        for bad_status in ("", None, 0, {"code": 500}):
+            with self.assertRaises(antigravity_cli_audit_pr.AntigravityCliEnvelopeError):
+                antigravity_cli_audit_pr.parse_antigravity_json_envelope(json.dumps({"status": bad_status, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}))
+        with self.assertRaises(antigravity_cli_audit_pr.AntigravityCliEnvelopeError):
+            antigravity_cli_audit_pr.parse_antigravity_json_envelope(json.dumps({"structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}))
+        for bad_env in (
+            {"status": "SUCCESS", "structured_output": None, "response": json.dumps({"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []})},
+            {"status": "SUCCESS", "structured_output": {"verdict": "pass", "summary": "ok", "findings": []}},
+            {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": [], "extra": 1}},
+            {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": ["P1"], "title": "t", "file": "a.py", "line": 1, "detail": "d"}]}},
+            {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": True, "detail": "d"}]}},
+            {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok"}},
+            {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": "bad"}},
+        ):
+            with self.assertRaises(ValueError):
+                antigravity_cli_audit_pr.parse_antigravity_json_envelope(json.dumps(bad_env))
+        for bad_json in (
+            '{"status": "ERROR", "status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "verdict": "pass", "summary": "ok", "findings": []}}',
+            '{"status": "SUCCESS", "usage": {"cost": NaN}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}',
+            '{"status": "SUCCESS", "usage": {"cost": Infinity}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}',
+            '{"status": "SUCCESS", "usage": {"cost": 1e400}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 42.5, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 42.000000000000001, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 0, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "s", "findings": [{"severity": "P3", "title": "t", "file": "a.py", "line": -1, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": []}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P3", "title": "t", "file": "a.py", "line": 1, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "", "line": 1, "detail": "d"}]}}',
+        ):
+            with self.assertRaises(ValueError):
+                antigravity_cli_audit_pr.parse_antigravity_json_envelope(bad_json)
+        # Schema-valid integral float line numbers (42.0 / 4.2e1) are normalized to int.
+        parsed_float_line = antigravity_cli_audit_pr.parse_antigravity_json_envelope(
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 4.2e1, "detail": "d"}]}}'
+        )
+        self.assertIs(type(parsed_float_line["findings"][0]["line"]), int)
+        self.assertEqual(parsed_float_line["findings"][0]["line"], 42)
+        # Rejected NaN envelope in run_antigravity_cli_audit must not leak NaN into raw_output/usage JSON artifacts.
+        nan_stdout = '{"status": "SUCCESS", "usage": {"cost": NaN}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}'
+        def _nan_run(args, **kwargs):
+            if "--help" in args:
+                return subprocess.CompletedProcess(args, 0, stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout=nan_stdout, stderr="")
+        with (
+            mock.patch.dict("os.environ", {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""}, clear=False),
+            mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value={"head": {"sha": "abc123"}}),
+            mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request_diff", return_value="diff --git a/f.py b/f.py\n+x\n"),
+            mock.patch("code_mower.gemini_cli_audit_pr.subprocess.run", side_effect=_nan_run),
+        ):
+            nan_payload = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", command="agy", allow_ambient_home=True)
+        self.assertNotIn("raw_output", nan_payload)
+        self.assertNotIn("usage", nan_payload)
+        self.assertEqual(nan_payload["verdict"]["verdict"], "unknown")
+        self.assertTrue(json.dumps(nan_payload, allow_nan=False))
+
+    def test_verdict_blocker_invariants_and_diff_citation_validation(self) -> None:
+        sample_diff = (
+            "diff --git a/app.py b/app.py\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -10,2 +10,3 @@ def f():\n"
+            " keep = 1\n"
+            "+bug = 2\n"
+            " return bug\n"
+            "diff --git a/old.py b/old.py\n"
+            "deleted file mode 100644\n"
+            "--- a/old.py\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "-a = 1\n"
+            "-b = 2\n"
+            "diff --git a/dir/my file.py b/dir/my file.py\n"
+            "--- a/dir/my file.py\t\n"
+            "+++ b/dir/my file.py\t\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+            "diff --git a/a.png b/a.png\n"
+            "Binary files a/a.png and b/a.png differ\n"
+        )
+
+        def _run_with(structured: dict[str, object], *, diff_text: str = sample_diff, max_diff_bytes: int = 120_000) -> dict[str, object]:
+            def _fake(args, **kwargs):
+                if "--help" in args:
+                    return subprocess.CompletedProcess(args, 0, stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"status": "SUCCESS", "structured_output": structured}), stderr="")
+            with (
+                mock.patch.dict("os.environ", {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""}, clear=False),
+                mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value={"head": {"sha": "abc123"}}),
+                mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request_diff", return_value=diff_text),
+                mock.patch("code_mower.gemini_cli_audit_pr.subprocess.run", side_effect=_fake),
+            ):
+                return antigravity_cli_audit_pr.run_antigravity_cli_audit(
+                    repo="owner/repo", pr_number=42, github_token="tok", command="agy", allow_ambient_home=True, max_diff_bytes=max_diff_bytes
+                )
+
+        # pass with P1 finding on a valid reviewed hunk line promotes to blocked.
+        promoted = _run_with({"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": [{"severity": "P1", "title": "t", "file": "app.py", "line": 11, "detail": "d"}]})
+        self.assertEqual(promoted["verdict"]["verdict"], "blocked")
+        self.assertEqual(promoted["verdict"]["blocker_count"], 1)
+        # Deleted/binary files without surviving text accept line 1; spaced paths accept hunk line.
+        for valid_file, valid_line in (("old.py", 1), ("a.png", 1), ("dir/my file.py", 1)):
+            ok = _run_with({"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P2", "title": "t", "file": valid_file, "line": valid_line, "detail": "d"}]})
+            self.assertEqual(ok["verdict"]["verdict"], "blocked")
+        # pass with metadata:0 P3 advisory finding remains usable pass.
+        p3_pass = _run_with({"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": [{"severity": "P3", "title": "note", "file": "metadata", "line": 0, "detail": "d"}]})
+        self.assertEqual(p3_pass["verdict"]["verdict"], "pass")
+        # Blocked without blockers, empty file, out-of-diff file, out-of-hunk line, or deleted-file line>1 all fail closed.
+        for invalid in (
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": []},
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P3", "title": "t", "file": "app.py", "line": 11, "detail": "d"}]},
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "", "line": 1, "detail": "d"}]},
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "missing.py", "line": 1, "detail": "d"}]},
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "app.py", "line": 99, "detail": "d"}]},
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "old.py", "line": 2, "detail": "d"}]},
+        ):
+            res = _run_with(invalid)
+            self.assertEqual(res["verdict"]["verdict"], "unknown")
+            self.assertTrue(res["verdict"]["parse_failed"])
+        # Citation beyond clipped diff truncation boundary fails closed.
+        clipped_res = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.png", "line": 1, "detail": "d"}]},
+            max_diff_bytes=120,
+        )
+        self.assertEqual(clipped_res["verdict"]["verdict"], "unknown")
+        self.assertTrue(clipped_res["verdict"]["parse_failed"])
+        # Clipped mid-line right after '+' must reject that cut-off hunk line.
+        cut_diff = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -10,1 +10,2 @@\n keep = 1\n+bug = 2\n"
+        cut_limit = cut_diff.index("+bug = 2") + 1
+        cut_hunk_res = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "app.py", "line": 11, "detail": "d"}]},
+            diff_text=cut_diff, max_diff_bytes=cut_limit,
+        )
+        self.assertEqual(cut_hunk_res["verdict"]["verdict"], "unknown")
+        # Clipped after a complete `diff --git` header before its hunk must NOT allow line 1 fallback.
+        hdr_limit = cut_diff.index("--- a/app.py")
+        hdr_only_res = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "app.py", "line": 1, "detail": "d"}]},
+            diff_text=cut_diff, max_diff_bytes=hdr_limit,
+        )
+        self.assertEqual(hdr_only_res["verdict"]["verdict"], "unknown")
+        # Clipped leading deletion hunk (@@ -1 +0,0 @@) in a non-deleted file must NOT allow line 1 fallback.
+        lead_del_diff = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +0,0 @@\n-old\n@@ -20 +19 @@\n-x\n+y\n"
+        lead_del_res = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "app.py", "line": 1, "detail": "d"}]},
+            diff_text=lead_del_diff, max_diff_bytes=lead_del_diff.index("@@ -20"),
+        )
+        self.assertEqual(lead_del_res["verdict"]["verdict"], "unknown")
+        # Clipping right at section end, after "diff", or inside the next header preserves completed run.sh:1 while rejecting next.py:1.
+        mode_then_next = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\ndiff --git a/next.py b/next.py\n"
+        run_end = mode_then_next.index("diff --git a/next.py")
+        for clip_at in (run_end, run_end + 4, mode_then_next.index("b/next.py") + 4):
+            mode_ok = _run_with(
+                {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P2", "title": "t", "file": "run.sh", "line": 1, "detail": "d"}]},
+                diff_text=mode_then_next, max_diff_bytes=clip_at,
+            )
+            self.assertEqual(mode_ok["verdict"]["verdict"], "blocked")
+            next_bad = _run_with(
+                {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P2", "title": "t", "file": "next.py", "line": 1, "detail": "d"}]},
+                diff_text=mode_then_next, max_diff_bytes=clip_at,
+            )
+            self.assertEqual(next_bad["verdict"]["verdict"], "unknown")
+        # Clipping 1 byte before run.sh finishes rejects run.sh:1.
+        mode_short = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P2", "title": "t", "file": "run.sh", "line": 1, "detail": "d"}]},
+            diff_text=mode_then_next, max_diff_bytes=run_end - 1,
+        )
+        self.assertEqual(mode_short["verdict"]["verdict"], "unknown")
+        # Exact Git paths with leading/trailing whitespace are preserved and accepted when in diff.
+        ws_diff = "diff --git a/config.py  b/config.py \n--- a/config.py \t\n+++ b/config.py \t\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        ws_res = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P2", "title": "t", "file": "config.py ", "line": 1, "detail": "d"}]},
+            diff_text=ws_diff,
+        )
+        self.assertEqual(ws_res["verdict"]["verdict"], "blocked")
+        self.assertEqual(ws_res["verdict"]["findings"][0]["file"], "config.py ")
 
 
 if __name__ == "__main__":
