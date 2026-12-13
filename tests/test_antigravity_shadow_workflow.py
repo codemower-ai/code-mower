@@ -67,6 +67,8 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
         self.assertIn("github.run_attempt", str(uploads[0]["with"].get("name", "")))
         self.assertIn("::stop-commands::", raw)
         self.assertIn("antigravity_shadow_helper.py", raw)
+        self.assertNotIn("python3 \"${SUPPORT_PATH}/tools/antigravity_shadow_helper.py\"", raw)
+        self.assertIn("\"${SUPPORT_PATH}/scripts/dev-python\" \"${SUPPORT_PATH}/tools/antigravity_shadow_helper.py\"", raw)
 
     def test_provenance_handles_ordinary_branches_and_google_signals(self) -> None:
         ordinary = helper.classify_google_provenance(

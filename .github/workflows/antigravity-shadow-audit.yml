@@ -89,7 +89,7 @@ jobs:
             exit 0
           fi
 
-          prov_json="$(python3 "${GITHUB_WORKSPACE}/tools/antigravity_shadow_helper.py" provenance \
+          prov_json="$("${GITHUB_WORKSPACE}/scripts/dev-python" "${GITHUB_WORKSPACE}/tools/antigravity_shadow_helper.py" provenance \
             --pr-json-file "${pr_file}" \
             --config "${GITHUB_WORKSPACE}/code-mower.yml" \
             --repo "${GITHUB_REPOSITORY}" \
@@ -161,7 +161,7 @@ jobs:
             [ -n "${!name:-}" ] || { skip_reason="missing_runner_env"; break; }
           done
           if [ -z "${skip_reason}" ]; then
-            if ! home_json="$(python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" check-home --home "${HOME}" 2>/dev/null)"; then
+            if ! home_json="$(PATH="${probe_path}" "${SUPPORT_PATH}/scripts/dev-python" "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" check-home --home "${HOME}" 2>/dev/null)"; then
               skip_reason="home_check_failed"
             else
               plugin_count="$(jq -r '.plugin_count' <<< "${home_json}")"
@@ -257,7 +257,7 @@ jobs:
           else
             pre_merge_sha="$(jq -r '.merge_commit_sha // ""' "${live_pr_file}")"
             if [ "${EVENT_NAME}" = "pull_request_target" ]; then
-              live_prov="$(python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" provenance \
+              live_prov="$("${SUPPORT_PATH}/scripts/dev-python" "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" provenance \
                 --pr-json-file "${live_pr_file}" \
                 --config "${SUPPORT_PATH}/code-mower.yml")"
               if [ "$(jq -r '.exclude_auto' <<< "${live_prov}")" = "true" ]; then
@@ -295,7 +295,7 @@ jobs:
             fi
           fi
 
-          python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" telemetry \
+          "${SUPPORT_PATH}/scripts/dev-python" "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" telemetry \
             --out "${SHADOW_OUT_DIR}/shadow-telemetry.json" \
             --raw-result "${raw_result}" \
             --raw-stderr "${raw_stderr}" \
