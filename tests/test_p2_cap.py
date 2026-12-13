@@ -379,6 +379,29 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ]
         ev_zb_chain = p2_cap.evaluate_p2_cap(zero_budget_chain, current_head_sha=h4, p2_round_limit=2)
         self.assertEqual((ev_zb_chain.counted_rounds, ev_zb_chain.resolved_progress_count), (1, 0))
+        # (d2) codex:01d1c3bcb3bc795cade7: Moving a DIFFERENT finding y from B->D (leaving x on B) MUST preserve x's A->B zero-budget provenance on B.
+        fx, fy, fa, fz = _fid("codex", 10), _fid("codex", 11), _fid("codex", 12), _fid("codex", 13)
+        h5 = "5555555" + "8" * 33
+        preserve_x_prov = [
+            _rec(h1, "codex", 0, 0, 2, True, (fx, c5), "2026-04-01T10:01:00Z", files=((fx, "src/a.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 4, True, (fa, fx, fy, c5), "2026-04-01T10:02:00Z", files=((fa, "src/a.py"), (fx, "src/b.py"), (fy, "src/b.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 5, True, (fa, fx, fz, fy, c5), "2026-04-01T10:03:00Z", files=((fa, "src/a.py"), (fx, "src/b.py"), (fz, "src/b.py"), (fy, "src/d.py"), (c5, "src/z.py")), changed=("src/b.py",)),
+            # Touch {a, b} and remove replacement fa on a (leaving fx and fz on b -> a+b drops 3->2, matching h1's real count 1 + new fz 1 = 2): MUST earn 0 fake credit because x's A->B provenance is still on B!
+            _rec(h4, "codex", 0, 0, 4, True, (fx, fz, fy, c5), "2026-04-01T10:04:00Z", files=((fx, "src/b.py"), (fz, "src/b.py"), (fy, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py", "src/b.py")),
+        ]
+        ev_keep_x = p2_cap.evaluate_p2_cap(preserve_x_prov, current_head_sha=h4, p2_round_limit=2)
+        self.assertEqual((ev_keep_x.counted_rounds, ev_keep_x.resolved_progress_count), (1, 0))
+        # And if x later moves B->D (with budget=1) and we touch {a, d}, x's A provenance is still preserved on D.
+        ev_move_x_later = p2_cap.evaluate_p2_cap(
+            [
+                *preserve_x_prov[:3],
+                _rec(h4, "codex", 0, 0, 4, True, (fa, fx, fy, c5), "2026-04-01T10:04:00Z", files=((fa, "src/a.py"), (fx, "src/d.py"), (fy, "src/d.py"), (c5, "src/z.py")), changed=("src/b.py",)),
+                _rec(h5, "codex", 0, 0, 3, True, (fx, fy, c5), "2026-04-01T10:05:00Z", files=((fx, "src/d.py"), (fy, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py", "src/d.py")),
+            ],
+            current_head_sha=h5,
+            p2_round_limit=3,
+        )
+        self.assertEqual((ev_move_x_later.counted_rounds, ev_move_x_later.resolved_progress_count), (2, 1))
         # (e) Destination first appeared between h1 and relocation (0 < first[b] < before_idx): fixing relocated c1 on b still earns 1 credit.
         mid_first_b = [
             _rec(h1, "codex", 0, 0, 2, True, (c1, c5), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c5, "src/z.py")), changed=("src/a.py",)),

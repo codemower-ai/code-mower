@@ -256,6 +256,7 @@ class _RelocPool:
     dst_counts: dict[str, int]
     pairs_by_idx: list[dict[tuple[str, str], int]]
     budget: int
+    fid_origins: dict[str, tuple[str, list[str]]]
 
 
 def _apply_renames(
@@ -289,6 +290,8 @@ def _apply_renames(
                     remapped[key] = remapped.get(key, 0) + cnt
                 pair_map.clear()
                 pair_map.update(remapped)
+            for fid, (dst_p, srcs) in list(pool.fid_origins.items()):
+                pool.fid_origins[fid] = (batch_map.get(dst_p, dst_p), [batch_map.get(s, s) for s in srcs])
         for counts in targets:
             snapshot = dict(counts)
             seen_old: set[str] = set()
@@ -430,13 +433,13 @@ def evaluate_p2_cap(
                 untouched_curr = {fid for fid, p in curr_fm.items() if p not in touched}
                 matched_curr: set[str] = set()
                 unmatched_touched: list[tuple[str, str]] = []
-                relocated_pairs: list[tuple[str, str]] = []
+                relocated_items: list[tuple[str, str, str, str]] = []
                 for fid, old_p in sorted((prev_fm or {}).items()):
                     if old_p not in touched:
                         continue
                     if fid in untouched_curr and fid not in matched_curr:
                         matched_curr.add(fid)
-                        relocated_pairs.append((old_p, curr_fm[fid]))
+                        relocated_items.append((fid, fid, old_p, curr_fm[fid]))
                     elif fid not in curr_fm:
                         unmatched_touched.append((fid, old_p))
                 if unmatched_touched and prev_tm and curr_tm:
@@ -472,14 +475,15 @@ def evaluate_p2_cap(
                             cfid = cand_pool.pop(0)
                             avail_src_title_drops[(old_p, ptitle)] -= 1
                             matched_curr.add(cfid)
-                            relocated_pairs.append((old_p, curr_fm[cfid]))
-                eff_curr_sum = curr_sum + len(relocated_pairs)
+                            relocated_items.append((pfid, cfid, old_p, curr_fm[cfid]))
+                eff_curr_sum = curr_sum + len(relocated_items)
                 min_hist = _min_hist_sum(hist, touched, pools)
                 ceiling = min(prev_sum, min_hist)
                 raw_reduction = max(0, ceiling - curr_sum)
                 net_reduction = max(0, ceiling - eff_curr_sum)
                 round_reduction += net_reduction
-                consumed_chains: dict[str, list[tuple[int, list[dict[str, int]]]]] = {}
+                consumed_fid_origins: dict[str, tuple[int, list[str]]] = {}
+                reloc_src_fids = {src_fid for src_fid, _dfid, _sp, _dp in relocated_items}
                 if raw_reduction > 0 and pools:
                     rem_raw = raw_reduction
                     path_drops = {p: max(0, prev_fc.get(p, 0) - curr_fc.get(p, 0)) for p in touched}
@@ -501,97 +505,82 @@ def evaluate_p2_cap(
                                         rem_take -= d
                                         if pool.dst_counts[p] == 0:
                                             del pool.dst_counts[p]
-                                        per_idx_srcs: list[dict[str, int]] = []
-                                        for pm in pool.pairs_by_idx:
-                                            taken_srcs: dict[str, int] = {}
-                                            rem_d = d
-                                            for sp, dp in sorted(k for k in pm if k[1] == p):
-                                                if rem_d <= 0:
-                                                    break
-                                                take_pair = min(rem_d, pm[(sp, dp)])
-                                                pm[(sp, dp)] -= take_pair
-                                                if pm[(sp, dp)] == 0:
-                                                    del pm[(sp, dp)]
-                                                taken_srcs[sp] = taken_srcs.get(sp, 0) + take_pair
-                                                rem_d -= take_pair
-                                            per_idx_srcs.append(taken_srcs)
-                                        consumed_chains.setdefault(p, []).append((pool.before_idx, per_idx_srcs))
+                                        # Prefer consuming fid_origins entries that actually relocated or disappeared from p.
+                                        cand_fids = sorted(
+                                            (fid for fid, (dp, _srcs) in pool.fid_origins.items() if dp == p),
+                                            key=lambda f: (0 if f in reloc_src_fids else (1 if curr_fm.get(f) != p else 2), f),
+                                        )
+                                        taken_by_fid = 0
+                                        for cfid in cand_fids[:d]:
+                                            _dp, srcs = pool.fid_origins.pop(cfid)
+                                            taken_by_fid += 1
+                                            for idx_k, sp in enumerate(srcs):
+                                                pm = pool.pairs_by_idx[idx_k]
+                                                if pm.get((sp, p), 0) > 0:
+                                                    pm[(sp, p)] -= 1
+                                                    if pm[(sp, p)] == 0:
+                                                        del pm[(sp, p)]
+                                            consumed_fid_origins[cfid] = (pool.before_idx, srcs)
+                                        rem_pair_d = d - taken_by_fid
+                                        if rem_pair_d > 0:
+                                            for pm in pool.pairs_by_idx:
+                                                rem_d = rem_pair_d
+                                                for sp, dp in sorted(k for k in pm if k[1] == p):
+                                                    if rem_d <= 0:
+                                                        break
+                                                    take_pair = min(rem_d, pm[(sp, dp)])
+                                                    pm[(sp, dp)] -= take_pair
+                                                    if pm[(sp, dp)] == 0:
+                                                        del pm[(sp, dp)]
+                                                    rem_d -= take_pair
                         if pool.budget > 0 or any(pool.pairs_by_idx):
                             updated_pools.append(pool)
                     pools[:] = updated_pools
                 withheld = raw_reduction - net_reduction
-                if relocated_pairs:
-                    # codex:bb3f32eafbcf766cd616: Also inherit provenance from zero-budget (or unconsumed) pools when a relocated finding moves onward.
-                    needed_srcs: dict[str, int] = {}
-                    for src_p, _dst in relocated_pairs:
-                        needed_srcs[src_p] = needed_srcs.get(src_p, 0) + 1
-                    for src_p, need in sorted(needed_srcs.items()):
-                        already = sum(
-                            sum(per_idx[0].values()) if per_idx else 0
-                            for _bidx, per_idx in consumed_chains.get(src_p, ())
-                        )
-                        rem_need = max(0, need - already)
-                        if rem_need <= 0:
+                if relocated_items:
+                    # codex:bb3f32eafbcf766cd616 & codex:01d1c3bcb3bc795cade7: Inherit provenance keyed strictly by moving finding_id so a different surviving finding on src_p keeps its own provenance intact.
+                    for src_fid, _dst_fid, src_p, _dst_p in relocated_items:
+                        if src_fid in consumed_fid_origins:
                             continue
                         kept_pools: list[_RelocPool] = []
+                        found_prov = False
                         for pool in pools:
-                            if rem_need > 0 and pool.dst_counts.get(src_p, 0) > 0:
-                                take_prov = min(rem_need, pool.dst_counts[src_p])
-                                rem_need -= take_prov
-                                per_idx_srcs: list[dict[str, int]] = []
+                            if not found_prov and src_fid in pool.fid_origins and pool.fid_origins[src_fid][0] == src_p:
+                                found_prov = True
                                 if pool.budget == 0:
-                                    pool.dst_counts[src_p] -= take_prov
-                                    if pool.dst_counts[src_p] == 0:
-                                        del pool.dst_counts[src_p]
-                                    for pm in pool.pairs_by_idx:
-                                        taken_srcs: dict[str, int] = {}
-                                        rem_d = take_prov
-                                        for sp, dp in sorted(k for k in pm if k[1] == src_p):
-                                            if rem_d <= 0:
-                                                break
-                                            take_pair = min(rem_d, pm[(sp, dp)])
-                                            pm[(sp, dp)] -= take_pair
-                                            if pm[(sp, dp)] == 0:
-                                                del pm[(sp, dp)]
-                                            taken_srcs[sp] = taken_srcs.get(sp, 0) + take_pair
-                                            rem_d -= take_pair
-                                        per_idx_srcs.append(taken_srcs)
+                                    _dp, srcs = pool.fid_origins.pop(src_fid)
+                                    if pool.dst_counts.get(src_p, 0) > 0:
+                                        pool.dst_counts[src_p] -= 1
+                                        if pool.dst_counts[src_p] == 0:
+                                            del pool.dst_counts[src_p]
+                                    for idx_k, sp in enumerate(srcs):
+                                        pm = pool.pairs_by_idx[idx_k]
+                                        if pm.get((sp, src_p), 0) > 0:
+                                            pm[(sp, src_p)] -= 1
+                                            if pm[(sp, src_p)] == 0:
+                                                del pm[(sp, src_p)]
+                                    consumed_fid_origins[src_fid] = (pool.before_idx, srcs)
                                 else:
-                                    for pm in pool.pairs_by_idx:
-                                        taken_srcs = {}
-                                        rem_d = take_prov
-                                        for sp, dp in sorted(k for k in pm if k[1] == src_p):
-                                            if rem_d <= 0:
-                                                break
-                                            take_pair = min(rem_d, pm[(sp, dp)])
-                                            taken_srcs[sp] = taken_srcs.get(sp, 0) + take_pair
-                                            rem_d -= take_pair
-                                        per_idx_srcs.append(taken_srcs)
-                                consumed_chains.setdefault(src_p, []).append((pool.before_idx, per_idx_srcs))
+                                    _dp, srcs = pool.fid_origins[src_fid]
+                                    consumed_fid_origins[src_fid] = (pool.before_idx, list(srcs))
                             if pool.budget > 0 or any(pool.pairs_by_idx):
                                 kept_pools.append(pool)
                         pools[:] = kept_pools
                     dst_counts_new: dict[str, int] = {}
-                    for _src, dst in relocated_pairs:
-                        dst_counts_new[dst] = dst_counts_new.get(dst, 0) + 1
                     hist_len = len(hist)
                     pairs_by_idx_new: list[dict[tuple[str, str], int]] = [{} for _ in range(hist_len)]
-                    for src_p, dst_p in relocated_pairs:
-                        chain_list = consumed_chains.get(src_p)
-                        chain_entry = chain_list[0] if (chain_list and any(chain_list[0][1])) else None
+                    fid_origins_new: dict[str, tuple[str, list[str]]] = {}
+                    for src_fid, dst_fid, src_p, dst_p in relocated_items:
+                        dst_counts_new[dst_p] = dst_counts_new.get(dst_p, 0) + 1
+                        chain_entry = consumed_fid_origins.get(src_fid)
+                        orig_srcs: list[str] = []
                         for idx in range(hist_len):
-                            orig_src = src_p
-                            if chain_entry is not None and idx < chain_entry[0] and chain_entry[1][idx]:
-                                first_s = sorted(chain_entry[1][idx])[0]
-                                orig_src = first_s
-                                chain_entry[1][idx][first_s] -= 1
-                                if chain_entry[1][idx][first_s] == 0:
-                                    del chain_entry[1][idx][first_s]
+                            orig_src = chain_entry[1][idx] if (chain_entry is not None and idx < chain_entry[0]) else src_p
+                            orig_srcs.append(orig_src)
                             pm = pairs_by_idx_new[idx]
                             pm[(orig_src, dst_p)] = pm.get((orig_src, dst_p), 0) + 1
-                        if chain_list and not any(chain_list[0][1]):
-                            chain_list.pop(0)
-                    pools.append(_RelocPool(hist_len, dst_counts_new, pairs_by_idx_new, withheld))
+                        fid_origins_new[dst_fid] = (dst_p, orig_srcs)
+                    pools.append(_RelocPool(hist_len, dst_counts_new, pairs_by_idx_new, withheld, fid_origins_new))
             hist.append(dict(curr_fc))
             prev_counts[lane] = dict(curr_fc)
             prev_fmaps[lane] = dict(curr_fm)

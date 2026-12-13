@@ -121,7 +121,7 @@ _FAIL_CLOSED_FINDINGS = (1, 0, 0, (), (), ())
 _UNSAFE_OWNER_LABEL_CHARS = frozenset({"'", '"', "$", "`"})
 _SAFE_APP_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$")
 _WORKFLOW_PATH_SLASH_REF_RE = re.compile(r"^((?:[^/@]+/[^/@]+/)?\.github/workflows/[^/]+\.ya?ml)@[^/]*/.*$", re.IGNORECASE)
-_WORKFLOW_PATH_AMBIGUOUS_RE = re.compile(r"^(?:[^/@]+/[^/@]+/)?\.github/workflows/[^/]+\.ya?ml@[^/]+\.ya?ml$", re.IGNORECASE)
+_WORKFLOW_PATH_AMBIGUOUS_RE = re.compile(r"^(?:[^/@]+/[^/@]+/)?\.github/workflows/[^/]+\.ya?ml@[^/]*\.ya?ml(?:$|@)", re.IGNORECASE)
 _WORKFLOW_PATH_RE = re.compile(r"^((?:[^/@]+/[^/@]+/)?\.github/workflows/[^/]+\.ya?ml)(?:@.*)?$", re.IGNORECASE)
 
 

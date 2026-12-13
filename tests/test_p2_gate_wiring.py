@@ -525,18 +525,25 @@ class P2GateWiringTests(unittest.TestCase):
             {"id": 11, "name": "gate", "status": "in_progress", "conclusion": None, "app": {"id": 15368, "slug": "github-actions"}, "check_suite": {"id": 101}},
         ]
         self.assertTrue(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=(".github/workflows/ci.yml",), runner=_mk_runner(ref_runs, ref_checks, [])))
-        # codex:1493966bf5d279f5a79e: Ambiguous `.yml@*.yml` paths are resolved authoritatively via /actions/workflows/{workflow_id} and fail closed if unresolved.
+        # codex:1493966bf5d279f5a79e: Ambiguous `.yml@*.yml` paths (including extra `@tag` suffixes like `ci.yml@release.yml@prod`) are resolved authoritatively via /actions/workflows/{workflow_id} and fail closed if unresolved.
         self.assertTrue(p2_gate_bridge._is_ambiguous_workflow_path(".github/workflows/ci.yml@release.yml"))
+        self.assertTrue(p2_gate_bridge._is_ambiguous_workflow_path(".github/workflows/ci.yml@release.yml@prod"))
         self.assertTrue(p2_gate_bridge._is_ambiguous_workflow_path(".github/workflows/code-mower-gate.yml@integration.yml@refs/heads/main"))
         self.assertFalse(p2_gate_bridge._is_ambiguous_workflow_path(".github/workflows/ci.yml@refs/heads/release.yml@refs/next"))
         ambig_runs = [
             {"id": 12, "workflow_id": 77, "check_suite_id": 100, "name": "CI", "event": "pull_request", "path": ".github/workflows/ci.yml@release.yml", "pull_requests": [{"number": 22}], "status": "completed", "conclusion": "success"},
             {"id": 13, "workflow_id": 78, "check_suite_id": 101, "name": "Gate", "event": "pull_request_target", "path": ".github/workflows/code-mower-gate.yml@release.yml", "pull_requests": [{"number": 22}], "status": "in_progress", "conclusion": None},
         ]
+        ambig_prod_runs = [
+            {"id": 14, "workflow_id": 79, "check_suite_id": 100, "name": "CI", "event": "pull_request", "path": ".github/workflows/ci.yml@release.yml@prod", "pull_requests": [{"number": 22}], "status": "completed", "conclusion": "success"},
+        ]
         self.assertTrue(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=(".github/workflows/ci.yml",), runner=_mk_runner(ambig_runs, ref_checks, [], workflows={77: ".github/workflows/ci.yml", 78: ".github/workflows/code-mower-gate.yml"})))
         self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=(".github/workflows/ci.yml@release.yml",), runner=_mk_runner(ambig_runs, ref_checks, [], workflows={77: ".github/workflows/ci.yml", 78: ".github/workflows/code-mower-gate.yml"})))
         self.assertTrue(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=(".github/workflows/ci.yml@release.yml",), runner=_mk_runner(ambig_runs, ref_checks, [], workflows={77: ".github/workflows/ci.yml@release.yml", 78: ".github/workflows/code-mower-gate.yml"})))
         self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=(".github/workflows/ci.yml",), runner=_mk_runner(ambig_runs, ref_checks, [], workflows={})))
+        self.assertTrue(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=(".github/workflows/ci.yml",), runner=_mk_runner(ambig_prod_runs, ref_checks[:1], [], workflows={79: ".github/workflows/ci.yml"})))
+        self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=(".github/workflows/ci.yml@release.yml",), runner=_mk_runner(ambig_prod_runs, ref_checks[:1], [], workflows={79: ".github/workflows/ci.yml"})))
+        self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=(".github/workflows/ci.yml@release.yml",), runner=_mk_runner(ambig_prod_runs, ref_checks[:1], [], workflows={})))
 
         # 2. #1275: Repos with zero non-Code-Mower CI workflows (ci_workflows=[]) pass when all non-auxiliary runs/checks/statuses are clean, and fail closed on any failing/cancelled/errored/in-progress/queued check.
         aux_only_runs = [
