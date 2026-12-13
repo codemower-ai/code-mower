@@ -490,13 +490,16 @@ class ReplayTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_dir)}, clear=False):
                 rep_dirty_attr = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
             self.assertEqual((rep_dirty_attr.commits_ok, rep_dirty_attr.commits_incomplete, rep_dirty_attr.cross_vendor["comparable_commits"]), (1, 0, 1))
-            # Committed .gitattributes `-diff` rules ARE applied via --attr-source=<sha>, marking the commit incomplete.
+            # Committed .gitattributes `-diff` rules ARE applied via --attr-source=<sha> AND via the Git <= 2.40 fallback.
             (repo / ".gitattributes").write_text("hidden.py -diff\n", encoding="utf-8")
             (repo / "hidden.py").write_text("secret = 1\n", encoding="utf-8")
             _git(repo, "add", ".gitattributes", "hidden.py")
             _git(repo, "commit", "-m", "commit -diff rule")
             rep_committed_attr = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
             self.assertEqual((rep_committed_attr.commits_ok, rep_committed_attr.commits_incomplete, rep_committed_attr.cross_vendor["comparable_commits"]), (0, 1, 0))
+            with mock.patch.object(replay, "_git_supports_attr_source", return_value=False):
+                rep_fallback_attr = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_fallback_attr.commits_ok, rep_fallback_attr.commits_incomplete, rep_fallback_attr.cross_vendor["comparable_commits"]), (0, 1, 0))
 
 
 if __name__ == "__main__":
