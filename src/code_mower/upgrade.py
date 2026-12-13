@@ -4224,8 +4224,11 @@ def _legacy_omitted_empty_ci_p2_json(raw_p2: str) -> str | None:
         data = json.loads(text)
     except json.JSONDecodeError:
         return None
-    if isinstance(data, Mapping) and data.get("ci_workflows") == []:
-        return json.dumps({k: v for k, v in data.items() if k != "ci_workflows"}, separators=(",", ":"), sort_keys=True)
+    if isinstance(data, Mapping) and data.get("p2_round_limit") is not None:
+        if data.get("ci_workflows") == []:
+            return json.dumps({k: v for k, v in data.items() if k != "ci_workflows"}, separators=(",", ":"), sort_keys=True)
+        if "ci_workflows" not in data:
+            return json.dumps({**data, "ci_workflows": []}, separators=(",", ":"), sort_keys=True)
     return None
 
 

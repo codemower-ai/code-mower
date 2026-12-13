@@ -581,12 +581,23 @@ class P2GateWiringTests(unittest.TestCase):
             # Truly zero CI workflows -> explicit ci_workflows: []
             z_entry = next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=croot).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertEqual(json.loads(z_entry["p2_cap_json"])["ci_workflows"], [])
-            # Sole CI workflow with paths: filter -> ci_workflows omitted (fail closed)
-            (croot / ".github/workflows/docs.yml").write_text("name: Docs CI\non:\n  pull_request:\n    paths: ['docs/**']\njobs: {}\n", encoding="utf-8")
+            # Sole CI workflow with paths: filter -> ci_workflows omitted (fail closed), even if its display name collides with "Code Mower Local CLI Audits".
+            (croot / ".github/workflows/docs.yml").write_text("name: Code Mower Local CLI Audits\non:\n  pull_request:\n    paths: ['docs/**']\njobs: {}\n", encoding="utf-8")
             c_entry = next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=croot).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             c_parsed = json.loads(c_entry["p2_cap_json"])
             self.assertNotIn("ci_workflows", c_parsed)
             self.assertIsNone(p2_gate_bridge.parse_p2_cap_json(c_entry["p2_cap_json"])[2])  # type: ignore[index]
+            # codex:a2d57af217293362e23c: Legacy standalone gate on conditional-only PR CI repo that previously had ci_workflows: [] converts to reusable thin caller and upgrades cleanly to the fail-closed omitted-ci_workflows payload.
+            (croot / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
+            (croot / ".github/workflows/docs.yml").write_text("name: Docs CI\non:\n  pull_request:\n    paths: ['docs/**']\njobs: {}\n", encoding="utf-8")
+            c_entry2 = next(e for e in init.render_init_plan(config.load_config(croot / "code-mower.yml"), "recommended", repo_root=croot).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            legacy_cond_empty_gate = init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), {**c_entry2, "p2_cap_json": json.dumps({**json.loads(c_entry2["p2_cap_json"]), "ci_workflows": []}, separators=(",", ":"), sort_keys=True)})
+            (croot / ".github/workflows/code-mower-gate.yml").write_text(legacy_cond_empty_gate, encoding="utf-8")
+            cond_thin = init.render_init_plan(config.load_config(croot / "code-mower.yml"), "recommended", repo_root=croot, reusable_gate_ref="v1.11.1")
+            self.assertTrue(any(e["path"] == ".github/workflows/code-mower-gate.yml" for e in cond_thin.data["generated_files"]))
+            rep_cond, rc_cond = upgrade.run_upgrade(repo=croot, profile="recommended", no_actionlint=True)
+            cond_wf = yaml.safe_load((croot / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
+            self.assertTrue(rc_cond == 0 and not rep_cond.get("manual_review") and "ci_workflows" not in json.loads(cond_wf["env"]["CODE_MOWER_P2_CAP_JSON"]), msg=f"conditional-only legacy upgrade failed: {rep_cond}")
         self.assertIsNone(p2_gate_bridge.parse_p2_cap_json('{"p2_round_limit":6}')[2])  # type: ignore[index]
         self.assertEqual(p2_gate_bridge.parse_p2_cap_json('{"p2_round_limit":6,"ci_workflows":[]}')[2], ())  # type: ignore[index]
         self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, runner=_mk_runner([], [], [])))
