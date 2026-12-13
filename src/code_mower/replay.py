@@ -9,7 +9,6 @@ import os
 import re
 import sys
 import tempfile
-from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -239,319 +238,25 @@ def _build_prompt(commit: ReplayCommit, lane: str) -> str:
     hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\nDo not edit files or run mutating commands. Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
     return f"{hdr}\n{doctrine}\n\n```diff\n{commit.diff_text}\n```\n" if doctrine else f"{hdr}\n```diff\n{commit.diff_text}\n```\n"
 
-def _dedup_findings(items: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    seen: set[tuple[str, int, str, str]] = set()
-    return [
-        f
-        for f in items
-        if (k := (str(f["file"]), int(f["line"]), str(f["severity"]), str(f["title"]))) not in seen and not seen.add(k)
-    ]
-
-
-def _match_sorted_pair(
-    left_s: Sequence[tuple[int, int]], right_s: Sequence[tuple[int, int]]
-) -> list[tuple[int, int]]:
-    matches: list[tuple[int, int]] = []
-    i = j = 0
-    while i < len(left_s) and j < len(right_s):
-        if abs(left_s[i][0] - right_s[j][0]) <= LINE_TOLERANCE:
-            matches.append((left_s[i][1], right_s[j][1]))
-            i, j = i + 1, j + 1
-        else:
-            i, j = (i + 1, j) if left_s[i][0] < right_s[j][0] else (i, j + 1)
-    return matches
-
-
-def _match_pair_indices(
-    left_items: Sequence[Mapping[str, Any]], right_items: Sequence[Mapping[str, Any]]
-) -> list[tuple[int, int]]:
-    by_file: tuple[dict[str, list[tuple[int, int]]], dict[str, list[tuple[int, int]]]] = ({}, {})
-    for bucket, items in zip(by_file, (left_items, right_items), strict=True):
-        for idx, f in enumerate(items):
-            if f["file"] != audit_publication.REDACTED_PATH and int(f["line"]) > 0:
-                bucket.setdefault(str(f["file"]), []).append((int(f["line"]), idx))
-    matches: list[tuple[int, int]] = []
-    for path, left_entries in by_file[0].items():
-        matches.extend(_match_sorted_pair(sorted(left_entries), sorted(by_file[1].get(path, ()))))
-    return matches
-
-
 def _match_cross_vendor(claude_items: Sequence[Mapping[str, Any]], codex_items: Sequence[Mapping[str, Any]]) -> tuple[int, int, int]:
-    c_list, x_list = _dedup_findings(claude_items), _dedup_findings(codex_items)
-    both = len(_match_pair_indices(c_list, x_list))
-    return both, len(c_list) - both, len(x_list) - both
-
-
-def _lines_are_connected(lines: Sequence[int]) -> bool:
-    ordered = sorted(lines)
-    return all(ordered[i + 1] - ordered[i] <= LINE_TOLERANCE for i in range(len(ordered) - 1))
-
-
-def _match_cluster_multi_lane(
-    cluster: Sequence[tuple[int, str, int]],
-    cluster_lanes: Sequence[str],
-    matched_by_lane: dict[str, set[int]],
-) -> int:
-    nodes = list(cluster)
-    n = len(nodes)
-    groups: list[list[int]] = []
-    owner = [-1] * n
-    # Phase 0: exact same-line (distance 0) groups first so identical-line consensus stays grouped.
-    by_line_lane: dict[int, dict[str, list[int]]] = {}
-    for u, (line_u, lane_u, _) in enumerate(nodes):
-        by_line_lane.setdefault(line_u, {}).setdefault(lane_u, []).append(u)
-    for line_u in sorted(by_line_lane):
-        lmap = by_line_lane[line_u]
-        while True:
-            avail = [ln for ln in cluster_lanes if lmap.get(ln)]
-            if len(avail) < 2:
-                break
-            g = [lmap[ln].pop() for ln in avail]
-            gid = len(groups)
-            groups.append(g)
-            for m in g:
-                owner[m] = gid
-
-    # Phase 1: O(N) earliest-deadline cross-lane pairing on remaining unmatched nodes.
-    open_s: dict[str, deque[int]] = {ln: deque() for ln in cluster_lanes}
-    for u, (line_u, lane_u, _) in enumerate(nodes):
-        if owner[u] != -1:
-            continue
-        cutoff = line_u - LINE_TOLERANCE
-        for q in open_s.values():
-            while q and nodes[q[0]][0] < cutoff:
-                q.popleft()
-        best: tuple[int, str] | None = None
-        for other_ln in cluster_lanes:
-            if other_ln != lane_u and open_s[other_ln]:
-                cand = (nodes[open_s[other_ln][0]][0], other_ln)
-                if best is None or cand < best:
-                    best = cand
-        if best is not None:
-            _, other_ln = best
-            v = open_s[other_ln].popleft()
-            gid = len(groups)
-            groups.append([v, u])
-            owner[v] = owner[u] = gid
-        else:
-            open_s[lane_u].append(u)
-
-    # Phase 2 & 3: maximize pure-pair cardinality (splitting same-line triples if needed) BEFORE
-    # attaching cross-line triples, then attach remaining singletons and run a final augmenting pass.
-    by_lane_line: dict[str, dict[int, list[int]]] = {ln: {} for ln in cluster_lanes}
-    for u, (line_u, lane_u, _) in enumerate(nodes):
-        by_lane_line[lane_u].setdefault(line_u, []).append(u)
-    cursors: dict[tuple[str, int], int] = {}
-    total_scans = 0
-    scan_budget = max(4096, 64 * n)
-
-    def _chain_groups(node: int, parent: Mapping[int, tuple[int, int] | None]) -> set[int]:
-        used: set[int] = set()
-        curr = node
-        while (step := parent[curr]) is not None:
-            prev_x, gid = step
-            used.add(gid)
-            curr = prev_x
-        return used
-
-    def _apply(end_x: int, sink_op: tuple[str, int, int], parent: Mapping[int, tuple[int, int] | None]) -> None:
-        chain: list[tuple[int, int, int]] = []
-        curr = end_x
-        while (step := parent[curr]) is not None:
-            prev_x, gid = step
-            chain.append((prev_x, curr, gid))
-            curr = prev_x
-        chain.reverse()
-        for prev_x, freed_w, gid in chain:
-            g = groups[gid]
-            g.remove(freed_w)
-            g.append(prev_x)
-            owner[prev_x] = gid
-            owner[freed_w] = -1
-        op, v, gid = sink_op
-        if op == "pair":
-            ngid = len(groups)
-            groups.append([end_x, v])
-            owner[end_x] = owner[v] = ngid
-        elif op == "attach":
-            groups[gid].append(end_x)
-            owner[end_x] = gid
-        elif op == "split":
-            groups[gid].remove(v)
-            ngid = len(groups)
-            groups.append([v, end_x])
-            owner[v] = owner[end_x] = ngid
-
-    def _augment(start_u: int, *, allow_attach: bool) -> bool:
-        nonlocal total_scans
-        parent: dict[int, tuple[int, int] | None] = {start_u: None}
-        seen_state = {(nodes[start_u][1], nodes[start_u][0])}
-        q: deque[int] = deque([start_u])
-        steps = 0
-        while q and steps < 256 and total_scans < scan_budget:
-            x = q.popleft()
-            lx, lnx, _ = nodes[x]
-            used_g = _chain_groups(x, parent)
-            for other_ln in cluster_lanes:
-                if other_ln == lnx:
-                    continue
-                ll_map = by_lane_line[other_ln]
-                for dist in range(LINE_TOLERANCE + 1):
-                    for lv in ((lx,) if dist == 0 else (lx - dist, lx + dist)):
-                        cand_list = ll_map.get(lv)
-                        if not cand_list:
-                            continue
-                        clen = len(cand_list)
-                        ckey = (other_ln, lv)
-                        start_pos = cursors.get(ckey, 0) % clen
-                        seen_sigs: set[tuple[tuple[str, int], ...]] = set()
-                        for off in range(clen):
-                            if total_scans >= scan_budget:
-                                return False
-                            total_scans += 1
-                            pos = (start_pos + off) % clen
-                            v = cand_list[pos]
-                            gid = owner[v]
-                            if gid == -1:
-                                if v == start_u:
-                                    continue
-                                cursors[ckey] = (pos + 1) % clen
-                                _apply(x, ("pair", v, -1), parent)
-                                return True
-                            if gid in used_g:
-                                continue
-                            g = groups[gid]
-                            sig = tuple(sorted((nodes[m][1], nodes[m][0]) for m in g))
-                            if sig in seen_sigs:
-                                continue
-                            seen_sigs.add(sig)
-                            steps += 1
-                            if steps > 256:
-                                return False
-                            g_lanes = {nodes[m][1] for m in g}
-                            if allow_attach and len(g) < len(cluster_lanes) and lnx not in g_lanes:
-                                cursors[ckey] = (pos + 1) % clen
-                                _apply(x, ("attach", v, gid), parent)
-                                return True
-                            if len(g) >= 3 and _lines_are_connected([nodes[m][0] for m in g if m != v]):
-                                cursors[ckey] = (pos + 1) % clen
-                                _apply(x, ("split", v, gid), parent)
-                                return True
-                            if len(g) == 2:
-                                w = g[0] if g[1] == v else g[1]
-                                w_state = (nodes[w][1], nodes[w][0])
-                                if w not in parent and w_state not in seen_state:
-                                    seen_state.add(w_state)
-                                    parent[w] = (x, gid)
-                                    q.append(w)
-                            elif len(g) >= 3 and lnx in g_lanes:
-                                w = next(m for m in g if nodes[m][1] == lnx)
-                                w_state = (nodes[w][1], nodes[w][0])
-                                new_lines = [nodes[m][0] for m in g if m != w] + [lx]
-                                if w not in parent and w_state not in seen_state and _lines_are_connected(new_lines):
-                                    seen_state.add(w_state)
-                                    parent[w] = (x, gid)
-                                    q.append(w)
-        return False
-
-    def _run_augment(*, allow_attach: bool) -> None:
-        failed_starts: set[tuple[str, int]] = set()
-        changed = True
-        while changed and total_scans < scan_budget:
-            changed = False
-            for u in range(n):
-                if owner[u] != -1:
-                    continue
-                key = (nodes[u][1], nodes[u][0])
-                if key in failed_starts:
-                    continue
-                if _augment(u, allow_attach=allow_attach):
-                    changed = True
-                    failed_starts.clear()
-                else:
-                    failed_starts.add(key)
-
-    _run_augment(allow_attach=False)
-
-    attach_by_missing: dict[str, dict[int, list[int]]] = {ln: {} for ln in cluster_lanes}
-    for gid, g in enumerate(groups):
-        g_lanes = {nodes[m][1] for m in g}
-        for ml in cluster_lanes:
-            if ml not in g_lanes:
-                for m in g:
-                    attach_by_missing[ml].setdefault(nodes[m][0], []).append(gid)
-    for u, (line_u, lane_u, _) in enumerate(nodes):
-        if owner[u] != -1:
-            continue
-        m_map = attach_by_missing[lane_u]
-        for dist in range(LINE_TOLERANCE + 1):
-            attached = False
-            for lv in ((line_u,) if dist == 0 else (line_u - dist, line_u + dist)):
-                bucket = m_map.get(lv)
-                while bucket:
-                    gid = bucket[-1]
-                    if len(groups[gid]) >= len(cluster_lanes) or any(nodes[m][1] == lane_u for m in groups[gid]):
-                        bucket.pop()
-                    else:
-                        break
-                if bucket:
-                    gid = bucket.pop()
-                    groups[gid].append(u)
-                    owner[u] = gid
-                    attached = True
-                    break
-            if attached:
-                break
-
-    _run_augment(allow_attach=True)
-
-    shared = 0
-    for g in groups:
-        if len(g) >= 2:
-            shared += 1
-            for m in g:
-                _, ln, idx = nodes[m]
-                matched_by_lane[ln].add(idx)
-    return shared
-
-
-def _match_multi_vendor(
-    succeeded: Mapping[str, Sequence[Mapping[str, Any]]], lanes: Sequence[str]
-) -> tuple[int, dict[str, int]]:
-    deduped = {ln: _dedup_findings(succeeded[ln]) for ln in lanes}
-    matched_by_lane: dict[str, set[int]] = {ln: set() for ln in lanes}
-    by_file: dict[str, list[tuple[int, str, int]]] = {}
-    for ln in lanes:
-        for idx, f in enumerate(deduped[ln]):
+    def _dedup(items: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+        seen: set[tuple[str, int, str, str]] = set()
+        return [f for f in items if (k := (str(f["file"]), int(f["line"]), str(f["severity"]), str(f["title"]))) not in seen and not seen.add(k)]
+    c_list, x_list = _dedup(claude_items), _dedup(codex_items)
+    by_file: tuple[dict[str, list[int]], dict[str, list[int]]] = ({}, {})
+    for bucket, items in zip(by_file, (c_list, x_list), strict=True):
+        for f in items:
             if f["file"] != audit_publication.REDACTED_PATH and int(f["line"]) > 0:
-                by_file.setdefault(str(f["file"]), []).append((int(f["line"]), ln, idx))
-    shared_total = 0
-    for entries in by_file.values():
-        entries.sort()
-        clusters: list[list[tuple[int, str, int]]] = []
-        for item in entries:
-            if not clusters or item[0] - clusters[-1][-1][0] > LINE_TOLERANCE:
-                clusters.append([item])
+                bucket.setdefault(str(f["file"]), []).append(int(f["line"]))
+    both = 0
+    for path, cl in by_file[0].items():
+        cl, xl, i, j = sorted(cl), sorted(by_file[1].get(path, ())), 0, 0
+        while i < len(cl) and j < len(xl):
+            if abs(cl[i] - xl[j]) <= LINE_TOLERANCE:
+                both, i, j = both + 1, i + 1, j + 1
             else:
-                clusters[-1].append(item)
-        for cluster in clusters:
-            cluster_lanes = sorted({ln for _, ln, _ in cluster})
-            if len(cluster_lanes) < 2:
-                continue
-            if len(cluster_lanes) == 2:
-                la, lb = cluster_lanes
-                left_s = [(line, idx) for line, ln, idx in cluster if ln == la]
-                right_s = [(line, idx) for line, ln, idx in cluster if ln == lb]
-                pairs = _match_sorted_pair(left_s, right_s)
-                shared_total += len(pairs)
-                for ia, ib in pairs:
-                    matched_by_lane[la].add(ia)
-                    matched_by_lane[lb].add(ib)
-                continue
-            shared_total += _match_cluster_multi_lane(cluster, cluster_lanes, matched_by_lane)
-
-    unique_only = {ln: len(deduped[ln]) - len(matched_by_lane[ln]) for ln in lanes}
-    return shared_total, unique_only
+                i, j = (i + 1, j) if cl[i] < xl[j] else (i, j + 1)
+    return both, len(c_list) - both, len(x_list) - both
 
 
 def run_replay(
@@ -567,14 +272,13 @@ def run_replay(
     top, safe_ref, commits = _collect_commits_with_root(repo_root, last=last, ref=ref, max_diff_bytes=max_diff_bytes)
     invoke, sev_counts = (default_replay_lane_runner if runner is None else runner), {s: 0 for s in audit_publication.FINDING_SEVERITIES}
     ok_n = err_n = skip_n = both_n = claude_n = codex_n = comp_n = 0
-    include_generalized = "antigravity" in selected
+    include_pairwise = "antigravity" in selected
     ordered_selected = tuple(sorted(selected))
     pair_stats: dict[str, dict[str, int]] = {
         f"{a}_vs_{b}": {"comparable_commits": 0, "both": 0, f"{a}_only": 0, f"{b}_only": 0}
         for i, a in enumerate(ordered_selected)
         for b in ordered_selected[i + 1 :]
     }
-    multi_unique: dict[str, int] = {ln: 0 for ln in selected}
     rows: list[dict[str, Any]] = []
     for c in commits:
         base = {"sha": c.sha, "parents": list(c.parents), "subject": c.subject, "files": list(c.files), "diff_bytes": c.diff_bytes, "truncated": c.truncated}
@@ -607,44 +311,40 @@ def run_replay(
                 sev_counts[f["severity"]] += 1
             lane_rows.append({"status": "ok", **payload})
         err_n, ok_n, status = (err_n + 1, ok_n, "error") if had_err else (err_n, ok_n + 1, "ok")
-        if include_generalized:
-            succeeded_lanes = [ln for ln in selected if ln in succeeded]
-            pair_results: dict[tuple[str, str], tuple[int, int, int]] = {}
+        if include_pairwise:
             for i, a in enumerate(ordered_selected):
                 for b in ordered_selected[i + 1 :]:
                     if a in succeeded and b in succeeded:
                         pb, pa, pb_only = _match_cross_vendor(succeeded[a], succeeded[b])
-                        pair_results[(a, b)] = (pb, pa, pb_only)
                         entry = pair_stats[f"{a}_vs_{b}"]
                         entry["comparable_commits"] += 1
                         entry["both"] += pb
                         entry[f"{a}_only"] += pa
                         entry[f"{b}_only"] += pb_only
-            if len(selected) == 2 and len(succeeded_lanes) == 2:
-                a, b = ordered_selected
-                pb, pa, pb_only = pair_results[(a, b)]
-                comp_n, both_n = comp_n + 1, both_n + pb
-                multi_unique[a] += pa
-                multi_unique[b] += pb_only
-            elif len(selected) >= 3 and len(succeeded_lanes) == len(selected):
-                shared_c, uniq_c = _match_multi_vendor(succeeded, succeeded_lanes)
-                comp_n, both_n = comp_n + 1, both_n + shared_c
-                for ln, cnt in uniq_c.items():
-                    multi_unique[ln] += cnt
+            if len(selected) >= 2 and all(ln in succeeded for ln in selected):
+                comp_n += 1
         elif "claude" in succeeded and "codex" in succeeded:
             b, co, xo = _match_cross_vendor(succeeded["claude"], succeeded["codex"])
             comp_n, both_n, claude_n, codex_n = comp_n + 1, both_n + b, claude_n + co, codex_n + xo
         rows.append({**base, "status": status, "lanes": lane_rows, "findings_total": c_total})
-    cross_vendor: dict[str, Any] = (
-        {
-            "comparable_commits": comp_n,
-            "both": both_n,
-            **{f"{ln}_only": multi_unique[ln] for ln in selected},
+    if include_pairwise and len(selected) == 2:
+        a, b = ordered_selected
+        pair_entry = pair_stats[f"{a}_vs_{b}"]
+        cross_vendor: dict[str, Any] = {
+            "comparable_commits": pair_entry["comparable_commits"],
+            "both": pair_entry["both"],
+            f"{a}_only": pair_entry[f"{a}_only"],
+            f"{b}_only": pair_entry[f"{b}_only"],
             "pairs": pair_stats,
         }
-        if include_generalized
-        else {"comparable_commits": comp_n, "both": both_n, "claude_only": claude_n, "codex_only": codex_n}
-    )
+    elif include_pairwise:
+        cross_vendor = {
+            "comparable_commits": comp_n,
+            "comparison_mode": "pairwise",
+            "pairs": pair_stats,
+        }
+    else:
+        cross_vendor = {"comparable_commits": comp_n, "both": both_n, "claude_only": claude_n, "codex_only": codex_n}
     return ReplayReport(REPLAY_SCHEMA, safe_ref, selected, dry_run, True, "none" if dry_run else "selected_vendor_clis", last, len(commits), ok_n, err_n, skip_n, sev_counts, sum(sev_counts.values()), cross_vendor, tuple(rows))
 
 
@@ -669,9 +369,19 @@ def render_replay_text(report: ReplayReport) -> str:
             if ln.get("findings_truncated"):
                 lines.append(f"      ... ({int(ln.get('findings_total', 0)) - len(ln['findings'])} additional finding(s) omitted from display)")
     sc, cv = report.severity_counts, report.cross_vendor
-    only_parts = [f"{k}={cv[k]}" for k in cv if k.endswith("_only")]
-    cv_summary = ", ".join([f"both={cv['both']}", *only_parts])
-    lines.extend(["", f"Findings: P0={sc['P0']}, P1={sc['P1']}, P2={sc['P2']}, P3={sc['P3']} (total={report.findings_total})", f"Cross-vendor unique catches ({cv['comparable_commits']} comparable commit(s)): {cv_summary}"])
+    lines.extend(["", f"Findings: P0={sc['P0']}, P1={sc['P1']}, P2={sc['P2']}, P3={sc['P3']} (total={report.findings_total})"])
+    if "both" in cv:
+        only_parts = [f"{k}={cv[k]}" for k in cv if k.endswith("_only")]
+        cv_summary = ", ".join([f"both={cv['both']}", *only_parts])
+        lines.append(f"Cross-vendor unique catches ({cv['comparable_commits']} comparable commit(s)): {cv_summary}")
+    elif cv.get("pairs"):
+        lines.append(f"Cross-vendor pairwise catches ({cv['comparable_commits']} all-lane comparable commit(s)):")
+        for pair_key, stats in cv["pairs"].items():
+            only_parts = [f"{k}={stats[k]}" for k in stats if k.endswith("_only")]
+            pair_summary = ", ".join([f"both={stats['both']}", *only_parts])
+            lines.append(f"  - {pair_key} ({stats['comparable_commits']} comparable commit(s)): {pair_summary}")
+    else:
+        lines.append("Cross-vendor pairwise catches (0 comparable commit(s)): single lane selected")
     return "\n".join(lines) + "\n"
 
 

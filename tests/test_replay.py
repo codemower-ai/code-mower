@@ -336,6 +336,8 @@ class ReplayTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-high"}, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=fake_bounded):
                 rep = replay.run_replay(repo, last=1, lanes=("antigravity",))
             self.assertEqual((rep.lanes, rep.commits_ok, rep.findings_total, rep.commits[0]["lanes"][0]["vendor_family"]), (("antigravity",), 1, 1, "google"))
+            self.assertEqual(rep.cross_vendor, {"comparable_commits": 0, "comparison_mode": "pairwise", "pairs": {}})
+            self.assertIn("single lane selected", replay.render_replay_text(rep))
             cmd = captured["cmd"]
             assert isinstance(cmd, list)
             self.assertIn("--sandbox", cmd)
@@ -344,7 +346,7 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual((cmd[cmd.index("--output-format") + 1], cmd[cmd.index("--model") + 1]), ("json", "gemini-4-neon-high"))
             self.assertNotEqual(Path(str(captured["cwd"])).resolve(), repo.resolve())
 
-            # Multi-lane comparison metrics include Antigravity (2-lane and 3-lane).
+            # Pairwise cross-vendor comparison for 2-lane and 3-lane Antigravity replays.
             def multi_runner(req: preflight.PreflightLaneRequest) -> dict:
                 if req.lane == "claude":
                     return {"verdict": "blocked", "findings": [{"severity": "P1", "file": "big.txt", "line": 10, "title": "Shared with AGY"}]}
@@ -359,106 +361,20 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual((rep2.cross_vendor["comparable_commits"], rep2.cross_vendor["both"], rep2.cross_vendor["claude_only"], rep2.cross_vendor["antigravity_only"]), (1, 1, 0, 1))
             self.assertEqual(rep2.cross_vendor["pairs"]["antigravity_vs_claude"], {"comparable_commits": 1, "both": 1, "antigravity_only": 1, "claude_only": 0})
             rep3 = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=multi_runner)
-            self.assertEqual((rep3.cross_vendor["comparable_commits"], rep3.cross_vendor["both"], rep3.cross_vendor["claude_only"], rep3.cross_vendor["codex_only"], rep3.cross_vendor["antigravity_only"]), (1, 1, 0, 1, 1))
-            self.assertIn("antigravity_only=1", replay.render_replay_text(rep3))
-            # Shared groups stay capped at one finding per lane (no transitive same-lane collapse).
-            shared_n, uniq_n = replay._match_multi_vendor(
-                {
-                    "claude": [{"file": "a.py", "line": 10, "severity": "P1", "title": "A1"}, {"file": "a.py", "line": 20, "severity": "P1", "title": "A2"}],
-                    "codex": [{"file": "a.py", "line": 15, "severity": "P1", "title": "B1"}],
-                    "antigravity": [{"file": "a.py", "line": 20, "severity": "P1", "title": "C1"}],
-                },
-                ("claude", "codex", "antigravity"),
-            )
-            self.assertEqual((shared_n, uniq_n), (2, {"claude": 0, "codex": 0, "antigravity": 0}))
-            # Closest within-tolerance candidates are considered before greedy grouping (10<->10 and 14<->13).
-            shared_c2, uniq_c2 = replay._match_multi_vendor(
-                {
-                    "claude": [{"file": "a.py", "line": 10, "severity": "P1", "title": "A1"}, {"file": "a.py", "line": 14, "severity": "P1", "title": "A2"}],
-                    "codex": [{"file": "a.py", "line": 13, "severity": "P1", "title": "B1"}],
-                    "antigravity": [{"file": "a.py", "line": 10, "severity": "P1", "title": "C1"}],
-                },
-                ("claude", "codex", "antigravity"),
-            )
-            self.assertEqual((shared_c2, uniq_c2), (2, {"claude": 0, "codex": 0, "antigravity": 0}))
-            # Partial 3-lane failure excludes commit from aggregate uniqueness while retaining successful pairs.
+            self.assertEqual((rep3.cross_vendor["comparable_commits"], rep3.cross_vendor["comparison_mode"]), (1, "pairwise"))
+            self.assertEqual(rep3.cross_vendor["pairs"]["antigravity_vs_claude"], {"comparable_commits": 1, "both": 1, "antigravity_only": 1, "claude_only": 0})
+            self.assertEqual(rep3.cross_vendor["pairs"]["antigravity_vs_codex"], {"comparable_commits": 1, "both": 0, "antigravity_only": 2, "codex_only": 1})
+            self.assertEqual(rep3.cross_vendor["pairs"]["claude_vs_codex"], {"comparable_commits": 1, "both": 0, "claude_only": 1, "codex_only": 1})
+            self.assertIn("antigravity_vs_claude", replay.render_replay_text(rep3))
+
+            # Partial 3-lane failure excludes commit from all-lane count while retaining successful pairs.
             def partial_runner(req: preflight.PreflightLaneRequest) -> dict:
                 if req.lane == "codex":
                     raise RuntimeError("timeout")
                 return multi_runner(req)
             rep_part = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=partial_runner)
-            self.assertEqual((rep_part.cross_vendor["comparable_commits"], rep_part.cross_vendor["claude_only"], rep_part.cross_vendor["antigravity_only"]), (0, 0, 0))
+            self.assertEqual(rep_part.cross_vendor["comparable_commits"], 0)
             self.assertEqual(rep_part.cross_vendor["pairs"]["antigravity_vs_claude"]["comparable_commits"], 1)
-            # Two-lane aggregate uses pairwise matcher so aggregate and pairs totals always agree (10<->14, 15<->20).
-            def staggered_two_lane(req: preflight.PreflightLaneRequest) -> dict:
-                if req.lane == "claude":
-                    return {"verdict": "blocked", "findings": [
-                        {"severity": "P2", "file": "big.txt", "line": 10, "title": "C1"},
-                        {"severity": "P2", "file": "big.txt", "line": 15, "title": "C2"},
-                    ]}
-                return {"verdict": "blocked", "findings": [
-                    {"severity": "P2", "file": "big.txt", "line": 14, "title": "A1"},
-                    {"severity": "P2", "file": "big.txt", "line": 20, "title": "A2"},
-                ]}
-            rep_pair_parity = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=staggered_two_lane)
-            self.assertEqual(
-                (rep_pair_parity.cross_vendor["comparable_commits"], rep_pair_parity.cross_vendor["both"], rep_pair_parity.cross_vendor["claude_only"], rep_pair_parity.cross_vendor["antigravity_only"]),
-                (1, 2, 0, 0),
-            )
-            self.assertEqual(
-                rep_pair_parity.cross_vendor["pairs"]["antigravity_vs_claude"],
-                {"comparable_commits": 1, "both": 2, "antigravity_only": 0, "claude_only": 0},
-            )
-            # Three-lane run preserves exact pairwise matching when third lane has no findings in the file or cluster.
-            shared_2of3, uniq_2of3 = replay._match_multi_vendor(
-                {
-                    "claude": [{"file": "a.py", "line": 10, "severity": "P2", "title": "C1"}, {"file": "a.py", "line": 15, "severity": "P2", "title": "C2"}],
-                    "antigravity": [{"file": "a.py", "line": 14, "severity": "P2", "title": "A1"}, {"file": "a.py", "line": 20, "severity": "P2", "title": "A2"}],
-                    "codex": [],
-                },
-                ("claude", "codex", "antigravity"),
-            )
-            self.assertEqual((shared_2of3, uniq_2of3), (2, {"claude": 0, "codex": 0, "antigravity": 0}))
-            shared_far, uniq_far = replay._match_multi_vendor(
-                {
-                    "claude": [{"file": "a.py", "line": 10, "severity": "P2", "title": "C1"}, {"file": "a.py", "line": 15, "severity": "P2", "title": "C2"}],
-                    "antigravity": [{"file": "a.py", "line": 14, "severity": "P2", "title": "A1"}, {"file": "a.py", "line": 20, "severity": "P2", "title": "A2"}],
-                    "codex": [{"file": "a.py", "line": 100, "severity": "P2", "title": "X1"}],
-                },
-                ("claude", "codex", "antigravity"),
-            )
-            self.assertEqual((shared_far, uniq_far), (2, {"claude": 0, "codex": 1, "antigravity": 0}))
-            # Dense nearby findings across all three lanes run in O(N log N) without quadratic candidate explosion.
-            dense = {
-                ln: [{"file": "dense.py", "line": 10 + (i % 5), "severity": "P2", "title": f"{ln}-{i}"} for i in range(5000)]
-                for ln in ("claude", "codex", "antigravity")
-            }
-            shared_dense, uniq_dense = replay._match_multi_vendor(dense, ("claude", "codex", "antigravity"))
-            self.assertEqual((shared_dense, uniq_dense), (5000, {"claude": 0, "codex": 0, "antigravity": 0}))
-            # Maximize matched findings over closest-first pairing in 3-lane clusters (10<->14 and 15<->20<->25).
-            shared_max, uniq_max = replay._match_multi_vendor(
-                {
-                    "claude": [{"file": "a.py", "line": 10, "severity": "P2", "title": "C1"}, {"file": "a.py", "line": 15, "severity": "P2", "title": "C2"}],
-                    "antigravity": [{"file": "a.py", "line": 14, "severity": "P2", "title": "A1"}, {"file": "a.py", "line": 20, "severity": "P2", "title": "A2"}],
-                    "codex": [{"file": "a.py", "line": 25, "severity": "P2", "title": "X1"}],
-                },
-                ("claude", "codex", "antigravity"),
-            )
-            self.assertEqual((shared_max, uniq_max), (2, {"claude": 0, "codex": 0, "antigravity": 0}))
-            # Pure-pair augmentation before triple attachment finds 3 pairs (5<->10, 6<->11, 8<->13) covering all 6 findings.
-            shared_regroup, uniq_regroup = replay._match_multi_vendor(
-                {
-                    "claude": [{"file": "a.py", "line": 5, "severity": "P2", "title": "C1"}, {"file": "a.py", "line": 6, "severity": "P2", "title": "C2"}],
-                    "codex": [{"file": "a.py", "line": 8, "severity": "P2", "title": "X1"}],
-                    "antigravity": [
-                        {"file": "a.py", "line": 10, "severity": "P2", "title": "A1"},
-                        {"file": "a.py", "line": 11, "severity": "P2", "title": "A2"},
-                        {"file": "a.py", "line": 13, "severity": "P2", "title": "A3"},
-                    ],
-                },
-                ("claude", "codex", "antigravity"),
-            )
-            self.assertEqual((shared_regroup, uniq_regroup), (3, {"claude": 0, "codex": 0, "antigravity": 0}))
 
 
 if __name__ == "__main__":

@@ -919,6 +919,28 @@ class PreflightTests(unittest.TestCase):
                 rc_env, out_env, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
             self.assertEqual((rc_env, json.loads(out_env)["error_code"]), (2, "RUNNER_FAILED"))
 
+            # Insufficient diff-only context withholds pass without inventing P0/P1/P2 code defects.
+            insuff_body = {
+                "verdict": "blocked",
+                "summary": "INSUFFICIENT_CONTEXT: unmounted helper definition required to verify safety.",
+                "findings": [],
+            }
+            rc_insuff, out_insuff, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--fail-on", "p0", "--json"],
+                runner=lambda _req: insuff_body,
+            )
+            insuff_payload = json.loads(out_insuff)
+            self.assertEqual(
+                (rc_insuff, insuff_payload["verdict"], insuff_payload["status"], insuff_payload["review_limitation"], insuff_payload["findings_total"], insuff_payload["lanes"][0]["blocking_count"]),
+                (1, "blocked", "insufficient_context", "insufficient_context", 0, 0),
+            )
+            rc_insuff_txt, insuff_txt, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--fail-on", "p0"],
+                runner=lambda _req: insuff_body,
+            )
+            self.assertEqual(rc_insuff_txt, 1)
+            self.assertIn("insufficient diff-only context", insuff_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

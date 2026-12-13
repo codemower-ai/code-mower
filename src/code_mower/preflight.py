@@ -525,13 +525,13 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
         doctrine = ""
     cutoff = fail_on.strip().upper()
     policy_line = f"Verdict policy: any {'/'.join(s for s in ('P0', 'P1', 'P2') if FAIL_ON_RANKS[s] <= FAIL_ON_RANKS[cutoff])} -> blocked (overrides any default severity-blocking rules in the review doctrine); still retain advisory findings below {cutoff} ({'/'.join(s for s in ('P0', 'P1', 'P2', 'P3') if FAIL_ON_RANKS.get(s, 3) > FAIL_ON_RANKS[cutoff])}) in findings[].\n" if cutoff in FAIL_ON_RANKS else ""
-    insufficient_sev = cutoff if cutoff in FAIL_ON_RANKS else "P2"
     scope_line = (
         "Review the supplied git diff thoroughly in this isolated diff-only workspace "
         "(unchanged repo files are not mounted to prevent PR-controlled instruction/rule loading); "
         "do not edit files or run mutating commands. If unmounted surrounding code is required to "
-        f"verify correctness or safety, return verdict='blocked' with a {insufficient_sev} finding "
-        "noting insufficient diff-only context rather than guessing or returning pass.\n"
+        "verify correctness or safety, return verdict='blocked' with findings=[] and prefix summary "
+        "with 'INSUFFICIENT_CONTEXT:' noting the missing context rather than inventing code-defect "
+        "findings or returning pass.\n"
         if lane == "antigravity"
         else "You may inspect repository files read-only for surrounding context; do not edit files or run mutating commands.\n"
     )
@@ -912,12 +912,23 @@ def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: 
     except audit_publication.Refused as exc:
         raise PreflightError("UNSAFE_FINDING_PAYLOAD", "sanitized finding failed schema validation") from exc
 
-    effective_verdict = "blocked" if (blocking_count > 0 or (findings_total == 0 and raw_verdict == "blocked")) else "pass"
-    return {
+    raw_summary = str(raw_result.get("summary") or "").strip()
+    insufficient_context = (
+        raw_verdict == "blocked" and raw_summary.upper().startswith("INSUFFICIENT_CONTEXT:")
+    )
+    effective_verdict = (
+        "blocked"
+        if (blocking_count > 0 or insufficient_context or (findings_total == 0 and raw_verdict == "blocked"))
+        else "pass"
+    )
+    payload: dict[str, Any] = {
         "lane": lane, "vendor_family": LANE_VENDOR_FAMILY[lane], "verdict": effective_verdict,
         "blocking_count": blocking_count, "findings_total": findings_total,
         "findings_truncated": findings_truncated, "findings": sanitized,
-    }, prepared
+    }
+    if insufficient_context:
+        payload["review_limitation"] = "insufficient_context"
+    return payload, prepared
 
 
 def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: str) -> tuple[str, ...] | None:
@@ -1072,12 +1083,13 @@ def run_preflight(
     )
     total_findings = sum(item["findings_total"] for item in lane_results)
     overall_verdict = "blocked" if any(item["verdict"] == "blocked" for item in lane_results) else "pass"
+    has_insufficient_context = any(item.get("review_limitation") == "insufficient_context" for item in lane_results)
     exit_code = EXIT_BLOCKED if overall_verdict == "blocked" else EXIT_PASS
     policy_compliance = _build_policy_compliance(
         resolved_profile,
         peers_evaluated_locally=len({item["vendor_family"] for item in lane_results}),
     )
-    return {
+    report: dict[str, Any] = {
         "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
         "preflight_only": True, "merge_authority": False, "notice": PREFLIGHT_BANNER,
         "base_ref": diff.base_ref, "base_sha": diff.base_sha, "head_sha": diff.head_sha,
@@ -1090,6 +1102,15 @@ def run_preflight(
         "findings_truncated": top_truncated or any(item["findings_truncated"] for item in lane_results) or (len(top_findings) < total_findings),
         "findings": top_findings,
     }
+    if has_insufficient_context:
+        report["review_limitation"] = "insufficient_context"
+        if all(
+            item["blocking_count"] == 0 and item.get("review_limitation") == "insufficient_context"
+            for item in lane_results
+            if item["verdict"] == "blocked"
+        ):
+            report["status"] = "insufficient_context"
+    return report
 
 
 def render_preflight_text(report: Mapping[str, Any]) -> str:
@@ -1124,14 +1145,24 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
             )
     lines.extend([f"Fail-on threshold: {report['fail_on']}", ""])
     for lane_item in report["lanes"]:
+        limitation_note = (
+            " — insufficient diff-only context (review incomplete; no code defects reported)"
+            if lane_item.get("review_limitation") == "insufficient_context"
+            else ""
+        )
         lines.append(
             f"Lane {lane_item['lane']} ({lane_item['vendor_family']}): {lane_item['verdict'].upper()} "
-            f"(blocking={lane_item['blocking_count']}, findings_total={lane_item['findings_total']})"
+            f"(blocking={lane_item['blocking_count']}, findings_total={lane_item['findings_total']}){limitation_note}"
         )
         for finding in lane_item["findings"]:
             loc = f"{finding['file']}:{finding['line']}" if finding["line"] else finding["file"]
             lines.append(f"  - [{finding['severity']}] {finding['title']} -- {loc} ({finding['finding_id']})")
-    lines.extend(["", f"Preflight verdict: {report['verdict'].upper()} (exit {report['exit_code']})"])
+    verdict_note = (
+        "; insufficient diff-only context"
+        if report.get("status") == "insufficient_context"
+        else ""
+    )
+    lines.extend(["", f"Preflight verdict: {report['verdict'].upper()} (exit {report['exit_code']}{verdict_note})"])
     return "\n".join(lines) + "\n"
 
 
