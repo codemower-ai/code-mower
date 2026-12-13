@@ -448,14 +448,14 @@ def _diff_has_non_hunk_marker(
     old_remaining = 0
     new_remaining = 0
     section_path: str | None = None
-    section_has_mode_change = False
+    section_requires_full_body = False
     section_hunk_count = 0
     section_full_rewrite = False
     section_old_ranges: list[tuple[int, int]] = []
     section_new_ranges: list[tuple[int, int]] = []
 
-    def _mode_change_omits_body() -> bool:
-        if gitlink_only or not section_has_mode_change:
+    def _section_omits_body() -> bool:
+        if gitlink_only or not section_requires_full_body:
             return False
         if (
             mode_change_line_counts is not None
@@ -487,10 +487,10 @@ def _diff_has_non_hunk_marker(
             old_remaining = 0
             new_remaining = 0
         if raw.startswith("diff --git "):
-            if _mode_change_omits_body():
+            if _section_omits_body():
                 return True
             section_path = _parse_diff_git_target_path(raw)
-            section_has_mode_change = False
+            section_requires_full_body = False
             section_hunk_count = 0
             section_full_rewrite = False
             section_old_ranges = []
@@ -511,11 +511,10 @@ def _diff_has_non_hunk_marker(
         if not gitlink_only and (
             raw.startswith("GIT binary patch")
             or (raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ"))
-            or raw.startswith(("rename from ", "rename to ", "copy from ", "copy to "))
         ):
             return True
-        if not gitlink_only and raw.startswith(("old mode ", "new mode ")):
-            section_has_mode_change = True
+        if not gitlink_only and raw.startswith(("old mode ", "new mode ", "rename from ", "rename to ", "copy from ", "copy to ")):
+            section_requires_full_body = True
             continue
         match = _UNIFIED_HUNK_HEADER_RE.match(raw)
         if match is not None:
@@ -534,7 +533,7 @@ def _diff_has_non_hunk_marker(
                     section_old_ranges.append((parsed_old_start, parsed_old_start + parsed_old - 1))
                 if parsed_new_rem > 0:
                     section_new_ranges.append((parsed_new_line, parsed_new_line + parsed_new_rem - 1))
-    return _mode_change_omits_body()
+    return _section_omits_body()
 
 
 def diff_has_gitlink(diff_text: str) -> bool:

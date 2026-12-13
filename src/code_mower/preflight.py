@@ -537,7 +537,7 @@ def _collect_mode_change_line_counts(
     *,
     read_blob: Callable[[str], bytes | None],
 ) -> dict[str, tuple[int, int]]:
-    """Collect exact ``(old_lines, new_lines)`` for regular-file mode changes (``100644`` <-> ``100755``)."""
+    """Collect exact ``(old_lines, new_lines)`` for regular-file mode changes and renames/copies."""
     tokens = raw_z.split(b"\x00")
     if tokens and not tokens[-1]:
         tokens.pop()
@@ -547,11 +547,12 @@ def _collect_mode_change_line_counts(
         parts = tokens[i][1:].split()
         is_rename_or_copy = len(parts) >= 5 and parts[4][:1] in (b"R", b"C")
         step = 3 if is_rename_or_copy else 2
-        if not is_rename_or_copy and len(parts) >= 5 and i + 1 < len(tokens):
+        path_idx = i + 2 if is_rename_or_copy else i + 1
+        if len(parts) >= 5 and path_idx < len(tokens):
             m1, m2, o1, o2 = parts[0], parts[1], parts[2], parts[3]
-            if m1 != m2 and m1 in (b"100644", b"100755") and m2 in (b"100644", b"100755"):
+            if (is_rename_or_copy or m1 != m2) and m1 in (b"100644", b"100755") and m2 in (b"100644", b"100755"):
                 try:
-                    path_str = tokens[i + 1].decode("utf-8")
+                    path_str = tokens[path_idx].decode("utf-8")
                     old_oid = o1.decode("ascii")
                     new_oid = o2.decode("ascii")
                 except UnicodeDecodeError:

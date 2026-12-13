@@ -1188,6 +1188,28 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(preflight.antigravity_cli_audit_pr.diff_omits_text_content(chmod_diff))
             chmod_full_rewrite = "diff --git a/scripts/run.sh b/scripts/run.sh\nold mode 100644\nnew mode 100755\nindex 1111111..2222222\n--- a/scripts/run.sh\n+++ b/scripts/run.sh\n@@ -1 +1 @@\n-echo old\n+echo new\n"
             self.assertFalse(preflight.antigravity_cli_audit_pr.diff_omits_text_content(chmod_full_rewrite))
+            # Rename coverage also uses exact Git blob line counts: a fully visible 4-line rename with edit passes, while a 100% metadata-only rename blocks.
+            _git(chmod_repo, "checkout", "-b", "feat/rename-visible", "main")
+            (chmod_repo / "short.sh").unlink()
+            (chmod_repo / "short_renamed.sh").write_text("# renamed\nset -e\necho hi\necho ok\n", encoding="utf-8")
+            _git(chmod_repo, "add", "-A")
+            _git(chmod_repo, "commit", "-m", "rename 4-line script with visible edit")
+            rc_rv, out_rv, _ = _run_main(
+                ["--repo-root", str(chmod_repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            rv_rep = json.loads(out_rv)
+            self.assertEqual((rc_rv, rv_rep["verdict"], rv_rep.get("status")), (0, "pass", None))
+            _git(chmod_repo, "checkout", "-b", "feat/rename-opaque", "main")
+            (chmod_repo / "long.sh").rename(chmod_repo / "long_moved.sh")
+            _git(chmod_repo, "add", "-A")
+            _git(chmod_repo, "commit", "-m", "100% metadata-only rename")
+            rc_ro, out_ro, _ = _run_main(
+                ["--repo-root", str(chmod_repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            ro_rep = json.loads(out_ro)
+            self.assertEqual((rc_ro, ro_rep["verdict"], ro_rep["status"]), (1, "blocked", "insufficient_context"))
             # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES (including Git C-escaped spaces) works natively.
             alt_base = _init_repo(Path(tmp) / "alt base", add_feature_commit=False)
             alt_clone = Path(tmp) / "alt-clone"

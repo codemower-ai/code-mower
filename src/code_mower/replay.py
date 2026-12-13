@@ -202,7 +202,7 @@ def _collect_commits_with_root(
                     has_gitlink = False
                     mode_change_line_counts: dict[str, tuple[int, int]] = {}
                 else:
-                    raw_z, _ = _git(iso_git, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}", extra_env=iso_env)
+                    raw_z, _ = _git(iso_git, (*_DIFF_FLAGS, "--raw", "-z", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}", extra_env=iso_env)
                     has_gitlink = preflight._raw_z_diff_has_gitlink(raw_z)
 
                     def _read_replay_blob(oid: str) -> bytes | None:

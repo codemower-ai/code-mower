@@ -517,6 +517,18 @@ class ReplayTests(unittest.TestCase):
             _git(repo, "commit", "-m", "chmod 10-line script partially visible")
             rep_long_chmod = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
             self.assertEqual((rep_long_chmod.commits_ok, rep_long_chmod.commits_incomplete, rep_long_chmod.cross_vendor["comparable_commits"]), (0, 1, 0))
+            # Fully visible 4-line rename with edit passes replay, while metadata-only 100% rename marks replay incomplete.
+            (repo / "short.sh").unlink()
+            (repo / "short_moved.sh").write_text("# renamed\nset -e\necho hi\necho ok\n", encoding="utf-8")
+            _git(repo, "add", "short.sh", "short_moved.sh")
+            _git(repo, "commit", "-m", "rename 4-line script fully visible")
+            rep_vis_rename = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_vis_rename.commits_ok, rep_vis_rename.commits_incomplete, rep_vis_rename.cross_vendor["comparable_commits"]), (1, 0, 1))
+            (repo / "long.sh").rename(repo / "long_moved.sh")
+            _git(repo, "add", "long.sh", "long_moved.sh")
+            _git(repo, "commit", "-m", "100% rename hides body")
+            rep_opaq_rename = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_opaq_rename.commits_ok, rep_opaq_rename.commits_incomplete, rep_opaq_rename.cross_vendor["comparable_commits"]), (0, 1, 0))
 
 
 if __name__ == "__main__":
