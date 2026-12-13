@@ -541,7 +541,17 @@ class SyncRace1264Tests(unittest.TestCase):
                     {"id": 116, "user": {"login": "codex-audit-bot"}, "body": (
                         f"## Codex audit\nHead SHA: {CURRENT_SHA}\n"
                         "Example trailer format:\n\n"
-                        "    <!-- CODEX_AUDIT_STATE: codex-audit-done -->"
+                        " \t<!-- CODEX_AUDIT_STATE: codex-audit-done -->"
+                    )},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
+                ]),
+                ("pre_remove_ignores_non_truncated_unclosed_fence_trailer", CURRENT_SHA, json.dumps([[
+                    {"id": 117, "user": {"login": "codex-audit-bot"}, "body": (
+                        f"## Codex audit\nHead SHA: {CURRENT_SHA}\n"
+                        "```text\nExample trailer without truncation footer:\n"
+                        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->"
                     )},
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],

@@ -538,21 +538,29 @@ jobs:
                   if s.startswith("```") or s.startswith("~~~"):
                       fence = s[:3]
                       continue
-                  if s.startswith(">") or ln.startswith("    ") or ln.startswith("\t"):
+                  expanded = ln.expandtabs(4)
+                  if s.startswith(">") or len(expanded) - len(expanded.lstrip(" ")) >= 4:
                       continue
                   out.append(ln)
               return "\n".join(out)
 
           def trailing_html_comments(text):
               out = []
+              trunc_line = ""
               for ln in reversed(text.splitlines()):
                   if not ln.strip():
                       continue
                   if ln.startswith("<!--") and ln.rstrip().endswith("-->"):
                       out.append(ln)
                       continue
+                  trunc_line = ln.strip()
                   break
-              return "\n".join(reversed(out))
+              if out and re.fullmatch(
+                  r"\[[^\n\]]*comment truncated[^\n\]]*\]|\.\.\.\s+\d+\s+additional finding\(s\) omitted from the comment to stay within github's comment limits\.",
+                  trunc_line,
+              ):
+                  return "\n".join(reversed(out))
+              return ""
 
           def extract_header(text):
               out = []
