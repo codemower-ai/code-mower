@@ -48,7 +48,7 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.2",
-        "base_sha256": "edafb23acf694545193dbf7406ffa2587866acf996c225d6d4df7fb56ea0e148",
+        "base_sha256": "2dd1f7dc9abae8319a69ed6d973ff1f0e3c1765cfd2cba5231f9cb3320c0f71e",
         "target_sha256": "e8363562905188121ede472e88970da8abb52731a51117810f16194a24c93d30",
         "hunks": [
           [
@@ -57,25 +57,30 @@
             []
           ],
           [
-            32,
-            33,
+            20,
+            21,
             []
           ],
           [
-            47,
-            49,
+            33,
+            34,
+            []
+          ],
+          [
+            48,
+            50,
             [
               "          branch = pr.get(\"head\", {}).get(\"ref\", \"\")\n"
             ]
           ],
           [
-            64,
-            103,
+            65,
+            104,
             []
           ],
           [
-            105,
-            114,
+            106,
+            115,
             [
               "          for rule in rules:\n",
               "              prefixes = rule.get(\"branch_prefixes\") or []\n",
@@ -91,13 +96,13 @@
             ]
           ],
           [
-            121,
             122,
+            123,
             []
           ],
           [
-            126,
             127,
+            128,
             [
               "          excluded_lanes = set()\n",
               "          if exclude_author:\n",
@@ -110,43 +115,43 @@
             ]
           ],
           [
-            143,
-            149,
+            144,
+            150,
             [
               "          add_labels = [] if matched_by_label else [match[\"builder_label\"]]\n"
             ]
           ],
           [
-            155,
-            157,
+            156,
+            158,
             [
               "              lane_keys = {norm_lane(lane.get(\"id\")), norm_lane(lane.get(\"author_lane\"))} - {\"\"}\n",
               "              has_clear_stale = bool(lane_keys.intersection(clear_stale_lanes))\n"
             ]
           ],
           [
-            160,
             161,
+            162,
             []
           ],
           [
-            191,
-            194,
+            192,
+            196,
             []
           ],
           [
-            202,
-            203,
+            204,
+            205,
             []
           ],
           [
-            213,
-            214,
+            215,
+            216,
             []
           ],
           [
-            240,
-            244,
+            242,
+            246,
             [
               "            output_file=\"$1\"\n",
               "            attempt=1\n",
@@ -154,13 +159,13 @@
             ]
           ],
           [
-            263,
-            410,
+            265,
+            424,
             []
           ],
           [
-            411,
-            419,
+            425,
+            433,
             [
               "            description=\"$1\"\n",
               "            shift\n",
@@ -169,27 +174,27 @@
             ]
           ],
           [
-            420,
-            461,
+            434,
+            475,
             []
           ],
           [
-            462,
-            463,
+            476,
+            477,
             [
               "              if gh pr edit \"${PR_NUMBER}\" --repo \"${GITHUB_REPOSITORY}\" \"$@\" 2>\"${label_error}\"; then\n"
             ]
           ],
           [
-            483,
-            483,
+            497,
+            497,
             [
               "          code_mower_pr_view_labels_retry \"${current_labels_file}\"\n"
             ]
           ],
           [
-            487,
-            497,
+            501,
+            511,
             [
               "          for label in ${remove_labels[@]+\"${remove_labels[@]}\"}; do\n",
               "            [ -n \"${label}\" ] || continue\n",

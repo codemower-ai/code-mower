@@ -1093,9 +1093,11 @@ def _agent_pr_labeler_workflow_entry(
     owner_surface: Mapping[str, str],
     *,
     authors: Mapping[str, str] | None = None,
+    trusted_authors: Mapping[str, Mapping[str, str]] | None = None,
     exclude_author: bool = True,
     clear_stale_lanes: Sequence[str] = (),
 ) -> dict[str, str]:
+    trusted_map = {k: dict(v) for k, v in sorted((trusted_authors or {}).items())}
     return {
         "path": AGENT_PR_LABELER_WORKFLOW_PATH,
         "source": "agent-pr-labeler-workflow-template",
@@ -1111,6 +1113,14 @@ def _agent_pr_labeler_workflow_entry(
             list(audit_lanes),
             separators=(",", ":"),
             sort_keys=True,
+        ),
+        "agent_pr_trusted_authors_json": json.dumps(
+            trusted_map,
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        "agent_pr_author_env_assignments": _var_env_assignments(
+            [str(item.get("authors_env") or "") for item in trusted_map.values()]
         ),
         "agent_pr_clear_stale_lanes_json": json.dumps(
             sorted(set(clear_stale_lanes)),
@@ -1716,6 +1726,22 @@ def _agent_pr_label_rules(
     return tuple(rules_by_lane[lane] for lane in sorted(rules_by_lane))
 
 
+def _audit_trusted_authors_map(
+    selected_lanes: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for lane_id, lane in selected_lanes.items():
+        if lane.get("type") != "audit" or not lane.get("merge_authority"):
+            continue
+        out[lane_id] = {
+            "bot_authors": _bot_author_csv(
+                _default_bot_authors_for_lane(lane_id, lane), lane
+            ),
+            "authors_env": _authors_env_for_lane(lane_id, lane),
+        }
+    return out
+
+
 def _agent_pr_authors_map(config: Mapping[str, Any]) -> dict[str, str]:
     identity = config.get("builder_identity")
     identity = identity if isinstance(identity, Mapping) else {}
@@ -2311,6 +2337,12 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         ),
         "__AGENT_PR_AUDIT_LANES_JSON__": _yaml_scalar(
             entry.get("agent_pr_audit_lanes_json") or "[]"
+        ),
+        "__AGENT_PR_TRUSTED_AUTHORS_JSON__": _yaml_scalar(
+            entry.get("agent_pr_trusted_authors_json") or "{}"
+        ),
+        "__AGENT_PR_AUTHOR_ENV_ASSIGNMENTS__": str(
+            entry.get("agent_pr_author_env_assignments") or ""
         ),
         "__AGENT_PR_CLEAR_STALE_LANES_JSON__": _yaml_scalar(
             entry.get("agent_pr_clear_stale_lanes_json") or "[]"
@@ -3835,6 +3867,7 @@ def render_init_plan(
                 audit_rearm_entries,
                 owner_surface,
                 authors=agent_pr_authors,
+                trusted_authors=_audit_trusted_authors_map(selected_lanes),
                 exclude_author=bool(author_exclusion.get("enabled", True)),
                 clear_stale_lanes=clear_stale_lanes,
             )
