@@ -1114,24 +1114,25 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
     raise PreflightError("INVALID_LANE", "unsupported preflight lane")
 
 
-def _diff_omits_deleted_content(diff_text: str) -> bool:
-    """Detect deleted files whose diff content was omitted (e.g., `-diff` or binary deletion)."""
+def _diff_omits_before_image(diff_text: str) -> bool:
+    """Detect modified or deleted files whose diff content was omitted (no before-image in detached HEAD)."""
     in_header = False
-    is_deleted = False
-    for line in diff_text.splitlines():
+    is_new_file = False
+    for raw_line in diff_text.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if line.startswith("diff --git "):
             in_header = True
-            is_deleted = False
+            is_new_file = False
             continue
         if not in_header:
             continue
         if line.startswith("@@ "):
             in_header = False
             continue
-        if line.startswith("deleted file mode "):
-            is_deleted = True
+        if line.startswith("new file mode "):
+            is_new_file = True
             continue
-        if is_deleted and (
+        if not is_new_file and (
             (line.startswith("Binary files ") and line.endswith(" differ"))
             or line == "GIT binary patch"
         ):
@@ -1199,8 +1200,8 @@ def normalize_lane_result(
             and diff_text
             and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)
             else (
-                "diff omits deleted file content unavailable in detached HEAD checkout"
-                if diff_text and _diff_omits_deleted_content(diff_text)
+                "diff omits before-image content unavailable in detached HEAD checkout"
+                if diff_text and _diff_omits_before_image(diff_text)
                 else None
             )
         )
