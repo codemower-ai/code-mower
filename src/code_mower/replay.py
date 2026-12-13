@@ -179,13 +179,13 @@ def _collect_commits_with_root(
             if sha_re.fullmatch(sha) is None or any(sha_re.fullmatch(p) is None for p in parents):
                 raise ReplayError("GIT_ERROR", "invalid commit SHA in git log output")
             base_sha = parents[0] if parents else empty_tree
-            iso_env = {"GIT_DIR": str(iso_git), "GIT_OBJECT_DIRECTORY": obj_dir, "GIT_ATTR_SOURCE": sha}
+            iso_env = {"GIT_DIR": str(iso_git), "GIT_OBJECT_DIRECTORY": obj_dir}
             try:
-                f_raw, _ = _git(top, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}")
+                f_raw, _ = _git(iso_git, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}", extra_env=iso_env)
                 files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
-                d_raw, exceeded = _git(iso_git, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", extra_env=iso_env)
+                d_raw, exceeded = _git(iso_git, (f"--attr-source={sha}", *_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", extra_env=iso_env)
                 has_gitlink = False if exceeded else preflight._raw_z_diff_has_gitlink(
-                    _git(top, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}")[0]
+                    _git(iso_git, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}", extra_env=iso_env)[0]
                 )
             except ReplayError as exc:
                 commits.append(ReplayCommit(sha, parents, subj, (), "", 0, False, error=exc.message, empty_tree_sha=empty_tree))
