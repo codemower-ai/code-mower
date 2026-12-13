@@ -129,7 +129,20 @@ def _run_agent_apply_step(
         'args = sys.argv[1:]\n'
         'Path(os.environ["FAKE_GH_LOG"]).open("a", encoding="utf-8").write(json.dumps(args) + "\\n")\n'
         'routes = json.loads(os.environ.get("FAKE_API_RESPONSES", "{}"))\n'
-        'if args[:2] == ["pr", "view"]: sys.stdout.write(Path(os.environ["FAKE_GH_LABELS"]).read_text("utf-8"))\n'
+        'lp = Path(os.environ["FAKE_GH_LABELS"])\n'
+        'if args[:2] == ["pr", "view"]: sys.stdout.write(lp.read_text("utf-8"))\n'
+        'elif args[:2] == ["pr", "edit"]:\n'
+        '  lbls = [x for x in lp.read_text("utf-8").splitlines() if x]\n'
+        '  i = 0\n'
+        '  while i < len(args):\n'
+        '    if args[i] == "--remove-label" and i + 1 < len(args):\n'
+        '      rem = args[i + 1].lower(); lbls = [x for x in lbls if x.lower() != rem]; i += 2\n'
+        '    elif args[i] == "--add-label" and i + 1 < len(args):\n'
+        '      add = args[i + 1]\n'
+        '      if all(x.lower() != add.lower() for x in lbls): lbls.append(add)\n'
+        '      i += 2\n'
+        '    else: i += 1\n'
+        '  lp.write_text(("\\n".join(lbls) + "\\n") if lbls else "", encoding="utf-8")\n'
         'elif args[:1] == ["api"] and args[-1] in routes: print(routes[args[-1]])\n'
         'elif args[:1] == ["api"] and "/pulls/117" in " ".join(args) and "/reviews" not in " ".join(args): print(os.environ["FAKE_LIVE_HEAD"])\n'
         'elif args[:1] == ["api"] and "/comments" in " ".join(args): print(os.environ["FAKE_COMMENTS_JSON"])\n'
@@ -431,32 +444,32 @@ class SyncRace1264Tests(unittest.TestCase):
                     {"id": 103, "user": {"login": "random-untrusted-user"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
-                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
                 ("pre_remove_ignores_unattested_github_actions_comment", CURRENT_SHA, json.dumps([[
                     {"id": 104, "user": {"login": "github-actions[bot]"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
-                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
                 ("pre_remove_preserves_attested_github_actions_publication", CURRENT_SHA, attested_pass_json, attested_pass_routes, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
                 ]),
                 ("pre_remove_ignores_mismatched_verdict_attested_publication", CURRENT_SHA, attested_blocked_json, attested_blocked_routes, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
-                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
                 ("pre_remove_ignores_mismatched_bot_blocked_verdict", CURRENT_SHA, json.dumps([[
                     {"id": 105, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->"},
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
-                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
                 ("pre_remove_ignores_bot_progress_comment", CURRENT_SHA, json.dumps([[
                     {"id": 106, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\nReview in progress; codex-audit-done not yet issued."},
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
-                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
                 ("pre_remove_preserves_matching_verdict_line", CURRENT_SHA, json.dumps([[
                     {"id": 107, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\nVerdict: PASS"},
@@ -467,19 +480,25 @@ class SyncRace1264Tests(unittest.TestCase):
                     {"id": 108, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {OLD_SHA}\nProse mentions {CURRENT_SHA} as follow-up.\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
-                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
                 ("pre_remove_ignores_prose_only_sha_without_revision_header", CURRENT_SHA, json.dumps([[
                     {"id": 109, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nReviewed prose mentioning {CURRENT_SHA}.\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
-                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
                 ("pre_remove_ignores_conflicting_head_sha_declarations", CURRENT_SHA, json.dumps([[
                     {"id": 110, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {OLD_SHA}\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
-                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
+                ]),
+                ("pre_remove_ignores_conflicting_verdict_and_trailer", CURRENT_SHA, json.dumps([[
+                    {"id": 111, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\nVerdict: BLOCKED\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
             ):
                 with self.subTest(pre_case=pre_case):
