@@ -593,6 +593,19 @@ Usage of agy:
             diff_text=lead_del_diff, max_diff_bytes=lead_del_diff.index("@@ -20"),
         )
         self.assertEqual(lead_del_res["verdict"]["verdict"], "unknown")
+        # Clipping inside the NEXT file's `diff --git` header still closes the preceding fully visible file.
+        mode_then_next = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\ndiff --git a/next.py b/next.py\n"
+        next_clip = mode_then_next.index("b/next.py") + 4
+        mode_ok = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P2", "title": "t", "file": "run.sh", "line": 1, "detail": "d"}]},
+            diff_text=mode_then_next, max_diff_bytes=next_clip,
+        )
+        self.assertEqual(mode_ok["verdict"]["verdict"], "blocked")
+        next_bad = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P2", "title": "t", "file": "next.py", "line": 1, "detail": "d"}]},
+            diff_text=mode_then_next, max_diff_bytes=next_clip,
+        )
+        self.assertEqual(next_bad["verdict"]["verdict"], "unknown")
         # Exact Git paths with leading/trailing whitespace are preserved and accepted when in diff.
         ws_diff = "diff --git a/config.py  b/config.py \n--- a/config.py \t\n+++ b/config.py \t\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
         ws_res = _run_with(

@@ -299,6 +299,12 @@ def _reviewed_diff_valid_lines(diff_text: str) -> dict[str, set[int]]:
         if idx == last_idx and raw == "":
             break
         if was_truncated and idx == last_idx and not cleaned.endswith("\n"):
+            if old_remaining == 0 and new_remaining == 0 and (
+                raw.startswith("diff --git")
+                or (not seen_git_header and raw.startswith("--- "))
+            ):
+                _flush()
+                _reset_section()
             break
         if old_remaining > 0 or new_remaining > 0:
             if raw.startswith("+") and new_remaining > 0:
