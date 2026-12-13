@@ -2582,6 +2582,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                 blocker_severities=effective_blockers, trusted_authors=reviewer_accounts, require_publication_marker=(config.publication == "workflow" and config.merge_authority),
                 attest_actions_comment=lambda c, env: code_mower_delta_prompt.attest_prior_actions_comment(repo=repo, pr_number=pr_number, comment=c, prior_envelope=env, token=config.github_token, require_publication_marker=(config.publication == "workflow" and config.merge_authority)),
                 worktree_read_access=True,
+                output_format="prose",
             )
         )
         print(f"  delta review mode: {delta_plan.mode} ({delta_plan.reason_code}: {delta_plan.reason})", file=sys.stderr, flush=True)

@@ -110,7 +110,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
         env2_cx = de.parse_envelope_marker(r2_cx.comment_body)  # type: ignore[attr-defined]
         assert env2_cx is not None and r2_cx.verdict_artifact_path is not None  # type: ignore[attr-defined]
         self.assertEqual((r2_cx.verdict, r2_cx.audit_mode, r2_cx.delta_reason_code, env2_cx.head_sha, env2_cx.verdict, env2_cx.finding_ids), ("PASS", "delta", "ELIGIBLE_DELTA", self.head2, "PASS", ()))  # type: ignore[attr-defined]
-        self.assertTrue("## Delta-Scoped Fix-Round Review" in s2_cx[0] and env1_cx.finding_ids[0] in s2_cx[0] and "Detail: Missing input validation allows invalid state transitions." in s2_cx[0] and "### Current Head Context for Prior Blocking Findings" in s2_cx[0] and "L2:     if x is None:" in s2_cx[0] and "ROUND1_FULL_ONLY_SENTINEL" not in s2_cx[0])
+        self.assertTrue("## Delta-Scoped Fix-Round Review" in s2_cx[0] and env1_cx.finding_ids[0] in s2_cx[0] and "Detail: Missing input validation allows invalid state transitions." in s2_cx[0] and "### Current Head Context for Prior Blocking Findings" in s2_cx[0] and "L2:     if x is None:" in s2_cx[0] and "ROUND1_FULL_ONLY_SENTINEL" not in s2_cx[0] and "in review prose" in s2_cx[0] and "standard JSON verdict schema" not in s2_cx[0])
         art2_cx = json.loads(r2_cx.verdict_artifact_path.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
         self.assertEqual((art2_cx["audit_mode"], art2_cx["delta_reason_code"], art2_cx["delta_prior_head_sha"]), ("delta", "ELIGIBLE_DELTA", self.head1))
         self.assertTrue(s1_cx[0] == "" and "BEGIN DELTA FIX-ROUND REVIEW" in codex_audit_pr._codex_delta_review_prompt(base_ref=self.base_sha, trusted_context="", delta_prompt_section=s2_cx[0]))
@@ -127,7 +127,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
         rd1, _ = self._run("claude", hd1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [doc_finding]), changed_files=("docs/guide.md", "src/untouched.py"))
         rd2, sd2 = self._run("claude", hd2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": rd1.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), changed_files=("docs/guide.md",))  # type: ignore[attr-defined]
         self.assertEqual((rd2.verdict, rd2.audit_mode, rd2.delta_reason_code), ("PASS", "delta", "ELIGIBLE_DELTA"))  # type: ignore[attr-defined]
-        self.assertTrue("Detail: Clarify that delta mode requires read-only worktree access for code." in sd2[0] and "L2: Fixed claim." in sd2[0] and "ROUND1_FULL_ONLY_SENTINEL" not in sd2[0])
+        self.assertTrue("Detail: Clarify that delta mode requires read-only worktree access for code." in sd2[0] and "L2: Fixed claim." in sd2[0] and "ROUND1_FULL_ONLY_SENTINEL" not in sd2[0] and "standard JSON verdict schema" in sd2[0] and "do not add a `finding_id` key" in sd2[0])
         _git(self.repo, "checkout", self.head2)
 
     def test_workflow_publication_preserves_envelope_and_fails_closed_without_detail(self) -> None:
@@ -229,12 +229,12 @@ class DeltaLiveWiringTests(unittest.TestCase):
     def test_round5_toolless_doc_only_gate_prior_detail_and_claude_guardrail(self) -> None:
         digest = de.compute_policy_digest(blocker_severities=("P0", "P1", "P2"), policy_version="v1")
         _git(self.repo, "checkout", "-b", "round5-gate", self.base_sha)
-        h1 = _commit(self.repo, {"src/svc.py": "def run():\n    return 1\n", "config/settings.yaml": "timeout: 5\n", "config/app.json": '{"a": 1}\n', "pyproject.toml": "[tool.x]\nv = 1\n", "tests/test_svc.py": "def test_ok():\n    assert True\n", "docs/note.md": "v1\n"}, "r5 base")
+        h1 = _commit(self.repo, {"src/svc.py": "def run():\n    return 1\n", "config/settings.yaml": "timeout: 5\n", "config/app.json": '{"a": 1}\n', "pyproject.toml": "[tool.x]\nv = 1\n", "requirements.txt": "pkg==1.0\n", "tests/test_svc.py": "def test_ok():\n    assert True\n", "docs/note.md": "v1\n"}, "r5 base")
         env_cl = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
         env_cx = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h1, policy_digest=digest, lane="codex", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
 
-        # 1. Tool-less reviewer (worktree_read_access=False) fails closed with DELTA_WORKTREE_ACCESS_REQUIRED on code, config (.yaml/.json/.toml), and tests; Codex (worktree_read_access=True) stays eligible.
-        for path, updated in (("src/svc.py", "def run():\n    return 2\n"), ("config/settings.yaml", "timeout: 10\n"), ("config/app.json", '{"a": 2}\n'), ("pyproject.toml", "[tool.x]\nv = 2\n"), ("tests/test_svc.py", "def test_ok():\n    assert 1 == 1\n")):
+        # 1. Tool-less reviewer (worktree_read_access=False) fails closed with DELTA_WORKTREE_ACCESS_REQUIRED on code, config (.yaml/.json/.toml), requirements.txt (.txt), and tests; Codex (worktree_read_access=True) stays eligible.
+        for path, updated in (("src/svc.py", "def run():\n    return 2\n"), ("config/settings.yaml", "timeout: 10\n"), ("config/app.json", '{"a": 2}\n'), ("pyproject.toml", "[tool.x]\nv = 2\n"), ("requirements.txt", "pkg==2.0\n"), ("tests/test_svc.py", "def test_ok():\n    assert 1 == 1\n")):
             with self.subTest(non_doc_path=path):
                 _git(self.repo, "checkout", h1)
                 h2 = _commit(self.repo, {path: updated}, f"edit {path}")
@@ -260,6 +260,22 @@ class DeltaLiveWiringTests(unittest.TestCase):
         still_broken = {"severity": "P1", "title": "Fix svc", "file": "src/svc.py", "line": 2, "detail": "Still returns constant 1 despite doc-only commit."}
         r2_guard, _ = self._run("claude", h_doc, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_doc.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [still_broken]), dry_run=True, changed_files=("docs/note.md",))  # type: ignore[attr-defined]
         self.assertEqual((r2_guard.audit_mode, r2_guard.verdict), ("delta", "BLOCKED"))  # type: ignore[attr-defined]
+        # Claude guardrail also allows files from delta_changed_files even when diff_context.changed_files omits them (e.g. reverted-to-base or truncated full diff).
+        doc_regression = {"severity": "P1", "title": "Broken doc link", "file": "docs/note.md", "line": 1, "detail": "The fix-round edit to docs/note.md broke the reference."}
+        r2_delta_path, _ = self._run("claude", h_doc, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_doc.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [doc_regression]), dry_run=True, changed_files=())  # type: ignore[attr-defined]
+        self.assertEqual((r2_delta_path.audit_mode, r2_delta_path.verdict), ("delta", "BLOCKED"))  # type: ignore[attr-defined]
+
+        # 4. Merging an intermediate commit from base advances git merge-base even with unchanged base_sha -> fails closed (MERGE_BASE_CHANGED).
+        _git(self.repo, "checkout", "-b", "target-mb", self.base_sha)
+        base_mid = _commit(self.repo, {"src/base_mid.py": "MID = 1\n"}, "base mid")
+        base_tip = _commit(self.repo, {"src/base_tip.py": "TIP = 1\n"}, "base tip")
+        _git(self.repo, "checkout", "-b", "pr-mb", self.base_sha)
+        pr_r1 = _commit(self.repo, {"src/pr.py": "X = 1\n"}, "pr r1")
+        _git(self.repo, "merge", "--no-ff", "-m", "merge intermediate base commit", base_mid)
+        pr_r2 = _git(self.repo, "rev-parse", "HEAD")
+        env_mb = de.AuditEnvelope(base_sha=base_tip, head_sha=pr_r1, policy_digest=digest, lane="codex", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+        p_mb = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_mb, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/pr.py", "line": 1, "title": "Fix pr", "detail": "Update X."}], current_base_sha=base_tip, current_head_sha=pr_r2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="codex", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=True, output_format="prose")
+        self.assertEqual((p_mb.mode, p_mb.reason_code, p_mb.prompt_section), ("full", "MERGE_BASE_CHANGED", ""))
         _git(self.repo, "checkout", self.head2)
 
     def test_spoofed_author_cross_lane_and_all_fail_closed_fallbacks(self) -> None:
