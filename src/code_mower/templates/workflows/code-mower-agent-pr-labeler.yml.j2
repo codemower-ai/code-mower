@@ -92,13 +92,25 @@ jobs:
           ]
 
           add_labels = [] if matched_by_label else [match["builder_label"]]
-          add_labels.extend(lane["needs"] for lane in eligible_lanes if lane.get("needs"))
-          remove_labels = [
-              lane[key]
-              for lane in eligible_lanes
-              for key in ("done", "blocked")
-              if lane.get(key)
-          ]
+          remove_labels = []
+          action = str(event.get("action") or os.environ.get("PR_ACTION") or "").strip().lower()
+          is_sync = action == "synchronize"
+          for lane in eligible_lanes:
+              needs = str(lane.get("needs") or "").strip()
+              done = str(lane.get("done") or "").strip()
+              blocked = str(lane.get("blocked") or "").strip()
+              if is_sync:
+                  if needs:
+                      add_labels.append(needs)
+                  for lbl in (done, blocked):
+                      if lbl:
+                          remove_labels.append(lbl)
+              else:
+                  terminal_present = any(
+                      lbl and lbl.lower() in pr_labels_lower for lbl in (done, blocked)
+                  )
+                  if needs and not terminal_present and needs.lower() not in pr_labels_lower:
+                      add_labels.append(needs)
           unique_add = list(dict.fromkeys(add_labels))
           unique_remove = list(dict.fromkeys(remove_labels))
           Path(".code-mower-agent-add-labels.txt").write_text(

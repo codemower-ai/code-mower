@@ -839,12 +839,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         direct_workflow_dispatch=bool(args.dispatch_workflow),
     )
 
+    stale_terminal_cleared = (
+        result.decision is not None
+        and result.decision.add_label == config.needs_label
+        and bool({config.done_label, config.blocked_label}.intersection(labels))
+    )
     dispatch_requested = False
     should_workflow_dispatch = (
         bool(args.dispatch_workflow)
         and not args.dry_run
         and not result.dispatch_blocked
-        and (result.requeue_added or result.dispatch_recovery)
+        and (result.requeue_added or result.dispatch_recovery or stale_terminal_cleared)
     )
     if (
         should_workflow_dispatch

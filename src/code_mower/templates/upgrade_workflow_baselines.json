@@ -48,7 +48,7 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.0",
-        "base_sha256": "875eae4e5b246eecdd253b488c20fde9a3bb0b779e0e1c94e76d2a6cfb4f3475",
+        "base_sha256": "3c078e3c0b68707d91e81ea9161c93222bb111911103971d855f365166623025",
         "target_sha256": "6c135a1905d44b76eff4ac2680c5c67f3487258a489dabc9b816acc0e7bee2cc",
         "hunks": [
           [
@@ -73,46 +73,49 @@
           ],
           [
             80,
-            95,
+            89,
             [
               "          add_labels = [match[\"builder_label\"]]\n",
-              "          add_labels.extend(lane[\"needs\"] for lane in audit_lanes)\n"
+              "          add_labels.extend(lane[\"needs\"] for lane in audit_lanes)\n",
+              "          remove_labels = [\n",
+              "              lane[key]\n"
             ]
           ],
           [
-            97,
-            98,
+            90,
+            91,
             [
-              "              for lane in audit_lanes\n"
+              "              for key in (\"done\", \"blocked\")\n",
+              "              if lane.get(key)\n"
             ]
           ],
           [
-            101,
-            103,
+            92,
+            115,
             []
           ],
           [
-            104,
-            105,
+            116,
+            117,
             [
               "              \"\\n\".join(dict.fromkeys(add_labels)) + \"\\n\",\n"
             ]
           ],
           [
-            108,
-            109,
+            120,
+            121,
             [
               "              \"\\n\".join(dict.fromkeys(remove_labels)) + \"\\n\",\n"
             ]
           ],
           [
-            210,
-            223,
+            222,
+            235,
             []
           ],
           [
-            231,
-            231,
+            243,
+            243,
             [
               "          add_args=()\n",
               "          for label in \"${add_labels[@]}\"; do\n",

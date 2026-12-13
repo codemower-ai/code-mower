@@ -40,14 +40,14 @@ def _render_example_agent_labeler(out_dir: Path) -> str:
 
 
 def _run_agent_plan_step(
-    workflow_text: str, *, branch: str, pr_labels: list[str], tmp_dir: Path
+    workflow_text: str, *, branch: str, pr_labels: list[str], tmp_dir: Path, action: str = "synchronize"
 ) -> tuple[dict[str, str], list[str], list[str]]:
     parsed = yaml.safe_load(workflow_text)
     event_path, output_path = tmp_dir / "event.json", tmp_dir / "github_output.txt"
     output_path.write_text("", encoding="utf-8")
     event_path.write_text(
         json.dumps({
-            "action": "synchronize",
+            "action": action,
             "pull_request": {
                 "number": 117,
                 "head": {"ref": branch, "sha": CURRENT_SHA},
@@ -61,6 +61,7 @@ def _run_agent_plan_step(
         cwd=tmp_dir,
         env={
             **os.environ,
+            "PR_ACTION": action,
             "GITHUB_EVENT_PATH": str(event_path),
             "GITHUB_OUTPUT": str(output_path),
             "CODE_MOWER_AGENT_PR_RULES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
@@ -139,6 +140,27 @@ class SyncRace1264Tests(unittest.TestCase):
                     )
                     self.assertEqual((outputs["matched"], outputs.get("builder_lane"), add_labels, rem_labels),
                                      (matched, lane, want_add, want_rem))
+
+            # On reopened/opened (head unchanged), preserve existing terminal done/blocked labels and
+            # only add needs-* for lanes lacking done, blocked, and needs-*.
+            reopen_cases = (
+                ("reopen_preserves_done_adds_missing", "reopened", "agy/unified-executive",
+                 ["builder:antigravity", "claude-audit-done"], ["needs-codex-audit"], []),
+                ("reopen_preserves_all_terminal", "reopened", "agy/unified-executive",
+                 ["builder:antigravity", "claude-audit-done", "codex-audit-blocked"], [], []),
+                ("reopen_prefix_preserves_done", "reopened", "antigravity/feat",
+                 ["builder:antigravity", "claude-audit-done"], ["builder:antigravity", "needs-codex-audit"], []),
+                ("open_adds_all_missing_needs", "opened", "agy/unified-executive",
+                 ["builder:antigravity"], ["needs-codex-audit", "needs-claude-audit"], []),
+            )
+            for name, action, branch, labels, want_add, want_rem in reopen_cases:
+                with self.subTest(case=name):
+                    case_dir = root_tmp / name
+                    case_dir.mkdir()
+                    outputs, add_labels, rem_labels = _run_agent_plan_step(
+                        workflow_text, branch=branch, pr_labels=labels, tmp_dir=case_dir, action=action
+                    )
+                    self.assertEqual((outputs["matched"], add_labels, rem_labels), ("true", want_add, want_rem))
 
     def test_agent_pr_labeler_adds_needs_before_removing_terminal_and_preserves_existing_needs(self) -> None:
         rem = ["codex-audit-done", "codex-audit-blocked", "claude-audit-done", "claude-audit-blocked"]
@@ -232,6 +254,32 @@ class SyncRace1264Tests(unittest.TestCase):
             ]
         )
         self.assertTrue({"antigravity", "codex", "claude"}.issubset({r["builder_lane"] for r in live_rules}))
+
+        # Direct --dispatch-workflow still dispatches when agent-pr-labeler pre-added needs-*
+        # before removing stale done/blocked, but does not re-dispatch once only needs-* remains.
+        wf_argv = [
+            "--lane", "devin", "--repo", "owner/repo", "--pr", "117", "--head-sha", CURRENT_SHA,
+            "--dispatch-workflow", "devin-audit-bridge.yml", "--dispatch-ref", "main",
+            "--dispatch-input", "pr_number={pr}", "--json",
+        ]
+        for wf_case, wf_labels, want_dispatch in (
+            ("pre_added_needs_with_stale_done", ["builder:antigravity", "needs-devin-audit", "devin-audit-done"], True),
+            ("needs_only_no_duplicate_dispatch", ["builder:antigravity", "needs-devin-audit"], False),
+        ):
+            with self.subTest(direct_dispatch=wf_case):
+                wf_calls: list[str] = []
+                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), \
+                        mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
+                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=wf_labels), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=()), \
+                        mock.patch.object(clear_stale, "apply_label_decision"), \
+                        mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda _r, w, _c=wf_calls, **_: _c.append(w)):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = clear_stale.main(wf_argv)
+                self.assertEqual((rc, json.loads(out.getvalue())["dispatch_requested"], bool(wf_calls)),
+                                 (0, want_dispatch, want_dispatch))
 
     def test_v1110_agent_labeler_and_local_audit_request_upgrade_cleanly(self) -> None:
         pkg_root = ROOT / "src" / "code_mower"
