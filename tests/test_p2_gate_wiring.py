@@ -335,7 +335,7 @@ class P2GateWiringTests(unittest.TestCase):
             (td / ".github/workflows/code-mower-gate.yml").write_text(disabled_gate.replace("  statuses: write\n", "  packages: read\n  statuses: write\n", 1), encoding="utf-8")
             rep_reen_c, rc_reen_c = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
             reen_c_wf = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
-            self.assertTrue(rc_reen_c == 0 and reen_c_wf["permissions"].get("packages") == "read" and json.loads(reen_c_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["p2_round_limit"] == 6, msg=f"re-enable custom perms failed: {rep_reen_c}")
+            self.assertTrue(rc_reen_c == 0 and reen_c_wf["permissions"].get("packages") == "read" and reen_c_wf["permissions"].get("checks") == "read" and json.loads(reen_c_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["p2_round_limit"] == 6, msg=f"re-enable custom perms failed: {rep_reen_c}")
             # An unmodified v1.11.0 gate that had discovered private-standalone-shadow.yml upgrades cleanly and drops it from CI discovery.
             (td / ".github/workflows/private-standalone-shadow.yml").write_text("name: Private Shadow\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
             v1110_entry_shadow = next(e for e in init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
@@ -345,11 +345,14 @@ class P2GateWiringTests(unittest.TestCase):
             rep_sh, rc_sh = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
             sh_gate = (td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8")
             self.assertTrue(rc_sh == 0 and "private-standalone-shadow.yml" not in sh_gate and "Private Shadow" not in sh_gate and ".github/workflows/ci.yml" in sh_gate, msg=f"v1.11.0 shadow upgrade failed: {rep_sh}")
-            # Disabling P2 via blocker_severities on a current v1.11.1 gate in a repo with private-standalone-shadow.yml matches current-p2-enabled cleanly without manual review.
-            (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8").replace('  # blocker_severities: ["P0", "P1", "P2"]', '  blocker_severities: ["P0", "P1"]'), encoding="utf-8")
-            rep_cur_dis, rc_cur_dis = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
-            cur_dis_wf = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
-            self.assertTrue(rc_cur_dis == 0 and not rep_cur_dis.get("manual_review") and "checks" not in cur_dis_wf["permissions"] and json.loads(cur_dis_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["p2_round_limit"] is None, msg=f"current-p2-enabled disable failed: {rep_cur_dis}")
+            # Disabling P2 via blocker_severities or p2_round_limit: null on a current v1.11.1 gate in a repo with private-standalone-shadow.yml matches current-p2-enabled cleanly without manual review.
+            for cfg_from, cfg_to in (('  # blocker_severities: ["P0", "P1", "P2"]', '  blocker_severities: ["P0", "P1"]'), ("  # p2_round_limit: 6", "  p2_round_limit: null")):
+                (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
+                (td / ".github/workflows/code-mower-gate.yml").write_text(sh_gate, encoding="utf-8")
+                (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8").replace(cfg_from, cfg_to), encoding="utf-8")
+                rep_cur_dis, rc_cur_dis = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+                cur_dis_wf = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
+                self.assertTrue(rc_cur_dis == 0 and not rep_cur_dis.get("manual_review") and "checks" not in cur_dis_wf["permissions"] and json.loads(cur_dis_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["p2_round_limit"] is None, msg=f"current-p2-enabled disable ({cfg_to}) failed: {rep_cur_dis}")
 
 
 if __name__ == "__main__":

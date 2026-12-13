@@ -1821,24 +1821,24 @@ def _gate_workflow_entry(
         "decision_authorities": decision_authorities,
         "author_exclusion_json": author_exclusion_json,
     }
-    from .config import p2_cap_config_from_config as _raw_p2_cfg
-    if _raw_p2_cfg(config).p2_round_limit is not None:
-        raw_audit = dict(config.get("audit") or {})
-        raw_audit.pop("blocker_severities", None)
-        unfiltered_cfg = {**config, "audit": raw_audit}
-        if not p2_enabled and current_enabled_workflow_run_workflows is not None:
-            cur_pr_ci = tuple(dict.fromkeys(w for w in current_enabled_workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))
-            cur_req_ci = cur_pr_ci if current_enabled_required_ci_workflows is None else tuple(dict.fromkeys(w for w in current_enabled_required_ci_workflows if w and w != "Code Mower Local CLI Audits"))
-            entry["current_enabled_p2_cap_json"] = p2_cap_json_from_config(unfiltered_cfg, owner_decision_label=owner_decision_label, ci_workflows=cur_req_ci)
-            entry["current_enabled_workflow_run_workflows_yaml"] = ", ".join(json.dumps(n) for n in dict.fromkeys(("Code Mower Local CLI Audits", *cur_pr_ci)))
-        if v1110_workflow_run_workflows is not None:
-            v1110_pr_ci = tuple(dict.fromkeys(w for w in v1110_workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))
-            v1110_req_ci = v1110_pr_ci if v1110_required_ci_workflows is None else tuple(dict.fromkeys(w for w in v1110_required_ci_workflows if w and w != "Code Mower Local CLI Audits"))
-            v1110_p2_json = p2_cap_json_from_config(unfiltered_cfg, owner_decision_label=owner_decision_label, ci_workflows=v1110_req_ci)
-            v1110_wf_yaml = ", ".join(json.dumps(n) for n in dict.fromkeys(("Code Mower Local CLI Audits", *v1110_pr_ci)))
-            if v1110_p2_json != entry["p2_cap_json"] or v1110_wf_yaml != entry["workflow_run_workflows_yaml"]:
-                entry["v1110_p2_cap_json"] = v1110_p2_json
-                entry["v1110_workflow_run_workflows_yaml"] = v1110_wf_yaml
+    raw_audit = dict(config.get("audit") or {})
+    raw_audit.pop("blocker_severities", None)
+    if raw_audit.get("p2_round_limit") is None:
+        raw_audit.pop("p2_round_limit", None)
+    unfiltered_cfg = {**config, "audit": raw_audit}
+    if not p2_enabled and current_enabled_workflow_run_workflows is not None:
+        cur_pr_ci = tuple(dict.fromkeys(w for w in current_enabled_workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))
+        cur_req_ci = cur_pr_ci if current_enabled_required_ci_workflows is None else tuple(dict.fromkeys(w for w in current_enabled_required_ci_workflows if w and w != "Code Mower Local CLI Audits"))
+        entry["current_enabled_p2_cap_json"] = p2_cap_json_from_config(unfiltered_cfg, owner_decision_label=owner_decision_label, ci_workflows=cur_req_ci)
+        entry["current_enabled_workflow_run_workflows_yaml"] = ", ".join(json.dumps(n) for n in dict.fromkeys(("Code Mower Local CLI Audits", *cur_pr_ci)))
+    if v1110_workflow_run_workflows is not None:
+        v1110_pr_ci = tuple(dict.fromkeys(w for w in v1110_workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))
+        v1110_req_ci = v1110_pr_ci if v1110_required_ci_workflows is None else tuple(dict.fromkeys(w for w in v1110_required_ci_workflows if w and w != "Code Mower Local CLI Audits"))
+        v1110_p2_json = p2_cap_json_from_config(unfiltered_cfg, owner_decision_label=owner_decision_label, ci_workflows=v1110_req_ci)
+        v1110_wf_yaml = ", ".join(json.dumps(n) for n in dict.fromkeys(("Code Mower Local CLI Audits", *v1110_pr_ci)))
+        if v1110_p2_json != entry["p2_cap_json"] or v1110_wf_yaml != entry["workflow_run_workflows_yaml"]:
+            entry["v1110_p2_cap_json"] = v1110_p2_json
+            entry["v1110_workflow_run_workflows_yaml"] = v1110_wf_yaml
     return entry
 
 
@@ -3631,13 +3631,11 @@ def render_init_plan(
                 "discovered_pr_ci_workflows": list(reusable_ci_wfs),
             }
         else:
-            from .config import p2_cap_config_from_config as _raw_p2_cfg
             p2_enabled = _p2_cap_enabled_for_config(config)
-            raw_p2_enabled = _raw_p2_cfg(config).p2_round_limit is not None
-            cur_ci_wfs = _discover_pr_ci_workflows(repo_root) if (p2_enabled or raw_p2_enabled) else ()
-            cur_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True) if (p2_enabled or raw_p2_enabled) else ()
-            v1110_ci_wfs = _discover_pr_ci_workflows(repo_root, legacy_v1110=True) if raw_p2_enabled else ()
-            v1110_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True, legacy_v1110=True) if raw_p2_enabled else ()
+            cur_ci_wfs = _discover_pr_ci_workflows(repo_root)
+            cur_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True)
+            v1110_ci_wfs = _discover_pr_ci_workflows(repo_root, legacy_v1110=True)
+            v1110_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True, legacy_v1110=True)
             gate_entry = _gate_workflow_entry(
                 config,
                 selected_lanes,
@@ -3651,8 +3649,8 @@ def render_init_plan(
                 decision_authorities=decision_authorities,
                 workflow_run_workflows=cur_ci_wfs if p2_enabled else (),
                 required_ci_workflows=cur_req_ci_wfs if p2_enabled else (),
-                current_enabled_workflow_run_workflows=cur_ci_wfs if (raw_p2_enabled and not p2_enabled) else None,
-                current_enabled_required_ci_workflows=cur_req_ci_wfs if (raw_p2_enabled and not p2_enabled) else None,
+                current_enabled_workflow_run_workflows=cur_ci_wfs if not p2_enabled else None,
+                current_enabled_required_ci_workflows=cur_req_ci_wfs if not p2_enabled else None,
                 v1110_workflow_run_workflows=v1110_ci_wfs,
                 v1110_required_ci_workflows=v1110_req_ci_wfs,
             )

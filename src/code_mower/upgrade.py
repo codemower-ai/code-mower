@@ -3316,6 +3316,7 @@ def _preserve_workflow_permissions(
     *,
     allowed_scopes: set[str] | None = None,
     allow_removed: bool = False,
+    baseline_top_perms: Any = None,
 ) -> tuple[str, bool]:
     ex_lines = existing.splitlines()
     gen_lines, nl = generated.splitlines(), ("\n" if generated.endswith("\n") else "")
@@ -3379,16 +3380,26 @@ def _preserve_workflow_permissions(
                 ):
                     pass
                 else:
+                    merged_val: Any = ex_val
+                    repl_blk = _reindent(ex_blk, gen_ind - ex_ind)
+                    if isinstance(ex_val, Mapping) and isinstance(gen_val, Mapping) and isinstance(baseline_top_perms, Mapping):
+                        merged_map = dict(ex_val)
+                        for perm_k, perm_v in gen_val.items():
+                            if perm_k not in baseline_top_perms and perm_k not in merged_map:
+                                merged_map[perm_k] = perm_v
+                        if merged_map != dict(ex_val):
+                            merged_val = merged_map
+                            repl_blk = [" " * gen_ind + "permissions:"] + [" " * (gen_ind + 2) + f"{pk}: {pv}" for pk, pv in sorted(merged_map.items())]
                     if overrides is not None:
                         overrides.append({
                             "path": rel_path,
                             "kind": "workflow_permissions",
                             "scope": "top-level",
                             "field": "permissions",
-                            "preserved": _format_perm_value(ex_val),
+                            "preserved": _format_perm_value(merged_val),
                             "displaced": _format_perm_value(gen_val),
                         })
-                    edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
+                    edits.append((gen_s, gen_e, repl_blk))
         else:
             if gen_jline < 0:
                 raise UpgradeError(f"cannot place custom top-level permissions in {rel_path} (no jobs block); review manually", config_valid=True)
@@ -4212,7 +4223,7 @@ def _match_prior_workflow_baseline(
     default_crons: Mapping[str, str],
     migrated_pin_vals: Mapping[str, str],
     pin: str | None,
-) -> tuple[str, list[dict[str, str]]] | None:
+) -> tuple[str, list[dict[str, str]], Any] | None:
     tmpl_path = _resolve_workflow_template_path(source_root, pkg_root, entry)
     if tmpl_path is None:
         return None
@@ -4241,11 +4252,13 @@ def _match_prior_workflow_baseline(
                         {**entry, "p2_cap_enabled": True, "p2_cap_json": p2_json, "workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"', "v1110_p2_cap_json": p2_json, "v1110_workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"'},
                         prior_version,
                     ))
-    elif entry.get("source") == "code-mower-gate-workflow-template" and entry.get("p2_cap_enabled") is False and isinstance(entry.get("current_enabled_p2_cap_json"), str):
-        candidates = [
-            ("current-p2-enabled", current_raw_text, {**entry, "p2_cap_enabled": True, "p2_cap_json": entry["current_enabled_p2_cap_json"], "workflow_run_workflows_yaml": str(entry.get("current_enabled_workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"')}, None),
-            *((prior_version, prior_raw, entry, prior_version) for prior_version, prior_raw in priors),
-        ]
+    elif entry.get("source") == "code-mower-gate-workflow-template" and entry.get("p2_cap_enabled") is False:
+        if isinstance(entry.get("current_enabled_p2_cap_json"), str):
+            candidates.append(("current-p2-enabled", current_raw_text, {**entry, "p2_cap_enabled": True, "p2_cap_json": entry["current_enabled_p2_cap_json"], "workflow_run_workflows_yaml": str(entry.get("current_enabled_workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"')}, None))
+        for prior_version, prior_raw in priors:
+            candidates.append((prior_version, prior_raw, entry, prior_version))
+            if prior_version == "v1.11.0" and isinstance(entry.get("v1110_p2_cap_json"), str):
+                candidates.append(("v1.11.0-p2-disabled", prior_raw, {k: v for k, v in entry.items() if k not in {"v1110_p2_cap_json", "v1110_workflow_run_workflows_yaml"}}, prior_version))
     else:
         candidates = [(prior_version, prior_raw, entry, prior_version) for prior_version, prior_raw in priors]
     for cand_label, prior_raw, cand_entry, prior_version in candidates:
@@ -4291,7 +4304,10 @@ def _match_prior_workflow_baseline(
             )
         except UpgradeError:
             continue
-        return cand_label, prior_overrides
+        pb_lines = prior_base.splitlines()
+        pb_top = _parse_workflow_permissions(pb_lines)[0]
+        pb_top_perms = _parse_permissions_value(pb_lines[pb_top[1]:pb_top[2]], rel_path, "top-level") if pb_top is not None else None
+        return cand_label, prior_overrides, pb_top_perms
     return None
 
 
@@ -4751,6 +4767,7 @@ def run_upgrade(
             prior_perm_scopes: set[str] = set()
             prior_token_bindings: set[tuple[str, str]] = set()
             prior_app_scopes: set[str] = set()
+            prior_base_top_perms: Any = None
             if head_exc is not None:
                 prior_match = _match_prior_workflow_baseline(
                     existing,
@@ -4769,7 +4786,7 @@ def run_upgrade(
                 )
                 if prior_match is None:
                     raise head_exc
-                _, prior_ov = prior_match
+                _, prior_ov, prior_base_top_perms = prior_match
                 prior_perm_scopes, prior_token_bindings, prior_app_scopes = _override_scope_keys(prior_ov)
                 use_prior_recompute = True
             elif head_overrides:
@@ -4789,11 +4806,12 @@ def run_upgrade(
                     pin=pin,
                 )
                 if prior_match is not None:
-                    _, prior_ov = prior_match
+                    _, prior_ov, matched_base_top_perms = prior_match
                     prior_keys = _override_scope_keys(prior_ov)
                     head_keys = _override_scope_keys(head_overrides)
-                    if prior_keys != head_keys:
+                    if prior_keys != head_keys or (matched_base_top_perms is not None and "top-level" in prior_keys[0]):
                         prior_perm_scopes, prior_token_bindings, prior_app_scopes = prior_keys
+                        prior_base_top_perms = matched_base_top_perms
                         use_prior_recompute = True
 
             if use_prior_recompute:
@@ -4808,6 +4826,7 @@ def run_upgrade(
                         rel_path,
                         overrides=final_overrides,
                         allowed_scopes=prior_perm_scopes,
+                        baseline_top_perms=prior_base_top_perms,
                     )
                 if prior_token_bindings or prior_app_scopes:
                     rendered, app_ok = _preserve_github_app_token_step(
