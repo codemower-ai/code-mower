@@ -1123,7 +1123,7 @@ class PreflightTests(unittest.TestCase):
                 _git(alt_clone, "commit", "-m", "commit via alternate objects")
                 alt_diff = preflight.collect_local_diff(alt_clone, "main")
             self.assertIn("print('alt')", alt_diff.diff_text)
-            # Blobless partial clones hydrate missing diff blobs and committed .gitattributes before isolated diffing.
+            # Blobless partial clones batch-prefetch missing diff blobs and committed .gitattributes before isolated diffing.
             pc_up = Path(tmp) / "pc-up.git"
             _git(Path(tmp), "init", "--bare", "-b", "main", str(pc_up))
             _git(pc_up, "config", "uploadpack.allowFilter", "true")
@@ -1131,18 +1131,23 @@ class PreflightTests(unittest.TestCase):
             _git(Path(tmp), "clone", f"file://{pc_up}", str(pc_work))
             _git(pc_work, "config", "user.name", "Test User")
             _git(pc_work, "config", "user.email", "test@example.invalid")
+            (pc_work / "sub").mkdir()
+            (pc_work / "sub" / ".gitattributes").write_text("*.dat -diff\n", encoding="utf-8")
+            (pc_work / "sub" / "x.dat").write_text("d1\n", encoding="utf-8")
             (pc_work / "app.py").write_text("v = 1\n", encoding="utf-8")
-            _git(pc_work, "add", "app.py")
+            _git(pc_work, "add", ".")
             _git(pc_work, "commit", "-m", "pc base")
+            (pc_work / "sub" / "x.dat").write_text("d2\n", encoding="utf-8")
             (pc_work / "app.py").write_text("v = 2\n", encoding="utf-8")
-            _git(pc_work, "add", "app.py")
+            _git(pc_work, "add", ".")
             _git(pc_work, "commit", "-m", "pc head")
             _git(pc_work, "push", "origin", "main")
             pc_clone = Path(tmp) / "pc-clone"
-            _git(Path(tmp), "clone", "--filter=blob:none", f"file://{pc_up}", str(pc_clone))
+            _git(Path(tmp), "clone", "--filter=blob:none", "--no-checkout", f"file://{pc_up}", str(pc_clone))
             pc_diff = preflight.collect_local_diff(pc_clone, "HEAD~1")
             self.assertIn("-v = 1", pc_diff.diff_text)
             self.assertIn("+v = 2", pc_diff.diff_text)
+            self.assertTrue(preflight.antigravity_cli_audit_pr.diff_omits_text_content(pc_diff.diff_text))
 
 
 if __name__ == "__main__":
