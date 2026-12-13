@@ -516,6 +516,17 @@ class SyncRace1264Tests(unittest.TestCase):
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
                 ]),
+                ("pre_remove_preserves_done_when_unclosed_fence_and_findings_counts", CURRENT_SHA, json.dumps([[
+                    {"id": 114, "user": {"login": "codex-audit-bot"}, "body": (
+                        f"## Codex audit\nHead SHA: {CURRENT_SHA}\nFindings: P0=0, P1=0, P2=0, P3=0\n"
+                        "Codex Audit: PASS\n\n```python\n# truncated example without closing fence\n"
+                        "<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n"
+                        "[comment truncated]\n\n"
+                        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->"
+                    )},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
             ):
                 with self.subTest(pre_case=pre_case):
                     pdir = root_tmp / pre_case

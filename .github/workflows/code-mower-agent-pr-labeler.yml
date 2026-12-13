@@ -543,6 +543,18 @@ jobs:
                   out.append(ln)
               return "\n".join(out)
 
+          def trailing_html_comments(text):
+              out = []
+              for ln in reversed(text.splitlines()):
+                  s = ln.strip()
+                  if not s:
+                      continue
+                  if s.startswith("<!--") and s.endswith("-->"):
+                      out.append(ln)
+                      continue
+                  break
+              return "\n".join(reversed(out))
+
           def extract_header(text):
               out = []
               seen_heading = False
@@ -550,7 +562,7 @@ jobs:
                   s = ln.strip()
                   if s.startswith("```") or s.startswith("~~~") or s.startswith(">"):
                       break
-                  if re.match(r"^(?:#+\s*)?(?:summary|findings|details|notes)\b", s):
+                  if re.match(r"^(?:#+\s*)?(?:summary|findings|details|notes)\s*:?\s*$", s):
                       break
                   if s.startswith("#"):
                       if seen_heading:
@@ -565,7 +577,7 @@ jobs:
               if review_commit_id and not sha_matches(review_commit_id):
                   return False
               header_low = extract_header(body_low)
-              unquoted_low = strip_quoted(body_low)
+              trailer_scope = strip_quoted(body_low) + "\n" + trailing_html_comments(body_low)
               declared_shas = [m.group(1).lower() for m in declared_sha_re.finditer(header_low)]
               if pub_marker in body:
                   if body.count(pub_marker) != 1:
@@ -613,7 +625,7 @@ jobs:
                           m.group(1).strip()
                           for m in re.finditer(
                               rf"<!--\s*{re.escape(prefix)}_audit_state:\s*([^\s>]+)\s*-->",
-                              unquoted_low,
+                              trailer_scope,
                           )
                       )
               if trailers:
