@@ -334,6 +334,7 @@ def build_prompt(
     historical_calibration: bool = False,
     display_name: str = DEFAULT_GEMINI_DISPLAY_NAME,
     context_pack_text: str = "",
+    schema_name: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     review_prompt = code_mower_prompts.load_review_prompt(
         prompt_lenses,
@@ -369,6 +370,7 @@ classify the limitation as audit_input_insufficient instead of guessing.
 {context_pack_text.strip()}
 
 """
+    schema_line = f'  "schema": "{schema_name}",\n' if schema_name else ""
     prompt = f"""You are the {display_name} informational reviewer inside Code Mower.
 
 This is calibration evidence only. Do not claim merge authority and do not ask
@@ -384,7 +386,7 @@ the operator to run tests. Review the PR for bugs CI is unlikely to catch.
 Return exactly one JSON object with this shape and no markdown:
 
 {{
-  "verdict": "pass" | "blocked",
+{schema_line}  "verdict": "pass" | "blocked",
   "summary": "short summary",
   "findings": [
     {{
@@ -508,15 +510,32 @@ def _validate_verdict(
     verdict = str(payload.get("verdict") or "").strip().lower()
     if verdict not in {"pass", "blocked"}:
         verdict = "unknown"
-    findings = payload.get("findings", [])
-    if not isinstance(findings, list):
-        findings = []
+    raw_findings = payload.get("findings")
+    if "findings" not in payload or not isinstance(raw_findings, list) or any(
+        not isinstance(item, Mapping) for item in raw_findings
+    ):
+        return {
+            "verdict": "unknown",
+            "summary": f"{display_name} response contained missing or invalid findings list.",
+            "findings": [],
+            "blocker_count": 0,
+            "parse_failed": True,
+            "result_category": "parse_failed",
+        }
     blocker_count = 0
     normalized_findings: list[dict[str, Any]] = []
-    for finding in findings:
-        if not isinstance(finding, Mapping):
-            continue
-        severity = str(finding.get("severity") or "").strip().upper()
+    for finding in raw_findings:
+        raw_sev = finding.get("severity")
+        if not isinstance(raw_sev, str) or raw_sev.strip().upper() not in {"P0", "P1", "P2", "P3"}:
+            return {
+                "verdict": "unknown",
+                "summary": f"{display_name} response contained invalid finding severity.",
+                "findings": [],
+                "blocker_count": 0,
+                "parse_failed": True,
+                "result_category": "parse_failed",
+            }
+        severity = raw_sev.strip().upper()
         if severity in {"P0", "P1", "P2"}:
             blocker_count += 1
         try:
@@ -586,6 +605,11 @@ def run_gemini_cli_audit(
     context_pack_text: str = "",
     extra_args: tuple[str, ...] = (),
     required_help_sentinels: tuple[str, ...] | None = None,
+    model: str | None = None,
+    verdict_validator: Any = None,
+    schema_name: str | None = None,
+    require_json_envelope: bool = False,
+    session_settings: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     pr_meta = fetch_pull_request(repo, pr_number, token=github_token)
     pr_head_sha = str(pr_meta.get("head", {}).get("sha") or "")
@@ -635,6 +659,7 @@ def run_gemini_cli_audit(
         historical_calibration=historical_calibration,
         display_name=display_name,
         context_pack_text=context_pack_text,
+        schema_name=schema_name,
     )
     diagnostics["diff_source"] = diff_source
     diagnostics["base_ref"] = base_ref if repo_path is not None else None
@@ -642,7 +667,9 @@ def run_gemini_cli_audit(
     diagnostics["preserve_ambient_home"] = preserve_ambient_home
 
     started = time.monotonic()
-    gemini_model = os.environ.get(model_env, "").strip()
+    gemini_model = (
+        model.strip() if model is not None else os.environ.get(model_env, "").strip()
+    )
     with tempfile.TemporaryDirectory(prefix="code-mower-gemini-") as temp_dir_name:
         temp_dir = Path(temp_dir_name)
         home_dir = temp_dir / "home"
@@ -696,13 +723,22 @@ def run_gemini_cli_audit(
                 "the complete Code Mower audit prompt. Return only the requested "
                 "JSON verdict."
             )
+            run_extra_args = list(extra_args)
+            if session_settings is not None:
+                settings_file = (temp_dir / f"{output_stem}.settings.json").resolve()
+                settings_file.write_text(
+                    json.dumps(session_settings, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                os.chmod(settings_file, 0o600)
+                run_extra_args.extend(["--settings", str(settings_file)])
             gemini_args = build_prompt_file_argv(
                 command,
                 workspace_dir=workspace_dir,
                 prompt_instruction=prompt_instruction,
                 timeout_seconds=timeout_seconds,
                 model=gemini_model,
-                extra_args=extra_args,
+                extra_args=tuple(run_extra_args),
             )
             verify_prompt_file_contract(
                 command,
@@ -738,18 +774,40 @@ def run_gemini_cli_audit(
             raw_payload = None
     response_text = completed.stdout
     parsed_response: Mapping[str, Any] | None = None
-    if raw_payload is not None:
-        raw_response = raw_payload.get("response")
-        if isinstance(raw_response, str):
-            response_text = raw_response
-            parsed_response = parse_response_json(response_text)
-        elif isinstance(raw_response, Mapping):
-            response_text = json.dumps(raw_response, sort_keys=True)
-            parsed_response = raw_response
-        elif "verdict" in raw_payload or "findings" in raw_payload:
-            parsed_response = raw_payload
-    if parsed_response is None:
+    envelope_failed = require_json_envelope and (completed.returncode != 0 or raw_payload is None)
+    if raw_payload is not None and not envelope_failed:
+        status_required = require_json_envelope or "status" in raw_payload or "structured_output" in raw_payload
+        status_invalid = status_required and (
+            not isinstance(raw_payload.get("status"), str)
+            or raw_payload["status"].strip().upper() != "SUCCESS"
+        )
+        if status_invalid or bool(raw_payload.get("is_error")):
+            envelope_failed = True
+        else:
+            if require_json_envelope or "structured_output" in raw_payload:
+                raw_structured = raw_payload.get("structured_output")
+                if isinstance(raw_structured, Mapping):
+                    response_text = json.dumps(raw_structured, sort_keys=True)
+                    parsed_response = raw_structured
+                else:
+                    envelope_failed = True
+            else:
+                raw_response = raw_payload.get("response")
+                if isinstance(raw_response, str):
+                    response_text = raw_response
+                    parsed_response = parse_response_json(response_text)
+                elif isinstance(raw_response, Mapping):
+                    response_text = json.dumps(raw_response, sort_keys=True)
+                    parsed_response = raw_response
+                elif "verdict" in raw_payload or "findings" in raw_payload:
+                    parsed_response = raw_payload
+    if parsed_response is None and not envelope_failed:
         parsed_response = parse_response_json(response_text)
+    if verdict_validator is not None and isinstance(parsed_response, Mapping):
+        try:
+            verdict_validator(parsed_response)
+        except ValueError:
+            parsed_response = None
     verdict = _validate_verdict(parsed_response, display_name=display_name)
     if repo_path is None:
         head_after_meta = fetch_pull_request(repo, pr_number, token=github_token)
@@ -790,6 +848,9 @@ def run_gemini_cli_audit(
         stats = raw_payload.get("stats")
         if isinstance(stats, Mapping):
             payload["stats"] = stats
+        usage = raw_payload.get("usage")
+        if isinstance(usage, Mapping):
+            payload["usage"] = dict(usage)
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
         paths = {

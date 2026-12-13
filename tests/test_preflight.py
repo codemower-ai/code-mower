@@ -862,6 +862,63 @@ class PreflightTests(unittest.TestCase):
             rep_base, rep_fail_on = run(), run(fail_on="p1"); self.assertEqual((rep_base["fail_on"], rep_base["verdict"], rep_fail_on["fail_on"], rep_fail_on["verdict"]), ("P2", "blocked", "P1", "pass"))  # noqa: E702
             for base_prof in ("team", "regulated"): _commit("code-mower.yml", f"audit:\n  policy_profile: {base_prof}\n", f"base {base_prof}", branch="main"); r_s, r_f = run(policy_profile="solo"), run(policy_profile="solo", fail_on="p1"); self.assertEqual((r_s["fail_on"], r_s["verdict"], r_s["policy_profile"], r_s["policy_compliance"]["profile"], r_f["fail_on"], r_f["verdict"], r_f["policy_compliance"]["profile"]), ("P2", "blocked", base_prof, base_prof, "P1", "pass", base_prof))  # noqa: E701,E702
 
+    def test_antigravity_lane_author_exclusion_and_default_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            for builder in ("antigravity", "google", "gemini"):
+                rc, out, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", builder, "--lane", "antigravity", "--json"],
+                    runner=lambda _req: {"verdict": "pass", "findings": []},
+                )
+                self.assertEqual((rc, json.loads(out)["error_code"]), (2, "AUTHOR_EXCLUSION_VIOLATION"))
+
+            fake_agy = Path(tmp) / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema'\n", encoding="utf-8")
+            os.chmod(fake_agy, 0o755)
+            captured: dict[str, object] = {}
+            real_bounded = preflight._run_bounded_subprocess
+
+            def _mock_agy(body: dict[str, object]):
+                def _side_effect(cmd, **kwargs):
+                    if cmd and cmd[0] == "git":
+                        return real_bounded(cmd, **kwargs)
+                    captured.update(cmd=list(cmd), cwd=kwargs["cwd"], env=dict(kwargs.get("env") or {}), stdin_bytes=kwargs.get("stdin_bytes"))
+                    return preflight._BoundedSubprocessResult(0, json.dumps(body).encode("utf-8"), b"", False, False, False)
+                return _side_effect
+
+            # Ambient-home opt-in required before invoking agy.
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": ""}, clear=False):
+                rc_no_opt, out_no_opt, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
+            self.assertEqual((rc_no_opt, json.loads(out_no_opt)["error_code"]), (2, "RUNNER_UNAVAILABLE"))
+
+            ok_env = {"ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-xhigh", "GITHUB_TOKEN": "ghp_secret", "GEMINI_API_KEY": "gm_secret", "AWS_SECRET_ACCESS_KEY": "aws_secret"}
+            ok_body = {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "Clean.", "findings": []}}
+            with mock.patch.dict(os.environ, ok_env, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_mock_agy(ok_body)):
+                rc, out, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual([(ln["lane"], ln["vendor_family"], ln["verdict"]) for ln in json.loads(out)["lanes"]], [("antigravity", "google", "pass")])
+            cmd = captured["cmd"]
+            assert isinstance(cmd, list)
+            self.assertIn("--sandbox", cmd)
+            self.assertNotIn("--dangerously-skip-permissions", cmd)
+            self.assertTrue(Path(cmd[cmd.index("--settings") + 1]).is_absolute())
+            self.assertEqual((cmd[cmd.index("--output-format") + 1], cmd[cmd.index("--json-schema") + 1], cmd[cmd.index("--model") + 1]), ("json", str(preflight.VERDICT_SCHEMA_PATH.resolve()), "gemini-4-neon-xhigh"))
+            self.assertIsNone(captured["stdin_bytes"])
+            child_env = captured["env"]
+            assert isinstance(child_env, dict)
+            self.assertTrue(all(k not in child_env for k in ("GITHUB_TOKEN", "GEMINI_API_KEY", "AWS_SECRET_ACCESS_KEY")))
+
+            # Non-Google model configured on Antigravity lane fails closed.
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_MODEL": "claude-opus-5-5-high"}, clear=False):
+                rc_bad, out_bad, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
+            self.assertEqual((rc_bad, json.loads(out_bad)["error_code"]), (2, "INVALID_MODEL"))
+
+            # Non-SUCCESS JSON envelope fails closed.
+            err_body = {"status": "ERROR", "structured_output": {"verdict": "pass", "findings": []}}
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-high"}, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_mock_agy(err_body)):
+                rc_env, out_env, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
+            self.assertEqual((rc_env, json.loads(out_env)["error_code"]), (2, "RUNNER_FAILED"))
+
 
 if __name__ == "__main__":
     unittest.main()

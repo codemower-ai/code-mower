@@ -313,6 +313,37 @@ class ReplayTests(unittest.TestCase):
                 rc_top = cli.main(["replay", "--repo", str(repo), "--last", "1", "--dry-run", "--json"])
             self.assertEqual((rc_top, json.loads(out_top.getvalue())["commits_total"]), (0, 1))
 
+    def test_replay_supports_antigravity_lane_with_google_model_pinning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _ = _init_repo(tmp_path)
+            rc_dry, out_dry, _ = _run_cli(["--repo", str(repo), "--last", "1", "--lanes", "claude,codex,antigravity", "--dry-run", "--json"])
+            self.assertEqual((rc_dry, json.loads(out_dry)["lanes"]), (0, ["claude", "codex", "antigravity"]))
+
+            fake_agy = tmp_path / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema'\n", encoding="utf-8")
+            os.chmod(fake_agy, 0o755)
+            captured: dict[str, object] = {}
+            real_bounded = preflight._run_bounded_subprocess
+
+            def fake_bounded(cmd, **kwargs):
+                if cmd and cmd[0] == "git":
+                    return real_bounded(cmd, **kwargs)
+                captured.update(cmd=list(cmd), cwd=kwargs["cwd"])
+                payload = {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "Found issue.", "findings": [{"severity": "P1", "title": "Replay finding", "file": "util.py", "line": 2, "detail": "bug"}]}}
+                return preflight._BoundedSubprocessResult(0, json.dumps(payload).encode("utf-8"), b"", False, False, False)
+
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-high"}, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=fake_bounded):
+                rep = replay.run_replay(repo, last=1, lanes=("antigravity",))
+            self.assertEqual((rep.lanes, rep.commits_ok, rep.findings_total, rep.commits[0]["lanes"][0]["vendor_family"]), (("antigravity",), 1, 1, "google"))
+            cmd = captured["cmd"]
+            assert isinstance(cmd, list)
+            self.assertIn("--sandbox", cmd)
+            self.assertNotIn("--dangerously-skip-permissions", cmd)
+            self.assertTrue(Path(cmd[cmd.index("--settings") + 1]).is_absolute())
+            self.assertEqual((cmd[cmd.index("--output-format") + 1], cmd[cmd.index("--model") + 1]), ("json", "gemini-4-neon-high"))
+            self.assertNotEqual(Path(str(captured["cwd"])).resolve(), repo.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

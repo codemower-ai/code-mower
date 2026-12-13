@@ -28,8 +28,10 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import agent_setup
+from . import antigravity_cli_audit_pr
 from . import audit_publication
 from . import config as code_mower_config
+from . import gemini_cli_audit_pr
 from . import policy_profiles
 from . import pr_budget
 from . import prompts as review_prompts
@@ -50,8 +52,9 @@ MAX_PROMPT_DIFF_BYTES = 200 * 1024
 MAX_RUNNER_OUTPUT_BYTES = 2 * 1024 * 1024
 
 EXIT_PASS, EXIT_BLOCKED, EXIT_ERROR = 0, 1, 2
-SUPPORTED_LANES = ("codex", "claude")
-LANE_VENDOR_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic"}
+DEFAULT_AUTO_LANES = ("codex", "claude")
+SUPPORTED_LANES = ("codex", "claude", "antigravity")
+LANE_VENDOR_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "antigravity": "google"}
 FAIL_ON_RANKS: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_~.-]{0,199}$")
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -101,6 +104,7 @@ LANE_ALIASES: dict[str, str] = {
     "auto": "auto",
     "codex": "codex", "codex-audit": "codex", "codex-cli": "codex",
     "claude": "claude", "claude-audit": "claude", "claude-code": "claude", "claude-cli": "claude", "claude-review": "claude",
+    "antigravity": "antigravity", "antigravity-cli": "antigravity", "antigravity-audit": "antigravity", "agy": "antigravity",
 }
 
 
@@ -434,13 +438,13 @@ def resolve_builder_identities(
 def select_preflight_lanes(lane: str, builder_families: Sequence[str]) -> tuple[str, ...]:
     """Select eligible cross-vendor reviewer lane(s), refusing same-vendor self-review."""
     if not isinstance(lane, str) or not lane.strip():
-        raise PreflightError("INVALID_LANE", "lane must be codex, claude, or auto")
+        raise PreflightError("INVALID_LANE", "lane must be codex, claude, antigravity, or auto")
     normalized = LANE_ALIASES.get(_canonical_token(lane))
     if normalized is None:
-        raise PreflightError("INVALID_LANE", "unsupported preflight lane; choose codex, claude, or auto")
+        raise PreflightError("INVALID_LANE", "unsupported preflight lane; choose codex, claude, antigravity, or auto")
     excluded = frozenset(builder_families)
     if normalized == "auto":
-        selected = tuple(name for name in SUPPORTED_LANES if LANE_VENDOR_FAMILY[name] not in excluded)
+        selected = tuple(name for name in DEFAULT_AUTO_LANES if LANE_VENDOR_FAMILY[name] not in excluded)
         if not selected:
             raise PreflightError("AUTHOR_EXCLUSION_VIOLATION", "no eligible cross-vendor preflight lane remains after author-exclusion")
         return selected
@@ -561,6 +565,109 @@ def _resolve_cli(env_var: str, binary_name: str) -> str:
     if not found:
         raise PreflightError("RUNNER_UNAVAILABLE", f"{binary_name} CLI not found in PATH or {env_var}")
     return str(Path(found).resolve())
+
+
+def _resolve_antigravity_cli() -> str:
+    for env_var in ("ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_PATH"):
+        configured = os.environ.get(env_var, "").strip()
+        if configured:
+            candidate = Path(configured).expanduser()
+            if candidate.is_file():
+                return str(candidate.resolve())
+            found = shutil.which(configured)
+            if found:
+                return str(Path(found).resolve())
+            raise PreflightError("RUNNER_UNAVAILABLE", f"antigravity CLI configured via {env_var} was not found")
+    for binary in ("agy", "antigravity"):
+        found = shutil.which(binary)
+        if found:
+            return str(Path(found).resolve())
+    raise PreflightError("RUNNER_UNAVAILABLE", "agy CLI not found in PATH or ANTIGRAVITY_CLI_COMMAND/ANTIGRAVITY_CLI_PATH")
+
+
+def run_antigravity_lane_subprocess(
+    request: PreflightLaneRequest,
+    *,
+    cwd: Path,
+    tmp_path: Path,
+    prompt_in_cwd: bool = False,
+    context_label: str = "preflight",
+) -> Mapping[str, Any]:
+    """Run Antigravity CLI (`agy`) read-only with Google-family model pinning and JSON schema enforcement."""
+    cli = _resolve_antigravity_cli()
+    if not antigravity_cli_audit_pr._env_flag_enabled(antigravity_cli_audit_pr.ANTIGRAVITY_AMBIENT_HOME_ENV):
+        raise PreflightError(
+            "RUNNER_UNAVAILABLE",
+            "antigravity CLI local OAuth requires explicit ambient-home opt-in; "
+            f"set {antigravity_cli_audit_pr.ANTIGRAVITY_AMBIENT_HOME_ENV}=1 in trusted local environments",
+        )
+    try:
+        model = antigravity_cli_audit_pr.resolve_antigravity_model(env=os.environ)
+    except ValueError as exc:
+        raise PreflightError("INVALID_MODEL", str(exc)) from exc
+    env = gemini_cli_audit_pr.build_gemini_child_env(
+        tmp_path / "home",
+        gemini_api_key=None,
+        exclude_env=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL"),
+        preserve_ambient_home=True,
+    )
+    _wire_scratch_tmpdir(env, tmp_path)
+    try:
+        antigravity_cli_audit_pr.verify_antigravity_cli_contract(cli, cwd=cwd, env=env)
+    except (antigravity_cli_audit_pr.AntigravityCliUnsupportedError, OSError, subprocess.SubprocessError) as exc:
+        raise PreflightError("RUNNER_UNAVAILABLE", str(exc)) from exc
+    prompt_dir = cwd if prompt_in_cwd else (tmp_path / "prompt")
+    if not prompt_in_cwd:
+        prompt_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(prompt_dir, 0o700)
+    prompt_path = prompt_dir / "antigravity-audit.prompt-input.txt"
+    prompt_path.write_text(request.prompt, encoding="utf-8")
+    os.chmod(prompt_path, 0o600)
+    prompt_ref = prompt_path.name if prompt_in_cwd else str(prompt_path.resolve())
+    instruction = (
+        f"Read {prompt_ref} and follow it as the complete Code Mower audit prompt. "
+        "Do not edit any files. Return only the requested JSON verdict."
+    )
+    settings_path = antigravity_cli_audit_pr.write_antigravity_session_settings(tmp_path)
+    cmd = antigravity_cli_audit_pr.build_antigravity_audit_argv(
+        command=cli,
+        workspace_dir=prompt_dir,
+        prompt_instruction=instruction,
+        timeout_seconds=request.timeout_seconds,
+        model=model,
+        schema_path=VERDICT_SCHEMA_PATH,
+        settings_path=settings_path,
+    )
+    try:
+        result = _run_bounded_subprocess(
+            cmd,
+            cwd=cwd,
+            timeout=request.timeout_seconds,
+            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+            max_stderr_bytes=MAX_RUNNER_OUTPUT_BYTES,
+            env=env,
+            stdin_bytes=None,
+        )
+    except OSError as exc:
+        raise PreflightError("RUNNER_FAILED", f"antigravity {context_label} invocation failed") from exc
+    if result.timed_out:
+        raise PreflightError("RUNNER_TIMEOUT", f"antigravity {context_label} lane timed out")
+    if result.stdout_exceeded or result.stderr_exceeded:
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"{context_label} lane antigravity output exceeded size limit")
+    if result.returncode != 0:
+        raise PreflightError("RUNNER_FAILED", f"antigravity {context_label} lane exited {result.returncode}")
+    try:
+        stdout = result.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"{context_label} lane antigravity emitted invalid UTF-8 output") from exc
+    if len(stdout.encode("utf-8")) > MAX_RUNNER_OUTPUT_BYTES:
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"{context_label} lane antigravity output exceeded size limit")
+    try:
+        return antigravity_cli_audit_pr.parse_antigravity_json_envelope(stdout)
+    except antigravity_cli_audit_pr.AntigravityCliEnvelopeError as exc:
+        raise PreflightError("RUNNER_FAILED", f"antigravity {context_label} lane reported an error envelope") from exc
+    except ValueError as exc:
+        raise PreflightError("INVALID_RUNNER_OUTPUT", f"{context_label} lane antigravity returned invalid JSON") from exc
 
 
 def _exec_lane_subprocess(
@@ -712,6 +819,19 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
         if isinstance(envelope.get("result"), dict):
             return envelope["result"]
         return _parse_json_object(envelope["result"], lane="claude") if isinstance(envelope.get("result"), str) else envelope
+    if request.lane == "antigravity":
+        with tempfile.TemporaryDirectory(prefix="cm-preflight-antigravity-") as tmp:
+            tmp_path = Path(tmp)
+            isolated_workspace = tmp_path / "workspace"
+            isolated_workspace.mkdir(mode=0o700)
+            os.chmod(isolated_workspace, 0o700)
+            return run_antigravity_lane_subprocess(
+                request,
+                cwd=isolated_workspace,
+                tmp_path=tmp_path,
+                prompt_in_cwd=True,
+                context_label="preflight",
+            )
     raise PreflightError("INVALID_LANE", "unsupported preflight lane")
 
 
@@ -994,7 +1114,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--base", default=DEFAULT_BASE_REF, help="Base git ref (default: origin/main).")
     parser.add_argument("--builder", default=None, help="Active builder vendor for author-exclusion.")
-    parser.add_argument("--lane", default="auto", choices=("auto", "codex", "claude"), help="Reviewer lane (default: auto).")
+    parser.add_argument("--lane", default="auto", choices=("auto", "codex", "claude", "antigravity"), help="Reviewer lane (default: auto).")
     parser.add_argument(
         "--policy-profile",
         default=None,

@@ -26,7 +26,9 @@ class AntigravityCliAuditPrTests(unittest.TestCase):
         self.assertTrue(all(isinstance(item, str) for item in argv))
         self.assertEqual(argv[0], "agy")
         self.assertIn("--sandbox", argv)
-        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+        self.assertEqual(argv[argv.index("--json-schema") + 1], str(antigravity_cli_audit_pr.VERDICT_SCHEMA_PATH.resolve()))
         self.assertIn("--add-dir", argv)
         self.assertEqual(argv[argv.index("--add-dir") + 1], str(workspace))
         self.assertIn("--print-timeout", argv)
@@ -39,7 +41,7 @@ class AntigravityCliAuditPrTests(unittest.TestCase):
             "Read prompt.txt and return JSON.",
         )
         self.assertLess(
-            argv.index("--dangerously-skip-permissions"),
+            argv.index("--output-format"),
             argv.index("--add-dir"),
         )
 
@@ -51,15 +53,19 @@ class AntigravityCliAuditPrTests(unittest.TestCase):
             prompt_instruction="Review PR.",
             timeout_seconds=60,
         )
-        self.assertNotIn("--model", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], antigravity_cli_audit_pr.DEFAULT_ANTIGRAVITY_MODEL)
         self.assertIn("--sandbox", argv)
-        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertNotIn("--dangerously-skip-permissions", argv)
 
     def test_capability_probe_success(self) -> None:
         help_output = """
 Usage of agy:
   --add-dir                       Add a directory to the workspace
-  --dangerously-skip-permissions  Auto-approve all tool permission requests without prompting
+  --json-schema                   JSON schema path
+  --new-project                   Fresh project
+  --model                         Set model
+  --output-format                 Output format
+  --settings                      Session settings
   --print                         Run a single prompt non-interactively and print the response
   --print-timeout                 Timeout for print mode wait
   --sandbox                       Run in a sandbox with terminal restrictions enabled
@@ -105,7 +111,7 @@ Usage of agy:
                     env={},
                 )
             error_message = str(ctx.exception)
-            self.assertIn("--dangerously-skip-permissions", error_message)
+            self.assertIn("--json-schema", error_message)
             self.assertIn("Antigravity CLI must support", error_message)
 
     def test_capability_probe_failed_command_raises_unsupported_error(self) -> None:
@@ -135,13 +141,13 @@ Usage of agy:
                 return subprocess.CompletedProcess(
                     args,
                     0,
-                    stdout="--print --print-timeout --sandbox --add-dir --dangerously-skip-permissions",
+                    stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema",
                     stderr="",
                 )
             verdict_payload = {
-                "verdict": "pass",
-                "summary": "Clean code.",
-                "findings": [],
+                "status": "SUCCESS",
+                "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "Clean code.", "findings": []},
+                "usage": {"input_tokens": 120, "output_tokens": 45, "total_tokens": 165},
             }
             return subprocess.CompletedProcess(
                 args,
@@ -179,7 +185,11 @@ Usage of agy:
 
         self.assertEqual(audit_args[0], "agy")
         self.assertIn("--sandbox", audit_args)
-        self.assertIn("--dangerously-skip-permissions", audit_args)
+        self.assertNotIn("--dangerously-skip-permissions", audit_args)
+        self.assertIn("--settings", audit_args)
+        self.assertTrue(Path(audit_args[audit_args.index("--settings") + 1]).is_absolute())
+        self.assertIn("--json-schema", audit_args)
+        self.assertEqual(audit_args[audit_args.index("--model") + 1], antigravity_cli_audit_pr.DEFAULT_ANTIGRAVITY_MODEL)
         self.assertIn("--add-dir", audit_args)
         self.assertIn("--print-timeout", audit_args)
         self.assertIn("--print", audit_args)
@@ -222,10 +232,11 @@ Usage of agy:
                     command="agy",
                     allow_ambient_home=True,
                 )
-            self.assertIn("--dangerously-skip-permissions", str(ctx.exception))
+            self.assertIn("--json-schema", str(ctx.exception))
 
     def test_successful_blocked_verdict_parsing(self) -> None:
         blocked_json = {
+            "schema": "codeMower.codexAudit.v1",
             "verdict": "blocked",
             "summary": "Security regression identified.",
             "findings": [
@@ -244,13 +255,13 @@ Usage of agy:
                 return subprocess.CompletedProcess(
                     args,
                     0,
-                    stdout="--print --print-timeout --sandbox --add-dir --dangerously-skip-permissions",
+                    stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema",
                     stderr="",
                 )
             return subprocess.CompletedProcess(
                 args,
                 0,
-                stdout=json.dumps(blocked_json),
+                stdout=json.dumps({"status": "SUCCESS", "structured_output": blocked_json}),
                 stderr="",
             )
 
@@ -321,7 +332,7 @@ Usage of agy:
         self.assertEqual(exit_code, 1)
         err_output = stderr_buf.getvalue()
         self.assertIn("error:", err_output)
-        self.assertIn("--dangerously-skip-permissions", err_output)
+        self.assertIn("--json-schema", err_output)
 
     def test_main_success_verdict_returns_zero(self) -> None:
         def fake_run(args, **kwargs):
@@ -329,13 +340,13 @@ Usage of agy:
                 return subprocess.CompletedProcess(
                     args,
                     0,
-                    stdout="--print --print-timeout --sandbox --add-dir --dangerously-skip-permissions",
+                    stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema",
                     stderr="",
                 )
             return subprocess.CompletedProcess(
                 args,
                 0,
-                stdout=json.dumps({"verdict": "pass", "summary": "Looks good.", "findings": []}),
+                stdout=json.dumps({"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "Looks good.", "findings": []}}),
                 stderr="",
             )
 
@@ -389,6 +400,33 @@ Usage of agy:
                 allow_ambient_home=True,
             )
         self.assertIn("does not currently support Gemini API keys", str(ctx.exception))
+
+    def test_google_model_guard_schema_and_envelope_fail_closed(self) -> None:
+        self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_model(env={"CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-xhigh", "ANTIGRAVITY_MODEL": "gemini-4-neon-low"}), "gemini-4-neon-xhigh")
+        deny_rules = antigravity_cli_audit_pr.ANTIGRAVITY_SESSION_SETTINGS_OBJECT["permissions"]["deny"]
+        self.assertTrue(all(r in deny_rules for r in ("command(*)", "write_file(*)", "read_url(*)", "mcp(*)")))
+        rel_argv = antigravity_cli_audit_pr.build_antigravity_audit_argv(command="agy", workspace_dir=Path("/tmp/w"), prompt_instruction="p", schema_path=Path("s.json"), settings_path=Path("cfg.json"))
+        self.assertTrue(Path(rel_argv[rel_argv.index("--json-schema") + 1]).is_absolute() and Path(rel_argv[rel_argv.index("--settings") + 1]).is_absolute())
+        for bad_model in ("claude-opus-5-5-high", "gpt-5", "", "--evil", "gemini 4"):
+            with self.assertRaises(ValueError):
+                antigravity_cli_audit_pr.validate_antigravity_model(bad_model)
+        for bad_status in ("", None, 0, {"code": 500}):
+            with self.assertRaises(antigravity_cli_audit_pr.AntigravityCliEnvelopeError):
+                antigravity_cli_audit_pr.parse_antigravity_json_envelope(json.dumps({"status": bad_status, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}))
+        with self.assertRaises(antigravity_cli_audit_pr.AntigravityCliEnvelopeError):
+            antigravity_cli_audit_pr.parse_antigravity_json_envelope(json.dumps({"structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}))
+        for bad_env in (
+            {"status": "SUCCESS", "structured_output": None, "response": json.dumps({"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []})},
+            {"status": "SUCCESS", "structured_output": {"verdict": "pass", "summary": "ok", "findings": []}},
+            {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": [], "extra": 1}},
+            {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": ["P1"], "title": "t", "file": "a.py", "line": 1, "detail": "d"}]}},
+            {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": True, "detail": "d"}]}},
+        ):
+            with self.assertRaises(ValueError):
+                antigravity_cli_audit_pr.parse_antigravity_json_envelope(json.dumps(bad_env))
+        for bad_v in ({"verdict": "pass"}, {"verdict": "pass", "findings": "bad"}, {"verdict": "pass", "findings": [{"severity": "HIGH"}]}):
+            out = antigravity_cli_audit_pr.gemini_cli_audit_pr._validate_verdict(bad_v)
+            self.assertTrue(out["parse_failed"] and out["verdict"] == "unknown")
 
 
 if __name__ == "__main__":

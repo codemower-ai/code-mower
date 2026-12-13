@@ -219,6 +219,14 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest) -> Mappi
                 raise preflight.PreflightError("RUNNER_FAILED", "claude replay lane reported an error envelope")
             res = env_obj.get("structured_output") if isinstance(env_obj.get("structured_output"), dict) else env_obj.get("result")
             return res if isinstance(res, dict) else (preflight._parse_json_object(res, lane="claude") if isinstance(res, str) else env_obj)
+        if request.lane == "antigravity":
+            return preflight.run_antigravity_lane_subprocess(
+                request,
+                cwd=workspace,
+                tmp_path=tmp_path,
+                prompt_in_cwd=True,
+                context_label="replay",
+            )
     raise preflight.PreflightError("INVALID_LANE", "unsupported replay lane")
 
 

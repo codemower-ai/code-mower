@@ -6,13 +6,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import urllib.error
 from pathlib import Path
 
-from typing import Mapping
+from typing import Any, Mapping
 
 if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
@@ -33,17 +34,51 @@ DEFAULT_ANTIGRAVITY_COMMAND = "agy"
 DEFAULT_ANTIGRAVITY_MODE = "antigravity-cli-audit"
 DEFAULT_ANTIGRAVITY_OUTPUT_STEM = "antigravity-cli"
 DEFAULT_ANTIGRAVITY_DISPLAY_NAME = "Antigravity CLI"
+DEFAULT_ANTIGRAVITY_MODEL = "gemini-4-neon-high"
+ANTIGRAVITY_ALLOWED_MODEL_PREFIXES = ("gemini-",)
+ANTIGRAVITY_MODEL_ENV_VARS = ("CODE_MOWER_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL")
+ANTIGRAVITY_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+VERDICT_SCHEMA_PATH = Path(__file__).resolve().with_name(
+    "codex_audit_verdict.schema.json"
+)
 ANTIGRAVITY_SETTINGS_SUBDIRS = (".gemini", ".gemini/antigravity-cli")
 ANTIGRAVITY_ALTERNATE_COMMANDS = ("antigravity",)
 ANTIGRAVITY_AMBIENT_HOME_ENV = "ANTIGRAVITY_CLI_USE_AMBIENT_HOME"
-ANTIGRAVITY_REQUIRED_FLAGS = ("--dangerously-skip-permissions",)
+ANTIGRAVITY_SESSION_SETTINGS_OBJECT: dict[str, Any] = {
+    "agentMode": "",
+    "toolPermission": "request-review",
+    "enableTerminalSandbox": True,
+    "allowNonWorkspaceAccess": False,
+    "disableSlashCommands": True,
+    "permissions": {
+        "allow": [],
+        "ask": [],
+        "deny": [
+            "command(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "mcp(*)",
+        ],
+    },
+}
+ANTIGRAVITY_REQUIRED_FLAGS = ("--new-project", "--output-format", "json")
 ANTIGRAVITY_HELP_SENTINELS = (
     *gemini_cli_audit_pr.PROMPT_FILE_HELP_SENTINELS,
-    *ANTIGRAVITY_REQUIRED_FLAGS,
+    "--new-project",
+    "--model",
+    "--settings",
+    "--output-format",
+    "--json-schema",
 )
 
 AntigravityCliHeadChangedError = gemini_cli_audit_pr.GeminiCliHeadChangedError
 AntigravityCliUnsupportedError = gemini_cli_audit_pr.GeminiCliUnsupportedError
+
+
+class AntigravityCliEnvelopeError(RuntimeError):
+    """Raised when `agy --output-format json` returns a non-success envelope."""
 
 
 def resolve_antigravity_api_key() -> str:
@@ -68,23 +103,140 @@ def resolve_antigravity_command(command: str) -> str:
     return command
 
 
+def validate_antigravity_model(model: str) -> str:
+    """Validate that an Antigravity reviewer model is a pinned Google-family model."""
+
+    if not isinstance(model, str):
+        raise ValueError("Antigravity reviewer model must be a non-empty string")
+    cleaned = model.strip()
+    if not cleaned or ANTIGRAVITY_MODEL_RE.fullmatch(cleaned) is None:
+        raise ValueError(
+            "Antigravity reviewer model must be a valid model identifier "
+            f"(default: {DEFAULT_ANTIGRAVITY_MODEL})"
+        )
+    if not cleaned.lower().startswith(ANTIGRAVITY_ALLOWED_MODEL_PREFIXES):
+        raise ValueError(
+            f"Antigravity reviewer lane requires a Google-family model "
+            f"(prefix {', '.join(ANTIGRAVITY_ALLOWED_MODEL_PREFIXES)!r}) to "
+            f"preserve cross-vendor independence; got {cleaned!r}."
+        )
+    return cleaned
+
+
+def resolve_antigravity_model(
+    model: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve and validate the Google-family model for Antigravity audits."""
+
+    if model is not None and model.strip():
+        return validate_antigravity_model(model)
+    source_env = os.environ if env is None else env
+    for key in ANTIGRAVITY_MODEL_ENV_VARS:
+        candidate = source_env.get(key, "").strip()
+        if candidate:
+            return validate_antigravity_model(candidate)
+    return validate_antigravity_model(DEFAULT_ANTIGRAVITY_MODEL)
+
+
+def write_antigravity_session_settings(directory: Path) -> Path:
+    """Write read-only session settings JSON file for `agy --settings <path>`."""
+
+    directory.mkdir(parents=True, exist_ok=True)
+    settings_path = (directory / "agy-audit-settings.json").resolve()
+    settings_path.write_text(
+        json.dumps(ANTIGRAVITY_SESSION_SETTINGS_OBJECT, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(settings_path, 0o600)
+    return settings_path
+
+
 def build_antigravity_audit_argv(
     *,
     command: str = DEFAULT_ANTIGRAVITY_COMMAND,
     workspace_dir: Path,
     prompt_instruction: str,
     timeout_seconds: int = gemini_cli_audit_pr.DEFAULT_TIMEOUT_SECONDS,
-    model: str = "",
+    model: str = DEFAULT_ANTIGRAVITY_MODEL,
+    schema_path: Path | None = VERDICT_SCHEMA_PATH,
+    settings_path: Path | None = None,
 ) -> list[str]:
     """Build structured argv for headless Antigravity CLI audit inside sandbox."""
+    validated_model = validate_antigravity_model(model)
+    extra_args: list[str] = list(ANTIGRAVITY_REQUIRED_FLAGS)
+    if settings_path is not None:
+        extra_args.extend(["--settings", str(settings_path.expanduser().resolve())])
+    if schema_path is not None:
+        extra_args.extend(["--json-schema", str(schema_path.expanduser().resolve())])
     return gemini_cli_audit_pr.build_prompt_file_argv(
         resolve_antigravity_command(command),
         workspace_dir=workspace_dir,
         prompt_instruction=prompt_instruction,
         timeout_seconds=timeout_seconds,
-        model=model,
-        extra_args=ANTIGRAVITY_REQUIRED_FLAGS,
+        model=validated_model,
+        extra_args=tuple(extra_args),
     )
+
+
+_VERDICT_KEYS = frozenset({"schema", "verdict", "summary", "findings"})
+_FINDING_KEYS = frozenset({"severity", "title", "file", "line", "detail"})
+_FINDING_SEVERITIES = frozenset({"P0", "P1", "P2", "P3"})
+
+
+def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
+    """Strictly validate a verdict object against `codex_audit_verdict.schema.json`."""
+
+    if set(payload.keys()) != _VERDICT_KEYS:
+        raise ValueError("Antigravity CLI verdict keys do not match codeMower.codexAudit.v1 schema")
+    schema_val = payload.get("schema")
+    if not isinstance(schema_val, str) or schema_val != "codeMower.codexAudit.v1":
+        raise ValueError("Antigravity CLI verdict schema field must equal codeMower.codexAudit.v1")
+    verdict_val = payload.get("verdict")
+    if not isinstance(verdict_val, str) or verdict_val not in ("pass", "blocked"):
+        raise ValueError("Antigravity CLI verdict must be 'pass' or 'blocked'")
+    if not isinstance(payload.get("summary"), str):
+        raise ValueError("Antigravity CLI verdict summary must be a string")
+    findings = payload.get("findings")
+    if not isinstance(findings, list):
+        raise ValueError("Antigravity CLI verdict findings must be a list")
+    for item in findings:
+        if not isinstance(item, Mapping) or set(item.keys()) != _FINDING_KEYS:
+            raise ValueError("Antigravity CLI finding entry does not match codeMower.codexAudit.v1 schema")
+        sev = item.get("severity")
+        if (
+            not isinstance(sev, str)
+            or sev not in _FINDING_SEVERITIES
+            or not isinstance(item.get("title"), str)
+            or not isinstance(item.get("file"), str)
+            or type(item.get("line")) is not int
+            or not isinstance(item.get("detail"), str)
+        ):
+            raise ValueError("Antigravity CLI finding field types violate codeMower.codexAudit.v1 schema")
+
+
+def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
+    """Parse `agy --output-format json` stdout and fail closed on error or schema mismatch."""
+
+    try:
+        envelope = json.loads(raw_stdout)
+    except ValueError as exc:
+        raise ValueError("Antigravity CLI returned invalid JSON output") from exc
+    if not isinstance(envelope, dict):
+        raise ValueError("Antigravity CLI returned non-object JSON output")
+    raw_status = envelope.get("status")
+    if not isinstance(raw_status, str) or raw_status.strip().upper() != "SUCCESS":
+        raise AntigravityCliEnvelopeError(
+            f"Antigravity CLI reported missing or non-success envelope status: {raw_status!r}"
+        )
+    if bool(envelope.get("is_error")):
+        raise AntigravityCliEnvelopeError("Antigravity CLI reported an error envelope")
+    structured = envelope.get("structured_output")
+    if not isinstance(structured, dict):
+        raise ValueError("Antigravity CLI structured_output was missing or non-object")
+    validate_codex_audit_verdict_schema(structured)
+    return structured
 
 
 def verify_antigravity_cli_contract(
@@ -124,6 +276,8 @@ def run_antigravity_cli_audit(
     historical_calibration: bool = False,
     allow_ambient_home: bool = False,
     context_pack_text: str = "",
+    model: str | None = None,
+    schema_path: Path = VERDICT_SCHEMA_PATH,
 ) -> dict[str, object]:
     if antigravity_api_key:
         raise ValueError(
@@ -139,6 +293,15 @@ def run_antigravity_cli_audit(
             "local environment, or use a future Antigravity noninteractive auth "
             "mode when available."
         )
+    resolved_model = resolve_antigravity_model(model, env=os.environ)
+    if schema_path is None:
+        raise ValueError("Antigravity CLI audit requires a verdict schema path")
+    resolved_schema_path = schema_path.expanduser().resolve()
+    if not resolved_schema_path.is_file():
+        raise ValueError(
+            f"Antigravity CLI verdict schema file is unavailable: {resolved_schema_path}"
+        )
+    extra_args = (*ANTIGRAVITY_REQUIRED_FLAGS, "--json-schema", str(resolved_schema_path))
     return gemini_cli_audit_pr.run_gemini_cli_audit(
         repo=repo,
         pr_number=pr_number,
@@ -164,8 +327,13 @@ def run_antigravity_cli_audit(
         cli_transport="prompt_file",
         preserve_ambient_home=use_ambient_home,
         context_pack_text=context_pack_text,
-        extra_args=ANTIGRAVITY_REQUIRED_FLAGS,
+        extra_args=extra_args,
         required_help_sentinels=ANTIGRAVITY_HELP_SENTINELS,
+        model=resolved_model,
+        verdict_validator=validate_codex_audit_verdict_schema,
+        schema_name="codeMower.codexAudit.v1",
+        require_json_envelope=True,
+        session_settings=ANTIGRAVITY_SESSION_SETTINGS_OBJECT,
     )
 
 
@@ -202,6 +370,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--command",
         default=os.environ.get("ANTIGRAVITY_CLI_COMMAND", DEFAULT_ANTIGRAVITY_COMMAND),
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=(
+            "Pinned Google-family model for Antigravity audit "
+            f"(default: CODE_MOWER_ANTIGRAVITY_MODEL, ANTIGRAVITY_MODEL, or {DEFAULT_ANTIGRAVITY_MODEL})."
+        ),
     )
     parser.add_argument(
         "--prompt-lenses",
@@ -259,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
             historical_calibration=args.historical_calibration,
             allow_ambient_home=_env_flag_enabled(ANTIGRAVITY_AMBIENT_HOME_ENV),
             context_pack_text=context_pack_text,
+            model=args.model,
         )
     except AntigravityCliHeadChangedError as exc:
         print(f"error: {exc}", file=sys.stderr)
