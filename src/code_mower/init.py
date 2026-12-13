@@ -1731,7 +1731,7 @@ def _lane_managed_by_clear_stale(lane_id: str, lane: Mapping[str, Any]) -> bool:
         from .lane_configs import load_lane_config
         std = load_lane_config(stale_lane)
     except ValueError:
-        return False
+        return True
     labels = _labels_for(lane)
     return (
         str(labels["needs"]).strip() == std.needs_label
@@ -3893,9 +3893,9 @@ def render_init_plan(
             }
         )
     for lane_id, lane in selected_lanes.items():
-        hygiene = lane.get("review_hygiene")
-        if not isinstance(hygiene, Mapping) or not hygiene:
+        if not _lane_managed_by_clear_stale(lane_id, lane):
             continue
+        hygiene = lane["review_hygiene"]
         stale_path = str(hygiene["workflow"])
         stale_lane = _trailer_lane_name(lane_id, lane)
         if stale_path not in generated_paths:

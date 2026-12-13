@@ -74,37 +74,43 @@ jobs:
               if norm_lane(rule.get("builder_lane"))
           }
 
+          author_lane = authors_map.get(pr_author, "") if pr_author else ""
+          prefix_matches = [
+              rule
+              for rule in rules
+              if any(branch.startswith(prefix) for prefix in (rule.get("branch_prefixes") or []))
+          ]
+          label_matches = [
+              rule
+              for rule in rules
+              if rule_builder_labels(rule).intersection(pr_labels_lower)
+          ]
+          detected_lanes = (
+              ({author_lane} if author_lane else set())
+              | {norm_lane(r.get("builder_lane")) for r in prefix_matches if norm_lane(r.get("builder_lane"))}
+              | {norm_lane(r.get("builder_lane")) for r in label_matches if norm_lane(r.get("builder_lane"))}
+          )
+
+          if len(detected_lanes) > 1:
+              print(
+                  "::notice::Conflicting builder identities detected "
+                  f"({', '.join(sorted(detected_lanes))}); skipping automated label edits until resolved."
+              )
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  print("matched=false", file=out)
+              raise SystemExit(0)
+
           match = None
           matched_by_label = False
-          label_match_lanes = set()
-          if pr_author and pr_author in authors_map:
-              author_lane = authors_map[pr_author]
-              match = rules_by_lane.get(author_lane) or {
-                  "builder_lane": author_lane,
-                  "builder_label": f"builder:{author_lane}",
-                  "builder_labels": [f"builder:{author_lane}"],
+          if len(detected_lanes) == 1:
+              resolved_lane = next(iter(detected_lanes))
+              match = rules_by_lane.get(resolved_lane) or {
+                  "builder_lane": resolved_lane,
+                  "builder_label": f"builder:{resolved_lane}",
+                  "builder_labels": [f"builder:{resolved_lane}"],
                   "branch_prefixes": [],
               }
-          if match is None:
-              for rule in rules:
-                  prefixes = rule.get("branch_prefixes") or []
-                  if any(branch.startswith(prefix) for prefix in prefixes):
-                      match = rule
-                      break
-          if match is None:
-              label_matches = [
-                  rule
-                  for rule in rules
-                  if rule_builder_labels(rule).intersection(pr_labels_lower)
-              ]
-              if label_matches:
-                  match = label_matches[0]
-                  matched_by_label = True
-                  label_match_lanes = {
-                      norm_lane(rule.get("builder_lane"))
-                      for rule in label_matches
-                      if norm_lane(rule.get("builder_lane"))
-                  }
+              matched_by_label = not author_lane and not prefix_matches
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               if not match:
@@ -116,14 +122,7 @@ jobs:
           exclude_author = (
               os.environ.get("CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR", "true").strip().lower() == "true"
           )
-          excluded_lanes = set()
-          if exclude_author:
-              if not matched_by_label:
-                  lane_name = norm_lane(match.get("builder_lane"))
-                  if lane_name:
-                      excluded_lanes.add(lane_name)
-              elif len(label_match_lanes) == 1:
-                  excluded_lanes.update(label_match_lanes)
+          excluded_lanes = {norm_lane(match.get("builder_lane"))} - {""} if exclude_author else set()
 
           eligible_lanes = [
               lane

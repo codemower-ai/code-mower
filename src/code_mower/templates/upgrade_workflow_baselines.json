@@ -48,7 +48,7 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.2",
-        "base_sha256": "f6d3c3e346ca37bdc307bc2076fcebf3d678d9a464d0140bd8631b72f98b041a",
+        "base_sha256": "b0195412316305bfd4c36a996b2ac13cee3c50b93ec83229299ee9ebb609fc3b",
         "target_sha256": "e8363562905188121ede472e88970da8abb52731a51117810f16194a24c93d30",
         "hunks": [
           [
@@ -65,43 +65,32 @@
           ],
           [
             63,
-            76,
+            102,
             []
           ],
           [
-            78,
-            87,
+            104,
+            113,
             [
               "          for rule in rules:\n",
               "              prefixes = rule.get(\"branch_prefixes\") or []\n",
               "              if any(branch.startswith(prefix) for prefix in prefixes):\n",
               "                  match = rule\n",
-              "                  break\n"
+              "                  break\n",
+              "          if match is None:\n",
+              "              for rule in rules:\n",
+              "                  if rule_builder_labels(rule).intersection(pr_labels_lower):\n",
+              "                      match = rule\n",
+              "                      matched_by_label = True\n",
+              "                      break\n"
             ]
           ],
           [
-            89,
-            91,
+            124,
+            125,
             [
-              "                  if rule_builder_labels(rule).intersection(pr_labels_lower):\n"
-            ]
-          ],
-          [
-            92,
-            92,
-            [
-              "                      matched_by_label = True\n"
-            ]
-          ],
-          [
-            93,
-            107,
-            []
-          ],
-          [
-            120,
-            126,
-            [
+              "          excluded_lanes = set()\n",
+              "          if exclude_author:\n",
               "              excluded_lanes.add(norm_lane(match.get(\"builder_lane\")))\n",
               "              for rule in rules:\n",
               "                  if rule_builder_labels(rule).intersection(pr_labels_lower):\n",
@@ -111,33 +100,33 @@
             ]
           ],
           [
-            142,
-            148,
+            141,
+            147,
             [
               "          add_labels = [] if matched_by_label else [match[\"builder_label\"]]\n"
             ]
           ],
           [
-            154,
-            156,
+            153,
+            155,
             [
               "              lane_keys = {norm_lane(lane.get(\"id\")), norm_lane(lane.get(\"author_lane\"))} - {\"\"}\n",
               "              has_clear_stale = bool(lane_keys.intersection(clear_stale_lanes))\n"
             ]
           ],
           [
+            196,
             197,
-            198,
             []
           ],
           [
+            207,
             208,
-            209,
             []
           ],
           [
-            235,
-            239,
+            234,
+            238,
             [
               "            output_file=\"$1\"\n",
               "            attempt=1\n",
@@ -145,8 +134,8 @@
             ]
           ],
           [
-            259,
-            267,
+            258,
+            266,
             [
               "            description=\"$1\"\n",
               "            shift\n",
@@ -155,27 +144,27 @@
             ]
           ],
           [
-            268,
-            304,
+            267,
+            303,
             []
           ],
           [
+            304,
             305,
-            306,
             [
               "              if gh pr edit \"${PR_NUMBER}\" --repo \"${GITHUB_REPOSITORY}\" \"$@\" 2>\"${label_error}\"; then\n"
             ]
           ],
           [
-            326,
-            326,
+            325,
+            325,
             [
               "          code_mower_pr_view_labels_retry \"${current_labels_file}\"\n"
             ]
           ],
           [
-            330,
-            339,
+            329,
+            338,
             [
               "          for label in ${remove_labels[@]+\"${remove_labels[@]}\"}; do\n",
               "            [ -n \"${label}\" ] || continue\n",

@@ -168,10 +168,12 @@ class SyncRace1264Tests(unittest.TestCase):
                  ["builder:codex"], "true", "codex", ["needs-claude-audit"]),
                 ("exclude_claude_self", "opened", "fix/bug",
                  ["builder:claude"], "true", "claude", ["needs-codex-audit"]),
-                ("stray_label_does_not_suppress_peer", "opened", "antigravity/handoff",
-                 ["builder:codex"], "true", "antigravity", ["builder:antigravity", "needs-codex-audit", "needs-claude-audit"]),
-                ("conflicting_labels_suppress_neither", "opened", "feat/conflict",
-                 ["builder:codex", "builder:claude"], "true", "claude", ["needs-codex-audit", "needs-claude-audit"]),
+                ("same_lane_aliases_resolve_cleanly", "opened", "feat/alias",
+                 ["builder:cursor", "Builder:Grok-Bot"], "true", "cursor", ["needs-codex-audit", "needs-claude-audit"]),
+                ("conflicting_branch_and_builder_label_skips_edits", "opened", "antigravity/handoff",
+                 ["builder:codex"], "false", None, []),
+                ("conflicting_builder_labels_skips_edits", "opened", "feat/conflict",
+                 ["builder:codex", "builder:claude"], "false", None, []),
                 ("human_pr_unmatched", "opened", "feat/human-pr", ["tier:R"], "false", None, []),
             )
             for name, action, branch, labels, matched, lane, want_add in cases:
@@ -187,10 +189,10 @@ class SyncRace1264Tests(unittest.TestCase):
                         self.assertEqual(outputs["has_adds"], "true" if want_add else "false")
 
             # Configured builder_identity.authors bot accounts match agent PRs even without branch
-            # prefix or builder:* label, and stray builder:* labels do not suppress peer audits.
-            for name, author, labels, want_lane, want_add in (
-                ("bot_author_matches", "chatgpt-codex-connector[bot]", [], "codex", ["builder:codex", "needs-claude-audit"]),
-                ("bot_author_ignores_stray_label", "claude[bot]", ["builder:codex"], "claude", ["builder:claude", "needs-codex-audit"]),
+            # prefix or builder:* label; conflicting author + builder:* label fails closed (no edits).
+            for name, author, labels, want_matched, want_lane, want_add in (
+                ("bot_author_matches", "chatgpt-codex-connector[bot]", [], "true", "codex", ["builder:codex", "needs-claude-audit"]),
+                ("conflicting_author_and_builder_label_skips_edits", "claude[bot]", ["builder:codex"], "false", None, []),
             ):
                 with self.subTest(case=name):
                     case_dir = root_tmp / name
@@ -198,15 +200,18 @@ class SyncRace1264Tests(unittest.TestCase):
                     outputs, add_labels = _run_agent_plan_step(
                         workflow_text, branch="feat/bot-pr", pr_labels=labels, tmp_dir=case_dir, action="opened", pr_author=author
                     )
-                    self.assertEqual((outputs["matched"], outputs.get("builder_lane"), add_labels), ("true", want_lane, want_add))
+                    self.assertEqual((outputs["matched"], outputs.get("builder_lane"), add_labels), (want_matched, want_lane, want_add))
 
-            # #1270 part 1: custom lane labels not managed by clear-stale stay excluded from
-            # CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON so agent-pr-labeler rearms them directly.
-            wf_custom_lbl = _render_example_agent_labeler(root_tmp / "generated-custom-lbl", custom_codex_done="custom-codex-done")
+            # #1270 part 1: custom lane labels not managed by clear-stale stay excluded from both
+            # CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON and stock clear-stale workflow generation.
+            custom_out = root_tmp / "generated-custom-lbl"
+            wf_custom_lbl = _render_example_agent_labeler(custom_out, custom_codex_done="custom-codex-done")
             self.assertEqual(
                 json.loads(yaml.safe_load(wf_custom_lbl)["env"]["CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON"]),
                 ["claude_audit"],
             )
+            self.assertFalse((custom_out / ".github/workflows/codex-clear-stale.yml").exists())
+            self.assertTrue((custom_out / ".github/workflows/claude-clear-stale.yml").exists())
 
             # A lane WITHOUT review_hygiene (no clear-stale workflow) rearms on BOTH synchronize and
             # reopened, while a lane WITH review_hygiene delegates stale terminal removal to clear-stale.
