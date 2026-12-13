@@ -99,25 +99,38 @@ class DeltaLiveWiringTests(unittest.TestCase):
                 self.assertEqual((plan.mode, plan.reason_code, plan.prompt_section), ("full", "INVALID_TIMEOUT", ""))
 
     def test_claude_and_codex_end_to_end_full_then_delta_and_artifact_provenance(self) -> None:
-        for lane, schema, bot in (("claude", claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "claude-audit-bot[bot]"), ("codex", codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "codex-audit-bot[bot]")):
-            with self.subTest(lane=lane):
-                r1, s1 = self._run(lane, self.head1, [], _payload(schema, "blocked", [_blocker()]))
-                env1 = de.parse_envelope_marker(r1.comment_body)  # type: ignore[attr-defined]
-                assert env1 is not None and r1.verdict_artifact_path is not None  # type: ignore[attr-defined]
-                self.assertEqual((r1.verdict, r1.audit_mode, r1.delta_reason_code, env1.lane, env1.head_sha, env1.findings_complete), ("BLOCKED", "full", "MISSING_PRIOR_ENVELOPE", lane, self.head1, True))  # type: ignore[attr-defined]
-                art1 = json.loads(r1.verdict_artifact_path.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
-                self.assertEqual((art1["audit_mode"], art1["delta_reason_code"]), ("full", "MISSING_PRIOR_ENVELOPE"))
-                r2, s2 = self._run(lane, self.head2, [{"user": {"login": bot}, "body": r1.comment_body}], _payload(schema, "pass", []))  # type: ignore[attr-defined]
-                env2 = de.parse_envelope_marker(r2.comment_body)  # type: ignore[attr-defined]
-                assert env2 is not None and r2.verdict_artifact_path is not None  # type: ignore[attr-defined]
-                self.assertEqual((r2.verdict, r2.audit_mode, r2.delta_reason_code, env2.head_sha, env2.verdict, env2.finding_ids), ("PASS", "delta", "ELIGIBLE_DELTA", self.head2, "PASS", ()))  # type: ignore[attr-defined]
-                self.assertTrue("## Delta-Scoped Fix-Round Review" in s2[0] and env1.finding_ids[0] in s2[0] and "### Current Head Context for Prior Blocking Findings" in s2[0] and "L2:     if x is None:" in s2[0] and "ROUND1_FULL_ONLY_SENTINEL" not in s2[0])
-                art2 = json.loads(r2.verdict_artifact_path.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
-                self.assertEqual((art2["audit_mode"], art2["delta_reason_code"], art2["delta_prior_head_sha"]), ("delta", "ELIGIBLE_DELTA", self.head1))
-                if lane == "codex":
-                    self.assertTrue(s1[0] == "" and "BEGIN DELTA FIX-ROUND REVIEW" in codex_audit_pr._codex_delta_review_prompt(base_ref=self.base_sha, trusted_context="", delta_prompt_section=s2[0]))
+        # Codex (worktree_read_access=True) runs live delta on code fix rounds with prior detail + current-head context.
+        r1_cx, s1_cx = self._run("codex", self.head1, [], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [_blocker()]))
+        env1_cx = de.parse_envelope_marker(r1_cx.comment_body)  # type: ignore[attr-defined]
+        assert env1_cx is not None and r1_cx.verdict_artifact_path is not None  # type: ignore[attr-defined]
+        self.assertEqual((r1_cx.verdict, r1_cx.audit_mode, r1_cx.delta_reason_code, env1_cx.lane, env1_cx.head_sha, env1_cx.findings_complete), ("BLOCKED", "full", "MISSING_PRIOR_ENVELOPE", "codex", self.head1, True))  # type: ignore[attr-defined]
+        art1_cx = json.loads(r1_cx.verdict_artifact_path.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
+        self.assertEqual((art1_cx["audit_mode"], art1_cx["delta_reason_code"]), ("full", "MISSING_PRIOR_ENVELOPE"))
+        r2_cx, s2_cx = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_cx.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []))  # type: ignore[attr-defined]
+        env2_cx = de.parse_envelope_marker(r2_cx.comment_body)  # type: ignore[attr-defined]
+        assert env2_cx is not None and r2_cx.verdict_artifact_path is not None  # type: ignore[attr-defined]
+        self.assertEqual((r2_cx.verdict, r2_cx.audit_mode, r2_cx.delta_reason_code, env2_cx.head_sha, env2_cx.verdict, env2_cx.finding_ids), ("PASS", "delta", "ELIGIBLE_DELTA", self.head2, "PASS", ()))  # type: ignore[attr-defined]
+        self.assertTrue("## Delta-Scoped Fix-Round Review" in s2_cx[0] and env1_cx.finding_ids[0] in s2_cx[0] and "Detail: Missing input validation allows invalid state transitions." in s2_cx[0] and "### Current Head Context for Prior Blocking Findings" in s2_cx[0] and "L2:     if x is None:" in s2_cx[0] and "ROUND1_FULL_ONLY_SENTINEL" not in s2_cx[0])
+        art2_cx = json.loads(r2_cx.verdict_artifact_path.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
+        self.assertEqual((art2_cx["audit_mode"], art2_cx["delta_reason_code"], art2_cx["delta_prior_head_sha"]), ("delta", "ELIGIBLE_DELTA", self.head1))
+        self.assertTrue(s1_cx[0] == "" and "BEGIN DELTA FIX-ROUND REVIEW" in codex_audit_pr._codex_delta_review_prompt(base_ref=self.base_sha, trusted_context="", delta_prompt_section=s2_cx[0]))
 
-    def test_workflow_publication_preserves_envelope_and_round_trips_into_delta(self) -> None:
+        # Claude (tool-less, worktree_read_access=False) fails closed on code changes and runs delta on doc-only fix rounds.
+        r1_cl, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]))
+        r2_cl_code, s2_cl_code = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []))  # type: ignore[attr-defined]
+        self.assertEqual((r2_cl_code.audit_mode, r2_cl_code.delta_reason_code), ("full", "DELTA_WORKTREE_ACCESS_REQUIRED"))  # type: ignore[attr-defined]
+        self.assertNotIn("## Delta-Scoped Fix-Round Review", s2_cl_code[0])
+        _git(self.repo, "checkout", "-b", "doc-round", self.base_sha)
+        hd1 = _commit(self.repo, {"docs/guide.md": "# Guide\nBroken claim.\n", "src/untouched.py": "VAL = 'ROUND1_FULL_ONLY_SENTINEL'\n"}, "doc r1")
+        hd2 = _commit(self.repo, {"docs/guide.md": "# Guide\nFixed claim.\n"}, "doc r2")
+        doc_finding = {"severity": "P1", "title": "Fix misleading doc claim", "file": "docs/guide.md", "line": 2, "detail": "Clarify that delta mode requires read-only worktree access for code."}
+        rd1, _ = self._run("claude", hd1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [doc_finding]), changed_files=("docs/guide.md", "src/untouched.py"))
+        rd2, sd2 = self._run("claude", hd2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": rd1.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), changed_files=("docs/guide.md",))  # type: ignore[attr-defined]
+        self.assertEqual((rd2.verdict, rd2.audit_mode, rd2.delta_reason_code), ("PASS", "delta", "ELIGIBLE_DELTA"))  # type: ignore[attr-defined]
+        self.assertTrue("Detail: Clarify that delta mode requires read-only worktree access for code." in sd2[0] and "L2: Fixed claim." in sd2[0] and "ROUND1_FULL_ONLY_SENTINEL" not in sd2[0])
+        _git(self.repo, "checkout", self.head2)
+
+    def test_workflow_publication_preserves_envelope_and_fails_closed_without_detail(self) -> None:
         r1, _ = self._run("codex", self.head1, [], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), publication="workflow")
         art_path = r1.verdict_artifact_path  # type: ignore[attr-defined]
         assert art_path is not None
@@ -130,14 +143,17 @@ class DeltaLiveWiringTests(unittest.TestCase):
         self.assertTrue(pub.attested(body=rendered, comment_id=91, repo=REPO, issue_number=42, head_sha=self.head1, run=run, repository=repo_meta))
         wf_comment = {"id": 91, "user": {"login": "github-actions[bot]"}, "body": rendered}
         with mock.patch.object(labeler_lib, "fetch_actions_run", return_value=run), mock.patch.object(labeler_lib, "fetch_actions_run_jobs", return_value=run["publication_jobs"]), mock.patch.object(labeler_lib, "github_request_with_fallback", return_value=repo_meta):
+            ext_env, ext_findings = dp.extract_prior_delta_state([wf_comment], lane="codex", current_head_sha=self.head2, trusted_authors=("github-actions[bot]",), require_publication_marker=True, attest_actions_comment=lambda c, env: dp.attest_prior_actions_comment(repo=REPO, pr_number=42, comment=c, prior_envelope=env, token="tok", require_publication_marker=True))
+            self.assertTrue(ext_env is not None and ext_findings is not None and len(ext_findings) == 1)
+            # Live runner fails closed because cross-repo publication comments intentionally omit finding explanation details.
             r2_wf, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
-        # Unattested github-actions[bot] comments (unrelated workflow, missing attestation, direct mode, metadata-only) fail closed.
+        # Unattested github-actions[bot] comments (unrelated workflow, missing attestation, direct mode, metadata-only) fail closed before detail check.
         rogue_run = {**run, "path": ".github/workflows/untrusted-pr.yml"}
         with mock.patch.object(labeler_lib, "fetch_actions_run", return_value=rogue_run):
             r2_rogue, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
             r2_direct_gha, _ = self._run("codex", self.head2, [{"id": 93, "user": {"login": "github-actions[bot]"}, "body": r1.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="direct", env_extra={"CODEX_BOT_AUTHORS": "github-actions[bot]"})  # type: ignore[attr-defined]
         r2_meta, _ = self._run("codex", self.head2, [{"id": 92, "user": {"login": "github-actions[bot]"}, "body": pub.render(meta_only, run, 92)}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
-        self.assertEqual((r2_wf.audit_mode, r2_wf.delta_reason_code, r2_rogue.audit_mode, r2_direct_gha.audit_mode, r2_meta.audit_mode), ("delta", "ELIGIBLE_DELTA", "full", "full", "full"))  # type: ignore[attr-defined]
+        self.assertEqual((r2_wf.audit_mode, r2_wf.delta_reason_code, r2_rogue.audit_mode, r2_rogue.delta_reason_code, r2_direct_gha.audit_mode, r2_meta.audit_mode), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE", "full", "MISSING_PRIOR_ENVELOPE", "full", "full"))  # type: ignore[attr-defined]
         # Nested dict/list elements in blocker_severities or finding_ids refuse cleanly (never TypeError).
         base_env = {"schema_version": "code_mower.deltaEnvelope.v1", "base_sha": self.base_sha, "head_sha": self.head1, "policy_digest": "0" * 64, "lane": "codex", "blocker_severities": ["P1"], "finding_ids": ["F1"], "findings_complete": True, "verdict": "BLOCKED", "created_at": "2026-04-01T12:00:00Z"}
         for bad_patch in ({"blocker_severities": [{"bad": 1}]}, {"finding_ids": [["F1"]]}):
@@ -166,7 +182,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
                 plan_bad = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[bad_finding], current_base_sha=self.base_sha, current_head_sha=self.head2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True)
                 self.assertEqual((plan_bad.mode, plan_bad.reason_code, plan_bad.prompt_section), ("full", "PRIOR_BLOCKER_CONTEXT_UNAVAILABLE", ""))
 
-    def test_round2_remapping_caller_context_codex_worktree_omission_and_truncation(self) -> None:
+    def test_round2_remapping_codex_worktree_omission_and_truncation(self) -> None:
         digest = de.compute_policy_digest(blocker_severities=("P0", "P1", "P2"), policy_version="v1")
         # 1. Line shift (>25 lines) + rename remapping (>50% similarity) maps prior blocker to exact current location.
         _git(self.repo, "checkout", "-b", "remap", self.base_sha)
@@ -177,114 +193,73 @@ class DeltaLiveWiringTests(unittest.TestCase):
         _git(self.repo, "add", "-A")
         _git(self.repo, "commit", "-m", "rename and shift")
         head_remap = _git(self.repo, "rev-parse", "HEAD")
-        env = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h_r1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
-        plan_remap = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/mod.py", "line": 42, "title": "Validate input"}], current_base_sha=self.base_sha, current_head_sha=head_remap, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True)
-        self.assertTrue(plan_remap.is_delta and "prior `src/mod.py:42` -> current `src/renamed_mod.py:67`" in plan_remap.prompt_section and "L67:     return x + 42  # SHIFTED_TARGET" in plan_remap.prompt_section)
+        env = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h_r1, policy_digest=digest, lane="codex", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+        plan_remap = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/mod.py", "line": 42, "title": "Validate input", "detail": "Guard against negative x."}], current_base_sha=self.base_sha, current_head_sha=head_remap, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="codex", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=True)
+        self.assertTrue(plan_remap.is_delta and "prior `src/mod.py:42` -> current `src/renamed_mod.py:67`" in plan_remap.prompt_section and "L67:     return x + 42  # SHIFTED_TARGET" in plan_remap.prompt_section and "Detail: Guard against negative x." in plan_remap.prompt_section)
 
-        # 2. Claude external caller excerpts included when bounded; fails closed when callers exceed cap.
-        _git(self.repo, "checkout", "-b", "callers", self.base_sha)
-        h_c1 = _commit(self.repo, {"src/svc.py": "def compute_fee(x):\n    return x\n", "src/caller.py": "from src.svc import compute_fee\nOUT = compute_fee(5)  # CALLER_SENTINEL\n"}, "svc round 1")
-        h_c2 = _commit(self.repo, {"src/svc.py": "def compute_fee(x):\n    return x * 2\n"}, "svc round 2")
-        env_c = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h_c1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
-        p_call = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_c, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/svc.py", "line": 2, "title": "Fix fee"}], current_base_sha=self.base_sha, current_head_sha=h_c2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
-        self.assertTrue(p_call.is_delta and "### Current Head External Caller Context" in p_call.prompt_section and "CALLER_SENTINEL" in p_call.prompt_section)
-        many_callers = {f"src/c_{i}.py": "from src.svc import compute_fee\ncompute_fee(1)\n" for i in range(15)}
-        h_c3 = _commit(self.repo, many_callers, "add many existing callers")
-        h_c4 = _commit(self.repo, {"src/svc.py": "def compute_fee(x):\n    return x * 3\n"}, "modify svc with many external callers")
-        env_c3 = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h_c3, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
-        p_many = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_c3, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/svc.py", "line": 2, "title": "Fix fee"}], current_base_sha=self.base_sha, current_head_sha=h_c4, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
-        self.assertEqual((p_many.mode, p_many.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
-        _git(self.repo, "checkout", self.head2)
-
-        # 3. Codex delta runs inside PR worktree with project_doc_max_bytes=0; context-omitted Codex suppresses envelope.
+        # 2. Codex delta runs inside PR worktree with project_doc_max_bytes=0; context-omitted Codex suppresses envelope.
         seen_sub: dict[str, object] = {}
         def fake_sub(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
             seen_sub.update(cmd=cmd, cwd=kw.get("cwd"), input=kw.get("input"))
             return subprocess.CompletedProcess(cmd, 0, stdout="No blockers.", stderr="")
         cfg = codex_audit_pr.AuditConfig("tok", {REPO: self.repo}, base_ref=self.base_sha)
         with mock.patch.object(codex_audit_pr, "_resolve_executable_path", return_value="codex"), mock.patch.object(codex_audit_pr, "run_subprocess_with_progress", side_effect=fake_sub):
-            codex_audit_pr.run_codex_review(cfg, self.repo, "", delta_prompt_section=p_call.prompt_section)
+            codex_audit_pr.run_codex_review(cfg, self.repo, "", delta_prompt_section=plan_remap.prompt_section)
         self.assertEqual(seen_sub["cwd"], str(self.repo))
         self.assertIn("project_doc_max_bytes=0", seen_sub["cmd"])  # type: ignore[arg-type]
         self.assertIn("read-only access to the PR worktree", str(seen_sub["input"]))
+        _git(self.repo, "checkout", self.head2)
         r_omit, _ = self._run("codex", self.head1, [], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True, review_stderr=f"{codex_audit_pr.CODEX_CONTEXT_OMISSION_DIAGNOSTIC_PREFIX}context omitted: diff over hard limit\n")
         self.assertNotIn("CODE_MOWER_DELTA_ENVELOPE", r_omit.comment_body)  # type: ignore[attr-defined]
 
-        # 4. Claude evaluates delta eligibility before full-diff hard limit; non-string schema fails closed without TypeError.
-        r1_cl, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)
-        r2_trunc, _ = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, diff_truncated=True)  # type: ignore[attr-defined]
-        r1_trunc, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, diff_truncated=True)
+        # 3. Claude evaluates delta eligibility before full-diff hard limit (doc-only delta passes even if full diff truncated); non-string schema fails closed without TypeError.
+        _git(self.repo, "checkout", "-b", "doc-trunc", self.base_sha)
+        ht1 = _commit(self.repo, {"docs/guide.md": "v1\n"}, "doc trunc r1")
+        ht2 = _commit(self.repo, {"docs/guide.md": "v2\n"}, "doc trunc r2")
+        doc_blk = {"severity": "P1", "title": "Clarify doc", "file": "docs/guide.md", "line": 1, "detail": "Expand section with clear setup steps."}
+        r1_cl, _ = self._run("claude", ht1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [doc_blk]), dry_run=True, changed_files=("docs/guide.md",))
+        r2_trunc, _ = self._run("claude", ht2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, diff_truncated=True, changed_files=("docs/guide.md",))  # type: ignore[attr-defined]
+        r1_trunc, _ = self._run("claude", ht1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, diff_truncated=True, changed_files=("docs/guide.md",))
         self.assertEqual((r2_trunc.verdict, r2_trunc.audit_mode, r1_trunc.verdict, r1_trunc.audit_mode), ("PASS", "delta", "UNKNOWN", "full"))  # type: ignore[attr-defined]
+        _git(self.repo, "checkout", self.head2)
         for bad_marker_obj in ({"schema": {"bad": 1}, "lane": "claude", "complete": True, "findings": []}, {"schema": "codeMower.auditFindings.v1", "lane": ["claude"], "complete": True, "findings": []}):
             tok = base64.urlsafe_b64encode(json.dumps(bad_marker_obj).encode("utf-8")).decode("ascii")
             self.assertIsNone(dp._decode_direct_findings_marker(f"<!-- CODE_MOWER_AUDIT_FINDINGS: {tok} -->", expected_lane="claude"))
 
-    def test_round3_unsupported_lang_caller_fallback_claude_guardrail_and_prompt_id_contract(self) -> None:
+    def test_round5_toolless_doc_only_gate_prior_detail_and_claude_guardrail(self) -> None:
         digest = de.compute_policy_digest(blocker_severities=("P0", "P1", "P2"), policy_version="v1")
-        # 1. Unsupported language (.java, .ts) and unattributable module-level Python statement fail closed when caller coverage is required; docs/tests stay eligible.
-        _git(self.repo, "checkout", "-b", "lang-check", self.base_sha)
-        h1 = _commit(self.repo, {"src/Service.java": "class S { int f() { return 1; } }\n", "src/app.ts": "export function run() { return 1; }\n", "src/state.py": "register_global(1)\n", "docs/note.md": "v1\n"}, "lang r1")
-        h_java = _commit(self.repo, {"src/Service.java": "class S { int f() { return 2; } }\n"}, "java change")
-        env_j = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
-        p_java = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/Service.java", "line": 1, "title": "Fix f"}], current_base_sha=self.base_sha, current_head_sha=h_java, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
-        self.assertEqual((p_java.mode, p_java.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
-        _git(self.repo, "checkout", h1)
-        h_ts = _commit(self.repo, {"src/app.ts": "export function run() { return 2; }\n"}, "ts change")
-        p_ts = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/app.ts", "line": 1, "title": "Fix run"}], current_base_sha=self.base_sha, current_head_sha=h_ts, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
-        self.assertEqual((p_ts.mode, p_ts.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
-        _git(self.repo, "checkout", h1)
-        h_mod = _commit(self.repo, {"src/state.py": "register_global(2)\n"}, "unattributable top-level py call")
-        p_mod = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/state.py", "line": 1, "title": "Fix state"}], current_base_sha=self.base_sha, current_head_sha=h_mod, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
-        self.assertEqual((p_mod.mode, p_mod.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
+        _git(self.repo, "checkout", "-b", "round5-gate", self.base_sha)
+        h1 = _commit(self.repo, {"src/svc.py": "def run():\n    return 1\n", "config/settings.yaml": "timeout: 5\n", "config/app.json": '{"a": 1}\n', "pyproject.toml": "[tool.x]\nv = 1\n", "tests/test_svc.py": "def test_ok():\n    assert True\n", "docs/note.md": "v1\n"}, "r5 base")
+        env_cl = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+        env_cx = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h1, policy_digest=digest, lane="codex", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+
+        # 1. Tool-less reviewer (worktree_read_access=False) fails closed with DELTA_WORKTREE_ACCESS_REQUIRED on code, config (.yaml/.json/.toml), and tests; Codex (worktree_read_access=True) stays eligible.
+        for path, updated in (("src/svc.py", "def run():\n    return 2\n"), ("config/settings.yaml", "timeout: 10\n"), ("config/app.json", '{"a": 2}\n'), ("pyproject.toml", "[tool.x]\nv = 2\n"), ("tests/test_svc.py", "def test_ok():\n    assert 1 == 1\n")):
+            with self.subTest(non_doc_path=path):
+                _git(self.repo, "checkout", h1)
+                h2 = _commit(self.repo, {path: updated}, f"edit {path}")
+                finding = [{"finding_id": "F1", "severity": "P1", "file": path, "line": 1, "title": "Fix issue", "detail": "Concrete explanation of what must change."}]
+                p_cl = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_cl, prior_findings=finding, current_base_sha=self.base_sha, current_head_sha=h2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=False)
+                p_cx = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_cx, prior_findings=finding, current_base_sha=self.base_sha, current_head_sha=h2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="codex", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=True)
+                self.assertEqual((p_cl.mode, p_cl.reason_code, p_cx.mode, p_cx.reason_code), ("full", "DELTA_WORKTREE_ACCESS_REQUIRED", "delta", "ELIGIBLE_DELTA"))
+
+        # 2. Doc-only fix round (.md/.rst/.txt) stays eligible for tool-less reviewer; prior blocker detail rendered (and bounded/sanitized); missing detail fails closed to PRIOR_BLOCKER_DETAIL_UNAVAILABLE.
         _git(self.repo, "checkout", h1)
         h_doc = _commit(self.repo, {"docs/note.md": "v2\n"}, "doc-only fix")
-        p_doc = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "docs/note.md", "line": 1, "title": "Fix doc"}], current_base_sha=self.base_sha, current_head_sha=h_doc, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
-        self.assertTrue(p_doc.is_delta and "do not add a `finding_id` key" in p_doc.prompt_section)
+        long_detail = "<!-- hidden -->Line one.\n\nLine two with details " + ("x" * 700)
+        p_doc = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_cl, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "docs/note.md", "line": 1, "title": "Fix doc", "detail": long_detail}], current_base_sha=self.base_sha, current_head_sha=h_doc, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=False)
+        self.assertTrue(p_doc.is_delta and "do not add a `finding_id` key" in p_doc.prompt_section and "  Detail: Line one. Line two with details " in p_doc.prompt_section and "<!-- hidden -->" not in p_doc.prompt_section and len(p_doc.prior_findings[0].detail) <= dp.MAX_PRIOR_FINDING_DETAIL_CHARS)
+        p_no_detail = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_cl, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "docs/note.md", "line": 1, "title": "Fix doc"}], current_base_sha=self.base_sha, current_head_sha=h_doc, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=False)
+        self.assertEqual((p_no_detail.mode, p_no_detail.reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))
 
-        # 2. Claude live guardrail accepts a P1 blocker citing an unchanged external caller supplied via delta caller excerpts.
-        _git(self.repo, "checkout", "-b", "caller-guardrail", self.base_sha)
-        hc1 = _commit(self.repo, {"src/svc.py": "def compute_fee(x):\n    return x\n", "src/ext_caller.py": "from src.svc import compute_fee\nOUT = compute_fee(5)\n"}, "svc r1")
-        hc2 = _commit(self.repo, {"src/svc.py": "def compute_fee(x, y):\n    return x + y\n"}, "svc r2 breaking caller")
-        r1_svc, _ = self._run("claude", hc1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{"severity": "P1", "title": "Fix fee", "file": "src/svc.py", "line": 2, "detail": "Needs second parameter validation."}]), dry_run=True, changed_files=("src/svc.py",))
-        caller_finding = {"severity": "P1", "title": "Caller broken by new required parameter", "file": "src/ext_caller.py", "line": 2, "detail": "compute_fee now requires 2 args but src/ext_caller.py passes 1."}
-        # Note diff_context.changed_files only contains src/svc.py (NOT src/ext_caller.py).
-        r2_svc, _ = self._run("claude", hc2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_svc.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [caller_finding]), dry_run=True, changed_files=("src/svc.py",))  # type: ignore[attr-defined]
-        self.assertEqual((r2_svc.audit_mode, r2_svc.verdict), ("delta", "BLOCKED"))  # type: ignore[attr-defined]
-        _git(self.repo, "checkout", self.head2)
-
-    def test_round4_ast_hunk_attribution_same_file_callers_and_colon_paths(self) -> None:
-        digest = de.compute_policy_digest(blocker_severities=("P0", "P1", "P2"), policy_version="v1")
-        _git(self.repo, "checkout", "-b", "round4-callers", self.base_sha)
-        pad = "".join(f"PAD_{i} = {i}\n" for i in range(40))
-        mod_r1 = "def helper():\n    return 1\n\ndef compute_fee(x):\n    return x\n\n" + pad + "def far_caller():\n    return compute_fee(9)  # SAME_FILE_FAR_CALLER\n\nfeature_flag = False\n"
-        h1 = _commit(
-            self.repo,
-            {
-                "src/mod.py": mod_r1,
-                "src/flag_user.py": "from src.mod import feature_flag\nACTIVE = bool(feature_flag)  # FLAG_REF_SENTINEL\n",
-                "src/v1:caller.py": "from src.mod import compute_fee\nCOLON_OUT = compute_fee(7)  # COLON_PATH_SENTINEL\n",
-                "src/helper_user.py": "from src.mod import helper\nH = helper()  # HELPER_SHOULD_NOT_APPEAR\n",
-            },
-            "round4 r1",
-        )
-        env = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
-
-        # 1. Lowercase module-level assignment after def attributes to feature_flag (not helper) and pulls in flag_user.py.
-        h_flag = _commit(self.repo, {"src/mod.py": mod_r1.replace("feature_flag = False", "feature_flag = True")}, "toggle feature_flag")
-        p_flag = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/mod.py", "line": 49, "title": "Fix flag"}], current_base_sha=self.base_sha, current_head_sha=h_flag, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
-        self.assertTrue(p_flag.is_delta and "FLAG_REF_SENTINEL" in p_flag.prompt_section and "HELPER_SHOULD_NOT_APPEAR" not in p_flag.prompt_section)
-
-        # 2. Unchanged call site far down in same changed file + colon-containing caller path both captured cleanly via git grep -z.
-        _git(self.repo, "checkout", h1)
-        h_fee = _commit(self.repo, {"src/mod.py": mod_r1.replace("return x", "return x * 2")}, "change compute_fee")
-        p_fee = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/mod.py", "line": 5, "title": "Fix compute_fee"}], current_base_sha=self.base_sha, current_head_sha=h_fee, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
-        self.assertTrue(p_fee.is_delta and "SAME_FILE_FAR_CALLER" in p_fee.prompt_section and "COLON_PATH_SENTINEL" in p_fee.prompt_section and "src/v1:caller.py" in p_fee.supplied_context_paths)
-
-        # 3. Module-level dunder (__all__) or unattributable top-level statement after a def fails closed (never misattributes to preceding def).
-        _git(self.repo, "checkout", h1)
-        h_dunder = _commit(self.repo, {"src/mod.py": mod_r1 + '__all__ = ["compute_fee"]\n'}, "add __all__")
-        p_dunder = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/mod.py", "line": 5, "title": "Fix exports"}], current_base_sha=self.base_sha, current_head_sha=h_dunder, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
-        self.assertEqual((p_dunder.mode, p_dunder.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
+        # 3. Live comment missing explanation paragraph under Finding ID fails closed to PRIOR_BLOCKER_DETAIL_UNAVAILABLE; Claude guardrail accepts untouched prior-blocker path from supplied_context_paths.
+        r1_doc, _ = self._run("claude", h1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{"severity": "P1", "title": "Fix svc", "file": "src/svc.py", "line": 2, "detail": "Return validated value instead of constant 1."}]), dry_run=True, changed_files=("src/svc.py", "docs/note.md"))
+        stripped_comment = "\n".join(line for line in r1_doc.comment_body.splitlines() if "Return validated value" not in line)  # type: ignore[attr-defined]
+        r2_missing_det, _ = self._run("claude", h_doc, [{"user": {"login": "claude-audit-bot[bot]"}, "body": stripped_comment}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, changed_files=("docs/note.md",))
+        self.assertEqual((r2_missing_det.audit_mode, r2_missing_det.delta_reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))  # type: ignore[attr-defined]
+        still_broken = {"severity": "P1", "title": "Fix svc", "file": "src/svc.py", "line": 2, "detail": "Still returns constant 1 despite doc-only commit."}
+        r2_guard, _ = self._run("claude", h_doc, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_doc.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [still_broken]), dry_run=True, changed_files=("docs/note.md",))  # type: ignore[attr-defined]
+        self.assertEqual((r2_guard.audit_mode, r2_guard.verdict), ("delta", "BLOCKED"))  # type: ignore[attr-defined]
         _git(self.repo, "checkout", self.head2)
 
     def test_spoofed_author_cross_lane_and_all_fail_closed_fallbacks(self) -> None:
