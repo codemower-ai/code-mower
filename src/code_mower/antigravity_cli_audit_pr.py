@@ -430,6 +430,8 @@ def _reviewed_diff_valid_lines(
 def _diff_has_non_hunk_marker(diff_text: str, *, gitlink_only: bool = False) -> bool:
     old_remaining = 0
     new_remaining = 0
+    section_has_mode_change = False
+    section_has_hunk = False
     for raw in diff_text.split("\n"):
         if old_remaining > 0 or new_remaining > 0:
             if raw.startswith("+") and new_remaining > 0:
@@ -446,6 +448,12 @@ def _diff_has_non_hunk_marker(diff_text: str, *, gitlink_only: bool = False) -> 
                 continue
             old_remaining = 0
             new_remaining = 0
+        if raw.startswith("diff --git "):
+            if not gitlink_only and section_has_mode_change and not section_has_hunk:
+                return True
+            section_has_mode_change = False
+            section_has_hunk = False
+            continue
         is_gitlink = (
             (raw.startswith("index ") and raw.endswith(" 160000"))
             or raw in ("new file mode 160000", "deleted file mode 160000", "old mode 160000", "new mode 160000")
@@ -456,9 +464,12 @@ def _diff_has_non_hunk_marker(diff_text: str, *, gitlink_only: bool = False) -> 
         if not gitlink_only and (
             raw.startswith("GIT binary patch")
             or (raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ"))
-            or raw.startswith(("rename from ", "rename to ", "copy from ", "copy to ", "old mode ", "new mode "))
+            or raw.startswith(("rename from ", "rename to ", "copy from ", "copy to "))
         ):
             return True
+        if not gitlink_only and raw.startswith(("old mode ", "new mode ")):
+            section_has_mode_change = True
+            continue
         match = _UNIFIED_HUNK_HEADER_RE.match(raw)
         if match is not None:
             old_count_text = match.group("old_count")
@@ -469,7 +480,8 @@ def _diff_has_non_hunk_marker(diff_text: str, *, gitlink_only: bool = False) -> 
             if parsed_new_rem == 0 or parsed_new_line >= 1:
                 old_remaining = parsed_old
                 new_remaining = parsed_new_rem
-    return False
+                section_has_hunk = True
+    return not gitlink_only and section_has_mode_change and not section_has_hunk
 
 
 def diff_has_gitlink(diff_text: str) -> bool:
