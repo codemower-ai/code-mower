@@ -1762,11 +1762,10 @@ def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_onl
 
 
 def _p2_cap_enabled_for_config(config: Mapping[str, Any]) -> bool:
-    from .config import configured_blocker_severities, p2_cap_config_from_config
+    from .config import effective_blocker_severities_from_config, p2_cap_config_from_config
     if p2_cap_config_from_config(config).p2_round_limit is None:
         return False
-    blockers = configured_blocker_severities(config)
-    return blockers is None or "P2" in blockers
+    return "P2" in effective_blocker_severities_from_config(config)
 
 
 def _gate_workflow_entry(
@@ -1824,6 +1823,7 @@ def _gate_workflow_entry(
     raw_audit = dict(config.get("audit") or {})
     explicit_null_p2_limit = "p2_round_limit" in raw_audit and raw_audit["p2_round_limit"] is None
     raw_audit.pop("blocker_severities", None)
+    raw_audit.pop("policy_profile", None)
     if explicit_null_p2_limit:
         raw_audit.pop("p2_round_limit", None)
         entry["p2_round_limit_explicit_null"] = True
@@ -3556,8 +3556,10 @@ def render_init_plan(
             from .context_contract import normalize_policy as _normalize_context_policy
             from .p2_gate_bridge import p2_cap_json_from_config as _p2_cap_json_from_config
             reusable_p2_enabled = _p2_cap_enabled_for_config(config)
-            reusable_ci_wfs = _discover_pr_ci_workflows(repo_root) if reusable_p2_enabled else ()
-            reusable_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True) if reusable_p2_enabled else ()
+            cur_ci_wfs = _discover_pr_ci_workflows(repo_root)
+            cur_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True)
+            reusable_ci_wfs = cur_ci_wfs if reusable_p2_enabled else ()
+            reusable_req_ci_wfs = cur_req_ci_wfs if reusable_p2_enabled else ()
             legacy_ci_wfs = _discover_pr_ci_workflows(repo_root, legacy_v1110=True)
             legacy_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True, legacy_v1110=True)
             current_p2_json = _p2_cap_json_from_config(
@@ -3574,13 +3576,16 @@ def render_init_plan(
                 raw_audit = dict(config.get("audit") or {})
                 if not ("p2_round_limit" in raw_audit and raw_audit["p2_round_limit"] is None):
                     raw_audit.pop("blocker_severities", None)
-                    accepted_p2_jsons.append(
-                        _p2_cap_json_from_config(
-                            {**config, "audit": raw_audit},
-                            owner_decision_label=owner_surface["owner_decision_label"],
-                            ci_workflows=legacy_req_ci_wfs,
+                    raw_audit.pop("policy_profile", None)
+                    unfiltered_cfg = {**config, "audit": raw_audit}
+                    for req_wfs in (cur_req_ci_wfs, legacy_req_ci_wfs):
+                        accepted_p2_jsons.append(
+                            _p2_cap_json_from_config(
+                                unfiltered_cfg,
+                                owner_decision_label=owner_surface["owner_decision_label"],
+                                ci_workflows=req_wfs,
+                            )
                         )
-                    )
             _ctx_pol = _normalize_context_policy(config.get("context"))
             gate_lanes_json = json.dumps(
                 [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")],
@@ -3627,8 +3632,9 @@ def render_init_plan(
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
             explicit_enable_app = use_github_app_token not in (None, False)
+            cur_default_wf_runs = tuple(dict.fromkeys((*code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS, *cur_ci_wfs)))
             legacy_default_wf_runs = tuple(dict.fromkeys((*code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS, *legacy_ci_wfs)))
-            if detected_gate is None and preserved_wf_runs == legacy_default_wf_runs:
+            if detected_gate is None and preserved_wf_runs in (cur_default_wf_runs, legacy_default_wf_runs):
                 preserved_wf_runs = None
             merged_wf_runs = tuple(dict.fromkeys((*(preserved_wf_runs or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS), *reusable_ci_wfs)))
             try:

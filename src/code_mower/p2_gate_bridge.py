@@ -16,18 +16,28 @@ from .p2_cap import AuditRoundRecord, P2_CAP_GRADUATION_MARKER_PREFIX, P2Followu
 from .p2_graduation import CommandRunner, GhP2GraduationIO, P2GraduationIO, _check_int, _check_repo, _check_sha, _default_runner, _normalize_trusted_authors, _truncate_desc, execute_p2_graduation
 
 try:
-    from .config import DEFAULT_P2_FOLLOWUP_ISSUE, DEFAULT_P2_LIMIT_REQUIRE_OWNER, P2CapConfig, configured_blocker_severities, p2_cap_config_from_config, parse_p2_followup_issue, parse_p2_limit_require_owner, parse_p2_round_limit
+    from .config import DEFAULT_P2_FOLLOWUP_ISSUE, DEFAULT_P2_LIMIT_REQUIRE_OWNER, P2CapConfig, effective_blocker_severities_from_config, p2_cap_config_from_config, parse_p2_followup_issue, parse_p2_limit_require_owner, parse_p2_round_limit
 except ImportError:  # pragma: no cover - standalone tools/ copy fallback
     DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = False, "auto"
     _POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
-    def configured_blocker_severities(config: Mapping[str, Any]) -> frozenset[str] | None:
+    _PROFILE_BLOCKERS = {"solo": frozenset({"P0", "P1"}), "team": frozenset({"P0", "P1", "P2"}), "regulated": frozenset({"P0", "P1", "P2"})}
+    def effective_blocker_severities_from_config(config: Mapping[str, Any]) -> frozenset[str]:
         raw_audit = config.get("audit")
-        if not isinstance(raw_audit, Mapping) or "blocker_severities" not in raw_audit:
-            return None
-        raw_bs = raw_audit.get("blocker_severities")
-        if not isinstance(raw_bs, list) or not all(isinstance(s, str) and s.strip() for s in raw_bs):
-            raise ValueError("audit.blocker_severities must be a list of severities")
-        return frozenset(s.strip().upper() for s in raw_bs)
+        if not isinstance(raw_audit, Mapping):
+            return frozenset({"P0", "P1", "P2"})
+        parsed: frozenset[str] | None = None
+        if "blocker_severities" in raw_audit:
+            raw_bs = raw_audit.get("blocker_severities")
+            if not isinstance(raw_bs, list) or not all(isinstance(s, str) and s.strip() for s in raw_bs):
+                raise ValueError("audit.blocker_severities must be a list of severities")
+            parsed = frozenset(s.strip().upper() for s in raw_bs)
+        prof: frozenset[str] | None = None
+        if "policy_profile" in raw_audit:
+            raw_prof = raw_audit.get("policy_profile")
+            if not isinstance(raw_prof, str) or raw_prof.strip().lower() not in _PROFILE_BLOCKERS:
+                raise ValueError("audit.policy_profile must be a valid policy profile")
+            prof = _PROFILE_BLOCKERS[raw_prof.strip().lower()]
+        return (parsed | prof if prof is not None else parsed) if parsed is not None else (prof or frozenset({"P0", "P1", "P2"}))
     @dataclass(frozen=True)
     class P2CapConfig:  # type: ignore[no-redef]
         p2_round_limit: int | None = 6
@@ -76,6 +86,7 @@ _AUXILIARY_WORKFLOW_BASENAMES = frozenset({
         "builder-provenance",
         "builder-lineage-producer",
         "blind-review-artifacts-dry-run",
+        "code-mower-standalone-shadow",
         "private-standalone-shadow",
         "hosted-bridge",
         "saas-reviewer-labeler",
@@ -128,8 +139,7 @@ def _normalize_ci_workflows(raw: Any) -> tuple[str, ...]:
 def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] = ()) -> str:
     """Serialize validated P2-cap gate configuration for workflow env injection."""
     cfg = p2_cap_config_from_config(config)
-    blockers = configured_blocker_severities(config)
-    effective_limit = None if (blockers is not None and "P2" not in blockers) else cfg.p2_round_limit
+    effective_limit = None if "P2" not in effective_blocker_severities_from_config(config) else cfg.p2_round_limit
     lbl = _check_owner_label(owner_decision_label.strip()) if owner_decision_label and owner_decision_label.strip() else ""
     payload: dict[str, Any] = {"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": effective_limit}
     if effective_limit is not None and (wf_list := list(_normalize_ci_workflows(ci_workflows))):
