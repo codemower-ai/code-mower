@@ -1018,6 +1018,7 @@ exit 0
                 GITHUB_WORKFLOW_REF=f"{REPO}/{pub.SOURCE_WORKFLOW}@refs/heads/main",
                 CODE_MOWER_LOCAL_AUDIT_LANE="claude",
                 CODE_MOWER_AUDIT_STAGE_PATH=str(staged),
+                CODE_MOWER_PUBLICATION_CONFIG=str(Path(tmp) / "code-mower.yml"),
             )
             pub.stage(path, token="fixture", lane="claude", env=env, io=api)
             value = pub.validate(staged.read_text(), pub.digest(staged.read_text()))
