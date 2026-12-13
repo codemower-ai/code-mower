@@ -934,12 +934,21 @@ class PreflightTests(unittest.TestCase):
                 (rc_insuff, insuff_payload["verdict"], insuff_payload["status"], insuff_payload["review_limitation"], insuff_payload["findings_total"], insuff_payload["lanes"][0]["blocking_count"]),
                 (1, "blocked", "insufficient_context", "insufficient_context", 0, 0),
             )
+            self.assertIn("unmounted helper definition", insuff_payload["lanes"][0]["review_limitation_detail"])
             rc_insuff_txt, insuff_txt, _ = _run_main(
                 ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--fail-on", "p0"],
                 runner=lambda _req: insuff_body,
             )
             self.assertEqual(rc_insuff_txt, 1)
             self.assertIn("insufficient diff-only context", insuff_txt)
+            self.assertIn("unmounted helper definition", insuff_txt)
+            # Unsafe code excerpts in INSUFFICIENT_CONTEXT summary fail closed to a safe placeholder.
+            unsafe_insuff = {"verdict": "blocked", "summary": "INSUFFICIENT_CONTEXT: ```def secret(): return 1```", "findings": []}
+            _, out_unsafe_insuff, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"],
+                runner=lambda _req: unsafe_insuff,
+            )
+            self.assertNotIn("secret", json.loads(out_unsafe_insuff)["lanes"][0]["review_limitation_detail"])
 
 
 if __name__ == "__main__":

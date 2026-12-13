@@ -301,7 +301,7 @@ def run_replay(
         if dry_run:
             rows.append({**base, "status": "planned", "planned_lanes": list(selected), "lanes": [], "findings_total": 0})
             continue
-        lane_rows, succeeded, had_err, c_total = [], {}, False, 0
+        lane_rows, succeeded, had_err, had_incomplete, c_total = [], {}, False, False, 0
         for ln in selected:
             req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds)
             try:
@@ -314,10 +314,18 @@ def run_replay(
             c_total += len(full_findings)
             for f in full_findings:
                 sev_counts[f["severity"]] += 1
-            if payload.get("review_limitation") != "insufficient_context":
+            is_incomplete = payload.get("review_limitation") == "insufficient_context"
+            if is_incomplete:
+                had_incomplete = True
+            else:
                 succeeded[ln] = full_findings
-            lane_rows.append({"status": "ok", **payload})
-        err_n, ok_n, status = (err_n + 1, ok_n, "error") if had_err else (err_n, ok_n + 1, "ok")
+            lane_rows.append({"status": "incomplete" if is_incomplete else "ok", **payload})
+        if had_err:
+            err_n, status = err_n + 1, "error"
+        elif had_incomplete:
+            status = "incomplete"
+        else:
+            ok_n, status = ok_n + 1, "ok"
         if include_pairwise:
             for i, a in enumerate(ordered_selected):
                 for b in ordered_selected[i + 1 :]:
@@ -370,11 +378,15 @@ def render_replay_text(report: ReplayReport) -> str:
             else:
                 verdict = str(ln.get("verdict", "pass")).upper()
                 total = int(ln.get("findings_total", len(ln["findings"])))
-                note = (
-                    " — insufficient diff-only context (review incomplete; excluded from comparisons)"
-                    if ln.get("review_limitation") == "insufficient_context"
-                    else (" — blocked with no structured findings" if verdict == "BLOCKED" and total == 0 else "")
-                )
+                if ln.get("review_limitation") == "insufficient_context":
+                    detail = str(ln.get("review_limitation_detail") or "").strip()
+                    note = (
+                        f" — insufficient diff-only context ({detail}; review incomplete; excluded from comparisons)"
+                        if detail
+                        else " — insufficient diff-only context (review incomplete; excluded from comparisons)"
+                    )
+                else:
+                    note = " — blocked with no structured findings" if verdict == "BLOCKED" and total == 0 else ""
                 lines.append(f"    [{ln['lane']}] {verdict} (blocking={ln.get('blocking_count', 0)}, findings_total={total}){note}")
             lines.extend(f"      - [{f['severity']}] {f['title']} -- {f['file']}:{f['line']}" if f["line"] else f"      - [{f['severity']}] {f['title']} -- {f['file']}" for f in ln["findings"])
             if ln.get("findings_truncated"):
@@ -417,7 +429,7 @@ def main(argv: list[str] | None = None, *, runner: preflight.RunnerCallable | No
     print(report.to_json() if want_json else render_replay_text(report), end="\n" if want_json else "")
     if report.dry_run:
         return EXIT_FAILED if (report.commits_errored > 0 and not any(c["status"] == "planned" for c in report.commits)) else EXIT_OK
-    attempted = report.commits_ok + report.commits_errored
+    attempted = sum(1 for c in report.commits if c["status"] in {"ok", "error", "incomplete"})
     succeeded_reviews = sum(1 for c in report.commits for ln in c["lanes"] if ln.get("status") == "ok")
     return EXIT_FAILED if (attempted > 0 and succeeded_reviews == 0) else EXIT_OK
 

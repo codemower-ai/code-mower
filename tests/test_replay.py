@@ -391,8 +391,18 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(rep_insuff.cross_vendor["pairs"]["antigravity_vs_codex"]["comparable_commits"], 0)
             self.assertEqual(rep_insuff.cross_vendor["pairs"]["claude_vs_codex"]["comparable_commits"], 1)
             agy_row = next(ln for ln in rep_insuff.commits[0]["lanes"] if ln["lane"] == "antigravity")
-            self.assertEqual((agy_row["verdict"], agy_row["review_limitation"]), ("blocked", "insufficient_context"))
-            self.assertIn("insufficient diff-only context", replay.render_replay_text(rep_insuff))
+            self.assertEqual((agy_row["status"], agy_row["verdict"], agy_row["review_limitation"]), ("incomplete", "blocked", "insufficient_context"))
+            self.assertIn("missing unmounted helper", agy_row["review_limitation_detail"])
+            self.assertEqual((rep_insuff.commits_ok, rep_insuff.commits[0]["status"]), (0, "incomplete"))
+            insuff_txt = replay.render_replay_text(rep_insuff)
+            self.assertIn("insufficient diff-only context", insuff_txt)
+            self.assertIn("missing unmounted helper", insuff_txt)
+            # Antigravity-only replay where every review is incomplete exits non-zero (EXIT_FAILED).
+            rc_all_incomplete, out_all_incomplete, _ = _run_cli(
+                ["--repo", str(repo), "--last", "1", "--lanes", "antigravity", "--json"],
+                runner=insufficient_runner,
+            )
+            self.assertEqual((rc_all_incomplete, json.loads(out_all_incomplete)["commits_ok"]), (replay.EXIT_FAILED, 0))
 
 
 if __name__ == "__main__":

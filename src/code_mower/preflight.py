@@ -932,7 +932,12 @@ def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: 
         "findings_truncated": findings_truncated, "findings": sanitized,
     }
     if insufficient_context:
+        raw_detail = raw_summary.split(":", 1)[1].strip()
+        safe_detail = audit_publication.sanitize_finding_title(raw_detail) if raw_detail else ""
+        if safe_detail in {"", audit_publication.REDACTED_TITLE, audit_publication.REDACTED_VALUE}:
+            safe_detail = "unmounted repository context required to verify diff"
         payload["review_limitation"] = "insufficient_context"
+        payload["review_limitation_detail"] = safe_detail
     return payload, prepared
 
 
@@ -1150,11 +1155,15 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
             )
     lines.extend([f"Fail-on threshold: {report['fail_on']}", ""])
     for lane_item in report["lanes"]:
-        limitation_note = (
-            " — insufficient diff-only context (review incomplete; no code defects reported)"
-            if lane_item.get("review_limitation") == "insufficient_context"
-            else ""
-        )
+        if lane_item.get("review_limitation") == "insufficient_context":
+            detail = str(lane_item.get("review_limitation_detail") or "").strip()
+            limitation_note = (
+                f" — insufficient diff-only context ({detail}; review incomplete; no code defects reported)"
+                if detail
+                else " — insufficient diff-only context (review incomplete; no code defects reported)"
+            )
+        else:
+            limitation_note = ""
         lines.append(
             f"Lane {lane_item['lane']} ({lane_item['vendor_family']}): {lane_item['verdict'].upper()} "
             f"(blocking={lane_item['blocking_count']}, findings_total={lane_item['findings_total']}){limitation_note}"
