@@ -279,8 +279,9 @@ def _match_multi_vendor(
     succeeded: Mapping[str, Sequence[Mapping[str, Any]]], lanes: Sequence[str]
 ) -> tuple[int, dict[str, int]]:
     deduped = {ln: _dedup_findings(succeeded[ln]) for ln in lanes}
-    matched_by_lane: dict[str, set[int]] = {ln: set() for ln in lanes}
     parent: dict[tuple[str, int], tuple[str, int]] = {}
+    comp_lanes: dict[tuple[str, int], set[str]] = {}
+    matched_by_lane: dict[str, set[int]] = {ln: set() for ln in lanes}
 
     def _find(x: tuple[str, int]) -> tuple[str, int]:
         while parent.get(x, x) != x:
@@ -289,17 +290,25 @@ def _match_multi_vendor(
             x = parent[x]
         return x
 
-    def _union(a: tuple[str, int], b: tuple[str, int]) -> None:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            parent[rb] = ra
-
+    candidates: list[tuple[int, str, int, str, int, str, int]] = []
     for idx_a, lane_a in enumerate(lanes):
         for lane_b in lanes[idx_a + 1 :]:
             for ia, ib in _match_pair_indices(deduped[lane_a], deduped[lane_b]):
-                matched_by_lane[lane_a].add(ia)
-                matched_by_lane[lane_b].add(ib)
-                _union((lane_a, ia), (lane_b, ib))
+                la, lb = int(deduped[lane_a][ia]["line"]), int(deduped[lane_b][ib]["line"])
+                candidates.append((abs(la - lb), str(deduped[lane_a][ia]["file"]), min(la, lb), lane_a, ia, lane_b, ib))
+    for _, _, _, lane_a, ia, lane_b, ib in sorted(candidates):
+        node_a, node_b = (lane_a, ia), (lane_b, ib)
+        ra, rb = _find(node_a), _find(node_b)
+        lanes_a = comp_lanes.setdefault(ra, {lane_a})
+        lanes_b = comp_lanes.setdefault(rb, {lane_b})
+        if ra == rb:
+            continue
+        if lanes_a.isdisjoint(lanes_b):
+            parent[rb] = ra
+            lanes_a.update(lanes_b)
+            del comp_lanes[rb]
+            matched_by_lane[lane_a].add(ia)
+            matched_by_lane[lane_b].add(ib)
 
     shared_roots = {_find((ln, i)) for ln, idxs in matched_by_lane.items() for i in idxs}
     unique_only = {ln: len(deduped[ln]) - len(matched_by_lane[ln]) for ln in lanes}

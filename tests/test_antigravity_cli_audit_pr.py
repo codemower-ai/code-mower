@@ -405,7 +405,7 @@ Usage of agy:
         self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_model(env={"CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-xhigh", "ANTIGRAVITY_MODEL": "gemini-4-neon-low"}), "gemini-4-neon-xhigh")
         self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_model(env={"ANTIGRAVITY_MODEL": "gemini-4-neon-medium"}), "gemini-4-neon-medium")
         deny_rules = antigravity_cli_audit_pr.ANTIGRAVITY_SESSION_SETTINGS_OBJECT["permissions"]["deny"]
-        self.assertTrue(all(r in deny_rules for r in ("command(*)", "write_file(*)", "read_url(*)", "mcp(*)")))
+        self.assertTrue(all(r in deny_rules for r in ("command(*)", "write_file(*)", "read_url(*)", "mcp(*)", "unsandboxed(*)")))
         rel_argv = antigravity_cli_audit_pr.build_antigravity_audit_argv(command="agy", workspace_dir=Path("/tmp/w"), prompt_instruction="p", schema_path=Path("s.json"), settings_path=Path("cfg.json"))
         self.assertTrue(Path(rel_argv[rel_argv.index("--json-schema") + 1]).is_absolute() and Path(rel_argv[rel_argv.index("--settings") + 1]).is_absolute())
         for bad_model in ("claude-opus-5-5-high", "gpt-5", "", "--evil", "gemini 4"):

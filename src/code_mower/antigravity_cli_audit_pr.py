@@ -60,6 +60,7 @@ ANTIGRAVITY_SESSION_SETTINGS_OBJECT: dict[str, Any] = {
             "execute_url(*)",
             "download_url(*)",
             "mcp(*)",
+            "unsandboxed(*)",
         ],
     },
 }

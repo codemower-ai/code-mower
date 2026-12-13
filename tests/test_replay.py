@@ -361,6 +361,16 @@ class ReplayTests(unittest.TestCase):
             rep3 = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=multi_runner)
             self.assertEqual((rep3.cross_vendor["comparable_commits"], rep3.cross_vendor["both"], rep3.cross_vendor["claude_only"], rep3.cross_vendor["codex_only"], rep3.cross_vendor["antigravity_only"]), (1, 1, 0, 1, 1))
             self.assertIn("antigravity_only=1", replay.render_replay_text(rep3))
+            # Shared groups stay capped at one finding per lane (no transitive same-lane collapse).
+            shared_n, uniq_n = replay._match_multi_vendor(
+                {
+                    "claude": [{"file": "a.py", "line": 10, "severity": "P1", "title": "A1"}, {"file": "a.py", "line": 20, "severity": "P1", "title": "A2"}],
+                    "codex": [{"file": "a.py", "line": 15, "severity": "P1", "title": "B1"}],
+                    "antigravity": [{"file": "a.py", "line": 20, "severity": "P1", "title": "C1"}],
+                },
+                ("claude", "codex", "antigravity"),
+            )
+            self.assertEqual((shared_n, uniq_n), (2, {"claude": 0, "codex": 0, "antigravity": 0}))
 
 
 if __name__ == "__main__":
