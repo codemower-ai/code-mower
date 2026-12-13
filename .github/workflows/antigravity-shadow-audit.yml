@@ -89,7 +89,7 @@ jobs:
             exit 0
           fi
 
-          prov_json="$(python3 "${GITHUB_WORKSPACE}/tools/antigravity_shadow_helper.py" provenance \
+          prov_json="$("${GITHUB_WORKSPACE}/scripts/dev-python" "${GITHUB_WORKSPACE}/tools/antigravity_shadow_helper.py" provenance \
             --pr-json-file "${pr_file}" \
             --config "${GITHUB_WORKSPACE}/code-mower.yml" \
             --repo "${GITHUB_REPOSITORY}" \
@@ -153,6 +153,7 @@ jobs:
           set -euo pipefail
           probe_path="${HOME}/.local/bin:${CODE_MOWER_LOCAL_AUDIT_PATH}:${PATH}"
           skip_reason=""
+          python_ready="true"
           agy_version=""
           plugin_count=0
           mcp_count=0
@@ -160,8 +161,15 @@ jobs:
           for name in USER LOGNAME SHELL LANG; do
             [ -n "${!name:-}" ] || { skip_reason="missing_runner_env"; break; }
           done
+          if ! PATH="${probe_path}" "${SUPPORT_PATH}/scripts/dev-python" --version >/dev/null 2>&1; then
+            python_ready="false"
+            if [ -z "${skip_reason}" ]; then
+              echo "::notice::Python 3.12+ unavailable via scripts/dev-python; skipping Antigravity shadow audit."
+              skip_reason="python312_unavailable"
+            fi
+          fi
           if [ -z "${skip_reason}" ]; then
-            if ! home_json="$(python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" check-home --home "${HOME}" 2>/dev/null)"; then
+            if ! home_json="$(PATH="${probe_path}" "${SUPPORT_PATH}/scripts/dev-python" "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" check-home --home "${HOME}" 2>/dev/null)"; then
               skip_reason="home_check_failed"
             else
               plugin_count="$(jq -r '.plugin_count' <<< "${home_json}")"
@@ -198,6 +206,7 @@ jobs:
           fi
           {
             echo "skip_reason=${skip_reason}"
+            echo "python_ready=${python_ready}"
             echo "agy_version=${agy_version}"
             echo "plugin_count=${plugin_count}"
             echo "mcp_count=${mcp_count}"
@@ -213,6 +222,7 @@ jobs:
           CODE_MOWER_ANTIGRAVITY_MODEL: ${{ vars.CODE_MOWER_ANTIGRAVITY_MODEL || 'gemini-4-neon-high' }}
           CODE_MOWER_ANTIGRAVITY_TIMEOUT_SECONDS: ${{ vars.CODE_MOWER_ANTIGRAVITY_TIMEOUT_SECONDS || '360' }}
           PREFLIGHT_SKIP_REASON: ${{ steps.preflight.outputs.skip_reason || '' }}
+          PREFLIGHT_PYTHON_READY: ${{ steps.preflight.outputs.python_ready || 'false' }}
           PREFLIGHT_AGY_VERSION: ${{ steps.preflight.outputs.agy_version || '' }}
           PREFLIGHT_PLUGIN_COUNT: ${{ steps.preflight.outputs.plugin_count || '0' }}
           PREFLIGHT_MCP_COUNT: ${{ steps.preflight.outputs.mcp_count || '0' }}
@@ -257,7 +267,7 @@ jobs:
           else
             pre_merge_sha="$(jq -r '.merge_commit_sha // ""' "${live_pr_file}")"
             if [ "${EVENT_NAME}" = "pull_request_target" ]; then
-              live_prov="$(python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" provenance \
+              live_prov="$("${SUPPORT_PATH}/scripts/dev-python" "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" provenance \
                 --pr-json-file "${live_pr_file}" \
                 --config "${SUPPORT_PATH}/code-mower.yml")"
               if [ "$(jq -r '.exclude_auto' <<< "${live_prov}")" = "true" ]; then
@@ -268,8 +278,8 @@ jobs:
           fi
 
           if [ -z "${status_override}" ]; then
-            started_epoch="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
-            command_guard="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+            started_epoch="$("${SUPPORT_PATH}/scripts/dev-python" -c 'import time; print(f"{time.monotonic():.3f}")')"
+            command_guard="$("${SUPPORT_PATH}/scripts/dev-python" -c 'import secrets; print(secrets.token_hex(32))')"
             echo "::stop-commands::${command_guard}"
             audit_exit=0
             "${SUPPORT_PATH}/tools/run_antigravity_audit_pr.sh" \
@@ -280,7 +290,7 @@ jobs:
               --timeout "${timeout_seconds}" \
               --json > "${raw_result}" 2> "${raw_stderr}" || audit_exit=$?
             echo "::${command_guard}::"
-            elapsed_seconds="$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.2f}")' "${started_epoch}")"
+            elapsed_seconds="$("${SUPPORT_PATH}/scripts/dev-python" -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.2f}")' "${started_epoch}")"
 
             if gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" > "${live_pr_file}" 2>/dev/null; then
               post_merge_sha="$(jq -r '.merge_commit_sha // ""' "${live_pr_file}")"
@@ -295,7 +305,34 @@ jobs:
             fi
           fi
 
-          python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" telemetry \
+          if [ "${PREFLIGHT_PYTHON_READY}" != "true" ]; then
+            sa_json="false"
+            if [ "${PR_SELF_AUTHORED}" = "true" ]; then
+              sa_json="true"
+            elif [ "${PR_INCOMPLETE_PROVENANCE}" = "true" ]; then
+              sa_json="null"
+            fi
+            inc_json="false"
+            if [ "${PR_INCOMPLETE_PROVENANCE}" = "true" ]; then
+              inc_json="true"
+            fi
+            jq -n \
+              --arg repo "${GITHUB_REPOSITORY}" \
+              --argjson pr "${PR_NUMBER}" \
+              --arg base_sha "${PR_BASE_SHA}" \
+              --arg base_ref "${PR_BASE_REF}" \
+              --arg head_sha "${PR_HEAD_SHA}" \
+              --arg model "${CODE_MOWER_ANTIGRAVITY_MODEL}" \
+              --arg skip_reason "${skip_reason:-python312_unavailable}" \
+              --argjson timeout "${timeout_seconds}" \
+              --argjson self_authored "${sa_json}" \
+              --argjson incomplete "${inc_json}" \
+              '{schema:"codeMower.antigravityShadowTelemetry.v1",repo:$repo,pr_number:$pr,base_sha:$base_sha,base_ref:$base_ref,head_sha:$head_sha,self_authored:$self_authored,incomplete_provenance:$incomplete,status:"skipped",skip_reason:$skip_reason,audit_exit:null,elapsed_seconds:0.0,timeout_seconds:$timeout,agy_version:"",model:$model,ambient_plugin_count:0,ambient_mcp_count:0,ambient_hook_count:0,full_diff_bytes:null,included_diff_bytes:null,diff_truncated:null,input_tokens:null,thinking_tokens:null,output_tokens:null,result_category:null,verdict:null,findings_count:0,severity_counts:{P0:0,P1:0,P2:0,P3:0}}' \
+              > "${SHADOW_OUT_DIR}/shadow-telemetry.json"
+            exit 0
+          fi
+
+          "${SUPPORT_PATH}/scripts/dev-python" "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" telemetry \
             --out "${SHADOW_OUT_DIR}/shadow-telemetry.json" \
             --raw-result "${raw_result}" \
             --raw-stderr "${raw_stderr}" \
