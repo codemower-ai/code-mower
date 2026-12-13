@@ -398,7 +398,10 @@ jobs:
               r"Local audit pr=([1-9][0-9]*) comment=([1-9][0-9]*) digest=([0-9a-f]{64})"
           )
           full_sha_re = re.compile(r"[0-9a-f]{40}")
-          sha_re = re.compile(rf"(?<![0-9a-f])(?:{re.escape(head_sha)}|{re.escape(short_sha)})(?![0-9a-f])")
+          short_or_full_sha_re = re.compile(r"[0-9a-f]{7,40}")
+          declared_sha_re = re.compile(
+              r"(?im)^\s*(?:head\s+sha|reviewed\s+sha|revision|commit(?:\s+sha)?)\s*[:=]\s*`?([0-9a-f]{7,40})`?(?![0-9a-f])"
+          )
 
           def iter_entries(path):
               raw = json.loads(Path(path).read_text(encoding="utf-8") or "[]")
@@ -408,7 +411,8 @@ jobs:
                       for item in items:
                           if isinstance(item, dict) and isinstance(item.get("body"), str):
                               author = str((item.get("user") or {}).get("login") or "").strip().lower()
-                              yield str(item.get("id") or "").strip(), author, item["body"]
+                              commit_id = str(item.get("commit_id") or "").strip().lower()
+                              yield str(item.get("id") or "").strip(), author, item["body"], commit_id
 
           def matches_lane(body_low):
               if any(lbl in body_low for lbl in lane_labels):
@@ -518,8 +522,37 @@ jobs:
                           receipt_jobs.append(job["name"])
               return len(receipt_jobs) == 1 and receipt_jobs[0] == want_receipt
 
-          def matches_target_verdict(body_low):
-              if not sha_re.search(body_low):
+          def sha_matches(candidate):
+              cand = str(candidate or "").strip().lower()
+              return bool(short_or_full_sha_re.fullmatch(cand)) and head_sha.startswith(cand)
+
+          def matches_target_verdict(body, body_low, review_commit_id=""):
+              if review_commit_id and not sha_matches(review_commit_id):
+                  return False
+              declared_shas = [m.group(1).lower() for m in declared_sha_re.finditer(body_low)]
+              if pub_marker in body:
+                  if body.count(pub_marker) != 1:
+                      return False
+                  try:
+                      pub = json.loads(body.split(pub_marker, 1)[1].split(" -->", 1)[0])
+                  except ValueError:
+                      return False
+                  if (
+                      not isinstance(pub, dict)
+                      or pub.get("pr_number") != pr_number
+                      or norm(pub.get("lane")) not in lane_tokens
+                      or pub.get("verdict") not in expected_verdicts
+                  ):
+                      return False
+                  p_start = str(pub.get("head_sha_start") or "").strip().lower()
+                  p_end = str(pub.get("head_sha_end") or "").strip().lower()
+                  if not (full_sha_re.fullmatch(p_start) and full_sha_re.fullmatch(p_end)):
+                      return False
+                  declared_shas.extend([p_start, p_end])
+              if declared_shas:
+                  if not all(sha_matches(s) for s in declared_shas):
+                      return False
+              elif not (review_commit_id and sha_matches(review_commit_id)):
                   return False
               trailers = []
               for tok in lane_tokens:
@@ -551,14 +584,14 @@ jobs:
               return bool(verdicts) and verdicts.issubset(expected_verdicts)
 
           for is_comment, src in ((True, sys.argv[2]), (False, sys.argv[3])):
-              for item_id, author, body in iter_entries(src):
+              for item_id, author, body, commit_id in iter_entries(src):
                   if not author or author not in trusted_logins:
                       continue
                   if author == "github-actions[bot]":
                       if is_comment and attested_publication(item_id, body):
                           raise SystemExit(10)
                       continue
-                  if matches_target_verdict(body.lower()):
+                  if matches_target_verdict(body, body.lower(), "" if is_comment else commit_id):
                       raise SystemExit(10)
           PY
             rm -f "${comments_file}" "${reviews_file}"

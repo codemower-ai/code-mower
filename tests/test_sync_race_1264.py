@@ -463,6 +463,24 @@ class SyncRace1264Tests(unittest.TestCase):
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
                 ]),
+                ("pre_remove_ignores_old_head_sha_with_current_sha_in_prose", CURRENT_SHA, json.dumps([[
+                    {"id": 108, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {OLD_SHA}\nProse mentions {CURRENT_SHA} as follow-up.\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
+                ("pre_remove_ignores_prose_only_sha_without_revision_header", CURRENT_SHA, json.dumps([[
+                    {"id": 109, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nReviewed prose mentioning {CURRENT_SHA}.\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
+                ("pre_remove_ignores_conflicting_head_sha_declarations", CURRENT_SHA, json.dumps([[
+                    {"id": 110, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {OLD_SHA}\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
             ):
                 with self.subTest(pre_case=pre_case):
                     pdir = root_tmp / pre_case
