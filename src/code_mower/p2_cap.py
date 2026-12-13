@@ -351,7 +351,7 @@ def evaluate_p2_cap(
                     if fid in untouched_curr and fid not in matched_curr:
                         matched_curr.add(fid)
                         relocated += 1
-                    else:
+                    elif fid not in curr_fm:
                         unmatched_touched.append(fid)
                 if unmatched_touched and prev_tm and curr_tm:
                     untouched_by_title: dict[str, list[str]] = {}

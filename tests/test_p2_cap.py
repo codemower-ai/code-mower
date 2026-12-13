@@ -221,6 +221,14 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ]
         ev_reloc, ev_reloc_fix, ev_pub_reloc = p2_cap.evaluate_p2_cap(reloc_only, current_head_sha=h2, p2_round_limit=2), p2_cap.evaluate_p2_cap(reloc_plus_fix, current_head_sha=h2, p2_round_limit=2), p2_cap.evaluate_p2_cap(reloc_pub_ids, current_head_sha=h2, p2_round_limit=2)
         self.assertEqual((ev_reloc.eligible, ev_reloc.counted_rounds, ev_reloc.resolved_progress_count, ev_reloc_fix.eligible, ev_reloc_fix.counted_rounds, ev_reloc_fix.resolved_progress_count, ev_pub_reloc.eligible, ev_pub_reloc.counted_rounds, ev_pub_reloc.resolved_progress_count), (False, 1, 0, True, 2, 1, False, 1, 0))
+        # Surviving ID on a touched file must not be double-counted via title fallback against a new finding on an untouched file.
+        fixed_id = decisions.stable_finding_id("codex", "Unused variable", "src/a.py")
+        surviving_same_title = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 2, True, (pub_a, fixed_id), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"), (fixed_id, "src/a.py")), ("src/a.py",), (), ((pub_a, "Null deref on cache miss"), (fixed_id, "Unused variable"))),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 2, True, (pub_a, pub_b), "2026-04-01T10:02:00Z", ((pub_a, "src/a.py"), (pub_b, "src/b.py")), ("src/a.py",), (), ((pub_a, "Null deref on cache miss"), (pub_b, "Null deref on cache miss"))),
+        ]
+        ev_surv = p2_cap.evaluate_p2_cap(surviving_same_title, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_surv.eligible, ev_surv.counted_rounds, ev_surv.resolved_progress_count), (True, 2, 1))
 
         # 4. Lane ID regex aligned with config.SAFE_IDENTIFIER_RE: accepts >64-char IDs, rejects whitespace/control/markdown chars without echoing.
         long_lane = "lane_" + "a" * 70
