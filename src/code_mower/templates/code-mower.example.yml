@@ -455,9 +455,10 @@ lanes:
       alternate_commands:
         - antigravity
       command_env: ANTIGRAVITY_CLI_COMMAND
-      model_env: ANTIGRAVITY_MODEL
+      model_env: CODE_MOWER_ANTIGRAVITY_MODEL
       model_env_any:
-        - CODE_MOWER_ANTIGRAVITY_MODEL
+        - ANTIGRAVITY_MODEL
+      default_model: gemini-4-neon-high
       prompt_lenses:
         - base-audit
       required_env_truthy:

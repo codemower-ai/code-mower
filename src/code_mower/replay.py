@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import tempfile
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -281,82 +282,232 @@ def _match_cross_vendor(claude_items: Sequence[Mapping[str, Any]], codex_items: 
     return both, len(c_list) - both, len(x_list) - both
 
 
+def _lines_are_connected(lines: Sequence[int]) -> bool:
+    ordered = sorted(lines)
+    return all(ordered[i + 1] - ordered[i] <= LINE_TOLERANCE for i in range(len(ordered) - 1))
+
+
 def _match_cluster_multi_lane(
-    cluster_by_lane: Mapping[str, Mapping[int, Sequence[int]]],
+    cluster: Sequence[tuple[int, str, int]],
     cluster_lanes: Sequence[str],
     matched_by_lane: dict[str, set[int]],
 ) -> int:
-    parent: dict[tuple[str, int], tuple[str, int]] = {}
-    comp_lanes: dict[tuple[str, int], set[str]] = {}
+    nodes = list(cluster)
+    n = len(nodes)
+    groups: list[list[int]] = []
+    owner = [-1] * n
+    # Phase 0: exact same-line (distance 0) groups first so identical-line consensus stays grouped.
+    by_line_lane: dict[int, dict[str, list[int]]] = {}
+    for u, (line_u, lane_u, _) in enumerate(nodes):
+        by_line_lane.setdefault(line_u, {}).setdefault(lane_u, []).append(u)
+    for line_u in sorted(by_line_lane):
+        lmap = by_line_lane[line_u]
+        while True:
+            avail = [ln for ln in cluster_lanes if lmap.get(ln)]
+            if len(avail) < 2:
+                break
+            g = [lmap[ln].pop() for ln in avail]
+            gid = len(groups)
+            groups.append(g)
+            for m in g:
+                owner[m] = gid
 
-    def _find(x: tuple[str, int]) -> tuple[str, int]:
-        while parent.get(x, x) != x:
-            p = parent[x]
-            parent[x] = parent.get(p, p)
-            x = parent[x]
-        return x
+    # Phase 1: O(N) earliest-deadline cross-lane pairing on remaining unmatched nodes.
+    open_s: dict[str, deque[int]] = {ln: deque() for ln in cluster_lanes}
+    for u, (line_u, lane_u, _) in enumerate(nodes):
+        if owner[u] != -1:
+            continue
+        cutoff = line_u - LINE_TOLERANCE
+        for q in open_s.values():
+            while q and nodes[q[0]][0] < cutoff:
+                q.popleft()
+        best: tuple[int, str] | None = None
+        for other_ln in cluster_lanes:
+            if other_ln != lane_u and open_s[other_ln]:
+                cand = (nodes[open_s[other_ln][0]][0], other_ln)
+                if best is None or cand < best:
+                    best = cand
+        if best is not None:
+            _, other_ln = best
+            v = open_s[other_ln].popleft()
+            gid = len(groups)
+            groups.append([v, u])
+            owner[v] = owner[u] = gid
+        else:
+            open_s[lane_u].append(u)
 
-    def _merge_buckets(
-        lane_a: str, idxs_a: Sequence[int], lane_b: str, idxs_b: Sequence[int], *, singletons_only: bool
-    ) -> None:
-        buckets_a: dict[frozenset[str], list[tuple[int, tuple[str, int]]]] = {}
-        for ia in idxs_a:
-            ra = _find((lane_a, ia))
-            la_set = comp_lanes.setdefault(ra, {lane_a})
-            if lane_b in la_set or (singletons_only and len(la_set) != 1):
-                continue
-            buckets_a.setdefault(frozenset(la_set), []).append((ia, ra))
-        if not buckets_a:
-            return
-        buckets_b: dict[frozenset[str], list[tuple[int, tuple[str, int]]]] = {}
-        for ib in idxs_b:
-            rb = _find((lane_b, ib))
-            lb_set = comp_lanes.setdefault(rb, {lane_b})
-            if lane_a in lb_set or (singletons_only and len(lb_set) != 1):
-                continue
-            buckets_b.setdefault(frozenset(lb_set), []).append((ib, rb))
-        if not buckets_b:
-            return
-        key_pairs = sorted(
-            ((len(ka) + len(kb), tuple(sorted(ka)), tuple(sorted(kb)), ka, kb) for ka in buckets_a for kb in buckets_b if ka.isdisjoint(kb))
-        )
-        for _, _, _, ka, kb in key_pairs:
-            qa, qb = buckets_a[ka], buckets_b[kb]
-            while qa and qb:
-                ia, ra = qa.pop()
-                ib, rb = qb.pop()
-                parent[rb] = ra
-                comp_lanes[ra].update(comp_lanes.pop(rb))
-                matched_by_lane[lane_a].add(ia)
-                matched_by_lane[lane_b].add(ib)
+    # Phase 2: O(N) direct attach of unmatched singletons to incomplete groups.
+    attach_by_missing: dict[str, dict[int, list[int]]] = {ln: {} for ln in cluster_lanes}
+    for gid, g in enumerate(groups):
+        g_lanes = {nodes[m][1] for m in g}
+        for ml in cluster_lanes:
+            if ml not in g_lanes:
+                for m in g:
+                    attach_by_missing[ml].setdefault(nodes[m][0], []).append(gid)
+    for u, (line_u, lane_u, _) in enumerate(nodes):
+        if owner[u] != -1:
+            continue
+        m_map = attach_by_missing[lane_u]
+        for dist in range(LINE_TOLERANCE + 1):
+            attached = False
+            for lv in ((line_u,) if dist == 0 else (line_u - dist, line_u + dist)):
+                bucket = m_map.get(lv)
+                while bucket:
+                    gid = bucket[-1]
+                    if len(groups[gid]) >= len(cluster_lanes) or any(nodes[m][1] == lane_u for m in groups[gid]):
+                        bucket.pop()
+                    else:
+                        break
+                if bucket:
+                    gid = bucket.pop()
+                    groups[gid].append(u)
+                    owner[u] = gid
+                    attached = True
+                    break
+            if attached:
+                break
 
-    all_lines = sorted({line for line_map in cluster_by_lane.values() for line in line_map})
-    for dist in range(LINE_TOLERANCE + 1):
-        for singletons_only in (True, False):
-            for base_line in all_lines:
-                if dist == 0:
-                    for i, lane_a in enumerate(cluster_lanes):
-                        idxs_a = cluster_by_lane[lane_a].get(base_line)
-                        if not idxs_a:
+    # Phase 3: bounded augmenting-path search maximizing matched findings (distance tie-break).
+    by_lane_line: dict[str, dict[int, list[int]]] = {ln: {} for ln in cluster_lanes}
+    for u, (line_u, lane_u, _) in enumerate(nodes):
+        by_lane_line[lane_u].setdefault(line_u, []).append(u)
+    cursors: dict[tuple[str, int], int] = {}
+    total_scans = 0
+    scan_budget = max(4096, 64 * n)
+
+    def _chain_groups(node: int, parent: Mapping[int, tuple[int, int] | None]) -> set[int]:
+        used: set[int] = set()
+        curr = node
+        while (step := parent[curr]) is not None:
+            prev_x, gid = step
+            used.add(gid)
+            curr = prev_x
+        return used
+
+    def _apply(end_x: int, sink_op: tuple[str, int, int], parent: Mapping[int, tuple[int, int] | None]) -> None:
+        chain: list[tuple[int, int, int]] = []
+        curr = end_x
+        while (step := parent[curr]) is not None:
+            prev_x, gid = step
+            chain.append((prev_x, curr, gid))
+            curr = prev_x
+        chain.reverse()
+        for prev_x, freed_w, gid in chain:
+            g = groups[gid]
+            g.remove(freed_w)
+            g.append(prev_x)
+            owner[prev_x] = gid
+            owner[freed_w] = -1
+        op, v, gid = sink_op
+        if op == "pair":
+            ngid = len(groups)
+            groups.append([end_x, v])
+            owner[end_x] = owner[v] = ngid
+        elif op == "attach":
+            groups[gid].append(end_x)
+            owner[end_x] = gid
+        elif op == "split":
+            groups[gid].remove(v)
+            ngid = len(groups)
+            groups.append([v, end_x])
+            owner[v] = owner[end_x] = ngid
+
+    def _augment(start_u: int) -> bool:
+        nonlocal total_scans
+        parent: dict[int, tuple[int, int] | None] = {start_u: None}
+        seen_state = {(nodes[start_u][1], nodes[start_u][0])}
+        q: deque[int] = deque([start_u])
+        steps = 0
+        while q and steps < 256 and total_scans < scan_budget:
+            x = q.popleft()
+            lx, lnx, _ = nodes[x]
+            used_g = _chain_groups(x, parent)
+            for other_ln in cluster_lanes:
+                if other_ln == lnx:
+                    continue
+                ll_map = by_lane_line[other_ln]
+                for dist in range(LINE_TOLERANCE + 1):
+                    for lv in ((lx,) if dist == 0 else (lx - dist, lx + dist)):
+                        cand_list = ll_map.get(lv)
+                        if not cand_list:
                             continue
-                        for lane_b in cluster_lanes[i + 1 :]:
-                            idxs_b = cluster_by_lane[lane_b].get(base_line)
-                            if idxs_b:
-                                _merge_buckets(lane_a, idxs_a, lane_b, idxs_b, singletons_only=singletons_only)
-                else:
-                    hi_line = base_line + dist
-                    for lane_a in cluster_lanes:
-                        idxs_a = cluster_by_lane[lane_a].get(base_line)
-                        if not idxs_a:
-                            continue
-                        for lane_b in cluster_lanes:
-                            if lane_b == lane_a:
+                        clen = len(cand_list)
+                        ckey = (other_ln, lv)
+                        start_pos = cursors.get(ckey, 0) % clen
+                        seen_sigs: set[tuple[tuple[str, int], ...]] = set()
+                        for off in range(clen):
+                            if total_scans >= scan_budget:
+                                return False
+                            total_scans += 1
+                            pos = (start_pos + off) % clen
+                            v = cand_list[pos]
+                            gid = owner[v]
+                            if gid == -1:
+                                if v == start_u:
+                                    continue
+                                cursors[ckey] = (pos + 1) % clen
+                                _apply(x, ("pair", v, -1), parent)
+                                return True
+                            if gid in used_g:
                                 continue
-                            idxs_b = cluster_by_lane[lane_b].get(hi_line)
-                            if idxs_b:
-                                _merge_buckets(lane_a, idxs_a, lane_b, idxs_b, singletons_only=singletons_only)
+                            g = groups[gid]
+                            sig = tuple(sorted((nodes[m][1], nodes[m][0]) for m in g))
+                            if sig in seen_sigs:
+                                continue
+                            seen_sigs.add(sig)
+                            steps += 1
+                            if steps > 256:
+                                return False
+                            g_lanes = {nodes[m][1] for m in g}
+                            if len(g) < len(cluster_lanes) and lnx not in g_lanes:
+                                cursors[ckey] = (pos + 1) % clen
+                                _apply(x, ("attach", v, gid), parent)
+                                return True
+                            if len(g) >= 3 and _lines_are_connected([nodes[m][0] for m in g if m != v]):
+                                cursors[ckey] = (pos + 1) % clen
+                                _apply(x, ("split", v, gid), parent)
+                                return True
+                            if len(g) == 2:
+                                w = g[0] if g[1] == v else g[1]
+                                w_state = (nodes[w][1], nodes[w][0])
+                                if w not in parent and w_state not in seen_state:
+                                    seen_state.add(w_state)
+                                    parent[w] = (x, gid)
+                                    q.append(w)
+                            elif len(g) >= 3 and lnx in g_lanes:
+                                w = next(m for m in g if nodes[m][1] == lnx)
+                                w_state = (nodes[w][1], nodes[w][0])
+                                new_lines = [nodes[m][0] for m in g if m != w] + [lx]
+                                if w not in parent and w_state not in seen_state and _lines_are_connected(new_lines):
+                                    seen_state.add(w_state)
+                                    parent[w] = (x, gid)
+                                    q.append(w)
+        return False
 
-    return sum(1 for lanes_set in comp_lanes.values() if len(lanes_set) >= 2)
+    failed_starts: set[tuple[str, int]] = set()
+    changed = True
+    while changed and total_scans < scan_budget:
+        changed = False
+        for u in range(n):
+            if owner[u] != -1:
+                continue
+            key = (nodes[u][1], nodes[u][0])
+            if key in failed_starts:
+                continue
+            if _augment(u):
+                changed = True
+                failed_starts.clear()
+            else:
+                failed_starts.add(key)
+
+    shared = 0
+    for g in groups:
+        if len(g) >= 2:
+            shared += 1
+            for m in g:
+                _, ln, idx = nodes[m]
+                matched_by_lane[ln].add(idx)
+    return shared
 
 
 def _match_multi_vendor(
@@ -379,23 +530,20 @@ def _match_multi_vendor(
             else:
                 clusters[-1].append(item)
         for cluster in clusters:
-            cluster_by_lane: dict[str, dict[int, list[int]]] = {}
-            for line, ln, idx in cluster:
-                cluster_by_lane.setdefault(ln, {}).setdefault(line, []).append(idx)
-            cluster_lanes = sorted(cluster_by_lane)
+            cluster_lanes = sorted({ln for _, ln, _ in cluster})
             if len(cluster_lanes) < 2:
                 continue
             if len(cluster_lanes) == 2:
                 la, lb = cluster_lanes
-                left_s = [(line, idx) for line, idxs in sorted(cluster_by_lane[la].items()) for idx in idxs]
-                right_s = [(line, idx) for line, idxs in sorted(cluster_by_lane[lb].items()) for idx in idxs]
+                left_s = [(line, idx) for line, ln, idx in cluster if ln == la]
+                right_s = [(line, idx) for line, ln, idx in cluster if ln == lb]
                 pairs = _match_sorted_pair(left_s, right_s)
                 shared_total += len(pairs)
                 for ia, ib in pairs:
                     matched_by_lane[la].add(ia)
                     matched_by_lane[lb].add(ib)
                 continue
-            shared_total += _match_cluster_multi_lane(cluster_by_lane, cluster_lanes, matched_by_lane)
+            shared_total += _match_cluster_multi_lane(cluster, cluster_lanes, matched_by_lane)
 
     unique_only = {ln: len(deduped[ln]) - len(matched_by_lane[ln]) for ln in lanes}
     return shared_total, unique_only

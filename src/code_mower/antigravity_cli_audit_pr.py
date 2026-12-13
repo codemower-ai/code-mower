@@ -323,7 +323,7 @@ def run_antigravity_cli_audit(
         output_stem=DEFAULT_ANTIGRAVITY_OUTPUT_STEM,
         display_name=DEFAULT_ANTIGRAVITY_DISPLAY_NAME,
         settings_subdirs=() if use_ambient_home else ANTIGRAVITY_SETTINGS_SUBDIRS,
-        model_env="ANTIGRAVITY_MODEL",
+        model_env=ANTIGRAVITY_MODEL_ENV_VARS[0],
         child_env_exclude=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL"),
         cli_transport="prompt_file",
         preserve_ambient_home=use_ambient_home,

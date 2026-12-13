@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from . import antigravity_cli_audit_pr
 from . import local_llm_profiles
 
 
@@ -489,8 +490,9 @@ REFERENCE_PROVIDERS: dict[str, ProviderLane] = {
             "command": "agy",
             "alternate_commands": ("antigravity",),
             "command_env": "ANTIGRAVITY_CLI_COMMAND",
-            "model_env": "ANTIGRAVITY_MODEL",
-            "model_env_any": ("CODE_MOWER_ANTIGRAVITY_MODEL",),
+            "model_env": antigravity_cli_audit_pr.ANTIGRAVITY_MODEL_ENV_VARS[0],
+            "model_env_any": antigravity_cli_audit_pr.ANTIGRAVITY_MODEL_ENV_VARS[1:],
+            "default_model": antigravity_cli_audit_pr.DEFAULT_ANTIGRAVITY_MODEL,
             "prompt_lenses": ("base-audit",),
             "required_env_truthy": ("ANTIGRAVITY_CLI_USE_AMBIENT_HOME",),
             "doctor_probe_args": ("--version",),

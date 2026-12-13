@@ -435,6 +435,16 @@ class ReplayTests(unittest.TestCase):
             }
             shared_dense, uniq_dense = replay._match_multi_vendor(dense, ("claude", "codex", "antigravity"))
             self.assertEqual((shared_dense, uniq_dense), (5000, {"claude": 0, "codex": 0, "antigravity": 0}))
+            # Maximize matched findings over closest-first pairing in 3-lane clusters (10<->14 and 15<->20<->25).
+            shared_max, uniq_max = replay._match_multi_vendor(
+                {
+                    "claude": [{"file": "a.py", "line": 10, "severity": "P2", "title": "C1"}, {"file": "a.py", "line": 15, "severity": "P2", "title": "C2"}],
+                    "antigravity": [{"file": "a.py", "line": 14, "severity": "P2", "title": "A1"}, {"file": "a.py", "line": 20, "severity": "P2", "title": "A2"}],
+                    "codex": [{"file": "a.py", "line": 25, "severity": "P2", "title": "X1"}],
+                },
+                ("claude", "codex", "antigravity"),
+            )
+            self.assertEqual((shared_max, uniq_max), (2, {"claude": 0, "codex": 0, "antigravity": 0}))
 
 
 if __name__ == "__main__":
