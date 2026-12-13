@@ -121,6 +121,8 @@ class P2GateWiringTests(unittest.TestCase):
             std_plan = init.render_init_plan(base, "recommended", repo_root=troot)
             for aux_wf in ("builder-provenance.yml", "trailer-comment-labeler.yml", "private-standalone-shadow.yml", "devin-audit-bridge.yml", "builder-lineage-producer.yml", "hosted-bridge.yml", "saas-reviewer-labeler.yml"):
                 self.assertTrue(p2_gate_bridge._is_non_ci_code_mower_workflow({"path": f".github/workflows/{aux_wf}", "name": "Aux"}, (".github/workflows/ci.yml",)), aux_wf)
+            for user_wf in ("dependency-audit-bridge.yml", "security-reviewer-labeler.yml", "release-validation.yml"):
+                self.assertFalse(p2_gate_bridge._is_non_ci_code_mower_workflow({"path": f".github/workflows/{user_wf}", "name": "User CI"}, (".github/workflows/ci.yml",)), user_wf)
             std_entry = next(e for e in std_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             std_wf = yaml.safe_load(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), std_entry))
             self.assertEqual(((std_wf.get("on") or std_wf.get(True))["workflow_run"]["workflows"], json.loads(std_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["ci_workflows"]), (["Code Mower Local CLI Audits", "Repo CI", "Docs CI", "Label CI", "Rel CI", ".github/workflows/unnamed.yml"], [".github/workflows/ci.yml", ".github/workflows/ci2.yml", ".github/workflows/unnamed.yml"]))
@@ -345,10 +347,14 @@ class P2GateWiringTests(unittest.TestCase):
             rep_sh, rc_sh = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
             sh_gate = (td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8")
             self.assertTrue(rc_sh == 0 and "private-standalone-shadow.yml" not in sh_gate and "Private Shadow" not in sh_gate and ".github/workflows/ci.yml" in sh_gate, msg=f"v1.11.0 shadow upgrade failed: {rep_sh}")
-            # Disabling P2 via blocker_severities or p2_round_limit: null on a current v1.11.1 gate in a repo with private-standalone-shadow.yml matches current-p2-enabled cleanly without manual review.
-            for cfg_from, cfg_to in (('  # blocker_severities: ["P0", "P1", "P2"]', '  blocker_severities: ["P0", "P1"]'), ("  # p2_round_limit: 6", "  p2_round_limit: null")):
+            # Disabling P2 via blocker_severities or p2_round_limit: null (including from a non-default limit like 3 -> null) on a current v1.11.1 gate in a repo with private-standalone-shadow.yml matches current-p2-enabled cleanly without manual review.
+            for cfg_from, cfg_to, gate_src in (
+                ('  # blocker_severities: ["P0", "P1", "P2"]', '  blocker_severities: ["P0", "P1"]', sh_gate),
+                ("  # p2_round_limit: 6", "  p2_round_limit: null", sh_gate),
+                ("  # p2_round_limit: 6", "  p2_round_limit: null", sh_gate.replace('\\"p2_round_limit\\":6', '\\"p2_round_limit\\":3')),
+            ):
                 (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
-                (td / ".github/workflows/code-mower-gate.yml").write_text(sh_gate, encoding="utf-8")
+                (td / ".github/workflows/code-mower-gate.yml").write_text(gate_src, encoding="utf-8")
                 (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8").replace(cfg_from, cfg_to), encoding="utf-8")
                 rep_cur_dis, rc_cur_dis = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
                 cur_dis_wf = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
