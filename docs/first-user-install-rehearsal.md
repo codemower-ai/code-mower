@@ -323,7 +323,7 @@ If this fails, fix the first-user path before cutting or promoting a release.
 The following v1.4.2 publication commands are historical evidence, not the
 v1.12.0 sequence. For v1.12.0 build the merge-SHA candidate first, apply the
 [v1.12.0 qualification contract](v1120-qualification.md), then tag and publish the
-unchanged source SHA and artifact pair. Record the public evidence on #1266 and
+unchanged source SHA and artifact pair. Record the public evidence on #1279 and
 follow [the current runbook](v1120-release-runbook.md).
 
 Publish and rehearse the package-index artifacts in this order. After the
