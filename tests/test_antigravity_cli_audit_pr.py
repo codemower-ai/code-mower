@@ -157,6 +157,11 @@ Usage of agy:
             )
 
         with (
+            mock.patch.dict(
+                "os.environ",
+                {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""},
+                clear=False,
+            ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request",
                 return_value={"head": {"sha": "abc123"}},
@@ -211,6 +216,11 @@ Usage of agy:
             raise AssertionError("Audit subprocess should not be reached when capability probe fails")
 
         with (
+            mock.patch.dict(
+                "os.environ",
+                {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""},
+                clear=False,
+            ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request",
                 return_value={"head": {"sha": "abc123"}},
@@ -266,6 +276,11 @@ Usage of agy:
             )
 
         with (
+            mock.patch.dict(
+                "os.environ",
+                {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""},
+                clear=False,
+            ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request",
                 return_value={"head": {"sha": "abc123"}},
@@ -311,6 +326,11 @@ Usage of agy:
                 return_value="test-token",
             ),
             mock.patch.dict("os.environ", {"ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1"}),
+            mock.patch.dict(
+                "os.environ",
+                {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""},
+                clear=False,
+            ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request",
                 return_value={"head": {"sha": "abc123"}},
@@ -357,6 +377,11 @@ Usage of agy:
                 return_value="test-token",
             ),
             mock.patch.dict("os.environ", {"ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1"}),
+            mock.patch.dict(
+                "os.environ",
+                {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""},
+                clear=False,
+            ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request",
                 return_value={"head": {"sha": "abc123"}},

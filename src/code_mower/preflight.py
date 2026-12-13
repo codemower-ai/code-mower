@@ -510,6 +510,16 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     )
 
 
+ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION = (
+    "Review the supplied git diff thoroughly in this isolated diff-only workspace "
+    "(unchanged repo files are not mounted to prevent PR-controlled instruction/rule loading); "
+    "do not edit files or run mutating commands. If unmounted surrounding code is required to "
+    "verify correctness or safety, return verdict='blocked' with findings=[] and prefix summary "
+    "with 'INSUFFICIENT_CONTEXT:' noting the missing context rather than inventing code-defect "
+    "findings or returning pass.\n"
+)
+
+
 def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_on: str = "P2") -> str:
     """Build a read-only local preflight adversarial audit prompt using trusted base doctrine."""
     if diff.diff_bytes > MAX_PROMPT_DIFF_BYTES:
@@ -526,12 +536,7 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
     cutoff = fail_on.strip().upper()
     policy_line = f"Verdict policy: any {'/'.join(s for s in ('P0', 'P1', 'P2') if FAIL_ON_RANKS[s] <= FAIL_ON_RANKS[cutoff])} -> blocked (overrides any default severity-blocking rules in the review doctrine); still retain advisory findings below {cutoff} ({'/'.join(s for s in ('P0', 'P1', 'P2', 'P3') if FAIL_ON_RANKS.get(s, 3) > FAIL_ON_RANKS[cutoff])}) in findings[].\n" if cutoff in FAIL_ON_RANKS else ""
     scope_line = (
-        "Review the supplied git diff thoroughly in this isolated diff-only workspace "
-        "(unchanged repo files are not mounted to prevent PR-controlled instruction/rule loading); "
-        "do not edit files or run mutating commands. If unmounted surrounding code is required to "
-        "verify correctness or safety, return verdict='blocked' with findings=[] and prefix summary "
-        "with 'INSUFFICIENT_CONTEXT:' noting the missing context rather than inventing code-defect "
-        "findings or returning pass.\n"
+        ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION
         if lane == "antigravity"
         else "You may inspect repository files read-only for surrounding context; do not edit files or run mutating commands.\n"
     )

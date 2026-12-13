@@ -376,6 +376,24 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(rep_part.cross_vendor["comparable_commits"], 0)
             self.assertEqual(rep_part.cross_vendor["pairs"]["antigravity_vs_claude"]["comparable_commits"], 1)
 
+            # Antigravity replay prompt includes INSUFFICIENT_CONTEXT instruction, and incomplete reviews
+            # stay visible in the report while being excluded from cross-vendor comparisons.
+            seen_prompts: dict[str, str] = {}
+            def insufficient_runner(req: preflight.PreflightLaneRequest) -> dict:
+                seen_prompts[req.lane] = req.prompt
+                if req.lane == "antigravity":
+                    return {"verdict": "blocked", "summary": "INSUFFICIENT_CONTEXT: missing unmounted helper", "findings": []}
+                return multi_runner(req)
+            rep_insuff = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=insufficient_runner)
+            self.assertIn("INSUFFICIENT_CONTEXT:", seen_prompts["antigravity"])
+            self.assertEqual(rep_insuff.cross_vendor["comparable_commits"], 0)
+            self.assertEqual(rep_insuff.cross_vendor["pairs"]["antigravity_vs_claude"]["comparable_commits"], 0)
+            self.assertEqual(rep_insuff.cross_vendor["pairs"]["antigravity_vs_codex"]["comparable_commits"], 0)
+            self.assertEqual(rep_insuff.cross_vendor["pairs"]["claude_vs_codex"]["comparable_commits"], 1)
+            agy_row = next(ln for ln in rep_insuff.commits[0]["lanes"] if ln["lane"] == "antigravity")
+            self.assertEqual((agy_row["verdict"], agy_row["review_limitation"]), ("blocked", "insufficient_context"))
+            self.assertIn("insufficient diff-only context", replay.render_replay_text(rep_insuff))
+
 
 if __name__ == "__main__":
     unittest.main()

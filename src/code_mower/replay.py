@@ -235,7 +235,12 @@ def _build_prompt(commit: ReplayCommit, lane: str) -> str:
         doctrine = review_prompts.load_review_prompt(("base-audit",), prompt_dir=review_prompts.packaged_prompt_dir(), missing_ok=True).strip()
     except (OSError, ValueError):
         doctrine = ""
-    hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\nDo not edit files or run mutating commands. Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
+    scope_line = (
+        preflight.ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION
+        if lane == "antigravity"
+        else "Do not edit files or run mutating commands. "
+    )
+    hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\n{scope_line}Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
     return f"{hdr}\n{doctrine}\n\n```diff\n{commit.diff_text}\n```\n" if doctrine else f"{hdr}\n```diff\n{commit.diff_text}\n```\n"
 
 def _match_cross_vendor(claude_items: Sequence[Mapping[str, Any]], codex_items: Sequence[Mapping[str, Any]]) -> tuple[int, int, int]:
@@ -306,9 +311,11 @@ def run_replay(
                 code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")
                 lane_rows.append({"lane": ln, "vendor_family": preflight.LANE_VENDOR_FAMILY[ln], "status": "error", "error_code": code, "message": msg, "findings_total": 0, "findings": []})
                 continue
-            succeeded[ln], c_total = full_findings, c_total + len(full_findings)
+            c_total += len(full_findings)
             for f in full_findings:
                 sev_counts[f["severity"]] += 1
+            if payload.get("review_limitation") != "insufficient_context":
+                succeeded[ln] = full_findings
             lane_rows.append({"status": "ok", **payload})
         err_n, ok_n, status = (err_n + 1, ok_n, "error") if had_err else (err_n, ok_n + 1, "ok")
         if include_pairwise:
@@ -363,7 +370,11 @@ def render_replay_text(report: ReplayReport) -> str:
             else:
                 verdict = str(ln.get("verdict", "pass")).upper()
                 total = int(ln.get("findings_total", len(ln["findings"])))
-                note = " — blocked with no structured findings" if verdict == "BLOCKED" and total == 0 else ""
+                note = (
+                    " — insufficient diff-only context (review incomplete; excluded from comparisons)"
+                    if ln.get("review_limitation") == "insufficient_context"
+                    else (" — blocked with no structured findings" if verdict == "BLOCKED" and total == 0 else "")
+                )
                 lines.append(f"    [{ln['lane']}] {verdict} (blocking={ln.get('blocking_count', 0)}, findings_total={total}){note}")
             lines.extend(f"      - [{f['severity']}] {f['title']} -- {f['file']}:{f['line']}" if f["line"] else f"      - [{f['severity']}] {f['title']} -- {f['file']}" for f in ln["findings"])
             if ln.get("findings_truncated"):
