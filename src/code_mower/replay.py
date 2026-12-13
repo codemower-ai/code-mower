@@ -101,7 +101,7 @@ def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
     return tuple(resolved)
 
 
-def _git(root: Path, args: Sequence[str], *, max_bytes: int = preflight.MAX_RUNNER_OUTPUT_BYTES, allow_exceeded: bool = False, fail_msg: str = "", fail_code: str = "GIT_ERROR", ok_rcs: tuple[int, ...] = (0,), attr_source: str | None = None) -> tuple[bytes, bool]:
+def _git(root: Path, args: Sequence[str], *, max_bytes: int = preflight.MAX_RUNNER_OUTPUT_BYTES, allow_exceeded: bool = False, fail_msg: str = "", fail_code: str = "GIT_ERROR", ok_rcs: tuple[int, ...] = (0,), extra_env: Mapping[str, str] | None = None) -> tuple[bytes, bool]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         GIT_CONFIG_NOSYSTEM="1",
@@ -116,8 +116,8 @@ def _git(root: Path, args: Sequence[str], *, max_bytes: int = preflight.MAX_RUNN
         GIT_TERMINAL_PROMPT="0",
         GIT_SSH_COMMAND="/usr/bin/false",
     )
-    if attr_source:
-        env["GIT_ATTR_SOURCE"] = attr_source
+    if extra_env:
+        env.update(extra_env)
     try:
         res = preflight._run_bounded_subprocess(["git", *_GIT_SAFETY_OPTIONS, *args], cwd=root, timeout=30, max_stdout_bytes=max_bytes, max_stderr_bytes=64 * 1024, env=env)
     except OSError as exc:
@@ -155,41 +155,50 @@ def _collect_commits_with_root(
     tip = _git(top, ("rev-parse", "--verify", "--end-of-options", f"{safe_ref}^{{commit}}"), fail_msg=f"git ref {safe_ref!r} did not resolve to a commit", fail_code="INVALID_REF")[0].decode("utf-8", errors="replace").strip().lower()
     if sha_re.fullmatch(tip) is None:
         raise ReplayError("INVALID_REF", f"git ref {safe_ref!r} did not resolve to a commit")
+    obj_dir = _git(top, ("rev-parse", "--path-format=absolute", "--git-path", "objects"), fail_msg="unable to locate git object directory")[0].decode("utf-8", errors="replace").rstrip("\r\n")
     log_raw, _ = _git(top, ("log", "--first-parent", "--no-show-signature", "--no-color", "--format=%H%x1f%P%x1f%s%x00", "-n", str(count), "--end-of-options", tip, "--"), fail_msg="failed to read recent git commit log")
 
     commits: list[ReplayCommit] = []
-    for rec in (r.lstrip("\r\n") for r in log_raw.decode("utf-8", errors="replace").split("\x00")):
-        if not rec:
-            continue
-        parts = rec.split("\x1f", 2)
-        if len(parts) != 3:
-            raise ReplayError("GIT_ERROR", "unexpected git log record format")
-        sha, parents = parts[0].strip().lower(), tuple(p for p in parts[1].strip().lower().split() if p)
-        subj = "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in parts[2]).strip()[:MAX_SUBJECT_CHARS]
-        if sha_re.fullmatch(sha) is None or any(sha_re.fullmatch(p) is None for p in parents):
-            raise ReplayError("GIT_ERROR", "invalid commit SHA in git log output")
-        base_sha = parents[0] if parents else empty_tree
-        try:
-            f_raw, _ = _git(top, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}")
-            files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
-            d_raw, exceeded = _git(top, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", attr_source=sha)
-            has_gitlink = False if exceeded else preflight._raw_z_diff_has_gitlink(
-                _git(top, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}")[0]
-            )
-        except ReplayError as exc:
-            commits.append(ReplayCommit(sha, parents, subj, (), "", 0, False, error=exc.message, empty_tree_sha=empty_tree))
-            continue
-        if exceeded:
-            commits.append(ReplayCommit(sha, parents, subj, files, "", max(len(d_raw), cap + 1), True, empty_tree_sha=empty_tree, has_gitlink=has_gitlink))
-        else:
+    with tempfile.TemporaryDirectory(prefix="cm-replay-git-") as iso_tmp:
+        iso_git = Path(iso_tmp) / "gitdir"
+        iso_git.mkdir(mode=0o700)
+        (iso_git / "refs").mkdir(mode=0o700)
+        (iso_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        if obj_fmt == "sha256":
+            (iso_git / "config").write_text("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n", encoding="utf-8")
+        for rec in (r.lstrip("\r\n") for r in log_raw.decode("utf-8", errors="replace").split("\x00")):
+            if not rec:
+                continue
+            parts = rec.split("\x1f", 2)
+            if len(parts) != 3:
+                raise ReplayError("GIT_ERROR", "unexpected git log record format")
+            sha, parents = parts[0].strip().lower(), tuple(p for p in parts[1].strip().lower().split() if p)
+            subj = "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in parts[2]).strip()[:MAX_SUBJECT_CHARS]
+            if sha_re.fullmatch(sha) is None or any(sha_re.fullmatch(p) is None for p in parents):
+                raise ReplayError("GIT_ERROR", "invalid commit SHA in git log output")
+            base_sha = parents[0] if parents else empty_tree
+            iso_env = {"GIT_DIR": str(iso_git), "GIT_OBJECT_DIRECTORY": obj_dir, "GIT_ATTR_SOURCE": sha}
             try:
-                f_raw.decode("utf-8")
-                diff_text = d_raw.decode("utf-8")
-                lossy_utf8 = False
-            except UnicodeDecodeError:
-                diff_text = d_raw.decode("utf-8", errors="replace")
-                lossy_utf8 = True
-            commits.append(ReplayCommit(sha, parents, subj, files, diff_text, len(d_raw), False, empty_tree_sha=empty_tree, diff_lossy_utf8=lossy_utf8, has_gitlink=has_gitlink))
+                f_raw, _ = _git(top, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}")
+                files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
+                d_raw, exceeded = _git(top, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", extra_env=iso_env)
+                has_gitlink = False if exceeded else preflight._raw_z_diff_has_gitlink(
+                    _git(top, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}")[0]
+                )
+            except ReplayError as exc:
+                commits.append(ReplayCommit(sha, parents, subj, (), "", 0, False, error=exc.message, empty_tree_sha=empty_tree))
+                continue
+            if exceeded:
+                commits.append(ReplayCommit(sha, parents, subj, files, "", max(len(d_raw), cap + 1), True, empty_tree_sha=empty_tree, has_gitlink=has_gitlink))
+            else:
+                try:
+                    f_raw.decode("utf-8")
+                    diff_text = d_raw.decode("utf-8")
+                    lossy_utf8 = False
+                except UnicodeDecodeError:
+                    diff_text = d_raw.decode("utf-8", errors="replace")
+                    lossy_utf8 = True
+                commits.append(ReplayCommit(sha, parents, subj, files, diff_text, len(d_raw), False, empty_tree_sha=empty_tree, diff_lossy_utf8=lossy_utf8, has_gitlink=has_gitlink))
     if not commits:
         raise ReplayError("GIT_ERROR", f"no commits found for ref {safe_ref!r}")
     return top, safe_ref, commits
@@ -242,20 +251,21 @@ def _findings_for_internal_matching(
     raw_findings = raw_res.get("findings")
     if not isinstance(raw_findings, list) or len(raw_findings) != len(full_findings):
         return [dict(item) for item in full_findings]
-    valid_paths: set[str] | None = None
+    valid_lines: dict[str, set[int]] | None = None
     matched: list[dict[str, Any]] = []
     for raw_item, norm_item in zip(raw_findings, full_findings, strict=True):
         entry = dict(norm_item)
         if entry.get("file") == audit_publication.REDACTED_PATH and isinstance(raw_item, Mapping):
             raw_file = raw_item.get("file")
-            if isinstance(raw_file, str):
+            line_num = entry.get("line")
+            if isinstance(raw_file, str) and type(line_num) is int:
                 candidate = raw_file
                 if lane != "antigravity":
                     while candidate.startswith("./"):
                         candidate = candidate[2:]
-                if valid_paths is None:
-                    valid_paths = set(preflight.antigravity_cli_audit_pr._reviewed_diff_valid_lines(diff_text))
-                if candidate in valid_paths:
+                if valid_lines is None:
+                    valid_lines = preflight.antigravity_cli_audit_pr._reviewed_diff_valid_lines(diff_text)
+                if candidate in valid_lines and line_num in valid_lines[candidate]:
                     entry["file"] = candidate
         matched.append(entry)
     return matched

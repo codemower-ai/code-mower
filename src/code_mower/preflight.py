@@ -540,6 +540,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
         ("diff", "--no-color", "--raw", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
         max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
         text=False,
+        attr_source=head_sha,
     )
     if numstat_proc.returncode != 0:
         raise PreflightError("GIT_ERROR", "failed to compute git diff summary")
