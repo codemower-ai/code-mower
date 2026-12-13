@@ -456,7 +456,7 @@ def _diff_has_non_hunk_marker(diff_text: str, *, gitlink_only: bool = False) -> 
         if not gitlink_only and (
             raw.startswith("GIT binary patch")
             or (raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ"))
-            or raw.startswith(("rename from ", "rename to ", "copy from ", "copy to "))
+            or raw.startswith(("rename from ", "rename to ", "copy from ", "copy to ", "old mode ", "new mode "))
         ):
             return True
         match = _UNIFIED_HUNK_HEADER_RE.match(raw)

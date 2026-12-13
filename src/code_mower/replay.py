@@ -404,7 +404,7 @@ def run_replay(
         if c.has_gitlink or preflight.antigravity_cli_audit_pr.diff_has_gitlink(c.diff_text):
             diff_incomplete_reason: str | None = "diff contains gitlink/submodule commit IDs only"
         elif preflight.antigravity_cli_audit_pr.diff_omits_text_content(c.diff_text):
-            diff_incomplete_reason = "diff omits binary or -diff file content"
+            diff_incomplete_reason = "diff omits file content (binary, -diff, rename/copy, mode change, or submodule)"
         elif c.diff_lossy_utf8:
             diff_incomplete_reason = "diff contained non-UTF-8 bytes altered during decoding"
         else:

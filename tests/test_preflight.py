@@ -1155,6 +1155,11 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(preflight.antigravity_cli_audit_pr.diff_omits_text_content(rename_diff))
             rename_lane, _ = preflight.normalize_lane_result("antigravity", {"verdict": "pass", "findings": []}, fail_on="P2", diff_text=rename_diff)
             self.assertEqual((rename_lane["verdict"], rename_lane["review_limitation"]), ("blocked", "insufficient_context"))
+            # Mode-only chmod changes (e.g., 100644 -> 100755) omit the script body and mark diff-only Antigravity incomplete.
+            chmod_diff = "diff --git a/scripts/run.sh b/scripts/run.sh\nold mode 100644\nnew mode 100755\n"
+            self.assertTrue(preflight.antigravity_cli_audit_pr.diff_omits_text_content(chmod_diff))
+            chmod_lane, _ = preflight.normalize_lane_result("antigravity", {"verdict": "pass", "findings": []}, fail_on="P2", diff_text=chmod_diff)
+            self.assertEqual((chmod_lane["verdict"], chmod_lane["review_limitation"]), ("blocked", "insufficient_context"))
             # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES (including Git C-escaped spaces) works natively.
             alt_base = _init_repo(Path(tmp) / "alt base", add_feature_commit=False)
             alt_clone = Path(tmp) / "alt-clone"
