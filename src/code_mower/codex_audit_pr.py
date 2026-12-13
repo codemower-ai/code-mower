@@ -2588,6 +2588,9 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                     if review_context is not None
                     else _resolve_codex_diff_hard_limit(config.max_diff_bytes, config.max_diff_hard_limit_bytes)
                 ),
+                verdict_archive_dir=code_mower_delta_prompt.default_verdict_archive_dir(),
+                repo=repo,
+                pr_number=pr_number,
             )
         )
         print(f"  delta review mode: {delta_plan.mode} ({delta_plan.reason_code}: {delta_plan.reason})", file=sys.stderr, flush=True)

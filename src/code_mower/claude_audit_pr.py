@@ -1830,6 +1830,9 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 worktree_read_access=False,
                 output_format="json",
                 max_delta_bytes=diff_context.hard_limit_bytes,
+                verdict_archive_dir=code_mower_delta_prompt.default_verdict_archive_dir(),
+                repo=repo,
+                pr_number=pr_number,
             )
         )
         print(f"  delta review mode: {delta_plan.mode} ({delta_plan.reason_code}: {delta_plan.reason})", file=sys.stderr, flush=True)

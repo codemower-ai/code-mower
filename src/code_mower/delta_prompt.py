@@ -32,6 +32,11 @@ _HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MU
 _ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
 _STRICT_FINDINGS_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->$")
 _VALID_FINDINGS_SCHEMAS = frozenset({"codeMower.auditFindings.v1", "code_mower.auditFindings.v1"})
+_COMMENT_TRUNCATED_RE = re.compile(
+    r"(?:^\[[^\n\]]*comment truncated[^\n\]]*\]$"
+    r"|^\.\.\.\s+\d+\s+additional finding\(s\) omitted from the comment to stay within GitHub's comment limits\.$)",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _SAFE_GIT_ARGS = (
     "--no-replace-objects", "--no-optional-locks",
@@ -565,6 +570,8 @@ def _extract_prior_blocker_context(
 
 
 def _extract_comment_finding_details(body: str) -> dict[str, str]:
+    if _COMMENT_TRUNCATED_RE.search(body) is not None:
+        return {}
     lines = body.splitlines()
     details: dict[str, str | None] = {}
     i = 0
@@ -793,10 +800,83 @@ def attest_prior_actions_comment(
         return False
 
 
+def default_verdict_archive_dir() -> Path:
+    configured = os.environ.get("CODE_MOWER_VERDICT_ARTIFACT_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    return (Path(xdg).expanduser() if xdg else Path.home() / ".cache") / "code-mower-audits" / "verdicts"
+
+
+def _safe_artifact_slug(value: str) -> str:
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in value).strip("._-")
+    while "--" in safe:
+        safe = safe.replace("--", "-")
+    return safe or "item"
+
+
+def _load_verified_local_artifact_details(
+    *, verdict_archive_dir: Path | None, repo: str | None, pr_number: int | None, lane: str,
+    prior_envelope: delta_envelope.AuditEnvelope, pub_meta: Mapping[str, Any], pub_token: str,
+) -> dict[str, str]:
+    if verdict_archive_dir is None or not isinstance(repo, str) or not repo.strip() or type(pr_number) is not int or pr_number <= 0 or pub_meta.get("pr_number") != pr_number:
+        return {}
+    head_dir = Path(verdict_archive_dir) / _safe_artifact_slug(repo.replace("/", "__")) / f"pr-{pr_number}" / _safe_artifact_slug(prior_envelope.head_sha[:16])
+    if head_dir.is_symlink() or not head_dir.is_dir():
+        return {}
+    expected_marker = f"<!-- {delta_envelope.ENVELOPE_MARKER_NAME}: {pub_token} -->"
+    expected_trailer = audit_publication.trailer(pub_meta)
+    blocker_sevs = frozenset(prior_envelope.blocker_severities)
+    expected_ids = set(prior_envelope.finding_ids)
+    try:
+        candidates = sorted(head_dir.glob(f"*-{_safe_artifact_slug(f'{lane}-audit')}-blocked.json"), reverse=True)[:20]
+    except OSError:
+        return {}
+    for cand in candidates:
+        try:
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            st = cand.stat()
+            if st.st_size <= 0 or st.st_size > 1024 * 1024:
+                continue
+            payload = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(payload, dict) or payload.get("schema") != "code_mower.auditVerdictArtifact.v1" or payload.get("quarantined") is True or payload.get("quarantine_reason"):
+            continue
+        if payload.get("repo") != repo or payload.get("pr_number") != pr_number or payload.get("lane_id") != f"{lane}-audit" or str(payload.get("head_sha_start") or "").strip().lower() != prior_envelope.head_sha or str(payload.get("verdict") or "").strip().upper() != "BLOCKED":
+            continue
+        if any(key in payload and payload[key] is not None and payload[key] != pub_meta.get(key) for key in ("source_run_id", "source_run_attempt", "source_job_id")):
+            continue
+        created_raw = payload.get("created_at")
+        if not isinstance(created_raw, str):
+            continue
+        try:
+            created_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+            if created_dt.tzinfo is None or int(created_dt.timestamp()) != pub_meta.get("created_at"):
+                continue
+        except (ValueError, OverflowError):
+            continue
+        body_local = payload.get("comment_body")
+        if not isinstance(body_local, str) or expected_marker not in body_local or expected_trailer not in body_local or delta_envelope.parse_envelope_marker(body_local) != prior_envelope:
+            continue
+        local_findings = _decode_direct_findings_marker(body_local, expected_lane=lane)
+        if local_findings is None:
+            continue
+        local_ids = {f["finding_id"] for f in local_findings if isinstance(f.get("finding_id"), str) and str(f.get("severity") or "").strip().upper() in blocker_sevs}
+        if local_ids != expected_ids:
+            continue
+        local_details = _extract_comment_finding_details(body_local)
+        if expected_ids.issubset(local_details.keys()):
+            return local_details
+    return {}
+
+
 def extract_prior_delta_state(
     comments: Iterable[Mapping[str, Any]] | None, *, lane: str, current_head_sha: str,
     trusted_authors: Collection[str] | None, require_publication_marker: bool = False,
     attest_actions_comment: Callable[[Mapping[str, Any], delta_envelope.AuditEnvelope], bool] | None = None,
+    verdict_archive_dir: Path | None = None, repo: str | None = None, pr_number: int | None = None,
 ) -> tuple[delta_envelope.AuditEnvelope | None, tuple[dict[str, Any], ...] | None]:
     """Extract the most recent trusted prior audit envelope and findings for `lane`."""
     if type(lane) is not str or delta_envelope.LANE_RE.fullmatch(lane) is None or type(current_head_sha) is not str or delta_envelope.SHA_RE.fullmatch(current_head_sha) is None or comments is None or trusted_authors is None or isinstance(trusted_authors, (str, bytes)):
@@ -813,8 +893,8 @@ def extract_prior_delta_state(
             return bool(attest_actions_comment(comment, env))
         except Exception:
             return False
-    def _hydrate_details(raw_items: Iterable[Mapping[str, Any]], body_text: str) -> tuple[dict[str, Any], ...]:
-        details = _extract_comment_finding_details(body_text)
+    def _hydrate_details(raw_items: Iterable[Mapping[str, Any]], body_text: str, extra_details: Mapping[str, str] | None = None) -> tuple[dict[str, Any], ...]:
+        details = {**dict(extra_details or {}), **_extract_comment_finding_details(body_text)}
         return tuple({**dict(item), "detail": (details.get(item["finding_id"], "") if isinstance(item.get("finding_id"), str) else "")} for item in raw_items)
     for comment in reversed(list(comments)):
         if not isinstance(comment, Mapping):
@@ -841,7 +921,12 @@ def extract_prior_delta_state(
             raw_f = meta.get("findings")
             if not (isinstance(raw_f, list) and meta.get("findings_truncated") is not True and all(isinstance(i, Mapping) for i in raw_f)):
                 return env, None
-            return env, _hydrate_details(raw_f, body)
+            body_details = _extract_comment_finding_details(body)
+            local_details = (
+                {} if set(env.finding_ids).issubset(body_details.keys()) else
+                _load_verified_local_artifact_details(verdict_archive_dir=verdict_archive_dir, repo=repo, pr_number=pr_number, lane=lane, prior_envelope=env, pub_meta=meta, pub_token=pub_token)
+            )
+            return env, _hydrate_details(raw_f, body, local_details)
         has_done, has_block, has_req = body.count(done_tr), body.count(block_tr), body.count(requeue_tr)
         if has_done == 0 and has_block == 0:
             continue
@@ -891,14 +976,14 @@ def build_fresh_envelope_marker(
         return ""
 
 
-def resolve_live_delta_plan(*, fetch_comments: Any, local_repo: Path, lane: str, base_sha: str, head_sha: str, policy_digest: str, blocker_severities: Iterable[str], trusted_authors: Collection[str], require_publication_marker: bool = False, attest_actions_comment: Callable[[Mapping[str, Any], delta_envelope.AuditEnvelope], bool] | None = None, worktree_read_access: bool = False, output_format: Literal["json", "prose"] = "json", max_delta_bytes: int | None = None) -> DeltaReviewPlan:
+def resolve_live_delta_plan(*, fetch_comments: Any, local_repo: Path, lane: str, base_sha: str, head_sha: str, policy_digest: str, blocker_severities: Iterable[str], trusted_authors: Collection[str], require_publication_marker: bool = False, attest_actions_comment: Callable[[Mapping[str, Any], delta_envelope.AuditEnvelope], bool] | None = None, worktree_read_access: bool = False, output_format: Literal["json", "prose"] = "json", max_delta_bytes: int | None = None, verdict_archive_dir: Path | None = None, repo: str | None = None, pr_number: int | None = None) -> DeltaReviewPlan:
     norm_base, norm_head = (base_sha.strip().lower() if isinstance(base_sha, str) else ""), (head_sha.strip().lower() if isinstance(head_sha, str) else "")
     effective_max_bytes = min(delta_envelope.DEFAULT_MAX_DELTA_BYTES, max_delta_bytes) if type(max_delta_bytes) is int and max_delta_bytes > 0 else delta_envelope.DEFAULT_MAX_DELTA_BYTES
     try:
         comments = fetch_comments()
     except Exception:
         return full_fallback_plan(reason_code="PRIOR_COMMENTS_UNAVAILABLE", reason="could not fetch PR comments for delta eligibility; running full audit", lane=lane, current_head_sha=norm_head, policy_digest=policy_digest)
-    prior_env, prior_findings = extract_prior_delta_state(comments, lane=lane, current_head_sha=norm_head, trusted_authors=trusted_authors, require_publication_marker=require_publication_marker, attest_actions_comment=attest_actions_comment)
+    prior_env, prior_findings = extract_prior_delta_state(comments, lane=lane, current_head_sha=norm_head, trusted_authors=trusted_authors, require_publication_marker=require_publication_marker, attest_actions_comment=attest_actions_comment, verdict_archive_dir=verdict_archive_dir, repo=repo, pr_number=pr_number)
     return build_delta_review_plan(repo_root=local_repo, prior_envelope=prior_env, prior_findings=prior_findings, current_base_sha=norm_base, current_head_sha=norm_head, current_policy_digest=policy_digest, current_blocker_severities=tuple(blocker_severities), expected_lane=lane, max_delta_bytes=effective_max_bytes, require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=worktree_read_access, output_format=output_format)
 
 

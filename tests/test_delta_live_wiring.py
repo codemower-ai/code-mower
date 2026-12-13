@@ -146,9 +146,21 @@ class DeltaLiveWiringTests(unittest.TestCase):
         with mock.patch.object(labeler_lib, "fetch_actions_run", return_value=run), mock.patch.object(labeler_lib, "fetch_actions_run_jobs", return_value=run["publication_jobs"]), mock.patch.object(labeler_lib, "github_request_with_fallback", return_value=repo_meta):
             ext_env, ext_findings = dp.extract_prior_delta_state([wf_comment], lane="codex", current_head_sha=self.head2, trusted_authors=("github-actions[bot]",), require_publication_marker=True, attest_actions_comment=lambda c, env: dp.attest_prior_actions_comment(repo=REPO, pr_number=42, comment=c, prior_envelope=env, token="tok", require_publication_marker=True))
             self.assertTrue(ext_env is not None and ext_findings is not None and len(ext_findings) == 1)
-            # Live runner fails closed when workflow-published comment omits finding explanation details.
+            # Without a verified local verdict archive on disk, production workflow-published comment fails closed (omits detail paragraphs).
             r2_wf, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
-        # Workflow-published attested comment that includes rendered finding details hydrates detail and resolves to eligible live delta!
+            # With the verified non-quarantined local verdict artifact archived under CODE_MOWER_VERDICT_ARTIFACT_DIR, production pub.render(rich, ...) hydrates detail and runs live delta!
+            archive_path = self.root / "artifacts" / "owner__repo" / "pr-42" / self.head1[:16] / art_path.name
+            archive_path.parent.mkdir(parents=True, exist_ok=True)
+            archive_path.write_text(json.dumps(local, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            r2_wf_archived, s2_wf_archived = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+            self.assertEqual((r2_wf_archived.audit_mode, r2_wf_archived.delta_reason_code), ("delta", "ELIGIBLE_DELTA"))  # type: ignore[attr-defined]
+            self.assertIn("Detail: Missing input validation allows invalid state transitions.", s2_wf_archived[0])
+            # Tampered / mismatched local archive (wrong source_run_id) is rejected fail-closed.
+            archive_path.write_text(json.dumps({**local, "source_run_id": 999}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            r2_wf_bad_arch, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+            self.assertEqual((r2_wf_bad_arch.audit_mode, r2_wf_bad_arch.delta_reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))  # type: ignore[attr-defined]
+            archive_path.unlink()
+        # Workflow-published attested comment that includes rendered finding details also hydrates cleanly from the comment body.
         fid = rich["findings"][0]["finding_id"]
         rendered_with_detail = f"- [P1] Validate user input -- `src/app.py:2`\n  Finding ID: `{fid}`\n  Workflow-published explanation of missing validation.\n\n" + rendered
         wf_detail_comment = {"id": 94, "user": {"login": "github-actions[bot]"}, "body": rendered_with_detail}
@@ -267,6 +279,14 @@ class DeltaLiveWiringTests(unittest.TestCase):
         stripped_comment = "\n".join(line for line in r1_cx.comment_body.splitlines() if "Return validated value" not in line)  # type: ignore[attr-defined]
         r2_missing_det, _ = self._run("codex", h_fix, [{"user": {"login": "codex-audit-bot[bot]"}, "body": stripped_comment}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, changed_files=("src/svc.py",))
         self.assertEqual((r2_missing_det.audit_mode, r2_missing_det.delta_reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))  # type: ignore[attr-defined]
+        for trunc_note in (
+            "[Codex audit comment truncated to stay under GitHub's comment-size limit.]",
+            "... 2 additional finding(s) omitted from the comment to stay within GitHub's comment limits.",
+        ):
+            with self.subTest(trunc_note=trunc_note):
+                trunc_body = r1_cx.comment_body.replace(codex_audit_pr.BLOCKED_TRAILER, f"{trunc_note}\n\n{codex_audit_pr.BLOCKED_TRAILER}")  # type: ignore[attr-defined]
+                r2_tr, _ = self._run("codex", h_fix, [{"user": {"login": "codex-audit-bot[bot]"}, "body": trunc_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, changed_files=("src/svc.py",))
+                self.assertEqual((r2_tr.audit_mode, r2_tr.delta_reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))  # type: ignore[attr-defined]
 
         # 3. Tighter lane diff hard limit (20_000 bytes < 60_000 default) caps live delta eligibility to DELTA_BYTES_EXCEEDED.
         _git(self.repo, "checkout", h1)
