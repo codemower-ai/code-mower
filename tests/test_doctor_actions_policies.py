@@ -354,6 +354,7 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
         self.assertEqual(
             paths,
             [
+                ".github/workflows/antigravity-shadow-audit.yml",
                 ".github/workflows/claude-clear-stale.yml",
                 ".github/workflows/code-mower-gate.yml",
                 ".github/workflows/codex-clear-stale.yml",
