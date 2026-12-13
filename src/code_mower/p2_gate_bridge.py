@@ -584,7 +584,7 @@ def evaluate_and_graduate_from_gate(
             latest_by_hl[hl] = (rank, e)
     if any(cnt > 1 and bad > 0 for cnt, bad in hl_counts.values()):
         return None
-    records = [AuditRoundRecord(e[0], e[1], e[3], e[4], e[5], ci_by_sha[e[0]], e[6], head_first[e[0]][1], e[7], diff_by_sha[e[0]][0], diff_by_sha[e[0]][1]) for _, e in latest_by_hl.values()]
+    records = [AuditRoundRecord(e[0], e[1], e[3], e[4], e[5], ci_by_sha[e[0]], e[6], head_first[e[0]][1], e[7], diff_by_sha[e[0]][0], diff_by_sha[e[0]][1], tuple((f.finding_id, f.summary) for f in e[8] if f.finding_id and f.summary)) for _, e in latest_by_hl.values()]
     evaluation = evaluate_p2_cap(records, current_head_sha=target_sha, p2_round_limit=cfg.p2_round_limit, require_owner=cfg.p2_limit_require_owner, required_lanes=required_ids, current_ci_passed=ci_by_sha.get(target_sha, False))
     if not evaluation.eligible and not evaluation.owner_decision_required:
         return None

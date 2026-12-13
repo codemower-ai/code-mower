@@ -3375,6 +3375,8 @@ def _preserve_workflow_permissions(
                     rel_path == ".github/workflows/code-mower-gate.yml"
                     and isinstance(ex_val, Mapping)
                     and isinstance(gen_val, Mapping)
+                    and isinstance(baseline_top_perms, Mapping)
+                    and baseline_top_perms.get("checks") == "read"
                     and dict(ex_val) == _P2_GATE_PERMISSIONS_MAP
                     and dict(gen_val) == _LEGACY_GATE_PERMISSIONS_MAP
                 ):

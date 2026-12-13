@@ -7,7 +7,7 @@ from pathlib import Path
 import unittest
 
 from code_mower import config as cfg_mod
-from code_mower import p2_cap
+from code_mower import decisions, p2_cap
 
 STARTER_CONFIG = Path(__file__).resolve().parents[1] / "src" / "code_mower" / "templates" / "code-mower.example.yml"
 
@@ -205,7 +205,7 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ]
         self.assertEqual((p2_cap.evaluate_p2_cap(revisit, current_head_sha=h4, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(seed_new, current_head_sha=h4, p2_round_limit=2).counted_rounds), (1, 1))
 
-        # 3. Relocated stable finding IDs (vanished from touched path but still present on an untouched path) must not credit progress.
+        # 3. Relocated findings (same ID OR publisher path-derived ID with matching normalized title on an untouched path) must not credit progress.
         reloc_only = [
             _rec(h1, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"),), changed=("src/a.py",)),
             _rec(h2, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:02:00Z", files=((c1, "src/b.py"),), changed=("src/a.py",)),
@@ -214,8 +214,13 @@ class P2CapEvaluatorTests(unittest.TestCase):
             _rec(h1, "codex", 0, 0, 2, True, (c1, c2), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c2, "src/a.py")), changed=("src/a.py",)),
             _rec(h2, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:02:00Z", files=((c1, "src/b.py"),), changed=("src/a.py",)),
         ]
-        ev_reloc, ev_reloc_fix = p2_cap.evaluate_p2_cap(reloc_only, current_head_sha=h2, p2_round_limit=2), p2_cap.evaluate_p2_cap(reloc_plus_fix, current_head_sha=h2, p2_round_limit=2)
-        self.assertEqual((ev_reloc.eligible, ev_reloc.counted_rounds, ev_reloc.resolved_progress_count, ev_reloc_fix.eligible, ev_reloc_fix.counted_rounds, ev_reloc_fix.resolved_progress_count), (False, 1, 0, True, 2, 1))
+        pub_a, pub_b = decisions.stable_finding_id("codex", "Null deref on cache miss", "src/a.py"), decisions.stable_finding_id("codex", "Null deref on cache miss", "src/b.py")
+        reloc_pub_ids = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 1, True, (pub_a,), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"),), ("src/a.py",), (), ((pub_a, "Null deref on cache miss"),)),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 1, True, (pub_b,), "2026-04-01T10:02:00Z", ((pub_b, "src/b.py"),), ("src/a.py",), (), ((pub_b, "Null deref on cache miss"),)),
+        ]
+        ev_reloc, ev_reloc_fix, ev_pub_reloc = p2_cap.evaluate_p2_cap(reloc_only, current_head_sha=h2, p2_round_limit=2), p2_cap.evaluate_p2_cap(reloc_plus_fix, current_head_sha=h2, p2_round_limit=2), p2_cap.evaluate_p2_cap(reloc_pub_ids, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_reloc.eligible, ev_reloc.counted_rounds, ev_reloc.resolved_progress_count, ev_reloc_fix.eligible, ev_reloc_fix.counted_rounds, ev_reloc_fix.resolved_progress_count, ev_pub_reloc.eligible, ev_pub_reloc.counted_rounds, ev_pub_reloc.resolved_progress_count), (False, 1, 0, True, 2, 1, False, 1, 0))
 
         # 4. Lane ID regex aligned with config.SAFE_IDENTIFIER_RE: accepts >64-char IDs, rejects whitespace/control/markdown chars without echoing.
         long_lane = "lane_" + "a" * 70

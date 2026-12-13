@@ -359,6 +359,12 @@ class P2GateWiringTests(unittest.TestCase):
                 rep_cur_dis, rc_cur_dis = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
                 cur_dis_wf = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
                 self.assertTrue(rc_cur_dis == 0 and not rep_cur_dis.get("manual_review") and "checks" not in cur_dis_wf["permissions"] and json.loads(cur_dis_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["p2_round_limit"] is None, msg=f"current-p2-enabled disable ({cfg_to}) failed: {rep_cur_dis}")
+            # Explicit checks: read added to an already P2-disabled standalone gate is preserved on upgrade.
+            explicit_checks_gate = (td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8").replace("permissions:\n  actions: read\n", "permissions:\n  actions: read\n  checks: read\n", 1)
+            (td / ".github/workflows/code-mower-gate.yml").write_text(explicit_checks_gate, encoding="utf-8")
+            rep_exp_chk, rc_exp_chk = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+            exp_chk_perms = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))["permissions"]
+            self.assertTrue(rc_exp_chk == 0 and exp_chk_perms.get("checks") == "read", msg=f"expected explicit checks: read preserved on P2-disabled gate: {rep_exp_chk}")
 
 
 if __name__ == "__main__":
