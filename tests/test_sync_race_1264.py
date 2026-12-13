@@ -104,8 +104,10 @@ def _run_agent_apply_step(
     remove_labels: list[str] = (),
     lane_guards: list[tuple[str, str, str]],
     tmp_dir: Path,
+    matched_builder_lane: str = "antigravity",
 ) -> list[list[str]]:
-    apply_script = yaml.safe_load(workflow_text)["jobs"]["label"]["steps"][1]["run"]
+    parsed_wf = yaml.safe_load(workflow_text)
+    apply_script = parsed_wf["jobs"]["label"]["steps"][1]["run"]
     (tmp_dir / ".code-mower-agent-add-labels.txt").write_text(("\n".join(add_labels) + "\n") if add_labels else "", "utf-8")
     (tmp_dir / ".code-mower-agent-remove-labels.txt").write_text(
         ("\n".join(remove_labels) + "\n") if remove_labels else "", "utf-8"
@@ -130,7 +132,9 @@ def _run_agent_apply_step(
         cwd=tmp_dir,
         env={
             **os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
-            "GH_TOKEN": "fake-human-pat", "PR_NUMBER": "117", "PR_ACTION": "synchronize",
+            "GH_TOKEN": "fake-human-pat", "PR_NUMBER": "117", "PR_HEAD_SHA": CURRENT_SHA,
+            "PR_ACTION": "synchronize", "MATCHED_BUILDER_LANE": matched_builder_lane,
+            "CODE_MOWER_AGENT_PR_RULES_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
             "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
             "FAKE_GH_LOG": str(log_path), "FAKE_GH_LABELS": str(labels_path),
         },
@@ -347,42 +351,88 @@ class SyncRace1264Tests(unittest.TestCase):
                     calls_r = [json.loads(ln) for ln in logp.read_text("utf-8").splitlines() if ln.strip()]
                     self.assertEqual([c for c in calls_r if c[:2] == ["pr", "edit"]], expect_edits)
 
-            # Terminal-label removal refuses blind retry after rate limit so a fresh verdict cannot be cleared.
-            rem_dir = root_tmp / "remove_rate_limit_no_blind_retry"
-            rem_dir.mkdir()
-            apply_script = yaml.safe_load(workflow_text)["jobs"]["label"]["steps"][1]["run"]
-            (rem_dir / ".code-mower-agent-add-labels.txt").write_text("needs-codex-audit\n", "utf-8")
-            (rem_dir / ".code-mower-agent-remove-labels.txt").write_text("codex-audit-done\n", "utf-8")
-            (rem_dir / ".code-mower-agent-lane-guards.tsv").write_text("", "utf-8")
-            rbdir, rlogp = rem_dir / "bin", rem_dir / "gh.jsonl"
-            rbdir.mkdir()
-            rgh = rbdir / "gh"
-            rgh.write_text(
-                f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
-                'a = sys.argv[1:]\n'
-                'Path(os.environ["L"]).open("a").write(json.dumps(a) + "\\n")\n'
-                'if a[:2] == ["pr", "view"]: print("builder:antigravity\\ncodex-audit-done"); sys.exit(0)\n'
-                'if a[:2] == ["pr", "edit"]: print("HTTP 429 API rate limit exceeded", file=sys.stderr); sys.exit(1)\n',
-                encoding="utf-8",
+            # Conflicting live builder:* label detected on Apply skips all edits cleanly.
+            case_conflict = root_tmp / "apply-live-conflict"
+            case_conflict.mkdir()
+            calls_conflict = _run_agent_apply_step(
+                workflow_text,
+                current_labels=["builder:antigravity", "builder:codex"],
+                add_labels=["needs-codex-audit", "needs-claude-audit"],
+                remove_labels=["codex-audit-done"],
+                lane_guards=guards,
+                tmp_dir=case_conflict,
+                matched_builder_lane="antigravity",
             )
-            rgh.chmod(0o755)
-            rem_res = subprocess.run(
-                ["bash", "-c", _BASH_MAPFILE_SHIM + apply_script],
-                cwd=rem_dir,
-                env={
-                    **os.environ, "PATH": f"{rbdir}:{os.environ.get('PATH', '')}",
-                    "GH_TOKEN": "tok", "PR_NUMBER": "117", "PR_ACTION": "synchronize",
-                    "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
-                    "L": str(rlogp),
-                },
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(rem_res.returncode, 1)
-            rem_calls = [json.loads(ln) for ln in rlogp.read_text("utf-8").splitlines() if ln.strip()]
-            self.assertEqual(
-                [c for c in rem_calls if c[:2] == ["pr", "edit"]],
-                [["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"]],
-            )
+            self.assertEqual([c for c in calls_conflict if c[:2] == ["pr", "edit"]], [])
+
+            # Rate-limit on terminal-label removal retries cleanly when head matches & no fresh
+            # comment exists, or skips cleanly (preserving unrelated lane adds) when a fresh
+            # verdict comment landed or head moved.
+            parsed_wf = yaml.safe_load(workflow_text)
+            apply_script = parsed_wf["jobs"]["label"]["steps"][1]["run"]
+            for rem_case, live_head, comment_body, want_edits in (
+                ("remove_retries_when_stale_verified", CURRENT_SHA, f"Old audit for {OLD_SHA}", [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
+                ]),
+                ("remove_skips_when_fresh_verdict_comment_lands", CURRENT_SHA, f"Head SHA: {CURRENT_SHA[:8]} PASS", [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
+                ("remove_skips_when_head_moved", OLD_SHA, "", [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
+            ):
+                with self.subTest(rem_case=rem_case):
+                    rem_dir = root_tmp / rem_case
+                    rem_dir.mkdir()
+                    (rem_dir / ".code-mower-agent-add-labels.txt").write_text("needs-codex-audit\nneeds-claude-audit\n", "utf-8")
+                    (rem_dir / ".code-mower-agent-remove-labels.txt").write_text("codex-audit-done\n", "utf-8")
+                    (rem_dir / ".code-mower-agent-lane-guards.tsv").write_text("".join(f"{n}\t{d}\t{b}\n" for n, d, b in guards), "utf-8")
+                    rbdir, rlogp, rstate = rem_dir / "bin", rem_dir / "gh.jsonl", rem_dir / "state.json"
+                    rbdir.mkdir()
+                    rstate.write_text(json.dumps({"rem_edits": 0, "removed": False}), "utf-8")
+                    (rbdir / "sleep").write_text("#!/bin/sh\nexit 0\n", "utf-8")
+                    (rbdir / "sleep").chmod(0o755)
+                    rgh = rbdir / "gh"
+                    rgh.write_text(
+                        f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+                        'a = sys.argv[1:]\n'
+                        'Path(os.environ["L"]).open("a").write(json.dumps(a) + "\\n")\n'
+                        'st = json.loads(Path(os.environ["S"]).read_text())\n'
+                        'if a[:2] == ["api", "rate_limit"]: print("1"); sys.exit(0)\n'
+                        'if a[:1] == ["api"] and "/pulls/117" in " ".join(a) and "/reviews" not in " ".join(a): print(os.environ["LIVE_HEAD"]); sys.exit(0)\n'
+                        'if a[:1] == ["api"] and "/comments" in " ".join(a): print(os.environ["COMMENT_BODY"]); sys.exit(0)\n'
+                        'if a[:1] == ["api"] and "/reviews" in " ".join(a): print(""); sys.exit(0)\n'
+                        'if a[:2] == ["pr", "view"]:\n'
+                        '  print("builder:antigravity" if st["removed"] else "builder:antigravity\\ncodex-audit-done"); sys.exit(0)\n'
+                        'if a[:2] == ["pr", "edit"] and "--remove-label" in a:\n'
+                        '  st["rem_edits"] += 1\n'
+                        '  if st["rem_edits"] == 1:\n'
+                        '    Path(os.environ["S"]).write_text(json.dumps(st))\n'
+                        '    print("HTTP 429 API rate limit exceeded", file=sys.stderr); sys.exit(1)\n'
+                        '  st["removed"] = True; Path(os.environ["S"]).write_text(json.dumps(st)); sys.exit(0)\n',
+                        encoding="utf-8",
+                    )
+                    rgh.chmod(0o755)
+                    rem_res = subprocess.run(
+                        ["bash", "-c", _BASH_MAPFILE_SHIM + apply_script],
+                        cwd=rem_dir,
+                        env={
+                            **os.environ, "PATH": f"{rbdir}:{os.environ.get('PATH', '')}",
+                            "GH_TOKEN": "tok", "PR_NUMBER": "117", "PR_HEAD_SHA": CURRENT_SHA,
+                            "PR_ACTION": "synchronize", "MATCHED_BUILDER_LANE": "antigravity",
+                            "CODE_MOWER_AGENT_PR_RULES_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
+                            "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
+                            "L": str(rlogp), "S": str(rstate), "LIVE_HEAD": live_head, "COMMENT_BODY": comment_body,
+                        },
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(rem_res.returncode, 0, rem_res.stderr)
+                    rem_calls = [json.loads(ln) for ln in rlogp.read_text("utf-8").splitlines() if ln.strip()]
+                    self.assertEqual([c for c in rem_calls if c[:2] == ["pr", "edit"]], want_edits)
 
     def test_clear_stale_handles_reopened_sha_aware_and_single_dispatch_workflow(self) -> None:
         base_pr = {

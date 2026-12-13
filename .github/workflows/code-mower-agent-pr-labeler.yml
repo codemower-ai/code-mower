@@ -30,6 +30,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.DISPATCH_TOKEN || '' }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       PR_ACTION: ${{ github.event.action }}
     steps:
       - name: Plan agent labels
@@ -156,6 +157,7 @@ jobs:
               if is_rearm_event and not has_clear_stale:
                   if needs:
                       add_labels.append(needs)
+                      lane_guards.append((needs, done, blocked))
                   for lbl in (done, blocked):
                       if lbl:
                           remove_labels.append(lbl)
@@ -186,6 +188,8 @@ jobs:
 
       - name: Apply labels with human token
         if: steps.plan.outputs.matched == 'true' && steps.plan.outputs.has_adds == 'true'
+        env:
+          MATCHED_BUILDER_LANE: ${{ steps.plan.outputs.builder_lane }}
         shell: bash
         run: |
           set -euo pipefail
@@ -255,6 +259,73 @@ jobs:
             done
           }
 
+          code_mower_live_identity_conflicts() {
+            local labels_file="$1"
+            python3 - "${labels_file}" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          matched = str(os.environ.get("MATCHED_BUILDER_LANE") or "").strip().lower().replace("_", "-")
+          if not matched:
+              raise SystemExit(0)
+          live = {
+              ln.strip().lower()
+              for ln in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+              if ln.strip()
+          }
+          rules = json.loads(os.environ.get("CODE_MOWER_AGENT_PR_RULES_JSON") or "[]")
+          conflicts = set()
+          for rule in rules:
+              lane = str(rule.get("builder_lane") or "").strip().lower().replace("_", "-")
+              if not lane or lane == matched:
+                  continue
+              lbls = {
+                  str(x).strip().lower()
+                  for x in (rule.get("builder_label", ""), *(rule.get("builder_labels") or []))
+                  if str(x).strip()
+              }
+              if lbls.intersection(live):
+                  conflicts.add(lane)
+          if conflicts:
+              print(
+                  f"::notice::Live PR labels conflict with builder lane {matched} "
+                  f"({', '.join(sorted(conflicts))}); skipping automated label edits."
+              )
+              raise SystemExit(1)
+          PY
+          }
+
+          code_mower_can_retry_remove() {
+            local target_label="$1"
+            local live_head="" short_sha="" comments_file=""
+            if [[ ! "${PR_HEAD_SHA:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "::notice::PR head SHA unavailable; skipping retry removal of ${target_label}."
+              return 1
+            fi
+            live_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha' 2>/dev/null || true)"
+            if [ "${live_head}" != "${PR_HEAD_SHA}" ]; then
+              echo "::notice::PR #${PR_NUMBER} head changed (${live_head:-unknown} != ${PR_HEAD_SHA}); skipping retry removal of ${target_label}."
+              return 1
+            fi
+            short_sha="${PR_HEAD_SHA:0:8}"
+            comments_file="$(mktemp)"
+            if ! gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" --jq '.[].body' >"${comments_file}" 2>/dev/null \
+               || ! gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews?per_page=100" --jq '.[].body' >>"${comments_file}" 2>/dev/null; then
+              rm -f "${comments_file}"
+              echo "::notice::Unable to verify PR comments/reviews for ${short_sha}; skipping retry removal of ${target_label}."
+              return 1
+            fi
+            if grep -Fiq -e "${PR_HEAD_SHA}" -e "${short_sha}" "${comments_file}"; then
+              rm -f "${comments_file}"
+              echo "::notice::Found PR comment/review referencing ${short_sha}; keeping ${target_label}."
+              return 1
+            fi
+            rm -f "${comments_file}"
+            return 0
+          }
+
           code_mower_pr_edit_retry() {
             local description="$1"
             local mode="$2"
@@ -266,13 +337,21 @@ jobs:
             local -a edit_args=()
             while true; do
               if [ "${mode}" = "remove" ]; then
+                if [ "${attempt}" -gt 1 ]; then
+                  code_mower_pr_view_labels_retry "${current_labels_file}"
+                  code_mower_live_identity_conflicts "${current_labels_file}" || exit 0
+                fi
                 if ! grep -Fixq -- "${target_label}" "${current_labels_file}"; then
                   echo "::notice::Label ${target_label} is already absent; nothing to remove."
+                  return 0
+                fi
+                if [ "${attempt}" -gt 1 ] && ! code_mower_can_retry_remove "${target_label}"; then
                   return 0
                 fi
                 edit_args=(--remove-label "${target_label}")
               else
                 code_mower_pr_view_labels_retry "${current_labels_file}"
+                code_mower_live_identity_conflicts "${current_labels_file}" || exit 0
                 edit_args=()
                 for label in ${add_labels[@]+"${add_labels[@]}"}; do
                   [ -n "${label}" ] || continue
@@ -303,7 +382,7 @@ jobs:
                 rm -f "${label_error}"
                 return 0
               fi
-              if [ "${mode}" != "remove" ] && [ "${attempt}" -lt "${max_attempts}" ] && code_mower_backoff_rate_limit "${label_error}"; then
+              if [ "${attempt}" -lt "${max_attempts}" ] && code_mower_backoff_rate_limit "${label_error}"; then
                 attempt=$((attempt + 1))
                 rm -f "${label_error}"
                 echo "::notice::Retrying ${description} after rate-limit backoff (attempt ${attempt}/${max_attempts})."
@@ -326,6 +405,7 @@ jobs:
           # with clear-stale never populate remove_labels and guard live labels.
           if [ -s .code-mower-agent-remove-labels.txt ]; then
             code_mower_pr_view_labels_retry "${current_labels_file}"
+            code_mower_live_identity_conflicts "${current_labels_file}" || exit 0
             for label in ${remove_labels[@]+"${remove_labels[@]}"}; do
               [ -n "${label}" ] || continue
               code_mower_pr_edit_retry "remove label ${label}" remove "${label}"
