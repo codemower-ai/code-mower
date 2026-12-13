@@ -4181,6 +4181,22 @@ def _override_scope_keys(
     return perm_scopes, token_bindings, app_scopes
 
 
+def _disabled_p2_cap_json_variants(entry: Mapping[str, Any]) -> tuple[str, ...]:
+    variants: list[str] = []
+    raw_p2 = str(entry.get("p2_cap_json") or "").strip()
+    if raw_p2:
+        try:
+            data = json.loads(raw_p2)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, Mapping):
+            disabled = {k: v for k, v in data.items() if k != "ci_workflows"}
+            disabled["p2_round_limit"] = None
+            variants.append(json.dumps(disabled, separators=(",", ":"), sort_keys=True))
+    variants.append("")
+    return tuple(dict.fromkeys(variants))
+
+
 def _match_prior_workflow_baseline(
     existing: str,
     *,
@@ -4205,12 +4221,39 @@ def _match_prior_workflow_baseline(
     except OSError:
         return None
     priors = _reconstruct_prior_workflow_templates(tmpl_path.name, current_raw_text, baselines)
-    for prior_version, prior_raw in priors:
+    candidates: list[tuple[str, str, Mapping[str, Any], str | None]] = []
+    if entry.get("source") == "code-mower-gate-workflow-template" and entry.get("p2_cap_enabled") is True:
+        disabled_variants = _disabled_p2_cap_json_variants(entry)
+        for p2_json in disabled_variants:
+            candidates.append((
+                "current-p2-disabled",
+                current_raw_text,
+                {**entry, "p2_cap_enabled": False, "p2_cap_json": p2_json, "workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"'},
+                None,
+            ))
+        for prior_version, prior_raw in priors:
+            candidates.append((prior_version, prior_raw, entry, prior_version))
+            if prior_version == "v1.11.0":
+                for p2_json in disabled_variants:
+                    candidates.append((
+                        "v1.11.0-p2-disabled",
+                        prior_raw,
+                        {**entry, "p2_cap_enabled": True, "p2_cap_json": p2_json, "workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"', "v1110_p2_cap_json": p2_json, "v1110_workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"'},
+                        prior_version,
+                    ))
+    elif entry.get("source") == "code-mower-gate-workflow-template" and entry.get("p2_cap_enabled") is False and isinstance(entry.get("v1110_p2_cap_json"), str):
+        candidates = [
+            ("current-p2-enabled", current_raw_text, {**entry, "p2_cap_enabled": True, "p2_cap_json": entry["v1110_p2_cap_json"], "workflow_run_workflows_yaml": str(entry.get("v1110_workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"')}, None),
+            *((prior_version, prior_raw, entry, prior_version) for prior_version, prior_raw in priors),
+        ]
+    else:
+        candidates = [(prior_version, prior_raw, entry, prior_version) for prior_version, prior_raw in priors]
+    for cand_label, prior_raw, cand_entry, prior_version in candidates:
         try:
             prior_base = _render_workflow_template_text(
                 init_mod,
                 prior_raw,
-                entry,
+                cand_entry,
                 prior_version=prior_version,
                 baselines=baselines,
             )
@@ -4235,7 +4278,7 @@ def _match_prior_workflow_baseline(
                 existing,
                 candidate,
                 rel_path=rel_path,
-                entry=entry,
+                entry=cand_entry,
                 source_root=source_root,
                 pkg_root=pkg_root,
                 replace_workflows=replace_workflows,
@@ -4248,7 +4291,7 @@ def _match_prior_workflow_baseline(
             )
         except UpgradeError:
             continue
-        return prior_version, prior_overrides
+        return cand_label, prior_overrides
     return None
 
 

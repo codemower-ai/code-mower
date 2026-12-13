@@ -116,7 +116,11 @@ class P2GateWiringTests(unittest.TestCase):
             (troot / ".github/workflows/lbl.yml").write_text("name: Label CI\non:\n  pull_request:\n    types: [labeled]\njobs: {}\n", encoding="utf-8")
             (troot / ".github/workflows/builder-provenance.yml").write_text("name: Builder Provenance\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
             (troot / ".github/workflows/trailer-comment-labeler.yml").write_text("name: Trailer Labeler\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
+            (troot / ".github/workflows/private-standalone-shadow.yml").write_text("name: Private Shadow\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
+            (troot / ".github/workflows/devin-audit-bridge.yml").write_text("name: Devin Bridge\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
             std_plan = init.render_init_plan(base, "recommended", repo_root=troot)
+            for aux_wf in ("builder-provenance.yml", "trailer-comment-labeler.yml", "private-standalone-shadow.yml", "devin-audit-bridge.yml", "builder-lineage-producer.yml", "hosted-bridge.yml", "saas-reviewer-labeler.yml"):
+                self.assertTrue(p2_gate_bridge._is_non_ci_code_mower_workflow({"path": f".github/workflows/{aux_wf}", "name": "Aux"}, (".github/workflows/ci.yml",)), aux_wf)
             std_entry = next(e for e in std_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             std_wf = yaml.safe_load(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), std_entry))
             self.assertEqual(((std_wf.get("on") or std_wf.get(True))["workflow_run"]["workflows"], json.loads(std_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["ci_workflows"]), (["Code Mower Local CLI Audits", "Repo CI", "Docs CI", "Label CI", "Rel CI", ".github/workflows/unnamed.yml"], [".github/workflows/ci.yml", ".github/workflows/ci2.yml", ".github/workflows/unnamed.yml"]))
@@ -319,6 +323,26 @@ class P2GateWiringTests(unittest.TestCase):
             rep_cust, rc_cust = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
             cust_perms = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))["permissions"]
             self.assertTrue(rc_cust == 0 and cust_perms.get("packages") == "read" and cust_perms.get("checks") == "read", msg=f"expected custom permissions preserved: {rep_cust}")
+            # Re-enabling P2 cap on a P2-disabled standalone gate cleanly restores checks: read, CI triggers, and CODE_MOWER_P2_CAP_JSON, while preserving genuine custom permissions.
+            disabled_gate = (td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8").replace("  packages: read\n", "").replace("  checks: read\n", "")
+            (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
+            (td / ".github/workflows/code-mower-gate.yml").write_text(disabled_gate, encoding="utf-8")
+            rep_reen, rc_reen = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+            reen_wf = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
+            self.assertTrue(rc_reen == 0 and reen_wf["permissions"].get("checks") == "read" and "Repo CI" in (reen_wf.get("on") or reen_wf.get(True))["workflow_run"]["workflows"] and json.loads(reen_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["p2_round_limit"] == 6 and not rep_reen.get("preserved_overrides"), msg=f"re-enable failed: {rep_reen}")
+            (td / ".github/workflows/code-mower-gate.yml").write_text(disabled_gate.replace("  statuses: write\n", "  packages: read\n  statuses: write\n", 1), encoding="utf-8")
+            rep_reen_c, rc_reen_c = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+            reen_c_wf = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
+            self.assertTrue(rc_reen_c == 0 and reen_c_wf["permissions"].get("packages") == "read" and json.loads(reen_c_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["p2_round_limit"] == 6, msg=f"re-enable custom perms failed: {rep_reen_c}")
+            # An unmodified v1.11.0 gate that had discovered private-standalone-shadow.yml upgrades cleanly and drops it from CI discovery.
+            (td / ".github/workflows/private-standalone-shadow.yml").write_text("name: Private Shadow\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
+            v1110_entry_shadow = next(e for e in init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            v1110_shadow_gate = init._render_workflow_template(priors["v1.11.0"], {**v1110_entry_shadow, "p2_cap_enabled": True, "p2_cap_json": v1110_entry_shadow["v1110_p2_cap_json"], "workflow_run_workflows_yaml": v1110_entry_shadow["v1110_workflow_run_workflows_yaml"]})
+            self.assertIn("private-standalone-shadow.yml", v1110_shadow_gate)
+            (td / ".github/workflows/code-mower-gate.yml").write_text(v1110_shadow_gate, encoding="utf-8")
+            rep_sh, rc_sh = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+            sh_gate = (td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8")
+            self.assertTrue(rc_sh == 0 and "private-standalone-shadow.yml" not in sh_gate and "Private Shadow" not in sh_gate and ".github/workflows/ci.yml" in sh_gate, msg=f"v1.11.0 shadow upgrade failed: {rep_sh}")
 
 
 if __name__ == "__main__":

@@ -76,7 +76,13 @@ _AUXILIARY_WORKFLOW_BASENAMES = frozenset({
     "trailer-comment-labeler.yml", "trailer-comment-labeler.yaml",
     "builder-provenance.yml", "builder-provenance.yaml",
     "builder-lineage-producer.yml", "builder-lineage-producer.yaml",
+    "blind-review-artifacts-dry-run.yml", "blind-review-artifacts-dry-run.yaml",
+    "private-standalone-shadow.yml", "private-standalone-shadow.yaml",
+    "hosted-bridge.yml", "hosted-bridge.yaml",
+    "saas-reviewer-labeler.yml", "saas-reviewer-labeler.yaml",
 })
+_AUXILIARY_WORKFLOW_PREFIXES = ("code-mower-", "local-cli-audit", "local-audit-", "dispatch-lanes", "lane-mac-runner", "needs-owner-", "weekly-status", "release", "cloud-dogfood")
+_AUXILIARY_WORKFLOW_STEM_SUFFIXES = ("-audit-labeler", "-clear-stale", "-audit-bridge", "-reviewer-labeler")
 _GATE_CHECK_NAMES = frozenset({"publish code mower gate status", "code-mower/gate"})
 _CI_OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _FAIL_CLOSED_FINDINGS = (1, 0, 0, (), (), ())
@@ -341,14 +347,20 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
     return all_statuses
 
 
+def _is_auxiliary_code_mower_workflow_filename(filename: str) -> bool:
+    base = Path(str(filename or "")).name.lower()
+    if base in _GATE_WORKFLOW_BASENAMES or base in _AUXILIARY_WORKFLOW_BASENAMES:
+        return True
+    if base.startswith(_AUXILIARY_WORKFLOW_PREFIXES):
+        return True
+    return Path(base).stem.endswith(_AUXILIARY_WORKFLOW_STEM_SUFFIXES)
+
+
 def _is_non_ci_code_mower_workflow(run: Mapping[str, Any], expected_wfs: Collection[str]) -> bool:
     raw_path, raw_name = str(run.get("path") or "").strip(), str(run.get("name") or "").strip().lower()
     if raw_path in expected_wfs or any(not w.startswith(".github/workflows/") and w.lower() in {raw_name, raw_path.lower()} for w in expected_wfs):
         return False
-    base = Path(raw_path).name.lower()
-    if base in _GATE_WORKFLOW_BASENAMES or base in _AUXILIARY_WORKFLOW_BASENAMES:
-        return True
-    return Path(base).stem.endswith(("-audit-labeler", "-clear-stale"))
+    return _is_auxiliary_code_mower_workflow_filename(raw_path)
 
 
 def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
