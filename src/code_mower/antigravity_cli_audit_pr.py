@@ -427,7 +427,11 @@ def _reviewed_diff_valid_lines(
     return result
 
 
-def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
+def validate_codex_audit_verdict_schema(
+    payload: Mapping[str, Any],
+    *,
+    allow_insufficient_context: bool = False,
+) -> None:
     """Strictly validate a verdict object against `codex_audit_verdict.schema.json`."""
 
     if set(payload.keys()) != _VERDICT_KEYS:
@@ -466,7 +470,14 @@ def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
         if is_blocker:
             has_blocker = True
     if verdict_val == "blocked" and not has_blocker:
-        raise ValueError("Antigravity CLI blocked verdict requires at least one P0-P2 finding")
+        summary_val = str(payload.get("summary") or "").strip().upper()
+        if not (
+            allow_insufficient_context
+            and summary_val.startswith("INSUFFICIENT_CONTEXT:")
+        ):
+            raise ValueError(
+                "Antigravity CLI blocked verdict requires at least one P0-P2 finding"
+            )
 
 
 def validate_antigravity_diff_citations(
@@ -533,7 +544,11 @@ def _parse_finite_number(token: str) -> int | float:
     return value
 
 
-def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
+def parse_antigravity_json_envelope(
+    raw_stdout: str,
+    *,
+    allow_insufficient_context: bool = False,
+) -> dict[str, Any]:
     """Parse `agy --output-format json` stdout and fail closed on error or schema mismatch."""
 
     try:
@@ -557,7 +572,10 @@ def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
     structured = envelope.get("structured_output")
     if not isinstance(structured, dict):
         raise ValueError("Antigravity CLI structured_output was missing or non-object")
-    validate_codex_audit_verdict_schema(structured)
+    validate_codex_audit_verdict_schema(
+        structured,
+        allow_insufficient_context=allow_insufficient_context,
+    )
     return structured
 
 

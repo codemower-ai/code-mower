@@ -66,8 +66,9 @@ class ReplayReport:
     commits_skipped_oversized: int
     severity_counts: dict[str, int]
     findings_total: int
-    cross_vendor: dict[str, int]
+    cross_vendor: dict[str, Any]
     commits: tuple[dict[str, Any], ...]
+    commits_incomplete: int = 0
     def to_dict(self) -> dict[str, Any]: return {**(d := asdict(self)), "lanes": list(d["lanes"]), "commits": list(d["commits"])}
     def to_json(self) -> str: return json.dumps(self.to_dict(), indent=2, sort_keys=True)
 
@@ -219,6 +220,14 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest) -> Mappi
                 raise preflight.PreflightError("RUNNER_FAILED", "claude replay lane reported an error envelope")
             res = env_obj.get("structured_output") if isinstance(env_obj.get("structured_output"), dict) else env_obj.get("result")
             return res if isinstance(res, dict) else (preflight._parse_json_object(res, lane="claude") if isinstance(res, str) else env_obj)
+        if request.lane == "antigravity":
+            return preflight.run_antigravity_lane_subprocess(
+                request,
+                cwd=workspace,
+                tmp_path=tmp_path,
+                prompt_in_cwd=True,
+                context_label="replay",
+            )
     raise preflight.PreflightError("INVALID_LANE", "unsupported replay lane")
 
 
@@ -227,7 +236,12 @@ def _build_prompt(commit: ReplayCommit, lane: str) -> str:
         doctrine = review_prompts.load_review_prompt(("base-audit",), prompt_dir=review_prompts.packaged_prompt_dir(), missing_ok=True).strip()
     except (OSError, ValueError):
         doctrine = ""
-    hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\nDo not edit files or run mutating commands. Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
+    scope_line = (
+        preflight.ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION
+        if lane == "antigravity"
+        else "Do not edit files or run mutating commands. "
+    )
+    hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\n{scope_line}Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
     return f"{hdr}\n{doctrine}\n\n```diff\n{commit.diff_text}\n```\n" if doctrine else f"{hdr}\n```diff\n{commit.diff_text}\n```\n"
 
 def _match_cross_vendor(claude_items: Sequence[Mapping[str, Any]], codex_items: Sequence[Mapping[str, Any]]) -> tuple[int, int, int]:
@@ -263,7 +277,14 @@ def run_replay(
     _check_int(timeout_seconds, "timeout", 1, preflight.MAX_TIMEOUT_SECONDS, "INVALID_TIMEOUT")
     top, safe_ref, commits = _collect_commits_with_root(repo_root, last=last, ref=ref, max_diff_bytes=max_diff_bytes)
     invoke, sev_counts = (default_replay_lane_runner if runner is None else runner), {s: 0 for s in audit_publication.FINDING_SEVERITIES}
-    ok_n = err_n = skip_n = both_n = claude_n = codex_n = comp_n = 0
+    ok_n = err_n = skip_n = inc_n = both_n = claude_n = codex_n = comp_n = 0
+    include_pairwise = "antigravity" in selected
+    ordered_selected = tuple(sorted(selected))
+    pair_stats: dict[str, dict[str, int]] = {
+        f"{a}_vs_{b}": {"comparable_commits": 0, "both": 0, f"{a}_only": 0, f"{b}_only": 0}
+        for i, a in enumerate(ordered_selected)
+        for b in ordered_selected[i + 1 :]
+    }
     rows: list[dict[str, Any]] = []
     for c in commits:
         base = {"sha": c.sha, "parents": list(c.parents), "subject": c.subject, "files": list(c.files), "diff_bytes": c.diff_bytes, "truncated": c.truncated}
@@ -281,7 +302,7 @@ def run_replay(
         if dry_run:
             rows.append({**base, "status": "planned", "planned_lanes": list(selected), "lanes": [], "findings_total": 0})
             continue
-        lane_rows, succeeded, had_err, c_total = [], {}, False, 0
+        lane_rows, succeeded, had_err, had_incomplete, c_total = [], {}, False, False, 0
         for ln in selected:
             req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds)
             try:
@@ -291,23 +312,63 @@ def run_replay(
                 code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")
                 lane_rows.append({"lane": ln, "vendor_family": preflight.LANE_VENDOR_FAMILY[ln], "status": "error", "error_code": code, "message": msg, "findings_total": 0, "findings": []})
                 continue
-            succeeded[ln], c_total = full_findings, c_total + len(full_findings)
+            c_total += len(full_findings)
             for f in full_findings:
                 sev_counts[f["severity"]] += 1
-            lane_rows.append({"status": "ok", **payload})
-        err_n, ok_n, status = (err_n + 1, ok_n, "error") if had_err else (err_n, ok_n + 1, "ok")
-        if "claude" in succeeded and "codex" in succeeded:
+            is_incomplete = payload.get("review_limitation") == "insufficient_context"
+            if is_incomplete:
+                had_incomplete = True
+            else:
+                succeeded[ln] = full_findings
+            lane_rows.append({"status": "incomplete" if is_incomplete else "ok", **payload})
+        if had_err:
+            err_n, status = err_n + 1, "error"
+        elif had_incomplete:
+            inc_n, status = inc_n + 1, "incomplete"
+        else:
+            ok_n, status = ok_n + 1, "ok"
+        if include_pairwise:
+            for i, a in enumerate(ordered_selected):
+                for b in ordered_selected[i + 1 :]:
+                    if a in succeeded and b in succeeded:
+                        pb, pa, pb_only = _match_cross_vendor(succeeded[a], succeeded[b])
+                        entry = pair_stats[f"{a}_vs_{b}"]
+                        entry["comparable_commits"] += 1
+                        entry["both"] += pb
+                        entry[f"{a}_only"] += pa
+                        entry[f"{b}_only"] += pb_only
+            if len(selected) >= 2 and all(ln in succeeded for ln in selected):
+                comp_n += 1
+        elif "claude" in succeeded and "codex" in succeeded:
             b, co, xo = _match_cross_vendor(succeeded["claude"], succeeded["codex"])
             comp_n, both_n, claude_n, codex_n = comp_n + 1, both_n + b, claude_n + co, codex_n + xo
         rows.append({**base, "status": status, "lanes": lane_rows, "findings_total": c_total})
-    return ReplayReport(REPLAY_SCHEMA, safe_ref, selected, dry_run, True, "none" if dry_run else "selected_vendor_clis", last, len(commits), ok_n, err_n, skip_n, sev_counts, sum(sev_counts.values()), {"comparable_commits": comp_n, "both": both_n, "claude_only": claude_n, "codex_only": codex_n}, tuple(rows))
+    if include_pairwise and len(selected) == 2:
+        a, b = ordered_selected
+        pair_entry = pair_stats[f"{a}_vs_{b}"]
+        cross_vendor: dict[str, Any] = {
+            "comparable_commits": pair_entry["comparable_commits"],
+            "both": pair_entry["both"],
+            f"{a}_only": pair_entry[f"{a}_only"],
+            f"{b}_only": pair_entry[f"{b}_only"],
+            "pairs": pair_stats,
+        }
+    elif include_pairwise:
+        cross_vendor = {
+            "comparable_commits": comp_n,
+            "comparison_mode": "pairwise",
+            "pairs": pair_stats,
+        }
+    else:
+        cross_vendor = {"comparable_commits": comp_n, "both": both_n, "claude_only": claude_n, "codex_only": codex_n}
+    return ReplayReport(REPLAY_SCHEMA, safe_ref, selected, dry_run, True, "none" if dry_run else "selected_vendor_clis", last, len(commits), ok_n, err_n, skip_n, sev_counts, sum(sev_counts.values()), cross_vendor, tuple(rows), commits_incomplete=inc_n)
 
 
 def render_replay_text(report: ReplayReport) -> str:
     """Render a concise human-readable local replay summary."""
     mode = "DRY-RUN PLAN" if report.dry_run else "LIVE REPLAY"
     egress = "offline, zero code egress" if report.dry_run else f"diffs sent to vendor CLIs: {', '.join(report.lanes)}"
-    lines = [f"Code Mower Local Replay [{mode}] (read-only; {egress})", f"Ref: {report.ref} | Lanes: {', '.join(report.lanes)} | Commits: {report.commits_total} (ok={report.commits_ok}, error={report.commits_errored}, skipped_oversized={report.commits_skipped_oversized})", ""]
+    lines = [f"Code Mower Local Replay [{mode}] (read-only; {egress})", f"Ref: {report.ref} | Lanes: {', '.join(report.lanes)} | Commits: {report.commits_total} (ok={report.commits_ok}, incomplete={report.commits_incomplete}, error={report.commits_errored}, skipped_oversized={report.commits_skipped_oversized})", ""]
     for c in report.commits:
         lines.append(f"- {c['sha'][:10]} [{c['status']}] {len(c['files'])} file(s), {c['diff_bytes']}B — {c['subject']}")
         if c["status"] == "error" and c.get("message"):
@@ -318,13 +379,33 @@ def render_replay_text(report: ReplayReport) -> str:
             else:
                 verdict = str(ln.get("verdict", "pass")).upper()
                 total = int(ln.get("findings_total", len(ln["findings"])))
-                note = " — blocked with no structured findings" if verdict == "BLOCKED" and total == 0 else ""
+                if ln.get("review_limitation") == "insufficient_context":
+                    detail = str(ln.get("review_limitation_detail") or "").strip()
+                    note = (
+                        f" — insufficient diff-only context ({detail}; review incomplete; excluded from comparisons)"
+                        if detail
+                        else " — insufficient diff-only context (review incomplete; excluded from comparisons)"
+                    )
+                else:
+                    note = " — blocked with no structured findings" if verdict == "BLOCKED" and total == 0 else ""
                 lines.append(f"    [{ln['lane']}] {verdict} (blocking={ln.get('blocking_count', 0)}, findings_total={total}){note}")
             lines.extend(f"      - [{f['severity']}] {f['title']} -- {f['file']}:{f['line']}" if f["line"] else f"      - [{f['severity']}] {f['title']} -- {f['file']}" for f in ln["findings"])
             if ln.get("findings_truncated"):
                 lines.append(f"      ... ({int(ln.get('findings_total', 0)) - len(ln['findings'])} additional finding(s) omitted from display)")
     sc, cv = report.severity_counts, report.cross_vendor
-    lines.extend(["", f"Findings: P0={sc['P0']}, P1={sc['P1']}, P2={sc['P2']}, P3={sc['P3']} (total={report.findings_total})", f"Cross-vendor unique catches ({cv['comparable_commits']} comparable commit(s)): both={cv['both']}, claude_only={cv['claude_only']}, codex_only={cv['codex_only']}"])
+    lines.extend(["", f"Findings: P0={sc['P0']}, P1={sc['P1']}, P2={sc['P2']}, P3={sc['P3']} (total={report.findings_total})"])
+    if "both" in cv:
+        only_parts = [f"{k}={cv[k]}" for k in cv if k.endswith("_only")]
+        cv_summary = ", ".join([f"both={cv['both']}", *only_parts])
+        lines.append(f"Cross-vendor unique catches ({cv['comparable_commits']} comparable commit(s)): {cv_summary}")
+    elif cv.get("pairs"):
+        lines.append(f"Cross-vendor pairwise catches ({cv['comparable_commits']} all-lane comparable commit(s)):")
+        for pair_key, stats in cv["pairs"].items():
+            only_parts = [f"{k}={stats[k]}" for k in stats if k.endswith("_only")]
+            pair_summary = ", ".join([f"both={stats['both']}", *only_parts])
+            lines.append(f"  - {pair_key} ({stats['comparable_commits']} comparable commit(s)): {pair_summary}")
+    else:
+        lines.append("Cross-vendor pairwise catches (0 comparable commit(s)): single lane selected")
     return "\n".join(lines) + "\n"
 
 
@@ -349,7 +430,7 @@ def main(argv: list[str] | None = None, *, runner: preflight.RunnerCallable | No
     print(report.to_json() if want_json else render_replay_text(report), end="\n" if want_json else "")
     if report.dry_run:
         return EXIT_FAILED if (report.commits_errored > 0 and not any(c["status"] == "planned" for c in report.commits)) else EXIT_OK
-    attempted = report.commits_ok + report.commits_errored
+    attempted = sum(1 for c in report.commits if c["status"] in {"ok", "error", "incomplete"})
     succeeded_reviews = sum(1 for c in report.commits for ln in c["lanes"] if ln.get("status") == "ok")
     return EXIT_FAILED if (attempted > 0 and succeeded_reviews == 0) else EXIT_OK
 
