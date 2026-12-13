@@ -6,6 +6,7 @@ on:
     types: [opened, reopened, synchronize]
 
 permissions:
+  actions: read
   pull-requests: write
   issues: write
 
@@ -16,7 +17,9 @@ concurrency:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CODE_MOWER_AGENT_PR_RULES_JSON: "[{\"branch_prefixes\":[\"antigravity/\"],\"builder_label\":\"builder:antigravity\",\"builder_labels\":[\"builder:antigravity\"],\"builder_lane\":\"antigravity\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:claude\",\"builder_labels\":[\"builder:claude\"],\"builder_lane\":\"claude\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:codex\",\"builder_labels\":[\"builder:codex\"],\"builder_lane\":\"codex\"},{\"branch_prefixes\":[\"cursor/\"],\"builder_label\":\"builder:cursor\",\"builder_labels\":[\"builder:cursor\",\"builder:grok-bot\"],\"builder_lane\":\"cursor\"},{\"branch_prefixes\":[\"devin/\"],\"builder_label\":\"builder:devin\",\"builder_labels\":[\"builder:devin\"],\"builder_lane\":\"devin\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:gitar\",\"builder_labels\":[\"builder:gitar\"],\"builder_lane\":\"gitar\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:muse\",\"builder_labels\":[\"builder:muse\"],\"builder_lane\":\"muse\"}]"
+  CODE_MOWER_AGENT_PR_AUTHORS_JSON: "{\"chatgpt-codex-connector[bot]\":\"codex\",\"claude[bot]\":\"claude\",\"cursor[bot]\":\"cursor\",\"devin-ai-integration\":\"devin\",\"devin-ai-integration[bot]\":\"devin\",\"grok-bot[bot]\":\"cursor\"}"
   CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON: "[{\"author_lane\":\"codex\",\"blocked\":\"codex-audit-blocked\",\"done\":\"codex-audit-done\",\"id\":\"codex\",\"needs\":\"needs-codex-audit\"},{\"author_lane\":\"claude\",\"blocked\":\"claude-audit-blocked\",\"done\":\"claude-audit-done\",\"id\":\"claude_audit\",\"needs\":\"needs-claude-audit\"}]"
+  CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON: "{\"claude_audit\":{\"authors_env\":\"CLAUDE_AUDIT_BOT_AUTHORS\",\"bot_authors\":\"claude-audit-bot,claude-audit-bot[bot],github-actions[bot]\"},\"codex\":{\"authors_env\":\"CODEX_BOT_AUTHORS\",\"bot_authors\":\"codex-audit-bot,codex-audit-bot[bot],github-actions[bot]\"}}"
   CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON: "[\"claude_audit\",\"codex\"]"
   CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR: "true"
   CODE_MOWER_DISPATCH_TOKEN_ENV: "DISPATCH_TOKEN"
@@ -29,6 +32,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.DISPATCH_TOKEN || '' }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       PR_ACTION: ${{ github.event.action }}
     steps:
       - name: Plan agent labels
@@ -43,7 +47,8 @@ jobs:
 
           event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
           pr = event["pull_request"]
-          branch = pr.get("head", {}).get("ref", "")
+          branch = str((pr.get("head") or {}).get("ref") or "")
+          pr_author = str((pr.get("user") or {}).get("login") or "").strip().lower()
           pr_labels_lower = {
               str(label.get("name") or "").strip().lower()
               for label in (pr.get("labels") or [])
@@ -59,19 +64,56 @@ jobs:
           def norm_lane(value):
               return str(value or "").strip().lower().replace("_", "-")
 
+          authors_map = {
+              str(k).strip().lower(): norm_lane(v)
+              for k, v in json.loads(
+                  os.environ.get("CODE_MOWER_AGENT_PR_AUTHORS_JSON") or "{}"
+              ).items()
+              if str(k).strip() and norm_lane(v)
+          }
+          rules_by_lane = {
+              norm_lane(rule.get("builder_lane")): rule
+              for rule in rules
+              if norm_lane(rule.get("builder_lane"))
+          }
+
+          author_lane = authors_map.get(pr_author, "") if pr_author else ""
+          prefix_matches = [
+              rule
+              for rule in rules
+              if any(branch.startswith(prefix) for prefix in (rule.get("branch_prefixes") or []))
+          ]
+          label_matches = [
+              rule
+              for rule in rules
+              if rule_builder_labels(rule).intersection(pr_labels_lower)
+          ]
+          detected_lanes = (
+              ({author_lane} if author_lane else set())
+              | {norm_lane(r.get("builder_lane")) for r in prefix_matches if norm_lane(r.get("builder_lane"))}
+              | {norm_lane(r.get("builder_lane")) for r in label_matches if norm_lane(r.get("builder_lane"))}
+          )
+
+          if len(detected_lanes) > 1:
+              print(
+                  "::notice::Conflicting builder identities detected "
+                  f"({', '.join(sorted(detected_lanes))}); skipping automated label edits until resolved."
+              )
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  print("matched=false", file=out)
+              raise SystemExit(0)
+
           match = None
           matched_by_label = False
-          for rule in rules:
-              prefixes = rule.get("branch_prefixes") or []
-              if any(branch.startswith(prefix) for prefix in prefixes):
-                  match = rule
-                  break
-          if match is None:
-              for rule in rules:
-                  if rule_builder_labels(rule).intersection(pr_labels_lower):
-                      match = rule
-                      matched_by_label = True
-                      break
+          if len(detected_lanes) == 1:
+              resolved_lane = next(iter(detected_lanes))
+              match = rules_by_lane.get(resolved_lane) or {
+                  "builder_lane": resolved_lane,
+                  "builder_label": f"builder:{resolved_lane}",
+                  "builder_labels": [f"builder:{resolved_lane}"],
+                  "branch_prefixes": [],
+              }
+              matched_by_label = not author_lane and not prefix_matches
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               if not match:
@@ -79,18 +121,12 @@ jobs:
                   raise SystemExit(0)
               print("matched=true", file=out)
               print(f"builder_lane={match['builder_lane']}", file=out)
+              print(f"matched_by_label={'true' if matched_by_label else 'false'}", file=out)
 
           exclude_author = (
               os.environ.get("CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR", "true").strip().lower() == "true"
           )
-          excluded_lanes = set()
-          if exclude_author:
-              excluded_lanes.add(norm_lane(match.get("builder_lane")))
-              for rule in rules:
-                  if rule_builder_labels(rule).intersection(pr_labels_lower):
-                      lane_name = norm_lane(rule.get("builder_lane"))
-                      if lane_name:
-                          excluded_lanes.add(lane_name)
+          excluded_lanes = {norm_lane(match.get("builder_lane"))} - {""} if exclude_author else set()
 
           eligible_lanes = [
               lane
@@ -107,18 +143,24 @@ jobs:
           }
           action = str(event.get("action") or os.environ.get("PR_ACTION") or "").strip().lower()
           is_rearm_event = action in {"synchronize", "reopened"}
-          add_labels = [] if matched_by_label else [match["builder_label"]]
+          builder_label = str(match.get("builder_label") or "").strip()
+          add_labels = (
+              []
+              if matched_by_label or not builder_label or builder_label.lower() in pr_labels_lower
+              else [builder_label]
+          )
           remove_labels = []
           lane_guards = []
           for lane in eligible_lanes:
               needs = str(lane.get("needs") or "").strip()
               done = str(lane.get("done") or "").strip()
               blocked = str(lane.get("blocked") or "").strip()
-              lane_keys = {norm_lane(lane.get("id")), norm_lane(lane.get("author_lane"))} - {""}
-              has_clear_stale = bool(lane_keys.intersection(clear_stale_lanes))
+              lane_key = norm_lane(lane.get("id") or lane.get("author_lane"))
+              has_clear_stale = bool(lane_key and lane_key in clear_stale_lanes)
               if is_rearm_event and not has_clear_stale:
                   if needs:
                       add_labels.append(needs)
+                      lane_guards.append((needs, done, blocked))
                   for lbl in (done, blocked):
                       if lbl:
                           remove_labels.append(lbl)
@@ -149,6 +191,12 @@ jobs:
 
       - name: Apply labels with human token
         if: steps.plan.outputs.matched == 'true' && steps.plan.outputs.has_adds == 'true'
+        env:
+          CODE_MOWER_READ_TOKEN: ${{ github.token }}
+          MATCHED_BUILDER_LANE: ${{ steps.plan.outputs.builder_lane }}
+          MATCHED_BY_LABEL: ${{ steps.plan.outputs.matched_by_label }}
+          CLAUDE_AUDIT_BOT_AUTHORS: ${{ vars.CLAUDE_AUDIT_BOT_AUTHORS || '' }}
+          CODEX_BOT_AUTHORS: ${{ vars.CODEX_BOT_AUTHORS || '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -157,6 +205,7 @@ jobs:
             exit 1
           fi
           code_mower_error_is_rate_limited() {
+            local file
             for file in "$@"; do
               if [ -s "${file}" ] && grep -qiE 'API rate limit exceeded|secondary rate limit|rate limit|HTTP (403|429)|status code:? (403|429)' "${file}"; then
                 return 0
@@ -167,6 +216,7 @@ jobs:
 
           code_mower_backoff_rate_limit() {
             code_mower_error_is_rate_limited "$@" || return 1
+            local reset_epoch reset_iso now_epoch wait_seconds
             reset_epoch="$(gh api rate_limit --jq '.resources.core.reset // .rate.reset // ""' 2>/dev/null || true)"
             reset_iso=""
             if [[ "${reset_epoch}" =~ ^[0-9]+$ ]]; then
@@ -193,9 +243,10 @@ jobs:
           }
 
           code_mower_pr_view_labels_retry() {
-            output_file="$1"
-            attempt=1
-            max_attempts=3
+            local output_file="$1"
+            local attempt=1
+            local max_attempts=3
+            local label_error=""
             while true; do
               label_error="$(mktemp)"
               if gh pr view "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --json labels --jq '.labels[].name' >"${output_file}" 2>"${label_error}"; then
@@ -215,14 +266,490 @@ jobs:
             done
           }
 
+          code_mower_live_identity_conflicts() {
+            local labels_file="$1"
+            python3 - "${labels_file}" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          matched = str(os.environ.get("MATCHED_BUILDER_LANE") or "").strip().lower().replace("_", "-")
+          if not matched:
+              raise SystemExit(0)
+          matched_by_label = str(os.environ.get("MATCHED_BY_LABEL") or "").strip().lower() == "true"
+          live = {
+              ln.strip().lower()
+              for ln in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+              if ln.strip()
+          }
+          rules = json.loads(os.environ.get("CODE_MOWER_AGENT_PR_RULES_JSON") or "[]")
+          conflicts = set()
+          matched_labels = set()
+          for rule in rules:
+              lane = str(rule.get("builder_lane") or "").strip().lower().replace("_", "-")
+              if not lane:
+                  continue
+              lbls = {
+                  str(x).strip().lower()
+                  for x in (rule.get("builder_label", ""), *(rule.get("builder_labels") or []))
+                  if str(x).strip()
+              }
+              if lane == matched:
+                  matched_labels.update(lbls)
+              elif lbls.intersection(live):
+                  conflicts.add(lane)
+          if conflicts:
+              print(
+                  f"::notice::Live PR labels conflict with builder lane {matched} "
+                  f"({', '.join(sorted(conflicts))}); skipping automated label edits."
+              )
+              raise SystemExit(1)
+          if matched_by_label and not (matched_labels or {f"builder:{matched}"}).intersection(live):
+              print(
+                  f"::notice::Live PR no longer carries a builder label for {matched}; "
+                  "skipping automated label edits."
+              )
+              raise SystemExit(1)
+          PY
+          }
+
+          code_mower_can_remove_terminal() {
+            local target_label="$1"
+            local error_file="$2"
+            local live_head="" comments_file="" reviews_file="" rc=0
+            : >"${error_file}"
+            if [[ ! "${PR_HEAD_SHA:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "PR head SHA unavailable; cannot verify freshness for ${target_label}." >"${error_file}"
+              return 2
+            fi
+            if ! live_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha' 2>"${error_file}")"; then
+              return 2
+            fi
+            if [[ ! "${live_head}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "PR head SHA lookup returned invalid value for ${target_label}." >"${error_file}"
+              return 2
+            fi
+            if [ "${live_head}" != "${PR_HEAD_SHA}" ]; then
+              echo "::notice::PR #${PR_NUMBER} head changed (${live_head:-unknown} != ${PR_HEAD_SHA}); skipping removal of ${target_label}."
+              return 1
+            fi
+            comments_file="$(mktemp)"
+            reviews_file="$(mktemp)"
+            if ! gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" >"${comments_file}" 2>"${error_file}" \
+               || ! gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews?per_page=100" >"${reviews_file}" 2>"${error_file}"; then
+              rm -f "${comments_file}" "${reviews_file}"
+              return 2
+            fi
+            rc=0
+            python3 - "${target_label}" "${comments_file}" "${reviews_file}" 2>"${error_file}" <<'PY' || rc=$?
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          target = sys.argv[1].strip().lower()
+          repo = os.environ["GITHUB_REPOSITORY"].strip()
+          pr_number = int(os.environ["PR_NUMBER"])
+          head_sha = os.environ["PR_HEAD_SHA"].strip().lower()
+          short_sha = head_sha[:8]
+          lanes = json.loads(os.environ.get("CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON") or "[]")
+          trusted_map = json.loads(os.environ.get("CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON") or "{}")
+
+          def norm(v):
+              return str(v or "").strip().lower().replace("_", "-")
+
+          def parse_csv(raw):
+              return {item.strip().lower() for item in str(raw or "").split(",") if item.strip()}
+
+          lane_labels = {target}
+          lane_tokens = set()
+          trusted_logins = set()
+          expected_verdicts = set()
+          for lane in lanes:
+              done = str(lane.get("done") or "").strip().lower()
+              blocked = str(lane.get("blocked") or "").strip().lower()
+              if target in {done, blocked}:
+                  lane_labels.update(x for x in (done, blocked) if x)
+                  if target == done:
+                      expected_verdicts.add("PASS")
+                  if target == blocked:
+                      expected_verdicts.add("BLOCKED")
+                  lane_id = str(lane.get("id") or "")
+                  trust = trusted_map.get(lane_id) or {}
+                  trusted_logins.update(parse_csv(trust.get("bot_authors")))
+                  env_name = str(trust.get("authors_env") or "").strip()
+                  if env_name:
+                      trusted_logins.update(parse_csv(os.environ.get(env_name)))
+                  for key in (lane_id, lane.get("author_lane")):
+                      tok = norm(key)
+                      if tok:
+                          lane_tokens.add(tok)
+                          if tok.endswith("-audit"):
+                              lane_tokens.add(tok[:-6])
+          pub_marker = "<!-- CODE_MOWER_AUDIT_PUBLICATION: "
+          run_re = re.compile(
+              r"<!--\s*CODE_MOWER_AUDIT_RUN:\s*run_id=([0-9]+)\s+comment_id=([0-9]+)\s+body_sha256=([0-9a-f]{64})\s*-->"
+          )
+          receipt_re = re.compile(
+              r"Local audit pr=([1-9][0-9]*) comment=([1-9][0-9]*) digest=([0-9a-f]{64})"
+          )
+          full_sha_re = re.compile(r"[0-9a-f]{40}")
+          short_or_full_sha_re = re.compile(r"[0-9a-f]{7,40}")
+          declared_sha_re = re.compile(
+              r"(?im)^\s*(?:head\s+sha|reviewed\s+sha|revision|commit(?:\s+sha)?)\s*[:=]\s*`?([0-9a-f]{7,40})`?(?![0-9a-f])"
+          )
+
+          def iter_entries(path):
+              raw = json.loads(Path(path).read_text(encoding="utf-8") or "[]")
+              if isinstance(raw, list):
+                  for page in raw:
+                      items = page if isinstance(page, list) else [page]
+                      for item in items:
+                          if isinstance(item, dict) and isinstance(item.get("body"), str):
+                              author = str((item.get("user") or {}).get("login") or "").strip().lower()
+                              commit_id = str(item.get("commit_id") or "").strip().lower()
+                              yield str(item.get("id") or "").strip(), author, item["body"], commit_id
+
+          def matches_lane(body_low):
+              if any(lbl in body_low for lbl in lane_labels):
+                  return True
+              for tok in lane_tokens:
+                  tok_under = tok.replace("-", "_")
+                  tok_space = tok.replace("-", " ")
+                  if f"<!-- {tok_under}_audit_state:" in body_low or f"<!-- {tok}_audit_state:" in body_low:
+                      return True
+                  if re.search(rf"(?m)^#+\s*(?:{re.escape(tok)}|{re.escape(tok_space)})\b.*\baudit\b", body_low):
+                      return True
+              return False
+
+          read_tok = (os.environ.get("CODE_MOWER_READ_TOKEN") or "").strip()
+          read_env = {**os.environ, "GH_TOKEN": read_tok} if read_tok else None
+
+          def gh_api_json(endpoint, *, paginate=False):
+              cmd = ["gh", "api", *(["--paginate", "--slurp"] if paginate else []), endpoint]
+              proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=read_env)
+              if proc.returncode != 0:
+                  err = (proc.stderr or proc.stdout or "").strip()
+                  if "HTTP 404" in err or "Not Found" in err:
+                      return None
+                  print(err or f"gh api failed for {endpoint}", file=sys.stderr)
+                  raise SystemExit(2)
+              try:
+                  return json.loads(proc.stdout or "null")
+              except ValueError as exc:
+                  print(f"invalid JSON from {endpoint}: {exc}", file=sys.stderr)
+                  raise SystemExit(2) from None
+
+          repo_cache = None
+
+          def attested_publication(comment_id, body):
+              global repo_cache
+              if body.count(pub_marker) != 1 or not comment_id.isdigit():
+                  return False
+              run_match = run_re.search(body)
+              if not run_match or run_match.group(2) != comment_id:
+                  return False
+              canonical_marker = f"<!-- CODE_MOWER_AUDIT_RUN: run_id={run_match.group(1)} comment_id={run_match.group(2)} -->"
+              canonical_body = body[: run_match.start()] + canonical_marker + body[run_match.end() :]
+              if hashlib.sha256(canonical_body.encode("utf-8")).hexdigest() != run_match.group(3):
+                  return False
+              pub_text = body.split(pub_marker, 1)[1].split(" -->", 1)[0]
+              try:
+                  pub = json.loads(pub_text)
+              except ValueError:
+                  return False
+              if not isinstance(pub, dict):
+                  return False
+              if json.dumps(pub, sort_keys=True, separators=(",", ":"), ensure_ascii=True) != pub_text:
+                  return False
+              if (
+                  pub.get("schema") != "code_mower.auditPublication.v1"
+                  or pub.get("pr_number") != pr_number
+                  or str(pub.get("head_sha_start") or "").strip().lower() != head_sha
+                  or str(pub.get("head_sha_end") or "").strip().lower() != head_sha
+                  or norm(pub.get("lane")) not in lane_tokens
+                  or pub.get("verdict") not in expected_verdicts
+              ):
+                  return False
+              if repo_cache is None:
+                  repo_cache = gh_api_json(f"repos/{repo}")
+              if not isinstance(repo_cache, dict) or repo_cache.get("full_name") != repo:
+                  return False
+              repo_id = repo_cache.get("id")
+              default_branch = str(repo_cache.get("default_branch") or "")
+              if not repo_id or pub.get("repository_id") != repo_id or not default_branch:
+                  return False
+              run_id = run_match.group(1)
+              run = gh_api_json(f"repos/{repo}/actions/runs/{run_id}")
+              if not isinstance(run, dict):
+                  return False
+              if (
+                  str(run.get("id") or "") != run_id
+                  or run.get("path") != ".github/workflows/local-audit-publication.yml"
+                  or run.get("name") != "Code Mower Local Audit Publication"
+                  or run.get("event") != "repository_dispatch"
+                  or run.get("run_attempt") != 1
+                  or (run.get("repository") or {}).get("id") != repo_id
+                  or (run.get("repository") or {}).get("full_name") != repo
+                  or (run.get("head_repository") or {}).get("id") != repo_id
+                  or run.get("head_branch") != default_branch
+                  or not (isinstance(run.get("head_sha"), str) and full_sha_re.fullmatch(run["head_sha"]))
+                  or run.get("status") != "completed"
+                  or run.get("conclusion") != "success"
+              ):
+                  return False
+              jobs_pages = gh_api_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", paginate=True)
+              if not isinstance(jobs_pages, list):
+                  return False
+              pub_digest = hashlib.sha256(pub_text.encode("ascii")).hexdigest()
+              want_receipt = f"Local audit pr={pr_number} comment={comment_id} digest={pub_digest}"
+              receipt_jobs = []
+              for page in jobs_pages:
+                  jobs = page.get("jobs", []) if isinstance(page, dict) else (page if isinstance(page, list) else [])
+                  for job in jobs:
+                      if (
+                          isinstance(job, dict)
+                          and job.get("run_id") == run.get("id")
+                          and job.get("status") == "completed"
+                          and job.get("conclusion") == "success"
+                          and isinstance(job.get("name"), str)
+                          and receipt_re.fullmatch(job["name"])
+                      ):
+                          receipt_jobs.append(job["name"])
+              return len(receipt_jobs) == 1 and receipt_jobs[0] == want_receipt
+
+          def sha_matches(candidate):
+              cand = str(candidate or "").strip().lower()
+              return bool(short_or_full_sha_re.fullmatch(cand)) and head_sha.startswith(cand)
+
+          def strip_quoted(text):
+              out = []
+              fence = None
+              for ln in text.splitlines():
+                  s = ln.lstrip()
+                  if fence:
+                      if s.startswith(fence):
+                          fence = None
+                      continue
+                  if s.startswith("```") or s.startswith("~~~"):
+                      fence = s[:3]
+                      continue
+                  expanded = ln.expandtabs(4)
+                  if s.startswith(">") or len(expanded) - len(expanded.lstrip(" ")) >= 4:
+                      continue
+                  out.append(ln)
+              return "\n".join(out)
+
+          def trailing_html_comments(text):
+              out = []
+              trunc_line = ""
+              for ln in reversed(text.splitlines()):
+                  if not ln.strip():
+                      continue
+                  if ln.startswith("<!--") and ln.rstrip().endswith("-->"):
+                      out.append(ln)
+                      continue
+                  trunc_line = ln.strip()
+                  break
+              if out and re.fullmatch(
+                  r"\[[^\n\]]*comment truncated[^\n\]]*\]|\.\.\.\s+\d+\s+additional finding\(s\) omitted from the comment to stay within github's comment limits\.",
+                  trunc_line,
+              ):
+                  return "\n".join(reversed(out))
+              return ""
+
+          def extract_header(text):
+              out = []
+              seen_heading = False
+              for ln in text.splitlines():
+                  s = ln.strip()
+                  if s.startswith("```") or s.startswith("~~~") or s.startswith(">"):
+                      break
+                  if re.match(r"^(?:#+\s*)?(?:summary|details|notes)(?:\s*:|\s*$)", s):
+                      break
+                  if re.match(r"^(?:#+\s*)?findings(?:\s*:|\s*$)", s) and not re.match(r"^findings:\s+p0=\d+", s):
+                      break
+                  if s.startswith("#"):
+                      if seen_heading:
+                          break
+                      seen_heading = True
+                  out.append(ln)
+                  if len(out) >= 12:
+                      break
+              return "\n".join(out)
+
+          def matches_target_verdict(body, body_low, review_commit_id=""):
+              if review_commit_id and not sha_matches(review_commit_id):
+                  return False
+              header_low = extract_header(body_low)
+              trailer_scope = strip_quoted(body_low) + "\n" + trailing_html_comments(body_low)
+              declared_shas = [m.group(1).lower() for m in declared_sha_re.finditer(header_low)]
+              if pub_marker in body:
+                  if body.count(pub_marker) != 1:
+                      return False
+                  try:
+                      pub = json.loads(body.split(pub_marker, 1)[1].split(" -->", 1)[0])
+                  except ValueError:
+                      return False
+                  if (
+                      not isinstance(pub, dict)
+                      or pub.get("pr_number") != pr_number
+                      or norm(pub.get("lane")) not in lane_tokens
+                      or pub.get("verdict") not in expected_verdicts
+                  ):
+                      return False
+                  p_start = str(pub.get("head_sha_start") or "").strip().lower()
+                  p_end = str(pub.get("head_sha_end") or "").strip().lower()
+                  if not (full_sha_re.fullmatch(p_start) and full_sha_re.fullmatch(p_end)):
+                      return False
+                  declared_shas.extend([p_start, p_end])
+              if declared_shas:
+                  if not all(sha_matches(s) for s in declared_shas):
+                      return False
+              elif not (review_commit_id and sha_matches(review_commit_id)):
+                  return False
+              verdicts = set()
+              for m in re.finditer(
+                  r"(?im)^\s*head\s+sha\s*[:=]\s*`?[0-9a-f]{7,40}`?\s*\r?\n\s*verdict\s*[:=]\s*`?(pass|blocked)`?\b",
+                  header_low,
+              ):
+                  verdicts.add(m.group(1).upper())
+              for tok in lane_tokens:
+                  tok_space = tok.replace("-", " ")
+                  for m in re.finditer(
+                      rf"(?im)^(?:#+\s*)?(?:{re.escape(tok)}|{re.escape(tok_space)})\s+audit\b[^\n]*[:\-]\s*`?(pass|blocked)`?\b",
+                      header_low,
+                  ):
+                      verdicts.add(m.group(1).upper())
+              if verdicts and not verdicts.issubset(expected_verdicts):
+                  return False
+              trailers = []
+              for tok in lane_tokens:
+                  for prefix in (tok.replace("-", "_"), tok):
+                      trailers.extend(
+                          m.group(1).strip()
+                          for m in re.finditer(
+                              rf"<!--\s*{re.escape(prefix)}_audit_state:\s*([^\s>]+)\s*-->",
+                              trailer_scope,
+                          )
+                      )
+              if trailers:
+                  return set(trailers) == {target}
+              return matches_lane(header_low) and bool(verdicts)
+
+          for is_comment, src in ((True, sys.argv[2]), (False, sys.argv[3])):
+              for item_id, author, body, commit_id in iter_entries(src):
+                  if not author or author not in trusted_logins:
+                      continue
+                  if author == "github-actions[bot]":
+                      if is_comment and attested_publication(item_id, body):
+                          raise SystemExit(10)
+                      continue
+                  if matches_target_verdict(body, body.lower(), "" if is_comment else commit_id):
+                      raise SystemExit(10)
+          PY
+            rm -f "${comments_file}" "${reviews_file}"
+            if [ "${rc}" -eq 0 ]; then
+              if ! live_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha' 2>"${error_file}")"; then
+                return 2
+              fi
+              if [[ ! "${live_head}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+                echo "PR head SHA recheck returned invalid value for ${target_label}." >"${error_file}"
+                return 2
+              fi
+              if [ "${live_head}" != "${PR_HEAD_SHA}" ]; then
+                echo "::notice::PR #${PR_NUMBER} head changed before removal (${live_head} != ${PR_HEAD_SHA}); skipping removal of ${target_label}."
+                return 1
+              fi
+              return 0
+            elif [ "${rc}" -eq 10 ]; then
+              echo "::notice::Found fresh trusted ${target_label} verdict referencing ${PR_HEAD_SHA:0:8}; keeping ${target_label}."
+              return 1
+            fi
+            return 2
+          }
+
           code_mower_pr_edit_retry() {
-            description="$1"
-            shift
-            attempt=1
-            max_attempts=3
+            local description="$1"
+            local mode="$2"
+            local target_label="${3:-}"
+            local attempt=1
+            local max_attempts=3
+            local label_error="" lookup_error="" guard_rc=0
+            local label skip_lane g_needs g_done g_blocked term
+            local -a edit_args=()
             while true; do
+              if [ "${mode}" = "remove" ]; then
+                if [ "${attempt}" -gt 1 ]; then
+                  code_mower_pr_view_labels_retry "${current_labels_file}"
+                  code_mower_live_identity_conflicts "${current_labels_file}" || exit 0
+                fi
+                if ! grep -Fixq -- "${target_label}" "${current_labels_file}"; then
+                  echo "::notice::Label ${target_label} is already absent; nothing to remove."
+                  return 0
+                fi
+                lookup_error="$(mktemp)"
+                guard_rc=0
+                code_mower_can_remove_terminal "${target_label}" "${lookup_error}" || guard_rc=$?
+                if [ "${guard_rc}" -eq 1 ]; then
+                  rm -f "${lookup_error}"
+                  return 0
+                elif [ "${guard_rc}" -ne 0 ]; then
+                  if [ "${attempt}" -lt "${max_attempts}" ]; then
+                    if code_mower_backoff_rate_limit "${lookup_error}"; then
+                      attempt=$((attempt + 1))
+                      rm -f "${lookup_error}"
+                      echo "::notice::Retrying freshness check for ${description} after rate-limit backoff (attempt ${attempt}/${max_attempts})."
+                      continue
+                    elif grep -qiE 'HTTP 5[0-9]{2}|status code:? 5[0-9]{2}|timeout|timed out|connection reset|EOF|TLS|temporarily unavailable|bad gateway|service unavailable' "${lookup_error}"; then
+                      attempt=$((attempt + 1))
+                      rm -f "${lookup_error}"
+                      echo "::notice::Retrying freshness check for ${description} after transient lookup error (attempt ${attempt}/${max_attempts})."
+                      sleep 5
+                      continue
+                    fi
+                  fi
+                  echo "::error::Failed to verify verdict freshness before ${description}."
+                  cat "${lookup_error}" >&2
+                  rm -f "${lookup_error}"
+                  return 1
+                fi
+                rm -f "${lookup_error}"
+                edit_args=(--remove-label "${target_label}")
+              else
+                code_mower_pr_view_labels_retry "${current_labels_file}"
+                code_mower_live_identity_conflicts "${current_labels_file}" || exit 0
+                edit_args=()
+                for label in ${add_labels[@]+"${add_labels[@]}"}; do
+                  [ -n "${label}" ] || continue
+                  if grep -Fixq -- "${label}" "${current_labels_file}"; then
+                    continue
+                  fi
+                  skip_lane=0
+                  while IFS=$'\t' read -r g_needs g_done g_blocked; do
+                    if [ "${g_needs}" = "${label}" ]; then
+                      for term in "${g_done}" "${g_blocked}"; do
+                        if [ -n "${term}" ] && grep -Fixq -- "${term}" "${current_labels_file}"; then
+                          skip_lane=1
+                          break
+                        fi
+                      done
+                    fi
+                  done < .code-mower-agent-lane-guards.tsv
+                  if [ "${skip_lane}" -eq 0 ]; then
+                    edit_args+=(--add-label "${label}")
+                  fi
+                done
+                if [ "${#edit_args[@]}" -eq 0 ]; then
+                  return 0
+                fi
+              fi
               label_error="$(mktemp)"
-              if gh pr edit "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" "$@" 2>"${label_error}"; then
+              if gh pr edit "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" "${edit_args[@]}" 2>"${label_error}"; then
                 rm -f "${label_error}"
                 return 0
               fi
@@ -243,41 +770,19 @@ jobs:
           mapfile -t remove_labels < .code-mower-agent-remove-labels.txt
           current_labels_file="$(mktemp)"
           trap 'rm -f "${current_labels_file:-}"' EXIT
-          code_mower_pr_view_labels_retry "${current_labels_file}"
           # Remove stale terminal labels ONLY for lanes without a clear-stale
           # workflow BEFORE requesting replacement audits so a freshly completed
           # replacement audit can never have its terminal label removed. Lanes
           # with clear-stale never populate remove_labels and guard live labels.
-          for label in ${remove_labels[@]+"${remove_labels[@]}"}; do
-            [ -n "${label}" ] || continue
-            if grep -Fixq -- "${label}" "${current_labels_file}"; then
-              code_mower_pr_edit_retry "remove label ${label}" --remove-label "${label}"
-            else
-              echo "::notice::Label ${label} is already absent; nothing to remove."
-            fi
-          done
-          add_args=()
-          for label in ${add_labels[@]+"${add_labels[@]}"}; do
-            [ -n "${label}" ] || continue
-            if grep -Fixq -- "${label}" "${current_labels_file}"; then
-              continue
-            fi
-            skip_lane=0
-            while IFS=$'\t' read -r g_needs g_done g_blocked; do
-              if [ "${g_needs}" = "${label}" ]; then
-                for term in "${g_done}" "${g_blocked}"; do
-                  if [ -n "${term}" ] && grep -Fixq -- "${term}" "${current_labels_file}"; then
-                    skip_lane=1
-                    break
-                  fi
-                done
-              fi
-            done < .code-mower-agent-lane-guards.tsv
-            if [ "${skip_lane}" -eq 0 ]; then
-              add_args+=(--add-label "${label}")
-            fi
-          done
-          if [ "${#add_args[@]}" -gt 0 ]; then
-            code_mower_pr_edit_retry "add requested labels" "${add_args[@]}"
+          if [ -s .code-mower-agent-remove-labels.txt ]; then
+            code_mower_pr_view_labels_retry "${current_labels_file}"
+            code_mower_live_identity_conflicts "${current_labels_file}" || exit 0
+            for label in ${remove_labels[@]+"${remove_labels[@]}"}; do
+              [ -n "${label}" ] || continue
+              code_mower_pr_edit_retry "remove label ${label}" remove "${label}"
+            done
+          fi
+          if [ -s .code-mower-agent-add-labels.txt ]; then
+            code_mower_pr_edit_retry "add requested labels" add
           fi
           printf '#%s (%s): %s\n' "${PR_NUMBER}" "${PR_ACTION}" "$(paste -sd ', ' .code-mower-agent-add-labels.txt)"

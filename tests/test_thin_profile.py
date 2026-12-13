@@ -38,6 +38,7 @@ class ThinProfileTests(unittest.TestCase):
             loaded, wf_text, detected = load_config(cfg_path), (t := wf_path.read_text(encoding="utf-8")), agent_rules.detect_thin_gate_caller(t)
             resolve_job, gate_job = (pw := yaml.safe_load(wf_text))["jobs"]["resolve"], pw["jobs"]["gate"]
             self.assertTrue(gate_job["needs"] == "resolve" and gate_job["concurrency"]["cancel-in-progress"] is False and gate_job["concurrency"]["group"].startswith("code-mower-thin-gate-") and "sync-pr-" in gate_job["concurrency"]["group"] and "needs.resolve.outputs.head_sha" in gate_job["concurrency"]["group"] and self._run_cli(out_dir, ["config", "validate", str(cfg_path)])[0] == 0 and validate_config(loaded) == [] and loaded["merge_authority_excludes_author"] and loaded["profiles"]["thin"]["lanes"] == ["codex", "claude_audit"] and "secrets: inherit" not in wf_text and "github.event_name != 'issue_comment' || github.event.issue.pull_request" in " ".join(resolve_job["if"].split()) and "CODE_MOWER_DECISION" not in resolve_job["if"] and detected is not None and not any(detected[k] for k in ("invalid_secrets", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows")))
+            self.assertEqual(pw["permissions"].get("checks"), "read")
             self.assertEqual((gate_job["uses"], gate_job["with"]["runtime_ref"], gate_job["with"]["pr_number"], gate_job["with"]["head_sha"], gate_job["with"]["lane_profile"], gate_job["with"]["use_github_app_token"], gate_job["secrets"]["CODE_MOWER_APP_ID"], gate_job["secrets"]["CODE_MOWER_APP_PRIVATE_KEY"]), (f"{agent_rules.REUSABLE_GATE_WORKFLOW}@{EXPECTED_PIN}", EXPECTED_PIN, "${{ needs.resolve.outputs.pr_number || github.event.inputs.pr_number || '' }}", "${{ needs.resolve.outputs.head_sha || github.event.inputs.head_sha || '' }}", "thin", True, "${{ secrets.CODE_MOWER_APP_ID }}", "${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}"))
             if actionlint_bin := shutil.which("actionlint"):
                 self.assertEqual(subprocess.run([actionlint_bin, str(wf_path)], capture_output=True, text=True, check=False).returncode, 0)
@@ -162,3 +163,51 @@ class ThinProfileTests(unittest.TestCase):
             # Custom checks secret is never silently dropped on downgrade to pre-v1.11.0 pin.
             wf_path.write_text(upgraded.replace("secrets.CODE_MOWER_GATE_CHECKS_TOKEN", "secrets.CUSTOM_CHECKS"), encoding="utf-8")
             self.assertRaises(code_mower_upgrade.UpgradeError, code_mower_upgrade.run_upgrade, repo=repo, pin="v1.10.0", no_actionlint=True)
+
+    def test_thin_checks_read_baseline_upgrade_and_trigger_reconciliation(self) -> None:
+        cfg = load_config(ROOT / "src/code_mower/templates/code-mower.example.yml")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, stage = Path(tmp) / "thin-reconcile", Path(tmp) / "stage"
+            repo.mkdir()
+            (repo / ".github/workflows").mkdir(parents=True)
+            (repo / ".github/workflows/ci.yml").write_text("name: Repo CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")
+            plan = code_mower_init.render_init_plan(cfg, profile_id="thin", package_mode=True, repo_root=repo)
+            code_mower_init.apply_init_plan(plan, repo, source_root=ROOT)
+            wf_path = repo / ".github/workflows/code-mower.yml"
+            head_wf = wf_path.read_text(encoding="utf-8")
+            self.assertIn("checks: read", head_wf)
+            self.assertIn('"Repo CI"', head_wf)
+            # v1.11.2 thin caller (without checks: read) reconstructs cleanly and upgrades with zero preserved overrides.
+            thin_priors = dict(
+                code_mower_upgrade._reconstruct_prior_workflow_templates(
+                    "code-mower-thin.yml.j2",
+                    (ROOT / "src/code_mower/templates/workflows/code-mower-thin.yml.j2").read_text("utf-8"),
+                    code_mower_upgrade._load_workflow_baselines(ROOT, Path(code_mower_upgrade.__file__).resolve().parent),
+                )
+            )
+            self.assertIn("v1.11.2", thin_priors)
+            self.assertNotIn("checks: read", thin_priors["v1.11.2"])
+            repo_no_app = Path(tmp) / "thin-no-app"
+            repo_no_app.mkdir()
+            (repo_no_app / ".github/workflows").mkdir(parents=True)
+            (repo_no_app / ".github/workflows/ci.yml").write_text("name: Repo CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")
+            plan_na = code_mower_init.render_init_plan(cfg, profile_id="thin", package_mode=True, repo_root=repo_no_app, use_github_app_token=False)
+            code_mower_init.apply_init_plan(plan_na, repo_no_app, source_root=ROOT)
+            wf_na = repo_no_app / ".github/workflows/code-mower.yml"
+            head_na = wf_na.read_text(encoding="utf-8")
+            wf_na.write_text(head_na.replace("actions: read, checks: read, ", "actions: read, "), encoding="utf-8")
+            res, rc = code_mower_upgrade.run_upgrade(repo=repo_no_app, profile="thin", no_actionlint=True)
+            self.assertEqual((rc, res.get("preserved_overrides")), (0, []))
+            self.assertEqual(wf_na.read_text(encoding="utf-8"), head_na)
+            # #1268: disabling p2_round_limit drops obsolete generated Repo CI trigger on re-init,
+            # while custom triggers are preserved.
+            disabled_cfg = {**cfg, "audit": {**cfg["audit"], "p2_round_limit": None}}
+            plan_off = code_mower_init.render_init_plan(disabled_cfg, profile_id="thin", package_mode=True, repo_root=repo)
+            code_mower_init.apply_init_plan(plan_off, stage, source_root=ROOT)
+            off_on = yaml.safe_load((stage / ".github/workflows/code-mower.yml").read_text("utf-8"))
+            self.assertEqual((off_on.get("on") or off_on[True])["workflow_run"]["workflows"], ["Code Mower Local CLI Audits"])
+            wf_path.write_text(head_wf.replace('"Repo CI"]', '"Repo CI", "Custom Gate Trigger"]'), encoding="utf-8")
+            plan_custom = code_mower_init.render_init_plan(disabled_cfg, profile_id="thin", package_mode=True, repo_root=repo)
+            code_mower_init.apply_init_plan(plan_custom, stage, source_root=ROOT)
+            cust_on = yaml.safe_load((stage / ".github/workflows/code-mower.yml").read_text("utf-8"))
+            self.assertEqual((cust_on.get("on") or cust_on[True])["workflow_run"]["workflows"], ["Code Mower Local CLI Audits", "Repo CI", "Custom Gate Trigger"])

@@ -30,10 +30,11 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      ready: {% raw %}${{ steps.validate.outputs.ready }}{% endraw %}
+      ready: {% raw %}${{ steps.select_lanes.outputs.ready }}{% endraw %}
       pr_number: {% raw %}${{ steps.validate.outputs.pr_number }}{% endraw %}
       head_sha: {% raw %}${{ steps.validate.outputs.head_sha }}{% endraw %}
       requested_lane: {% raw %}${{ steps.validate.outputs.requested_lane }}{% endraw %}
+      lanes_json: {% raw %}${{ steps.select_lanes.outputs.lanes_json }}{% endraw %}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -65,21 +66,41 @@ jobs:
         env:
           GH_TOKEN: {% raw %}${{ steps.app-token.outputs.token || github.token }}{% endraw %}
         run: python3 tools/audit_publication.py prepare-review
+      - name: Select matching local audit lanes
+        id: select_lanes
+        if: steps.validate.outputs.ready == 'true'
+        env:
+          LOCAL_AUDIT_LANES_JSON: __LOCAL_AUDIT_LANES_JSON_YAML__
+          REQUESTED_LANE: {% raw %}${{ steps.validate.outputs.requested_lane }}{% endraw %}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          lanes = json.loads(os.environ["LOCAL_AUDIT_LANES_JSON"])
+          requested = (os.environ.get("REQUESTED_LANE") or "").strip()
+          selected = [item for item in lanes if not requested or item.get("lane") == requested]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"lanes_json={json.dumps(selected, separators=(',', ':'), sort_keys=True)}\n")
+              out.write(f"ready={'true' if selected else 'false'}\n")
+          PY
 
   audit:
     name: audit ({% raw %}${{ matrix.lane.lane }}{% endraw %})
     needs: prepare
     if: >-
       vars.__LOCAL_AUDIT_RUNNER_ENABLED_VAR__ == 'true' &&
-      needs.prepare.outputs.ready == 'true'
+      needs.prepare.outputs.ready == 'true' &&
+      needs.prepare.outputs.lanes_json != '' &&
+      needs.prepare.outputs.lanes_json != '[]'
     runs-on: [__LOCAL_AUDIT_RUNNER_LABELS__]
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        lane: __LOCAL_AUDIT_LANES_JSON__
+        lane: {% raw %}${{ fromJSON(needs.prepare.outputs.lanes_json) }}{% endraw %}
     concurrency:
-      group: {% raw %}${{ github.workflow }}-${{ needs.prepare.outputs.pr_number }}-${{ needs.prepare.outputs.head_sha }}-${{ matrix.lane.lane }}-${{ (needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane) && 'run' || github.run_id }}{% endraw %}
+      group: {% raw %}${{ github.workflow }}-${{ needs.prepare.outputs.pr_number }}-${{ needs.prepare.outputs.head_sha }}-${{ matrix.lane.lane }}{% endraw %}
       cancel-in-progress: false
     env:
       PR_NUMBER: {% raw %}${{ needs.prepare.outputs.pr_number }}{% endraw %}
@@ -91,7 +112,6 @@ jobs:
       CODE_MOWER_AUDIT_STAGE_PATH: {% raw %}${{ github.workspace }}/audit-publication-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.lane.lane }}.json{% endraw %}
     steps:
       - name: Verify local runner environment
-        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane
         env:
           CODE_MOWER_LOCAL_AUDIT_RUNNER_LABEL: __LOCAL_AUDIT_RUNNER_LABEL_YAML__
         run: |
@@ -109,7 +129,6 @@ jobs:
           echo "Using Code Mower runner label ${CODE_MOWER_LOCAL_AUDIT_RUNNER_LABEL}"
 
       - name: Check out trusted Code Mower support files from default branch
-        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: {% raw %}${{ github.sha }}{% endraw %}
@@ -117,13 +136,11 @@ jobs:
           persist-credentials: false
 
       - name: Reset pull request checkout path
-        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane
         run: |
           set -euo pipefail
           rm -rf "${PR_HEAD_PATH}"
 
       - name: Check out pull request head
-        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: {% raw %}${{ needs.prepare.outputs.head_sha }}{% endraw %}
@@ -133,7 +150,6 @@ jobs:
 
       - name: Verify pull request checkout
         id: verify_pr_head
-        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane
         env:
           GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}
         run: |
@@ -161,7 +177,6 @@ jobs:
       - name: Run matching local CLI audits
         id: run_audit
         if: >-
-          (needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane) &&
           steps.verify_pr_head.conclusion == 'success' &&
           steps.verify_pr_head.outputs.superseded != 'true'
         env:

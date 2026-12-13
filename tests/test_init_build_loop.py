@@ -335,16 +335,18 @@ class InitBuildLoopTests(unittest.TestCase):
             output_dir = Path(tmp) / "generated"
             code_mower_init.apply_init_plan(plan, output_dir)
 
-            for rel_path, expected_types, expected_job in (
+            for rel_path, expected_types, expected_job, expected_permissions in (
                 (
                     ".github/workflows/code-mower-agent-pr-labeler.yml",
                     ["opened", "reopened", "synchronize"],
                     "label",
+                    {"actions": "read", "pull-requests": "write", "issues": "write"},
                 ),
                 (
                     ".github/workflows/code-mower-fix-round-dispatch.yml",
                     ["labeled"],
                     "dispatch",
+                    {"pull-requests": "write", "issues": "write"},
                 ),
             ):
                 workflow_path = output_dir / rel_path
@@ -361,7 +363,7 @@ class InitBuildLoopTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     workflow["permissions"],
-                    {"pull-requests": "write", "issues": "write"},
+                    expected_permissions,
                 )
                 job = workflow["jobs"][expected_job]
                 self.assertEqual(

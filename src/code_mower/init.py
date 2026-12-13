@@ -1092,19 +1092,35 @@ def _agent_pr_labeler_workflow_entry(
     audit_lanes: Sequence[Mapping[str, str]],
     owner_surface: Mapping[str, str],
     *,
+    authors: Mapping[str, str] | None = None,
+    trusted_authors: Mapping[str, Mapping[str, str]] | None = None,
     exclude_author: bool = True,
     clear_stale_lanes: Sequence[str] = (),
 ) -> dict[str, str]:
+    trusted_map = {k: dict(v) for k, v in sorted((trusted_authors or {}).items())}
     return {
         "path": AGENT_PR_LABELER_WORKFLOW_PATH,
         "source": "agent-pr-labeler-workflow-template",
         "copy_from": AGENT_PR_LABELER_WORKFLOW_TEMPLATE,
         "package_copy_from": AGENT_PR_LABELER_WORKFLOW_TEMPLATE,
         "agent_pr_rules_json": json.dumps(list(rules), separators=(",", ":"), sort_keys=True),
+        "agent_pr_authors_json": json.dumps(
+            dict(sorted((authors or {}).items())),
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
         "agent_pr_audit_lanes_json": json.dumps(
             list(audit_lanes),
             separators=(",", ":"),
             sort_keys=True,
+        ),
+        "agent_pr_trusted_authors_json": json.dumps(
+            trusted_map,
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        "agent_pr_author_env_assignments": _var_env_assignments(
+            [str(item.get("authors_env") or "") for item in trusted_map.values()]
         ),
         "agent_pr_clear_stale_lanes_json": json.dumps(
             sorted(set(clear_stale_lanes)),
@@ -1710,6 +1726,44 @@ def _agent_pr_label_rules(
     return tuple(rules_by_lane[lane] for lane in sorted(rules_by_lane))
 
 
+def _audit_trusted_authors_map(
+    selected_lanes: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for lane_id, lane in selected_lanes.items():
+        if lane.get("type") != "audit" or not lane.get("merge_authority"):
+            continue
+        out[lane_id] = {
+            "bot_authors": _bot_author_csv(
+                _default_bot_authors_for_lane(lane_id, lane), lane
+            ),
+            "authors_env": _authors_env_for_lane(lane_id, lane),
+        }
+    return out
+
+
+def _agent_pr_authors_map(config: Mapping[str, Any]) -> dict[str, str]:
+    identity = config.get("builder_identity")
+    identity = identity if isinstance(identity, Mapping) else {}
+    return _identity_section(identity, "authors", canonicalize_lanes=True)
+
+
+def _reconcile_thin_workflow_run_workflows(
+    preserved_wf_runs: Sequence[str] | None,
+    *,
+    cur_ci_wfs: Sequence[str],
+    legacy_ci_wfs: Sequence[str],
+    target_ci_wfs: Sequence[str],
+) -> tuple[str, ...]:
+    defaults = code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS
+    cur_defaults = tuple(dict.fromkeys((*defaults, *cur_ci_wfs)))
+    legacy_defaults = tuple(dict.fromkeys((*defaults, *legacy_ci_wfs)))
+    effective = tuple(preserved_wf_runs) if preserved_wf_runs else None
+    if effective in (cur_defaults, legacy_defaults):
+        effective = None
+    return tuple(dict.fromkeys((*(effective or defaults), *target_ci_wfs)))
+
+
 def _fix_round_rules(
     config: Mapping[str, Any],
     author_exclusion: Mapping[str, Any],
@@ -2278,8 +2332,17 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__AGENT_PR_RULES_JSON__": _yaml_scalar(
             entry.get("agent_pr_rules_json") or "[]"
         ),
+        "__AGENT_PR_AUTHORS_JSON__": _yaml_scalar(
+            entry.get("agent_pr_authors_json") or "{}"
+        ),
         "__AGENT_PR_AUDIT_LANES_JSON__": _yaml_scalar(
             entry.get("agent_pr_audit_lanes_json") or "[]"
+        ),
+        "__AGENT_PR_TRUSTED_AUTHORS_JSON__": _yaml_scalar(
+            entry.get("agent_pr_trusted_authors_json") or "{}"
+        ),
+        "__AGENT_PR_AUTHOR_ENV_ASSIGNMENTS__": str(
+            entry.get("agent_pr_author_env_assignments") or ""
         ),
         "__AGENT_PR_CLEAR_STALE_LANES_JSON__": _yaml_scalar(
             entry.get("agent_pr_clear_stale_lanes_json") or "[]"
@@ -2329,6 +2392,9 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
             entry.get("local_audit_lane_labels_json") or "{}"
         ),
         "__LOCAL_AUDIT_LANES_JSON__": str(entry.get("local_audit_lanes_json") or "[]"),
+        "__LOCAL_AUDIT_LANES_JSON_YAML__": _yaml_scalar(
+            entry.get("local_audit_lanes_json") or "[]"
+        ),
         "__LOCAL_AUDIT_LEGACY_TRIGGER__": str(entry.get("local_audit_legacy_trigger") or ""),
         "__LOCAL_AUDIT_RUNNER_LABEL__": str(entry.get("local_audit_runner_label") or ""),
         "__LOCAL_AUDIT_RUNNER_LABELS__": str(
@@ -3174,6 +3240,7 @@ def render_init_plan(
     author_exclusion = json.loads(author_exclusion_json)
     audit_rearm_entries = _audit_rearm_entries(selected_lanes)
     agent_pr_rules = _agent_pr_label_rules(config, author_exclusion)
+    agent_pr_authors = _agent_pr_authors_map(config)
     fix_round_rules = _fix_round_rules(config, author_exclusion)
     builder_entries = _builder_dispatch_lane_entries(
         builders,
@@ -3251,8 +3318,15 @@ def render_init_plan(
         eff_app, eff_am = (use_github_app_token if use_github_app_token is not None else (detected_gate["use_github_app_token"] if detected_gate else True)), (detected_gate["enable_auto_merge"] if detected_gate else True)
         gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
         thin_p2_enabled = _p2_cap_enabled_for_config(config)
-        thin_ci_wfs = _discover_pr_ci_workflows(repo_root) if thin_p2_enabled else ()
-        wf_runs = tuple(dict.fromkeys((*((detected_gate.get("workflow_run_workflows") if detected_gate else None) or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS), *thin_ci_wfs)))
+        thin_cur_ci_wfs = _discover_pr_ci_workflows(repo_root)
+        thin_legacy_ci_wfs = _discover_pr_ci_workflows(repo_root, legacy_v1110=True)
+        thin_ci_wfs = thin_cur_ci_wfs if thin_p2_enabled else ()
+        wf_runs = _reconcile_thin_workflow_run_workflows(
+            detected_gate.get("workflow_run_workflows") if detected_gate else None,
+            cur_ci_wfs=thin_cur_ci_wfs,
+            legacy_ci_wfs=thin_legacy_ci_wfs,
+            target_ci_wfs=thin_ci_wfs,
+        )
         preserved_secrets, preserved_authors = (detected_gate.get("secrets"), detected_gate.get("author_inputs")) if detected_gate is not None else (None, None)
         fill_default_app = use_github_app_token not in (None, False) or detected_gate is None
         try:
@@ -3668,11 +3742,12 @@ def render_init_plan(
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
             explicit_enable_app = use_github_app_token not in (None, False)
-            cur_default_wf_runs = tuple(dict.fromkeys((*code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS, *cur_ci_wfs)))
-            legacy_default_wf_runs = tuple(dict.fromkeys((*code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS, *legacy_ci_wfs)))
-            if detected_gate is None and preserved_wf_runs in (cur_default_wf_runs, legacy_default_wf_runs):
-                preserved_wf_runs = None
-            merged_wf_runs = tuple(dict.fromkeys((*(preserved_wf_runs or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS), *reusable_ci_wfs)))
+            merged_wf_runs = _reconcile_thin_workflow_run_workflows(
+                preserved_wf_runs,
+                cur_ci_wfs=cur_ci_wfs,
+                legacy_ci_wfs=legacy_ci_wfs,
+                target_ci_wfs=reusable_ci_wfs,
+            )
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
                     reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
@@ -3764,7 +3839,7 @@ def render_init_plan(
         )
 
     if (
-        agent_pr_rules
+        (agent_pr_rules or agent_pr_authors)
         and audit_rearm_entries
         and AGENT_PR_LABELER_WORKFLOW_PATH not in generated_paths
     ):
@@ -3791,6 +3866,8 @@ def render_init_plan(
                 agent_pr_rules,
                 audit_rearm_entries,
                 owner_surface,
+                authors=agent_pr_authors,
+                trusted_authors=_audit_trusted_authors_map(selected_lanes),
                 exclude_author=bool(author_exclusion.get("enabled", True)),
                 clear_stale_lanes=clear_stale_lanes,
             )
