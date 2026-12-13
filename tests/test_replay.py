@@ -409,6 +409,32 @@ class ReplayTests(unittest.TestCase):
                 rep_pair_parity.cross_vendor["pairs"]["antigravity_vs_claude"],
                 {"comparable_commits": 1, "both": 2, "antigravity_only": 0, "claude_only": 0},
             )
+            # Three-lane run preserves exact pairwise matching when third lane has no findings in the file or cluster.
+            shared_2of3, uniq_2of3 = replay._match_multi_vendor(
+                {
+                    "claude": [{"file": "a.py", "line": 10, "severity": "P2", "title": "C1"}, {"file": "a.py", "line": 15, "severity": "P2", "title": "C2"}],
+                    "antigravity": [{"file": "a.py", "line": 14, "severity": "P2", "title": "A1"}, {"file": "a.py", "line": 20, "severity": "P2", "title": "A2"}],
+                    "codex": [],
+                },
+                ("claude", "codex", "antigravity"),
+            )
+            self.assertEqual((shared_2of3, uniq_2of3), (2, {"claude": 0, "codex": 0, "antigravity": 0}))
+            shared_far, uniq_far = replay._match_multi_vendor(
+                {
+                    "claude": [{"file": "a.py", "line": 10, "severity": "P2", "title": "C1"}, {"file": "a.py", "line": 15, "severity": "P2", "title": "C2"}],
+                    "antigravity": [{"file": "a.py", "line": 14, "severity": "P2", "title": "A1"}, {"file": "a.py", "line": 20, "severity": "P2", "title": "A2"}],
+                    "codex": [{"file": "a.py", "line": 100, "severity": "P2", "title": "X1"}],
+                },
+                ("claude", "codex", "antigravity"),
+            )
+            self.assertEqual((shared_far, uniq_far), (2, {"claude": 0, "codex": 1, "antigravity": 0}))
+            # Dense nearby findings across all three lanes run in O(N log N) without quadratic candidate explosion.
+            dense = {
+                ln: [{"file": "dense.py", "line": 10 + (i % 5), "severity": "P2", "title": f"{ln}-{i}"} for i in range(5000)]
+                for ln in ("claude", "codex", "antigravity")
+            }
+            shared_dense, uniq_dense = replay._match_multi_vendor(dense, ("claude", "codex", "antigravity"))
+            self.assertEqual((shared_dense, uniq_dense), (5000, {"claude": 0, "codex": 0, "antigravity": 0}))
 
 
 if __name__ == "__main__":

@@ -247,6 +247,20 @@ def _dedup_findings(items: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any
     ]
 
 
+def _match_sorted_pair(
+    left_s: Sequence[tuple[int, int]], right_s: Sequence[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    matches: list[tuple[int, int]] = []
+    i = j = 0
+    while i < len(left_s) and j < len(right_s):
+        if abs(left_s[i][0] - right_s[j][0]) <= LINE_TOLERANCE:
+            matches.append((left_s[i][1], right_s[j][1]))
+            i, j = i + 1, j + 1
+        else:
+            i, j = (i + 1, j) if left_s[i][0] < right_s[j][0] else (i, j + 1)
+    return matches
+
+
 def _match_pair_indices(
     left_items: Sequence[Mapping[str, Any]], right_items: Sequence[Mapping[str, Any]]
 ) -> list[tuple[int, int]]:
@@ -257,15 +271,7 @@ def _match_pair_indices(
                 bucket.setdefault(str(f["file"]), []).append((int(f["line"]), idx))
     matches: list[tuple[int, int]] = []
     for path, left_entries in by_file[0].items():
-        left_s = sorted(left_entries)
-        right_s = sorted(by_file[1].get(path, ()))
-        i = j = 0
-        while i < len(left_s) and j < len(right_s):
-            if abs(left_s[i][0] - right_s[j][0]) <= LINE_TOLERANCE:
-                matches.append((left_s[i][1], right_s[j][1]))
-                i, j = i + 1, j + 1
-            else:
-                i, j = (i + 1, j) if left_s[i][0] < right_s[j][0] else (i, j + 1)
+        matches.extend(_match_sorted_pair(sorted(left_entries), sorted(by_file[1].get(path, ()))))
     return matches
 
 
@@ -275,13 +281,13 @@ def _match_cross_vendor(claude_items: Sequence[Mapping[str, Any]], codex_items: 
     return both, len(c_list) - both, len(x_list) - both
 
 
-def _match_multi_vendor(
-    succeeded: Mapping[str, Sequence[Mapping[str, Any]]], lanes: Sequence[str]
-) -> tuple[int, dict[str, int]]:
-    deduped = {ln: _dedup_findings(succeeded[ln]) for ln in lanes}
+def _match_cluster_multi_lane(
+    cluster_by_lane: Mapping[str, Mapping[int, Sequence[int]]],
+    cluster_lanes: Sequence[str],
+    matched_by_lane: dict[str, set[int]],
+) -> int:
     parent: dict[tuple[str, int], tuple[str, int]] = {}
     comp_lanes: dict[tuple[str, int], set[str]] = {}
-    matched_by_lane: dict[str, set[int]] = {ln: set() for ln in lanes}
 
     def _find(x: tuple[str, int]) -> tuple[str, int]:
         while parent.get(x, x) != x:
@@ -290,37 +296,109 @@ def _match_multi_vendor(
             x = parent[x]
         return x
 
-    by_file_lane: dict[str, dict[str, list[tuple[int, int]]]] = {}
+    def _merge_buckets(
+        lane_a: str, idxs_a: Sequence[int], lane_b: str, idxs_b: Sequence[int], *, singletons_only: bool
+    ) -> None:
+        buckets_a: dict[frozenset[str], list[tuple[int, tuple[str, int]]]] = {}
+        for ia in idxs_a:
+            ra = _find((lane_a, ia))
+            la_set = comp_lanes.setdefault(ra, {lane_a})
+            if lane_b in la_set or (singletons_only and len(la_set) != 1):
+                continue
+            buckets_a.setdefault(frozenset(la_set), []).append((ia, ra))
+        if not buckets_a:
+            return
+        buckets_b: dict[frozenset[str], list[tuple[int, tuple[str, int]]]] = {}
+        for ib in idxs_b:
+            rb = _find((lane_b, ib))
+            lb_set = comp_lanes.setdefault(rb, {lane_b})
+            if lane_a in lb_set or (singletons_only and len(lb_set) != 1):
+                continue
+            buckets_b.setdefault(frozenset(lb_set), []).append((ib, rb))
+        if not buckets_b:
+            return
+        key_pairs = sorted(
+            ((len(ka) + len(kb), tuple(sorted(ka)), tuple(sorted(kb)), ka, kb) for ka in buckets_a for kb in buckets_b if ka.isdisjoint(kb))
+        )
+        for _, _, _, ka, kb in key_pairs:
+            qa, qb = buckets_a[ka], buckets_b[kb]
+            while qa and qb:
+                ia, ra = qa.pop()
+                ib, rb = qb.pop()
+                parent[rb] = ra
+                comp_lanes[ra].update(comp_lanes.pop(rb))
+                matched_by_lane[lane_a].add(ia)
+                matched_by_lane[lane_b].add(ib)
+
+    all_lines = sorted({line for line_map in cluster_by_lane.values() for line in line_map})
+    for dist in range(LINE_TOLERANCE + 1):
+        for singletons_only in (True, False):
+            for base_line in all_lines:
+                if dist == 0:
+                    for i, lane_a in enumerate(cluster_lanes):
+                        idxs_a = cluster_by_lane[lane_a].get(base_line)
+                        if not idxs_a:
+                            continue
+                        for lane_b in cluster_lanes[i + 1 :]:
+                            idxs_b = cluster_by_lane[lane_b].get(base_line)
+                            if idxs_b:
+                                _merge_buckets(lane_a, idxs_a, lane_b, idxs_b, singletons_only=singletons_only)
+                else:
+                    hi_line = base_line + dist
+                    for lane_a in cluster_lanes:
+                        idxs_a = cluster_by_lane[lane_a].get(base_line)
+                        if not idxs_a:
+                            continue
+                        for lane_b in cluster_lanes:
+                            if lane_b == lane_a:
+                                continue
+                            idxs_b = cluster_by_lane[lane_b].get(hi_line)
+                            if idxs_b:
+                                _merge_buckets(lane_a, idxs_a, lane_b, idxs_b, singletons_only=singletons_only)
+
+    return sum(1 for lanes_set in comp_lanes.values() if len(lanes_set) >= 2)
+
+
+def _match_multi_vendor(
+    succeeded: Mapping[str, Sequence[Mapping[str, Any]]], lanes: Sequence[str]
+) -> tuple[int, dict[str, int]]:
+    deduped = {ln: _dedup_findings(succeeded[ln]) for ln in lanes}
+    matched_by_lane: dict[str, set[int]] = {ln: set() for ln in lanes}
+    by_file: dict[str, list[tuple[int, str, int]]] = {}
     for ln in lanes:
         for idx, f in enumerate(deduped[ln]):
             if f["file"] != audit_publication.REDACTED_PATH and int(f["line"]) > 0:
-                by_file_lane.setdefault(str(f["file"]), {}).setdefault(ln, []).append((int(f["line"]), idx))
-    candidates: list[tuple[int, str, int, str, int, str, int]] = []
-    for path, lane_map in by_file_lane.items():
-        present = [ln for ln in lanes if ln in lane_map]
-        for idx_a, lane_a in enumerate(present):
-            for lane_b in present[idx_a + 1 :]:
-                for la, ia in lane_map[lane_a]:
-                    for lb, ib in lane_map[lane_b]:
-                        if abs(la - lb) <= LINE_TOLERANCE:
-                            candidates.append((abs(la - lb), path, min(la, lb), lane_a, ia, lane_b, ib))
-    for _, _, _, lane_a, ia, lane_b, ib in sorted(candidates):
-        node_a, node_b = (lane_a, ia), (lane_b, ib)
-        ra, rb = _find(node_a), _find(node_b)
-        lanes_a = comp_lanes.setdefault(ra, {lane_a})
-        lanes_b = comp_lanes.setdefault(rb, {lane_b})
-        if ra == rb:
-            continue
-        if lanes_a.isdisjoint(lanes_b):
-            parent[rb] = ra
-            lanes_a.update(lanes_b)
-            del comp_lanes[rb]
-            matched_by_lane[lane_a].add(ia)
-            matched_by_lane[lane_b].add(ib)
+                by_file.setdefault(str(f["file"]), []).append((int(f["line"]), ln, idx))
+    shared_total = 0
+    for entries in by_file.values():
+        entries.sort()
+        clusters: list[list[tuple[int, str, int]]] = []
+        for item in entries:
+            if not clusters or item[0] - clusters[-1][-1][0] > LINE_TOLERANCE:
+                clusters.append([item])
+            else:
+                clusters[-1].append(item)
+        for cluster in clusters:
+            cluster_by_lane: dict[str, dict[int, list[int]]] = {}
+            for line, ln, idx in cluster:
+                cluster_by_lane.setdefault(ln, {}).setdefault(line, []).append(idx)
+            cluster_lanes = sorted(cluster_by_lane)
+            if len(cluster_lanes) < 2:
+                continue
+            if len(cluster_lanes) == 2:
+                la, lb = cluster_lanes
+                left_s = [(line, idx) for line, idxs in sorted(cluster_by_lane[la].items()) for idx in idxs]
+                right_s = [(line, idx) for line, idxs in sorted(cluster_by_lane[lb].items()) for idx in idxs]
+                pairs = _match_sorted_pair(left_s, right_s)
+                shared_total += len(pairs)
+                for ia, ib in pairs:
+                    matched_by_lane[la].add(ia)
+                    matched_by_lane[lb].add(ib)
+                continue
+            shared_total += _match_cluster_multi_lane(cluster_by_lane, cluster_lanes, matched_by_lane)
 
-    shared_roots = {_find((ln, i)) for ln, idxs in matched_by_lane.items() for i in idxs}
     unique_only = {ln: len(deduped[ln]) - len(matched_by_lane[ln]) for ln in lanes}
-    return len(shared_roots), unique_only
+    return shared_total, unique_only
 
 
 def run_replay(
