@@ -160,6 +160,10 @@ jobs:
           for name in USER LOGNAME SHELL LANG; do
             [ -n "${!name:-}" ] || { skip_reason="missing_runner_env"; break; }
           done
+          if [ -z "${skip_reason}" ] && ! PATH="${probe_path}" "${SUPPORT_PATH}/scripts/dev-python" --version >/dev/null 2>&1; then
+            echo "::notice::Python 3.12+ unavailable via scripts/dev-python; skipping Antigravity shadow audit."
+            skip_reason="python312_unavailable"
+          fi
           if [ -z "${skip_reason}" ]; then
             if ! home_json="$(PATH="${probe_path}" "${SUPPORT_PATH}/scripts/dev-python" "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" check-home --home "${HOME}" 2>/dev/null)"; then
               skip_reason="home_check_failed"
@@ -295,6 +299,32 @@ jobs:
             fi
           fi
 
+          if [ "${skip_reason}" = "python312_unavailable" ]; then
+            sa_json="false"
+            if [ "${PR_SELF_AUTHORED}" = "true" ]; then
+              sa_json="true"
+            elif [ "${PR_INCOMPLETE_PROVENANCE}" = "true" ]; then
+              sa_json="null"
+            fi
+            inc_json="false"
+            if [ "${PR_INCOMPLETE_PROVENANCE}" = "true" ]; then
+              inc_json="true"
+            fi
+            jq -n \
+              --arg repo "${GITHUB_REPOSITORY}" \
+              --argjson pr "${PR_NUMBER}" \
+              --arg base_sha "${PR_BASE_SHA}" \
+              --arg base_ref "${PR_BASE_REF}" \
+              --arg head_sha "${PR_HEAD_SHA}" \
+              --arg model "${CODE_MOWER_ANTIGRAVITY_MODEL}" \
+              --argjson timeout "${timeout_seconds}" \
+              --argjson self_authored "${sa_json}" \
+              --argjson incomplete "${inc_json}" \
+              '{schema:"codeMower.antigravityShadowTelemetry.v1",repo:$repo,pr_number:$pr,base_sha:$base_sha,base_ref:$base_ref,head_sha:$head_sha,self_authored:$self_authored,incomplete_provenance:$incomplete,status:"skipped",skip_reason:"python312_unavailable",audit_exit:null,elapsed_seconds:0.0,timeout_seconds:$timeout,agy_version:"",model:$model,ambient_plugin_count:0,ambient_mcp_count:0,ambient_hook_count:0,full_diff_bytes:null,included_diff_bytes:null,diff_truncated:null,input_tokens:null,thinking_tokens:null,output_tokens:null,result_category:null,verdict:null,findings_count:0,severity_counts:{P0:0,P1:0,P2:0,P3:0}}' \
+              > "${SHADOW_OUT_DIR}/shadow-telemetry.json"
+            exit 0
+          fi
+
           "${SUPPORT_PATH}/scripts/dev-python" "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" telemetry \
             --out "${SHADOW_OUT_DIR}/shadow-telemetry.json" \
             --raw-result "${raw_result}" \
@@ -307,7 +337,7 @@ jobs:
             --agy-version "${agy_version}" \
             --plugins "${plugin_count}" \
             --mcps "${mcp_count}" \
-            --hooks "${hook_count}" || echo "::warning::Unable to write Antigravity shadow telemetry (Python 3.12+ unavailable)."
+            --hooks "${hook_count}"
           exit 0
 
       - name: Upload shadow telemetry artifact
