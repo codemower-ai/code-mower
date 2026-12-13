@@ -22,18 +22,18 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v1.11.0`, with package spec
-`code-mower==1.11.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v1.11.1`, with package spec
+`code-mower==1.11.1`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
-version and publication state are separate facts. `v1.10.0` remains the latest
-published baseline on canonical PyPI and GitHub until `v1.11.0` publication
-completes. Observed `v1.10.0` evidence (`4b29ee6`) is recorded on the
-[v1.10.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.10.0)
-and closed [release issue #1248](https://github.com/codemower-ai/code-mower/issues/1248).
-The immutable [v1.11.0 release notes](v1110-release-notes.md),
-[qualification contract](v1110-qualification.md), and
-[release runbook](v1110-release-runbook.md) define the `v1.11.0` acceptance
-contract tracked in [release issue #1261](https://github.com/codemower-ai/code-mower/issues/1261).
+version and publication state are separate facts. `v1.11.0` remains the latest
+published baseline on canonical PyPI and GitHub until `v1.11.1` publication
+completes. Observed `v1.11.0` evidence (`0479664`) is recorded on the
+[v1.11.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.11.0)
+and closed [release issue #1261](https://github.com/codemower-ai/code-mower/issues/1261).
+The immutable [v1.11.1 release notes](v1111-release-notes.md),
+[qualification contract](v1111-qualification.md), and
+[release runbook](v1111-release-runbook.md) define the `v1.11.1` acceptance
+contract tracked in [release issue #1263](https://github.com/codemower-ai/code-mower/issues/1263).
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
 `v1.4.0`, `v1.4.1` and `v1.4.2` have all shipped, and the v1.4.0 and v1.4.1
@@ -136,7 +136,7 @@ future hosted-service work.
 - Graphify's bounded provider foundation shipped in v1.4.0; its complete
   qualified integration, scorecard and query behavior shipped in v1.4.1. It
   remains optional and has no default dependency.
-- Slack in v1.11.0 retains one private workspace with explicit member, repository
+- Slack in v1.11.1 retains one private workspace with explicit member, repository
   and private-channel mappings plus private start, status, answer and
   confirmed-cancel interactions. Metadata-only lifecycle summaries remain
   disabled until the hosted service advertises the exact accepted contract.
@@ -150,47 +150,43 @@ future hosted-service work.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
 
-## Current Release And `v1.11.0`
+## Current Release And `v1.11.1`
 
-`v1.10.0` is released and remains the current published package until `v1.11.0`
-completes qualification and publication. `v1.10.0` delivered 1-file `thin`
-reusable workflow onboarding (`code-mower init --profile thin`,
-`docs/thin-onboarding.md`), configurable `audit.blocker_severities` with a
-mandatory `P0`/`P1` floor, official Devin Bot and Grok Bot companion templates
-(`integrations/`), `code-mower upgrade --pin-only` for pin-only repositories
-without `code-mower.yml`, and ~20x faster upgrade and workflow actionlint YAML
-parsing via PyYAML `CSafeLoader`/`CBaseLoader`
-([PR #1249](https://github.com/codemower-ai/code-mower/pull/1249),
-[#1248](https://github.com/codemower-ai/code-mower/issues/1248),
-[v1.10.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.10.0)).
+`v1.11.0` is released and remains the current published package until `v1.11.1`
+completes qualification and publication. `v1.11.0` delivered fail-closed
+delta-only fix-round audits, bounded autonomous `P2` round-limit graduation,
+turnkey companion-bot scaffolding (`code-mower companion init`), and
+reverse-paginated GraphQL `timelineItems` `gate:override` resilience plus
+`v1.10.0` follow-up polish
+([PR #1262](https://github.com/codemower-ai/code-mower/pull/1262),
+[#1261](https://github.com/codemower-ai/code-mower/issues/1261),
+[v1.11.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.11.0)).
 
-The `v1.11.0` source line delivers fail-closed delta-only fix-round audits,
-bounded autonomous `P2` round-limit graduation, turnkey companion-bot
-scaffolding, and reverse-paginated GraphQL `gate:override` resilience:
-immutable `CODE_MOWER_DELTA_ENVELOPE` metadata, delta-scoped fix-round prompts,
-and live Codex/Claude delta wiring with cryptographic `blocker_details_sha256`
-archive binding
-([#1250](https://github.com/codemower-ai/code-mower/issues/1250)/[PR #1253](https://github.com/codemower-ai/code-mower/pull/1253),
-[PR #1257](https://github.com/codemower-ai/code-mower/pull/1257),
-[PR #1259](https://github.com/codemower-ai/code-mower/pull/1259)),
-bounded `audit.p2_round_limit` anti-gaming graduation, autonomous follow-up
-issue creation, and live standalone/reusable gate bridge wiring
-([#1252](https://github.com/codemower-ai/code-mower/issues/1252)/[PR #1254](https://github.com/codemower-ai/code-mower/pull/1254),
-[PR #1258](https://github.com/codemower-ai/code-mower/pull/1258),
-[PR #1260](https://github.com/codemower-ai/code-mower/pull/1260)),
-`code-mower companion init` for Devin Bot and Grok Bot
-([#1251](https://github.com/codemower-ai/code-mower/issues/1251)/[PR #1256](https://github.com/codemower-ai/code-mower/pull/1256)),
-and unified reverse-paginated GraphQL `timelineItems` `gate:override`
-verification plus `v1.10.0` follow-up polish
-([#1247](https://github.com/codemower-ai/code-mower/issues/1247)/[PR #1255](https://github.com/codemower-ai/code-mower/pull/1255)).
+The `v1.11.1` patch source line hardens standalone P2 round-limit graduation,
+GitHub App installation-token actor resolution, effective blocker-policy P2 cap
+configuration and upgrade toggling, CI/anti-gaming evaluation, and upgrade
+permissions
+([#1252](https://github.com/codemower-ai/code-mower/issues/1252)/[PR #1265](https://github.com/codemower-ai/code-mower/pull/1265)
+at `dc1a8688`; follow-up edge cases tracked in
+[#1268](https://github.com/codemower-ai/code-mower/issues/1268)):
+isolated `python -I` verification of the real standalone `tools/` bundle
+(`tools/decisions.py`, `tools/audit_labeler_lib.py`, `tools/p2_gate_bridge.py`),
+direct `<app-slug>[bot]` actor resolution via `CODE_MOWER_GATE_APP_SLUG`
+without failing GraphQL `viewer`, automatic `CODE_MOWER_P2_CAP_JSON` disable
+and default `checks: read` toggling when effective blocker severities omit
+`P2`, canonical auxiliary non-CI workflow exclusions and non-skipped check
+requirements in `_gh_check_ci_passed`, truncated `PASS` finding guards,
+relocated-ID and title-fallback anti-gaming protection via an order-independent
+withheld pool in `p2_cap.py`, and executable bit preservation on
+`tools/lanes/lineage-producer.sh` during `code-mower upgrade`.
 
-[Release issue #1261](https://github.com/codemower-ai/code-mower/issues/1261)
-is the live tracker for `v1.11.0`. After the release PR merges, `#1261`
+[Release issue #1263](https://github.com/codemower-ai/code-mower/issues/1263)
+is the live tracker for `v1.11.1`. After the release PR merges, `#1263`
 serializes one immutable candidate build, qualification, soak decision, two
 independent installation or upgrade passes, exact-head release audits,
 publication, and canonical reinstall. The
-`v1.6.x`/`v1.7.0`/`v1.8.0`/`v1.9.0`/`v1.10.0` hosted and Slack evidence is
-revalidated because `v1.11.0` does not change those contracts.
+`v1.6.x`/`v1.7.0`/`v1.8.0`/`v1.9.0`/`v1.10.0`/`v1.11.0` hosted and Slack
+evidence is revalidated because `v1.11.1` does not change those contracts.
 
 ## Near-Term Roadmap
 
@@ -198,16 +194,17 @@ For the multi-model `v1.6.2` through `v2.0` strategy synthesis, `#1096` re-scope
 direction, and phased execution plan, see
 [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
 
-### Active `v1.11.0` And Post-`v1.11.0` Epics
+### Active `v1.11.1` And Post-`v1.11.1` Epics
 
-1. **`v1.11.0` release preparation and qualification ([#1261](https://github.com/codemower-ai/code-mower/issues/1261)):**
-   Fail-closed delta-only fix-round audits, bounded `audit.p2_round_limit`
-   anti-gaming graduation with live standalone/reusable gate wiring,
-   `code-mower companion init` for Devin Bot and Grok Bot, and reverse-paginated
-   GraphQL `timelineItems` `gate:override` verification plus `v1.10.0` polish
-   (`#1253`, `#1254`, `#1255`, `#1256`, `#1257`, `#1258`, `#1259`, and `#1260`)
+1. **`v1.11.1` patch release preparation and qualification ([#1263](https://github.com/codemower-ai/code-mower/issues/1263)):**
+   Verified standalone `tools/` bundle execution, `CODE_MOWER_GATE_APP_SLUG`
+   installation-token actor resolution, effective blocker-policy
+   `CODE_MOWER_P2_CAP_JSON` auto-disable and upgrade toggling, hardened
+   `_gh_check_ci_passed` and truncated `PASS` finding guards, relocated-ID and
+   title-fallback anti-gaming protection in `p2_cap.py`, and executable bit
+   preservation during `code-mower upgrade` (`#1252`, `#1265` at `dc1a8688`)
    are tracked for qualification and publication in
-   [#1261](https://github.com/codemower-ai/code-mower/issues/1261).
+   [#1263](https://github.com/codemower-ai/code-mower/issues/1263).
 2. **`v1.7.0` Single-Tenant Operator Epic ([#1096](https://github.com/codemower-ai/code-mower/issues/1096), open):**
    - **Contract frozen (`#1085` closed / [PR #1101](https://github.com/codemower-ai/code-mower/pull/1101) merged):**
      [Operator contract v1](operator-contract-v1.md) freezes the authority,
