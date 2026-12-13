@@ -194,9 +194,6 @@ _UNIFIED_HUNK_HEADER_RE = re.compile(
 _GIT_C_PAIR_HEADER_RE = re.compile(
     r'^diff --git (?:"a/((?:\\.|[^"\\])*)"|a/(\S+)) (?:"b/((?:\\.|[^"\\])*)"|b/(\S+))$'
 )
-_SUBMODULE_HEADER_RE = re.compile(
-    r"^Submodule (?P<path>.+) [0-9a-f]+\.{2,3}[0-9a-f]+(?::| \(.*\):?)?$"
-)
 _GIT_UNESC = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
 
 
@@ -357,13 +354,6 @@ def _reviewed_diff_valid_lines(
             _flush()
             _reset_section(_parse_diff_git_target_path(raw), git_header=True, line_end=line_end)
             continue
-        sub_match = _SUBMODULE_HEADER_RE.match(raw)
-        if sub_match is not None:
-            _flush()
-            _reset_section(sub_match.group("path"), line_end=line_end)
-            if line_visible:
-                current_visible_unconditional_no_text = True
-            continue
         if raw.startswith("--- "):
             if not seen_git_header:
                 _flush()
@@ -437,9 +427,7 @@ def _reviewed_diff_valid_lines(
     return result
 
 
-def diff_omits_text_content(diff_text: str) -> bool:
-    """Return True if any non-hunk entry omits text (binary, ``-diff``, or gitlink/submodule)."""
-
+def _diff_has_non_hunk_marker(diff_text: str, *, gitlink_only: bool = False) -> bool:
     old_remaining = 0
     new_remaining = 0
     for raw in diff_text.split("\n"):
@@ -458,12 +446,16 @@ def diff_omits_text_content(diff_text: str) -> bool:
                 continue
             old_remaining = 0
             new_remaining = 0
-        if (
-            raw.startswith("GIT binary patch")
-            or (raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ"))
-            or (raw.startswith("index ") and raw.endswith(" 160000"))
+        is_gitlink = (
+            (raw.startswith("index ") and raw.endswith(" 160000"))
             or raw in ("new file mode 160000", "deleted file mode 160000", "old mode 160000", "new mode 160000")
             or raw.startswith("Submodule ")
+        )
+        if is_gitlink:
+            return True
+        if not gitlink_only and (
+            raw.startswith("GIT binary patch")
+            or (raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ"))
         ):
             return True
         match = _UNIFIED_HUNK_HEADER_RE.match(raw)
@@ -477,6 +469,18 @@ def diff_omits_text_content(diff_text: str) -> bool:
                 old_remaining = parsed_old
                 new_remaining = parsed_new_rem
     return False
+
+
+def diff_has_gitlink(diff_text: str) -> bool:
+    """Return True if any non-hunk entry in ``diff_text`` is a gitlink/submodule update."""
+
+    return _diff_has_non_hunk_marker(diff_text, gitlink_only=True)
+
+
+def diff_omits_text_content(diff_text: str) -> bool:
+    """Return True if any non-hunk entry omits text (binary, ``-diff``, or gitlink/submodule)."""
+
+    return _diff_has_non_hunk_marker(diff_text, gitlink_only=False)
 
 
 def validate_codex_audit_verdict_schema(

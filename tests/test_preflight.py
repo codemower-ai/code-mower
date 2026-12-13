@@ -1005,17 +1005,14 @@ class PreflightTests(unittest.TestCase):
             attr_rep = json.loads(out_attr)
             self.assertEqual((rc_attr, attr_rep["verdict"], attr_rep["status"], attr_rep["lanes"][0]["review_limitation"]), (1, "blocked", "insufficient_context", "insufficient_context"))
             self.assertEqual(attr_rep["policy_compliance"]["peers_evaluated_locally"], 0)
-            # Gitlink/submodule-only diffs (both short and log formats) report insufficient_context and allow line-1 citations.
+            # Gitlink/submodule-only diffs (under pinned --submodule=short) report insufficient_context and allow line-1 citations.
             gitlink_diff = "diff --git a/vendor/sub b/vendor/sub\nindex 1111111..2222222 160000\n--- a/vendor/sub\n+++ b/vendor/sub\n@@ -1 +1 @@\n-Subproject commit 1111111111111111111111111111111111111111\n+Subproject commit 2222222222222222222222222222222222222222\n"
+            preflight.antigravity_cli_audit_pr.validate_antigravity_diff_citations(
+                {"findings": [{"severity": "P1", "file": "vendor/sub", "line": 1}]},
+                gitlink_diff,
+            )
             gitlink_lane, _ = preflight.normalize_lane_result("antigravity", {"verdict": "pass", "findings": []}, fail_on="P2", diff_text=gitlink_diff)
             self.assertEqual((gitlink_lane["verdict"], gitlink_lane["review_limitation"]), ("blocked", "insufficient_context"))
-            sub_log_diff = "Submodule vendor/my sub 5b8ec7a...b0d49cd (commits not present)\n"
-            preflight.antigravity_cli_audit_pr.validate_antigravity_diff_citations(
-                {"findings": [{"severity": "P1", "file": "vendor/my sub", "line": 1}]},
-                sub_log_diff,
-            )
-            sub_log_lane, _ = preflight.normalize_lane_result("antigravity", {"verdict": "pass", "findings": []}, fail_on="P2", diff_text=sub_log_diff)
-            self.assertEqual((sub_log_lane["verdict"], sub_log_lane["review_limitation"]), ("blocked", "insufficient_context"))
             # Non-Antigravity lanes keep free-form summary semantics (INSUFFICIENT_CONTEXT prefix is Antigravity-only).
             claude_lane, _ = preflight.normalize_lane_result("claude", {"verdict": "pass", "summary": "INSUFFICIENT_CONTEXT: free-form note", "findings": []}, fail_on="P2")
             self.assertEqual(claude_lane["verdict"], "pass")

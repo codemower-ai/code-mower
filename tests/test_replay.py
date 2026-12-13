@@ -415,6 +415,13 @@ class ReplayTests(unittest.TestCase):
             lossy_agy = next(ln for ln in rep_lossy.commits[0]["lanes"] if ln["lane"] == "antigravity")
             self.assertEqual((lossy_agy["status"], lossy_agy["verdict"], lossy_agy["review_limitation"]), ("incomplete", "blocked", "insufficient_context"))
             self.assertIn("non-UTF-8", lossy_agy["review_limitation_detail"])
+            # Gitlink/submodule commits under pinned --submodule=short mark all replay lanes incomplete (including Claude/Codex).
+            _git(repo, "config", "diff.submodule", "diff")
+            _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'a' * 40},vendor/sub")
+            _git(repo, "commit", "-m", "add gitlink")
+            rep_gitlink = replay.run_replay(repo, last=1, lanes=("claude", "codex"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_gitlink.commits_ok, rep_gitlink.commits_incomplete, rep_gitlink.cross_vendor["comparable_commits"]), (0, 1, 0))
+            self.assertTrue(all(ln["status"] == "incomplete" for ln in rep_gitlink.commits[0]["lanes"]))
 
 
 if __name__ == "__main__":
