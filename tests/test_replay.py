@@ -477,7 +477,10 @@ class ReplayTests(unittest.TestCase):
                     lanes=("claude", "antigravity"),
                     runner=lambda _req, path=p3_path: {"verdict": "pass", "findings": [{"severity": "P3", "file": path, "line": 100, "title": "Out of diff P3"}]},
                 )
-                self.assertEqual(rep_p3_unverified.cross_vendor["both"], 0)
+                self.assertEqual(
+                    (rep_p3_unverified.cross_vendor["both"], rep_p3_unverified.cross_vendor["claude_only"], rep_p3_unverified.cross_vendor["antigravity_only"], rep_p3_unverified.findings_total),
+                    (0, 0, 0, 2),
+                )
             # Neither working-tree .gitattributes, $GIT_DIR/info/attributes, nor user-level XDG git/attributes can poison historical replay diffs.
             (repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
             (repo / ".git" / "info" / "attributes").write_text("*.py -diff\n", encoding="utf-8")

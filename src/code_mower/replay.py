@@ -165,7 +165,9 @@ def _collect_commits_with_root(
         (iso_git / "refs").mkdir(mode=0o700)
         (iso_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         if obj_fmt == "sha256":
-            (iso_git / "config").write_text("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n", encoding="utf-8")
+            (iso_git / "config").write_text("[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n", encoding="utf-8")
+        else:
+            (iso_git / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = true\n", encoding="utf-8")
         for rec in (r.lstrip("\r\n") for r in log_raw.decode("utf-8", errors="replace").split("\x00")):
             if not rec:
                 continue
@@ -181,7 +183,7 @@ def _collect_commits_with_root(
             try:
                 f_raw, _ = _git(top, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}")
                 files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
-                d_raw, exceeded = _git(top, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", extra_env=iso_env)
+                d_raw, exceeded = _git(iso_git, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", extra_env=iso_env)
                 has_gitlink = False if exceeded else preflight._raw_z_diff_has_gitlink(
                     _git(top, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}")[0]
                 )
@@ -262,9 +264,7 @@ def _findings_for_internal_matching(
                 candidate = candidate[2:]
         if candidate and type(line_num) is int and candidate in valid_lines and line_num in valid_lines[candidate]:
             entry["file"] = candidate
-        else:
-            entry["file"] = audit_publication.REDACTED_PATH
-        matched.append(entry)
+            matched.append(entry)
     return matched
 
 
