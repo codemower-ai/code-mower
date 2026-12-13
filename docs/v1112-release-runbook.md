@@ -103,8 +103,9 @@ Use disposable environments and the retained wheel for:
   (`--no-index --find-links`) into that rehearsal venv and run
   `git archive "$RELEASE_SHA"`-extracted `tests/test_self_update.py`,
   `tests/test_runners.py`, `tests/test_preflight.py`,
-  `tests/test_codex_audit_pr.py`, and `tests/test_claude_audit_pr.py` via
-  `python -P -m pytest` (reserving live PyPI `self-update` and
+  `tests/test_codex_audit_pr.py`, and `tests/test_claude_audit_pr.py`
+  (extracting shared helper `tests/lineage_consumer_fixtures.py` alongside
+  them) via `python -P -m pytest` (reserving live PyPI `self-update` and
   `runners upgrade` checks for post-publication Section 7, since
   pre-publication PyPI still serves `1.11.1`);
 - single-owner workflow separation across `code-mower-agent-pr-labeler.yml(.j2)`,
