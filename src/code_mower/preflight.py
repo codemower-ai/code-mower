@@ -363,12 +363,10 @@ def _run_git(
     strip_git_env: bool = False,
 ) -> subprocess.CompletedProcess[Any]:
     stdout_limit = MAX_RUNNER_OUTPUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
-    if extra_env is not None or strip_git_env:
-        git_env = {k: v for k, v in os.environ.items() if not (strip_git_env and k.startswith("GIT_"))}
-        if extra_env:
-            git_env.update(extra_env)
-    else:
-        git_env = None
+    git_env = {k: v for k, v in os.environ.items() if not (strip_git_env and k.startswith("GIT_"))}
+    git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    if extra_env:
+        git_env.update(extra_env)
     try:
         result = _run_bounded_subprocess(
             ["git", *args],
@@ -539,12 +537,15 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     base_sha = base_proc.stdout.strip().lower()
     if base_proc.returncode != 0 or HEX_SHA_RE.fullmatch(base_sha) is None:
         raise PreflightError("MISSING_BASE_REF", "base ref not found in local git repository")
+    mb_proc = _run_git(toplevel, ("merge-base", base_sha, head_sha))
+    merge_base_sha = mb_proc.stdout.strip().lower()
+    if mb_proc.returncode != 0 or HEX_SHA_RE.fullmatch(merge_base_sha) is None:
+        raise PreflightError("GIT_ERROR", "failed to compute merge base between base ref and HEAD")
     obj_proc = _run_git(toplevel, ("rev-parse", "--path-format=absolute", "--git-path", "objects"), text=False)
     obj_dir = os.fsdecode(obj_proc.stdout.rstrip(b"\r\n"))
     if obj_proc.returncode != 0 or not obj_dir:
         raise PreflightError("GIT_ERROR", "unable to locate git object directory")
 
-    diff_range = f"{base_sha}...{head_sha}"
     with tempfile.TemporaryDirectory(prefix="cm-preflight-git-") as iso_tmp:
         iso_git = Path(iso_tmp) / "gitdir"
         iso_git.mkdir(mode=0o700)
@@ -577,7 +578,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
             )
         numstat_proc = _run_git(
             iso_git,
-            ("diff", "--no-color", "--raw", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
+            ("diff", "--no-color", "--raw", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", merge_base_sha, head_sha),
             max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
             text=False,
             extra_env=iso_env,
@@ -589,7 +590,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
 
         diff_proc = _run_git(
             iso_git,
-            ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
+            ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", merge_base_sha, head_sha),
             max_stdout_bytes=MAX_PROMPT_DIFF_BYTES,
             extra_env=iso_env,
             strip_git_env=True,
@@ -940,6 +941,7 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
     if request.lane == "codex":
         cli = _resolve_cli("CODEX_CLI_PATH", "codex")
         env = {k: v for k, v in os.environ.items() if k not in SCRUBBED_ENV_KEYS}
+        env["GIT_NO_REPLACE_OBJECTS"] = "1"
         with tempfile.TemporaryDirectory(prefix="cm-preflight-codex-") as tmp:
             tmp_path = Path(tmp)
             _wire_scratch_tmpdir(env, tmp_path)
@@ -1102,7 +1104,14 @@ def normalize_lane_result(
 
 def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: str) -> tuple[str, ...] | None:
     try:
-        res = _run_bounded_subprocess(["git", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", f"{base_sha}...{head_sha}"], cwd=repo_root, timeout=30, max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES, max_stderr_bytes=64 * 1024)
+        res = _run_bounded_subprocess(
+            ["git", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", f"{base_sha}...{head_sha}"],
+            cwd=repo_root,
+            timeout=30,
+            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+            max_stderr_bytes=64 * 1024,
+            env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
+        )
     except OSError:
         return None
     if res.timed_out or res.stdout_exceeded or res.stderr_exceeded or res.returncode != 0:

@@ -1067,6 +1067,34 @@ class PreflightTests(unittest.TestCase):
                 iso_diff = preflight.collect_local_diff(iso_repo, "main")
             self.assertIn("@@ ", iso_diff.diff_text)
             self.assertFalse(preflight.antigravity_cli_audit_pr.diff_omits_text_content(iso_diff.diff_text))
+            # Shallow clone where base is the shallow boundary still computes merge-base and diff cleanly.
+            shallow_src = _init_repo(Path(tmp) / "shallow-src", add_feature_commit=False)
+            (shallow_src / "app.py").write_text("print('v2')\n", encoding="utf-8")
+            _git(shallow_src, "add", "app.py")
+            _git(shallow_src, "commit", "-m", "second base commit")
+            shallow_clone = Path(tmp) / "shallow-clone"
+            _git(Path(tmp), "clone", "--depth", "1", f"file://{shallow_src}", str(shallow_clone))
+            _git(shallow_clone, "config", "user.name", "Test User")
+            _git(shallow_clone, "config", "user.email", "test@example.invalid")
+            _git(shallow_clone, "checkout", "-b", "feat/shallow")
+            (shallow_clone / "app.py").write_text("print('v3')\n", encoding="utf-8")
+            _git(shallow_clone, "add", "app.py")
+            _git(shallow_clone, "commit", "-m", "feat on shallow base")
+            shallow_diff = preflight.collect_local_diff(shallow_clone, "main")
+            self.assertIn("print('v3')", shallow_diff.diff_text)
+            # Replacement refs on HEAD cannot cause detached worktree and diff to diverge (both honor GIT_NO_REPLACE_OBJECTS=1).
+            orig_head = _git(iso_repo, "rev-parse", "HEAD")
+            _git(iso_repo, "checkout", "--detach", "main")
+            (iso_repo / "app.py").write_text("print('REPLACED')\n", encoding="utf-8")
+            _git(iso_repo, "add", "app.py")
+            _git(iso_repo, "commit", "-m", "replacement commit")
+            repl_sha = _git(iso_repo, "rev-parse", "HEAD")
+            _git(iso_repo, "checkout", "feat/demo")
+            _git(iso_repo, "replace", orig_head, repl_sha)
+            repl_diff = preflight.collect_local_diff(iso_repo, "main")
+            self.assertNotIn("REPLACED", repl_diff.diff_text)
+            with tempfile.TemporaryDirectory(prefix="cm-wt-repl-") as wt_tmp, preflight._detached_head_worktree(iso_repo, orig_head, Path(wt_tmp)) as wt_cwd:
+                self.assertNotIn("REPLACED", (wt_cwd / "app.py").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
