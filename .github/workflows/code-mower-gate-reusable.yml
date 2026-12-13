@@ -453,7 +453,9 @@ jobs:
               missing_nb = [ln for ln in required if verdicts[ln["id"]] != "blocked" and (ln["done"] not in labels or verdicts[ln["id"]] != "done")]
               if blocked:
                   p2_dec = None
-                  if required and not in_flight and not audit_runs_failed and not missing_nb:
+                  grad_lanes = [ln for ln in gate_lanes if ln in required or verdicts[ln["id"]] == "blocked"]
+                  grad_in_flight = [ln["id"] for ln in grad_lanes if any((det := lib.audit_run_in_flight_detail_for_lane(e, ln, head_sha=head_sha, pr_number=str(pr_num))) is not None and not lib.audit_verdict_newer_than_in_flight(v_details[ln["id"]], det) for e in audit_runs)]
+                  if required and not grad_in_flight and not audit_runs_failed and not missing_nb:
                       try:
                           from code_mower import p2_gate_bridge
                           ci_wfs = cm_init._discover_pr_ci_workflows(Path(os.environ["CALLER_CONFIG_PATH"]).parent, unconditional_only=True, return_paths=True)

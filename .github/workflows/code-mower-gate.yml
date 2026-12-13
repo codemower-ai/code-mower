@@ -785,7 +785,8 @@ jobs:
               emit("success", "owner gate override")
           elif blocked:
               required = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get("author_lane") or ln.get("id") or ""))]
-              in_flight = in_flight_lanes(required)
+              grad_lanes = [ln for ln in lanes if ln in required or latest_current_verdict(ln) == "blocked"]
+              in_flight = in_flight_lanes(grad_lanes)
               audit_runs_failed = os.environ.get("AUDIT_RUNS_FETCH_FAILED", "").lower() == "true"
               missing_nb = [ln for ln in required if latest_current_verdict(ln) != "blocked" and (str(ln.get("done") or "") not in labels or latest_current_verdict(ln) != "done")]
               p2_dec, raw_p2 = None, os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip()

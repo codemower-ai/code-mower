@@ -315,6 +315,12 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         return False
     if ((rc := _non_bool_int(runs_d.get("total_count"))) is not None and rc > len(runs_d["workflow_runs"])) or ((cc := _non_bool_int(checks_d.get("total_count"))) is not None and cc > len(checks_d["check_runs"])):
         return False
+    other_pr_suites: set[int] = set()
+    keep_suites: set[int] = set()
+    for r in runs_d["workflow_runs"]:
+        if isinstance(r, Mapping) and (sid := _non_bool_int(r.get("check_suite_id"))) is not None:
+            (other_pr_suites if _run_is_other_pr(r, target_pr) else keep_suites).add(sid)
+    excluded_suites = other_pr_suites - keep_suites
     non_gate_runs = [r for r in runs_d["workflow_runs"] if isinstance(r, Mapping) and Path(str(r.get("path") or "")).name.lower() not in _GATE_WORKFLOW_BASENAMES and not _run_is_other_pr(r, target_pr)]
     latest_runs = _latest_by_key(non_gate_runs, _workflow_run_key)
     if any(str(r.get("status") or "").lower() != "completed" or str(r.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for r in latest_runs.values()):
@@ -323,7 +329,12 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
     if any(str(st.get("state") or "").lower() != "success" for st in non_gate_statuses):
         return False
     ignored = _GATE_CHECK_NAMES | {gate_context.strip().lower()}
-    non_gate_chks = [c for c in checks_d["check_runs"] if isinstance(c, Mapping) and not (str(c.get("name") or "").strip().lower() in ignored and _check_run_app_identity(c)[1] == "github-actions")]
+    non_gate_chks = [
+        c for c in checks_d["check_runs"]
+        if isinstance(c, Mapping)
+        and not (str(c.get("name") or "").strip().lower() in ignored and _check_run_app_identity(c)[1] == "github-actions")
+        and not (isinstance(cs := c.get("check_suite"), Mapping) and _non_bool_int(cs.get("id")) in excluded_suites)
+    ]
     latest_chks = _latest_by_key(non_gate_chks, _check_run_key)
     if any(str(c.get("status") or "").lower() != "completed" or str(c.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for c in latest_chks.values()):
         return False
