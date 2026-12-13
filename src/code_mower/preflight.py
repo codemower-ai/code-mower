@@ -257,13 +257,14 @@ def _run_bounded_subprocess(
     max_stderr_bytes: int,
     env: Mapping[str, str] | None = None,
     stdin_bytes: bytes | None = None,
+    discard_stdout: bool = False,
 ) -> _BoundedSubprocessResult:
     """Run a subprocess with portable thread-drained bounded stdout/stderr pipes."""
     popen_kwargs: dict[str, Any] = {
         "cwd": cwd,
         "env": None if env is None else dict(env),
         "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
+        "stdout": subprocess.DEVNULL if discard_stdout else subprocess.PIPE,
         "stderr": subprocess.PIPE if max_stderr_bytes > 0 else subprocess.DEVNULL,
     }
     if os.name == "posix":
@@ -312,10 +313,10 @@ def _run_bounded_subprocess(
                 pass
 
     threads: list[threading.Thread] = []
-    assert popen.stdout is not None
-    t_out = threading.Thread(target=_drain, args=(popen.stdout, max_stdout_bytes, stdout_chunks, stdout_exceeded), daemon=True)
-    t_out.start()
-    threads.append(t_out)
+    if popen.stdout is not None:
+        t_out = threading.Thread(target=_drain, args=(popen.stdout, max_stdout_bytes, stdout_chunks, stdout_exceeded), daemon=True)
+        t_out.start()
+        threads.append(t_out)
     if popen.stderr is not None:
         t_err = threading.Thread(target=_drain, args=(popen.stderr, max_stderr_bytes, stderr_chunks, stderr_exceeded), daemon=True)
         t_err.start()
@@ -529,53 +530,91 @@ _PARTIAL_CLONE_KEYS_RE = r"^(extensions\.partialclone|remote\..*\.(promisor|part
 
 
 def _hydrate_partial_clone_diff_objects(toplevel: Path, merge_base_sha: str, head_sha: str) -> None:
-    """For partial clones, batch-prefetch changed blobs and hydrate ancestor `.gitattributes`."""
+    """For partial clones, batch-fetch missing diff blobs and ancestor `.gitattributes` without running xdiff."""
     cfg_proc = _run_git(toplevel, ("config", "--name-only", "--get-regexp", _PARTIAL_CLONE_KEYS_RE))
     if cfg_proc.returncode == 1 or (cfg_proc.returncode == 0 and not cfg_proc.stdout.strip()):
         return
     if cfg_proc.returncode != 0:
         raise PreflightError("GIT_ERROR", "unable to inspect repository partial-clone configuration")
+    dt_proc = _run_git(toplevel, ("diff-tree", "-r", "--raw", "-z", "--no-renames", merge_base_sha, head_sha), text=False)
+    if dt_proc.returncode != 0:
+        raise PreflightError("GIT_ERROR", "failed to inspect partial-clone diff objects")
+    raw_dt: bytes = dt_proc.stdout
+    if not raw_dt:
+        return
+    oids: list[bytes] = []
+    seen: set[bytes] = set()
+    attr_paths: set[bytes] = {b".gitattributes"}
+    tokens = raw_dt.split(b"\x00")
+    i = 0
+    while i + 1 < len(tokens) and tokens[i].startswith(b":"):
+        parts = tokens[i][1:].split()
+        rel_path = tokens[i + 1]
+        i += 2
+        if len(parts) >= 5:
+            for mode, oid in ((parts[0], parts[2]), (parts[1], parts[3])):
+                if mode not in (b"000000", b"160000") and oid.strip(b"0") and oid not in seen:
+                    seen.add(oid)
+                    oids.append(oid)
+        parent = rel_path
+        while b"/" in parent:
+            parent = parent.rsplit(b"/", 1)[0]
+            attr_paths.add(parent + b"/.gitattributes")
+    sorted_attr_paths = [os.fsdecode(p) for p in sorted(attr_paths)]
+    for start in range(0, len(sorted_attr_paths), 200):
+        ls_proc = _run_git(toplevel, ("--literal-pathspecs", "ls-tree", "-z", head_sha, "--", *sorted_attr_paths[start : start + 200]), text=False)
+        if ls_proc.returncode != 0:
+            raise PreflightError("GIT_ERROR", "failed to inspect partial-clone attributes")
+        for rec in ls_proc.stdout.split(b"\x00"):
+            if b"\t" not in rec:
+                continue
+            meta_b, _ = rec.split(b"\t", 1)
+            meta = meta_b.split()
+            if len(meta) >= 3 and meta[0] in (b"100644", b"100755") and meta[1] == b"blob" and meta[2] not in seen:
+                seen.add(meta[2])
+                oids.append(meta[2])
+    if not oids:
+        return
     env = dict(os.environ)
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    check_env = {**env, "GIT_NO_LAZY_FETCH": "1"}
+    missing_oids: list[bytes] = []
+    for start in range(0, len(oids), 5000):
+        batch = oids[start : start + 5000]
+        try:
+            chk = _run_bounded_subprocess(
+                ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                cwd=toplevel,
+                timeout=30,
+                max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+                max_stderr_bytes=64 * 1024,
+                env=check_env,
+                stdin_bytes=b"\n".join(batch) + b"\n",
+            )
+        except OSError as exc:
+            raise PreflightError("GIT_ERROR", "failed to check local partial-clone objects") from exc
+        if chk.timed_out or chk.stdout_exceeded or chk.stderr_exceeded or chk.returncode != 0:
+            raise PreflightError("GIT_ERROR", "failed to check local partial-clone objects")
+        for line in chk.stdout.splitlines():
+            if line.endswith(b" missing"):
+                missing_oids.append(line.split(b" ", 1)[0])
+    if not missing_oids:
+        return
     try:
-        prefetch = _run_bounded_subprocess(
-            [
-                "git", "diff", "--numstat", "--text", "-z", "--no-renames",
-                "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none",
-                merge_base_sha, head_sha,
-            ],
+        pack_res = _run_bounded_subprocess(
+            ["git", "pack-objects", "--stdout", "--compression=0", "--window=0", "--depth=0", "--quiet"],
             cwd=toplevel,
             timeout=60,
-            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+            max_stdout_bytes=0,
             max_stderr_bytes=64 * 1024,
             env=env,
+            stdin_bytes=b"\n".join(missing_oids) + b"\n",
+            discard_stdout=True,
         )
     except OSError as exc:
         raise PreflightError("GIT_ERROR", "failed to fetch partial-clone objects for preflight diff") from exc
-    if prefetch.timed_out or prefetch.stdout_exceeded or prefetch.stderr_exceeded or prefetch.returncode != 0:
+    if pack_res.timed_out or pack_res.stderr_exceeded or pack_res.returncode != 0:
         raise PreflightError("GIT_ERROR", "failed to fetch partial-clone objects for preflight diff")
-    paths: list[bytes] = []
-    for tok in prefetch.stdout.split(b"\x00"):
-        parts = tok.split(b"\t", 2)
-        if len(parts) == 3 and parts[2]:
-            paths.append(parts[2])
-    if not paths:
-        return
-    attr_env = {**env, "GIT_ATTR_NOSYSTEM": "1"}
-    try:
-        attr_res = _run_bounded_subprocess(
-            ["git", f"--attr-source={head_sha}", "check-attr", "--stdin", "-z", "diff"],
-            cwd=toplevel,
-            timeout=60,
-            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
-            max_stderr_bytes=64 * 1024,
-            env=attr_env,
-            stdin_bytes=b"\x00".join(paths) + b"\x00",
-        )
-    except OSError as exc:
-        raise PreflightError("GIT_ERROR", "failed to fetch partial-clone attributes for preflight diff") from exc
-    if attr_res.timed_out or attr_res.stdout_exceeded or attr_res.stderr_exceeded or attr_res.returncode != 0:
-        raise PreflightError("GIT_ERROR", "failed to fetch partial-clone attributes for preflight diff")
 
 
 def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
