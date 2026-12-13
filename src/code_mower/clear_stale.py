@@ -1027,16 +1027,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             bool(base_ref) and bool(default_branch) and base_ref == default_branch
         )
         if is_open and same_repo and targets_default:
-            client_payload: dict[str, Any] = {
-                "pr_number": issue_number,
-                "head_sha": current_head_sha,
-            }
-            if args.repository_dispatch_event == "code-mower-local-review":
-                client_payload["lane"] = config.name
             dispatch_repository_event(
                 repo,
                 args.repository_dispatch_event,
-                client_payload=client_payload,
+                client_payload={
+                    "pr_number": issue_number,
+                    "head_sha": current_head_sha,
+                    "lane": config.name,
+                },
                 tokens=tokens,
             )
             dispatch_requested = True

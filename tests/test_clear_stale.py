@@ -1238,7 +1238,7 @@ class ClearStaleTests(unittest.TestCase):
                 else:
                     self.assertNotIn("::warning::", stderr_text)
 
-    def test_custom_repository_dispatch_event_omits_lane_from_payload(self) -> None:
+    def test_custom_repository_dispatch_event_preserves_lane_in_payload(self) -> None:
         import io
         import json
         import os
@@ -1252,10 +1252,7 @@ class ClearStaleTests(unittest.TestCase):
             "head": {"sha": CURRENT_SHA, "ref": "feat/work", "repo": {"full_name": "owner/repo"}},
             "base": {"ref": "main", "repo": {"default_branch": "main"}},
         }
-        for event_type, expected_payload in (
-            ("code-mower-local-review", {"pr_number": 42, "head_sha": CURRENT_SHA, "lane": "claude"}),
-            ("custom-review-event", {"pr_number": 42, "head_sha": CURRENT_SHA}),
-        ):
+        for event_type in ("code-mower-local-review", "custom-review-event"):
             with self.subTest(event_type=event_type):
                 dispatched: list[tuple[str, str, dict[str, object]]] = []
                 with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", "CODE_MOWER_AUTHOR_EXCLUSION_JSON": '{"enabled": false}'}, clear=False), \
@@ -1278,7 +1275,7 @@ class ClearStaleTests(unittest.TestCase):
                             "--json",
                         ])
                 self.assertEqual((rc, json.loads(out.getvalue())["dispatch_requested"]), (0, True))
-                self.assertEqual(dispatched, [("owner/repo", event_type, expected_payload)])
+                self.assertEqual(dispatched, [("owner/repo", event_type, {"pr_number": 42, "head_sha": CURRENT_SHA, "lane": "claude"})])
 
 
 if __name__ == "__main__":

@@ -3818,12 +3818,14 @@ class UpgradeTests(unittest.TestCase):
         from code_mower.doctor_checks import github_api as doctor_github_api
         from code_mower.doctor_checks import github_trusted_authors as doctor_trusted_authors
 
-        # Remote parsing extracts (host, slug) for github.com + GHE and rejects non-host/multi-segment/custom-port URLs.
+        # Remote parsing extracts (host, slug) for github.com + GHE and safely rejects malformed/non-host URLs.
         for remote_url, expected in (
             ("https://github.com/owner/repo.git", ("github.com", "owner/repo")),
             ("git@ghe.example.com:Org/Repo.git", ("ghe.example.com", "Org/Repo")),
             ("ssh://git@ghe.example.com:22/owner/repo.git", ("ghe.example.com", "owner/repo")),
             ("https://ghe.example.com:8443/owner/repo.git", ("", "")),
+            ("https://github.com:notaport/owner/repo.git", ("", "")),
+            ("https://[::1/owner/repo.git", ("", "")),
             ("https://github.com/org/sub/repo.git", ("", "")),
             ("/local/path/repo.git", ("", "")),
         ):
@@ -3896,6 +3898,31 @@ class UpgradeTests(unittest.TestCase):
                 pin_rep, pin_code = upgrade.run_upgrade(repo=repo, pin="v1.11.2", pin_only=True, check=True, no_actionlint=True)
                 self.assertIn(pin_code, (upgrade.EXIT_OK, upgrade.EXIT_DRIFT))
                 self.assertTrue(any("ghe.example.com/owner/repo" in w and "codex-audit-bot[bot]" in w for w in pin_rep["warnings"]))
+
+            # Org-inherited conflicting variables emit --org <org> with GH_HOST pinned (never creating a shadowing --repo override).
+            org_fail = doctor_common.DoctorCheck(
+                name="github.trusted_authors.human_owner",
+                status=doctor_common.STATUS_FAIL,
+                message="acme/repo lists a human repository owner login in CLAUDE_AUDIT_BOT_AUTHORS, CODEX_BOT_AUTHORS",
+                detail={"repo": "acme/repo", "conflicting_variables": ["CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS"]},
+                remediation="Remove the human owner login.",
+            )
+            def _fake_org_gh_api(_gh_path: str, endpoint: str, *, http_timeout: int):
+                if endpoint == "repos/acme/repo":
+                    return {"owner": {"type": "Organization", "login": "acme"}}, {}
+                if endpoint.endswith("/CLAUDE_AUDIT_BOT_AUTHORS"):
+                    return {"value": "org-human,claude-audit-bot[bot]"}, {}
+                return None, {"http_status": 404}
+            with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
+                    patch.object(upgrade, "_resolve_github_remote", return_value=("ghe.example.com", "acme/repo")), \
+                    patch.object(doctor_github_api, "_github_api_json", side_effect=_fake_org_gh_api), \
+                    patch.object(doctor_trusted_authors, "_probe_org_inherited_variables", return_value=({"CODEX_BOT_AUTHORS": "org-human,codex-audit-bot[bot]", "CODE_MOWER_OWNER_LOGIN": "org-human"}, True)), \
+                    patch.object(doctor_trusted_authors, "check_trusted_bot_authors_human_owner", return_value=org_fail):
+                org_warnings = upgrade._check_upgrade_bot_authors(repo, {})
+                self.assertEqual(len(org_warnings), 1)
+                self.assertIn('gh variable set CLAUDE_AUDIT_BOT_AUTHORS --repo ghe.example.com/acme/repo --body "claude-audit-bot[bot]"', org_warnings[0])
+                self.assertIn('GH_HOST=ghe.example.com gh variable set CODEX_BOT_AUTHORS --org acme --body "codex-audit-bot[bot]"', org_warnings[0])
+                self.assertNotIn("CODEX_BOT_AUTHORS --repo", org_warnings[0])
 
             # When current variable values are unavailable, emit safe manual guidance instead of clobbering.
             with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \

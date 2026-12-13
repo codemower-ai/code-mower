@@ -4536,11 +4536,15 @@ def _parse_github_remote(remote_url: str) -> tuple[str, str]:
         return "", ""
     host, raw_path = "", ""
     if "://" in remote:
-        parsed = urllib.parse.urlsplit(remote)
-        scheme = parsed.scheme.lower()
-        if scheme not in {"https", "http", "ssh"} or parsed.query or parsed.fragment:
-            return "", ""
-        if scheme in {"https", "http"} and parsed.port not in {None, 80, 443}:
+        try:
+            parsed = urllib.parse.urlsplit(remote)
+            scheme = parsed.scheme.lower()
+            if scheme not in {"https", "http", "ssh"} or parsed.query or parsed.fragment:
+                return "", ""
+            port = parsed.port
+            if scheme in {"https", "http"} and port not in {None, 80, 443}:
+                return "", ""
+        except ValueError:
             return "", ""
         host = (parsed.hostname or "").strip().lower()
         raw_path = parsed.path or ""
@@ -4593,8 +4597,9 @@ def _pinned_gh_host(host: str) -> Iterator[None]:
 def _fetch_conflict_remediation_values(
     *, gh_path: str, slug: str, repo_payload: Mapping[str, Any], var_names: Sequence[str],
     http_timeout: int, doctor_github_api: Any, doctor_trusted_authors: Any,
-) -> tuple[dict[str, str], str]:
+) -> tuple[dict[str, str], dict[str, str], str]:
     values: dict[str, str] = {}
+    scopes: dict[str, str] = {}
     missing_for_org: list[str] = []
     owner = repo_payload.get("owner") if isinstance(repo_payload, Mapping) else None
     is_org_repo = isinstance(owner, Mapping) and str(owner.get("type") or "").strip().lower() == "organization"
@@ -4611,8 +4616,11 @@ def _fetch_conflict_remediation_values(
                 owner_login_val = raw_val
             else:
                 values[name] = raw_val
+                scopes[name] = "repo"
         elif is_org_repo and isinstance(detail, Mapping) and detail.get("http_status") == 404:
             missing_for_org.append(name)
+            if name != owner_var:
+                scopes[name] = "org"
     if missing_for_org and hasattr(doctor_trusted_authors, "_probe_org_inherited_variables"):
         try:
             org_found, _ = doctor_trusted_authors._probe_org_inherited_variables(
@@ -4623,25 +4631,36 @@ def _fetch_conflict_remediation_values(
         for name in var_names:
             if name not in values and name in org_found:
                 values[name] = str(org_found[name] or "")
+                scopes[name] = "org"
         if not owner_login_val and owner_var in org_found:
             owner_login_val = str(org_found[owner_var] or "")
-    return values, owner_login_val
+    return values, scopes, owner_login_val
 
 
 def _format_bot_authors_upgrade_warning(
     check: Any, slug: str, *, host: str = "",
-    variable_values: Mapping[str, str] | None = None, human_owners: frozenset[str] = frozenset(),
+    variable_values: Mapping[str, str] | None = None,
+    variable_scopes: Mapping[str, str] | None = None,
+    human_owners: frozenset[str] = frozenset(),
 ) -> str:
     detail = check.detail if isinstance(getattr(check, "detail", None), Mapping) else {}
     conflicts = [n for n in (detail.get("conflicting_variables") or ()) if isinstance(n, str) and _BOT_AUTHOR_VAR_NAME_RE.fullmatch(n)]
     message = str(getattr(check, "message", "") or "").strip()
     remediation = str(getattr(check, "remediation", "") or "").strip()
-    repo_target = f"{host}/{slug}" if (host and _GH_HOST_RE.fullmatch(host)) else slug
+    valid_host = host if (host and _GH_HOST_RE.fullmatch(host)) else ""
+    repo_target = f"{valid_host}/{slug}" if valid_host else slug
     if conflicts and _GH_REPO_SLUG_RE.fullmatch(slug):
         fix_parts: list[str] = []
         values_map = variable_values or {}
+        scopes_map = variable_scopes or {}
+        org_name = slug.split("/", 1)[0]
         owners_norm = {login.strip().lower() for login in human_owners if login.strip()}
         for var_name in conflicts:
+            if scopes_map.get(var_name) == "org":
+                host_prefix = f"GH_HOST={valid_host} " if valid_host else ""
+                cmd_prefix = f"{host_prefix}gh variable set {var_name} --org {org_name}"
+            else:
+                cmd_prefix = f"gh variable set {var_name} --repo {repo_target}"
             raw_val = values_map.get(var_name)
             if isinstance(raw_val, str) and owners_norm:
                 entries = [entry.strip() for entry in raw_val.split(",") if entry.strip()]
@@ -4649,12 +4668,12 @@ def _format_bot_authors_upgrade_warning(
                 other_entries = [entry for entry in entries if entry.lower() not in owners_norm]
                 if matched and all(_SAFE_BOT_AUTHOR_LOGIN_RE.fullmatch(entry) for entry in other_entries):
                     suggested_body = ",".join(other_entries) if other_entries else "github-actions[bot]"
-                    fix_parts.append(f'gh variable set {var_name} --repo {repo_target} --body "{suggested_body}"')
+                    fix_parts.append(f'{cmd_prefix} --body "{suggested_body}"')
                     continue
             fix_parts.append(
                 f"remove the human owner login from {var_name} (preserving any dedicated reviewer accounts, "
                 f'or use "github-actions[bot]" if none remain) via: '
-                f'gh variable set {var_name} --repo {repo_target} --body "<trusted-bot-authors>"'
+                f'{cmd_prefix} --body "<trusted-bot-authors>"'
             )
         fix_cmds = "; ".join(fix_parts)
         return f"{message.rstrip('.')}. Fix: {fix_cmds}" if message else f"Fix: {fix_cmds}"
@@ -4692,9 +4711,10 @@ def _check_upgrade_bot_authors(repo_root: Path, config: Mapping[str, Any], *, ht
         detail = check.detail if isinstance(getattr(check, "detail", None), Mapping) else {}
         conflicts = [n for n in (detail.get("conflicting_variables") or ()) if isinstance(n, str) and _BOT_AUTHOR_VAR_NAME_RE.fullmatch(n)]
         var_values: dict[str, str] = {}
+        var_scopes: dict[str, str] = {}
         owners: frozenset[str] = frozenset()
         if conflicts:
-            var_values, owner_login_val = _fetch_conflict_remediation_values(
+            var_values, var_scopes, owner_login_val = _fetch_conflict_remediation_values(
                 gh_path=gh_path, slug=slug, repo_payload=repo_payload, var_names=conflicts,
                 http_timeout=http_timeout, doctor_github_api=doctor_github_api, doctor_trusted_authors=doctor_trusted_authors,
             )
@@ -4702,7 +4722,7 @@ def _check_upgrade_bot_authors(repo_root: Path, config: Mapping[str, Any], *, ht
                 config=config, repo_payload=repo_payload, owner_login_var_value=owner_login_val,
             )
         formatted = _format_bot_authors_upgrade_warning(
-            check, slug, host=host, variable_values=var_values, human_owners=owners,
+            check, slug, host=host, variable_values=var_values, variable_scopes=var_scopes, human_owners=owners,
         )
         return [formatted] if formatted else []
 
