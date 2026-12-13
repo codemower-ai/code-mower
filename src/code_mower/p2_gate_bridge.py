@@ -7,16 +7,11 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from . import audit_labeler_lib, audit_publication
-try:
-    from . import decisions as cm_decisions
-except ImportError:  # pragma: no cover - standalone tools/ copy fallback
-    cm_decisions = getattr(audit_labeler_lib, "code_mower_decisions", None)
+from . import audit_labeler_lib, audit_publication, decisions as cm_decisions
 from .p2_cap import AuditRoundRecord, P2_CAP_GRADUATION_MARKER_PREFIX, P2FollowupFinding, _FULL_SHA_RE, _parse_timestamp, evaluate_p2_cap
 from .p2_graduation import CommandRunner, GhP2GraduationIO, P2GraduationIO, _check_int, _check_repo, _check_sha, _default_runner, _normalize_trusted_authors, _truncate_desc, execute_p2_graduation
 
@@ -87,50 +82,6 @@ _CI_OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _FAIL_CLOSED_FINDINGS = (1, 0, 0, (), (), ())
 _UNSAFE_OWNER_LABEL_CHARS = frozenset({"'", '"', "$", "`"})
 _SAFE_APP_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$")
-_DECISION_MARKER_FALLBACK_RE = re.compile(r"<!--\s*CODE_MOWER_DECISION:\s*(.*?)\s*-->", flags=re.IGNORECASE | re.DOTALL)
-
-
-@dataclass(frozen=True)
-class _FallbackDecisionRecord:
-    id: str
-    scope: str
-    resolves: str
-    by: str
-    finding_id: str = ""
-    ref: str = ""
-    source: str = ""
-    author: str = ""
-
-
-def _collect_decision_records(comments: Sequence[Mapping[str, Any]], authorities: Sequence[str]) -> tuple[Any, ...]:
-    if cm_decisions is not None:
-        return tuple(cm_decisions.collect_decision_records_from_comments(comments, authorities=authorities))
-    allowed = {a.strip().lower() for a in authorities if isinstance(a, str) and a.strip()}
-    if not allowed:
-        return ()
-    out: list[_FallbackDecisionRecord] = []
-    seen: set[tuple[str, str, str, str, str, str]] = set()
-    for comment in comments:
-        if not isinstance(comment, Mapping):
-            continue
-        user = comment.get("user") if isinstance(comment.get("user"), Mapping) else (comment.get("author") if isinstance(comment.get("author"), Mapping) else {})
-        author = str(user.get("login") or comment.get("user_login") or comment.get("author_login") or "").strip()
-        if author.lower() not in allowed:
-            continue
-        for match in _DECISION_MARKER_FALLBACK_RE.finditer(str(comment.get("body") or "")):
-            try:
-                parts = shlex.split(match.group(1), comments=False, posix=True)
-            except ValueError:
-                continue
-            fields = {k.strip().lower(): " ".join(v.strip().split())[:500] for p in parts if "=" in p for k, v in (p.split("=", 1),) if k.strip()}
-            did, scope, resolves, by, fid, ref = fields.get("id", ""), fields.get("scope", "").lower(), fields.get("resolves", ""), fields.get("by", "").lower(), fields.get("finding_id", ""), fields.get("ref", "")
-            if not did or (not resolves and not fid) or scope not in {"finding", "topic"} or by not in {"owner", "orchestrator"}:
-                continue
-            key = (did, scope, resolves, by, fid, ref)
-            if key not in seen:
-                seen.add(key)
-                out.append(_FallbackDecisionRecord(did, scope, resolves, by, fid, ref, str(comment.get("html_url") or comment.get("url") or ""), author))
-    return tuple(out)
 
 
 def _check_owner_label(label: object) -> str:
@@ -552,7 +503,7 @@ def evaluate_and_graduate_from_gate(
         repo_slug, pr_num, target_sha = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), _check_sha(head_sha)
     except ValueError:
         return None
-    decisions, raw_entries = _collect_decision_records(comments, decision_authorities), []
+    decisions, raw_entries = cm_decisions.collect_decision_records_from_comments(comments, authorities=decision_authorities), []
     for idx, comment in enumerate(comments):
         if not isinstance(comment, Mapping):
             continue

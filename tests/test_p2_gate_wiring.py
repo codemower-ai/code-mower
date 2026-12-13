@@ -114,6 +114,8 @@ class P2GateWiringTests(unittest.TestCase):
             (troot / ".github/workflows/docs.yml").write_text("name: Docs CI\non:\n  pull_request:\n    paths: ['docs/**']\njobs: {}\n", encoding="utf-8")
             (troot / ".github/workflows/rel.yml").write_text("name: Rel CI\non:\n  pull_request:\n    branches: [release/*]\njobs: {}\n", encoding="utf-8")
             (troot / ".github/workflows/lbl.yml").write_text("name: Label CI\non:\n  pull_request:\n    types: [labeled]\njobs: {}\n", encoding="utf-8")
+            (troot / ".github/workflows/builder-provenance.yml").write_text("name: Builder Provenance\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
+            (troot / ".github/workflows/trailer-comment-labeler.yml").write_text("name: Trailer Labeler\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
             std_plan = init.render_init_plan(base, "recommended", repo_root=troot)
             std_entry = next(e for e in std_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             std_wf = yaml.safe_load(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), std_entry))
@@ -268,7 +270,7 @@ class P2GateWiringTests(unittest.TestCase):
             bin_dir.mkdir()
             plan = init.render_init_plan(config.load_config(STARTER_CFG), "recommended")
             init.apply_init_plan(plan, td)
-            for helper in ("tools/file_locks.py", "tools/p2_cap.py", "tools/p2_graduation.py", "tools/p2_gate_bridge.py"):
+            for helper in ("tools/decisions.py", "tools/audit_labeler_lib.py", "tools/audit_publication.py", "tools/builder_lineage.py", "tools/context_review.py", "tools/file_locks.py", "tools/p2_cap.py", "tools/p2_graduation.py", "tools/p2_gate_bridge.py"):
                 self.assertTrue((td / helper).is_file(), helper)
             run_text = next(s for s in yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))["jobs"]["gate"]["steps"] if s.get("name") == "Publish Code Mower gate status")["run"]
             py_script = run_text.split('python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
@@ -292,15 +294,9 @@ class P2GateWiringTests(unittest.TestCase):
             fail_disabled = subprocess.run(args, cwd=td, env={**base_env, "CODE_MOWER_P2_CAP_JSON": ""}, text=True, capture_output=True, check=False)
             self.assertEqual((ok.returncode, fail_runs.returncode, fail_disabled.returncode), (0, 0, 0), msg=ok.stderr + fail_runs.stderr + fail_disabled.stderr)
             self.assertTrue("gate_state=success" in ok.stdout and "P0/P1 clean; P2 cap 2/2 reached (logged to #77)" in ok.stdout and "gate_state=failure" in fail_runs.stdout and "gate_state=failure" in fail_disabled.stdout)
-            # Verify standalone tools/p2_gate_bridge.py works under python -I even with NO tools/decisions.py and NO src/ on PYTHONPATH.
-            with tempfile.TemporaryDirectory() as no_dec_tmp:
-                nd_tools = Path(no_dec_tmp) / "tools"
-                nd_tools.mkdir()
-                for helper in ("audit_publication.py", "file_locks.py", "p2_cap.py", "p2_graduation.py", "p2_gate_bridge.py"):
-                    (nd_tools / helper).write_text((td / "tools" / helper).read_text(encoding="utf-8"), encoding="utf-8")
-                (nd_tools / "audit_labeler_lib.py").write_text("import re\ndef audit_comment_head_sha(body):\n    m = re.search(r'Head SHA: `([0-9a-f]{40})`', body)\n    return m.group(1) if m else ''\ndef terminal_audit_trailer_verdict(lane, body, decisions=()):\n    return 'done' if f\": {lane['done']} -->\" in body else ('blocked' if f\": {lane['blocked']} -->\" in body else '')\n", encoding="utf-8")
-                nd_proc = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, ''); from tools import p2_gate_bridge; assert p2_gate_bridge.cm_decisions is None; recs = p2_gate_bridge._collect_decision_records([{'user':{'login':'owner'},'body':'<!-- CODE_MOWER_DECISION: id=D1 scope=finding finding_id=codex:00000001 by=owner -->'}], ('owner',)); assert len(recs) == 1 and recs[0].id == 'D1'"], cwd=no_dec_tmp, env=clean_env, text=True, capture_output=True, check=False)
-                self.assertEqual(nd_proc.returncode, 0, msg=nd_proc.stderr)
+            # Verify the REAL generated standalone tools/ bundle imports cleanly under python -I with ZERO stubs and ZERO src/ on PYTHONPATH.
+            real_imp = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, ''); from tools import audit_labeler_lib, decisions, p2_gate_bridge; recs = decisions.collect_decision_records_from_comments([{'user':{'login':'owner'},'body':'<!-- CODE_MOWER_DECISION: id=D1 scope=finding finding_id=codex:00000001 by=owner -->'}], authorities=('owner',)); assert len(recs) == 1 and recs[0].id == 'D1' and p2_gate_bridge.cm_decisions is decisions and audit_labeler_lib.code_mower_decisions is decisions"], cwd=td, env=clean_env, text=True, capture_output=True, check=False)
+            self.assertEqual(real_imp.returncode, 0, msg=real_imp.stderr)
             # Unmodified v1.10.0 and v1.11.0 standalone gates upgrade cleanly without --replace-workflows, and tools/lanes/lineage-producer.sh preserves 0o755.
             (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
             (td / ".github/workflows/ci.yml").write_text("name: Repo CI\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
@@ -312,6 +308,17 @@ class P2GateWiringTests(unittest.TestCase):
                 upgraded_gate = (td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8")
                 self.assertTrue(rc == 0 and not any(m.get("path") == ".github/workflows/code-mower-gate.yml" for m in rep.get("manual_review", ())) and '"Repo CI"' in upgraded_gate and ".github/workflows/ci.yml" in upgraded_gate and "CODE_MOWER_GATE_APP_SLUG" in upgraded_gate, msg=f"failed upgrade from {prior_ver}: {rep}")
             self.assertEqual((td / "tools/lanes/lineage-producer.sh").stat().st_mode & 0o777, 0o755)
+            # Upgrading a v1.11.0 gate (with default checks: read) after setting blocker_severities: ["P0", "P1"] drops obsolete checks: read cleanly, while preserving a genuine custom permission edit.
+            v1110_default_gate = init._render_workflow_template(priors["v1.11.0"], gate_entry)
+            (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8").replace('  # blocker_severities: ["P0", "P1", "P2"]', '  blocker_severities: ["P0", "P1"]'), encoding="utf-8")
+            (td / ".github/workflows/code-mower-gate.yml").write_text(v1110_default_gate, encoding="utf-8")
+            rep_drop, rc_drop = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+            dropped_perms = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))["permissions"]
+            self.assertTrue(rc_drop == 0 and "checks" not in dropped_perms and not rep_drop.get("preserved_overrides"), msg=f"expected obsolete checks: read dropped cleanly: {rep_drop}")
+            (td / ".github/workflows/code-mower-gate.yml").write_text(v1110_default_gate.replace("  statuses: write\n", "  packages: read\n  statuses: write\n", 1), encoding="utf-8")
+            rep_cust, rc_cust = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+            cust_perms = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))["permissions"]
+            self.assertTrue(rc_cust == 0 and cust_perms.get("packages") == "read" and cust_perms.get("checks") == "read", msg=f"expected custom permissions preserved: {rep_cust}")
 
 
 if __name__ == "__main__":

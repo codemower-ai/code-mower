@@ -3304,6 +3304,10 @@ def _format_perm_value(val: Any) -> str:
     return str(val)
 
 
+_LEGACY_GATE_PERMISSIONS_MAP = {"actions": "read", "contents": "read", "issues": "write", "pull-requests": "write", "statuses": "write"}
+_P2_GATE_PERMISSIONS_MAP = {**_LEGACY_GATE_PERMISSIONS_MAP, "checks": "read"}
+
+
 def _preserve_workflow_permissions(
     existing: str,
     generated: str,
@@ -3366,16 +3370,25 @@ def _preserve_workflow_permissions(
             gen_ind, gen_s, gen_e = gen_top
             gen_val = _parse_permissions_value(gen_lines[gen_s:gen_e], rel_path, "top-level")
             if ex_val != gen_val:
-                if overrides is not None:
-                    overrides.append({
-                        "path": rel_path,
-                        "kind": "workflow_permissions",
-                        "scope": "top-level",
-                        "field": "permissions",
-                        "preserved": _format_perm_value(ex_val),
-                        "displaced": _format_perm_value(gen_val),
-                    })
-                edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
+                if (
+                    rel_path == ".github/workflows/code-mower-gate.yml"
+                    and isinstance(ex_val, Mapping)
+                    and isinstance(gen_val, Mapping)
+                    and dict(ex_val) == _P2_GATE_PERMISSIONS_MAP
+                    and dict(gen_val) == _LEGACY_GATE_PERMISSIONS_MAP
+                ):
+                    pass
+                else:
+                    if overrides is not None:
+                        overrides.append({
+                            "path": rel_path,
+                            "kind": "workflow_permissions",
+                            "scope": "top-level",
+                            "field": "permissions",
+                            "preserved": _format_perm_value(ex_val),
+                            "displaced": _format_perm_value(gen_val),
+                        })
+                    edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
         else:
             if gen_jline < 0:
                 raise UpgradeError(f"cannot place custom top-level permissions in {rel_path} (no jobs block); review manually", config_valid=True)
@@ -3887,6 +3900,13 @@ def _render_workflow_template_text(
                 }
                 if overrides:
                     render_entry = {**entry, **overrides}
+        if src == "code-mower-gate-workflow-template" and prior_version == "v1.11.0":
+            v1110_ov: dict[str, Any] = {"p2_cap_enabled": True}
+            if isinstance(entry.get("v1110_p2_cap_json"), str):
+                v1110_ov["p2_cap_json"] = entry["v1110_p2_cap_json"]
+            if isinstance(entry.get("v1110_workflow_run_workflows_yaml"), str):
+                v1110_ov["workflow_run_workflows_yaml"] = entry["v1110_workflow_run_workflows_yaml"]
+            render_entry = {**render_entry, **v1110_ov}
         rendered = init_mod._render_workflow_template(raw_text, render_entry)
         return rendered.replace(
             "__LOCAL_AUDIT_RUNNER_LABEL__",

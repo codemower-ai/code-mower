@@ -1732,10 +1732,16 @@ def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_onl
     wf_dir = Path(repo_root) / ".github" / "workflows"
     if not wf_dir.is_dir():
         return ()
+    from .p2_gate_bridge import _AUXILIARY_WORKFLOW_BASENAMES, _GATE_WORKFLOW_BASENAMES
+    skip_basenames = _GATE_WORKFLOW_BASENAMES | _AUXILIARY_WORKFLOW_BASENAMES | frozenset({
+        "blind-review-artifacts-dry-run.yml", "blind-review-artifacts-dry-run.yaml",
+        "private-standalone-shadow.yml", "private-standalone-shadow.yaml",
+    })
     skip_prefixes = ("code-mower-", "local-cli-audit", "local-audit-", "dispatch-lanes", "lane-mac-runner", "needs-owner-", "weekly-status", "release", "cloud-dogfood")
     names: list[str] = []
     for path in sorted(wf_dir.iterdir()):
-        if path.is_symlink() or not path.is_file() or path.suffix not in {".yml", ".yaml"} or path.name.startswith(skip_prefixes) or path.stem.endswith(("-audit-labeler", "-clear-stale")):
+        lname = path.name.lower()
+        if path.is_symlink() or not path.is_file() or path.suffix.lower() not in {".yml", ".yaml"} or lname in skip_basenames or lname.startswith(skip_prefixes) or path.stem.lower().endswith(("-audit-labeler", "-clear-stale", "-audit-bridge", "-reviewer-labeler")):
             continue
         try:
             parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -1777,6 +1783,8 @@ def _gate_workflow_entry(
     decision_authorities: str = "",
     workflow_run_workflows: Sequence[str] = (),
     required_ci_workflows: Sequence[str] | None = None,
+    v1110_workflow_run_workflows: Sequence[str] = (),
+    v1110_required_ci_workflows: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     from .context_contract import normalize_policy
     from .p2_gate_bridge import p2_cap_json_from_config
@@ -1790,7 +1798,7 @@ def _gate_workflow_entry(
     pr_ci_wfs = tuple(dict.fromkeys(w for w in workflow_run_workflows if w and w != "Code Mower Local CLI Audits")) if p2_enabled else ()
     req_ci_wfs = () if not p2_enabled else (pr_ci_wfs if required_ci_workflows is None else tuple(dict.fromkeys(w for w in required_ci_workflows if w and w != "Code Mower Local CLI Audits")))
     wf_names = list(dict.fromkeys(("Code Mower Local CLI Audits", *pr_ci_wfs)))
-    return {
+    entry: dict[str, Any] = {
         "path": GATE_WORKFLOW_PATH,
         "source": "code-mower-gate-workflow-template",
         "copy_from": GATE_WORKFLOW_TEMPLATE,
@@ -1811,6 +1819,16 @@ def _gate_workflow_entry(
         "decision_authorities": decision_authorities,
         "author_exclusion_json": author_exclusion_json,
     }
+    if not p2_enabled and v1110_workflow_run_workflows is not None:
+        from .config import p2_cap_config_from_config as _raw_p2_cfg
+        if _raw_p2_cfg(config).p2_round_limit is not None:
+            v1110_pr_ci = tuple(dict.fromkeys(w for w in v1110_workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))
+            v1110_req_ci = v1110_pr_ci if v1110_required_ci_workflows is None else tuple(dict.fromkeys(w for w in v1110_required_ci_workflows if w and w != "Code Mower Local CLI Audits"))
+            raw_audit = dict(config.get("audit") or {})
+            raw_audit.pop("blocker_severities", None)
+            entry["v1110_p2_cap_json"] = p2_cap_json_from_config({**config, "audit": raw_audit}, owner_decision_label=owner_decision_label, ci_workflows=v1110_req_ci)
+            entry["v1110_workflow_run_workflows_yaml"] = ", ".join(json.dumps(n) for n in dict.fromkeys(("Code Mower Local CLI Audits", *v1110_pr_ci)))
+    return entry
 
 
 def _running_as_package() -> bool:
@@ -3602,9 +3620,11 @@ def render_init_plan(
                 "discovered_pr_ci_workflows": list(reusable_ci_wfs),
             }
         else:
+            from .config import p2_cap_config_from_config as _raw_p2_cfg
             p2_enabled = _p2_cap_enabled_for_config(config)
-            ci_wfs = _discover_pr_ci_workflows(repo_root) if p2_enabled else ()
-            req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True) if p2_enabled else ()
+            raw_p2_enabled = _raw_p2_cfg(config).p2_round_limit is not None
+            all_ci_wfs = _discover_pr_ci_workflows(repo_root) if (p2_enabled or raw_p2_enabled) else ()
+            all_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True) if (p2_enabled or raw_p2_enabled) else ()
             gate_entry = _gate_workflow_entry(
                 config,
                 selected_lanes,
@@ -3616,8 +3636,10 @@ def render_init_plan(
                 gate_override_label=owner_surface["gate_override_label"],
                 auto_merge_label=owner_surface["auto_merge_label"],
                 decision_authorities=decision_authorities,
-                workflow_run_workflows=ci_wfs,
-                required_ci_workflows=req_ci_wfs,
+                workflow_run_workflows=all_ci_wfs if p2_enabled else (),
+                required_ci_workflows=all_req_ci_wfs if p2_enabled else (),
+                v1110_workflow_run_workflows=all_ci_wfs if raw_p2_enabled else (),
+                v1110_required_ci_workflows=all_req_ci_wfs if raw_p2_enabled else (),
             )
         generated_files.append(gate_entry)
 
