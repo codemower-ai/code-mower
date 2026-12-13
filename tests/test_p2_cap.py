@@ -329,6 +329,14 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ]
         ev_rehash = p2_cap.evaluate_p2_cap(dest_rehash_no_gain, current_head_sha=h2, p2_round_limit=2)
         self.assertEqual((ev_rehash.eligible, ev_rehash.counted_rounds, ev_rehash.resolved_progress_count), (True, 2, 1))
+        # codex:212f10443aa48f3104f5: Known surviving ID arriving from another untouched file C->B does not create a fake destination gain for a re-hashed ID on B.
+        pub_c = _fid("codex", 90)
+        untouched_known_arrival = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 3, True, (pub_a, pub_b1, pub_c), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"), (pub_b1, "src/b.py"), (pub_c, "src/c.py")), ("src/a.py",), (), ((pub_a, "Missing null check"), (pub_b1, "Missing null check"), (pub_c, "Missing null check"))),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 2, True, (pub_b2, pub_c), "2026-04-01T10:02:00Z", ((pub_b2, "src/b.py"), (pub_c, "src/b.py")), ("src/a.py",), (), ((pub_b2, "Missing null check"), (pub_c, "Missing null check"))),
+        ]
+        ev_arr = p2_cap.evaluate_p2_cap(untouched_known_arrival, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_arr.eligible, ev_arr.counted_rounds, ev_arr.resolved_progress_count), (True, 2, 1))
         # Source title count unchanged (re-hashed ID on src/a.py) while another finding on src/a.py was genuinely fixed -> keeps credit.
         pub_a_rehash = _fid("codex", 89)
         src_title_unchanged = [

@@ -446,7 +446,7 @@ def evaluate_p2_cap(
                     prev_touched_title_counts: dict[tuple[str, str], int] = {}
                     prev_untouched_title_counts: dict[tuple[str, str], int] = {}
                     exact_reloc_src_title_counts: dict[tuple[str, str], int] = {}
-                    exact_reloc_dst_title_counts: dict[tuple[str, str], int] = {}
+                    known_arrival_dst_title_counts: dict[tuple[str, str], int] = {}
                     for fid, p in (prev_fm or {}).items():
                         if t := prev_tm.get(fid):
                             if p in touched:
@@ -463,14 +463,14 @@ def evaluate_p2_cap(
                                 curr_touched_title_counts[(p, t)] = curr_touched_title_counts.get((p, t), 0) + 1
                             else:
                                 curr_untouched_title_counts[(p, t)] = curr_untouched_title_counts.get((p, t), 0) + 1
-                                if fid in matched_curr:
-                                    exact_reloc_dst_title_counts[(p, t)] = exact_reloc_dst_title_counts.get((p, t), 0) + 1
+                                if prev_fm and fid in prev_fm and (prev_fm[fid] != p or prev_tm.get(fid) != t):
+                                    known_arrival_dst_title_counts[(p, t)] = known_arrival_dst_title_counts.get((p, t), 0) + 1
                     avail_src_title_drops: dict[tuple[str, str], int] = {
                         key: max(0, cnt - curr_touched_title_counts.get(key, 0) - exact_reloc_src_title_counts.get(key, 0))
                         for key, cnt in prev_touched_title_counts.items()
                     }
                     avail_dst_title_gains: dict[tuple[str, str], int] = {
-                        key: max(0, cnt - prev_untouched_title_counts.get(key, 0) - exact_reloc_dst_title_counts.get(key, 0))
+                        key: max(0, cnt - prev_untouched_title_counts.get(key, 0) - known_arrival_dst_title_counts.get(key, 0))
                         for key, cnt in curr_untouched_title_counts.items()
                     }
                     untouched_by_title: dict[str, list[str]] = {}
