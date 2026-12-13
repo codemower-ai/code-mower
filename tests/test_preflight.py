@@ -1144,6 +1144,7 @@ class PreflightTests(unittest.TestCase):
                 runner=lambda _req: {"verdict": "blocked", "findings": [{"severity": "p1", "file": "unchanged.py", "line": 1, "title": "Bogus citation"}]},
             )
             self.assertEqual((rc_bad_cite, json.loads(out_bad_cite)["error_code"]), (2, "INVALID_RUNNER_OUTPUT"))
+            self.assertNotIn("unchanged.py", out_bad_cite)
             # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES (including Git C-escaped spaces) works natively.
             alt_base = _init_repo(Path(tmp) / "alt base", add_feature_commit=False)
             alt_clone = Path(tmp) / "alt-clone"

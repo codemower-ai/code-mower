@@ -1188,7 +1188,7 @@ def normalize_lane_result(
         try:
             antigravity_cli_audit_pr.validate_antigravity_diff_citations({"findings": citation_findings}, diff_text)
         except ValueError as exc:
-            raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} emitted invalid diff citations: {exc}") from exc
+            raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} emitted invalid diff citations") from exc
 
     sanitized, findings_total, findings_truncated = audit_publication.extract_sanitized_findings_with_metadata(
         {"verdict": raw_verdict.upper(), "findings": prepared}
