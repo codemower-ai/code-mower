@@ -497,6 +497,7 @@ def _validate_verdict(
     payload: Mapping[str, Any] | None,
     *,
     display_name: str = DEFAULT_GEMINI_DISPLAY_NAME,
+    preserve_file_whitespace: bool = False,
 ) -> dict[str, Any]:
     if not payload:
         return {
@@ -525,11 +526,12 @@ def _validate_verdict(
             line = int(finding.get("line") or 0)
         except (TypeError, ValueError):
             line = 0
+        raw_file = str(finding.get("file") or "")
         normalized_findings.append(
             {
                 "severity": severity,
                 "title": str(finding.get("title") or "").strip(),
-                "file": str(finding.get("file") or ""),
+                "file": raw_file if preserve_file_whitespace else raw_file.strip(),
                 "line": line,
                 "detail": str(finding.get("detail") or "").strip(),
             }
@@ -811,7 +813,11 @@ def run_gemini_cli_audit(
             diff_citation_validator(parsed_response, reviewed_diff)
         except ValueError:
             parsed_response = None
-    verdict = _validate_verdict(parsed_response, display_name=display_name)
+    verdict = _validate_verdict(
+        parsed_response,
+        display_name=display_name,
+        preserve_file_whitespace=diff_citation_validator is not None,
+    )
     if repo_path is None:
         head_after_meta = fetch_pull_request(repo, pr_number, token=github_token)
         head_after = str(head_after_meta.get("head", {}).get("sha") or "")

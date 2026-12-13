@@ -586,6 +586,13 @@ Usage of agy:
             diff_text=cut_diff, max_diff_bytes=hdr_limit,
         )
         self.assertEqual(hdr_only_res["verdict"]["verdict"], "unknown")
+        # Clipped leading deletion hunk (@@ -1 +0,0 @@) in a non-deleted file must NOT allow line 1 fallback.
+        lead_del_diff = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +0,0 @@\n-old\n@@ -20 +19 @@\n-x\n+y\n"
+        lead_del_res = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "app.py", "line": 1, "detail": "d"}]},
+            diff_text=lead_del_diff, max_diff_bytes=lead_del_diff.index("@@ -20"),
+        )
+        self.assertEqual(lead_del_res["verdict"]["verdict"], "unknown")
         # Exact Git paths with leading/trailing whitespace are preserved and accepted when in diff.
         ws_diff = "diff --git a/config.py  b/config.py \n--- a/config.py \t\n+++ b/config.py \t\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
         ws_res = _run_with(

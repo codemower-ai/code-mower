@@ -380,10 +380,7 @@ def _reviewed_diff_valid_lines(diff_text: str) -> dict[str, set[int]]:
                 new_line = parsed_new_line
                 new_remaining = parsed_new_rem
                 if parsed_new_rem == 0:
-                    if parsed_new_line == 0:
-                        current_unconditional_no_text = True
-                    else:
-                        current_complete_only_no_text = True
+                    current_complete_only_no_text = True
     _flush(truncated_eof=was_truncated)
     result: dict[str, set[int]] = {}
     for path in set(file_lines) | file_line1_eligible:
