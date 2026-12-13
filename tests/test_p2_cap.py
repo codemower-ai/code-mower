@@ -311,17 +311,24 @@ class P2CapEvaluatorTests(unittest.TestCase):
             self.assertEqual((ev_red.eligible, ev_red.counted_rounds, ev_red.resolved_progress_count), (True, 2, 1), msg=bad_title)
         self.assertEqual(p2_cap._normalized_title("Preserve redacted log entries"), "preserve redacted log entries")
 
-        # 2. codex:63b8c540eb6ed3446865: Strong corroboration prevents false withholding when destination already had same title,
-        # source file's title count did not drop, or findings are on different lanes.
+        # 2. codex:63b8c540eb6ed3446865 & codex:676023c7e1af4eb2e2b1: Strong corroboration withholds credit when an untouched destination's
+        # title count genuinely increases (even if a same-title ID already survived on that file), while preserving credit when the
+        # untouched destination merely re-hashed its existing ID (no count gain), the source title count did not drop, or findings are cross-lane.
         pub_a = decisions.stable_finding_id("codex", "Missing null check", "src/a.py")
         pub_b1 = decisions.stable_finding_id("codex", "Missing null check", "src/b.py")
         pub_b2 = _fid("codex", 88)
-        dest_preexisting = [
+        dest_count_increase = [
             p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 2, True, (pub_a, pub_b1), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"), (pub_b1, "src/b.py")), ("src/a.py",), (), ((pub_a, "Missing null check"), (pub_b1, "Missing null check"))),
             p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 2, True, (pub_b1, pub_b2), "2026-04-01T10:02:00Z", ((pub_b1, "src/b.py"), (pub_b2, "src/b.py")), ("src/a.py",), (), ((pub_b1, "Missing null check"), (pub_b2, "Missing null check"))),
         ]
-        ev_pre = p2_cap.evaluate_p2_cap(dest_preexisting, current_head_sha=h2, p2_round_limit=2)
-        self.assertEqual((ev_pre.eligible, ev_pre.counted_rounds, ev_pre.resolved_progress_count), (True, 2, 1))
+        ev_inc = p2_cap.evaluate_p2_cap(dest_count_increase, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_inc.eligible, ev_inc.counted_rounds, ev_inc.resolved_progress_count), (False, 1, 0))
+        dest_rehash_no_gain = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 2, True, (pub_a, pub_b1), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"), (pub_b1, "src/b.py")), ("src/a.py",), (), ((pub_a, "Missing null check"), (pub_b1, "Missing null check"))),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 1, True, (pub_b2,), "2026-04-01T10:02:00Z", ((pub_b2, "src/b.py"),), ("src/a.py",), (), ((pub_b2, "Missing null check"),)),
+        ]
+        ev_rehash = p2_cap.evaluate_p2_cap(dest_rehash_no_gain, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_rehash.eligible, ev_rehash.counted_rounds, ev_rehash.resolved_progress_count), (True, 2, 1))
         # Source title count unchanged (re-hashed ID on src/a.py) while another finding on src/a.py was genuinely fixed -> keeps credit.
         pub_a_rehash = _fid("codex", 89)
         src_title_unchanged = [

@@ -443,28 +443,41 @@ def evaluate_p2_cap(
                     elif fid not in curr_fm:
                         unmatched_touched.append((fid, old_p))
                 if unmatched_touched and prev_tm and curr_tm:
-                    prev_path_titles: set[tuple[str, str]] = {
-                        (p, t) for fid, p in (prev_fm or {}).items() if (t := prev_tm.get(fid))
-                    }
                     prev_touched_title_counts: dict[tuple[str, str], int] = {}
-                    exact_reloc_title_counts: dict[tuple[str, str], int] = {}
+                    prev_untouched_title_counts: dict[tuple[str, str], int] = {}
+                    exact_reloc_src_title_counts: dict[tuple[str, str], int] = {}
+                    exact_reloc_dst_title_counts: dict[tuple[str, str], int] = {}
                     for fid, p in (prev_fm or {}).items():
-                        if p in touched and (t := prev_tm.get(fid)):
-                            prev_touched_title_counts[(p, t)] = prev_touched_title_counts.get((p, t), 0) + 1
-                            if fid in matched_curr:
-                                exact_reloc_title_counts[(p, t)] = exact_reloc_title_counts.get((p, t), 0) + 1
+                        if t := prev_tm.get(fid):
+                            if p in touched:
+                                prev_touched_title_counts[(p, t)] = prev_touched_title_counts.get((p, t), 0) + 1
+                                if fid in matched_curr:
+                                    exact_reloc_src_title_counts[(p, t)] = exact_reloc_src_title_counts.get((p, t), 0) + 1
+                            else:
+                                prev_untouched_title_counts[(p, t)] = prev_untouched_title_counts.get((p, t), 0) + 1
                     curr_touched_title_counts: dict[tuple[str, str], int] = {}
+                    curr_untouched_title_counts: dict[tuple[str, str], int] = {}
                     for fid, p in curr_fm.items():
-                        if p in touched and (t := curr_tm.get(fid)):
-                            curr_touched_title_counts[(p, t)] = curr_touched_title_counts.get((p, t), 0) + 1
+                        if t := curr_tm.get(fid):
+                            if p in touched:
+                                curr_touched_title_counts[(p, t)] = curr_touched_title_counts.get((p, t), 0) + 1
+                            else:
+                                curr_untouched_title_counts[(p, t)] = curr_untouched_title_counts.get((p, t), 0) + 1
+                                if fid in matched_curr:
+                                    exact_reloc_dst_title_counts[(p, t)] = exact_reloc_dst_title_counts.get((p, t), 0) + 1
                     avail_src_title_drops: dict[tuple[str, str], int] = {
-                        key: max(0, cnt - curr_touched_title_counts.get(key, 0) - exact_reloc_title_counts.get(key, 0))
+                        key: max(0, cnt - curr_touched_title_counts.get(key, 0) - exact_reloc_src_title_counts.get(key, 0))
                         for key, cnt in prev_touched_title_counts.items()
+                    }
+                    avail_dst_title_gains: dict[tuple[str, str], int] = {
+                        key: max(0, cnt - prev_untouched_title_counts.get(key, 0) - exact_reloc_dst_title_counts.get(key, 0))
+                        for key, cnt in curr_untouched_title_counts.items()
                     }
                     untouched_by_title: dict[str, list[str]] = {}
                     for cfid in sorted(untouched_curr - matched_curr - set(prev_fm or ())):
                         dst_p = curr_fm[cfid]
-                        if (ctitle := curr_tm.get(cfid)) and (dst_p, ctitle) not in prev_path_titles:
+                        if (ctitle := curr_tm.get(cfid)) and avail_dst_title_gains.get((dst_p, ctitle), 0) > 0:
+                            avail_dst_title_gains[(dst_p, ctitle)] -= 1
                             untouched_by_title.setdefault(ctitle, []).append(cfid)
                     for pfid, old_p in unmatched_touched:
                         if (
