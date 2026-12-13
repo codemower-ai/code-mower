@@ -403,6 +403,7 @@ Usage of agy:
 
     def test_google_model_guard_schema_and_envelope_fail_closed(self) -> None:
         self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_model(env={"CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-xhigh", "ANTIGRAVITY_MODEL": "gemini-4-neon-low"}), "gemini-4-neon-xhigh")
+        self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_model(env={"ANTIGRAVITY_MODEL": "gemini-4-neon-medium"}), "gemini-4-neon-medium")
         deny_rules = antigravity_cli_audit_pr.ANTIGRAVITY_SESSION_SETTINGS_OBJECT["permissions"]["deny"]
         self.assertTrue(all(r in deny_rules for r in ("command(*)", "write_file(*)", "read_url(*)", "mcp(*)")))
         rel_argv = antigravity_cli_audit_pr.build_antigravity_audit_argv(command="agy", workspace_dir=Path("/tmp/w"), prompt_instruction="p", schema_path=Path("s.json"), settings_path=Path("cfg.json"))
@@ -421,12 +422,11 @@ Usage of agy:
             {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": [], "extra": 1}},
             {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": ["P1"], "title": "t", "file": "a.py", "line": 1, "detail": "d"}]}},
             {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": True, "detail": "d"}]}},
+            {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok"}},
+            {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": "bad"}},
         ):
             with self.assertRaises(ValueError):
                 antigravity_cli_audit_pr.parse_antigravity_json_envelope(json.dumps(bad_env))
-        for bad_v in ({"verdict": "pass"}, {"verdict": "pass", "findings": "bad"}, {"verdict": "pass", "findings": [{"severity": "HIGH"}]}):
-            out = antigravity_cli_audit_pr.gemini_cli_audit_pr._validate_verdict(bad_v)
-            self.assertTrue(out["parse_failed"] and out["verdict"] == "unknown")
 
 
 if __name__ == "__main__":

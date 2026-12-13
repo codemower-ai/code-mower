@@ -525,10 +525,20 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
         doctrine = ""
     cutoff = fail_on.strip().upper()
     policy_line = f"Verdict policy: any {'/'.join(s for s in ('P0', 'P1', 'P2') if FAIL_ON_RANKS[s] <= FAIL_ON_RANKS[cutoff])} -> blocked (overrides any default severity-blocking rules in the review doctrine); still retain advisory findings below {cutoff} ({'/'.join(s for s in ('P0', 'P1', 'P2', 'P3') if FAIL_ON_RANKS.get(s, 3) > FAIL_ON_RANKS[cutoff])}) in findings[].\n" if cutoff in FAIL_ON_RANKS else ""
+    insufficient_sev = cutoff if cutoff in FAIL_ON_RANKS else "P2"
+    scope_line = (
+        "Review the supplied git diff thoroughly in this isolated diff-only workspace "
+        "(unchanged repo files are not mounted to prevent PR-controlled instruction/rule loading); "
+        "do not edit files or run mutating commands. If unmounted surrounding code is required to "
+        f"verify correctness or safety, return verdict='blocked' with a {insufficient_sev} finding "
+        "noting insufficient diff-only context rather than guessing or returning pass.\n"
+        if lane == "antigravity"
+        else "You may inspect repository files read-only for surrounding context; do not edit files or run mutating commands.\n"
+    )
     header = (
         f"You are running a local {lane} pre-flight adversarial audit ({PREFLIGHT_BANNER}).\n"
         f"Review git diff {diff.base_ref} ({diff.base_sha[:12]}...{diff.head_sha[:12]}). "
-        "You may inspect repository files read-only for surrounding context; do not edit files or run mutating commands.\n"
+        f"{scope_line}"
         "Inspect the entire diff thoroughly and report ALL distinct blocking and actionable findings in a single pass "
         f"(ranked by severity P0 -> P1 -> P2 -> P3, up to {audit_publication.MAX_FINDINGS} findings) — "
         "do not stop after reporting the first issue or omit additional concrete bugs across other files or hunks.\n"
@@ -613,9 +623,31 @@ def run_antigravity_lane_subprocess(
     )
     _wire_scratch_tmpdir(env, tmp_path)
     try:
-        antigravity_cli_audit_pr.verify_antigravity_cli_contract(cli, cwd=cwd, env=env)
-    except (antigravity_cli_audit_pr.AntigravityCliUnsupportedError, OSError, subprocess.SubprocessError) as exc:
-        raise PreflightError("RUNNER_UNAVAILABLE", str(exc)) from exc
+        probe = _run_bounded_subprocess(
+            [cli, "--help"],
+            cwd=cwd,
+            timeout=min(10, request.timeout_seconds),
+            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+            max_stderr_bytes=MAX_RUNNER_OUTPUT_BYTES,
+            env=env,
+            stdin_bytes=None,
+        )
+    except OSError as exc:
+        raise PreflightError("RUNNER_UNAVAILABLE", f"antigravity {context_label} CLI probe failed") from exc
+    help_text = (
+        probe.stdout.decode("utf-8", errors="replace")
+        + "\n"
+        + probe.stderr.decode("utf-8", errors="replace")
+    )
+    missing = [
+        s for s in antigravity_cli_audit_pr.ANTIGRAVITY_HELP_SENTINELS
+        if re.search(rf"(?<!\S){re.escape(s)}(?![A-Za-z0-9_-])", help_text) is None
+    ]
+    if probe.timed_out or probe.stdout_exceeded or probe.stderr_exceeded or probe.returncode != 0 or missing:
+        raise PreflightError(
+            "RUNNER_UNAVAILABLE",
+            f"antigravity CLI failed capability probe; missing flags: {missing!r}",
+        )
     prompt_dir = cwd if prompt_in_cwd else (tmp_path / "prompt")
     if not prompt_in_cwd:
         prompt_dir.mkdir(mode=0o700, exist_ok=True)
@@ -667,7 +699,10 @@ def run_antigravity_lane_subprocess(
     except antigravity_cli_audit_pr.AntigravityCliEnvelopeError as exc:
         raise PreflightError("RUNNER_FAILED", f"antigravity {context_label} lane reported an error envelope") from exc
     except ValueError as exc:
-        raise PreflightError("INVALID_RUNNER_OUTPUT", f"{context_label} lane antigravity returned invalid JSON") from exc
+        raise PreflightError(
+            "INVALID_RUNNER_OUTPUT",
+            f"{context_label} lane antigravity returned invalid JSON or schema-noncompliant verdict",
+        ) from exc
 
 
 def _exec_lane_subprocess(

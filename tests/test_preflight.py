@@ -880,7 +880,7 @@ class PreflightTests(unittest.TestCase):
 
             def _mock_agy(body: dict[str, object]):
                 def _side_effect(cmd, **kwargs):
-                    if cmd and cmd[0] == "git":
+                    if cmd and (cmd[0] == "git" or "--help" in cmd):
                         return real_bounded(cmd, **kwargs)
                     captured.update(cmd=list(cmd), cwd=kwargs["cwd"], env=dict(kwargs.get("env") or {}), stdin_bytes=kwargs.get("stdin_bytes"))
                     return preflight._BoundedSubprocessResult(0, json.dumps(body).encode("utf-8"), b"", False, False, False)

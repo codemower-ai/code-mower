@@ -327,7 +327,7 @@ class ReplayTests(unittest.TestCase):
             real_bounded = preflight._run_bounded_subprocess
 
             def fake_bounded(cmd, **kwargs):
-                if cmd and cmd[0] == "git":
+                if cmd and (cmd[0] == "git" or "--help" in cmd):
                     return real_bounded(cmd, **kwargs)
                 captured.update(cmd=list(cmd), cwd=kwargs["cwd"])
                 payload = {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "Found issue.", "findings": [{"severity": "P1", "title": "Replay finding", "file": "util.py", "line": 2, "detail": "bug"}]}}

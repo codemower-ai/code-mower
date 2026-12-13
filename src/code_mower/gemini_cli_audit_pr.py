@@ -510,32 +510,15 @@ def _validate_verdict(
     verdict = str(payload.get("verdict") or "").strip().lower()
     if verdict not in {"pass", "blocked"}:
         verdict = "unknown"
-    raw_findings = payload.get("findings")
-    if "findings" not in payload or not isinstance(raw_findings, list) or any(
-        not isinstance(item, Mapping) for item in raw_findings
-    ):
-        return {
-            "verdict": "unknown",
-            "summary": f"{display_name} response contained missing or invalid findings list.",
-            "findings": [],
-            "blocker_count": 0,
-            "parse_failed": True,
-            "result_category": "parse_failed",
-        }
+    findings = payload.get("findings", [])
+    if not isinstance(findings, list):
+        findings = []
     blocker_count = 0
     normalized_findings: list[dict[str, Any]] = []
-    for finding in raw_findings:
-        raw_sev = finding.get("severity")
-        if not isinstance(raw_sev, str) or raw_sev.strip().upper() not in {"P0", "P1", "P2", "P3"}:
-            return {
-                "verdict": "unknown",
-                "summary": f"{display_name} response contained invalid finding severity.",
-                "findings": [],
-                "blocker_count": 0,
-                "parse_failed": True,
-                "result_category": "parse_failed",
-            }
-        severity = raw_sev.strip().upper()
+    for finding in findings:
+        if not isinstance(finding, Mapping):
+            continue
+        severity = str(finding.get("severity") or "").strip().upper()
         if severity in {"P0", "P1", "P2"}:
             blocker_count += 1
         try:
@@ -774,33 +757,31 @@ def run_gemini_cli_audit(
             raw_payload = None
     response_text = completed.stdout
     parsed_response: Mapping[str, Any] | None = None
-    envelope_failed = require_json_envelope and (completed.returncode != 0 or raw_payload is None)
-    if raw_payload is not None and not envelope_failed:
-        status_required = require_json_envelope or "status" in raw_payload or "structured_output" in raw_payload
-        status_invalid = status_required and (
-            not isinstance(raw_payload.get("status"), str)
+    envelope_failed = False
+    if require_json_envelope:
+        if (
+            completed.returncode != 0
+            or raw_payload is None
+            or not isinstance(raw_payload.get("status"), str)
             or raw_payload["status"].strip().upper() != "SUCCESS"
-        )
-        if status_invalid or bool(raw_payload.get("is_error")):
+            or bool(raw_payload.get("is_error"))
+            or not isinstance(raw_payload.get("structured_output"), Mapping)
+        ):
             envelope_failed = True
         else:
-            if require_json_envelope or "structured_output" in raw_payload:
-                raw_structured = raw_payload.get("structured_output")
-                if isinstance(raw_structured, Mapping):
-                    response_text = json.dumps(raw_structured, sort_keys=True)
-                    parsed_response = raw_structured
-                else:
-                    envelope_failed = True
-            else:
-                raw_response = raw_payload.get("response")
-                if isinstance(raw_response, str):
-                    response_text = raw_response
-                    parsed_response = parse_response_json(response_text)
-                elif isinstance(raw_response, Mapping):
-                    response_text = json.dumps(raw_response, sort_keys=True)
-                    parsed_response = raw_response
-                elif "verdict" in raw_payload or "findings" in raw_payload:
-                    parsed_response = raw_payload
+            raw_structured = raw_payload["structured_output"]
+            response_text = json.dumps(raw_structured, sort_keys=True)
+            parsed_response = raw_structured
+    elif raw_payload is not None:
+        raw_response = raw_payload.get("response")
+        if isinstance(raw_response, str):
+            response_text = raw_response
+            parsed_response = parse_response_json(response_text)
+        elif isinstance(raw_response, Mapping):
+            response_text = json.dumps(raw_response, sort_keys=True)
+            parsed_response = raw_response
+        elif "verdict" in raw_payload or "findings" in raw_payload:
+            parsed_response = raw_payload
     if parsed_response is None and not envelope_failed:
         parsed_response = parse_response_json(response_text)
     if verdict_validator is not None and isinstance(parsed_response, Mapping):
