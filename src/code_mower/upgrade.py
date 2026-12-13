@@ -4272,15 +4272,22 @@ def _match_prior_workflow_baseline(
                         prior_version,
                     ))
     elif entry.get("source") == "code-mower-gate-workflow-template" and entry.get("p2_cap_enabled") is False:
+        allow_inferred_limit = bool(entry.get("p2_round_limit_explicit_null"))
         if isinstance(entry.get("current_enabled_p2_cap_json"), str):
-            for p2_json in _enabled_p2_cap_json_variants(existing, entry["current_enabled_p2_cap_json"]):
+            cur_en_variants = (
+                _enabled_p2_cap_json_variants(existing, entry["current_enabled_p2_cap_json"])
+                if allow_inferred_limit
+                else (entry["current_enabled_p2_cap_json"],)
+            )
+            for p2_json in cur_en_variants:
                 candidates.append(("current-p2-enabled", current_raw_text, {**entry, "p2_cap_enabled": True, "p2_cap_json": p2_json, "workflow_run_workflows_yaml": str(entry.get("current_enabled_workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"')}, None))
         for prior_version, prior_raw in priors:
             candidates.append((prior_version, prior_raw, entry, prior_version))
             if prior_version == "v1.11.0" and isinstance(entry.get("v1110_p2_cap_json"), str):
-                for p2_json in _enabled_p2_cap_json_variants(existing, entry["v1110_p2_cap_json"]):
-                    if p2_json != entry["v1110_p2_cap_json"]:
-                        candidates.append(("v1.11.0-p2-enabled-limit", prior_raw, {**entry, "p2_cap_enabled": True, "v1110_p2_cap_json": p2_json}, prior_version))
+                if allow_inferred_limit:
+                    for p2_json in _enabled_p2_cap_json_variants(existing, entry["v1110_p2_cap_json"]):
+                        if p2_json != entry["v1110_p2_cap_json"]:
+                            candidates.append(("v1.11.0-p2-enabled-limit", prior_raw, {**entry, "p2_cap_enabled": True, "v1110_p2_cap_json": p2_json}, prior_version))
                 candidates.append(("v1.11.0-p2-disabled", prior_raw, {k: v for k, v in entry.items() if k not in {"v1110_p2_cap_json", "v1110_workflow_run_workflows_yaml"}}, prior_version))
     else:
         candidates = [(prior_version, prior_raw, entry, prior_version) for prior_version, prior_raw in priors]

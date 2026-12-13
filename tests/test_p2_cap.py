@@ -259,6 +259,16 @@ class P2CapEvaluatorTests(unittest.TestCase):
             p2_cap.evaluate_p2_cap(reloc_then_fix_occupied, current_head_sha=h3, p2_round_limit=2).counted_rounds,
             p2_cap.evaluate_p2_cap(reloc_plus_new_no_inflate, current_head_sha=h3, p2_round_limit=2).counted_rounds,
         ), (1, 2, 2, 3, 2, 1))
+        # Order-independent withheld pool: 2 findings relocate to a_dest.py and z_dest.py with withheld=1 -> fixing z_dest.py earns 1 progress, and fixing a_dest.py afterward cannot exceed the shared withheld=1 budget.
+        c4, c5, c6 = _fid("codex", 4), _fid("codex", 5), _fid("codex", 6)
+        pool_recs = [
+            _rec(h1, "codex", 0, 0, 5, True, (c1, c2, c3, c4, c5), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c2, "src/a.py"), (c3, "src/a_dest.py"), (c4, "src/z_dest.py"), (c5, "src/c.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 6, True, (c6, c1, c2, c3, c4, c5), "2026-04-01T10:02:00Z", files=((c6, "src/a.py"), (c1, "src/a_dest.py"), (c2, "src/z_dest.py"), (c3, "src/a_dest.py"), (c4, "src/z_dest.py"), (c5, "src/c.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 5, True, (c6, c1, c3, c4, c5), "2026-04-01T10:03:00Z", files=((c6, "src/a.py"), (c1, "src/a_dest.py"), (c3, "src/a_dest.py"), (c4, "src/z_dest.py"), (c5, "src/c.py")), changed=("src/z_dest.py",)),
+            _rec(h4, "codex", 0, 0, 4, True, (c6, c3, c4, c5), "2026-04-01T10:04:00Z", files=((c6, "src/a.py"), (c3, "src/a_dest.py"), (c4, "src/z_dest.py"), (c5, "src/c.py")), changed=("src/a_dest.py",)),
+        ]
+        ev_pool_z, ev_pool_both = p2_cap.evaluate_p2_cap(pool_recs[:3], current_head_sha=h3, p2_round_limit=2), p2_cap.evaluate_p2_cap(pool_recs, current_head_sha=h4, p2_round_limit=3)
+        self.assertEqual((ev_pool_z.counted_rounds, ev_pool_z.resolved_progress_count, ev_pool_both.counted_rounds, ev_pool_both.resolved_progress_count), (2, 1, 2, 1))
 
         # 4. Lane ID regex aligned with config.SAFE_IDENTIFIER_RE: accepts >64-char IDs, rejects whitespace/control/markdown chars without echoing.
         long_lane = "lane_" + "a" * 70

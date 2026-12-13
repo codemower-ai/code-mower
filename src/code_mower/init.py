@@ -1822,9 +1822,11 @@ def _gate_workflow_entry(
         "author_exclusion_json": author_exclusion_json,
     }
     raw_audit = dict(config.get("audit") or {})
+    explicit_null_p2_limit = "p2_round_limit" in raw_audit and raw_audit["p2_round_limit"] is None
     raw_audit.pop("blocker_severities", None)
-    if raw_audit.get("p2_round_limit") is None:
+    if explicit_null_p2_limit:
         raw_audit.pop("p2_round_limit", None)
+        entry["p2_round_limit_explicit_null"] = True
     unfiltered_cfg = {**config, "audit": raw_audit}
     if not p2_enabled and current_enabled_workflow_run_workflows is not None:
         cur_pr_ci = tuple(dict.fromkeys(w for w in current_enabled_workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))

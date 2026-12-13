@@ -225,11 +225,13 @@ def _apply_renames(
     prev_fc: dict[str, int] | None, history_states: dict[str, list[dict[str, int]]],
     lane: str, rename_batches: Sequence[Sequence[tuple[str, str]]],
     prev_fmap: dict[str, str] | None = None,
+    lane_pools: Sequence[tuple[int, dict[str, int], int]] = (),
 ) -> None:
     if not rename_batches:
         return
     targets = [prev_fc] if prev_fc is not None else []
     targets.extend(history_states.get(lane, ()))
+    targets.extend(dst_counts for _, dst_counts, _ in lane_pools)
     for batch in rename_batches:
         if not batch:
             continue
@@ -254,9 +256,22 @@ def _apply_renames(
                 counts[new_p] = counts.get(new_p, 0) + snapshot[old_p]
 
 
-def _min_hist_sum(hist: Sequence[dict[str, int]], touched: frozenset[str]) -> int:
+def _min_hist_sum(
+    hist: Sequence[dict[str, int]],
+    touched: frozenset[str],
+    pools: Sequence[tuple[int, dict[str, int], int]] = (),
+) -> int:
     first = {p: (i, hist[i][p]) for p in touched if (i := next((j for j, st in enumerate(hist) if st.get(p, 0) > 0), None)) is not None}
-    return min(sum(st.get(p, 0) if idx >= fi else fv for p, (fi, fv) in first.items()) for idx, st in enumerate(hist))
+
+    def _state_sum(idx: int, st: dict[str, int]) -> int:
+        total = sum(st.get(p, 0) if idx >= fi else fv for p, (fi, fv) in first.items())
+        for before_idx, dst_counts, budget in pools:
+            if idx < before_idx and budget > 0:
+                avail = sum(dst_counts.get(p, 0) for p in touched if p in first and idx >= first[p][0])
+                total += min(budget, avail)
+        return total
+
+    return min(_state_sum(idx, st) for idx, st in enumerate(hist))
 
 
 def evaluate_p2_cap(
@@ -293,6 +308,7 @@ def evaluate_p2_cap(
     prev_fmaps: dict[str, dict[str, str]] = {}
     prev_tmaps: dict[str, dict[str, str]] = {}
     history_states: dict[str, list[dict[str, int]]] = {}
+    reloc_pools: dict[str, list[tuple[int, dict[str, int], int]]] = {}
     pending_renames: list[tuple[tuple[str, str], ...]] = []
     pending_changed: set[str] = set()
     for summary in considered:
@@ -329,13 +345,14 @@ def evaluate_p2_cap(
         pending_renames.clear()
         pending_changed.clear()
         for lane in set(prev_counts) - set(curr_by_lane):
-            _apply_renames(prev_counts[lane], history_states, lane, effective_renames, prev_fmaps.get(lane))
+            _apply_renames(prev_counts[lane], history_states, lane, effective_renames, prev_fmaps.get(lane), reloc_pools.get(lane, ()))
         round_reduction = 0
         for lane, curr_fc in curr_by_lane.items():
             prev_fc = dict(prev_counts[lane]) if lane in prev_counts else None
             prev_fm = dict(prev_fmaps[lane]) if lane in prev_fmaps else None
             prev_tm = dict(prev_tmaps[lane]) if lane in prev_tmaps else {}
-            _apply_renames(prev_fc, history_states, lane, effective_renames, prev_fm)
+            pools = reloc_pools.setdefault(lane, [])
+            _apply_renames(prev_fc, history_states, lane, effective_renames, prev_fm, pools)
             curr_fm, curr_tm = curr_fmaps.get(lane, {}), curr_tmaps.get(lane, {})
             hist = history_states.setdefault(lane, [])
             if prev_fc is not None and touched and hist:
@@ -364,15 +381,41 @@ def evaluate_p2_cap(
                             matched_curr.add(cfid)
                             relocated_dsts.append(curr_fm[cfid])
                 eff_curr_sum = curr_sum + len(relocated_dsts)
-                min_hist = _min_hist_sum(hist, touched)
+                min_hist = _min_hist_sum(hist, touched, pools)
                 ceiling = min(prev_sum, min_hist)
-                if eff_curr_sum < ceiling:
-                    round_reduction += ceiling - eff_curr_sum
-                withheld = max(0, ceiling - curr_sum) - max(0, ceiling - eff_curr_sum)
+                raw_reduction = max(0, ceiling - curr_sum)
+                net_reduction = max(0, ceiling - eff_curr_sum)
+                round_reduction += net_reduction
+                if raw_reduction > 0 and pools:
+                    rem_raw = raw_reduction
+                    path_drops = {p: max(0, prev_fc.get(p, 0) - curr_fc.get(p, 0)) for p in touched}
+                    updated_pools: list[tuple[int, dict[str, int], int]] = []
+                    for before_idx, dst_counts, budget in pools:
+                        if rem_raw > 0 and budget > 0:
+                            avail = min(budget, sum(dst_counts.get(p, 0) for p in touched))
+                            drop_on_pool = sum(min(dst_counts[p], path_drops.get(p, 0)) for p in touched if p in dst_counts)
+                            take = min(avail, rem_raw, drop_on_pool)
+                            if take > 0:
+                                rem_raw -= take
+                                budget -= take
+                                rem_take = take
+                                for p in sorted(p for p in touched if p in dst_counts):
+                                    d = min(rem_take, dst_counts[p], path_drops.get(p, 0))
+                                    if d > 0:
+                                        dst_counts[p] -= d
+                                        path_drops[p] -= d
+                                        rem_take -= d
+                                        if dst_counts[p] == 0:
+                                            del dst_counts[p]
+                        if budget > 0 and dst_counts:
+                            updated_pools.append((before_idx, dst_counts, budget))
+                    pools[:] = updated_pools
+                withheld = raw_reduction - net_reduction
                 if withheld > 0:
-                    for dst in sorted(relocated_dsts)[:withheld]:
-                        for st in hist:
-                            st[dst] = st.get(dst, 0) + 1
+                    dst_counts_new: dict[str, int] = {}
+                    for dst in relocated_dsts:
+                        dst_counts_new[dst] = dst_counts_new.get(dst, 0) + 1
+                    pools.append((len(hist), dst_counts_new, withheld))
             hist.append(dict(curr_fc))
             prev_counts[lane] = dict(curr_fc)
             prev_fmaps[lane] = dict(curr_fm)

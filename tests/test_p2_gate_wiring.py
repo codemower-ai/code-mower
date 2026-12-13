@@ -373,6 +373,12 @@ class P2GateWiringTests(unittest.TestCase):
                 with self.assertRaises(upgrade.UpgradeError) as req_ctx:
                     upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
                 self.assertTrue("CODE_MOWER_P2_CAP_JSON" in str(req_ctx.exception) and '\\"p2_limit_require_owner\\":true' in (td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"), msg=f"custom p2_limit_require_owner was silently overwritten: {req_ctx.exception}")
+            # When disabling P2 via blocker_severities while audit.p2_round_limit remains numeric (6), a hand-edited workflow limit (9) MUST be rejected rather than silently overwritten.
+            (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8").replace('  # blocker_severities: ["P0", "P1", "P2"]', '  blocker_severities: ["P0", "P1"]'), encoding="utf-8")
+            (td / ".github/workflows/code-mower-gate.yml").write_text(sh_gate.replace('\\"p2_round_limit\\":6', '\\"p2_round_limit\\":9'), encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError) as lim_ctx:
+                upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+            self.assertTrue("CODE_MOWER_P2_CAP_JSON" in str(lim_ctx.exception) and '\\"p2_round_limit\\":9' in (td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
             # Converting an unmodified v1.11.0 standalone gate (that included private-standalone-shadow.yml) to a thin reusable caller succeeds and drops Private Shadow, while genuinely custom CODE_MOWER_P2_CAP_JSON is still rejected.
             (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
             (td / ".github/workflows/code-mower-gate.yml").write_text(v1110_shadow_gate, encoding="utf-8")
