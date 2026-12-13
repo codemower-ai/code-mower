@@ -1558,9 +1558,9 @@ def run_codex_review(
             code_mower_policy_profiles.coerce_optional_policy_profile(config.policy_profile),
         )
         has_context = bool(trusted_context.strip() or config.private_evidence or delta_context_text.strip())
-        if delta_prompt_section.strip():
-            command = _codex_exec_command(config, "-c", "project_doc_max_bytes=0", "--sandbox", "read-only", "--output-last-message", str(review_path), "-")
-            cwd, env = worktree_path, _build_subprocess_env(None, temp_dir=scratch_tmp)
+        if delta_prompt_section.strip() and not config.private_evidence:
+            command = _codex_exec_command(config, "-c", "project_doc_max_bytes=0", "--sandbox", "read-only", "--output-last-message", str(review_path), "-", skip_git_repo_check=True)
+            cwd, env = tmp_dir, _build_subprocess_env(None, temp_dir=scratch_tmp)
             prompt = _codex_delta_review_prompt(base_ref=config.base_ref, worktree_path=worktree_path, trusted_context=trusted_context, delta_prompt_section=delta_prompt_section, blocker_severities=effective_blockers)
         elif has_context:
             wrapper_context = _build_codex_wrapper_review_context(
@@ -2574,9 +2574,10 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             prompt_inputs=(trusted_audit_context,),
             audit_config={"schema": CODEX_AUDIT_SCHEMA_ID, "merge_authority": config.merge_authority, "ignore_user_config": config.ignore_user_config},
         )
+        private_evidence_active = private_context is not None or bool(config.private_evidence)
         delta_plan = (
-            code_mower_delta_prompt.full_fallback_plan(reason_code="CONTEXT_REVIEW_ACTIVE", reason="attached context review active; running full audit", lane="codex", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
-            if private_context is not None else
+            code_mower_delta_prompt.full_fallback_plan(reason_code="CONTEXT_REVIEW_ACTIVE", reason="attached context or private evidence active; running full audit", lane="codex", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
+            if private_evidence_active else
             code_mower_delta_prompt.full_fallback_plan(reason_code="DELTA_DISABLED", reason="delta review disabled via include_delta_context=False; running full audit", lane="codex", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
             if not config.include_delta_context else
             code_mower_delta_prompt.resolve_live_delta_plan(
@@ -2776,7 +2777,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         result_verdict = "UNKNOWN"
         trailer = STALE_TRAILER
     else:
-        envelope_marker = "" if (private_context is not None or bool(context_notice)) else code_mower_delta_prompt.build_fresh_envelope_marker(
+        envelope_marker = "" if (private_evidence_active or bool(context_notice)) else code_mower_delta_prompt.build_fresh_envelope_marker(
             base_sha=config.base_ref, head_sha=head_sha_start, policy_digest=current_policy_digest, lane="codex",
             blocker_severities=effective_blockers,
             findings=tuple(_normalize_structured_finding(item, lane="codex", roots=worktree_roots) for item in parsed.structured_findings if isinstance(item, dict)),
