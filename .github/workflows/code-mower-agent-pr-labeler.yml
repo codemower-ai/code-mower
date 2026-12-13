@@ -119,6 +119,7 @@ jobs:
                   raise SystemExit(0)
               print("matched=true", file=out)
               print(f"builder_lane={match['builder_lane']}", file=out)
+              print(f"matched_by_label={'true' if matched_by_label else 'false'}", file=out)
 
           exclude_author = (
               os.environ.get("CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR", "true").strip().lower() == "true"
@@ -190,6 +191,7 @@ jobs:
         if: steps.plan.outputs.matched == 'true' && steps.plan.outputs.has_adds == 'true'
         env:
           MATCHED_BUILDER_LANE: ${{ steps.plan.outputs.builder_lane }}
+          MATCHED_BY_LABEL: ${{ steps.plan.outputs.matched_by_label }}
         shell: bash
         run: |
           set -euo pipefail
@@ -270,6 +272,7 @@ jobs:
           matched = str(os.environ.get("MATCHED_BUILDER_LANE") or "").strip().lower().replace("_", "-")
           if not matched:
               raise SystemExit(0)
+          matched_by_label = str(os.environ.get("MATCHED_BY_LABEL") or "").strip().lower() == "true"
           live = {
               ln.strip().lower()
               for ln in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
@@ -277,16 +280,19 @@ jobs:
           }
           rules = json.loads(os.environ.get("CODE_MOWER_AGENT_PR_RULES_JSON") or "[]")
           conflicts = set()
+          matched_labels = set()
           for rule in rules:
               lane = str(rule.get("builder_lane") or "").strip().lower().replace("_", "-")
-              if not lane or lane == matched:
+              if not lane:
                   continue
               lbls = {
                   str(x).strip().lower()
                   for x in (rule.get("builder_label", ""), *(rule.get("builder_labels") or []))
                   if str(x).strip()
               }
-              if lbls.intersection(live):
+              if lane == matched:
+                  matched_labels.update(lbls)
+              elif lbls.intersection(live):
                   conflicts.add(lane)
           if conflicts:
               print(
@@ -294,12 +300,18 @@ jobs:
                   f"({', '.join(sorted(conflicts))}); skipping automated label edits."
               )
               raise SystemExit(1)
+          if matched_by_label and not (matched_labels or {f"builder:{matched}"}).intersection(live):
+              print(
+                  f"::notice::Live PR no longer carries a builder label for {matched}; "
+                  "skipping automated label edits."
+              )
+              raise SystemExit(1)
           PY
           }
 
           code_mower_can_retry_remove() {
             local target_label="$1"
-            local live_head="" short_sha="" comments_file=""
+            local live_head="" comments_file="" reviews_file=""
             if [[ ! "${PR_HEAD_SHA:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
               echo "::notice::PR head SHA unavailable; skipping retry removal of ${target_label}."
               return 1
@@ -309,21 +321,91 @@ jobs:
               echo "::notice::PR #${PR_NUMBER} head changed (${live_head:-unknown} != ${PR_HEAD_SHA}); skipping retry removal of ${target_label}."
               return 1
             fi
-            short_sha="${PR_HEAD_SHA:0:8}"
             comments_file="$(mktemp)"
-            if ! gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" --jq '.[].body' >"${comments_file}" 2>/dev/null \
-               || ! gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews?per_page=100" --jq '.[].body' >>"${comments_file}" 2>/dev/null; then
-              rm -f "${comments_file}"
-              echo "::notice::Unable to verify PR comments/reviews for ${short_sha}; skipping retry removal of ${target_label}."
+            reviews_file="$(mktemp)"
+            if ! gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" >"${comments_file}" 2>/dev/null \
+               || ! gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews?per_page=100" >"${reviews_file}" 2>/dev/null; then
+              rm -f "${comments_file}" "${reviews_file}"
+              echo "::notice::Unable to verify PR comments/reviews for ${PR_HEAD_SHA:0:8}; skipping retry removal of ${target_label}."
               return 1
             fi
-            if grep -Fiq -e "${PR_HEAD_SHA}" -e "${short_sha}" "${comments_file}"; then
-              rm -f "${comments_file}"
-              echo "::notice::Found PR comment/review referencing ${short_sha}; keeping ${target_label}."
-              return 1
+            if python3 - "${target_label}" "${comments_file}" "${reviews_file}" <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          target = sys.argv[1].strip().lower()
+          head_sha = os.environ["PR_HEAD_SHA"].strip().lower()
+          short_sha = head_sha[:8]
+          lanes = json.loads(os.environ.get("CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON") or "[]")
+
+          def norm(v):
+              return str(v or "").strip().lower().replace("_", "-")
+
+          lane_labels = {target}
+          lane_tokens = set()
+          for lane in lanes:
+              done = str(lane.get("done") or "").strip().lower()
+              blocked = str(lane.get("blocked") or "").strip().lower()
+              if target in {done, blocked}:
+                  lane_labels.update(x for x in (done, blocked) if x)
+                  for key in (lane.get("id"), lane.get("author_lane")):
+                      tok = norm(key)
+                      if tok:
+                          lane_tokens.add(tok)
+                          if tok.endswith("-audit"):
+                              lane_tokens.add(tok[:-6])
+          pub_re = re.compile(r"<!--\s*CODE_MOWER_AUDIT_PUBLICATION:\s*(\{.*?\})\s*-->", re.DOTALL)
+          sha_re = re.compile(rf"(?<![0-9a-f])(?:{re.escape(head_sha)}|{re.escape(short_sha)})(?![0-9a-f])")
+
+          def iter_bodies(path):
+              raw = json.loads(Path(path).read_text(encoding="utf-8") or "[]")
+              if isinstance(raw, list):
+                  for page in raw:
+                      if isinstance(page, list):
+                          for item in page:
+                              if isinstance(item, dict) and isinstance(item.get("body"), str):
+                                  yield item["body"]
+                      elif isinstance(page, dict) and isinstance(page.get("body"), str):
+                          yield page["body"]
+
+          def matches_lane(body_low):
+              if any(lbl in body_low for lbl in lane_labels):
+                  return True
+              for tok in lane_tokens:
+                  tok_under = tok.replace("-", "_")
+                  tok_space = tok.replace("-", " ")
+                  if f"<!-- {tok_under}_audit_state:" in body_low or f"<!-- {tok}_audit_state:" in body_low:
+                      return True
+                  if re.search(rf"(?m)^#+\s*(?:{re.escape(tok)}|{re.escape(tok_space)})\b.*\baudit\b", body_low):
+                      return True
+              return False
+
+          for src in (sys.argv[2], sys.argv[3]):
+              for body in iter_bodies(src):
+                  pub_match = pub_re.search(body)
+                  if pub_match:
+                      try:
+                          pub = json.loads(pub_match.group(1))
+                      except ValueError:
+                          pub = None
+                      if isinstance(pub, dict):
+                          if norm(pub.get("lane")) in lane_tokens and str(pub.get("head_sha_end") or "").strip().lower() == head_sha:
+                              raise SystemExit(1)
+                          continue
+                  body_low = body.lower()
+                  if sha_re.search(body_low) and matches_lane(body_low):
+                      raise SystemExit(1)
+          PY
+            then
+              rm -f "${comments_file}" "${reviews_file}"
+              return 0
             fi
-            rm -f "${comments_file}"
-            return 0
+            rm -f "${comments_file}" "${reviews_file}"
+            echo "::notice::Found fresh ${target_label} verdict referencing ${PR_HEAD_SHA:0:8}; keeping ${target_label}."
+            return 1
           }
 
           code_mower_pr_edit_retry() {

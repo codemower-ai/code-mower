@@ -105,6 +105,7 @@ def _run_agent_apply_step(
     lane_guards: list[tuple[str, str, str]],
     tmp_dir: Path,
     matched_builder_lane: str = "antigravity",
+    matched_by_label: bool = False,
 ) -> list[list[str]]:
     parsed_wf = yaml.safe_load(workflow_text)
     apply_script = parsed_wf["jobs"]["label"]["steps"][1]["run"]
@@ -134,7 +135,9 @@ def _run_agent_apply_step(
             **os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "GH_TOKEN": "fake-human-pat", "PR_NUMBER": "117", "PR_HEAD_SHA": CURRENT_SHA,
             "PR_ACTION": "synchronize", "MATCHED_BUILDER_LANE": matched_builder_lane,
+            "MATCHED_BY_LABEL": "true" if matched_by_label else "false",
             "CODE_MOWER_AGENT_PR_RULES_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
+            "CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON"],
             "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
             "FAKE_GH_LOG": str(log_path), "FAKE_GH_LABELS": str(labels_path),
         },
@@ -351,36 +354,48 @@ class SyncRace1264Tests(unittest.TestCase):
                     calls_r = [json.loads(ln) for ln in logp.read_text("utf-8").splitlines() if ln.strip()]
                     self.assertEqual([c for c in calls_r if c[:2] == ["pr", "edit"]], expect_edits)
 
-            # Conflicting live builder:* label detected on Apply skips all edits cleanly.
-            case_conflict = root_tmp / "apply-live-conflict"
-            case_conflict.mkdir()
-            calls_conflict = _run_agent_apply_step(
-                workflow_text,
-                current_labels=["builder:antigravity", "builder:codex"],
-                add_labels=["needs-codex-audit", "needs-claude-audit"],
-                remove_labels=["codex-audit-done"],
-                lane_guards=guards,
-                tmp_dir=case_conflict,
-                matched_builder_lane="antigravity",
-            )
-            self.assertEqual([c for c in calls_conflict if c[:2] == ["pr", "edit"]], [])
+            # Conflicting live builder:* label (or vanished label-only builder signal) skips edits.
+            for cname, live_lbls, matched_lane, by_label in (
+                ("apply-live-conflict", ["builder:antigravity", "builder:codex"], "antigravity", False),
+                ("apply-label-only-removed", ["tier:R"], "codex", True),
+            ):
+                with self.subTest(live_guard=cname):
+                    cdir = root_tmp / cname
+                    cdir.mkdir()
+                    ccalls = _run_agent_apply_step(
+                        workflow_text,
+                        current_labels=live_lbls,
+                        add_labels=["needs-codex-audit", "needs-claude-audit"],
+                        remove_labels=["codex-audit-done"],
+                        lane_guards=guards,
+                        tmp_dir=cdir,
+                        matched_builder_lane=matched_lane,
+                        matched_by_label=by_label,
+                    )
+                    self.assertEqual([c for c in ccalls if c[:2] == ["pr", "edit"]], [])
 
             # Rate-limit on terminal-label removal retries cleanly when head matches & no fresh
-            # comment exists, or skips cleanly (preserving unrelated lane adds) when a fresh
-            # verdict comment landed or head moved.
+            # same-lane verdict exists (even if another lane commented on CURRENT_SHA), and skips
+            # cleanly (preserving unrelated lane adds) when a fresh same-lane verdict landed or
+            # PR head moved.
             parsed_wf = yaml.safe_load(workflow_text)
             apply_script = parsed_wf["jobs"]["label"]["steps"][1]["run"]
-            for rem_case, live_head, comment_body, want_edits in (
-                ("remove_retries_when_stale_verified", CURRENT_SHA, f"Old audit for {OLD_SHA}", [
+            for rem_case, live_head, comments_json, want_edits in (
+                ("remove_retries_when_only_other_lane_commented", CURRENT_SHA, json.dumps([[
+                    {"body": f"## Claude audit\nHead SHA: {CURRENT_SHA}\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->"},
+                    {"body": f"## Codex audit\nHead SHA: {OLD_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
-                ("remove_skips_when_fresh_verdict_comment_lands", CURRENT_SHA, f"Head SHA: {CURRENT_SHA[:8]} PASS", [
+                ("remove_skips_when_fresh_same_lane_verdict_lands", CURRENT_SHA, json.dumps([[
+                    {"body": f"## Codex audit\nHead SHA: {CURRENT_SHA[:8]}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
                 ]),
-                ("remove_skips_when_head_moved", OLD_SHA, "", [
+                ("remove_skips_when_head_moved", OLD_SHA, "[]", [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
                 ]),
@@ -404,8 +419,8 @@ class SyncRace1264Tests(unittest.TestCase):
                         'st = json.loads(Path(os.environ["S"]).read_text())\n'
                         'if a[:2] == ["api", "rate_limit"]: print("1"); sys.exit(0)\n'
                         'if a[:1] == ["api"] and "/pulls/117" in " ".join(a) and "/reviews" not in " ".join(a): print(os.environ["LIVE_HEAD"]); sys.exit(0)\n'
-                        'if a[:1] == ["api"] and "/comments" in " ".join(a): print(os.environ["COMMENT_BODY"]); sys.exit(0)\n'
-                        'if a[:1] == ["api"] and "/reviews" in " ".join(a): print(""); sys.exit(0)\n'
+                        'if a[:1] == ["api"] and "/comments" in " ".join(a): print(os.environ["COMMENTS_JSON"]); sys.exit(0)\n'
+                        'if a[:1] == ["api"] and "/reviews" in " ".join(a): print("[]"); sys.exit(0)\n'
                         'if a[:2] == ["pr", "view"]:\n'
                         '  print("builder:antigravity" if st["removed"] else "builder:antigravity\\ncodex-audit-done"); sys.exit(0)\n'
                         'if a[:2] == ["pr", "edit"] and "--remove-label" in a:\n'
@@ -424,9 +439,11 @@ class SyncRace1264Tests(unittest.TestCase):
                             **os.environ, "PATH": f"{rbdir}:{os.environ.get('PATH', '')}",
                             "GH_TOKEN": "tok", "PR_NUMBER": "117", "PR_HEAD_SHA": CURRENT_SHA,
                             "PR_ACTION": "synchronize", "MATCHED_BUILDER_LANE": "antigravity",
+                            "MATCHED_BY_LABEL": "false",
                             "CODE_MOWER_AGENT_PR_RULES_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
+                            "CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON"],
                             "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
-                            "L": str(rlogp), "S": str(rstate), "LIVE_HEAD": live_head, "COMMENT_BODY": comment_body,
+                            "L": str(rlogp), "S": str(rstate), "LIVE_HEAD": live_head, "COMMENTS_JSON": comments_json,
                         },
                         capture_output=True, text=True, check=False,
                     )
