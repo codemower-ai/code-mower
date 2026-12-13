@@ -66,7 +66,7 @@ class DeltaPromptGitTests(unittest.TestCase):
         self.assertEqual((plan.mode, plan.is_delta, plan.reason_code), ("delta", True, "ELIGIBLE_DELTA"))
         self.assertEqual([f.finding_id for f in plan.prior_findings], ["F1", "codex:89de0e492c4cd3d1c344"])
         self.assertEqual(plan.provenance_metadata(), {"audit_mode": "delta", "lane": "claude", "prior_head_sha": self.head1_sha, "current_head_sha": self.head2_sha, "policy_digest": _policy(), "reason_code": "ELIGIBLE_DELTA"})
-        for expected in ("audit_mode=delta", f"prior_head_sha={self.head1_sha}", f"current_head_sha={self.head2_sha}", f"policy_digest={_policy()}", f"{self.head1_sha}..{self.head2_sha}", "Do not re-audit unrelated untouched files", "`PASS` or `BLOCKED`", "`P0`/`P1`/`P2`/`P3`", "- [P1] `F1` -- `src/app.py:1` -- Validate input", "- [P2] `codex:89de0e492c4cd3d1c344` -- `src/app.py:2` -- Check return value", "````diff"):
+        for expected in ("audit_mode=delta", f"prior_head_sha={self.head1_sha}", f"current_head_sha={self.head2_sha}", f"policy_digest={_policy()}", f"{self.head1_sha}..{self.head2_sha}", "Do not re-audit unrelated untouched files", '`"pass"` or `"blocked"`', "`P0`/`P1`/`P2`/`P3`", "- [P1] `F1` -- `src/app.py:1` -- Validate input", "- [P2] `codex:89de0e492c4cd3d1c344` -- `src/app.py:2` -- Check return value", "````diff"):
             self.assertIn(expected, plan.prompt_section)
         self.assertNotIn("F9", plan.prompt_section)
 
