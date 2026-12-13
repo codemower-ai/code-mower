@@ -43,6 +43,7 @@ jobs:
       base_ref: ${{ steps.resolve.outputs.base_ref }}
       head_sha: ${{ steps.resolve.outputs.head_sha }}
       self_authored: ${{ steps.resolve.outputs.self_authored }}
+      incomplete_provenance: ${{ steps.resolve.outputs.incomplete_provenance }}
     steps:
       - name: Check out default-branch provenance helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -95,11 +96,16 @@ jobs:
             --base-sha "${base_sha}" \
             --head-sha "${head_sha}")"
           self_authored="$(jq -r '.self_authored' <<< "${prov_json}")"
+          incomplete_provenance="$(jq -r '.incomplete_provenance' <<< "${prov_json}")"
           exclude_auto="$(jq -r '.exclude_auto' <<< "${prov_json}")"
 
           if [ "${EVENT_NAME}" = "pull_request_target" ] && [ "${exclude_auto}" = "true" ]; then
-            echo "::notice::Skipping shadow audit for PR #${pr_number} (self_authored=${self_authored})."
-            { echo "ready=false"; echo "self_authored=${self_authored}"; } >> "${GITHUB_OUTPUT}"
+            echo "::notice::Skipping shadow audit for PR #${pr_number} (self_authored=${self_authored}, incomplete=${incomplete_provenance})."
+            {
+              echo "ready=false"
+              echo "self_authored=${self_authored}"
+              echo "incomplete_provenance=${incomplete_provenance}"
+            } >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
@@ -110,6 +116,7 @@ jobs:
             echo "base_ref=${base_ref}"
             echo "head_sha=${head_sha}"
             echo "self_authored=${self_authored}"
+            echo "incomplete_provenance=${incomplete_provenance}"
           } >> "${GITHUB_OUTPUT}"
 
   shadow_audit:
@@ -130,6 +137,7 @@ jobs:
       PR_BASE_REF: ${{ needs.prepare.outputs.base_ref }}
       PR_HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
       PR_SELF_AUTHORED: ${{ needs.prepare.outputs.self_authored }}
+      PR_INCOMPLETE_PROVENANCE: ${{ needs.prepare.outputs.incomplete_provenance }}
       SUPPORT_PATH: ${{ github.workspace }}/code-mower-support
     steps:
       - name: Check out trusted Code Mower support files from default branch
@@ -139,6 +147,53 @@ jobs:
           path: code-mower-support
           persist-credentials: false
 
+      - name: Preflight Antigravity CLI and clean-HOME check (no GitHub tokens)
+        id: preflight
+        run: |
+          set -euo pipefail
+          probe_path="${HOME}/.local/bin:${CODE_MOWER_LOCAL_AUDIT_PATH}:${PATH}"
+          skip_reason=""
+          agy_version=""
+          plugin_count=0
+          mcp_count=0
+          hook_count=0
+          for name in USER LOGNAME SHELL LANG; do
+            [ -n "${!name:-}" ] || { skip_reason="missing_runner_env"; break; }
+          done
+          if [ -z "${skip_reason}" ] && ! PATH="${probe_path}" command -v agy >/dev/null 2>&1; then
+            skip_reason="agy_not_installed"
+          elif [ -z "${skip_reason}" ]; then
+            agy_version="$(env -i PATH="${probe_path}" HOME="${HOME}" USER="${USER}" LOGNAME="${LOGNAME}" SHELL="${SHELL}" LANG="${LANG}" agy --version 2>/dev/null | head -n 1 || echo unknown)"
+            if ! env -i PATH="${probe_path}" HOME="${HOME}" USER="${USER}" LOGNAME="${LOGNAME}" SHELL="${SHELL}" LANG="${LANG}" agy login --status >/dev/null 2>&1; then
+              skip_reason="agy_not_authenticated"
+            elif [ ! -x "${SUPPORT_PATH}/tools/run_antigravity_audit_pr.sh" ]; then
+              skip_reason="missing_wrapper"
+            fi
+          fi
+          if [ -z "${skip_reason}" ]; then
+            home_json="$(python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" check-home --home "${HOME}")"
+            plugin_count="$(jq -r '.plugin_count' <<< "${home_json}")"
+            mcp_count="$(jq -r '.mcp_count' <<< "${home_json}")"
+            hook_count="$(jq -r '.hook_count' <<< "${home_json}")"
+            home_clean="$(jq -r '.clean' <<< "${home_json}")"
+            if [ "${hook_count}" -ne 0 ]; then
+              echo "::warning::Runner HOME has ${hook_count} ambient Antigravity hook config(s); refusing to execute PR audit with hooks present."
+              skip_reason="ambient_hooks_present"
+            elif [ "${home_clean}" != "true" ]; then
+              echo "::warning::Runner HOME has ${plugin_count} plugin(s), ${mcp_count} MCP server(s), or custom skills/rules."
+              if [ "${EVENT_NAME}" = "pull_request_target" ]; then
+                skip_reason="dirty_ambient_home"
+              fi
+            fi
+          fi
+          {
+            echo "skip_reason=${skip_reason}"
+            echo "agy_version=${agy_version}"
+            echo "plugin_count=${plugin_count}"
+            echo "mcp_count=${mcp_count}"
+            echo "hook_count=${hook_count}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Run non-blocking Antigravity shadow audit
         id: run_shadow
         env:
@@ -147,6 +202,11 @@ jobs:
           ANTIGRAVITY_CLI_USE_AMBIENT_HOME: "1"
           CODE_MOWER_ANTIGRAVITY_MODEL: ${{ vars.CODE_MOWER_ANTIGRAVITY_MODEL || 'gemini-4-neon-high' }}
           CODE_MOWER_ANTIGRAVITY_TIMEOUT_SECONDS: ${{ vars.CODE_MOWER_ANTIGRAVITY_TIMEOUT_SECONDS || '360' }}
+          PREFLIGHT_SKIP_REASON: ${{ steps.preflight.outputs.skip_reason || '' }}
+          PREFLIGHT_AGY_VERSION: ${{ steps.preflight.outputs.agy_version || '' }}
+          PREFLIGHT_PLUGIN_COUNT: ${{ steps.preflight.outputs.plugin_count || '0' }}
+          PREFLIGHT_MCP_COUNT: ${{ steps.preflight.outputs.mcp_count || '0' }}
+          PREFLIGHT_HOOK_COUNT: ${{ steps.preflight.outputs.hook_count || '0' }}
           SHADOW_OUT_DIR: ${{ runner.temp }}/antigravity-shadow-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
@@ -165,42 +225,11 @@ jobs:
           live_pr_file="${RUNNER_TEMP}/antigravity-shadow-pr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
           trap 'rm -f "${raw_result}" "${raw_stderr}" "${live_pr_file}"' EXIT
 
-          skip_reason=""
-          agy_version=""
-          plugin_count=0
-          mcp_count=0
-          for name in USER LOGNAME SHELL LANG; do
-            [ -n "${!name:-}" ] || { skip_reason="missing_runner_env"; break; }
-          done
-          if [ -z "${skip_reason}" ] && ! command -v agy >/dev/null 2>&1; then
-            skip_reason="agy_not_installed"
-          elif [ -z "${skip_reason}" ]; then
-            agy_version="$(agy --version 2>/dev/null | head -n 1 || echo unknown)"
-            if ! agy login --status >/dev/null 2>&1; then
-              skip_reason="agy_not_authenticated"
-            elif [ ! -x "${SUPPORT_PATH}/tools/run_antigravity_audit_pr.sh" ]; then
-              skip_reason="missing_wrapper"
-            fi
-          fi
-
-          if [ -z "${skip_reason}" ]; then
-            [ -d "${HOME}/.gemini/config/plugins" ] && plugin_count="$(find "${HOME}/.gemini/config/plugins" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
-            if [ -s "${HOME}/.gemini/config/mcp_config.json" ]; then
-              mcp_count="$(python3 -c 'import json,pathlib,sys
-          try:
-              d=json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-              s=d.get("mcpServers",{}) if isinstance(d,dict) else {}
-              print(len(s) if isinstance(s,dict) else 0)
-          except Exception:
-              print(-1)' "${HOME}/.gemini/config/mcp_config.json")"
-            fi
-            if [ "${plugin_count}" -ne 0 ] || [ "${mcp_count}" -ne 0 ]; then
-              echo "::warning::Runner HOME has ${plugin_count} ambient plugin(s) and ${mcp_count} MCP server(s)."
-              if [ "${EVENT_NAME}" = "pull_request_target" ]; then
-                skip_reason="dirty_ambient_home"
-              fi
-            fi
-          fi
+          skip_reason="${PREFLIGHT_SKIP_REASON}"
+          agy_version="${PREFLIGHT_AGY_VERSION}"
+          plugin_count="${PREFLIGHT_PLUGIN_COUNT}"
+          mcp_count="${PREFLIGHT_MCP_COUNT}"
+          hook_count="${PREFLIGHT_HOOK_COUNT}"
 
           audit_exit=-1
           elapsed_seconds="0.00"
@@ -267,7 +296,8 @@ jobs:
             --timeout "${timeout_seconds}" \
             --agy-version "${agy_version}" \
             --plugins "${plugin_count}" \
-            --mcps "${mcp_count}"
+            --mcps "${mcp_count}" \
+            --hooks "${hook_count}"
           exit 0
 
       - name: Upload shadow telemetry artifact

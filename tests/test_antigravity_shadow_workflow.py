@@ -148,11 +148,24 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
             to_p.write_text(json.dumps({"raw_output": {"finished_reason": "timeout", "error": "turn timed out"}}), encoding="utf-8")
             to_rec = helper.build_telemetry_record(
                 repo="owner/repo", pr_number=1, base_sha="a" * 40, base_ref="main", head_sha="b" * 40,
-                self_authored=False, status_override="", skip_reason="", audit_exit=1, elapsed_seconds=360.0,
+                self_authored=False, incomplete_provenance=True, status_override="", skip_reason="", audit_exit=1, elapsed_seconds=360.0,
                 timeout_seconds=360, agy_version="1.5.30", model="gemini-4-neon-high",
-                ambient_plugin_count=0, ambient_mcp_count=0, raw_result_path=to_p, raw_stderr_path=None,
+                ambient_plugin_count=0, ambient_mcp_count=0, ambient_hook_count=0, raw_result_path=to_p, raw_stderr_path=None,
             )
             self.assertEqual(to_rec["status"], "timeout")
+            self.assertIsNone(to_rec["self_authored"])
+            self.assertTrue(to_rec["incomplete_provenance"])
+
+    def test_audit_ambient_home_detects_hooks_plugins_and_clean_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self.assertTrue(helper.audit_ambient_home(home)["clean"])
+            hooks_file = home / ".gemini/antigravity-cli/hooks.json"
+            hooks_file.parent.mkdir(parents=True, exist_ok=True)
+            hooks_file.write_text('{"PreToolUse": []}\n', encoding="utf-8")
+            dirty = helper.audit_ambient_home(home)
+            self.assertFalse(dirty["clean"])
+            self.assertEqual(dirty["hook_count"], 1)
 
 
 if __name__ == "__main__":

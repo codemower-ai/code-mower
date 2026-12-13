@@ -105,6 +105,74 @@ def classify_google_provenance(
     }
 
 
+def audit_ambient_home(home: Path) -> dict[str, int | bool]:
+    """Verify runner HOME has zero ambient plugins, MCP servers, hooks, skills, or rules."""
+    plugin_count = 0
+    plugins_dir = home / ".gemini/config/plugins"
+    if plugins_dir.is_dir():
+        plugin_count = sum(1 for _ in plugins_dir.iterdir())
+
+    mcp_count = 0
+    mcp_file = home / ".gemini/config/mcp_config.json"
+    if mcp_file.is_file() and mcp_file.stat().st_size > 0:
+        try:
+            data = json.loads(mcp_file.read_text(encoding="utf-8"))
+            servers = data.get("mcpServers", {}) if isinstance(data, dict) else None
+            mcp_count = len(servers) if isinstance(servers, dict) else -1
+        except Exception:
+            mcp_count = -1
+
+    hook_count = 0
+    for rel in (
+        ".gemini/antigravity-cli/hooks.json",
+        ".gemini/antigravity/hooks.json",
+        ".gemini/hooks.json",
+        ".gemini/config/hooks.json",
+    ):
+        hp = home / rel
+        if hp.exists():
+            if hp.is_file() and hp.stat().st_size == 0:
+                continue
+            hook_count += 1
+    for rel in (
+        ".gemini/antigravity-cli/hooks",
+        ".gemini/antigravity/hooks",
+        ".gemini/config/hooks",
+    ):
+        hd = home / rel
+        if hd.is_dir():
+            hook_count += sum(1 for _ in hd.iterdir())
+    for rel in (
+        ".gemini/config/config.json",
+        ".gemini/settings.json",
+        ".gemini/antigravity/settings.json",
+        ".gemini/antigravity-cli/settings.json",
+    ):
+        sp = home / rel
+        if sp.is_file() and sp.stat().st_size > 0:
+            try:
+                data = json.loads(sp.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or bool(data.get("hooks")):
+                    hook_count += 1
+            except Exception:
+                hook_count += 1
+
+    custom_count = 0
+    for rel in (".gemini/config/skills", ".gemini/config/rules", ".agents/skills"):
+        cd = home / rel
+        if cd.is_dir():
+            custom_count += sum(1 for _ in cd.iterdir())
+
+    clean = plugin_count == 0 and mcp_count == 0 and hook_count == 0 and custom_count == 0
+    return {
+        "plugin_count": plugin_count,
+        "mcp_count": mcp_count,
+        "hook_count": hook_count,
+        "custom_count": custom_count,
+        "clean": clean,
+    }
+
+
 def _safe_int(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
@@ -117,6 +185,7 @@ def build_telemetry_record(
     base_ref: str,
     head_sha: str,
     self_authored: bool,
+    incomplete_provenance: bool = False,
     status_override: str,
     skip_reason: str,
     audit_exit: int,
@@ -126,6 +195,7 @@ def build_telemetry_record(
     model: str,
     ambient_plugin_count: int,
     ambient_mcp_count: int,
+    ambient_hook_count: int = 0,
     raw_result_path: Path | None,
     raw_stderr_path: Path | None,
 ) -> dict[str, Any]:
@@ -194,6 +264,10 @@ def build_telemetry_record(
             if s in sev:
                 sev[s] += 1
 
+    resolved_self_authored: bool | None = (
+        True if self_authored else (None if incomplete_provenance else False)
+    )
+
     return {
         "schema": "codeMower.antigravityShadowTelemetry.v1",
         "repo": repo,
@@ -201,7 +275,8 @@ def build_telemetry_record(
         "base_sha": base_sha,
         "base_ref": base_ref,
         "head_sha": head_sha,
-        "self_authored": self_authored,
+        "self_authored": resolved_self_authored,
+        "incomplete_provenance": incomplete_provenance,
         "status": status,
         "skip_reason": skip_reason or None,
         "audit_exit": audit_exit if audit_exit >= 0 else None,
@@ -211,6 +286,7 @@ def build_telemetry_record(
         "model": model,
         "ambient_plugin_count": ambient_plugin_count,
         "ambient_mcp_count": ambient_mcp_count,
+        "ambient_hook_count": ambient_hook_count,
         "full_diff_bytes": _safe_int(diag.get("full_diff_bytes")),
         "included_diff_bytes": _safe_int(diag.get("included_diff_bytes")),
         "diff_truncated": diff_trunc,
@@ -239,7 +315,7 @@ def render_step_summary(rec: dict[str, Any]) -> str:
             f"| Diff Bytes (full / included / truncated) | `{rec['full_diff_bytes']}` / `{rec['included_diff_bytes']}` / `{rec['diff_truncated']}` |",
             f"| Tokens (in / think / out) | `{rec['input_tokens']}` / `{rec['thinking_tokens']}` / `{rec['output_tokens']}` |",
             f"| Elapsed / Timeout | `{rec['elapsed_seconds']}s` / `{rec['timeout_seconds']}s` |",
-            f"| Ambient HOME Plugins / MCPs | `{rec['ambient_plugin_count']}` / `{rec['ambient_mcp_count']}` |",
+            f"| Ambient HOME Plugins / MCPs / Hooks | `{rec['ambient_plugin_count']}` / `{rec['ambient_mcp_count']}` / `{rec['ambient_hook_count']}` |",
             f"| Findings (P0/P1/P2/P3) | `{sev['P0']}/{sev['P1']}/{sev['P2']}/{sev['P3']}` (total {rec['findings_count']}) |",
         ]
     )
@@ -256,6 +332,9 @@ def main(argv: list[str] | None = None) -> int:
     p_prov.add_argument("--base-sha", default="")
     p_prov.add_argument("--head-sha", default="")
 
+    p_home = sub.add_parser("check-home")
+    p_home.add_argument("--home", type=Path, default=Path.home())
+
     p_tel = sub.add_parser("telemetry")
     p_tel.add_argument("--out", type=Path, required=True)
     p_tel.add_argument("--raw-result", type=Path, default=None)
@@ -268,8 +347,12 @@ def main(argv: list[str] | None = None) -> int:
     p_tel.add_argument("--agy-version", default="")
     p_tel.add_argument("--plugins", type=int, default=0)
     p_tel.add_argument("--mcps", type=int, default=0)
+    p_tel.add_argument("--hooks", type=int, default=0)
 
     args = parser.parse_args(argv)
+    if args.cmd == "check-home":
+        print(json.dumps(audit_ambient_home(args.home), sort_keys=True))
+        return 0
     if args.cmd == "provenance":
         pr_obj = json.loads(args.pr_json_file.read_text(encoding="utf-8"))
         msgs: list[str] = []
@@ -316,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
         head_sha=os.environ["PR_HEAD_SHA"],
         self_authored=os.environ.get("PR_SELF_AUTHORED") == "true"
         or args.skip_reason == "self_authored_label_added",
+        incomplete_provenance=os.environ.get("PR_INCOMPLETE_PROVENANCE") == "true",
         status_override=args.status_override,
         skip_reason=args.skip_reason,
         audit_exit=args.audit_exit,
@@ -325,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
         model=os.environ.get("CODE_MOWER_ANTIGRAVITY_MODEL", ""),
         ambient_plugin_count=args.plugins,
         ambient_mcp_count=args.mcps,
+        ambient_hook_count=args.hooks,
         raw_result_path=args.raw_result,
         raw_stderr_path=args.raw_stderr,
     )
