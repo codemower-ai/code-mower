@@ -143,6 +143,7 @@ class PreflightLaneRequest:
     prompt: str
     repo_root: Path
     timeout_seconds: int
+    diff_incomplete_reason: str | None = None
 
 
 RunnerCallable = Callable[[PreflightLaneRequest], Mapping[str, Any]]
@@ -709,13 +710,21 @@ def run_antigravity_lane_subprocess(
             parsed,
             request.diff_text,
         )
-        if antigravity_cli_audit_pr.diff_omits_text_content(request.diff_text):
+        incomplete_reason = (
+            request.diff_incomplete_reason
+            or (
+                "diff omits binary or -diff file content"
+                if antigravity_cli_audit_pr.diff_omits_text_content(request.diff_text)
+                else None
+            )
+        )
+        if incomplete_reason:
             summary = str(parsed.get("summary") or "").strip()
             if not summary.upper().startswith("INSUFFICIENT_CONTEXT:"):
                 parsed = {
                     **parsed,
                     "verdict": "blocked",
-                    "summary": "INSUFFICIENT_CONTEXT: diff omits binary or -diff file content",
+                    "summary": f"INSUFFICIENT_CONTEXT: {incomplete_reason}",
                 }
         return parsed
     except antigravity_cli_audit_pr.AntigravityCliEnvelopeError as exc:
@@ -898,6 +907,7 @@ def normalize_lane_result(
     *,
     fail_on: str,
     diff_text: str | None = None,
+    diff_incomplete_reason: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Validate and sanitize a single lane verdict using #1165's findings schema."""
     if not isinstance(raw_result, Mapping):
@@ -941,13 +951,19 @@ def normalize_lane_result(
         raise PreflightError("UNSAFE_FINDING_PAYLOAD", "sanitized finding failed schema validation") from exc
 
     raw_summary = str(raw_result.get("summary") or "").strip()
-    omitted_diff_content = bool(
-        lane == "antigravity"
-        and diff_text
-        and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)
+    inferred_diff_reason = (
+        diff_incomplete_reason
+        if lane == "antigravity" and diff_incomplete_reason
+        else (
+            "diff omits binary or -diff file content"
+            if lane == "antigravity"
+            and diff_text
+            and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)
+            else None
+        )
     )
     has_prefix = raw_summary.upper().startswith("INSUFFICIENT_CONTEXT:")
-    insufficient_context = has_prefix or omitted_diff_content
+    insufficient_context = has_prefix or bool(inferred_diff_reason)
     effective_verdict = (
         "blocked"
         if (blocking_count > 0 or insufficient_context or (findings_total == 0 and raw_verdict == "blocked"))
@@ -963,8 +979,8 @@ def normalize_lane_result(
         safe_detail = audit_publication.sanitize_finding_title(raw_detail) if raw_detail else ""
         if safe_detail in {"", audit_publication.REDACTED_TITLE, audit_publication.REDACTED_VALUE}:
             safe_detail = (
-                "diff omits binary or -diff file content"
-                if omitted_diff_content
+                inferred_diff_reason
+                if inferred_diff_reason
                 else "unmounted repository context required to verify diff"
             )
         payload["review_limitation"] = "insufficient_context"

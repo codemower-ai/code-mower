@@ -47,6 +47,7 @@ class ReplayCommit:
     truncated: bool = False
     error: str | None = None
     empty_tree_sha: str = EMPTY_TREE_SHA
+    diff_lossy_utf8: bool = False
     @property
     def base_sha(self) -> str: return self.parents[0] if self.parents else self.empty_tree_sha
 
@@ -172,7 +173,17 @@ def _collect_commits_with_root(
         except ReplayError as exc:
             commits.append(ReplayCommit(sha, parents, subj, (), "", 0, False, error=exc.message, empty_tree_sha=empty_tree))
             continue
-        commits.append(ReplayCommit(sha, parents, subj, files, "", max(len(d_raw), cap + 1), True, empty_tree_sha=empty_tree) if exceeded else ReplayCommit(sha, parents, subj, files, d_raw.decode("utf-8", errors="replace"), len(d_raw), False, empty_tree_sha=empty_tree))
+        if exceeded:
+            commits.append(ReplayCommit(sha, parents, subj, files, "", max(len(d_raw), cap + 1), True, empty_tree_sha=empty_tree))
+        else:
+            try:
+                f_raw.decode("utf-8")
+                diff_text = d_raw.decode("utf-8")
+                lossy_utf8 = False
+            except UnicodeDecodeError:
+                diff_text = d_raw.decode("utf-8", errors="replace")
+                lossy_utf8 = True
+            commits.append(ReplayCommit(sha, parents, subj, files, diff_text, len(d_raw), False, empty_tree_sha=empty_tree, diff_lossy_utf8=lossy_utf8))
     if not commits:
         raise ReplayError("GIT_ERROR", f"no commits found for ref {safe_ref!r}")
     return top, safe_ref, commits
@@ -303,10 +314,16 @@ def run_replay(
             rows.append({**base, "status": "planned", "planned_lanes": list(selected), "lanes": [], "findings_total": 0})
             continue
         lane_rows, succeeded, had_err, had_incomplete, c_total = [], {}, False, False, 0
+        diff_incomplete_reason = (
+            "diff contained non-UTF-8 bytes altered during decoding"
+            if c.diff_lossy_utf8
+            else None
+        )
         for ln in selected:
-            req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds)
+            lane_incomplete_reason = diff_incomplete_reason if ln == "antigravity" else None
+            req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds, diff_incomplete_reason=lane_incomplete_reason)
             try:
-                payload, full_findings = preflight.normalize_lane_result(ln, invoke(req), fail_on="P2", diff_text=c.diff_text)
+                payload, full_findings = preflight.normalize_lane_result(ln, invoke(req), fail_on="P2", diff_text=c.diff_text, diff_incomplete_reason=lane_incomplete_reason)
             except Exception as exc:
                 had_err = True
                 code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")
