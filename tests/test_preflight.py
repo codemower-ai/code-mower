@@ -1095,6 +1095,33 @@ class PreflightTests(unittest.TestCase):
             self.assertNotIn("REPLACED", repl_diff.diff_text)
             with tempfile.TemporaryDirectory(prefix="cm-wt-repl-") as wt_tmp, preflight._detached_head_worktree(iso_repo, orig_head, Path(wt_tmp)) as wt_cwd:
                 self.assertNotIn("REPLACED", (wt_cwd / "app.py").read_text(encoding="utf-8"))
+            # Committed .gitattributes `-diff` omission also marks Claude/Codex lanes incomplete (e.g., hidden deleted file).
+            attr_claude_repo = _init_repo(Path(tmp) / "attr-claude")
+            (attr_claude_repo / ".gitattributes").write_text("app.py -diff\n", encoding="utf-8")
+            (attr_claude_repo / "app.py").unlink()
+            _git(attr_claude_repo, "add", "-A")
+            _git(attr_claude_repo, "commit", "-m", "delete -diff file")
+            rc_ac, out_ac, _ = _run_main(
+                ["--repo-root", str(attr_claude_repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            ac_rep = json.loads(out_ac)
+            self.assertEqual((rc_ac, ac_rep["verdict"], ac_rep["status"], ac_rep["policy_compliance"]["peers_evaluated_locally"]), (1, "blocked", "insufficient_context", 0))
+            # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES is preserved in isolated diff extraction.
+            alt_base = _init_repo(Path(tmp) / "alt-base", add_feature_commit=False)
+            alt_clone = Path(tmp) / "alt-clone"
+            _git(Path(tmp), "clone", "--shared", str(alt_base), str(alt_clone))
+            _git(alt_clone, "config", "user.name", "Test User")
+            _git(alt_clone, "config", "user.email", "test@example.invalid")
+            (alt_clone / ".git" / "objects" / "info" / "alternates").unlink()
+            alt_env = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(alt_base / ".git" / "objects")}
+            with mock.patch.dict(os.environ, alt_env, clear=False):
+                _git(alt_clone, "checkout", "-b", "feat/alt")
+                (alt_clone / "app.py").write_text("print('alt')\n", encoding="utf-8")
+                _git(alt_clone, "add", "app.py")
+                _git(alt_clone, "commit", "-m", "commit via alternate objects")
+                alt_diff = preflight.collect_local_diff(alt_clone, "main")
+            self.assertIn("print('alt')", alt_diff.diff_text)
 
 
 if __name__ == "__main__":

@@ -525,6 +525,38 @@ def _parse_raw_numstat_z(raw_output: bytes) -> tuple[int, int, int, bool]:
     return files, insertions, deletions, has_gitlink
 
 
+def _resolve_git_alternate_object_dirs(raw_value: str, base_dir: Path) -> str:
+    """Resolve `GIT_ALTERNATE_OBJECT_DIRECTORIES` entries against `base_dir` for isolated Git calls."""
+    sep = os.pathsep
+    entries: list[str] = []
+    i, n = 0, len(raw_value)
+    while i < n:
+        if raw_value[i] == '"':
+            i += 1
+            buf: list[str] = []
+            while i < n and raw_value[i] != '"':
+                if raw_value[i] == "\\" and i + 1 < n:
+                    i += 1
+                buf.append(raw_value[i])
+                i += 1
+            if i < n and raw_value[i] == '"':
+                i += 1
+            if i < n and raw_value[i] == sep:
+                i += 1
+            entry = "".join(buf)
+        else:
+            j = raw_value.find(sep, i)
+            entry = raw_value[i:] if j == -1 else raw_value[i:j]
+            i = n if j == -1 else j + 1
+        if not entry:
+            continue
+        resolved = str(Path(entry) if Path(entry).is_absolute() else (base_dir / entry).resolve())
+        if sep in resolved or '"' in resolved:
+            resolved = '"' + resolved.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        entries.append(resolved)
+    return sep.join(entries)
+
+
 def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     """Compute local three-dot diff and advisory size summary against `base_ref`."""
     safe_base = validate_base_ref(base_ref)
@@ -564,6 +596,9 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
             "GIT_CONFIG_KEY_0": "core.attributesFile",
             "GIT_CONFIG_VALUE_0": os.devnull,
         }
+        alt_obj_dirs = _resolve_git_alternate_object_dirs(os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", ""), toplevel)
+        if alt_obj_dirs:
+            iso_env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alt_obj_dirs
         attr_proc = _run_git(
             iso_git,
             (f"--attr-source={head_sha}", "rev-parse", "--git-dir"),
@@ -1065,9 +1100,7 @@ def normalize_lane_result(
         if diff_incomplete_reason
         else (
             "diff omits binary, -diff, or submodule content"
-            if lane == "antigravity"
-            and diff_text
-            and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)
+            if diff_text and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)
             else None
         )
     )
