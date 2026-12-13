@@ -934,6 +934,7 @@ class PreflightTests(unittest.TestCase):
             # in-diff line succeeds, out-of-diff fails closed.
             _git(repo, "config", "color.diff", "always")
             _git(repo, "config", "diff.noprefix", "true")
+            _git(repo, "config", "diff.submodule", "log")
             in_diff_body = {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "Real bug.", "findings": [{"severity": "P1", "title": "Bug", "file": "app.py", "line": 2, "detail": "d"}]}}
             with mock.patch.dict(os.environ, ok_env, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_mock_agy(in_diff_body)):
                 rc_in, out_in, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
