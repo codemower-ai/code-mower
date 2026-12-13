@@ -197,8 +197,20 @@ def collect_recent_commits(repo_root: Path | str, *, last: int = DEFAULT_LAST, r
 
 
 def _validate_replay_citations(parsed: Mapping[str, Any], diff_text: str, *, lane: str) -> Mapping[str, Any]:
+    raw_findings = parsed.get("findings")
+    if not isinstance(raw_findings, list):
+        return parsed
+    normalized_items = [
+        {**item, "severity": str(item.get("severity") or "").strip().upper()}
+        if isinstance(item, Mapping)
+        else item
+        for item in raw_findings
+    ]
     try:
-        preflight.antigravity_cli_audit_pr.validate_antigravity_diff_citations(parsed, diff_text)
+        preflight.antigravity_cli_audit_pr.validate_antigravity_diff_citations(
+            {"findings": normalized_items},
+            diff_text,
+        )
     except ValueError as exc:
         raise preflight.PreflightError(
             "INVALID_RUNNER_OUTPUT",
@@ -339,8 +351,6 @@ def run_replay(
             req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds, diff_incomplete_reason=diff_incomplete_reason)
             try:
                 raw_res = invoke(req)
-                if include_pairwise and isinstance(raw_res, Mapping):
-                    _validate_replay_citations(raw_res, c.diff_text, lane=ln)
                 payload, full_findings = preflight.normalize_lane_result(
                     ln,
                     raw_res,
@@ -349,6 +359,7 @@ def run_replay(
                     diff_incomplete_reason=diff_incomplete_reason,
                     allow_insufficient_context_marker=True,
                 )
+                _validate_replay_citations({"findings": full_findings}, c.diff_text, lane=ln)
             except Exception as exc:
                 had_err = True
                 code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")

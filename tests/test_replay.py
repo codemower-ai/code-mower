@@ -30,7 +30,7 @@ def _init_repo(base: Path) -> tuple[Path, list[str]]:
     shas: list[str] = []
     for fname, content, msg in (
         ("app.py", "def greet():\n    return 'hi'\n", "init: root commit"),
-        ("util.py", "def add(a, b):\n    return a + b\n", "feat: café résumé helper"),
+        ("util.py", "def add(a, b):\n    return a + b\n" + "\n" * 98, "feat: café résumé helper"),
         ("big.txt", "x" * 2000 + "\n", "chore: add large fixture"),
     ):
         (repo / fname).write_text(content, encoding="utf-8")
@@ -96,13 +96,13 @@ class ReplayTests(unittest.TestCase):
                 seen_calls.append((req.head_sha, req.lane))
                 if req.head_sha == util_sha and req.lane == "claude":
                     # 12 findings (>10 display cap): totals & cross-vendor matching must use all 12.
-                    items = [{"severity": "P2", "file": "util.py", "line": 10 * (i + 1), "title": f"Claude issue {i}"} for i in range(11)]
-                    items.append({"severity": "P0", "file": "util.py", "line": 200, "title": "Shared tail issue"})
+                    items = [{"severity": "P2", "file": "util.py", "line": 6 * i + 1, "title": f"Claude issue {i}"} for i in range(11)]
+                    items.append({"severity": "P0", "file": "util.py", "line": 80, "title": "Shared tail issue"})
                     return {"verdict": "blocked", "findings": items}
                 if req.head_sha == util_sha and req.lane == "codex":
                     return {"verdict": "blocked", "findings": [
-                        {"severity": "P0", "file": "./util.py", "line": 203, "title": "Same tail issue within 5 lines"},
-                        {"severity": "P1", "file": "util.py", "line": 300, "title": "Codex-only issue"},
+                        {"severity": "P0", "file": "./util.py", "line": 83, "title": "Same tail issue within 5 lines"},
+                        {"severity": "P1", "file": "util.py", "line": 95, "title": "Codex-only issue"},
                     ]}
                 if req.head_sha == root_sha and req.lane == "codex":
                     raise RuntimeError("secret-token=should-not-leak")
@@ -365,16 +365,17 @@ class ReplayTests(unittest.TestCase):
             rep2 = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=multi_runner)
             self.assertEqual((rep2.cross_vendor["comparable_commits"], rep2.cross_vendor["both"], rep2.cross_vendor["claude_only"], rep2.cross_vendor["antigravity_only"]), (1, 1, 0, 1))
             self.assertEqual(rep2.cross_vendor["pairs"]["antigravity_vs_claude"], {"comparable_commits": 1, "both": 1, "antigravity_only": 1, "claude_only": 0})
-            # Out-of-diff citation from Claude in pairwise replay fails closed as INVALID_RUNNER_OUTPUT rather than skewing counts.
-            rep_bad_cite = replay.run_replay(
-                repo,
-                last=1,
-                lanes=("claude", "antigravity"),
-                runner=lambda req: {"verdict": "blocked", "findings": [{"severity": "P1", "file": "missing.py", "line": 10, "title": "Bad cite"}]} if req.lane == "claude" else multi_runner(req),
-            )
-            self.assertEqual((rep_bad_cite.commits_errored, rep_bad_cite.cross_vendor["comparable_commits"]), (1, 0))
-            claude_bad_row = next(ln for ln in rep_bad_cite.commits[0]["lanes"] if ln["lane"] == "claude")
-            self.assertEqual((claude_bad_row["status"], claude_bad_row["error_code"]), ("error", "INVALID_RUNNER_OUTPUT"))
+            # Out-of-diff citation (including lowercase 'p1') fails closed in both pairwise and default 2-lane replay.
+            for test_lanes, bad_sev in ((("claude", "antigravity"), "p1"), (("claude", "codex"), "P1")):
+                rep_bad_cite = replay.run_replay(
+                    repo,
+                    last=1,
+                    lanes=test_lanes,
+                    runner=lambda req, sev=bad_sev: {"verdict": "blocked", "findings": [{"severity": sev, "file": "missing.py", "line": 10, "title": "Bad cite"}]} if req.lane == "claude" else multi_runner(req),
+                )
+                self.assertEqual((rep_bad_cite.commits_errored, rep_bad_cite.cross_vendor["comparable_commits"]), (1, 0))
+                claude_bad_row = next(ln for ln in rep_bad_cite.commits[0]["lanes"] if ln["lane"] == "claude")
+                self.assertEqual((claude_bad_row["status"], claude_bad_row["error_code"]), ("error", "INVALID_RUNNER_OUTPUT"))
             rep3 = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=multi_runner)
             self.assertEqual((rep3.cross_vendor["comparable_commits"], rep3.cross_vendor["comparison_mode"]), (1, "pairwise"))
             self.assertEqual(rep3.cross_vendor["pairs"]["antigravity_vs_claude"], {"comparable_commits": 1, "both": 1, "antigravity_only": 1, "claude_only": 0})
