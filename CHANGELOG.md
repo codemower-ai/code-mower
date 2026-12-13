@@ -7,6 +7,53 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.11.2 — single-owner synchronize-race elimination, existing builder:* label matching, lane-scoped local dispatches, and zero-override upgrades
+
+Code Mower 1.11.2 enforces single-owner separation between `agent-pr-labeler`,
+`clear-stale`, and `local-audit-request`, eliminates the three-way
+`pull_request: synchronize` race, adds fallback matching for existing
+`builder:*` labels on non-prefixed branches honoring
+`merge_authority_excludes_author`, scopes `code-mower-local-review` dispatches
+by optional `lane`, and maintains zero-override
+`v1.6.1`/`v1.6.2`/`v1.8.0`/`v1.11.0`/`v1.11.1` workflow upgrades on top of
+v1.11.1. See the [release notes](docs/v1112-release-notes.md) and the
+[qualification contract](docs/v1112-qualification.md).
+
+- Extend `_agent_pr_label_rules()` in `src/code_mower/init.py` to emit rules
+  for lanes configured in `builder_identity.labels` alongside
+  `branch_prefixes`, thread `merge_authority_excludes_author` and
+  `review_hygiene` clear-stale lane membership into
+  `code-mower-agent-pr-labeler.yml(.j2)`, match `branch_prefixes` first then
+  case-insensitive existing PR `builder:*` labels (including aliases) on
+  non-prefixed branches (`agy/*`, `feat/*`, `fix/*`) while honoring
+  `merge_authority_excludes_author`, delegate stale terminal-label cleanup for
+  `review_hygiene` lanes strictly to SHA-aware `clear-stale` (preserving legacy
+  `synchronize`/`reopened` rearming for lanes without `clear-stale`), match
+  live labels case-insensitively (`grep -Fixq`), and skip Apply when no label
+  additions or removals are planned (#1264, #1267).
+- Trigger `review-clear-stale.yml(.j2)` and
+  `.github/workflows/{claude,codex}-clear-stale.yml` on
+  `[synchronize, reopened]`, trigger `local-audit-request.yml(.j2)` on
+  `[opened, reopened, synchronize, labeled]` with job-level per-lane
+  concurrency, scope `code-mower-local-review` dispatches with optional
+  `client_payload.lane` from `clear_stale.py` and `local-audit-request.yml(.j2)`
+  validated in `audit_publication.py prepare-review` (`requested_lane`) and
+  honored in `self-hosted-local-audit.yml.j2` /
+  `.github/workflows/local-cli-audit.yml` to prevent duplicate matrix runs,
+  preserve `clear_stale.py` fallback dispatch when the webhook event snapshot
+  lacked `needs-*` or a custom dispatch event name is configured, and keep
+  `--dispatch-workflow` deduplicated (#1264, #1267).
+- Record reverse baselines across `code-mower-agent-pr-labeler.yml.j2`,
+  `local-audit-request.yml.j2`, `review-clear-stale.yml.j2`, and
+  `self-hosted-local-audit.yml.j2` in
+  `src/code_mower/templates/upgrade_workflow_baselines.json`, reconstruct
+  legacy prefix-only `agent_pr_rules_json` for pre-`rule_builder_labels`
+  baselines, and select the minimum-override prior match in
+  `_match_prior_workflow_baseline` in `src/code_mower/upgrade.py` so
+  unmodified `v1.6.1`, `v1.6.2`, `v1.8.0`, `v1.11.0`, and `v1.11.1`
+  repositories upgrade cleanly with zero spurious `preserved_overrides`
+  (#1264, #1267; deferred edge cases tracked in #1270).
+
 ## 1.11.1 — standalone P2 gate bridge, GitHub App actor resolution, policy-aware P2 cap, and upgrade permission hardening
 
 Code Mower 1.11.1 hardens standalone P2 round-limit graduation, GitHub App

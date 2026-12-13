@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 1.11.1
-previous_version: 1.11.0
-previous_wheel_sha256: c1df3d807b7884e46f8df4b37bf790d0eaaac57ed8de55143f34545f01055584
-tag: v1.11.1
-package_spec: code-mower==1.11.1
+version: 1.11.2
+previous_version: 1.11.1
+previous_wheel_sha256: 6aaae464464ef680423f926a463f9d5ad645938c340a75d81ab307e1d0cca293
+tag: v1.11.2
+package_spec: code-mower==1.11.2
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v1111-release-notes.md
-  qualification: docs/v1111-qualification.md
-  runbook: docs/v1111-release-runbook.md
+  notes: docs/v1112-release-notes.md
+  qualification: docs/v1112-qualification.md
+  runbook: docs/v1112-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -70,9 +70,9 @@ required_modules:
   - templates/upgrade_workflow_baselines.json
   - templates/workflows/code-mower-thin.yml.j2
 required_docs:
-  - docs/v1111-release-notes.md
-  - docs/v1111-qualification.md
-  - docs/v1111-release-runbook.md
+  - docs/v1112-release-notes.md
+  - docs/v1112-qualification.md
+  - docs/v1112-release-runbook.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
   - docs/github-app-setup.md
