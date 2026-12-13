@@ -1726,7 +1726,7 @@ def _is_unconditional_pr_trigger(on_val: Any) -> bool:
     return isinstance(raw_types, list) and {"opened", "synchronize"}.issubset({t.strip().lower() for t in raw_types if isinstance(t, str)})
 
 
-def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_only: bool = False) -> tuple[str, ...]:
+def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_only: bool = False, return_paths: bool = False) -> tuple[str, ...]:
     if repo_root is None:
         return ()
     wf_dir = Path(repo_root) / ".github" / "workflows"
@@ -1748,9 +1748,10 @@ def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_onl
         if not has_pr or (unconditional_only and not _is_unconditional_pr_trigger(on_val)):
             continue
         raw_name = parsed.get("name")
-        wf_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f".github/workflows/{path.name}"
-        if wf_name and not any(ord(c) < 32 or ord(c) == 127 for c in wf_name) and wf_name not in names:
-            names.append(wf_name)
+        rel_path = f".github/workflows/{path.name}"
+        entry = rel_path if return_paths else (raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else rel_path)
+        if entry and not any(ord(c) < 32 or ord(c) == 127 for c in entry) and entry not in names:
+            names.append(entry)
     return tuple(names)
 
 
@@ -3512,7 +3513,7 @@ def render_init_plan(
             from .p2_gate_bridge import p2_cap_json_from_config as _p2_cap_json_from_config
             reusable_p2_enabled = _reusable_p2_cfg(config).p2_round_limit is not None
             reusable_ci_wfs = _discover_pr_ci_workflows(repo_root) if reusable_p2_enabled else ()
-            reusable_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True) if reusable_p2_enabled else ()
+            reusable_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True) if reusable_p2_enabled else ()
             _ctx_pol = _normalize_context_policy(config.get("context"))
             gate_lanes_json = json.dumps(
                 [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")],
@@ -3590,7 +3591,7 @@ def render_init_plan(
             from .config import p2_cap_config_from_config as _p2_cap_cfg
             p2_enabled = _p2_cap_cfg(config).p2_round_limit is not None
             ci_wfs = _discover_pr_ci_workflows(repo_root) if p2_enabled else ()
-            req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True) if p2_enabled else ()
+            req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True) if p2_enabled else ()
             gate_entry = _gate_workflow_entry(
                 config,
                 selected_lanes,

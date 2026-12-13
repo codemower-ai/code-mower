@@ -219,10 +219,16 @@ def _workflow_run_key(run: Mapping[str, Any], idx: int) -> str:
     wf = str(run.get("workflow_id") or run.get("path") or run.get("name") or "").strip().lower()
     event = str(run.get("event") or "").strip().lower()
     branch = str(run.get("head_branch") or "").strip()
+    pr_nums = tuple(sorted({n for p in (run.get("pull_requests") or ()) if isinstance(p, Mapping) and (n := _non_bool_int(p.get("number"))) is not None}))
     if wf and event:
-        return f"{wf}\0{event}\0{branch}"
+        return f"{wf}\0{event}\0{branch}\0{','.join(map(str, pr_nums))}"
     rid = _non_bool_int(run.get("id"))
     return f"run:{rid if rid is not None else idx}"
+
+
+def _run_matches_pr(run: Mapping[str, Any], pr_num: int) -> bool:
+    prs = run.get("pull_requests")
+    return isinstance(prs, list) and any(isinstance(p, Mapping) and _non_bool_int(p.get("number")) == pr_num for p in prs)
 
 
 def _check_run_app_identity(chk: Mapping[str, Any]) -> tuple[str, str]:
@@ -267,8 +273,11 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
     return all_statuses
 
 
-def _gh_check_ci_passed(repo: str, sha: str, *, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
+def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
+    if pr_number is None:
+        return False
+    target_pr = _check_int(pr_number, "pr_number", min_value=1)
     gh_token = os.environ.get("GITHUB_TOKEN") or None
     checks_token = os.environ.get("CODE_MOWER_CHECKS_READ_TOKEN") or gh_token
     run_cmd = runner if runner is not None else _runner_with_token(gh_token)
@@ -298,20 +307,23 @@ def _gh_check_ci_passed(repo: str, sha: str, *, gate_context: str = "code-mower/
     latest_chks = _latest_by_key(non_gate_chks, _check_run_key)
     if any(str(c.get("status") or "").lower() != "completed" or str(c.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for c in latest_chks.values()):
         return False
+    pr_ok_runs = [
+        r for r in latest_runs.values()
+        if str(r.get("conclusion") or "").lower() == "success"
+        and str(r.get("event") or "").strip().lower() == "pull_request"
+        and _run_matches_pr(r, target_pr)
+    ]
     if expected_wfs := tuple(w.strip().lower() for w in ci_workflows if w and w.strip()):
         for wf in expected_wfs:
-            if not any(
-                str(r.get("conclusion") or "").lower() == "success"
-                and str(r.get("event") or "").strip().lower() == "pull_request"
-                and wf in {str(r.get("name") or "").strip().lower(), str(r.get("path") or "").strip().lower()}
-                for r in latest_runs.values()
-            ):
+            matched = (
+                any(str(r.get("path") or "").strip().lower() == wf for r in pr_ok_runs)
+                if wf.startswith(".github/workflows/")
+                else any(wf in {str(r.get("name") or "").strip().lower(), str(r.get("path") or "").strip().lower()} for r in pr_ok_runs)
+            )
+            if not matched:
                 return False
         return True
-    return (
-        any(str(r.get("conclusion") or "").lower() == "success" and str(r.get("event") or "").strip().lower() == "pull_request" for r in latest_runs.values())
-        or any(str(c.get("conclusion") or "").lower() == "success" and _check_run_app_identity(c)[1] == "github-actions" for c in latest_chks.values())
-    )
+    return bool(pr_ok_runs)
 
 
 def _resolve_posting_actor_login(*, app_token_active: bool = False, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> str | None:
@@ -389,31 +401,37 @@ def evaluate_and_graduate_from_gate(
         author, body = str(((comment.get("user") or {}).get("login")) or ""), str(comment.get("body") or "")
         if not _FULL_SHA_RE.fullmatch(reviewed_sha := audit_labeler_lib.audit_comment_head_sha(body).strip().lower()):
             continue
-        ts = str(comment.get("updated_at") or comment.get("updatedAt") or comment.get("created_at") or comment.get("createdAt") or "")
+        created_ts = str(comment.get("created_at") or comment.get("createdAt") or "")
+        updated_ts = str(comment.get("updated_at") or comment.get("updatedAt") or created_ts)
+        cid = _non_bool_int(comment.get("id")) or 0
         for lane in lanes:
             lane_id = str(lane.get("id") or "")
             if not lane_id or not (verdict := audit_labeler_lib.terminal_audit_trailer_verdict(lane, body, decisions=decisions)) or not trusted_comment_author(lane, author, body, comment.get("id"), reviewed_sha):
                 continue
-            if reviewed_sha == target_sha and current_verdict_comment_ids is not None and current_verdict_comment_ids.get(lane_id) != (_non_bool_int(comment.get("id")) or 0):
+            if reviewed_sha == target_sha and current_verdict_comment_ids is not None and current_verdict_comment_ids.get(lane_id) != cid:
                 continue
-            raw_entries.append((reviewed_sha, lane_id, verdict, *_parse_audit_comment_findings(body, verdict=verdict, lane_id=lane_id), ts, idx))
+            raw_entries.append((reviewed_sha, lane_id, verdict, *_parse_audit_comment_findings(body, verdict=verdict, lane_id=lane_id), updated_ts, created_ts, cid, idx))
             break
     required_ids = {str(ln.get("id") or "") for ln in required_lanes if isinstance(ln, Mapping) and ln.get("id")}
-    current_latest: dict[str, tuple[tuple[tuple[int, float], int], tuple[Any, ...]]] = {}
+    current_latest: dict[str, tuple[tuple[tuple[int, float], int, int], tuple[Any, ...]]] = {}
     for entry in raw_entries:
-        if entry[0] == target_sha and (entry[1] not in current_latest or (_parse_timestamp(entry[9]), entry[10]) >= current_latest[entry[1]][0]):
-            current_latest[entry[1]] = ((_parse_timestamp(entry[9]), entry[10]), entry)
+        if entry[0] == target_sha:
+            rank = (_parse_timestamp(entry[9]), entry[11], entry[12])
+            if entry[1] not in current_latest or rank >= current_latest[entry[1]][0]:
+                current_latest[entry[1]] = (rank, entry)
     required_ids |= {lid for lid, (_, ent) in current_latest.items() if ent[2] == "blocked"}
     if not required_ids or not required_ids.issubset(current_latest) or any(current_latest[lid][1][3] > 0 or current_latest[lid][1][4] > 0 for lid in required_ids) or sum(current_latest[lid][1][5] for lid in required_ids) <= 0:
         return None
-    head_first_ts: dict[str, tuple[tuple[int, float], int]] = {}
+    head_first: dict[str, tuple[tuple[tuple[int, float], int, int], str]] = {}
     for entry in raw_entries:
-        if entry[1] in required_ids and (pts := _parse_timestamp(entry[9]))[0] == 1 and (key := (pts, entry[10])) < head_first_ts.get(entry[0], ((2, 0.0), 0)):
-            head_first_ts[entry[0]] = key
-    ordered_shas = [sha for sha, _ in sorted(head_first_ts.items(), key=lambda kv: kv[1])]
+        if entry[1] in required_ids and (pts := _parse_timestamp(entry[10]))[0] == 1:
+            key = (pts, entry[11], entry[12])
+            if entry[0] not in head_first or key < head_first[entry[0]][0]:
+                head_first[entry[0]] = (key, entry[10])
+    ordered_shas = [sha for sha, _ in sorted(head_first.items(), key=lambda kv: kv[1][0])]
     if target_sha not in ordered_shas or len(ordered_shas := ordered_shas[: ordered_shas.index(target_sha) + 1]) < cfg.p2_round_limit:
         return None
-    compare_fn, ci_fn = compare_heads or _gh_compare_heads, check_ci_passed or (lambda r, s: _gh_check_ci_passed(r, s, gate_context=gate_context, ci_workflows=ci_workflows))
+    compare_fn, ci_fn = compare_heads or _gh_compare_heads, check_ci_passed or (lambda r, s: _gh_check_ci_passed(r, s, pr_number=pr_num, gate_context=gate_context, ci_workflows=ci_workflows))
     diff_by_sha: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {ordered_shas[0]: ((), ())}
     reset_idx = 0
     for idx in range(1, len(ordered_shas)):
@@ -426,7 +444,22 @@ def evaluate_and_graduate_from_gate(
     if len(verified_shas) < cfg.p2_round_limit:
         return None
     ci_by_sha = {sha: bool(ci_fn(repo_slug, sha)) for sha in verified_shas}
-    records = [AuditRoundRecord(e[0], e[1], e[3], e[4], e[5], ci_by_sha[e[0]], e[6], e[9], e[7], diff_by_sha[e[0]][0], diff_by_sha[e[0]][1]) for e in raw_entries if e[0] in ci_by_sha and e[1] in required_ids]
+    latest_by_hl: dict[tuple[str, str], tuple[tuple[tuple[int, float], int, int], tuple[Any, ...]]] = {}
+    hl_counts: dict[tuple[str, str], list[int]] = {}
+    for e in raw_entries:
+        if e[0] not in ci_by_sha or e[1] not in required_ids:
+            continue
+        hl = (e[0], e[1])
+        st = hl_counts.setdefault(hl, [0, 0])
+        ut = _parse_timestamp(e[9])
+        st[0] += 1
+        st[1] += int(ut[0] == 0)
+        rank = (ut, e[11], e[12])
+        if hl not in latest_by_hl or rank >= latest_by_hl[hl][0]:
+            latest_by_hl[hl] = (rank, e)
+    if any(cnt > 1 and bad > 0 for cnt, bad in hl_counts.values()):
+        return None
+    records = [AuditRoundRecord(e[0], e[1], e[3], e[4], e[5], ci_by_sha[e[0]], e[6], head_first[e[0]][1], e[7], diff_by_sha[e[0]][0], diff_by_sha[e[0]][1]) for _, e in latest_by_hl.values()]
     evaluation = evaluate_p2_cap(records, current_head_sha=target_sha, p2_round_limit=cfg.p2_round_limit, require_owner=cfg.p2_limit_require_owner, required_lanes=required_ids, current_ci_passed=ci_by_sha.get(target_sha, False))
     if not evaluation.eligible and not evaluation.owner_decision_required:
         return None

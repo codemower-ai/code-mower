@@ -85,16 +85,17 @@ class P2GateWiringTests(unittest.TestCase):
 
     def test_init_renders_p2_cap_json_ci_triggers_and_parser_fails_closed(self) -> None:
         base = config.load_config(STARTER_CFG)
-        for patch, exp, exp_wfs in (({}, {"ci_workflows": ["Code Mower CI"], "owner_decision_label": "owner-decision", "p2_followup_issue": "auto", "p2_limit_require_owner": False, "p2_round_limit": 6}, ["Code Mower Local CLI Audits", "Code Mower CI"]), ({"p2_round_limit": None, "p2_limit_require_owner": True, "p2_followup_issue": 42}, {"owner_decision_label": "owner-decision", "p2_followup_issue": 42, "p2_limit_require_owner": True, "p2_round_limit": None}, ["Code Mower Local CLI Audits"])):
+        for patch, exp, exp_wfs in (({}, {"ci_workflows": [".github/workflows/ci.yml"], "owner_decision_label": "owner-decision", "p2_followup_issue": "auto", "p2_limit_require_owner": False, "p2_round_limit": 6}, ["Code Mower Local CLI Audits", "Code Mower CI"]), ({"p2_round_limit": None, "p2_limit_require_owner": True, "p2_followup_issue": 42}, {"owner_decision_label": "owner-decision", "p2_followup_issue": 42, "p2_limit_require_owner": True, "p2_round_limit": None}, ["Code Mower Local CLI Audits"])):
             plan = init.render_init_plan({**base, "audit": {**base["audit"], **patch}}, "recommended", repo_root=ROOT)
             entry = next(e for e in plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             parsed_wf = yaml.safe_load(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), entry))
             self.assertEqual((json.loads(parsed_wf["env"]["CODE_MOWER_P2_CAP_JSON"]), (parsed_wf.get("on") or parsed_wf.get(True))["workflow_run"]["workflows"], parsed_wf["permissions"]["checks"]), (exp, exp_wfs, "read"))
-        # Thin/standalone discovery subscribes to all PR CI workflows (named + unnamed + filtered) while requiring only unconditional ones in ci_workflows; checks token auto-enables only on >= v1.11.0 (not raw SHAs), preserves explicit SHA opt-in, and merges on upgrade with existing secrets.
+        # Thin/standalone discovery subscribes to all PR CI display names while requiring only distinct unconditional repo-relative paths in ci_workflows; checks token auto-enables only on >= v1.11.0 (not raw SHAs), preserves explicit SHA opt-in, and merges on upgrade with existing secrets.
         with tempfile.TemporaryDirectory() as thin_tmp:
             troot = Path(thin_tmp)
             (troot / ".github/workflows").mkdir(parents=True)
             (troot / ".github/workflows/ci.yml").write_text("name: Repo CI\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
+            (troot / ".github/workflows/ci2.yml").write_text("name: Repo CI\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
             (troot / ".github/workflows/unnamed.yml").write_text("on:\n  pull_request:\njobs: {}\n", encoding="utf-8")
             (troot / ".github/workflows/docs.yml").write_text("name: Docs CI\non:\n  pull_request:\n    paths: ['docs/**']\njobs: {}\n", encoding="utf-8")
             (troot / ".github/workflows/rel.yml").write_text("name: Rel CI\non:\n  pull_request:\n    branches: [release/*]\njobs: {}\n", encoding="utf-8")
@@ -102,7 +103,7 @@ class P2GateWiringTests(unittest.TestCase):
             std_plan = init.render_init_plan(base, "recommended", repo_root=troot)
             std_entry = next(e for e in std_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             std_wf = yaml.safe_load(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), std_entry))
-            self.assertEqual(((std_wf.get("on") or std_wf.get(True))["workflow_run"]["workflows"], json.loads(std_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["ci_workflows"]), (["Code Mower Local CLI Audits", "Repo CI", "Docs CI", "Label CI", "Rel CI", ".github/workflows/unnamed.yml"], ["Repo CI", ".github/workflows/unnamed.yml"]))
+            self.assertEqual(((std_wf.get("on") or std_wf.get(True))["workflow_run"]["workflows"], json.loads(std_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["ci_workflows"]), (["Code Mower Local CLI Audits", "Repo CI", "Docs CI", "Label CI", "Rel CI", ".github/workflows/unnamed.yml"], [".github/workflows/ci.yml", ".github/workflows/ci2.yml", ".github/workflows/unnamed.yml"]))
             thin_v110, thin_v111, thin_sha, thin_off = (init.render_init_plan(base, "thin", repo_root=troot, reusable_gate_ref="v1.10.0"), init.render_init_plan(base, "thin", repo_root=troot, reusable_gate_ref="v1.11.0"), init.render_init_plan(base, "thin", repo_root=troot, reusable_gate_ref=_sha(9)), init.render_init_plan({**base, "audit": {**base["audit"], "p2_round_limit": None}}, "thin", repo_root=troot, reusable_gate_ref="v1.11.0"))
             e110, e111, esha, eoff = (next(e for e in p.data["generated_files"] if e["path"] == ".github/workflows/code-mower.yml") for p in (thin_v110, thin_v111, thin_sha, thin_off))
             self.assertEqual(e110["workflow_run_workflows_yaml"], '"Code Mower Local CLI Audits", "Repo CI", "Docs CI", "Label CI", "Rel CI", ".github/workflows/unnamed.yml"')
@@ -126,9 +127,10 @@ class P2GateWiringTests(unittest.TestCase):
         dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=comments, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg_json, io=io, compare_heads=lambda _r, p, c: diffs.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: posted.append(b), add_pr_label=lambda _r, _p, lbl: labeled.append(lbl), posting_actor_login=app_actor)
         assert dec is not None
         self.assertEqual((dec.gate_state, dec.gate_description, dec.followup_issue_ref, len(posted), len(io.comments[888])), ("success", "P0/P1 clean; P2 cap 6/6 reached (logged to #888)", f"{REPO}#888", 1, 1))
-        # App actor rerun deduplicates both follow-up issue comment and PR graduation comment.
-        dec2 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=[*comments, {"id": 999, "user": {"login": app_actor}, "body": posted[0]}], labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg_json, io=io, compare_heads=lambda _r, p, c: diffs.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: posted.append(b), posting_actor_login=app_actor)
-        self.assertEqual((dec2.gate_state if dec2 else "", len(posted), len(io.comments[888])), ("success", 1, 1))
+        # App actor rerun deduplicates both follow-up issue comment and PR graduation comment; editing an older head's comment (updated_at after target head) does not reorder or drop it.
+        edited_comments = [{**c, "updated_at": "2026-04-01T23:00:00Z"} if c["id"] == 101 else c for c in comments]
+        dec2 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=[*edited_comments, {"id": 999, "user": {"login": app_actor}, "body": posted[0]}], labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg_json, io=io, compare_heads=lambda _r, p, c: diffs.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: posted.append(b), posting_actor_login=app_actor)
+        self.assertEqual((dec2.gate_state if dec2 else "", dec2.counted_rounds if dec2 else 0, len(posted), len(io.comments[888])), ("success", 6, 1, 1))
         # GraphQL viewer actor resolution for GitHub App token vs Actions token, and fail-closed when unresolved.
         self.assertEqual((p2_gate_bridge._resolve_posting_actor_login(app_token_active=False), p2_gate_bridge._resolve_posting_actor_login(app_token_active=True, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, '{"data":{"viewer":{"__typename":"Bot","login":"code-mower-app"}}}', "")), p2_gate_bridge._resolve_posting_actor_login(app_token_active=True, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 1, "", "err"))), ("github-actions[bot]", "code-mower-app[bot]", None))
         unresolved_io, unresolved_posts = _FakeIO(open_issue=None, next_issue=889), []
@@ -163,42 +165,43 @@ class P2GateWiringTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "ahead", "files": [{"filename": f"src/f{i}.py", "status": "modified"} for i in range(compare_files)]}), "")
                     return subprocess.CompletedProcess(cmd, 0, '{"status":"ahead","files":[{"filename":"src/b.py","previous_filename":"src/a.py","status":"renamed"}]}' if ep.endswith(f"...{h2}") else '{"status":"diverged","files":[{"filename":"src/x.py","status":"modified"}]}', "")
                 if "/actions/runs" in ep:
-                    default_runs = '{"total_count":3,"workflow_runs":[{"id":1,"workflow_id":10,"name":"Code Mower CI","event":"pull_request","head_branch":"feat/a","path":".github/workflows/ci.yml","status":"completed","conclusion":"failure"},{"id":2,"workflow_id":10,"name":"Code Mower CI","event":"pull_request","head_branch":"feat/a","path":".github/workflows/ci.yml","status":"completed","conclusion":"success"},{"id":3,"workflow_id":20,"name":"Code Mower gate","event":"pull_request_target","path":".github/workflows/code-mower-gate.yml","status":"in_progress","conclusion":null}]}'
+                    default_runs = '{"total_count":3,"workflow_runs":[{"id":1,"workflow_id":10,"name":"Code Mower CI","event":"pull_request","head_branch":"feat/a","path":".github/workflows/ci.yml","pull_requests":[{"number":1252}],"status":"completed","conclusion":"failure"},{"id":2,"workflow_id":10,"name":"Code Mower CI","event":"pull_request","head_branch":"feat/a","path":".github/workflows/ci.yml","pull_requests":[{"number":1252}],"status":"completed","conclusion":"success"},{"id":3,"workflow_id":20,"name":"Code Mower gate","event":"pull_request_target","path":".github/workflows/code-mower-gate.yml","pull_requests":[{"number":1252}],"status":"in_progress","conclusion":null}]}'
                     return subprocess.CompletedProcess(cmd, 0, runs_json or default_runs, "")
                 if "/status?" in ep or ep.endswith("/status"):
                     return subprocess.CompletedProcess(cmd, 0, '{"total_count":2,"statuses":[{"context":"code-mower/gate","state":"failure"},{"context":"ci/lint","state":"success"}]}', "")
                 return subprocess.CompletedProcess(cmd, *checks_resp) if "/check-runs" in ep else subprocess.CompletedProcess(cmd, 0, "{}", "")
             return _run
-        # Compare rejects diverged and >=300-file truncated diffs; check-runs isolates apps/suites/events, fails closed on 403, requires real CI (not lone Vercel status), and paginates statuses.
+        # Compare rejects diverged and >=300-file truncated diffs; check-runs isolates apps/suites/events/PRs, rejects lone Vercel statuses and push-only check-runs, requires exact path match, and paginates statuses.
         ok_checks = (0, '{"total_count":3,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"failure","app":{"id":10,"slug":"ci-a"},"check_suite":{"id":100}},{"id":2,"name":"lint","status":"completed","conclusion":"success","app":{"id":10,"slug":"ci-a"},"check_suite":{"id":100}},{"id":3,"name":"publish Code Mower gate status","status":"in_progress","conclusion":null,"app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":101}}]}', "")
         cross_app_fail = (0, '{"total_count":2,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"failure","app":{"id":10,"slug":"ci-a"},"check_suite":{"id":100}},{"id":2,"name":"lint","status":"completed","conclusion":"success","app":{"id":20,"slug":"ci-b"},"check_suite":{"id":100}}]}', "")
         cross_suite_fail = (0, '{"total_count":2,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"failure","app":{"id":10,"slug":"ci-a"},"check_suite":{"id":100}},{"id":2,"name":"lint","status":"completed","conclusion":"success","app":{"id":10,"slug":"ci-a"},"check_suite":{"id":200}}]}', "")
-        pr_fail_push_pass = '{"total_count":2,"workflow_runs":[{"id":1,"workflow_id":10,"name":"Code Mower CI","event":"pull_request","head_branch":"feat/a","path":".github/workflows/ci.yml","status":"completed","conclusion":"failure"},{"id":2,"workflow_id":10,"name":"Code Mower CI","event":"push","head_branch":"feat/a","path":".github/workflows/ci.yml","status":"completed","conclusion":"success"}]}'
+        pr_fail_push_pass = '{"total_count":2,"workflow_runs":[{"id":1,"workflow_id":10,"name":"Code Mower CI","event":"pull_request","head_branch":"feat/a","path":".github/workflows/ci.yml","pull_requests":[{"number":1252}],"status":"completed","conclusion":"failure"},{"id":2,"workflow_id":10,"name":"Code Mower CI","event":"push","head_branch":"feat/a","path":".github/workflows/ci.yml","status":"completed","conclusion":"success"}]}'
         push_only_ci = '{"total_count":1,"workflow_runs":[{"id":2,"workflow_id":10,"name":"Code Mower CI","event":"push","head_branch":"feat/a","path":".github/workflows/ci.yml","status":"completed","conclusion":"success"}]}'
+        other_pr_ci = '{"total_count":1,"workflow_runs":[{"id":2,"workflow_id":10,"name":"Code Mower CI","event":"pull_request","head_branch":"feat/a","path":".github/workflows/ci.yml","pull_requests":[{"number":999}],"status":"completed","conclusion":"success"}]}'
         def vercel_only_runner(cmd: Sequence[str], _s: str | None, _t: float) -> subprocess.CompletedProcess[str]:
             ep = cmd[-1]
             if "/actions/runs" in ep:
                 return subprocess.CompletedProcess(cmd, 0, '{"total_count":0,"workflow_runs":[]}', "")
             if "/status" in ep:
                 return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"statuses":[{"context":"Vercel","state":"success"}]}', "")
-            return subprocess.CompletedProcess(cmd, 0, '{"total_count":0,"check_runs":[]}', "")
+            return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"check_runs":[{"id":1,"name":"push-job","status":"completed","conclusion":"success","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":9}}]}', "")
         def empty_ci_runner(cmd: Sequence[str], _s: str | None, _t: float) -> subprocess.CompletedProcess[str]:
             ep = cmd[-1]
             if "/actions/runs" in ep:
-                return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"event":"pull_request","path":".github/workflows/ci.yml","status":"completed","conclusion":"skipped"}]}', "")
+                return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"event":"pull_request","path":".github/workflows/ci.yml","pull_requests":[{"number":1252}],"status":"completed","conclusion":"skipped"}]}', "")
             if "/status" in ep:
                 return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"statuses":[{"context":"code-mower/gate","state":"failure"}]}', "")
             return subprocess.CompletedProcess(cmd, 0, '{"total_count":0,"check_runs":[]}', "")
         def paged_status_fail(cmd: Sequence[str], _s: str | None, _t: float) -> subprocess.CompletedProcess[str]:
             ep = cmd[-1]
             if "/actions/runs" in ep:
-                return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"event":"pull_request","path":".github/workflows/ci.yml","status":"completed","conclusion":"success"}]}', "")
+                return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"event":"pull_request","path":".github/workflows/ci.yml","pull_requests":[{"number":1252}],"status":"completed","conclusion":"success"}]}', "")
             if "/status?" in ep:
                 page1 = [{"context": f"ok-{i}", "state": "success"} for i in range(100)]
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"total_count": 101, "statuses": page1 if ep.endswith("&page=1") else [{"context": "late-fail", "state": "failure"}]}), "")
             return subprocess.CompletedProcess(cmd, 0, '{"total_count":0,"check_runs":[]}', "")
         self.assertEqual((p2_gate_bridge._gh_compare_heads(REPO, h1, h2, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_compare_heads(REPO, h2, h1, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_compare_heads(REPO, h1, h2, runner=mk_runner(ok_checks, compare_files=300))), ((("src/a.py", "src/b.py"), (("src/a.py", "src/b.py"),)), None, None))
-        self.assertEqual((p2_gate_bridge._gh_check_ci_passed(REPO, h2, ci_workflows=("Code Mower CI",), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, ci_workflows=("Code Mower CI", "Missing CI"), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, ci_workflows=("Code Mower CI",), runner=mk_runner(ok_checks, runs_json=push_only_ci)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=vercel_only_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, ci_workflows=("Code Mower CI",), runner=vercel_only_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner((1, "", "HTTP 403"))), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(cross_app_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(cross_suite_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(ok_checks, runs_json=pr_fail_push_pass)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=empty_ci_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=paged_status_fail)), (True, True, False, False, False, False, False, False, False, False, False, False))
+        self.assertEqual((p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=("Code Mower CI",), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml", ".github/workflows/ci2.yml"), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=mk_runner(ok_checks, runs_json=other_pr_ci)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=None, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(ok_checks, runs_json=push_only_ci)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=vercel_only_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=vercel_only_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=mk_runner((1, "", "HTTP 403"))), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=mk_runner(cross_app_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=mk_runner(cross_suite_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=mk_runner(ok_checks, runs_json=pr_fail_push_pass)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=empty_ci_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=paged_status_fail)), (True, True, False, False, False, False, False, False, False, False, False, False, False, False))
         # Standalone gate has checks: read; reusable gate preserves 5-key permissions while offering opt-in read-only checks token.
         for wf in (GATE_TMPL, GATE_WF):
             txt = wf.read_text(encoding="utf-8")
@@ -213,14 +216,14 @@ class P2GateWiringTests(unittest.TestCase):
             tok_gh = Path(tok_tmp) / "gh"
             tok_gh.write_text(f"#!{sys.executable}\nimport os, sys\nep, tok = sys.argv[-1], os.environ.get('GH_TOKEN', '')\n"
                               "if '/check-runs' in ep: sys.exit(0 if tok == 'checks-ro' and print('{\"total_count\":1,\"check_runs\":[{\"id\":1,\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\",\"app\":{\"id\":15368,\"slug\":\"github-actions\"},\"check_suite\":{\"id\":9}}]}') is None else 1)\n"
-                              "if '/actions/runs' in ep: sys.exit(0 if tok == 'gh-tok' and print('{\"total_count\":0,\"workflow_runs\":[]}') is None else 1)\n"
+                              "if '/actions/runs' in ep: sys.exit(0 if tok == 'gh-tok' and print('{\"total_count\":1,\"workflow_runs\":[{\"id\":1,\"workflow_id\":1,\"event\":\"pull_request\",\"path\":\".github/workflows/ci.yml\",\"pull_requests\":[{\"number\":1252}],\"status\":\"completed\",\"conclusion\":\"success\"}]}') is None else 1)\n"
                               "if '/status' in ep: sys.exit(0 if tok == 'gh-tok' and print('{\"total_count\":0,\"statuses\":[]}') is None else 1)\n"
                               "sys.exit(1)\n", encoding="utf-8")
             tok_gh.chmod(0o755)
             prev_env = {k: os.environ.get(k) for k in ("GITHUB_TOKEN", "CODE_MOWER_CHECKS_READ_TOKEN")}
             try:
                 os.environ["GITHUB_TOKEN"], os.environ["CODE_MOWER_CHECKS_READ_TOKEN"] = "gh-tok", "checks-ro"
-                self.assertTrue(p2_gate_bridge._gh_check_ci_passed(REPO, h2, gh_bin=str(tok_gh)))
+                self.assertTrue(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, gh_bin=str(tok_gh)))
             finally:
                 for k, v in prev_env.items():
                     os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
@@ -240,7 +243,7 @@ class P2GateWiringTests(unittest.TestCase):
             gh_bin.write_text(f"#!{sys.executable}\nimport json, sys\na = sys.argv[1:]\n"
                               "if a[:2] == ['issue', 'list']: print('[{\"number\":77}]')\n"
                               "elif a[0] == 'api' and '/compare/' in a[-1]: print(json.dumps({'status':'ahead','files':[{'filename':'src/f1.py','status':'modified'}]}))\n"
-                              "elif a[0] == 'api' and '/actions/runs' in a[-1]: print(json.dumps({'total_count':1,'workflow_runs':[{'id':1,'workflow_id':1,'name':'Code Mower CI','event':'pull_request','path':'.github/workflows/ci.yml','status':'completed','conclusion':'success'}]}))\n"
+                              "elif a[0] == 'api' and '/actions/runs' in a[-1]: print(json.dumps({'total_count':1,'workflow_runs':[{'id':1,'workflow_id':1,'name':'Code Mower CI','event':'pull_request','path':'.github/workflows/ci.yml','pull_requests':[{'number':1252}],'status':'completed','conclusion':'success'}]}))\n"
                               "elif a[0] == 'api' and '/status' in a[-1]: print(json.dumps({'total_count':0,'statuses':[]}))\n"
                               "elif a[0] == 'api' and '/check-runs' in a[-1]: print(json.dumps({'total_count':0,'check_runs':[]}))\n"
                               "elif a[0] == 'api' and 'POST' in a: print(json.dumps({'id':555}))\n"

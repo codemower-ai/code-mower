@@ -456,7 +456,7 @@ jobs:
                   if required and not in_flight and not audit_runs_failed and not missing_nb:
                       try:
                           from code_mower import p2_gate_bridge
-                          ci_wfs = cm_init._discover_pr_ci_workflows(Path(os.environ["CALLER_CONFIG_PATH"]).parent, unconditional_only=True)
+                          ci_wfs = cm_init._discover_pr_ci_workflows(Path(os.environ["CALLER_CONFIG_PATH"]).parent, unconditional_only=True, return_paths=True)
                           p2_cfg_json = p2_gate_bridge.p2_cap_json_from_config(cfg, owner_decision_label=owner_surface.get("owner_decision_label", ""), ci_workflows=ci_wfs)
                           cids = {lid: det.comment_id for lid, det in v_details.items() if det is not None}
                           p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=repo, pr_number=pr_num, head_sha=head_sha, lanes=gate_lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_author, p2_cap_json=p2_cfg_json, decision_authorities=tuple(authorities), current_verdict_comment_ids=cids, gate_context=ctx)
