@@ -120,18 +120,21 @@ _CI_OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _FAIL_CLOSED_FINDINGS = (1, 0, 0, (), (), ())
 _UNSAFE_OWNER_LABEL_CHARS = frozenset({"'", '"', "$", "`"})
 _SAFE_APP_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$")
-_WORKFLOW_PATH_REF_RE = re.compile(r"^(.+?\.ya?ml)@.*$", re.IGNORECASE)
+_WORKFLOW_PATH_REFS_RE = re.compile(r"^(.+\.ya?ml)@refs/.*$", re.IGNORECASE)
+_WORKFLOW_PATH_REF_RE = re.compile(r"^(.+\.ya?ml)@.*$", re.IGNORECASE)
 
 
 def _normalize_workflow_path(path: object) -> str:
-    """Strip any trailing GitHub `@<ref>` suffix from a workflow path string."""
+    """Strip any trailing GitHub `@<ref>` suffix from an Actions API workflow path."""
     text = str(path or "").strip()
     if not text:
         return ""
-    if (match := _WORKFLOW_PATH_REF_RE.match(text)) is not None:
+    if (match := _WORKFLOW_PATH_REFS_RE.match(text)) is not None:
         return match.group(1)
     if text.lower().endswith((".yml", ".yaml")):
         return text
+    if (match := _WORKFLOW_PATH_REF_RE.match(text)) is not None:
+        return match.group(1)
     return text.split("@", 1)[0] if "@" in text else text
 
 
@@ -170,12 +173,12 @@ def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: 
     effective_limit = None if "P2" not in effective_blocker_severities_from_config(config) else cfg.p2_round_limit
     lbl = _check_owner_label(owner_decision_label.strip()) if owner_decision_label and owner_decision_label.strip() else ""
     payload: dict[str, Any] = {"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": effective_limit}
-    if effective_limit is not None and (wf_list := list(_normalize_ci_workflows(ci_workflows))):
-        payload["ci_workflows"] = wf_list
+    if effective_limit is not None:
+        payload["ci_workflows"] = list(_normalize_ci_workflows(ci_workflows))
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
-def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig, str, tuple[str, ...]] | None:
+def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig, str, tuple[str, ...] | None] | None:
     """Parse and strictly validate CODE_MOWER_P2_CAP_JSON; fail closed to None."""
     if raw is None:
         return None
@@ -186,7 +189,7 @@ def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig,
         limit = parse_p2_round_limit(data["p2_round_limit"])
         req_owner = parse_p2_limit_require_owner(data["p2_limit_require_owner"]) if "p2_limit_require_owner" in data else DEFAULT_P2_LIMIT_REQUIRE_OWNER
         followup = parse_p2_followup_issue(data["p2_followup_issue"]) if "p2_followup_issue" in data else DEFAULT_P2_FOLLOWUP_ISSUE
-        ci_wfs = _normalize_ci_workflows(data["ci_workflows"]) if "ci_workflows" in data else ()
+        ci_wfs = _normalize_ci_workflows(data["ci_workflows"]) if "ci_workflows" in data else None
         return P2CapConfig(limit, req_owner, followup), (_check_owner_label(raw_lbl) if raw_lbl else ""), ci_wfs
     except (ValueError, TypeError, json.JSONDecodeError):
         return None
@@ -392,7 +395,7 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
 
 
 def _is_auxiliary_code_mower_workflow_filename(filename: str) -> bool:
-    base = Path(_normalize_workflow_path(filename)).name.lower()
+    base = Path(str(filename or "")).name.lower()
     return base in _GATE_WORKFLOW_BASENAMES or base in _AUXILIARY_WORKFLOW_BASENAMES
 
 
@@ -403,7 +406,7 @@ def _is_non_ci_code_mower_workflow(run: Mapping[str, Any], expected_wfs: Collect
     return _is_auxiliary_code_mower_workflow_filename(raw_path)
 
 
-def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] | None = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
+def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
     if pr_number is None or ci_workflows is None:
         return False

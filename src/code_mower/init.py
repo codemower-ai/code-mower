@@ -3677,11 +3677,25 @@ def render_init_plan(
             )
             accepted_p2_jsons: list[str] = [current_p2_json]
             if reusable_p2_enabled:
+                from .config import effective_blocker_severities_from_config as _eff_blockers
                 accepted_p2_jsons.append(
                     _p2_cap_json_from_config(
                         config, owner_decision_label=owner_surface["owner_decision_label"], ci_workflows=legacy_req_ci_wfs
                     )
                 )
+                if "P2" not in _eff_blockers(config, include_path_escalations=False):
+                    legacy_disabled_cfg = {**config, "audit": {**(config.get("audit") or {}), "p2_round_limit": None}}
+                    accepted_p2_jsons.append(
+                        _p2_cap_json_from_config(
+                            legacy_disabled_cfg, owner_decision_label=owner_surface["owner_decision_label"]
+                        )
+                    )
+                for candidate_json in list(accepted_p2_jsons):
+                    cand_data = json.loads(candidate_json)
+                    if isinstance(cand_data, Mapping) and cand_data.get("ci_workflows") == []:
+                        accepted_p2_jsons.append(
+                            json.dumps({k: v for k, v in cand_data.items() if k != "ci_workflows"}, separators=(",", ":"), sort_keys=True)
+                        )
             else:
                 raw_audit = dict(config.get("audit") or {})
                 if not ("p2_round_limit" in raw_audit and raw_audit["p2_round_limit"] is None):
@@ -3689,13 +3703,18 @@ def render_init_plan(
                     raw_audit.pop("policy_profile", None)
                     unfiltered_cfg = {**config, "audit": raw_audit}
                     for req_wfs in (cur_req_ci_wfs, legacy_req_ci_wfs):
-                        accepted_p2_jsons.append(
-                            _p2_cap_json_from_config(
-                                unfiltered_cfg,
-                                owner_decision_label=owner_surface["owner_decision_label"],
-                                ci_workflows=req_wfs,
-                            )
+                        enabled_json = _p2_cap_json_from_config(
+                            unfiltered_cfg,
+                            owner_decision_label=owner_surface["owner_decision_label"],
+                            ci_workflows=req_wfs,
                         )
+                        accepted_p2_jsons.append(enabled_json)
+                        if not req_wfs:
+                            en_data = json.loads(enabled_json)
+                            if isinstance(en_data, Mapping) and en_data.get("ci_workflows") == []:
+                                accepted_p2_jsons.append(
+                                    json.dumps({k: v for k, v in en_data.items() if k != "ci_workflows"}, separators=(",", ":"), sort_keys=True)
+                                )
             _ctx_pol = _normalize_context_policy(config.get("context"))
             gate_lanes_json = json.dumps(
                 [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")],

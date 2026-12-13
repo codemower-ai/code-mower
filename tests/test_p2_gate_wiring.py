@@ -107,10 +107,12 @@ class P2GateWiringTests(unittest.TestCase):
             entry = next(e for e in plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             parsed_wf = yaml.safe_load(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), entry))
             self.assertEqual((json.loads(parsed_wf["env"]["CODE_MOWER_P2_CAP_JSON"]), (parsed_wf.get("on") or parsed_wf.get(True))["workflow_run"]["workflows"], parsed_wf["permissions"].get("checks")), (exp, exp_wfs, exp_checks))
-        # When neither repo-wide policy nor any path policy can escalate P2 to blocking, P2 cap auto-disables; explicit path_profile_rules re-enable it.
+        # When neither repo-wide policy nor any path policy can escalate P2 to blocking, P2 cap auto-disables; explicit path_profile_rules re-enable it; mandatory critical-path escalations cannot be downgraded.
         solo_cfg = {**base, "audit": {**base["audit"], "policy_profile": "solo"}}
         p01_cfg = {**base, "audit": {**base["audit"], "blocker_severities": ["P0", "P1"]}}
         self.assertEqual(config.effective_blocker_severities_from_config(solo_cfg, include_path_escalations=False), frozenset({"P0", "P1"}))
+        downgrade_all = {prefix: "solo" for prefix in policy_profiles.DEFAULT_CRITICAL_REGULATED_PREFIXES}
+        self.assertEqual(config.effective_blocker_severities_from_config(solo_cfg, path_profile_rules=downgrade_all), frozenset({"P0", "P1", "P2"}))
         with mock.patch.object(policy_profiles, "DEFAULT_CRITICAL_REGULATED_PATH_PROFILES", {}):
             self.assertEqual(config.effective_blocker_severities_from_config(solo_cfg), frozenset({"P0", "P1"}))
             self.assertEqual(config.effective_blocker_severities_from_config(p01_cfg), frozenset({"P0", "P1"}))
@@ -417,10 +419,38 @@ class P2GateWiringTests(unittest.TestCase):
             (td / ".github/workflows/code-mower-gate.yml").write_text(v1110_shadow_gate.replace('\\"p2_round_limit\\":6', '\\"p2_round_limit\\":9'), encoding="utf-8")
             with self.assertRaises(init.ConfigError):
                 init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td, reusable_gate_ref="v1.11.1")
+            # codex:259fb3ea9f5fb259f031: Converting a legacy v1.11.1/v1.11.2 standalone gate (p2_round_limit: null under blocker_severities: [P0, P1] or solo) to a thin reusable caller succeeds cleanly, while hand-edited values are still rejected.
+            legacy_p01_disabled_gate = sh_gate.replace(
+                '\\"ci_workflows\\":[\\".github/workflows/ci.yml\\"],\\"owner_decision_label\\":\\"owner-decision\\",\\"p2_followup_issue\\":\\"auto\\",\\"p2_limit_require_owner\\":false,\\"p2_round_limit\\":6',
+                '\\"owner_decision_label\\":\\"owner-decision\\",\\"p2_followup_issue\\":\\"auto\\",\\"p2_limit_require_owner\\":false,\\"p2_round_limit\\":null',
+            )
+            for cfg_patch in ('  blocker_severities: ["P0", "P1"]', "  policy_profile: solo"):
+                (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8").replace('  # blocker_severities: ["P0", "P1", "P2"]', cfg_patch), encoding="utf-8")
+                (td / ".github/workflows/code-mower-gate.yml").write_text(legacy_p01_disabled_gate, encoding="utf-8")
+                conv_plan = init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td, reusable_gate_ref="v1.11.1")
+                self.assertTrue(any(e["path"] == ".github/workflows/code-mower-gate.yml" for e in conv_plan.data["generated_files"]))
+            (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8").replace('  # blocker_severities: ["P0", "P1", "P2"]', '  blocker_severities: ["P0", "P1"]'), encoding="utf-8")
+            (td / ".github/workflows/code-mower-gate.yml").write_text(legacy_p01_disabled_gate.replace('\\"p2_limit_require_owner\\":false', '\\"p2_limit_require_owner\\":true'), encoding="utf-8")
+            with self.assertRaises(init.ConfigError):
+                init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td, reusable_gate_ref="v1.11.1")
+            # Zero-CI standalone gate upgrading from legacy v1.11.2 (omitted ci_workflows) cleanly populates explicit ci_workflows: [] and converts to thin cleanly.
+            (td / ".github/workflows/ci.yml").unlink()
+            (td / ".github/workflows/private-standalone-shadow.yml").unlink()
+            (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
+            zero_entry = next(e for e in init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(json.loads(zero_entry["p2_cap_json"])["ci_workflows"], [])
+            legacy_zero_gate = init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), {**zero_entry, "p2_cap_json": json.dumps({"owner_decision_label": "owner-decision", "p2_followup_issue": "auto", "p2_limit_require_owner": False, "p2_round_limit": 6}, separators=(",", ":"), sort_keys=True)})
+            (td / ".github/workflows/code-mower-gate.yml").write_text(legacy_zero_gate, encoding="utf-8")
+            rep_z, rc_z = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+            z_wf = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
+            self.assertTrue(rc_z == 0 and not rep_z.get("manual_review") and json.loads(z_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["ci_workflows"] == [], msg=f"zero-CI legacy upgrade failed: {rep_z}")
+            (td / ".github/workflows/code-mower-gate.yml").write_text(legacy_zero_gate, encoding="utf-8")
+            z_thin_plan = init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td, reusable_gate_ref="v1.11.1")
+            self.assertTrue(any(e["path"] == ".github/workflows/code-mower-gate.yml" for e in z_thin_plan.data["generated_files"]))
 
     def test_v112_workflow_path_ref_stripping_and_zero_ci_repo_graduation(self) -> None:
         h2 = _sha(2)
-        # 1. codex:49d18a1ffb45ed2eac49: Strip trailing @<ref> suffixes before matching workflow paths and auxiliary basenames.
+        # 1. codex:49d18a1ffb45ed2eac49 & codex:ecb7c64c2887e7410329: Strip trailing @<ref> suffixes on API paths while preserving literal filenames containing '.yml@'.
         for raw, exp in (
             (".github/workflows/ci.yml", ".github/workflows/ci.yml"),
             (".github/workflows/ci.yml@refs/heads/main", ".github/workflows/ci.yml"),
@@ -428,12 +458,22 @@ class P2GateWiringTests(unittest.TestCase):
             (".github/workflows/ci.yml@refs/heads/branch.yml", ".github/workflows/ci.yml"),
             (".github/workflows/foo@bar.yml", ".github/workflows/foo@bar.yml"),
             (".github/workflows/foo@bar.yml@refs/tags/v1", ".github/workflows/foo@bar.yml"),
+            (".github/workflows/code-mower-gate.yml@integration.yml", ".github/workflows/code-mower-gate.yml@integration.yml"),
+            (".github/workflows/code-mower-gate.yml@integration.yml@refs/heads/main", ".github/workflows/code-mower-gate.yml@integration.yml"),
             ("dynamic/codeql@refs/heads/main", "dynamic/codeql"),
         ):
             self.assertEqual(p2_gate_bridge._normalize_workflow_path(raw), exp, msg=raw)
-        self.assertTrue(p2_gate_bridge._is_auxiliary_code_mower_workflow_filename(".github/workflows/code-mower-gate.yml@refs/heads/main"))
+        self.assertFalse(p2_gate_bridge._is_auxiliary_code_mower_workflow_filename("code-mower-gate.yml@integration.yml"))
+        self.assertFalse(p2_gate_bridge._is_auxiliary_code_mower_workflow_filename(".github/workflows/code-mower-gate.yml@refs/heads/main"))
+        self.assertTrue(p2_gate_bridge._is_auxiliary_code_mower_workflow_filename(".github/workflows/code-mower-gate.yml"))
         self.assertTrue(p2_gate_bridge._is_non_ci_code_mower_workflow({"path": ".github/workflows/needs-owner-notify.yml@refs/heads/main", "name": "Notify"}, (".github/workflows/ci.yml",)))
+        self.assertFalse(p2_gate_bridge._is_non_ci_code_mower_workflow({"path": ".github/workflows/code-mower-gate.yml@integration.yml@refs/heads/main", "name": "Integration"}, (".github/workflows/ci.yml",)))
         self.assertFalse(p2_gate_bridge._is_non_ci_code_mower_workflow({"path": ".github/workflows/ci.yml@refs/heads/main", "name": "CI"}, (".github/workflows/ci.yml",)))
+        with tempfile.TemporaryDirectory() as lit_tmp:
+            lroot = Path(lit_tmp)
+            (lroot / ".github/workflows").mkdir(parents=True)
+            (lroot / ".github/workflows/code-mower-gate.yml@integration.yml").write_text("name: Gate Integration\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
+            self.assertIn(".github/workflows/code-mower-gate.yml@integration.yml", init._discover_pr_ci_workflows(lroot, unconditional_only=True, return_paths=True))
 
         def _mk_runner(runs: list[dict], checks: list[dict], statuses: list[dict]):
             def _run(cmd: Sequence[str], _s: str | None, _t: float) -> subprocess.CompletedProcess[str]:
@@ -481,17 +521,31 @@ class P2GateWiringTests(unittest.TestCase):
         ):
             self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=[], runner=_mk_runner(bad_runs, bad_checks, bad_statuses)))
         self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=("",), runner=_mk_runner([], [], [])))
-        # End-to-end graduation on a zero-CI repo succeeds cleanly with explicit ci_workflows: [].
+        # codex:16c7a790bbb257fdcfcd: parse_p2_cap_json distinguishes omitted ci_workflows (None -> fail closed) from explicit [] (() -> zero-CI graduation), and p2_cap_json_from_config emits [] explicitly.
+        base_cfg = config.load_config(STARTER_CFG)
+        emitted_zero = json.loads(p2_gate_bridge.p2_cap_json_from_config(base_cfg, ci_workflows=()))
+        self.assertEqual(emitted_zero["ci_workflows"], [])
+        self.assertIsNone(p2_gate_bridge.parse_p2_cap_json('{"p2_round_limit":6}')[2])  # type: ignore[index]
+        self.assertEqual(p2_gate_bridge.parse_p2_cap_json('{"p2_round_limit":6,"ci_workflows":[]}')[2], ())  # type: ignore[index]
+        self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, runner=_mk_runner([], [], [])))
+        # End-to-end graduation on a zero-CI repo fails closed when ci_workflows is omitted and succeeds cleanly with explicit ci_workflows: [].
         comments6, diffs6 = _rounds_fixture(6)
+        omitted_ci_cfg = json.dumps({"p2_round_limit": 6, "p2_limit_require_owner": False, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"})
+        with mock.patch.object(p2_gate_bridge, "_default_runner", side_effect=_mk_runner(aux_only_runs, aux_only_checks, gate_only_statuses)):
+            self.assertIsNone(p2_gate_bridge.evaluate_and_graduate_from_gate(
+                repo=REPO, pr_number=22, head_sha=_sha(6), lanes=LANES, required_lanes=LANES, comments=comments6, labels={"claude-audit-done"},
+                trusted_comment_author=lambda _ln, a, _b, _cid, _s: a in {"codex-audit-bot", "claude-audit-bot"},
+                p2_cap_json=omitted_ci_cfg, io=_FakeIO(open_issue=None, next_issue=611), compare_heads=lambda _r, p, c: diffs6.get((p, c)),
+            ))
         zero_ci_cfg = json.dumps({"ci_workflows": [], "p2_round_limit": 6, "p2_limit_require_owner": False, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"})
         zero_io, zero_posts = _FakeIO(open_issue=None, next_issue=612), []
-        dec_zero = p2_gate_bridge.evaluate_and_graduate_from_gate(
-            repo=REPO, pr_number=22, head_sha=_sha(6), lanes=LANES, required_lanes=LANES, comments=comments6, labels={"claude-audit-done"},
-            trusted_comment_author=lambda _ln, a, _b, _cid, _s: a in {"codex-audit-bot", "claude-audit-bot"},
-            p2_cap_json=zero_ci_cfg, io=zero_io, compare_heads=lambda _r, p, c: diffs6.get((p, c)),
-            check_ci_passed=lambda r, s: p2_gate_bridge._gh_check_ci_passed(r, s, pr_number=22, ci_workflows=[], runner=_mk_runner(aux_only_runs, aux_only_checks, gate_only_statuses)),
-            post_pr_comment=lambda _r, _p, b: zero_posts.append(b),
-        )
+        with mock.patch.object(p2_gate_bridge, "_runner_with_token", return_value=_mk_runner(aux_only_runs, aux_only_checks, gate_only_statuses)):
+            dec_zero = p2_gate_bridge.evaluate_and_graduate_from_gate(
+                repo=REPO, pr_number=22, head_sha=_sha(6), lanes=LANES, required_lanes=LANES, comments=comments6, labels={"claude-audit-done"},
+                trusted_comment_author=lambda _ln, a, _b, _cid, _s: a in {"codex-audit-bot", "claude-audit-bot"},
+                p2_cap_json=zero_ci_cfg, io=zero_io, compare_heads=lambda _r, p, c: diffs6.get((p, c)),
+                post_pr_comment=lambda _r, _p, b: zero_posts.append(b),
+            )
         assert dec_zero is not None
         self.assertEqual((dec_zero.gate_state, dec_zero.action, dec_zero.followup_issue_ref, len(zero_posts)), ("success", "graduated", f"{REPO}#612", 1))
 

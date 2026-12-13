@@ -230,8 +230,10 @@ def effective_blocker_severities_from_config(
         return effective
     escalated = set(effective)
     rules = dict(policy_profiles.DEFAULT_CRITICAL_REGULATED_PATH_PROFILES)
+    critical_cf = {pat.casefold() for pat in policy_profiles.DEFAULT_CRITICAL_REGULATED_PATH_PROFILES}
     if path_profile_rules:
-        rules.update(policy_profiles.parse_path_profile_rules(path_profile_rules))
+        for pat, prof in policy_profiles.parse_path_profile_rules(path_profile_rules).items():
+            rules[pat] = "regulated" if pat.casefold() in critical_cf else prof
     for profile_name in rules.values():
         escalated.update(policy_profiles.resolve_policy_profile(profile_name).blocking_severities)
     return frozenset(escalated)
