@@ -521,6 +521,56 @@ def evaluate_p2_cap(
                     pools[:] = updated_pools
                 withheld = raw_reduction - net_reduction
                 if relocated_pairs:
+                    # codex:bb3f32eafbcf766cd616: Also inherit provenance from zero-budget (or unconsumed) pools when a relocated finding moves onward.
+                    needed_srcs: dict[str, int] = {}
+                    for src_p, _dst in relocated_pairs:
+                        needed_srcs[src_p] = needed_srcs.get(src_p, 0) + 1
+                    for src_p, need in sorted(needed_srcs.items()):
+                        already = sum(
+                            sum(per_idx[0].values()) if per_idx else 0
+                            for _bidx, per_idx in consumed_chains.get(src_p, ())
+                        )
+                        rem_need = max(0, need - already)
+                        if rem_need <= 0:
+                            continue
+                        kept_pools: list[_RelocPool] = []
+                        for pool in pools:
+                            if rem_need > 0 and pool.dst_counts.get(src_p, 0) > 0:
+                                take_prov = min(rem_need, pool.dst_counts[src_p])
+                                rem_need -= take_prov
+                                per_idx_srcs: list[dict[str, int]] = []
+                                if pool.budget == 0:
+                                    pool.dst_counts[src_p] -= take_prov
+                                    if pool.dst_counts[src_p] == 0:
+                                        del pool.dst_counts[src_p]
+                                    for pm in pool.pairs_by_idx:
+                                        taken_srcs: dict[str, int] = {}
+                                        rem_d = take_prov
+                                        for sp, dp in sorted(k for k in pm if k[1] == src_p):
+                                            if rem_d <= 0:
+                                                break
+                                            take_pair = min(rem_d, pm[(sp, dp)])
+                                            pm[(sp, dp)] -= take_pair
+                                            if pm[(sp, dp)] == 0:
+                                                del pm[(sp, dp)]
+                                            taken_srcs[sp] = taken_srcs.get(sp, 0) + take_pair
+                                            rem_d -= take_pair
+                                        per_idx_srcs.append(taken_srcs)
+                                else:
+                                    for pm in pool.pairs_by_idx:
+                                        taken_srcs = {}
+                                        rem_d = take_prov
+                                        for sp, dp in sorted(k for k in pm if k[1] == src_p):
+                                            if rem_d <= 0:
+                                                break
+                                            take_pair = min(rem_d, pm[(sp, dp)])
+                                            taken_srcs[sp] = taken_srcs.get(sp, 0) + take_pair
+                                            rem_d -= take_pair
+                                        per_idx_srcs.append(taken_srcs)
+                                consumed_chains.setdefault(src_p, []).append((pool.before_idx, per_idx_srcs))
+                            if pool.budget > 0 or any(pool.pairs_by_idx):
+                                kept_pools.append(pool)
+                        pools[:] = kept_pools
                     dst_counts_new: dict[str, int] = {}
                     for _src, dst in relocated_pairs:
                         dst_counts_new[dst] = dst_counts_new.get(dst, 0) + 1

@@ -369,7 +369,17 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ev_chain_dc = p2_cap.evaluate_p2_cap(chain_dc, current_head_sha=h4, p2_round_limit=2)
         ev_chain_fix = p2_cap.evaluate_p2_cap([*chain_dc[:3], _rec(h4, "codex", 0, 0, 3, True, (c2, c3, c5), "2026-04-01T10:04:00Z", files=((c2, "src/b.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/d.py",))], current_head_sha=h4, p2_round_limit=2)
         self.assertEqual((ev_chain_dc.counted_rounds, ev_chain_dc.resolved_progress_count, ev_chain_fix.counted_rounds, ev_chain_fix.resolved_progress_count), (1, 0, 2, 1))
-        # (d) Destination first appeared between h1 and relocation (0 < first[b] < before_idx): fixing relocated c1 on b still earns 1 credit.
+        # (d) codex:bb3f32eafbcf766cd616: Zero-budget relocation a->b preserves provenance a when a subsequent positive-budget move shifts b->d.
+        c6 = _fid("codex", 6)
+        zero_budget_chain = [
+            _rec(h1, "codex", 0, 0, 3, True, (c1, c3, c5), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 4, True, (c6, c1, c3, c5), "2026-04-01T10:02:00Z", files=((c6, "src/a.py"), (c1, "src/b.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 5, True, (c6, c1, c3, c4, c5), "2026-04-01T10:03:00Z", files=((c6, "src/a.py"), (c1, "src/d.py"), (c3, "src/d.py"), (c4, "src/d.py"), (c5, "src/z.py")), changed=("src/b.py",)),
+            _rec(h4, "codex", 0, 0, 3, True, (c1, c3, c5), "2026-04-01T10:04:00Z", files=((c1, "src/d.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py", "src/d.py")),
+        ]
+        ev_zb_chain = p2_cap.evaluate_p2_cap(zero_budget_chain, current_head_sha=h4, p2_round_limit=2)
+        self.assertEqual((ev_zb_chain.counted_rounds, ev_zb_chain.resolved_progress_count), (1, 0))
+        # (e) Destination first appeared between h1 and relocation (0 < first[b] < before_idx): fixing relocated c1 on b still earns 1 credit.
         mid_first_b = [
             _rec(h1, "codex", 0, 0, 2, True, (c1, c5), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c5, "src/z.py")), changed=("src/a.py",)),
             _rec(h2, "codex", 0, 0, 3, True, (c1, c2, c5), "2026-04-01T10:02:00Z", files=((c1, "src/a.py"), (c2, "src/b.py"), (c5, "src/z.py")), changed=("src/b.py",)),
