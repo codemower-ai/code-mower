@@ -556,7 +556,7 @@ jobs:
                   return False
               verdicts = set()
               for m in re.finditer(
-                  r"(?im)^\s*(?:verdict|status)\s*[:=]\s*`?(pass|blocked)`?\b",
+                  r"(?im)^\s*head\s+sha\s*[:=]\s*`?[0-9a-f]{7,40}`?\s*\r?\n\s*verdict\s*[:=]\s*`?(pass|blocked)`?\b",
                   body_low,
               ):
                   verdicts.add(m.group(1).upper())

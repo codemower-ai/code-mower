@@ -48,7 +48,7 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.2",
-        "base_sha256": "8d7601c905f5636f195cd0db4da06abfda12ebd3774f9dd70b9d176d4e6749e6",
+        "base_sha256": "d30c1626d30c3c2610a2dd65b457b393913cdb761d3c284c5a7ba764960d562a",
         "target_sha256": "e8363562905188121ede472e88970da8abb52731a51117810f16194a24c93d30",
         "hunks": [
           [

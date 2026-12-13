@@ -500,6 +500,11 @@ class SyncRace1264Tests(unittest.TestCase):
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
+                ("pre_remove_preserves_done_when_prose_quotes_status_blocked", CURRENT_SHA, json.dumps([[
+                    {"id": 112, "user": {"login": "codex-audit-bot"}, "body": f"## Codex Audit: PASS\nHead SHA: {CURRENT_SHA}\nSummary quotes prior finding:\nStatus: BLOCKED\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
             ):
                 with self.subTest(pre_case=pre_case):
                     pdir = root_tmp / pre_case
