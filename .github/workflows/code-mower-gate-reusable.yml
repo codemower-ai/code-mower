@@ -62,6 +62,9 @@ on:
       CODE_MOWER_GATE_AUTOMERGE_TOKEN:
         description: "Optional token for head-pinned auto-merge queue/revocation"
         required: false
+      CODE_MOWER_GATE_CHECKS_TOKEN:
+        description: "Optional read-only token with checks:read for private-repo CI check-run verification"
+        required: false
       DISPATCH_TOKEN:
         description: "Optional fallback human automation token for auto-merge"
         required: false
@@ -134,10 +137,22 @@ jobs:
           permission-issues: write
           permission-pull-requests: write
           permission-statuses: write
+      - name: Mint optional read-only GitHub App checks token
+        id: ci-checks-token
+        if: steps.app-token-check.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.CODE_MOWER_APP_ID }}
+          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}
+          permission-checks: read
       - name: Evaluate and publish revision-bound Code Mower gate status
         env:
           PYTHONPATH: ${{ github.workspace }}/runtime/src
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CODE_MOWER_CHECKS_READ_TOKEN: ${{ steps.ci-checks-token.outputs.token || secrets.CODE_MOWER_GATE_CHECKS_TOKEN || '' }}
+          GATE_APP_TOKEN_ACTIVE: ${{ steps.app-token.outputs.token != '' && 'true' || 'false' }}
           CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ inputs.enable_auto_merge && 'true' || 'false' }}
           CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
@@ -435,7 +450,20 @@ jobs:
                       if det is not None and not lib.audit_verdict_newer_than_in_flight(v_details[ln["id"]], det):
                           in_flight.append(f"{ln['display_name']} ({det.description()})"); break
               missing = [ln["display_name"] for ln in required if ln["done"] not in labels or verdicts[ln["id"]] != "done"]
-              if blocked: gate_state, gate_desc = "failure", "blocked audit: " + ", ".join(blocked)
+              missing_nb = [ln for ln in required if verdicts[ln["id"]] != "blocked" and (ln["done"] not in labels or verdicts[ln["id"]] != "done")]
+              if blocked:
+                  p2_dec = None
+                  grad_lanes = [ln for ln in gate_lanes if ln in required or verdicts[ln["id"]] == "blocked"]
+                  grad_in_flight = [ln["id"] for ln in grad_lanes if any((det := lib.audit_run_in_flight_detail_for_lane(e, ln, head_sha=head_sha, pr_number=str(pr_num))) is not None and not lib.audit_verdict_newer_than_in_flight(v_details[ln["id"]], det) for e in audit_runs)]
+                  if required and not grad_in_flight and not audit_runs_failed and not missing_nb:
+                      try:
+                          from code_mower import p2_gate_bridge
+                          ci_wfs = cm_init._discover_pr_ci_workflows(Path(os.environ["CALLER_CONFIG_PATH"]).parent, unconditional_only=True, return_paths=True)
+                          p2_cfg_json = p2_gate_bridge.p2_cap_json_from_config(cfg, owner_decision_label=owner_surface.get("owner_decision_label", ""), ci_workflows=ci_wfs)
+                          cids = {lid: det.comment_id for lid, det in v_details.items() if det is not None}
+                          p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=repo, pr_number=pr_num, head_sha=head_sha, lanes=gate_lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_author, p2_cap_json=p2_cfg_json, decision_authorities=tuple(authorities), current_verdict_comment_ids=cids, gate_context=ctx)
+                      except Exception: p2_dec = None
+                  gate_state, gate_desc = (p2_dec.gate_state, p2_dec.gate_description) if p2_dec is not None else ("failure", "blocked audit: " + ", ".join(blocked))
               elif not required: gate_state, gate_desc = "failure", "no independent Code Mower audit lane remains"
               elif in_flight: gate_state, gate_desc = "pending", "audit in flight: " + ", ".join(in_flight)
               elif audit_runs_failed: gate_state, gate_desc = "pending", "unable to verify in-flight audit runs"

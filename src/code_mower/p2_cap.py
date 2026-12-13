@@ -9,7 +9,11 @@ import re
 from typing import Iterable, Sequence
 
 from .audit_publication import FINDING_ID_RE, REDACTED_PATH, REDACTED_VALUE, contains_unsafe_finding_text, sanitize_finding_file, sanitize_finding_title
-from .config import DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_ROUND_LIMIT, SAFE_IDENTIFIER_RE
+try:
+    from .config import DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_ROUND_LIMIT, SAFE_IDENTIFIER_RE
+except ImportError:  # pragma: no cover - standalone tools/ copy fallback
+    DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER = 6, False
+    SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 P2_CAP_GRADUATION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_GRADUATED:"
 P2_FOLLOWUP_LABEL = "code-mower:p2-followup"
@@ -197,16 +201,27 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
 
 def _apply_renames(
     prev_fc: dict[str, int] | None, history_states: dict[str, list[dict[str, int]]],
-    lane: str, renames: Sequence[tuple[str, str]],
+    lane: str, rename_batches: Sequence[Sequence[tuple[str, str]]],
 ) -> None:
-    if not renames:
+    if not rename_batches:
         return
     targets = [prev_fc] if prev_fc is not None else []
     targets.extend(history_states.get(lane, ()))
-    for counts in targets:
-        for old_p, new_p in renames:
-            if old_p in counts:
-                counts[new_p] = counts.get(new_p, 0) + counts.pop(old_p)
+    for batch in rename_batches:
+        if not batch:
+            continue
+        for counts in targets:
+            snapshot = dict(counts)
+            seen_old: set[str] = set()
+            moves: list[tuple[str, str]] = []
+            for old_p, new_p in batch:
+                if old_p in snapshot and old_p not in seen_old:
+                    seen_old.add(old_p)
+                    moves.append((old_p, new_p))
+            for old_p in seen_old:
+                counts.pop(old_p, None)
+            for old_p, new_p in moves:
+                counts[new_p] = counts.get(new_p, 0) + snapshot[old_p]
 
 
 def _min_hist_sum(hist: Sequence[dict[str, int]], touched: frozenset[str]) -> int:
@@ -246,7 +261,8 @@ def evaluate_p2_cap(
     counted_rounds, resolved_progress_count = 0, 0
     prev_counts: dict[str, dict[str, int]] | None = None
     history_states: dict[str, list[dict[str, int]]] = {}
-    pending_renames: list[tuple[str, str]] = []
+    pending_renames: list[tuple[tuple[str, str], ...]] = []
+    pending_changed: set[str] = set()
     for summary in considered:
         if not summary.has_valid_timestamp or summary.has_ambiguous_lane_order:
             continue
@@ -255,18 +271,27 @@ def evaluate_p2_cap(
             (required_lanes_norm is not None and not required_lanes_norm.issubset(summary.lanes))
             or not effective_ci or summary.p0 > 0 or summary.p1 > 0 or summary.p2 <= 0 or not summary.has_complete_finding_ids
         ):
-            if prev_counts is not None and summary.renamed_files:
-                pending_renames.extend(summary.renamed_files)
+            if prev_counts is not None:
+                pending_changed |= summary.changed_files
+                if summary.renamed_files:
+                    pending_renames.append(summary.renamed_files)
+                    remap = dict(summary.renamed_files)
+                    pending_changed = {remap.get(p, p) for p in pending_changed}
             continue
         curr_by_lane = {lane: dict(pairs) for lane, pairs in summary.lane_file_counts}
         if prev_counts is None:
             pending_renames.clear()
+            pending_changed.clear()
             counted_rounds, prev_counts = 1, {lane: dict(fc) for lane, fc in curr_by_lane.items()}
             history_states = {lane: [dict(fc)] for lane, fc in curr_by_lane.items()}
             continue
-        effective_renames = (*pending_renames, *summary.renamed_files)
+        effective_renames = tuple(b for b in (*pending_renames, summary.renamed_files) if b)
+        if summary.renamed_files:
+            remap = dict(summary.renamed_files)
+            pending_changed = {remap.get(p, p) for p in pending_changed}
+        touched = pending_changed | summary.changed_files | {p for batch in effective_renames for pair in batch for p in pair}
         pending_renames.clear()
-        touched = summary.changed_files | {p for pair in effective_renames for p in pair}
+        pending_changed.clear()
         for lane in set(prev_counts) - set(curr_by_lane):
             _apply_renames(prev_counts[lane], history_states, lane, effective_renames)
         round_reduction = 0
