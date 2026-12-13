@@ -90,21 +90,27 @@ class P2GateWiringTests(unittest.TestCase):
             entry = next(e for e in plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             parsed_wf = yaml.safe_load(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), entry))
             self.assertEqual((json.loads(parsed_wf["env"]["CODE_MOWER_P2_CAP_JSON"]), (parsed_wf.get("on") or parsed_wf.get(True))["workflow_run"]["workflows"], parsed_wf["permissions"]["checks"]), (exp, exp_wfs, "read"))
-        # Thin profile discovers named + unnamed PR CI workflows and only forwards CODE_MOWER_GATE_CHECKS_TOKEN for compatible pins (v1.11.0+ / SHA) when p2_round_limit is enabled.
+        # Thin/standalone discovery subscribes to all PR CI workflows (named + unnamed + filtered) while requiring only unconditional ones in ci_workflows; checks token auto-enables only on >= v1.11.0 (not raw SHAs), preserves explicit SHA opt-in, and merges on upgrade with existing secrets.
         with tempfile.TemporaryDirectory() as thin_tmp:
             troot = Path(thin_tmp)
             (troot / ".github/workflows").mkdir(parents=True)
             (troot / ".github/workflows/ci.yml").write_text("name: Repo CI\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
             (troot / ".github/workflows/unnamed.yml").write_text("on:\n  pull_request:\njobs: {}\n", encoding="utf-8")
-            thin_v110 = init.render_init_plan(base, "thin", repo_root=troot, reusable_gate_ref="v1.10.0")
-            thin_v111 = init.render_init_plan(base, "thin", repo_root=troot, reusable_gate_ref="v1.11.0")
-            thin_sha = init.render_init_plan(base, "thin", repo_root=troot, reusable_gate_ref=_sha(9))
-            thin_off = init.render_init_plan({**base, "audit": {**base["audit"], "p2_round_limit": None}}, "thin", repo_root=troot, reusable_gate_ref="v1.11.0")
+            (troot / ".github/workflows/docs.yml").write_text("name: Docs CI\non:\n  pull_request:\n    paths: ['docs/**']\njobs: {}\n", encoding="utf-8")
+            (troot / ".github/workflows/rel.yml").write_text("name: Rel CI\non:\n  pull_request:\n    branches: [release/*]\njobs: {}\n", encoding="utf-8")
+            (troot / ".github/workflows/lbl.yml").write_text("name: Label CI\non:\n  pull_request:\n    types: [labeled]\njobs: {}\n", encoding="utf-8")
+            std_plan = init.render_init_plan(base, "recommended", repo_root=troot)
+            std_entry = next(e for e in std_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            std_wf = yaml.safe_load(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), std_entry))
+            self.assertEqual(((std_wf.get("on") or std_wf.get(True))["workflow_run"]["workflows"], json.loads(std_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["ci_workflows"]), (["Code Mower Local CLI Audits", "Repo CI", "Docs CI", "Label CI", "Rel CI", ".github/workflows/unnamed.yml"], ["Repo CI", ".github/workflows/unnamed.yml"]))
+            thin_v110, thin_v111, thin_sha, thin_off = (init.render_init_plan(base, "thin", repo_root=troot, reusable_gate_ref="v1.10.0"), init.render_init_plan(base, "thin", repo_root=troot, reusable_gate_ref="v1.11.0"), init.render_init_plan(base, "thin", repo_root=troot, reusable_gate_ref=_sha(9)), init.render_init_plan({**base, "audit": {**base["audit"], "p2_round_limit": None}}, "thin", repo_root=troot, reusable_gate_ref="v1.11.0"))
             e110, e111, esha, eoff = (next(e for e in p.data["generated_files"] if e["path"] == ".github/workflows/code-mower.yml") for p in (thin_v110, thin_v111, thin_sha, thin_off))
-            self.assertEqual(e110["workflow_run_workflows_yaml"], '"Code Mower Local CLI Audits", "Repo CI", ".github/workflows/unnamed.yml"')
-            self.assertTrue("CODE_MOWER_GATE_CHECKS_TOKEN" not in e110["rendered_secrets_block"] and "CODE_MOWER_GATE_CHECKS_TOKEN" in e111["rendered_secrets_block"] and "CODE_MOWER_GATE_CHECKS_TOKEN" in esha["rendered_secrets_block"] and "CODE_MOWER_GATE_CHECKS_TOKEN" not in eoff["rendered_secrets_block"])
+            self.assertEqual(e110["workflow_run_workflows_yaml"], '"Code Mower Local CLI Audits", "Repo CI", "Docs CI", "Label CI", "Rel CI", ".github/workflows/unnamed.yml"')
+            self.assertTrue("CODE_MOWER_GATE_CHECKS_TOKEN" not in e110["rendered_secrets_block"] and "CODE_MOWER_GATE_CHECKS_TOKEN" in e111["rendered_secrets_block"] and "CODE_MOWER_GATE_CHECKS_TOKEN" not in esha["rendered_secrets_block"] and "CODE_MOWER_GATE_CHECKS_TOKEN" not in eoff["rendered_secrets_block"])
+            sha_opt_wf = agent_rules.render_thin_gate_caller_workflow(reusable_ref=_sha(9), secrets_map={"CODE_MOWER_GATE_CHECKS_TOKEN": "${{ secrets.CUSTOM_CHECKS }}"})
+            upg_wf = agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.11.0", secrets_map={"CODE_MOWER_GATE_AUTOMERGE_TOKEN": "${{ secrets.CUSTOM_AM }}"}, include_checks_token=True)
             bad_v110_wf = agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.11.0", include_checks_token=True).replace("v1.11.0", "v1.10.0")
-            self.assertTrue(agent_rules.detect_thin_gate_caller(bad_v110_wf)["invalid_secrets"])  # type: ignore[index]
+            self.assertTrue("CODE_MOWER_GATE_CHECKS_TOKEN: ${{ secrets.CUSTOM_CHECKS }}" in sha_opt_wf and not agent_rules.detect_thin_gate_caller(sha_opt_wf)["invalid_secrets"] and "CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CUSTOM_AM }}" in upg_wf and "CODE_MOWER_GATE_CHECKS_TOKEN: ${{ secrets.CODE_MOWER_GATE_CHECKS_TOKEN }}" in upg_wf and agent_rules.detect_thin_gate_caller(bad_v110_wf)["invalid_secrets"])  # type: ignore[index]
         # Unicode/emoji custom owner-decision labels round-trip cleanly; unsafe/whitespace-padded labels and invalid ci_workflows fail closed.
         emoji_json = p2_gate_bridge.p2_cap_json_from_config(base, owner_decision_label="🚦 owner decision")
         self.assertEqual(p2_gate_bridge.parse_p2_cap_json(emoji_json)[1], "🚦 owner decision")  # type: ignore[index]

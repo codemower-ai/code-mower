@@ -1710,7 +1710,23 @@ def _fix_round_rules(
     return tuple(rules_by_lane[lane] for lane in sorted(rules_by_lane))
 
 
-def _discover_pr_ci_workflows(repo_root: str | Path | None) -> tuple[str, ...]:
+def _is_unconditional_pr_trigger(on_val: Any) -> bool:
+    if on_val == "pull_request" or (isinstance(on_val, list) and "pull_request" in on_val):
+        return True
+    if not isinstance(on_val, Mapping) or "pull_request" not in on_val:
+        return False
+    pr_cfg = on_val["pull_request"]
+    if pr_cfg is None:
+        return True
+    if not isinstance(pr_cfg, Mapping) or (set(pr_cfg) - {"types"}):
+        return False
+    if "types" not in pr_cfg or pr_cfg["types"] is None:
+        return True
+    raw_types = [pr_cfg["types"]] if isinstance(pr_cfg["types"], str) else pr_cfg["types"]
+    return isinstance(raw_types, list) and {"opened", "synchronize"}.issubset({t.strip().lower() for t in raw_types if isinstance(t, str)})
+
+
+def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_only: bool = False) -> tuple[str, ...]:
     if repo_root is None:
         return ()
     wf_dir = Path(repo_root) / ".github" / "workflows"
@@ -1729,9 +1745,11 @@ def _discover_pr_ci_workflows(repo_root: str | Path | None) -> tuple[str, ...]:
             continue
         on_val = parsed.get("on") if "on" in parsed else parsed.get(True)
         has_pr = on_val == "pull_request" or (isinstance(on_val, list) and "pull_request" in on_val) or (isinstance(on_val, Mapping) and "pull_request" in on_val)
+        if not has_pr or (unconditional_only and not _is_unconditional_pr_trigger(on_val)):
+            continue
         raw_name = parsed.get("name")
         wf_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f".github/workflows/{path.name}"
-        if has_pr and wf_name and not any(ord(c) < 32 or ord(c) == 127 for c in wf_name) and wf_name not in names:
+        if wf_name and not any(ord(c) < 32 or ord(c) == 127 for c in wf_name) and wf_name not in names:
             names.append(wf_name)
     return tuple(names)
 
@@ -1749,6 +1767,7 @@ def _gate_workflow_entry(
     auto_merge_label: str = "code-mower:auto-merge",
     decision_authorities: str = "",
     workflow_run_workflows: Sequence[str] = (),
+    required_ci_workflows: Sequence[str] | None = None,
 ) -> dict[str, str]:
     from .context_contract import normalize_policy
     from .p2_gate_bridge import p2_cap_json_from_config
@@ -1759,6 +1778,7 @@ def _gate_workflow_entry(
         if lane.get("merge_authority")
     ]
     pr_ci_wfs = tuple(dict.fromkeys(w for w in workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))
+    req_ci_wfs = pr_ci_wfs if required_ci_workflows is None else tuple(dict.fromkeys(w for w in required_ci_workflows if w and w != "Code Mower Local CLI Audits"))
     wf_names = list(dict.fromkeys(("Code Mower Local CLI Audits", *pr_ci_wfs)))
     return {
         "path": GATE_WORKFLOW_PATH,
@@ -1766,7 +1786,7 @@ def _gate_workflow_entry(
         "copy_from": GATE_WORKFLOW_TEMPLATE,
         "package_copy_from": GATE_WORKFLOW_TEMPLATE,
         "gate_lanes_json": json.dumps(gate_lanes, separators=(",", ":"), sort_keys=True),
-        "p2_cap_json": p2_cap_json_from_config(config, owner_decision_label=owner_decision_label, ci_workflows=pr_ci_wfs),
+        "p2_cap_json": p2_cap_json_from_config(config, owner_decision_label=owner_decision_label, ci_workflows=req_ci_wfs),
         "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in wf_names),
         "context_required": 'true' if context_policy and context_policy['required'] else 'false',
         "gate_author_env_assignments": _var_env_assignments(
@@ -3492,6 +3512,7 @@ def render_init_plan(
             from .p2_gate_bridge import p2_cap_json_from_config as _p2_cap_json_from_config
             reusable_p2_enabled = _reusable_p2_cfg(config).p2_round_limit is not None
             reusable_ci_wfs = _discover_pr_ci_workflows(repo_root) if reusable_p2_enabled else ()
+            reusable_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True) if reusable_p2_enabled else ()
             _ctx_pol = _normalize_context_policy(config.get("context"))
             gate_lanes_json = json.dumps(
                 [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")],
@@ -3513,7 +3534,7 @@ def render_init_plan(
                 "CODE_MOWER_AUTHOR_EXCLUSION_JSON": author_exclusion_json,
                 "CODE_MOWER_GATE_LANES_JSON": gate_lanes_json,
                 "CODE_MOWER_P2_CAP_JSON": _p2_cap_json_from_config(
-                    config, owner_decision_label=owner_surface["owner_decision_label"], ci_workflows=reusable_ci_wfs
+                    config, owner_decision_label=owner_surface["owner_decision_label"], ci_workflows=reusable_req_ci_wfs
                 ),
             }
             try:
@@ -3567,7 +3588,9 @@ def render_init_plan(
             }
         else:
             from .config import p2_cap_config_from_config as _p2_cap_cfg
-            ci_wfs = _discover_pr_ci_workflows(repo_root) if _p2_cap_cfg(config).p2_round_limit is not None else ()
+            p2_enabled = _p2_cap_cfg(config).p2_round_limit is not None
+            ci_wfs = _discover_pr_ci_workflows(repo_root) if p2_enabled else ()
+            req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True) if p2_enabled else ()
             gate_entry = _gate_workflow_entry(
                 config,
                 selected_lanes,
@@ -3580,6 +3603,7 @@ def render_init_plan(
                 auto_merge_label=owner_surface["auto_merge_label"],
                 decision_authorities=decision_authorities,
                 workflow_run_workflows=ci_wfs,
+                required_ci_workflows=req_ci_wfs,
             )
         generated_files.append(gate_entry)
 

@@ -603,13 +603,16 @@ _FULL_SHA_REF_RE = re.compile(r"^[0-9a-f]{40}\Z")
 
 
 def reusable_ref_supports_checks_token(ref: str) -> bool:
-    """Return True when `ref` is a 40-hex SHA or SemVer tag >= v1.11.0."""
-    stripped = ref.strip()
-    if _FULL_SHA_REF_RE.fullmatch(stripped):
-        return True
-    if match := _SEMVER_TAG_RE.fullmatch(stripped):
+    """Return True only for SemVer tags >= v1.11.0 known to declare CODE_MOWER_GATE_CHECKS_TOKEN."""
+    if match := _SEMVER_TAG_RE.fullmatch(ref.strip()):
         return tuple(int(part) for part in match.groups()) >= _CHECKS_TOKEN_MIN_SEMVER
     return False
+
+
+def _reusable_ref_allows_explicit_checks_token(ref: str) -> bool:
+    """Return True for SemVer tags >= v1.11.0 or 40-hex commit SHAs (rejecting known pre-v1.11 tags)."""
+    stripped = ref.strip()
+    return reusable_ref_supports_checks_token(stripped) or bool(_FULL_SHA_REF_RE.fullmatch(stripped))
 
 
 def render_thin_gate_caller_workflow(
@@ -676,18 +679,23 @@ def render_thin_gate_caller_workflow(
         author_lines = "".join(rendered_author_lines)
     else:
         author_lines = f"      audit_bot_authors_json: {authors_expr}\n"
-    checks_supported = reusable_ref_supports_checks_token(pinned_ref)
+    checks_auto = reusable_ref_supports_checks_token(pinned_ref)
+    checks_explicit = _reusable_ref_allows_explicit_checks_token(pinned_ref)
     if preserved_secrets is not None:
-        secret_pairs: list[tuple[str, str]] = [
-            (key, preserved_secrets[key])
-            for key in _NON_APP_SECRET_KEYS
-            if key in preserved_secrets and (key != "CODE_MOWER_GATE_CHECKS_TOKEN" or checks_supported)
-        ]
+        secret_pairs: list[tuple[str, str]] = []
+        for key in _NON_APP_SECRET_KEYS:
+            if key == "CODE_MOWER_GATE_CHECKS_TOKEN":
+                if key in preserved_secrets and checks_explicit:
+                    secret_pairs.append((key, preserved_secrets[key]))
+                elif include_checks_token and checks_auto:
+                    secret_pairs.append((key, f"${{{{ secrets.{key} }}}}"))
+            elif key in preserved_secrets:
+                secret_pairs.append((key, preserved_secrets[key]))
     else:
         secret_pairs = [
             (key, f"${{{{ secrets.{key} }}}}")
             for key in _NON_APP_SECRET_KEYS
-            if key != "CODE_MOWER_GATE_CHECKS_TOKEN" or (include_checks_token and checks_supported)
+            if key != "CODE_MOWER_GATE_CHECKS_TOKEN" or (include_checks_token and checks_auto)
         ]
     if validated_app is not False:
         for key in _APP_SECRET_KEYS:
@@ -871,7 +879,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             raw_secrets = job["secrets"]
             try:
                 detected_secrets = _validate_secrets_map(raw_secrets)
-                if "CODE_MOWER_GATE_CHECKS_TOKEN" in detected_secrets and not reusable_ref_supports_checks_token(reusable_ref):
+                if "CODE_MOWER_GATE_CHECKS_TOKEN" in detected_secrets and not _reusable_ref_allows_explicit_checks_token(reusable_ref):
                     invalid_secrets = True
             except ValueError:
                 invalid_secrets = True
