@@ -278,6 +278,165 @@ class P2CapEvaluatorTests(unittest.TestCase):
                 p2_cap.AuditRoundRecord(h1, bad_lane, 0, 0, 0, True)
             self.assertNotIn("SECRET", str(ctx.exception))
 
+    def test_v112_relocation_redacted_titles_corroboration_and_no_history_double_count(self) -> None:
+        h1, h2, h3, h4 = "1111111" + "8" * 33, "2222222" + "8" * 33, "3333333" + "8" * 33, "4444444" + "8" * 33
+        c1, c2, c3, c4, c5 = (_fid("codex", i) for i in range(1, 6))
+        # 1. codex:e83667417022d3a3ceba: Redacted and generic placeholder titles never match across files as relocations,
+        # while ordinary English titles containing the word "redacted" remain valid.
+        for bad_title in (
+            "[redacted]",
+            "[redacted finding title]",
+            "[redacted-path]",
+            "redacted",
+            "REDACTED",
+            "<redacted>",
+            "Handle [redacted] safely",
+            "Read from [redacted-path]",
+            "untitled",
+            "unknown",
+            "none",
+            "N/A",
+            "todo",
+            "issue",
+            "finding",
+            "---",
+            "",
+        ):
+            self.assertEqual(p2_cap._normalized_title(bad_title), "", msg=bad_title)
+            recs_redacted = [
+                p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 1, True, (c1,), "2026-04-01T10:01:00Z", ((c1, "src/a.py"),), ("src/a.py",), (), ((c1, bad_title),)),
+                p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 1, True, (c2,), "2026-04-01T10:02:00Z", ((c2, "src/b.py"),), ("src/a.py",), (), ((c2, bad_title),)),
+            ]
+            ev_red = p2_cap.evaluate_p2_cap(recs_redacted, current_head_sha=h2, p2_round_limit=2)
+            self.assertEqual((ev_red.eligible, ev_red.counted_rounds, ev_red.resolved_progress_count), (True, 2, 1), msg=bad_title)
+        self.assertEqual(p2_cap._normalized_title("Preserve redacted log entries"), "preserve redacted log entries")
+
+        # 2. codex:63b8c540eb6ed3446865 & codex:676023c7e1af4eb2e2b1: Strong corroboration withholds credit when an untouched destination's
+        # title count genuinely increases (even if a same-title ID already survived on that file), while preserving credit when the
+        # untouched destination merely re-hashed its existing ID (no count gain), the source title count did not drop, or findings are cross-lane.
+        pub_a = decisions.stable_finding_id("codex", "Missing null check", "src/a.py")
+        pub_b1 = decisions.stable_finding_id("codex", "Missing null check", "src/b.py")
+        pub_b2 = _fid("codex", 88)
+        dest_count_increase = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 2, True, (pub_a, pub_b1), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"), (pub_b1, "src/b.py")), ("src/a.py",), (), ((pub_a, "Missing null check"), (pub_b1, "Missing null check"))),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 2, True, (pub_b1, pub_b2), "2026-04-01T10:02:00Z", ((pub_b1, "src/b.py"), (pub_b2, "src/b.py")), ("src/a.py",), (), ((pub_b1, "Missing null check"), (pub_b2, "Missing null check"))),
+        ]
+        ev_inc = p2_cap.evaluate_p2_cap(dest_count_increase, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_inc.eligible, ev_inc.counted_rounds, ev_inc.resolved_progress_count), (False, 1, 0))
+        dest_rehash_no_gain = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 2, True, (pub_a, pub_b1), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"), (pub_b1, "src/b.py")), ("src/a.py",), (), ((pub_a, "Missing null check"), (pub_b1, "Missing null check"))),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 1, True, (pub_b2,), "2026-04-01T10:02:00Z", ((pub_b2, "src/b.py"),), ("src/a.py",), (), ((pub_b2, "Missing null check"),)),
+        ]
+        ev_rehash = p2_cap.evaluate_p2_cap(dest_rehash_no_gain, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_rehash.eligible, ev_rehash.counted_rounds, ev_rehash.resolved_progress_count), (True, 2, 1))
+        # codex:212f10443aa48f3104f5: Known surviving ID arriving from another untouched file C->B does not create a fake destination gain for a re-hashed ID on B.
+        pub_c = _fid("codex", 90)
+        untouched_known_arrival = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 3, True, (pub_a, pub_b1, pub_c), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"), (pub_b1, "src/b.py"), (pub_c, "src/c.py")), ("src/a.py",), (), ((pub_a, "Missing null check"), (pub_b1, "Missing null check"), (pub_c, "Missing null check"))),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 2, True, (pub_b2, pub_c), "2026-04-01T10:02:00Z", ((pub_b2, "src/b.py"), (pub_c, "src/b.py")), ("src/a.py",), (), ((pub_b2, "Missing null check"), (pub_c, "Missing null check"))),
+        ]
+        ev_arr = p2_cap.evaluate_p2_cap(untouched_known_arrival, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_arr.eligible, ev_arr.counted_rounds, ev_arr.resolved_progress_count), (True, 2, 1))
+        # codex:fed6211929a9295ec4ff: Confirmed departure of surviving ID pub_b1 (B->C) is excluded from prev_untouched_title_counts, so simultaneous relocation A->B (pub_b2) is caught even though B's count stays 1.
+        untouched_known_departure = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 2, True, (pub_a, pub_b1), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"), (pub_b1, "src/b.py")), ("src/a.py",), (), ((pub_a, "Missing null check"), (pub_b1, "Missing null check"))),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 2, True, (pub_b2, pub_b1), "2026-04-01T10:02:00Z", ((pub_b2, "src/b.py"), (pub_b1, "src/c.py")), ("src/a.py",), (), ((pub_b2, "Missing null check"), (pub_b1, "Missing null check"))),
+        ]
+        ev_dep = p2_cap.evaluate_p2_cap(untouched_known_departure, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_dep.eligible, ev_dep.counted_rounds, ev_dep.resolved_progress_count), (False, 1, 0))
+        # Source title count unchanged (re-hashed ID on src/a.py) while another finding on src/a.py was genuinely fixed -> keeps credit.
+        pub_a_rehash = _fid("codex", 89)
+        src_title_unchanged = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 2, True, (pub_a, c2), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"), (c2, "src/a.py")), ("src/a.py",), (), ((pub_a, "Missing null check"), (c2, "Unused import"))),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 2, True, (pub_a_rehash, pub_b1), "2026-04-01T10:02:00Z", ((pub_a_rehash, "src/a.py"), (pub_b1, "src/b.py")), ("src/a.py",), (), ((pub_a_rehash, "Missing null check"), (pub_b1, "Missing null check"))),
+        ]
+        ev_src_unch = p2_cap.evaluate_p2_cap(src_title_unchanged, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_src_unch.eligible, ev_src_unch.counted_rounds, ev_src_unch.resolved_progress_count), (True, 2, 1))
+        # Cross-lane same title does not withhold credit for codex's fix.
+        cl_b = decisions.stable_finding_id("claude", "Missing null check", "src/b.py")
+        cross_lane = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 1, True, (pub_a,), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"),), ("src/a.py",), (), ((pub_a, "Missing null check"),)),
+            p2_cap.AuditRoundRecord(h1, "claude_audit", 0, 0, 0, True, (), "2026-04-01T10:01:00Z", (), ("src/a.py",)),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 0, True, (), "2026-04-01T10:02:00Z", (), ("src/a.py",)),
+            p2_cap.AuditRoundRecord(h2, "claude_audit", 0, 0, 1, True, (cl_b,), "2026-04-01T10:02:00Z", ((cl_b, "src/b.py"),), ("src/a.py",), (), ((cl_b, "Missing null check"),)),
+        ]
+        ev_xl = p2_cap.evaluate_p2_cap(cross_lane, current_head_sha=h2, p2_round_limit=2, required_lanes=("codex", "claude_audit"))
+        self.assertEqual((ev_xl.eligible, ev_xl.counted_rounds, ev_xl.resolved_progress_count), (True, 2, 1))
+
+        # 3. codex:5b2ddb80a0ef1bf6376f (P1): Avoid double-counting relocated findings in P2 history when both source and destination are touched.
+        # (a) Occupied b.py: a=1,b=1 -> reloc a->b + extra c4 on b (b=3) -> touch {a,b} & drop c4 (b=2) earns 0; dropping to b=1 earns 1 (not 2).
+        double_cnt_occupied = [
+            _rec(h1, "codex", 0, 0, 3, True, (c1, c2, c3), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c2, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 4, True, (c1, c2, c3, c4), "2026-04-01T10:02:00Z", files=((c1, "src/b.py"), (c2, "src/b.py"), (c4, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 3, True, (c1, c2, c3), "2026-04-01T10:03:00Z", files=((c1, "src/b.py"), (c2, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py", "src/b.py")),
+        ]
+        ev_dc_occ = p2_cap.evaluate_p2_cap(double_cnt_occupied, current_head_sha=h3, p2_round_limit=2)
+        ev_dc_occ_fix = p2_cap.evaluate_p2_cap([*double_cnt_occupied[:2], _rec(h3, "codex", 0, 0, 2, True, (c2, c3), "2026-04-01T10:03:00Z", files=((c2, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py", "src/b.py"))], current_head_sha=h3, p2_round_limit=2)
+        self.assertEqual((ev_dc_occ.counted_rounds, ev_dc_occ.resolved_progress_count, ev_dc_occ_fix.counted_rounds, ev_dc_occ_fix.resolved_progress_count), (1, 0, 2, 1))
+        # (b) Empty b.py + withheld=0 (replacement c4 on a): a=1,b=0 -> a=1(c4),b=1(c1) -> touch {a,b} & drop c4 (a=0,b=1) earns 0.
+        double_cnt_empty_b = [
+            _rec(h1, "codex", 0, 0, 2, True, (c1, c3), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 3, True, (c4, c1, c3), "2026-04-01T10:02:00Z", files=((c4, "src/a.py"), (c1, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 2, True, (c1, c3), "2026-04-01T10:03:00Z", files=((c1, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py", "src/b.py")),
+        ]
+        ev_dc_emp = p2_cap.evaluate_p2_cap(double_cnt_empty_b, current_head_sha=h3, p2_round_limit=2)
+        self.assertEqual((ev_dc_emp.counted_rounds, ev_dc_emp.resolved_progress_count), (1, 0))
+        # (c) Multi-hop relocation chain a->b->d + spike on d: touching {a,d} and dropping spike earns 0; fixing c1 on d earns 1.
+        chain_dc = [
+            _rec(h1, "codex", 0, 0, 4, True, (c1, c2, c3, c5), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c2, "src/b.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 4, True, (c1, c2, c3, c5), "2026-04-01T10:02:00Z", files=((c1, "src/b.py"), (c2, "src/b.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 5, True, (c1, c2, c3, c4, c5), "2026-04-01T10:03:00Z", files=((c2, "src/b.py"), (c1, "src/d.py"), (c3, "src/d.py"), (c4, "src/d.py"), (c5, "src/z.py")), changed=("src/b.py",)),
+            _rec(h4, "codex", 0, 0, 4, True, (c1, c2, c3, c5), "2026-04-01T10:04:00Z", files=((c2, "src/b.py"), (c1, "src/d.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py", "src/d.py")),
+        ]
+        ev_chain_dc = p2_cap.evaluate_p2_cap(chain_dc, current_head_sha=h4, p2_round_limit=2)
+        ev_chain_fix = p2_cap.evaluate_p2_cap([*chain_dc[:3], _rec(h4, "codex", 0, 0, 3, True, (c2, c3, c5), "2026-04-01T10:04:00Z", files=((c2, "src/b.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/d.py",))], current_head_sha=h4, p2_round_limit=2)
+        self.assertEqual((ev_chain_dc.counted_rounds, ev_chain_dc.resolved_progress_count, ev_chain_fix.counted_rounds, ev_chain_fix.resolved_progress_count), (1, 0, 2, 1))
+        # (d) codex:bb3f32eafbcf766cd616: Zero-budget relocation a->b preserves provenance a when a subsequent positive-budget move shifts b->d.
+        c6 = _fid("codex", 6)
+        zero_budget_chain = [
+            _rec(h1, "codex", 0, 0, 3, True, (c1, c3, c5), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 4, True, (c6, c1, c3, c5), "2026-04-01T10:02:00Z", files=((c6, "src/a.py"), (c1, "src/b.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 5, True, (c6, c1, c3, c4, c5), "2026-04-01T10:03:00Z", files=((c6, "src/a.py"), (c1, "src/d.py"), (c3, "src/d.py"), (c4, "src/d.py"), (c5, "src/z.py")), changed=("src/b.py",)),
+            _rec(h4, "codex", 0, 0, 3, True, (c1, c3, c5), "2026-04-01T10:04:00Z", files=((c1, "src/d.py"), (c3, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py", "src/d.py")),
+        ]
+        ev_zb_chain = p2_cap.evaluate_p2_cap(zero_budget_chain, current_head_sha=h4, p2_round_limit=2)
+        self.assertEqual((ev_zb_chain.counted_rounds, ev_zb_chain.resolved_progress_count), (1, 0))
+        # (d2) codex:01d1c3bcb3bc795cade7: Moving a DIFFERENT finding y from B->D (leaving x on B) MUST preserve x's A->B zero-budget provenance on B.
+        fx, fy, fa, fz = _fid("codex", 10), _fid("codex", 11), _fid("codex", 12), _fid("codex", 13)
+        h5 = "5555555" + "8" * 33
+        preserve_x_prov = [
+            _rec(h1, "codex", 0, 0, 2, True, (fx, c5), "2026-04-01T10:01:00Z", files=((fx, "src/a.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 4, True, (fa, fx, fy, c5), "2026-04-01T10:02:00Z", files=((fa, "src/a.py"), (fx, "src/b.py"), (fy, "src/b.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 5, True, (fa, fx, fz, fy, c5), "2026-04-01T10:03:00Z", files=((fa, "src/a.py"), (fx, "src/b.py"), (fz, "src/b.py"), (fy, "src/d.py"), (c5, "src/z.py")), changed=("src/b.py",)),
+            # Touch {a, b} and remove replacement fa on a (leaving fx and fz on b -> a+b drops 3->2, matching h1's real count 1 + new fz 1 = 2): MUST earn 0 fake credit because x's A->B provenance is still on B!
+            _rec(h4, "codex", 0, 0, 4, True, (fx, fz, fy, c5), "2026-04-01T10:04:00Z", files=((fx, "src/b.py"), (fz, "src/b.py"), (fy, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py", "src/b.py")),
+        ]
+        ev_keep_x = p2_cap.evaluate_p2_cap(preserve_x_prov, current_head_sha=h4, p2_round_limit=2)
+        self.assertEqual((ev_keep_x.counted_rounds, ev_keep_x.resolved_progress_count), (1, 0))
+        # And if x later moves B->D (with budget=1) and we touch {a, d}, x's A provenance is still preserved on D.
+        ev_move_x_later = p2_cap.evaluate_p2_cap(
+            [
+                *preserve_x_prov[:3],
+                _rec(h4, "codex", 0, 0, 4, True, (fa, fx, fy, c5), "2026-04-01T10:04:00Z", files=((fa, "src/a.py"), (fx, "src/d.py"), (fy, "src/d.py"), (c5, "src/z.py")), changed=("src/b.py",)),
+                _rec(h5, "codex", 0, 0, 3, True, (fx, fy, c5), "2026-04-01T10:05:00Z", files=((fx, "src/d.py"), (fy, "src/d.py"), (c5, "src/z.py")), changed=("src/a.py", "src/d.py")),
+            ],
+            current_head_sha=h5,
+            p2_round_limit=3,
+        )
+        self.assertEqual((ev_move_x_later.counted_rounds, ev_move_x_later.resolved_progress_count), (2, 1))
+        # (e) Destination first appeared between h1 and relocation (0 < first[b] < before_idx): fixing relocated c1 on b still earns 1 credit.
+        mid_first_b = [
+            _rec(h1, "codex", 0, 0, 2, True, (c1, c5), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 3, True, (c1, c2, c5), "2026-04-01T10:02:00Z", files=((c1, "src/a.py"), (c2, "src/b.py"), (c5, "src/z.py")), changed=("src/b.py",)),
+            _rec(h3, "codex", 0, 0, 3, True, (c1, c2, c5), "2026-04-01T10:03:00Z", files=((c1, "src/b.py"), (c2, "src/b.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h4, "codex", 0, 0, 2, True, (c2, c5), "2026-04-01T10:04:00Z", files=((c2, "src/b.py"), (c5, "src/z.py")), changed=("src/b.py",)),
+        ]
+        ev_mid = p2_cap.evaluate_p2_cap(mid_first_b, current_head_sha=h4, p2_round_limit=2)
+        self.assertEqual((ev_mid.eligible, ev_mid.counted_rounds, ev_mid.resolved_progress_count), (True, 2, 1))
+        # 4. Repo root code-mower.yml explicitly dogfoods audit.p2_round_limit: 6.
+        root_cfg = cfg_mod.load_config(Path(__file__).resolve().parents[1] / "code-mower.yml")
+        self.assertEqual((cfg_mod.validate_config(root_cfg), root_cfg["audit"]["p2_round_limit"], cfg_mod.p2_cap_config_from_config(root_cfg).p2_round_limit), ([], "6", 6))
+
 
 if __name__ == "__main__":
     unittest.main()

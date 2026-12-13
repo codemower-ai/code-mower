@@ -212,8 +212,13 @@ def resolve_effective_blocker_severities(blocker_severities: Iterable[str] | Non
     return (parsed, parsed | prof if prof is not None else parsed) if parsed is not None else (None, prof or frozenset(DEFAULT_BLOCKER_SEVERITIES))
 
 
-def effective_blocker_severities_from_config(config: Mapping[str, Any]) -> frozenset[str]:
-    """Return effective base blocker severities combining `audit.blocker_severities` and explicit `audit.policy_profile`."""
+def effective_blocker_severities_from_config(
+    config: Mapping[str, Any],
+    *,
+    include_path_escalations: bool = True,
+    path_profile_rules: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Return effective blocker severities combining `audit.blocker_severities`, explicit `audit.policy_profile`, and path-escalation policies."""
     raw_audit = config.get("audit")
     profile_obj = (
         policy_profiles.policy_profile_from_config(config)
@@ -221,7 +226,17 @@ def effective_blocker_severities_from_config(config: Mapping[str, Any]) -> froze
         else None
     )
     _, effective = resolve_effective_blocker_severities(configured_blocker_severities(config), profile_obj)
-    return effective
+    if not include_path_escalations:
+        return effective
+    escalated = set(effective)
+    rules = dict(policy_profiles.DEFAULT_CRITICAL_REGULATED_PATH_PROFILES)
+    critical_cf = {pat.casefold() for pat in policy_profiles.DEFAULT_CRITICAL_REGULATED_PATH_PROFILES}
+    if path_profile_rules:
+        for pat, prof in policy_profiles.parse_path_profile_rules(path_profile_rules).items():
+            rules[pat] = "regulated" if pat.casefold() in critical_cf else prof
+    for profile_name in rules.values():
+        escalated.update(policy_profiles.resolve_policy_profile(profile_name).blocking_severities)
+    return frozenset(escalated)
 
 
 def parse_trusted_config_blob_size(listing: str, *, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> int | None:

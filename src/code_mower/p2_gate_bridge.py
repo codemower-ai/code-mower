@@ -21,7 +21,12 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
     DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = False, "auto"
     _POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
     _PROFILE_BLOCKERS = {"solo": frozenset({"P0", "P1"}), "team": frozenset({"P0", "P1", "P2"}), "regulated": frozenset({"P0", "P1", "P2"})}
-    def effective_blocker_severities_from_config(config: Mapping[str, Any]) -> frozenset[str]:
+    def effective_blocker_severities_from_config(
+        config: Mapping[str, Any],
+        *,
+        include_path_escalations: bool = True,
+        path_profile_rules: Mapping[str, str] | None = None,
+    ) -> frozenset[str]:
         raw_audit = config.get("audit")
         if not isinstance(raw_audit, Mapping):
             return frozenset({"P0", "P1", "P2"})
@@ -37,7 +42,17 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
             if not isinstance(raw_prof, str) or raw_prof.strip().lower() not in _PROFILE_BLOCKERS:
                 raise ValueError("audit.policy_profile must be a valid policy profile")
             prof = _PROFILE_BLOCKERS[raw_prof.strip().lower()]
-        return (parsed | prof if prof is not None else parsed) if parsed is not None else (prof or frozenset({"P0", "P1", "P2"}))
+        base = (parsed | prof if prof is not None else parsed) if parsed is not None else (prof or frozenset({"P0", "P1", "P2"}))
+        if not include_path_escalations:
+            return base
+        # Built-in critical-path escalation promotes matching PRs to regulated (P0/P1/P2).
+        escalated = set(base) | _PROFILE_BLOCKERS["regulated"]
+        if path_profile_rules:
+            for raw_p in path_profile_rules.values():
+                if not isinstance(raw_p, str) or raw_p.strip().lower() not in _PROFILE_BLOCKERS:
+                    raise ValueError("path_profile_rules must map to valid policy profiles")
+                escalated |= _PROFILE_BLOCKERS[raw_p.strip().lower()]
+        return frozenset(escalated)
     @dataclass(frozen=True)
     class P2CapConfig:  # type: ignore[no-redef]
         p2_round_limit: int | None = 6
@@ -105,6 +120,33 @@ _CI_OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _FAIL_CLOSED_FINDINGS = (1, 0, 0, (), (), ())
 _UNSAFE_OWNER_LABEL_CHARS = frozenset({"'", '"', "$", "`"})
 _SAFE_APP_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$")
+_WORKFLOW_PATH_SLASH_REF_RE = re.compile(r"^((?:[^/@]+/[^/@]+/)?\.github/workflows/[^/]+\.ya?ml)@[^/]*/.*$", re.IGNORECASE)
+_WORKFLOW_PATH_AMBIGUOUS_RE = re.compile(r"^(?:[^/@]+/[^/@]+/)?\.github/workflows/[^/]+\.ya?ml@[^/]*\.ya?ml(?:$|@)", re.IGNORECASE)
+_WORKFLOW_PATH_RE = re.compile(r"^((?:[^/@]+/[^/@]+/)?\.github/workflows/[^/]+\.ya?ml)(?:@.*)?$", re.IGNORECASE)
+
+
+def _strip_slash_workflow_ref(path: object) -> str:
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    if (match := _WORKFLOW_PATH_SLASH_REF_RE.match(text)) is not None:
+        return match.group(1)
+    return text
+
+
+def _is_ambiguous_workflow_path(path: object) -> bool:
+    """Return True when an API workflow path could be either a literal `.yml@*.yml` file or a `.yml` workflow on a slashless `.yml` ref."""
+    return bool(_WORKFLOW_PATH_AMBIGUOUS_RE.match(_strip_slash_workflow_ref(path)))
+
+
+def _normalize_workflow_path(path: object) -> str:
+    """Strip any trailing GitHub `@<ref>` suffix from an Actions API workflow path without crossing `/`."""
+    text = _strip_slash_workflow_ref(path)
+    if not text:
+        return ""
+    if (match := _WORKFLOW_PATH_RE.match(text)) is not None:
+        return match.group(1)
+    return text.split("@", 1)[0] if "@" in text else text
 
 
 def _check_owner_label(label: object) -> str:
@@ -136,18 +178,18 @@ def _normalize_ci_workflows(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
-def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] = ()) -> str:
+def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] | None = ()) -> str:
     """Serialize validated P2-cap gate configuration for workflow env injection."""
     cfg = p2_cap_config_from_config(config)
     effective_limit = None if "P2" not in effective_blocker_severities_from_config(config) else cfg.p2_round_limit
     lbl = _check_owner_label(owner_decision_label.strip()) if owner_decision_label and owner_decision_label.strip() else ""
     payload: dict[str, Any] = {"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": effective_limit}
-    if effective_limit is not None and (wf_list := list(_normalize_ci_workflows(ci_workflows))):
-        payload["ci_workflows"] = wf_list
+    if effective_limit is not None and ci_workflows is not None:
+        payload["ci_workflows"] = list(_normalize_ci_workflows(ci_workflows))
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
-def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig, str, tuple[str, ...]] | None:
+def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig, str, tuple[str, ...] | None] | None:
     """Parse and strictly validate CODE_MOWER_P2_CAP_JSON; fail closed to None."""
     if raw is None:
         return None
@@ -158,7 +200,7 @@ def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig,
         limit = parse_p2_round_limit(data["p2_round_limit"])
         req_owner = parse_p2_limit_require_owner(data["p2_limit_require_owner"]) if "p2_limit_require_owner" in data else DEFAULT_P2_LIMIT_REQUIRE_OWNER
         followup = parse_p2_followup_issue(data["p2_followup_issue"]) if "p2_followup_issue" in data else DEFAULT_P2_FOLLOWUP_ISSUE
-        ci_wfs = _normalize_ci_workflows(data["ci_workflows"]) if "ci_workflows" in data else ()
+        ci_wfs = _normalize_ci_workflows(data["ci_workflows"]) if "ci_workflows" in data else None
         return P2CapConfig(limit, req_owner, followup), (_check_owner_label(raw_lbl) if raw_lbl else ""), ci_wfs
     except (ValueError, TypeError, json.JSONDecodeError):
         return None
@@ -299,7 +341,7 @@ def _latest_by_key(items: Sequence[Mapping[str, Any]], key_fn: Callable[[Mapping
 
 def _workflow_run_key(run: Mapping[str, Any], idx: int) -> str:
     raw_wf = run.get("workflow_id")
-    wf = str(raw_wf) if raw_wf is not None and str(raw_wf).strip() else (str(run.get("path") or "").strip() or str(run.get("name") or "").strip().lower())
+    wf = str(raw_wf) if raw_wf is not None and str(raw_wf).strip() else (_normalize_workflow_path(run.get("path")) or str(run.get("name") or "").strip().lower())
     event = str(run.get("event") or "").strip().lower()
     branch = str(run.get("head_branch") or "").strip()
     pr_nums = tuple(sorted({n for p in (run.get("pull_requests") or ()) if isinstance(p, Mapping) and (n := _non_bool_int(p.get("number"))) is not None}))
@@ -363,23 +405,72 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
     return all_statuses
 
 
+def _gh_resolve_workflow_path(
+    slug: str,
+    run: Mapping[str, Any],
+    *,
+    cache: dict[int, str | None],
+    gh_bin: str,
+    run_cmd: CommandRunner,
+    timeout: float,
+) -> str | None:
+    """Resolve an Actions run's authoritative workflow path, querying the workflow endpoint when `.yml@*.yml` is ambiguous."""
+    raw = run.get("path")
+    if not _is_ambiguous_workflow_path(raw):
+        return _normalize_workflow_path(raw)
+    wf_id = _non_bool_int(run.get("workflow_id"))
+    if wf_id is None or wf_id < 1:
+        return None
+    if wf_id in cache:
+        return cache[wf_id]
+    proc = run_cmd([gh_bin, "api", f"repos/{slug}/actions/workflows/{wf_id}"], None, timeout)
+    if proc.returncode != 0:
+        cache[wf_id] = None
+        return None
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        cache[wf_id] = None
+        return None
+    wf_path = str(data.get("path") or "").strip() if isinstance(data, Mapping) else ""
+    stripped_raw = _strip_slash_workflow_ref(raw)
+    if not wf_path or _WORKFLOW_PATH_SLASH_REF_RE.match(wf_path) or (stripped_raw != wf_path and not stripped_raw.startswith(f"{wf_path}@")):
+        cache[wf_id] = None
+        return None
+    cache[wf_id] = wf_path
+    return wf_path
+
+
 def _is_auxiliary_code_mower_workflow_filename(filename: str) -> bool:
     base = Path(str(filename or "")).name.lower()
     return base in _GATE_WORKFLOW_BASENAMES or base in _AUXILIARY_WORKFLOW_BASENAMES
 
 
-def _is_non_ci_code_mower_workflow(run: Mapping[str, Any], expected_wfs: Collection[str]) -> bool:
-    raw_path, raw_name = str(run.get("path") or "").strip(), str(run.get("name") or "").strip().lower()
+def _is_non_ci_code_mower_workflow(run: Mapping[str, Any], expected_wfs: Collection[str], *, resolved_path: str | None = "") -> bool:
+    if resolved_path is None:
+        return False
+    if resolved_path:
+        raw_path = resolved_path
+    else:
+        if _is_ambiguous_workflow_path(run.get("path")):
+            return False
+        raw_path = _normalize_workflow_path(run.get("path"))
+    raw_name = str(run.get("name") or "").strip().lower()
     if raw_path in expected_wfs or any(not w.startswith(".github/workflows/") and w.lower() in {raw_name, raw_path.lower()} for w in expected_wfs):
         return False
     return _is_auxiliary_code_mower_workflow_filename(raw_path)
 
 
-def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
+def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
-    expected_wfs = tuple(w.strip() for w in ci_workflows if w and w.strip())
-    if pr_number is None or not expected_wfs:
+    if pr_number is None:
         return False
+    expected_wfs: tuple[str, ...] | None = None
+    if ci_workflows is not None:
+        try:
+            expected_wfs = _normalize_ci_workflows(ci_workflows)
+        except ValueError:
+            return False
     target_pr = _check_int(pr_number, "pr_number", min_value=1)
     gh_token = os.environ.get("GITHUB_TOKEN") or None
     checks_token = os.environ.get("CODE_MOWER_CHECKS_READ_TOKEN") or gh_token
@@ -398,17 +489,33 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         return False
     if ((rc := _non_bool_int(runs_d.get("total_count"))) is not None and rc > len(runs_d["workflow_runs"])) or ((cc := _non_bool_int(checks_d.get("total_count"))) is not None and cc > len(checks_d["check_runs"])):
         return False
+    wf_path_cache: dict[int, str | None] = {}
+    resolved_run_paths: dict[int, str | None] = {}
     other_pr_suites, aux_suites, keep_suites = set(), set(), set()
-    for r in runs_d["workflow_runs"]:
-        if isinstance(r, Mapping) and (sid := _non_bool_int(r.get("check_suite_id"))) is not None:
-            if _run_is_other_pr(r, target_pr):
+    for idx, r in enumerate(runs_d["workflow_runs"]):
+        if not isinstance(r, Mapping):
+            continue
+        if _run_is_other_pr(r, target_pr):
+            if (sid := _non_bool_int(r.get("check_suite_id"))) is not None:
                 other_pr_suites.add(sid)
-            elif _is_non_ci_code_mower_workflow(r, expected_wfs):
+            continue
+        rpath = _gh_resolve_workflow_path(slug, r, cache=wf_path_cache, gh_bin=gh_bin, run_cmd=run_cmd, timeout=timeout)
+        if rpath is None:
+            return False
+        resolved_run_paths[idx] = rpath
+        if (sid := _non_bool_int(r.get("check_suite_id"))) is not None:
+            if _is_non_ci_code_mower_workflow(r, expected_wfs or (), resolved_path=rpath):
                 aux_suites.add(sid)
             else:
                 keep_suites.add(sid)
     excluded_other_pr_suites, excluded_aux_suites = other_pr_suites - keep_suites, aux_suites - keep_suites
-    non_gate_runs = [r for r in runs_d["workflow_runs"] if isinstance(r, Mapping) and not _is_non_ci_code_mower_workflow(r, expected_wfs) and not _run_is_other_pr(r, target_pr)]
+    non_gate_runs = [
+        {**r, "_resolved_path": resolved_run_paths[idx]}
+        for idx, r in enumerate(runs_d["workflow_runs"])
+        if isinstance(r, Mapping)
+        and not _run_is_other_pr(r, target_pr)
+        and not _is_non_ci_code_mower_workflow(r, expected_wfs or (), resolved_path=resolved_run_paths[idx])
+    ]
     latest_runs = _latest_by_key(non_gate_runs, _workflow_run_key)
     if any(str(r.get("status") or "").lower() != "completed" or str(r.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for r in latest_runs.values()):
         return False
@@ -428,6 +535,8 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
     latest_chks = _latest_by_key(non_gate_chks, _check_run_key)
     if any(str(c.get("status") or "").lower() != "completed" or str(c.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for c in latest_chks.values()):
         return False
+    if expected_wfs == ():
+        return True
     success_actions_suites = {
         sid for c in latest_chks.values()
         if str(c.get("conclusion") or "").lower() == "success"
@@ -443,11 +552,13 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         and (sid := _non_bool_int(r.get("check_suite_id"))) is not None
         and sid in success_actions_suites
     ]
+    if expected_wfs is None:
+        return bool(pr_ok_runs)
     for wf in expected_wfs:
         matched = (
-            any(str(r.get("path") or "").strip() == wf for r in pr_ok_runs)
+            any(str(r.get("_resolved_path") or "") == wf for r in pr_ok_runs)
             if wf.startswith(".github/workflows/")
-            else any(wf.lower() in {str(r.get("name") or "").strip().lower(), str(r.get("path") or "").strip().lower()} for r in pr_ok_runs)
+            else any(wf.lower() in {str(r.get("name") or "").strip().lower(), str(r.get("_resolved_path") or "").lower()} for r in pr_ok_runs)
         )
         if not matched:
             return False

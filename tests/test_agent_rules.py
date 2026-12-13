@@ -965,7 +965,7 @@ class AgentRulesTests(unittest.TestCase):
             # setup-drift --no-agent-rules matches a repo initialized with --no-agent-rules with zero AGENT_RULES drift
             no_rules_drift_dir = td / "drift-no-agent-rules"
             no_rules_plan = code_mower_init.render_init_plan(
-                cfg_obj, profile_id="recommended", package_mode=True, repo_root=None, include_agent_rules=False
+                cfg_obj, profile_id="recommended", package_mode=True, repo_root=no_rules_drift_dir, include_agent_rules=False
             )
             code_mower_init.apply_init_plan(no_rules_plan, no_rules_drift_dir, source_root=ROOT)
             (no_rules_drift_dir / "code-mower.yml").write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
@@ -984,7 +984,7 @@ class AgentRulesTests(unittest.TestCase):
             self.assertEqual(code_mower_init._canonical_builder_lane(long_builder), long_builder)
             long_builder_dir = td / "long-builder-repo"
             long_builder_plan = code_mower_init.render_init_plan(
-                cfg_obj, profile_id="recommended", package_mode=True, repo_root=None, builders=(long_builder,)
+                cfg_obj, profile_id="recommended", package_mode=True, repo_root=long_builder_dir, builders=(long_builder,)
             )
             code_mower_init.apply_init_plan(long_builder_plan, long_builder_dir, source_root=ROOT)
             self.assertIn(f"`{long_builder}`", (long_builder_dir / agent_rules.AGENT_RULES_PATH).read_text(encoding="utf-8"))
