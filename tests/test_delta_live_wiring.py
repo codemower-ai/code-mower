@@ -221,16 +221,20 @@ class DeltaLiveWiringTests(unittest.TestCase):
 
     def test_round3_unsupported_lang_caller_fallback_claude_guardrail_and_prompt_id_contract(self) -> None:
         digest = de.compute_policy_digest(blocker_severities=("P0", "P1", "P2"), policy_version="v1")
-        # 1. Unsupported language (.java) and symbol-less module-level Python change fail closed when caller coverage is required; docs/tests stay eligible.
+        # 1. Unsupported language (.java, .ts) and unattributable module-level Python statement fail closed when caller coverage is required; docs/tests stay eligible.
         _git(self.repo, "checkout", "-b", "lang-check", self.base_sha)
-        h1 = _commit(self.repo, {"src/Service.java": "class S { int f() { return 1; } }\n", "src/state.py": "flag = 1\n", "docs/note.md": "v1\n"}, "lang r1")
+        h1 = _commit(self.repo, {"src/Service.java": "class S { int f() { return 1; } }\n", "src/app.ts": "export function run() { return 1; }\n", "src/state.py": "register_global(1)\n", "docs/note.md": "v1\n"}, "lang r1")
         h_java = _commit(self.repo, {"src/Service.java": "class S { int f() { return 2; } }\n"}, "java change")
         env_j = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
         p_java = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/Service.java", "line": 1, "title": "Fix f"}], current_base_sha=self.base_sha, current_head_sha=h_java, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
         self.assertEqual((p_java.mode, p_java.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
         _git(self.repo, "checkout", h1)
-        h_mod = _commit(self.repo, {"src/state.py": "flag = 2\n"}, "symbol-less py change")
-        p_mod = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/state.py", "line": 1, "title": "Fix flag"}], current_base_sha=self.base_sha, current_head_sha=h_mod, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
+        h_ts = _commit(self.repo, {"src/app.ts": "export function run() { return 2; }\n"}, "ts change")
+        p_ts = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/app.ts", "line": 1, "title": "Fix run"}], current_base_sha=self.base_sha, current_head_sha=h_ts, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
+        self.assertEqual((p_ts.mode, p_ts.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
+        _git(self.repo, "checkout", h1)
+        h_mod = _commit(self.repo, {"src/state.py": "register_global(2)\n"}, "unattributable top-level py call")
+        p_mod = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_j, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/state.py", "line": 1, "title": "Fix state"}], current_base_sha=self.base_sha, current_head_sha=h_mod, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
         self.assertEqual((p_mod.mode, p_mod.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
         _git(self.repo, "checkout", h1)
         h_doc = _commit(self.repo, {"docs/note.md": "v2\n"}, "doc-only fix")
@@ -246,6 +250,41 @@ class DeltaLiveWiringTests(unittest.TestCase):
         # Note diff_context.changed_files only contains src/svc.py (NOT src/ext_caller.py).
         r2_svc, _ = self._run("claude", hc2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_svc.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [caller_finding]), dry_run=True, changed_files=("src/svc.py",))  # type: ignore[attr-defined]
         self.assertEqual((r2_svc.audit_mode, r2_svc.verdict), ("delta", "BLOCKED"))  # type: ignore[attr-defined]
+        _git(self.repo, "checkout", self.head2)
+
+    def test_round4_ast_hunk_attribution_same_file_callers_and_colon_paths(self) -> None:
+        digest = de.compute_policy_digest(blocker_severities=("P0", "P1", "P2"), policy_version="v1")
+        _git(self.repo, "checkout", "-b", "round4-callers", self.base_sha)
+        pad = "".join(f"PAD_{i} = {i}\n" for i in range(40))
+        mod_r1 = "def helper():\n    return 1\n\ndef compute_fee(x):\n    return x\n\n" + pad + "def far_caller():\n    return compute_fee(9)  # SAME_FILE_FAR_CALLER\n\nfeature_flag = False\n"
+        h1 = _commit(
+            self.repo,
+            {
+                "src/mod.py": mod_r1,
+                "src/flag_user.py": "from src.mod import feature_flag\nACTIVE = bool(feature_flag)  # FLAG_REF_SENTINEL\n",
+                "src/v1:caller.py": "from src.mod import compute_fee\nCOLON_OUT = compute_fee(7)  # COLON_PATH_SENTINEL\n",
+                "src/helper_user.py": "from src.mod import helper\nH = helper()  # HELPER_SHOULD_NOT_APPEAR\n",
+            },
+            "round4 r1",
+        )
+        env = de.AuditEnvelope(base_sha=self.base_sha, head_sha=h1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z")
+
+        # 1. Lowercase module-level assignment after def attributes to feature_flag (not helper) and pulls in flag_user.py.
+        h_flag = _commit(self.repo, {"src/mod.py": mod_r1.replace("feature_flag = False", "feature_flag = True")}, "toggle feature_flag")
+        p_flag = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/mod.py", "line": 49, "title": "Fix flag"}], current_base_sha=self.base_sha, current_head_sha=h_flag, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
+        self.assertTrue(p_flag.is_delta and "FLAG_REF_SENTINEL" in p_flag.prompt_section and "HELPER_SHOULD_NOT_APPEAR" not in p_flag.prompt_section)
+
+        # 2. Unchanged call site far down in same changed file + colon-containing caller path both captured cleanly via git grep -z.
+        _git(self.repo, "checkout", h1)
+        h_fee = _commit(self.repo, {"src/mod.py": mod_r1.replace("return x", "return x * 2")}, "change compute_fee")
+        p_fee = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/mod.py", "line": 5, "title": "Fix compute_fee"}], current_base_sha=self.base_sha, current_head_sha=h_fee, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
+        self.assertTrue(p_fee.is_delta and "SAME_FILE_FAR_CALLER" in p_fee.prompt_section and "COLON_PATH_SENTINEL" in p_fee.prompt_section and "src/v1:caller.py" in p_fee.supplied_context_paths)
+
+        # 3. Module-level dunder (__all__) or unattributable top-level statement after a def fails closed (never misattributes to preceding def).
+        _git(self.repo, "checkout", h1)
+        h_dunder = _commit(self.repo, {"src/mod.py": mod_r1 + '__all__ = ["compute_fee"]\n'}, "add __all__")
+        p_dunder = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/mod.py", "line": 5, "title": "Fix exports"}], current_base_sha=self.base_sha, current_head_sha=h_dunder, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, include_caller_context=True, worktree_read_access=False)
+        self.assertEqual((p_dunder.mode, p_dunder.reason_code), ("full", "DELTA_CALLER_CONTEXT_UNAVAILABLE"))
         _git(self.repo, "checkout", self.head2)
 
     def test_spoofed_author_cross_lane_and_all_fail_closed_fallbacks(self) -> None:

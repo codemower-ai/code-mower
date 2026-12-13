@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import binascii
 import contextlib
@@ -28,11 +29,8 @@ MAX_NUMSTAT_BYTES, MAX_CHANGED_PATHS, MAX_CHANGED_PATH_CHARS = 256 * 1024, 200, 
 PRIOR_CONTEXT_WINDOW_LINES, MAX_PRIOR_CONTEXT_FILE_BYTES, MAX_PRIOR_CONTEXT_TOTAL_BYTES = 20, 256 * 1024, 24_000
 CALLER_CONTEXT_WINDOW_LINES, MAX_CALLER_MATCHES, MAX_CALLER_SYMBOLS, MAX_CALLER_CONTEXT_TOTAL_BYTES = 5, 12, 20, 16_000
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
-_DEF_SYMBOL_RE = re.compile(r"\b(?:async\s+def|def|class|function|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-_EXPORT_CONST_RE = re.compile(r"\bexport\s+(?:const|let|var|type|interface)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-_TOP_CONST_RE = re.compile(r"^([A-Z][A-Z0-9_]{2,})\s*=")
 _NON_CODE_EXTS = frozenset({".md", ".rst", ".txt", ".json", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".csv", ".svg", ".html", ".css", ".lock"})
-_CALLER_SUPPORTED_CODE_EXTS = frozenset({".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".go", ".rs"})
+_PYTHON_CODE_EXTS = frozenset({".py", ".pyi"})
 _DOC_EXTS = frozenset({".md", ".rst", ".txt"})
 _HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MULTILINE)
 _ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
@@ -550,51 +548,166 @@ def _extract_prior_blocker_context(
     return tuple(rendered), tuple(dict.fromkeys(ctx_paths))
 
 
+def _extract_assign_names(target: ast.AST) -> set[str] | None:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: set[str] = set()
+        for elt in target.elts:
+            sub = _extract_assign_names(elt)
+            if sub is None:
+                return None
+            out.update(sub)
+        return out
+    return None
+
+
+def _node_span(node: ast.stmt) -> tuple[int, int]:
+    decs = getattr(node, "decorator_list", ())
+    start = min([node.lineno, *(d.lineno for d in decs)])
+    end = node.end_lineno if getattr(node, "end_lineno", None) is not None else node.lineno
+    return start, end
+
+
+def _ast_symbols_for_changed_lines(flines: Sequence[str], changed_lines: set[int]) -> set[str] | None:
+    if not changed_lines:
+        return set()
+    try:
+        tree = ast.parse("\n".join(flines) + "\n")
+    except (SyntaxError, ValueError):
+        return None
+    spans: list[tuple[int, int, ast.stmt]] = [(*_node_span(s), s) for s in tree.body]
+    symbols: set[str] = set()
+    for ln in sorted(changed_lines):
+        if not (1 <= ln <= len(flines)):
+            return None
+        matched = [s for lo, hi, s in spans if lo <= ln <= hi]
+        if not matched:
+            stripped = flines[ln - 1].strip()
+            if stripped == "" or stripped.startswith("#"):
+                continue
+            return None
+        for stmt in matched:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if stmt.name.startswith("__") and stmt.name.endswith("__"):
+                    return None
+                symbols.add(stmt.name)
+            elif isinstance(stmt, ast.ClassDef):
+                if stmt.name.startswith("__") and stmt.name.endswith("__"):
+                    return None
+                symbols.add(stmt.name)
+                for child in stmt.body:
+                    c_lo, c_hi = _node_span(child)
+                    if not (c_lo <= ln <= c_hi):
+                        continue
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if not (child.name.startswith("__") and child.name.endswith("__")):
+                            symbols.add(child.name)
+                    elif isinstance(child, ast.Assign):
+                        for t in child.targets:
+                            names = _extract_assign_names(t)
+                            if names is None:
+                                return None
+                            symbols.update(n for n in names if not (n.startswith("__") and n.endswith("__")))
+                    elif isinstance(child, ast.AnnAssign):
+                        names = _extract_assign_names(child.target)
+                        if names is None:
+                            return None
+                        symbols.update(n for n in names if not (n.startswith("__") and n.endswith("__")))
+                    elif isinstance(child, ast.Pass) or (isinstance(child, ast.Expr) and isinstance(child.value, ast.Constant) and type(child.value.value) is str):
+                        continue
+                    else:
+                        return None
+            elif isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    names = _extract_assign_names(t)
+                    if names is None or any(n.startswith("__") and n.endswith("__") for n in names):
+                        return None
+                    symbols.update(names)
+            elif isinstance(stmt, ast.AnnAssign):
+                names = _extract_assign_names(stmt.target)
+                if names is None or any(n.startswith("__") and n.endswith("__") for n in names):
+                    return None
+                symbols.update(names)
+            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                for alias in stmt.names:
+                    sym = alias.asname or alias.name.split(".")[0]
+                    if alias.name == "*" or (sym.startswith("__") and sym.endswith("__")):
+                        return None
+                    symbols.add(sym)
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and type(stmt.value.value) is str:
+                continue
+            else:
+                return None
+    return {s for s in symbols if s}
+
+
 def _extract_delta_caller_context(
-    repo_root: str | os.PathLike[str], current_head_sha: str, git_delta: GitDeltaInfo, *,
+    repo_root: str | os.PathLike[str], prior_head_sha: str, current_head_sha: str, git_delta: GitDeltaInfo, *,
     timeout_seconds: float, blob_cache: dict[str, tuple[str, list[str] | None]],
 ) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]] | None:
     repo, deadline = Path(repo_root), time.monotonic() + float(timeout_seconds)
-    changed_set = frozenset(git_delta.changed_paths)
     code_paths = [p for p in git_delta.changed_paths if not _is_test_path(p) and Path(p).suffix.lower() not in _NON_CODE_EXTS]
     if not code_paths:
         return (), ()
-    if any(Path(p).suffix.lower() not in _CALLER_SUPPORTED_CODE_EXTS for p in code_paths):
+    if any(Path(p).suffix.lower() not in _PYTHON_CODE_EXTS for p in code_paths):
         return None
+    visible_ranges: dict[str, list[tuple[int, int]]] = {}
+    prior_changed: dict[str, set[int]] = {p: set() for p in code_paths}
+    current_changed: dict[str, set[int]] = {p: set() for p in code_paths}
     code_path_set = frozenset(code_paths)
-    symbols: list[str] = []
-    seen_sym: set[str] = set()
-    path_symbols: dict[str, set[str]] = {p: set() for p in code_paths}
-    def _add_sym(path: str, name: str) -> None:
-        if name and not (name.startswith("__") and name.endswith("__")):
-            path_symbols[path].add(name)
-            if name not in seen_sym:
-                seen_sym.add(name)
-                symbols.append(name)
     cur_path: str | None = None
+    in_hunk, old_ln, new_ln = False, 0, 0
     for line in git_delta.diff_text.split("\n"):
         if line.startswith("diff --git "):
             pair = _parse_diff_git_paths(line)
-            cur_path = pair[1] if pair and pair[1] in code_path_set else None
+            if pair is None:
+                return None
+            cur_path = pair[1]
+            in_hunk = False
         elif cur_path is not None:
             if (hm := _HUNK_RE.match(line)) is not None:
-                found_in_hdr = False
-                for m in _DEF_SYMBOL_RE.finditer(hm.group(5)):
-                    _add_sym(cur_path, m.group(1))
-                    found_in_hdr = True
-                if not found_in_hdr:
-                    blob = _read_git_blob_lines(repo, current_head_sha, cur_path, deadline=deadline, cache=blob_cache)
-                    if blob and blob[0] == "file" and blob[1]:
-                        for idx in range(min(int(hm.group(3)), len(blob[1])) - 1, -1, -1):
-                            if (dm := _DEF_SYMBOL_RE.search(blob[1][idx])) is not None:
-                                _add_sym(cur_path, dm.group(1))
-                                break
-            elif line.startswith(("+", "-")) and not line.startswith(("+++", "---")):
-                body_line = line[1:]
-                for rx in (_DEF_SYMBOL_RE, _EXPORT_CONST_RE, _TOP_CONST_RE):
-                    for m in rx.finditer(body_line):
-                        _add_sym(cur_path, m.group(1))
-    if any(not syms for syms in path_symbols.values()) or len(symbols) > MAX_CALLER_SYMBOLS:
+                old_ln, new_ln = int(hm.group(1)), int(hm.group(3))
+                new_c = 1 if hm.group(4) is None else int(hm.group(4))
+                if new_c > 0:
+                    visible_ranges.setdefault(cur_path, []).append((new_ln, new_ln + new_c - 1))
+                in_hunk = True
+            elif in_hunk:
+                if line.startswith("+") and not line.startswith("+++"):
+                    if cur_path in code_path_set:
+                        current_changed[cur_path].add(new_ln)
+                    new_ln += 1
+                elif line.startswith("-") and not line.startswith("---"):
+                    if cur_path in code_path_set:
+                        prior_changed[cur_path].add(old_ln)
+                    old_ln += 1
+                elif line.startswith(" "):
+                    old_ln += 1
+                    new_ln += 1
+                elif line.startswith("\\"):
+                    continue
+                else:
+                    in_hunk = False
+    prior_blob_cache: dict[str, tuple[str, list[str] | None]] = {}
+    symbols: set[str] = set()
+    for p in code_paths:
+        if current_changed[p]:
+            cur_blob = _read_git_blob_lines(repo, current_head_sha, p, deadline=deadline, cache=blob_cache)
+            if cur_blob is None or cur_blob[0] != "file" or cur_blob[1] is None:
+                return None
+            cur_syms = _ast_symbols_for_changed_lines(cur_blob[1], current_changed[p])
+            if cur_syms is None:
+                return None
+            symbols.update(cur_syms)
+        if prior_changed[p]:
+            prev_blob = _read_git_blob_lines(repo, prior_head_sha, p, deadline=deadline, cache=prior_blob_cache)
+            if prev_blob is None or prev_blob[0] != "file" or prev_blob[1] is None:
+                return None
+            prev_syms = _ast_symbols_for_changed_lines(prev_blob[1], prior_changed[p])
+            if prev_syms is None:
+                return None
+            symbols.update(prev_syms)
+    if len(symbols) > MAX_CALLER_SYMBOLS:
         return None
     matches: list[tuple[str, int, str]] = []
     seen_loc: set[tuple[str, int]] = set()
@@ -604,7 +717,7 @@ def _extract_delta_caller_context(
         if rem <= 0:
             return None
         try:
-            rc, raw, tr, to = _run_git_bounded(repo, ("grep", "-n", "-I", "-F", "-w", "-e", sym, current_head_sha, "--"), max_bytes=64 * 1024, timeout_seconds=rem)
+            rc, raw, tr, to = _run_git_bounded(repo, ("grep", "-z", "-n", "-I", "-F", "-w", "-e", sym, current_head_sha, "--"), max_bytes=64 * 1024, timeout_seconds=rem)
         except OSError:
             return None
         if to or tr or rc not in (0, 1):
@@ -616,14 +729,15 @@ def _extract_delta_caller_context(
         except UnicodeDecodeError:
             return None
         for gline in gtext.split("\n"):
+            if not gline:
+                continue
             if not gline.startswith(prefix):
-                continue
-            rest = gline[len(prefix):]
-            parts = rest.split(":", 2)
-            if len(parts) < 3 or not parts[1].isdigit():
-                continue
+                return None
+            parts = gline[len(prefix):].split("\x00", 2)
+            if len(parts) != 3 or not parts[0] or not parts[1].isdigit():
+                return None
             m_path, m_line = parts[0], int(parts[1])
-            if m_path in changed_set or Path(m_path).suffix.lower() in _DOC_EXTS or (m_path, m_line) in seen_loc:
+            if any(lo <= m_line <= hi for lo, hi in visible_ranges.get(m_path, ())) or Path(m_path).suffix.lower() in _DOC_EXTS or (m_path, m_line) in seen_loc:
                 continue
             seen_loc.add((m_path, m_line))
             matches.append((m_path, m_line, sym))
@@ -760,7 +874,7 @@ def build_delta_review_plan(
     caller_contexts: tuple[tuple[str, str], ...] = ()
     caller_paths: tuple[str, ...] = ()
     if include_caller_context:
-        extracted_callers = _extract_delta_caller_context(repo_root, current_head_sha, gd, timeout_seconds=git_timeout_seconds, blob_cache=blob_cache)
+        extracted_callers = _extract_delta_caller_context(repo_root, prior_envelope.head_sha, current_head_sha, gd, timeout_seconds=git_timeout_seconds, blob_cache=blob_cache)
         if extracted_callers is None:
             return _full("DELTA_CALLER_CONTEXT_UNAVAILABLE", "affected external callers could not be established or bounded cleanly in revision-pinned excerpts; running full audit", gd)
         caller_contexts, caller_paths = extracted_callers
