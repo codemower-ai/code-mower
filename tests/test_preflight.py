@@ -1056,10 +1056,9 @@ class PreflightTests(unittest.TestCase):
             with mock.patch.object(preflight, "_run_git", side_effect=_no_attr_source), self.assertRaises(preflight.PreflightError) as git_ver_err:
                 preflight.collect_local_diff(repo, "main")
             self.assertEqual(git_ver_err.exception.code, "UNSUPPORTED_GIT_VERSION")
-            # Local working-tree .gitattributes, .git/info/attributes, and XDG git/attributes cannot hide committed preflight diffs.
+            # Local working-tree .gitattributes and XDG/config attributes cannot hide committed preflight diffs, and active .git/info/attributes fails closed.
             iso_repo = _init_repo(Path(tmp) / "iso-attrs")
             (iso_repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
-            (iso_repo / ".git" / "info" / "attributes").write_text("*.py -diff\n", encoding="utf-8")
             xdg_dir = Path(tmp) / "xdg-preflight"
             (xdg_dir / "git").mkdir(parents=True)
             (xdg_dir / "git" / "attributes").write_text("*.py -diff\n", encoding="utf-8")
@@ -1067,6 +1066,12 @@ class PreflightTests(unittest.TestCase):
                 iso_diff = preflight.collect_local_diff(iso_repo, "main")
             self.assertIn("@@ ", iso_diff.diff_text)
             self.assertFalse(preflight.antigravity_cli_audit_pr.diff_omits_text_content(iso_diff.diff_text))
+            info_attr_file = iso_repo / ".git" / "info" / "attributes"
+            info_attr_file.write_text("*.py -diff\n", encoding="utf-8")
+            with self.assertRaises(preflight.PreflightError) as info_attr_err:
+                preflight.collect_local_diff(iso_repo, "main")
+            self.assertEqual(info_attr_err.exception.code, "UNSUPPORTED_LOCAL_ATTRIBUTES")
+            info_attr_file.unlink()
             # Shallow clone where base is the shallow boundary still computes merge-base and diff cleanly.
             shallow_src = _init_repo(Path(tmp) / "shallow-src", add_feature_commit=False)
             (shallow_src / "app.py").write_text("print('v2')\n", encoding="utf-8")
@@ -1107,14 +1112,15 @@ class PreflightTests(unittest.TestCase):
             )
             ac_rep = json.loads(out_ac)
             self.assertEqual((rc_ac, ac_rep["verdict"], ac_rep["status"], ac_rep["policy_compliance"]["peers_evaluated_locally"]), (1, "blocked", "insufficient_context", 0))
-            # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES is preserved in isolated diff extraction.
-            alt_base = _init_repo(Path(tmp) / "alt-base", add_feature_commit=False)
+            # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES (including Git C-escaped spaces) works natively.
+            alt_base = _init_repo(Path(tmp) / "alt base", add_feature_commit=False)
             alt_clone = Path(tmp) / "alt-clone"
             _git(Path(tmp), "clone", "--shared", str(alt_base), str(alt_clone))
             _git(alt_clone, "config", "user.name", "Test User")
             _git(alt_clone, "config", "user.email", "test@example.invalid")
             (alt_clone / ".git" / "objects" / "info" / "alternates").unlink()
-            alt_env = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(alt_base / ".git" / "objects")}
+            escaped_alt = '"' + str(alt_base / ".git" / "objects").replace("\\", "\\\\").replace(" ", "\\040") + '"'
+            alt_env = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": escaped_alt}
             with mock.patch.dict(os.environ, alt_env, clear=False):
                 _git(alt_clone, "checkout", "-b", "feat/alt")
                 (alt_clone / "app.py").write_text("print('alt')\n", encoding="utf-8")
