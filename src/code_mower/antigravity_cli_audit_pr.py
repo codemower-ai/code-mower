@@ -515,6 +515,10 @@ def _diff_has_non_hunk_marker(
             return True
         if not gitlink_only and raw.startswith(("old mode ", "new mode ", "rename from ", "rename to ", "copy from ", "copy to ")):
             section_requires_full_body = True
+            if raw.startswith("rename to "):
+                section_path = _parse_single_diff_path(raw[len("rename to ") :], "")
+            elif raw.startswith("copy to "):
+                section_path = _parse_single_diff_path(raw[len("copy to ") :], "")
             continue
         match = _UNIFIED_HUNK_HEADER_RE.match(raw)
         if match is not None:

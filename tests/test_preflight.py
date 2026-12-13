@@ -1210,6 +1210,19 @@ class PreflightTests(unittest.TestCase):
             )
             ro_rep = json.loads(out_ro)
             self.assertEqual((rc_ro, ro_rep["verdict"], ro_rep["status"]), (1, "blocked", "insufficient_context"))
+            # Ambiguous `diff --git` source containing ` b/` uses `rename to` destination and cannot collide with an empty mode-changed file.
+            ambig_rename_diff = (
+                "diff --git a/x b/empty.sh b/moved.sh\n"
+                "similarity index 100%\n"
+                "rename from x b/empty.sh\n"
+                "rename to moved.sh\n"
+            )
+            self.assertTrue(
+                preflight.antigravity_cli_audit_pr.diff_omits_text_content(
+                    ambig_rename_diff,
+                    mode_change_line_counts={"empty.sh b/moved.sh": (0, 0), "empty.sh": (0, 0), "moved.sh": (5, 5)},
+                )
+            )
             # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES (including Git C-escaped spaces) works natively.
             alt_base = _init_repo(Path(tmp) / "alt base", add_feature_commit=False)
             alt_clone = Path(tmp) / "alt-clone"
