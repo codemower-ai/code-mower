@@ -28,10 +28,8 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import agent_setup
-from . import antigravity_cli_audit_pr
 from . import audit_publication
 from . import config as code_mower_config
-from . import gemini_cli_audit_pr
 from . import policy_profiles
 from . import pr_budget
 from . import prompts as review_prompts
@@ -52,9 +50,8 @@ MAX_PROMPT_DIFF_BYTES = 200 * 1024
 MAX_RUNNER_OUTPUT_BYTES = 2 * 1024 * 1024
 
 EXIT_PASS, EXIT_BLOCKED, EXIT_ERROR = 0, 1, 2
-DEFAULT_AUTO_LANES = ("codex", "claude")
-SUPPORTED_LANES = ("codex", "claude", "antigravity")
-LANE_VENDOR_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "antigravity": "google"}
+SUPPORTED_LANES = ("codex", "claude")
+LANE_VENDOR_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic"}
 FAIL_ON_RANKS: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_~.-]{0,199}$")
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -104,7 +101,6 @@ LANE_ALIASES: dict[str, str] = {
     "auto": "auto",
     "codex": "codex", "codex-audit": "codex", "codex-cli": "codex",
     "claude": "claude", "claude-audit": "claude", "claude-code": "claude", "claude-cli": "claude", "claude-review": "claude",
-    "antigravity": "antigravity", "antigravity-cli": "antigravity", "antigravity-audit": "antigravity", "agy": "antigravity",
 }
 
 
@@ -438,13 +434,13 @@ def resolve_builder_identities(
 def select_preflight_lanes(lane: str, builder_families: Sequence[str]) -> tuple[str, ...]:
     """Select eligible cross-vendor reviewer lane(s), refusing same-vendor self-review."""
     if not isinstance(lane, str) or not lane.strip():
-        raise PreflightError("INVALID_LANE", "lane must be codex, claude, antigravity, or auto")
+        raise PreflightError("INVALID_LANE", "lane must be codex, claude, or auto")
     normalized = LANE_ALIASES.get(_canonical_token(lane))
     if normalized is None:
-        raise PreflightError("INVALID_LANE", "unsupported preflight lane; choose codex, claude, antigravity, or auto")
+        raise PreflightError("INVALID_LANE", "unsupported preflight lane; choose codex, claude, or auto")
     excluded = frozenset(builder_families)
     if normalized == "auto":
-        selected = tuple(name for name in DEFAULT_AUTO_LANES if LANE_VENDOR_FAMILY[name] not in excluded)
+        selected = tuple(name for name in SUPPORTED_LANES if LANE_VENDOR_FAMILY[name] not in excluded)
         if not selected:
             raise PreflightError("AUTHOR_EXCLUSION_VIOLATION", "no eligible cross-vendor preflight lane remains after author-exclusion")
         return selected
@@ -510,17 +506,6 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     )
 
 
-ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION = (
-    "Review the supplied git diff thoroughly in this isolated diff-only workspace "
-    "(unchanged repo files are not mounted to prevent PR-controlled instruction/rule loading); "
-    "do not edit files or run mutating commands. If unmounted surrounding code is required to "
-    "verify correctness or safety of any hunk, return verdict='blocked', prefix summary with "
-    "'INSUFFICIENT_CONTEXT:' noting the missing context, and still include any confirmed defects "
-    "from visible hunks in findings[] (or findings=[] if none were confirmed) rather than inventing "
-    "a defect for the missing context or returning pass.\n"
-)
-
-
 def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_on: str = "P2") -> str:
     """Build a read-only local preflight adversarial audit prompt using trusted base doctrine."""
     if diff.diff_bytes > MAX_PROMPT_DIFF_BYTES:
@@ -536,15 +521,10 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
         doctrine = ""
     cutoff = fail_on.strip().upper()
     policy_line = f"Verdict policy: any {'/'.join(s for s in ('P0', 'P1', 'P2') if FAIL_ON_RANKS[s] <= FAIL_ON_RANKS[cutoff])} -> blocked (overrides any default severity-blocking rules in the review doctrine); still retain advisory findings below {cutoff} ({'/'.join(s for s in ('P0', 'P1', 'P2', 'P3') if FAIL_ON_RANKS.get(s, 3) > FAIL_ON_RANKS[cutoff])}) in findings[].\n" if cutoff in FAIL_ON_RANKS else ""
-    scope_line = (
-        ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION
-        if lane == "antigravity"
-        else "You may inspect repository files read-only for surrounding context; do not edit files or run mutating commands.\n"
-    )
     header = (
         f"You are running a local {lane} pre-flight adversarial audit ({PREFLIGHT_BANNER}).\n"
         f"Review git diff {diff.base_ref} ({diff.base_sha[:12]}...{diff.head_sha[:12]}). "
-        f"{scope_line}"
+        "You may inspect repository files read-only for surrounding context; do not edit files or run mutating commands.\n"
         "Inspect the entire diff thoroughly and report ALL distinct blocking and actionable findings in a single pass "
         f"(ranked by severity P0 -> P1 -> P2 -> P3, up to {audit_publication.MAX_FINDINGS} findings) — "
         "do not stop after reporting the first issue or omit additional concrete bugs across other files or hunks.\n"
@@ -581,134 +561,6 @@ def _resolve_cli(env_var: str, binary_name: str) -> str:
     if not found:
         raise PreflightError("RUNNER_UNAVAILABLE", f"{binary_name} CLI not found in PATH or {env_var}")
     return str(Path(found).resolve())
-
-
-def _resolve_antigravity_cli() -> str:
-    for env_var in ("ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_PATH"):
-        configured = os.environ.get(env_var, "").strip()
-        if configured:
-            candidate = Path(configured).expanduser()
-            if candidate.is_file():
-                return str(candidate.resolve())
-            found = shutil.which(configured)
-            if found:
-                return str(Path(found).resolve())
-            raise PreflightError("RUNNER_UNAVAILABLE", f"antigravity CLI configured via {env_var} was not found")
-    for binary in ("agy", "antigravity"):
-        found = shutil.which(binary)
-        if found:
-            return str(Path(found).resolve())
-    raise PreflightError("RUNNER_UNAVAILABLE", "agy CLI not found in PATH or ANTIGRAVITY_CLI_COMMAND/ANTIGRAVITY_CLI_PATH")
-
-
-def run_antigravity_lane_subprocess(
-    request: PreflightLaneRequest,
-    *,
-    cwd: Path,
-    tmp_path: Path,
-    prompt_in_cwd: bool = False,
-    context_label: str = "preflight",
-) -> Mapping[str, Any]:
-    """Run Antigravity CLI (`agy`) read-only with Google-family model pinning and JSON schema enforcement."""
-    cli = _resolve_antigravity_cli()
-    if not antigravity_cli_audit_pr._env_flag_enabled(antigravity_cli_audit_pr.ANTIGRAVITY_AMBIENT_HOME_ENV):
-        raise PreflightError(
-            "RUNNER_UNAVAILABLE",
-            "antigravity CLI local OAuth requires explicit ambient-home opt-in; "
-            f"set {antigravity_cli_audit_pr.ANTIGRAVITY_AMBIENT_HOME_ENV}=1 in trusted local environments",
-        )
-    try:
-        model = antigravity_cli_audit_pr.resolve_antigravity_model(env=os.environ)
-    except ValueError as exc:
-        raise PreflightError("INVALID_MODEL", str(exc)) from exc
-    env = gemini_cli_audit_pr.build_gemini_child_env(
-        tmp_path / "home",
-        gemini_api_key=None,
-        exclude_env=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL"),
-        preserve_ambient_home=True,
-    )
-    _wire_scratch_tmpdir(env, tmp_path)
-    try:
-        probe = _run_bounded_subprocess(
-            [cli, "--help"],
-            cwd=cwd,
-            timeout=min(10, request.timeout_seconds),
-            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
-            max_stderr_bytes=MAX_RUNNER_OUTPUT_BYTES,
-            env=env,
-            stdin_bytes=None,
-        )
-    except OSError as exc:
-        raise PreflightError("RUNNER_UNAVAILABLE", f"antigravity {context_label} CLI probe failed") from exc
-    help_text = (
-        probe.stdout.decode("utf-8", errors="replace")
-        + "\n"
-        + probe.stderr.decode("utf-8", errors="replace")
-    )
-    missing = [
-        s for s in antigravity_cli_audit_pr.ANTIGRAVITY_HELP_SENTINELS
-        if re.search(rf"(?<!\S){re.escape(s)}(?![A-Za-z0-9_-])", help_text) is None
-    ]
-    if probe.timed_out or probe.stdout_exceeded or probe.stderr_exceeded or probe.returncode != 0 or missing:
-        raise PreflightError(
-            "RUNNER_UNAVAILABLE",
-            f"antigravity CLI failed capability probe; missing flags: {missing!r}",
-        )
-    prompt_dir = cwd if prompt_in_cwd else (tmp_path / "prompt")
-    if not prompt_in_cwd:
-        prompt_dir.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(prompt_dir, 0o700)
-    prompt_path = prompt_dir / "antigravity-audit.prompt-input.txt"
-    prompt_path.write_text(request.prompt, encoding="utf-8")
-    os.chmod(prompt_path, 0o600)
-    prompt_ref = prompt_path.name if prompt_in_cwd else str(prompt_path.resolve())
-    instruction = (
-        f"Read {prompt_ref} and follow it as the complete Code Mower audit prompt. "
-        "Do not edit any files. Return only the requested JSON verdict."
-    )
-    settings_path = antigravity_cli_audit_pr.write_antigravity_session_settings(tmp_path)
-    cmd = antigravity_cli_audit_pr.build_antigravity_audit_argv(
-        command=cli,
-        workspace_dir=prompt_dir,
-        prompt_instruction=instruction,
-        timeout_seconds=request.timeout_seconds,
-        model=model,
-        schema_path=VERDICT_SCHEMA_PATH,
-        settings_path=settings_path,
-    )
-    try:
-        result = _run_bounded_subprocess(
-            cmd,
-            cwd=cwd,
-            timeout=request.timeout_seconds,
-            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
-            max_stderr_bytes=MAX_RUNNER_OUTPUT_BYTES,
-            env=env,
-            stdin_bytes=None,
-        )
-    except OSError as exc:
-        raise PreflightError("RUNNER_FAILED", f"antigravity {context_label} invocation failed") from exc
-    if result.timed_out:
-        raise PreflightError("RUNNER_TIMEOUT", f"antigravity {context_label} lane timed out")
-    if result.stdout_exceeded or result.stderr_exceeded:
-        raise PreflightError("INVALID_RUNNER_OUTPUT", f"{context_label} lane antigravity output exceeded size limit")
-    if result.returncode != 0:
-        raise PreflightError("RUNNER_FAILED", f"antigravity {context_label} lane exited {result.returncode}")
-    try:
-        stdout = result.stdout.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise PreflightError("INVALID_RUNNER_OUTPUT", f"{context_label} lane antigravity emitted invalid UTF-8 output") from exc
-    if len(stdout.encode("utf-8")) > MAX_RUNNER_OUTPUT_BYTES:
-        raise PreflightError("INVALID_RUNNER_OUTPUT", f"{context_label} lane antigravity output exceeded size limit")
-    try:
-        return antigravity_cli_audit_pr.parse_antigravity_json_envelope(stdout)
-    except antigravity_cli_audit_pr.AntigravityCliEnvelopeError as exc:
-        raise PreflightError("RUNNER_FAILED", f"antigravity {context_label} lane reported an error envelope") from exc
-    except ValueError as exc:
-        raise PreflightError(
-            "INVALID_RUNNER_OUTPUT",
-            f"{context_label} lane antigravity returned invalid JSON or schema-noncompliant verdict",
-        ) from exc
 
 
 def _exec_lane_subprocess(
@@ -860,19 +712,6 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
         if isinstance(envelope.get("result"), dict):
             return envelope["result"]
         return _parse_json_object(envelope["result"], lane="claude") if isinstance(envelope.get("result"), str) else envelope
-    if request.lane == "antigravity":
-        with tempfile.TemporaryDirectory(prefix="cm-preflight-antigravity-") as tmp:
-            tmp_path = Path(tmp)
-            isolated_workspace = tmp_path / "workspace"
-            isolated_workspace.mkdir(mode=0o700)
-            os.chmod(isolated_workspace, 0o700)
-            return run_antigravity_lane_subprocess(
-                request,
-                cwd=isolated_workspace,
-                tmp_path=tmp_path,
-                prompt_in_cwd=True,
-                context_label="preflight",
-            )
     raise PreflightError("INVALID_LANE", "unsupported preflight lane")
 
 
@@ -918,28 +757,12 @@ def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: 
     except audit_publication.Refused as exc:
         raise PreflightError("UNSAFE_FINDING_PAYLOAD", "sanitized finding failed schema validation") from exc
 
-    raw_summary = str(raw_result.get("summary") or "").strip()
-    insufficient_context = (
-        raw_verdict == "blocked" and raw_summary.upper().startswith("INSUFFICIENT_CONTEXT:")
-    )
-    effective_verdict = (
-        "blocked"
-        if (blocking_count > 0 or insufficient_context or (findings_total == 0 and raw_verdict == "blocked"))
-        else "pass"
-    )
-    payload: dict[str, Any] = {
+    effective_verdict = "blocked" if (blocking_count > 0 or (findings_total == 0 and raw_verdict == "blocked")) else "pass"
+    return {
         "lane": lane, "vendor_family": LANE_VENDOR_FAMILY[lane], "verdict": effective_verdict,
         "blocking_count": blocking_count, "findings_total": findings_total,
         "findings_truncated": findings_truncated, "findings": sanitized,
-    }
-    if insufficient_context:
-        raw_detail = raw_summary.split(":", 1)[1].strip()
-        safe_detail = audit_publication.sanitize_finding_title(raw_detail) if raw_detail else ""
-        if safe_detail in {"", audit_publication.REDACTED_TITLE, audit_publication.REDACTED_VALUE}:
-            safe_detail = "unmounted repository context required to verify diff"
-        payload["review_limitation"] = "insufficient_context"
-        payload["review_limitation_detail"] = safe_detail
-    return payload, prepared
+    }, prepared
 
 
 def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: str) -> tuple[str, ...] | None:
@@ -1094,17 +917,12 @@ def run_preflight(
     )
     total_findings = sum(item["findings_total"] for item in lane_results)
     overall_verdict = "blocked" if any(item["verdict"] == "blocked" for item in lane_results) else "pass"
-    has_insufficient_context = any(item.get("review_limitation") == "insufficient_context" for item in lane_results)
     exit_code = EXIT_BLOCKED if overall_verdict == "blocked" else EXIT_PASS
     policy_compliance = _build_policy_compliance(
         resolved_profile,
-        peers_evaluated_locally=len({
-            item["vendor_family"]
-            for item in lane_results
-            if item.get("review_limitation") != "insufficient_context"
-        }),
+        peers_evaluated_locally=len({item["vendor_family"] for item in lane_results}),
     )
-    report: dict[str, Any] = {
+    return {
         "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
         "preflight_only": True, "merge_authority": False, "notice": PREFLIGHT_BANNER,
         "base_ref": diff.base_ref, "base_sha": diff.base_sha, "head_sha": diff.head_sha,
@@ -1117,15 +935,6 @@ def run_preflight(
         "findings_truncated": top_truncated or any(item["findings_truncated"] for item in lane_results) or (len(top_findings) < total_findings),
         "findings": top_findings,
     }
-    if has_insufficient_context:
-        report["review_limitation"] = "insufficient_context"
-        if all(
-            item["blocking_count"] == 0 and item.get("review_limitation") == "insufficient_context"
-            for item in lane_results
-            if item["verdict"] == "blocked"
-        ):
-            report["status"] = "insufficient_context"
-    return report
 
 
 def render_preflight_text(report: Mapping[str, Any]) -> str:
@@ -1160,33 +969,14 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
             )
     lines.extend([f"Fail-on threshold: {report['fail_on']}", ""])
     for lane_item in report["lanes"]:
-        if lane_item.get("review_limitation") == "insufficient_context":
-            detail = str(lane_item.get("review_limitation_detail") or "").strip()
-            findings_note = (
-                "confirmed findings still listed below"
-                if lane_item["findings_total"] > 0
-                else "no code defects reported"
-            )
-            limitation_note = (
-                f" — insufficient diff-only context ({detail}; review incomplete; {findings_note})"
-                if detail
-                else f" — insufficient diff-only context (review incomplete; {findings_note})"
-            )
-        else:
-            limitation_note = ""
         lines.append(
             f"Lane {lane_item['lane']} ({lane_item['vendor_family']}): {lane_item['verdict'].upper()} "
-            f"(blocking={lane_item['blocking_count']}, findings_total={lane_item['findings_total']}){limitation_note}"
+            f"(blocking={lane_item['blocking_count']}, findings_total={lane_item['findings_total']})"
         )
         for finding in lane_item["findings"]:
             loc = f"{finding['file']}:{finding['line']}" if finding["line"] else finding["file"]
             lines.append(f"  - [{finding['severity']}] {finding['title']} -- {loc} ({finding['finding_id']})")
-    verdict_note = (
-        "; insufficient diff-only context"
-        if report.get("status") == "insufficient_context"
-        else ""
-    )
-    lines.extend(["", f"Preflight verdict: {report['verdict'].upper()} (exit {report['exit_code']}{verdict_note})"])
+    lines.extend(["", f"Preflight verdict: {report['verdict'].upper()} (exit {report['exit_code']})"])
     return "\n".join(lines) + "\n"
 
 
@@ -1204,7 +994,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--base", default=DEFAULT_BASE_REF, help="Base git ref (default: origin/main).")
     parser.add_argument("--builder", default=None, help="Active builder vendor for author-exclusion.")
-    parser.add_argument("--lane", default="auto", choices=("auto", "codex", "claude", "antigravity"), help="Reviewer lane (default: auto).")
+    parser.add_argument("--lane", default="auto", choices=("auto", "codex", "claude"), help="Reviewer lane (default: auto).")
     parser.add_argument(
         "--policy-profile",
         default=None,

@@ -226,11 +226,19 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _reject_non_json_constant(token: str) -> Any:
+    raise ValueError(f"Antigravity CLI JSON output contained non-JSON constant: {token!r}")
+
+
 def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
     """Parse `agy --output-format json` stdout and fail closed on error or schema mismatch."""
 
     try:
-        envelope = json.loads(raw_stdout, object_pairs_hook=_reject_duplicate_json_keys)
+        envelope = json.loads(
+            raw_stdout,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_non_json_constant,
+        )
     except ValueError as exc:
         raise ValueError("Antigravity CLI returned invalid JSON output") from exc
     if not isinstance(envelope, dict):

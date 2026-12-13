@@ -1022,7 +1022,11 @@ class AdapterTransportTests(unittest.TestCase):
                 list(argv), 0, stdout=json.dumps(_adoption_result("antigravity")), stderr=""
             )
 
-        env = {campaign_adapters.ANTIGRAVITY_AMBIENT_HOME_ENV: "1"}
+        env = {
+            campaign_adapters.ANTIGRAVITY_AMBIENT_HOME_ENV: "1",
+            "CODE_MOWER_ANTIGRAVITY_MODEL": "",
+            "ANTIGRAVITY_MODEL": "",
+        }
         code, output, _tmp = self._run("antigravity", runner, env=env)
         self.assertEqual(code, 0)
         self.assertIsNone(seen["prompt"])
